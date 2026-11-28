@@ -262,11 +262,20 @@ def provider_caps(caps: object) -> set[str]:
             for key in entries if is_provider_key(key)}
 
 
-def unused_provider_refusal(caps: object, job) -> str | None:
+def unused_provider_refusal(caps: object, job, *,
+                            sources: tuple[str, ...] | None = None) -> str | None:
     """The refusal text for a provider cap no model of `job`'s lineup runs
     on, listing the providers in use; None when every provider key `caps`
-    names is in use."""
+    names is in use. `sources` limits the check to entries recorded with one
+    of those sources (`{usd, source}` entries): an unused provider from the
+    registry or a template is accepted and inert, one from a flag or from
+    `budget` is a mistake the operator can correct, so it is refused."""
     in_use = lineup_providers(job)
+    if sources is not None and isinstance(caps, dict):
+        caps = {level: {key: entry for key, entry in entries.items()
+                        if isinstance(entry, dict)
+                        and entry.get("source") in sources}
+                for level, entries in caps.items() if isinstance(entries, dict)}
     unused = sorted(provider_caps(caps) - set(in_use))
     if not unused:
         return None
@@ -317,10 +326,12 @@ def unpriceable_refusal(caps: dict[str, dict], job, pricing) -> str | None:
         "price_strategy, or drop the cap)")
 
 
-def refusal(caps: dict[str, dict], job, pricing) -> str | None:
+def refusal(caps: dict[str, dict], job, pricing, *,
+            unused_sources: tuple[str, ...] | None = None) -> str | None:
     """The one refusal `start` and `budget` make for `caps` under `job`: an
-    unused provider first, then an unpriceable one."""
-    return (unused_provider_refusal(caps, job)
+    unused provider first (only from `unused_sources` when given), then an
+    unpriceable one."""
+    return (unused_provider_refusal(caps, job, sources=unused_sources)
             or unpriceable_refusal(caps, job, pricing))
 
 

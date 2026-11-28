@@ -9,6 +9,8 @@ import pytest
 import yaml
 from test_cli_docker import Ctl
 
+from test_spend_provider_enforcement import _direct, _events, _plan, _refused, _run, _work
+
 from ralphd.engine.spend_caps import CAP_KEYS, SpendCapError, check_key
 
 pytestmark = [pytest.mark.smoke, pytest.mark.fast]
@@ -176,17 +178,84 @@ def test_a_provider_only_on_a_per_hat_model_counts_as_in_use(ctl):
 
 
 @pytest.mark.parametrize("where", ["registry", "template"])
-def test_an_unused_provider_from_the_registry_or_a_template_is_also_refused(ctl, where):
-    body = "spend_caps:\n  overall:\n    anthropic: 3\n"
+def test_an_unused_provider_from_the_registry_or_a_template_is_accepted_and_recorded_with_its_source(
+        ctl, where):
+    body = ("spend_caps:\n  overall:\n    amazon-bedrock: 3\n"
+            "  per_approach:\n    amazon-bedrock: 1\n")
     if where == "registry":
         _registry(ctl, body)
         res = _start(ctl, "pk-unused-layer")
     else:
         _template(ctl, body)
         res = _start(ctl, "pk-unused-layer", "--template", "caps")
+    assert res.returncode == 0, res.stderr
+    assert _job(ctl, "pk-unused-layer")["spend_caps"] == {
+        "overall": {"amazon-bedrock": {"usd": 3.0, "source": where}},
+        "per_approach": {"amazon-bedrock": {"usd": 1.0, "source": where}}}
+
+
+def test_a_flag_still_refuses_an_unused_provider_that_the_registry_would_accept(ctl):
+    _registry(ctl, "spend_caps:\n  overall:\n    amazon-bedrock: 3\n")
+    res = _start(ctl, "pk-unused-flag", "--spend-cap", "amazon-bedrock=2")
     assert res.returncode == 2, res.stderr
-    assert "anthropic" in res.stderr and OPENAI in res.stderr
-    assert "verdict_gate" in res.stderr
+    assert "'amazon-bedrock'" in res.stderr and OPENAI in res.stderr
+    assert not list(ctl.tmp.glob("**/configs/pk-unused-flag"))
+
+
+@pytest.mark.parametrize("level", ["overall", "per_approach"])
+@pytest.mark.parametrize("where", ["registry", "template"])
+def test_a_malformed_key_from_the_registry_or_a_template_is_still_refused(
+        ctl, where, level):
+    body = f"spend_caps:\n  {level}:\n    Bad/Key: 3\n"
+    if where == "registry":
+        _registry(ctl, body)
+        res = _start(ctl, "pk-bad-layer")
+    else:
+        _template(ctl, body)
+        res = _start(ctl, "pk-bad-layer", "--template", "caps")
+    assert res.returncode == 2, res.stderr
+    assert "'Bad/Key'" in res.stderr and "provider" in res.stderr
+    assert "total" in res.stderr
+    for name in CAP_KEYS:
+        assert name in res.stderr
+
+
+# -- an accepted unused provider cap is inert ----------------------------------
+
+def test_an_unused_provider_cap_from_the_registry_never_stops_a_run(tmp_path):
+    caps = {level: {"amazon-bedrock": {"usd": 0.01, "source": "registry"}}
+            for level in ("overall", "per_approach")}
+    sup = _direct(tmp_path, [0.6] * 6, spend_caps=caps)
+    for phase in ("worker", "review", "worker", "review", "worker", "review"):
+        assert _refused(sup, phase) is None, phase
+    # every hat kept being dispatched, on its own provider, long past $0.01
+    assert len(sup.runner.models) == 6
+    assert sup.run.read_spend()["overall"]["total"] > 0.01
+    assert "amazon-bedrock" not in sup.run.read_spend().get(
+        "providers", {}).get("overall", {})
+    assert _events(sup, "spend.exhausted") == []
+    assert sup.run.read_status().get("exhaustedBudget") is None
+
+
+def test_an_unused_provider_cap_from_a_template_does_not_end_an_engine_run(tmp_path):
+    caps = {level: {"amazon-bedrock": {"usd": 0.01, "source": "template"}}
+            for level in ("overall", "per_approach")}
+    sup, final, status = _run(
+        tmp_path, {"planning": [_plan(0.1)], "worker": [_work(0.6)]},
+        spend_caps=caps, max_approaches=1)
+    assert sup.runner.calls["worker"] > 2          # dispatched on after $0.01
+    assert not any(e["hat"] == "amazon-bedrock"
+                   for e in _events(sup, "spend.exhausted"))
+    assert not str(status.get("exhaustedBudget") or "").startswith("spend:")
+
+
+# -- an unused provider is still refused from `budget` ---------------------------
+
+def test_budget_spend_with_an_unused_provider_exits_2(ctl):
+    assert _start(ctl, "pk-budget").returncode == 0
+    res = ctl.run("budget", "pk-budget", "--spend", "amazon-bedrock=5")
+    assert res.returncode == 2, res.stderr
+    assert "'amazon-bedrock'" in res.stderr and OPENAI in res.stderr
 
 
 # -- (4) an unpriceable provider is refused at start ---------------------------

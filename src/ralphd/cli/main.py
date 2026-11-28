@@ -2351,14 +2351,18 @@ def _refuse_unpriceable_spend_caps(args, llm_profile, *, caps=None) -> None:
             pricing=pricing_cfg or {}, price_strategy=strategy or DEFAULT_PRICE_STRATEGY)
     except (TypeError, ValueError) as e:
         die(2, f"spend caps: the merged model tables do not load: {e}")
-    _refuse_unpriceable_for_job(job, caps)
+    # An unused provider from the registry or a template is accepted and
+    # inert; one from `--spend-cap`/`--spend-cap-approach` is refused.
+    _refuse_unpriceable_for_job(job, caps, unused_sources=("flag",))
 
 
-def _refuse_unpriceable_for_job(job, caps) -> None:
+def _refuse_unpriceable_for_job(job, caps, *, unused_sources=None) -> None:
     """Exit 2 with the refusal for `caps` under `job`: a provider no lineup
-    model is on, or a capped hat or provider whose model has no price."""
+    model is on (only from `unused_sources` when given), or a capped hat or
+    provider whose model has no price."""
     refusal = spend_caps_mod.refusal(
-        caps, job, resolve_pricing(job.pricing, job.price_strategy))
+        caps, job, resolve_pricing(job.pricing, job.price_strategy),
+        unused_sources=unused_sources)
     if refusal:
         die(2, refusal)
 
