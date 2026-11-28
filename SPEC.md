@@ -2949,7 +2949,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `deadlineBeatVerdict` | object \| absent | present only on a `failed`/`unverified` terminal write where every task was done, `COMPLETE` was already honoured, and review never rendered a verdict because the deadline took the last attempt (v0.10 requirement B, #72): `{deadline, completeHonouredAt}`, naming the wall-clock deadline and the `ts` of the honoured `COMPLETE` event -- see §4.2 |
 | `onComplete` | string | `exit` \| `idle` |
 | `usage` | object | token and cost totals, plus `byPhase`, `byApproach` and `byTier` buckets |
-| `spend` | object \| absent | v0.39 (#321): the spend counters, `{overall: {<hat>: usd, total: usd}, byApproach: {"<n>": {<hat>: usd, total: usd}}}`, in dollars. See §8.6 "What counts as spend". Absent on a run with no finished iteration; a run dir from 0.38 gets it rebuilt at engine start |
+| `spend` | object \| absent | v0.39 (#321): the spend counters, `{overall: {<hat>: usd, total: usd}, byApproach: {"<n>": {<hat>: usd, total: usd}}}`, in dollars. See §8.6 "What counts as spend". Absent on a run with no finished iteration; a run dir from 0.38 gets it rebuilt at engine start. v0.40 (#325) adds a sibling `providers: {overall: {<provider>: usd}, byApproach: {"<n>": {<provider>: usd}}}`, the same spend per provider (the provider of the iteration's `model`); a 0.39 `spend` has none and gets it rebuilt from the iteration records' `model` |
 | `spendWarned` | array of strings \| absent | v0.39 (#321): the spend caps already warned about (`spend.warning`, §4.5), one string per cap and approach (`<level>[:<approach>]:<hat>:<cap>`), so a resumed run does not warn twice. Absent until a cap first reaches 80 % |
 | `createdAt` | string | UTC ISO-8601, first status write |
 | `startedAt` | string | when the loop entered `running` in the CURRENT episode; each episode rewrites it |
@@ -5657,6 +5657,28 @@ on. The counters live in status.json, so `resume` reads them back unchanged. A r
 dir with iteration records and no `spend` key (0.38) has the counters rebuilt at
 engine start from `iterations/NNNN/meta.json`, with the same function, so they equal
 the sum of those records' costs. A run with no finished iteration writes no key.
+
+**Provider counters (#325, v0.40).** The `spend` key also carries the same spend per
+provider, beside the hat counters:
+`providers: {overall: {<provider>: usd}, byApproach: {"<n>": {<provider>: usd}}}`. At the
+end of every iteration (`RunDir.record_spend`) the amount that goes to the hat and
+`total` counters is added, unchanged, to the counter of the iteration's provider at both
+levels. The provider is `llm._provider_key` of the iteration's `meta.json` `model`: the
+text before the first `/`, and the tier leaf's own provider for a tiered hat, so two
+tier leaves on different providers count under their own. A subscription-billed
+iteration counts at its list-equivalent price under its provider. An iteration whose
+record carries no `model` counts under no provider; its hat counters are unaffected. An
+unpriced iteration is charged at the family rate (`spend_caps.counted_spend`, the dearest
+rate of the model's family, never $0) when its hat or `total` has a cap, and also when
+only its provider has one: that `counted` amount, not $0, is added to the hat counters
+and to both counters of its provider. A run with no cap at all counts it as on 0.39. The
+provider counters live in status.json and `resume` reads them back unchanged. A 0.39 run
+dir has no provider counters, because its `spend` key has none or is absent: they are
+rebuilt at engine start (`RunDir.seed_spend`, and on every read until then) from the
+iteration records' `model`, with the same per-iteration function. The rebuild leaves
+every legacy hat key and value in `overall` and `byApproach` exactly as persisted, so
+only the `providers` map is added, and a hat counter later rises by what the iteration
+cost, as before.
 
 `cost_status()` in `src/ralphd/engine/state.py` collapses a usage dict to
 `None` (fully priced, or nothing billed), `"derived"`, `"partial"` or

@@ -1461,6 +1461,19 @@ new `byApproach` key while `overall` carries on. A 0.38 run dir has no `spend` k
 engine start (`RunDir.seed_spend`) rebuilds it from `iterations/NNNN/meta.json`
 with `state.rebuild_spend`, which uses the same per-iteration function.
 
+v0.40 adds provider counters to the same key: `providers: {overall, byApproach}`, each
+a map of provider to dollars, next to the hat counters. `record_spend` takes the
+iteration's `model` and `state.add_spend` adds the same amount that goes to the hat and
+`total` to the counter of `state.spend_provider(model)` (`llm._provider_key`, the text
+before the first `/`; the tier leaf's provider for a tiered hat) at both levels. A record
+with no `model` counts under no provider. `loop._record_iteration_spend` charges an
+unpriced iteration at the family rate when its hat, `total` or its provider has a cap,
+so a run with only a provider cap adds the `counted` amount, not $0, to the hat and
+provider counters. A `spend` map without `providers` (a 0.39 run dir, or no `spend` key
+at all) has them rebuilt from the records' `model` by `state.with_rebuilt_providers`
+(`read_spend`, `record_spend`, and `seed_spend` which persists them); the legacy hat keys
+and values are never rewritten.
+
 ### Spend caps
 
 `spend_caps` in `job.yaml` (`{overall: {hat: {usd, source}}, per_approach: {...}}`)

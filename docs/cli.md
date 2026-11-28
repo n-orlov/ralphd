@@ -3730,6 +3730,13 @@ at what it would cost at list price. The counters persist across `resume`, and a
 0.38 run directory has them rebuilt from its iteration records when the engine
 opens it.
 
+The same spend is also counted per provider, for the run and for each approach,
+in a `providers` map beside the hat counters: the provider of the iteration's
+model (the text before the first `/`; a tier leaf counts under its own
+provider). An unpriced iteration on a provider with a cap is charged at the
+family rate, as for a hat cap. A 0.39 run directory has its provider counters
+rebuilt from its iteration records' `model`; its hat counters are untouched.
+
 Before every dispatch the engine holds the hat about to run to its own caps and
 `total`'s, at both levels. A spent cap refuses the dispatch: an overall cap, or a
 per-approach cap on the last approach, holds the run `exhausted` with the reason

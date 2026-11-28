@@ -6450,14 +6450,18 @@ class LoopSupervisor:
 
     def _record_iteration_spend(self, approach, phase: str, model, usage,
                                 number: int) -> None:
-        """Count one finished iteration's spend. An iteration on a capped hat
-        (its own cap or `total`'s) that came back unpriced counts at the
+        """Count one finished iteration's spend, under its hat and under the
+        provider of `model`. An iteration on a capped hat (its own cap or
+        `total`'s) or on a provider with a cap that came back unpriced counts at the
         highest rate the pricing chain knows for the model's family -- never
         $0 -- and emits `spend.unpriced`. Anything else counts exactly what
         `state.iteration_spend` says, as before."""
         hat = state.spend_hat(phase)
         amount = None
-        if spend_caps_mod.has_cap(self.cfg.spend_caps, hat):
+        provider = state.spend_provider(model)
+        if (spend_caps_mod.has_cap(self.cfg.spend_caps, hat)
+                or (provider is not None and provider
+                    in spend_caps_mod.provider_caps(self.cfg.spend_caps))):
             counted, unpriced = spend_caps_mod.counted_spend(
                 usage, model, self._pricing)
             if unpriced is not None:
@@ -6465,7 +6469,8 @@ class LoopSupervisor:
                 self.run.emit("spend.unpriced", hat=hat, model=model,
                               rate=unpriced["rate"], counted=counted,
                               number=number)
-        self.run.record_spend(approach, phase, usage, number, amount=amount)
+        self.run.record_spend(approach, phase, usage, number, amount=amount,
+                              model=model)
         self._warn_after_iteration(approach, phase)
 
     def _spend_approach(self) -> int:
