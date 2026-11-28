@@ -373,11 +373,13 @@ def _cap_usd(entry: object) -> float | None:
     return float(usd)
 
 
-def has_cap(caps: object, hat: str) -> bool:
-    """True iff `hat` or `total` carries a cap at either level."""
+def has_cap(caps: object, hat: str, provider: str | None = None) -> bool:
+    """True iff `hat`, `provider` (the provider of the model about to run) or
+    `total` carries a cap at either level."""
     if not isinstance(caps, dict):
         return False
-    return any(isinstance(entries, dict) and (hat in entries or TOTAL in entries)
+    names = (hat, TOTAL) + ((provider,) if provider and is_provider_key(provider) else ())
+    return any(isinstance(entries, dict) and any(n in entries for n in names)
                for entries in caps.values())
 
 
@@ -597,6 +599,10 @@ class SpendWatch:
     warn: Callable[[SpentCap], object] | None = None
     crossed: SpentCap | None = None
     overshoot: float = 0.0
+    # The provider of the model this iteration runs on (v0.40): a cap keyed by
+    # that provider is held against `prior[level][provider]` plus the running
+    # cost, after the hat's own and before `total`'s. None for no provider.
+    provider: str | None = None
 
     def observe(self, running: float) -> SpentCap | None:
         """The first cap `prior + running` reaches, or None. Once a cap is
@@ -609,7 +615,11 @@ class SpendWatch:
                 continue
             counters = self.prior.get(level) if isinstance(self.prior, dict) else None
             counters = counters if isinstance(counters, dict) else {}
-            for name in dict.fromkeys((self.hat, TOTAL)):
+            names = [self.hat]
+            if self.provider and is_provider_key(self.provider):
+                names.append(self.provider)
+            names.append(TOTAL)
+            for name in dict.fromkeys(names):
                 usd = _cap_usd(entries.get(name))
                 if usd is None:
                     continue

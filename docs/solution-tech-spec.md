@@ -1513,7 +1513,10 @@ reflected on within its own counters). An operator abort keeps its veto. The int
 running: the runner (`pi`, `claude-code`, `codex`) holds a live iteration on a
 capped hat to its caps after each assistant message, and the first message whose
 running cost reaches a cap ends it through the iteration-timeout kill path, with
-its reply discarded and its files kept. An iteration that comes back unpriced on
+its reply discarded and its files kept. A cap on the provider of the iteration's
+model ref counts among them (the provider interrupt): the engine builds the
+watch for it even when the hat and `total` carry no cap, `spend.interrupted`
+names the provider, and the provider's B.2 outcome then applies. An iteration that comes back unpriced on
 a capped hat counts at the highest rate the pricing chain knows for the model's
 family, never $0. At 80 % of a cap the engine warns once per cap.
 

@@ -3800,7 +3800,7 @@ class LoopSupervisor:
                 extension_kw["extensions"] = exts
             # v0.39 (#321, C): a hat that carries a cap (its own or `total`'s)
             # is held to it while it runs; any other call is unchanged.
-            if watch := self._spend_watch_for(phase):
+            if watch := self._spend_watch_for(phase, model=model):
                 extension_kw["spend_watch"] = watch
             runner = self._runner_for(bundle.harness)
             result = await runner.run(
@@ -6530,21 +6530,33 @@ class LoopSupervisor:
         self._emit_spend_exhausted(spent, action, phase=phase)
         raise _SpendCapSpent(spent, action, phase)
 
-    def _spend_watch_for(self, phase: str):
-        """The `SpendWatch` for an iteration of `phase`'s hat: the caps it is
-        subject to, the counters before it (overall, and the current
-        approach's), and the run's event writer. None for a hat with no cap,
-        so a run with no caps passes nothing to the runner."""
+    def _spend_watch_for(self, phase: str, model: str | None = None):
+        """The `SpendWatch` for an iteration of `phase`'s hat running `model`:
+        the caps it is subject to (the hat's, its model's provider's and the
+        total's), the counters before it (overall, and the current approach's;
+        the provider's from `spend.providers`), and the run's event writer.
+        None when none of those carries a cap, so a run with no caps passes
+        nothing to the runner."""
         hat = state.spend_hat(phase)
-        if not spend_caps_mod.has_cap(self.cfg.spend_caps, hat):
+        provider = state.spend_provider(model)
+        if not spend_caps_mod.has_cap(self.cfg.spend_caps, hat, provider):
             return None
         doc = self.run.read_spend()
         by_approach = doc.get("byApproach") if isinstance(doc.get("byApproach"), dict) else {}
         bucket = by_approach.get(str(self._spend_approach()))
+        overall = dict(doc.get("overall") or {})
+        per_approach = dict(bucket) if isinstance(bucket, dict) else {}
+        if provider is not None:
+            provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+            p_all = provs.get("overall") if isinstance(provs.get("overall"), dict) else {}
+            p_by = provs.get("byApproach") if isinstance(provs.get("byApproach"), dict) else {}
+            p_bucket = p_by.get(str(self._spend_approach()))
+            overall[provider] = p_all.get(provider) or 0
+            per_approach[provider] = ((p_bucket or {}).get(provider) or 0
+                                      if isinstance(p_bucket, dict) else 0)
         return spend_caps_mod.SpendWatch(
-            caps=self.cfg.spend_caps, hat=hat,
-            prior={"overall": doc.get("overall") or {},
-                   "per_approach": bucket if isinstance(bucket, dict) else {}},
+            caps=self.cfg.spend_caps, hat=hat, provider=provider,
+            prior={"overall": overall, "per_approach": per_approach},
             emit=self.run.emit,
             warn=lambda cap, a=self._spend_approach(): self._spend_warn(cap, a))
 
@@ -9570,7 +9582,7 @@ class LoopSupervisor:
         harness = self.cfg.harness_for(model_hat)
         runner = self._runner_for(harness)
         kw = {}
-        if watch := self._spend_watch_for(spend_phase):
+        if watch := self._spend_watch_for(spend_phase, model=model):
             kw["spend_watch"] = watch
         result = await runner.run(
             prompt, transcript, model=model,
