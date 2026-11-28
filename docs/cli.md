@@ -443,8 +443,8 @@ unrecognised `--sort` key is a usage error (exit `2`, below).
 
 A run that spent a budget is `exhausted`, and the state column names it:
 `exhausted (iterations)`, `exhausted (time)`, `exhausted (approaches)` or, for a
-spent spend cap, `exhausted (spend:<hat>)` (also `spend:total`,
-`spend:<hat>:approach`) (the
+spent spend cap, `exhausted (spend:<hat>)` (also `spend:<provider>`, `spend:total`,
+`spend:<hat>:approach` and `spend:<provider>:approach`) (the
 `--json` rows carry `exhaustedBudget` beside the rendered `stateDisplay`).
 `ralphctl status` prints the same text on its `state:` line, and the hub run
 list and run page show it too. `ralphctl resume` leaves the hold only with a
@@ -3447,7 +3447,7 @@ continues the job instead of re-planning; `resume` just has to reproduce
 G).** When a run spends its iteration budget, its job deadline or its approach
 budget it holds in the non-terminal `exhausted` state (`verdict: null`,
 `exhaustedBudget` = `iterations`, `time` or `approaches`; a spent spend cap holds
-with `spend:<hat>`, `spend:total` or `spend:<hat>:approach` instead, v0.39 #321,
+with `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach` instead, v0.39 #321,
 and `resume` refuses that hold, naming each cap still spent with its spend,
 until `ralphctl budget <run> --spend` or `--spend-approach` lifts it). `resume` refuses it
 without a top-up of that budget, exits `2` and prints the budget and the exact
@@ -3772,7 +3772,8 @@ rebuilt from its iteration records' `model`; its hat counters are untouched.
 Before every dispatch the engine holds the hat about to run to its own caps and
 `total`'s, at both levels. A spent cap refuses the dispatch: an overall cap, or a
 per-approach cap on the last approach, holds the run `exhausted` with the reason
-`spend:<hat>` (`spend:total`, or `spend:<hat>:approach`), and a per-approach cap
+`spend:<hat>` (`spend:<provider>`, `spend:total`, `spend:<hat>:approach` or
+`spend:<provider>:approach`), and a per-approach cap
 on any other approach archives that approach and replans, whichever hat was
 about to run (a `steer` pass and the peer plan review included). "Every dispatch"
 includes each internal retry of an iteration (infra fault, rate-limit wait,

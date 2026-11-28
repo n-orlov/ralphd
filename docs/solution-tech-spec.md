@@ -263,7 +263,7 @@ freezes the run in this non-terminal, resume-eligible state with `verdict: null`
 and `exhaustedBudget` set to `iterations`, `time` or `approaches`, instead of
 ending it `failed`. A spent spend cap (v0.39, #321) holds the run the same way,
 before the capped hat is dispatched, with `exhaustedBudget` set to
-`spend:<hat>`, `spend:total` or `spend:<hat>:approach`; `resume` refuses that
+`spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`; `resume` refuses that
 hold naming each cap still spent with its spend, until `ralphctl budget <run> --spend` or
 `--spend-approach` lifts it above its spend. A hold skips the `on_complete` command. `ralphctl resume`
 refuses it without a top-up of the named budget and then continues the run from
@@ -296,7 +296,7 @@ non-terminal states, each with one owner:
 |---|---|---|
 | `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause` |
 | `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout |
-| `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:total` or `spend:<hat>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
+| `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
 No other engine path parks a run, and every stop is written to `status.json`
@@ -1486,6 +1486,21 @@ pricing chain is refused at `start` and at `budget`; the engine reads caps from
 `job.yaml` only, and a run with no caps has no `spend_caps` key, no `spend.*`
 event and no status line.
 
+A key is a hat name, `total` or (v0.40, #325) a provider name, the provider half of a
+`provider/model` ref (`aigw-openai`, `amazon-bedrock`), matching
+`^[a-z0-9][a-z0-9._-]*$`; `spend_caps.check_key` is the one validator behind the registry,
+the template, the flags and `budget`, and a key spelled as a hat name is that hat. A key of
+any other shape is refused with the valid hat names, `total` and the provider shape.
+Provider caps resolve per key and per level through the same layers as hat caps and are
+recorded in `job.yaml` with their source. The lineup is every hat's plain model and every
+tier leaf of the resolved job (`spend_caps.lineup_hats`). A provider cap given by a flag, at
+`start` or at `budget`, that no lineup model runs on is refused (exit `2`, `422`) listing the
+providers in use; the same cap from the registry or a template is accepted, recorded and
+inert (no iteration is charged to it, so it never ends or pauses a run; the status line and
+the `spendCaps` entry mark it unused). A provider cap whose lineup models include one with
+no rate in the pricing chain is refused at `start` and at `budget`, naming each hat and
+model, as a hat cap is.
+
 Enforcement runs at two boundaries over the counters above. The dispatch check
 (`LoopSupervisor._enforce_spend_caps`) holds the hat about to run to its own caps
 and `total`'s at both levels, and (v0.40, #325) to the caps of the provider of the
@@ -1499,7 +1514,8 @@ earlier spend stays with the old. A spent overall provider cap holds the run
 `spend:<provider>:approach`; a per-approach one on any other approach replans, with the
 next approach's provider counter at zero. A spent overall cap, or a per-approach cap on the
 last approach, holds the run `exhausted` with `exhaustedBudget` `spend:<hat>`,
-`spend:total` or `spend:<hat>:approach`; a per-approach cap on any other approach
+`spend:<provider>`, `spend:total`, `spend:<hat>:approach` or
+`spend:<provider>:approach`; a per-approach cap on any other approach
 archives the approach and replans, from whichever step was about to dispatch
 (`steer`, the peer plan review and `verify` take an engine-only
 `stagnation_exhausted` edge, `transitions.ENGINE_EDGES`, that no hat or router is
