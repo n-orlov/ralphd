@@ -2435,8 +2435,21 @@ def _spend_cap_lines(before: dict, after: dict) -> list[str]:
                 continue
             was = f"${a:g}" if a is not None else "none"
             now = f"${b:g}" if b is not None else "none"
+            if spend_caps_mod.is_provider_key(hat):
+                # v0.40 (#325 D): a provider cap says so, and names the layer
+                # each side came from, so an override of a registry or
+                # template entry is visible. A hat's line is 0.39's.
+                was += _cap_source_suffix(old.get(hat))
+                now += _cap_source_suffix(new.get(hat))
+                lines.append(f"{label} {hat} (provider): {was} -> {now}")
+                continue
             lines.append(f"{label} {hat}: {was} -> {now}")
     return lines
+
+
+def _cap_source_suffix(entry) -> str:
+    source = entry.get("source") if isinstance(entry, dict) else None
+    return f" ({source})" if source else ""
 
 
 def cmd_start(args):
@@ -3470,8 +3483,10 @@ def _exhausted_resume_refusal(run_id: str, status: dict, args) -> str | None:
         for cap in still:
             flag = "--spend-approach" if cap.level == "per_approach" else "--spend"
             where = "per approach" if cap.level == "per_approach" else "overall"
+            name = (f"the {cap.hat} provider"
+                    if spend_caps_mod.is_provider_key(cap.hat) else cap.hat)
             lines.append(
-                f"{where} cap on {cap.hat}: ${cap.spend:.2f} spent of "
+                f"{where} cap on {name}: ${cap.spend:.2f} spent of "
                 f"${cap.cap:.2f} (source {cap.source}); "
                 f"ralphctl budget {run_id} {flag} {cap.hat}=+USD")
         return (f"exhausted: {budget} \u2014 {len(still)} spend cap(s) still "
@@ -10106,9 +10121,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "job.yaml so a resume keeps it")
     s.add_argument("--spend", action="append", metavar="HAT=+USD|USD|none",
                    default=None,
-                   help="the overall spend cap of a hat (or `total`): "
+                   help="the overall spend cap of a hat, `total` or a "
+                        "provider (e.g. `aigw-openai`, v0.40): "
                         "`HAT=+5` tops it up, `HAT=20` sets it, `HAT=0` or "
-                        "`HAT=none` removes it (#321). Repeatable. Applies at "
+                        "`HAT=none` removes it (#321). Repeatable. A provider "
+                        "no lineup model is on is refused. Applies at "
                         "the next boundary and is written to the run's "
                         "job.yaml with source `budget`, so a resume keeps it; "
                         "also the way to resume a run `exhausted` by spend")

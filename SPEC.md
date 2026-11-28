@@ -6729,8 +6729,12 @@ remove (`0` or `none`) the overall and the per-approach spend cap of a hat, of
 top-up overrides an entry from the registry, a template or a `start` flag and
 records source `budget`, `0` or `none` removes the entry from that level
 entirely, and a provider no lineup model is on is refused (exit `2`, `422`
-live) listing the providers in use, as is one with an unpriceable model on it
-(each hat and model named): `PATCH /config/budget` carries `spendCaps` (`{"overall": ["review=+5"],
+live) listing the providers in use, each with the hats whose models run on it,
+as is one with an unpriceable model on it (the provider, each hat and model
+named). Each changed cap prints one line; a provider cap's line reads
+`spend cap <provider> (provider): $<old> (<source>) -> $<new> (budget)` (`none`
+for a side with no entry), naming the layer it overrides, while a hat's line is
+0.39's `spend cap <hat>: $<old> -> $<new>`: `PATCH /config/budget` carries `spendCaps` (`{"overall": ["review=+5"],
 "per_approach": [...]}`), the engine rebinds its caps at the next boundary (a
 running iteration keeps the caps it was dispatched with) and the CLI writes the
 result to the run's job.yaml `spend_caps` with source `budget`, so a `resume`
@@ -6740,7 +6744,8 @@ with nothing changed, and a cap set or topped up on a hat with no price in the
 pricing chain is refused as `start` refuses it (exit `2`, §6.2). A run
 `exhausted` by spend, a provider cap (`spend:<provider>`) included, is resumed by
 a plain `resume` once the top-up lifts every spent cap above its spend; until then
-`resume` exits `2` naming each cap still spent with its spend (§4.5).
+`resume` exits `2` naming each cap still spent with its spend (§4.5), a provider
+cap as `the <provider> provider`.
 
 `abort` terminates the job, honouring the run's on-complete mode. `stop` shuts
 down an idle *finished* container — `/shutdown`, then `docker rm -f`, then

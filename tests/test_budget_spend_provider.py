@@ -32,6 +32,12 @@ PRICING = f"pricing:\n  models:\n    \"{AIGW}/*\": {{input: 1.0, output: 2.0}}\n
 LEVELS = [("overall", "--spend", "--spend-cap"),
           ("per_approach", "--spend-approach", "--spend-cap-approach")]
 OTHER = {"overall": "per_approach", "per_approach": "overall"}
+LABEL = {"overall": "spend cap", "per_approach": "spend cap per approach"}
+
+
+def _line(level: str, was: str, now: str) -> str:
+    """The report line `budget` prints for a change to `AIGW`'s cap."""
+    return f"{LABEL[level]} {AIGW} (provider): {was} -> {now}"
 
 
 @pytest.fixture
@@ -99,6 +105,9 @@ def test_a_provider_entry_from_any_origin_is_set_or_topped_up_with_source_budget
     assert res.returncode == 0, res.stderr
     assert _job(ctl, "bp-set")["spend_caps"] == {
         level: {AIGW: _entry(expected, "budget")}}
+    # the override names the layer it replaced
+    assert res.stdout.strip() == _line(level, f"$4 ({origin})",
+                                       f"${expected:g} (budget)")
 
 
 @pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
@@ -106,9 +115,11 @@ def test_a_provider_with_no_cap_is_set_but_not_topped_up(ctl, level, flag, cap_f
     _start(ctl, "bp-new", cap_flag, "review=2")
     res = ctl.run("budget", "bp-new", flag, f"{AIGW}=+3")
     assert res.returncode == 2 and AIGW in res.stderr
-    assert ctl.run("budget", "bp-new", flag, f"{AIGW}=6").returncode == 0
+    res = ctl.run("budget", "bp-new", flag, f"{AIGW}=6")
+    assert res.returncode == 0, res.stderr
     assert _job(ctl, "bp-new")["spend_caps"][level] == {
         "review": _entry(2.0, "flag"), AIGW: _entry(6.0, "budget")}
+    assert res.stdout.strip() == _line(level, "none", "$6 (budget)")
 
 
 # -- (2) =0 and =none remove the entry from the selected level only --------------
@@ -128,12 +139,15 @@ def test_zero_and_none_remove_the_provider_entry_from_the_selected_level_only(
     assert caps[OTHER[level]] == {AIGW: _entry(9.0, "flag")}
     assert not any(e.get("source") == "budget" and k == AIGW
                    for entries in caps.values() for k, e in entries.items())
+    assert res.stdout.strip() == _line(level, "$4 (flag)", "none")
 
 
 def test_a_provider_removed_from_the_registry_origin_leaves_no_entry(ctl):
     _start_with_provider_cap(ctl, "bp-rm-reg", "registry", "overall", "--spend-cap")
-    assert ctl.run("budget", "bp-rm-reg", "--spend", f"{AIGW}=none").returncode == 0
+    res = ctl.run("budget", "bp-rm-reg", "--spend", f"{AIGW}=none")
+    assert res.returncode == 0, res.stderr
     assert "spend_caps" not in _job(ctl, "bp-rm-reg")
+    assert res.stdout.strip() == _line("overall", "$4 (registry)", "none")
 
 
 # -- (3) refusals: unused provider, unpriceable provider ------------------------
@@ -147,7 +161,9 @@ def test_a_provider_no_lineup_model_has_is_refused_listing_the_providers_in_use(
     before = path.read_text()
     res = ctl.run("budget", "bp-unused", flag, f"{BEDROCK}={word}")
     assert res.returncode == 2, res.stderr
-    assert BEDROCK in res.stderr and f"providers in use: {AIGW}" in res.stderr
+    assert BEDROCK in res.stderr
+    # each provider in use is listed with the hats whose models run on it
+    assert f"providers in use: {AIGW} (planning, worker, " in res.stderr
     assert path.read_text() == before
 
 
@@ -163,15 +179,12 @@ def test_an_unpriceable_provider_is_refused_naming_each_hat_and_model(
     assert "review" in res.stderr and "anthropic/model-r" in res.stderr
     assert "verify" in res.stderr and "anthropic/model-v" in res.stderr
     assert "worker" not in res.stderr          # aigw-openai is priced
+    assert ("a spend cap on the 'anthropic' provider needs every model on it "
+            "priceable") in res.stderr
     assert path.read_text() == before
 
 
 # -- (4) live at the next boundary, and surviving resume ------------------------
-
-_SUP = dict(run_id="bp-live", status={"state": "running", "approach": 1},
-            iterations=40, max_approaches=3, vigilant=False, on_complete="exit",
-            infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-            infra_outage_budget_s=1000.0)
 
 
 def _patch(sup, body: dict) -> httpx.Response:
@@ -183,23 +196,46 @@ def _patch(sup, body: dict) -> httpx.Response:
     return asyncio.run(go())
 
 
-@pytest.mark.parametrize("level", ["overall", "per_approach"])
-@pytest.mark.parametrize("body,still_spent", [
-    ([f"{AIGW}=+4"], False),
-    ([f"{AIGW}=9"], False),
-    ([f"{AIGW}=none"], False),
-    ([f"{AIGW}=0"], False),
-    ([f"{AIGW}=+0.1"], True),      # lifted to $1.10, not past the $1.20 spent
+def _live(monkeypatch, sup) -> None:
+    """Route the CLI's `api()` to `sup`'s real `PATCH /config/budget` and
+    report its container running, so `ralphctl budget` takes the live path."""
+    from ralphd.cli import main as cli_main
+
+    def api(run_id, method, path, body=None, **_kw):
+        assert (method, path) == ("PATCH", "/config/budget")
+        resp = _patch(sup, body)
+        if resp.status_code != 200:
+            cli_main.die(1, resp.text)
+        return resp.json()
+    monkeypatch.setattr(cli_main, "api", api)
+    monkeypatch.setattr(cli_main, "_container_running", lambda _name: True)
+
+
+@pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
+@pytest.mark.parametrize("spec,now,still_spent", [
+    (f"{AIGW}=+4", "$5 (budget)", False),
+    (f"{AIGW}=9", "$9 (budget)", False),
+    (f"{AIGW}=none", "none", False),
+    (f"{AIGW}=0", "none", False),
+    (f"{AIGW}=+0.1", "$1.1 (budget)", True),   # $1.10, not past the $1.20 spent
 ])
 def test_a_live_provider_change_applies_at_the_next_dispatch_boundary(
-        tmp_path, level, body, still_spent):
-    sup = enf._direct(tmp_path, [0.6, 0.6, 0.6, 0.6],
+        ctl, monkeypatch, level, flag, cap_flag, spec, now, still_spent):
+    """`ralphctl budget` on a live run: the engine's answer is reported as a
+    provider cap, written to job.yaml, and decides the next dispatch."""
+    _start(ctl, "bp-live", cap_flag, f"{AIGW}=1")
+    sup = enf._direct(ctl.tmp, [0.6, 0.6, 0.6, 0.6],
                       spend_caps=enf._caps(**{level: {AIGW: 1.0}}))
     assert enf._refused(sup) is None
     assert enf._refused(sup) is None
     assert enf._refused(sup) is not None        # $1.20 of $1.00: spent
-    resp = _patch(sup, {"spendCaps": {level: body}})
-    assert resp.status_code == 200, resp.text
+    _live(monkeypatch, sup)
+    res = ctl.run("budget", "bp-live", flag, spec)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == _line(level, "$1 (flag)", now)
+    recorded = (_job(ctl, "bp-live").get("spend_caps") or {}).get(level) or {}
+    assert recorded == sup.cfg.spend_caps.get(level, {})
+    assert (AIGW in recorded) is (now != "none")
     dispatched = len(sup.runner.models)
     spent = enf._refused(sup)
     assert (spent is not None) is still_spent
@@ -212,14 +248,17 @@ def test_the_engine_refuses_a_live_provider_no_lineup_model_has(tmp_path, word):
     sup = enf._direct(tmp_path, [], spend_caps=caps)
     resp = _patch(sup, {"spendCaps": {"overall": [f"{BEDROCK}={word}"]}})
     assert resp.status_code == 422, resp.text
-    assert f"providers in use: {AIGW}" in resp.text
+    # the engine's own lineup, each provider with the hats on it
+    assert f"{AIGW} (worker" in resp.text and "anthropic (planning" in resp.text
     assert sup.cfg.spend_caps == caps
 
 
 @pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
 def test_a_provider_change_is_still_in_force_after_resume(ctl, level, flag, cap_flag):
     _start(ctl, "bp-persist", cap_flag, f"{AIGW}=1")
-    assert ctl.run("budget", "bp-persist", flag, f"{AIGW}=+4").returncode == 0
+    res = ctl.run("budget", "bp-persist", flag, f"{AIGW}=+4")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == _line(level, "$1 (flag)", "$5 (budget)")
     res = ctl.run("resume", "bp-persist")
     assert res.returncode == 0, res.stderr
     cfg = JobConfig.load(_job_path(ctl, "bp-persist"))
@@ -246,8 +285,8 @@ def test_resume_of_a_provider_exhausted_run_names_each_cap_still_spent(ctl):
     started = len(_docker_runs(ctl))
     res = ctl.run("resume", "bp-resume")
     assert res.returncode == 2, res.stderr
-    assert f"overall cap on {AIGW}: $1.80 spent of $1.50" in res.stderr
-    assert f"per approach cap on {AIGW}: $0.80 spent of $0.75" in res.stderr
+    assert f"overall cap on the {AIGW} provider: $1.80 spent of $1.50" in res.stderr
+    assert f"per approach cap on the {AIGW} provider: $0.80 spent of $0.75" in res.stderr
     assert f"--spend {AIGW}=+USD" in res.stderr
     assert "cap on total" not in res.stderr and "cap on review" not in res.stderr
     assert len(_docker_runs(ctl)) == started, "a refused resume starts no container"
@@ -263,8 +302,8 @@ def test_resume_is_accepted_once_a_top_up_or_removal_lifts_every_provider_cap(ct
     started = len(_docker_runs(ctl))
     res = ctl.run("resume", "bp-resume2")
     assert res.returncode == 2
-    assert f"per approach cap on {AIGW}" in res.stderr
-    assert f"overall cap on {AIGW}" not in res.stderr
+    assert f"per approach cap on the {AIGW} provider" in res.stderr
+    assert f"overall cap on the {AIGW} provider" not in res.stderr
     assert ctl.run("budget", "bp-resume2", "--spend-approach",
                    f"{AIGW}=none").returncode == 0
     res = ctl.run("resume", "bp-resume2")

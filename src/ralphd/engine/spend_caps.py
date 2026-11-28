@@ -281,8 +281,16 @@ def unused_provider_refusal(caps: object, job, *,
         return None
     return (f"spend cap on {', '.join(repr(k) for k in unused)}: no model of "
             f"the lineup is on that provider (providers in use: "
-            f"{', '.join(sorted(in_use)) or 'none'}; hat names: "
-            f"{', '.join(CAP_KEYS)})")
+            f"{providers_in_use(in_use)}; hat names: {', '.join(CAP_KEYS)})")
+
+
+def providers_in_use(in_use: dict[str, list[tuple[str, str]]]) -> str:
+    """`lineup_providers` as one phrase, each provider followed by the hats
+    whose models run on it: `aigw-openai (planning, worker), anthropic
+    (review)`; `none` for an empty lineup."""
+    return ", ".join(
+        f"{provider} ({', '.join(dict.fromkeys(hat for hat, _m in pairs))})"
+        for provider, pairs in sorted(in_use.items())) or "none"
 
 
 def unused_provider_spec_refusal(specs: dict, job) -> str | None:
@@ -333,7 +341,9 @@ def unpriceable_refusal(caps: dict[str, dict], job, pricing) -> str | None:
     elif hats:
         head = "a spend cap needs a priceable hat"
     else:
-        head = "a spend cap on a provider needs every model on it priceable"
+        named = sorted({_provider_key(m) for _h, m in bad if m} & providers)
+        head = (f"a spend cap on the {', '.join(repr(p) for p in named)} "
+                f"provider needs every model on it priceable")
     return head + ":\n  " + "\n  ".join(lines) + (
         "\n  (add the model to `pricing:` in the registry config.yaml, or set "
         "price_strategy, or drop the cap)")

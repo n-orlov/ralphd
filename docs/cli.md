@@ -2626,13 +2626,23 @@ pricing chain is refused the way `start --spend-cap` refuses it (exit `2`, the
 hat, its model and `no price in the pricing chain`, checked against the run's own
 `job.yaml`); removing a cap is never refused. A provider key is refused the same
 way: a provider no model of the run's lineup is on exits `2`, naming it and the
-providers in use, and a provider with an unpriceable model on it exits `2` naming
-each hat and model; nothing is written either way.
+providers in use, each followed by the hats whose models run on it
+(`providers in use: aigw-openai (planning, worker, verify, ...)`), and a provider
+with an unpriceable model on it exits `2` naming the provider, each hat and
+model; nothing is written either way.
+
+Each cap the call changes prints one line. A provider cap's line says
+`(provider)` and names the layer each side came from, so overriding an entry
+from the registry, a template or a `start` flag shows which one it replaced; a
+hat's or `total`'s line is unchanged:
 
 ```console
 $ ralphctl budget my-run --spend review=+5 --spend-approach worker=none
 spend cap review: $20 -> $25
 spend cap per approach worker: $5 -> none
+$ ralphctl budget my-run --spend aigw-openai=+3 --spend-approach aigw-openai=none
+spend cap aigw-openai (provider): $4 (registry) -> $7 (budget)
+spend cap per approach aigw-openai (provider): $2 (flag) -> none
 ```
 
 On a live run the new caps apply at the next boundary, like the other levers
@@ -2658,8 +2668,8 @@ $ ralphctl budget my-run --spend review=+5 && ralphctl resume my-run
 The capped hat is dispatched again by the resumed engine. The per-approach caps
 are compared with the current approach's spend. A run `exhausted` with
 `spend:<provider>` (or `spend:<provider>:approach`) is gated the same way: `resume`
-names each provider cap still spent (`overall cap on aigw-openai: $1.80 spent of
-$1.50 ...; ralphctl budget my-run --spend aigw-openai=+USD`) and accepts once a
+names each provider cap still spent (`overall cap on the aigw-openai provider:
+$1.80 spent of $1.50 ...; ralphctl budget my-run --spend aigw-openai=+USD`) and accepts once a
 top-up or removal lifts every cap, after which that provider's hats are
 dispatched again.
 
