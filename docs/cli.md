@@ -3783,8 +3783,11 @@ spend reason, not as an infra fault. A live iteration on a
 capped hat is also held to its caps while it runs: once its running cost reaches
 a cap the iteration is interrupted (the same kill path as `iteration_timeout`,
 its reply discarded, its files kept) and the dispatch check then finds the cap
-spent. A cap warns at 80 % of itself through `spend.warning` (the `spend.*` events of a
-provider cap carry `kind: provider`; a hat's keep their fields), and `spend.warning`
+spent. A cap warns at 80 % of itself through `spend.warning` (the `spend.warning`,
+`spend.exhausted` and `spend.interrupted` events of a provider cap carry
+`kind: provider` and the provider name in `hat`; `spend.unpriced` keeps the hat
+that ran in `hat` and adds `kind: provider` and `provider` when the model's
+provider carries a cap; a hat's events keep their fields), and `spend.warning`
 and `spend.exhausted` are POSTed to the configured `notifier_url`. A run with no
 caps does none of this and writes no spend event.
 

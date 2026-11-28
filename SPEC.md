@@ -2076,10 +2076,14 @@ is inert: its line ends `(unused, inert cap)` and its entry has `inert: true`.
 overall and then per approach, with provider rows named with their hats
 (`spendCaps` entries `{hat, kind, notional, label, overall, approaches}` in
 `--json`). A run with no caps prints none of it and carries no `spendCaps` key.
-The `spend.warning`, `spend.exhausted`, `spend.interrupted` and `spend.unpriced`
-events of a provider cap carry `kind: provider` (a hat's or `total`'s events
-keep their 0.39 fields); the cap's key is the provider name in `hat`, and the
-configured notifier receives the warning and the exhaustion as it does a hat's.
+The `spend.warning`, `spend.exhausted` and `spend.interrupted` events of a
+provider cap carry `kind: provider` and the cap's key, the provider name, in
+`hat` (a hat's or `total`'s events keep their 0.39 fields), and the configured
+notifier receives the warning and the exhaustion as it does a hat's.
+`spend.unpriced` is an iteration's event, not a cap's: its `hat` stays the hat
+that ran, and when the model's provider carries a cap it adds `kind: provider`
+and the provider name in `provider`, its `counted` being the amount added to
+that provider's overall and per-approach counters.
 
 An iteration that comes back **unpriced** on a capped hat -- tokens billed that
 nothing priced (`state` marks it: `costPriced: false`, an implausible zero quote,

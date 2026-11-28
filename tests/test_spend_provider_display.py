@@ -236,6 +236,8 @@ def test_an_unpriced_iteration_on_a_capped_provider_is_kind_provider_and_counted
               (sup.run.root / "events.jsonl").read_text().splitlines() if x.strip()]
     [event] = [e for e in events if e.get("type") == "spend.unpriced"]
     assert event["kind"] == "provider" and event["provider"] == "anthropic"
+    # an iteration's event: `hat` stays the hat that ran (SPEC §4.5)
+    assert event["hat"] == "worker"
     providers = sup.run.read_status()["spend"]["providers"]
     assert event["counted"] > 0
     assert providers["overall"]["anthropic"] == event["counted"]
