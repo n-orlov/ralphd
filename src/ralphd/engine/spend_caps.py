@@ -847,8 +847,12 @@ def format_status_line(entry: dict, width: int = 0) -> str:
 
 def bar_entries(entries: object) -> list[dict]:
     """One bar per cap for the hub's run detail, from `status_entries`' shape
-    (what `GET /status` serves as `spendCaps`): `{hat, level, label, cap,
-    spend, percent, notional, text}`. `level` is `overall` or `per_approach`;
+    (what `GET /status` serves as `spendCaps`): `{hat, kind, level, label, cap,
+    spend, percent, notional, text}`. `kind` is `hat`, `provider` or `total`
+    (as on the entry) and `hat` is the cap's key; a provider bar's `label` is
+    the entry's `aigw-openai (worker, review)` naming the provider and the
+    hats on it, and it also carries `hats` and `inert`. `level` is `overall`
+    or `per_approach`;
     `percent` is spend over cap clamped to 0..100; `text` is the figure line
     (`$38.10 / $150`, marked notional on a notional hat). No entries give
     `[]`, so a run with no caps draws no bar."""
@@ -867,14 +871,19 @@ def bar_entries(entries: object) -> list[dict]:
             text = f"{format_cell(cell)} {label}"
             if notional:
                 text += f" ({NOTIONAL_NOTE})"
-            bars.append({
-                "hat": entry.get("hat"), "level": level,
-                "label": f"{entry.get('hat')} {label}",
+            kind = entry.get("kind") or KIND_HAT
+            bar = {
+                "hat": entry.get("hat"), "kind": kind, "level": level,
+                "label": f"{entry.get('label') or entry.get('hat')} {label}",
                 "cap": cell["cap"], "spend": cell["spend"],
                 "percent": round(min(100.0, max(
                     0.0, 100.0 * float(cell["spend"]) / float(cell["cap"]))), 1),
                 "notional": notional, "text": text,
-            })
+            }
+            if kind == KIND_PROVIDER:
+                bar["hats"] = list(entry.get("hats") or [])
+                bar["inert"] = bool(entry.get("inert"))
+            bars.append(bar)
     return bars
 
 

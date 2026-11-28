@@ -7388,12 +7388,19 @@ panel's own name/text fields are cleared on a successful answer.
   the very entries `GET /status` serves (read from the live answer when there is
   one, otherwise derived from `job.yaml` and `status.json`'s `spend` with the
   same `spend_caps.run_entries`), worded server-side by `spend_caps.bar_entries`
-  into `status.spendBars`: `{hat, level, label, cap, spend, percent, notional,
-  text}`, `percent` being spend over cap clamped to 0..100 (the bar turns
+  into `status.spendBars`: `{hat, kind, level, label, cap, spend, percent,
+  notional, text}`, `percent` being spend over cap clamped to 0..100 (the bar turns
   amber from 80% and red when spent). A notional hat's bars say
   `(notional, list-equivalent)`, because its figure is a list price and not a
-  bill. A run with no caps carries neither `spendCaps` nor `spendBars` and draws
-  no bar.
+  bill. A capped provider (v0.40) gets its own bars beside the hat bars, after
+  them and before `total`: `kind: provider` (hat and total bars carry `kind:
+  hat` and `kind: total`), `data-kind="provider"` on the `.spend-bar`, `hat` the
+  provider name and `label` the provider with the hats on it (`aigw-openai
+  (worker, review) overall`); the line reads `provider aigw-openai (worker,
+  review): $21.40 / $100 overall`, and a provider bar also carries `hats` and
+  `inert` (an unused cap says `(unused, inert cap)`). A provider bar is
+  notional when any of its hats is. A run with no caps carries neither
+  `spendCaps` nor `spendBars` and draws no bar.
 - **Task table** — one row per task, each clickable and keyboard-reachable
   (`role="button"`, `tabindex=0`, Enter and Space), opening that task's detail
   in a modal `<dialog>`: `status`, `priority`, `dependsOn` when set,

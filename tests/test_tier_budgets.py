@@ -1144,8 +1144,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # in both tiers -> fast 9770/599, smoke 7989/472.
     # v0.40 task 007: +12 tests / +1 module (tests/test_spend_provider_display.py),
     # in both tiers -> fast 9782/600, smoke 8001/473.
-    "fast": {"tests": 9782, "modules": 600},
-    "smoke": {"tests": 8001, "modules": 473},
+    # v0.40 task 008: +2 tests (tests/test_hub_spend_bars.py), in both tiers
+    # -> fast 9784/600, smoke 8003/473.
+    "fast": {"tests": 9784, "modules": 600},
+    "smoke": {"tests": 8003, "modules": 473},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).
