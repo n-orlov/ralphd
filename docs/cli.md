@@ -595,11 +595,17 @@ level of cap shows only that level, and "this approach" is the current
 approach's counter. A hat whose route bills nothing per token (a subscription,
 or a route declared free) counts its list-equivalent price, so its line ends
 `(notional, list-equivalent)`: the figure is what the tokens would cost at list
-price, never a bill. `total` is marked when any hat is. `--json` carries the
-same figures as `spendCaps`, one `{hat, notional, overall, perApproach, line}`
-entry per capped hat, each level `{cap, spend, source}` or `null` when that
-level has no cap, on the live and on-disk fallback paths alike. A run with no
-caps prints no `spend caps:` block and carries no `spendCaps` key.
+price, never a bill. `total` is marked when any hat is. A capped provider
+(v0.40) gets its own line after the hat lines and before `total`, naming the
+hats whose models run on it: `aigw-openai (worker, verify, review)  $21.40 /
+$100 overall`; it is marked notional when any of its hats is, and a provider cap
+no model of the lineup runs on ends `(unused, inert cap)`. `--json` carries the
+same figures as `spendCaps`, one `{hat, kind, notional, label, overall,
+perApproach, line}` entry per capped key (`hat` is the key; `kind` is `hat`,
+`provider` or `total`, and a provider entry also has `hats` and `inert`), each
+level `{cap, spend, source}` or `null` when that level has no cap, on the live
+and on-disk fallback paths alike. A run with no caps prints no `spend caps:`
+block and carries no `spendCaps` key.
 
 On a plan with `phases`, a `plan:` line names the active plan phase
 (PRD v0.37 F.3, #313): `plan:      phase 2/3 Wiring · gate closed`. The phase is
@@ -1671,12 +1677,13 @@ much of this figure is actually known" meant reading JSON by hand.
   A bucket that recorded nothing renders `(none)` — never `$0.00`, which
   would read like a phase that ran for free.
 - **`spend caps:`** (#321) appears only on a run with spend caps: one row per
-  capped hat (and `total`) and level, columns hat, `overall` or `approach <n>`,
+  capped hat, provider (named with its hats, `aigw-openai (worker, review)`) and
+  `total` and level, columns key, `overall` or `approach <n>`,
   then `spend / cap`, so each cap sits beside its spend for the run so far and
   for every approach that has spent anything. A notional (list-equivalent)
   figure ends `(notional, list-equivalent)`. `--json` carries the same as
-  `spendCaps`, `{hat, notional, overall, approaches: [{approach, cap, spend,
-  source}]}` per hat. A run with no caps has no such group and no key.
+  `spendCaps`, `{hat, kind, notional, label, overall, approaches: [{approach, cap,
+  spend, source}]}` per capped key (`kind` is `hat`, `provider` or `total`). A run with no caps has no such group and no key.
 - **`by payer:`** (#298) groups the same total by whatever payer labels the
   run's profiles declared — never by model prefix, so two gateways' routes or
   a subscription and a gateway on the same `anthropic/` model land in their
@@ -3776,7 +3783,8 @@ spend reason, not as an infra fault. A live iteration on a
 capped hat is also held to its caps while it runs: once its running cost reaches
 a cap the iteration is interrupted (the same kill path as `iteration_timeout`,
 its reply discarded, its files kept) and the dispatch check then finds the cap
-spent. A cap warns at 80 % of itself through `spend.warning`, and `spend.warning`
+spent. A cap warns at 80 % of itself through `spend.warning` (the `spend.*` events of a
+provider cap carry `kind: provider`; a hat's keep their fields), and `spend.warning`
 and `spend.exhausted` are POSTed to the configured `notifier_url`. A run with no
 caps does none of this and writes no spend event.
 

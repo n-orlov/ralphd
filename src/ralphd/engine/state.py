@@ -11159,14 +11159,17 @@ def cost_breakdown_lines(bd: dict) -> list[str]:
 
 
 def spend_cap_cost_lines(entries: Any) -> list[str]:
-    """The `spend caps:` group of `ralphctl cost` (#321): each capped hat's
-    cap beside its spend, overall and then per approach, a notional hat's
-    rows marked. Nothing for a run with no caps."""
+    """The `spend caps:` group of `ralphctl cost` (#321): each capped hat's,
+    provider's (v0.40; named with its hats) and `total`'s cap beside its
+    spend, overall and then per approach, a notional entry's rows marked and
+    an unused provider cap's too. Nothing for a run with no caps."""
     if not isinstance(entries, list) or not entries:
         return []
     rows: list[tuple[str, str, str]] = []
     for e in entries:
         mark = "  (notional, list-equivalent)" if e.get("notional") else ""
+        if e.get("inert"):
+            mark += "  (unused, inert cap)"
         cells = []
         if e.get("overall"):
             cells.append(("overall", e["overall"]))
@@ -11174,7 +11177,8 @@ def spend_cap_cost_lines(entries: Any) -> list[str]:
         for label, c in cells:
             cap = c["cap"]
             cap_s = f"${cap:.0f}" if float(cap).is_integer() else f"${cap:.2f}"
-            rows.append((e["hat"], label, f"${c['spend']:.2f} / {cap_s}{mark}"))
+            rows.append((e.get("label") or e["hat"], label,
+                         f"${c['spend']:.2f} / {cap_s}{mark}"))
     hat_w = max((len(r[0]) for r in rows), default=0)
     lab_w = max((len(r[1]) for r in rows), default=0)
     return ["spend caps:"] + [f"  {h:<{hat_w}}  {lab:<{lab_w}}  {cell}"

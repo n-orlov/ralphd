@@ -389,6 +389,13 @@ def is_spend_reason(value: object) -> bool:
     return isinstance(value, str) and value.startswith("spend:")
 
 
+def event_kind(key: str) -> dict[str, str]:
+    """The `kind` a `spend.*` event adds for a cap on `key`: `{"kind":
+    "provider"}` for a provider cap, nothing for a hat or `total` (their
+    events keep the 0.39 fields)."""
+    return {"kind": "provider"} if is_provider_key(key) else {}
+
+
 def _cap_usd(entry: object) -> float | None:
     usd = entry.get("usd") if isinstance(entry, dict) else entry
     if isinstance(usd, bool) or not isinstance(usd, (int, float)) or usd <= 0:
@@ -470,27 +477,29 @@ def warning_due(spend: float, usd: float) -> bool:
 
 
 def warnings_reached(caps: object, spend: object, approach: object,
-                     hat: str) -> list[SpentCap]:
-    """Every cap `hat` is held against (its own and `total`'s, at both
-    levels) whose counter has reached 80 % of it, as `SpentCap`s carrying
-    the counter. Dedup is the caller's (`warning_key`)."""
+                     hat: str, provider: str | None = None) -> list[SpentCap]:
+    """Every cap `hat` is held against (its own, the caps of `provider` -- the
+    provider of the model it ran on -- and `total`'s, at both levels) whose
+    counter has reached 80 % of it, as `SpentCap`s carrying the counter. Dedup
+    is the caller's (`warning_key`)."""
     found: list[SpentCap] = []
     if not isinstance(caps, dict) or not caps:
         return found
     doc = spend if isinstance(spend, dict) else {}
-    overall = doc.get("overall") if isinstance(doc.get("overall"), dict) else {}
-    by_approach = (doc.get("byApproach")
-                   if isinstance(doc.get("byApproach"), dict) else {})
-    key = str(approach if isinstance(approach, int)
-              and not isinstance(approach, bool) and approach > 0 else 1)
-    bucket = by_approach.get(key) if isinstance(by_approach.get(key), dict) else {}
-    for lvl, counters in (("overall", overall), ("per_approach", bucket)):
+    overall, bucket = _counters(doc, approach)
+    p_overall, p_bucket = provider_counters(doc, approach)
+    names = [hat]
+    if provider and is_provider_key(provider):
+        names.append(provider)
+    names.append(TOTAL)
+    for lvl, counters, p_counters in (("overall", overall, p_overall),
+                                      ("per_approach", bucket, p_bucket)):
         entries = caps.get(lvl)
         if not isinstance(entries, dict):
             continue
-        for name in dict.fromkeys((hat, TOTAL)):
+        for name in dict.fromkeys(names):
             usd = _cap_usd(entries.get(name))
-            spent = float(counters.get(name) or 0)
+            spent = float((p_counters if name == provider else counters).get(name) or 0)
             if usd is not None and warning_due(spent, usd):
                 entry = entries.get(name)
                 source = entry.get("source") if isinstance(entry, dict) else None
@@ -662,7 +671,8 @@ class SpendWatch:
                                   cap=usd, spend=spend,
                                   overshoot=self.overshoot,
                                   source=self.crossed.source,
-                                  iterationHat=self.hat)
+                                  iterationHat=self.hat,
+                                  **event_kind(name))
                     return self.crossed
         return None
 
@@ -704,6 +714,14 @@ def _counters(spend: object, approach: object) -> tuple[dict, dict]:
     return overall, bucket
 
 
+def provider_counters(spend: object, approach: object) -> tuple[dict, dict]:
+    """The per-provider counters of `spend` (`spend.providers`): the run's
+    overall ones, and those of `approach`'s bucket."""
+    doc = spend if isinstance(spend, dict) else {}
+    provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+    return _counters(provs, approach)
+
+
 def _level_cell(entries: object, name: str, counters: dict) -> dict | None:
     usd = _cap_usd(entries.get(name)) if isinstance(entries, dict) else None
     if usd is None:
@@ -714,10 +732,55 @@ def _level_cell(entries: object, name: str, counters: dict) -> dict | None:
             "source": source or "unknown"}
 
 
+KIND_HAT, KIND_PROVIDER, KIND_TOTAL = "hat", "provider", "total"
+INERT_NOTE = "unused, inert cap"
+
+
+def cap_kind(key: str) -> str:
+    """What a cap key is: `hat`, `provider` or `total`."""
+    if key == TOTAL:
+        return KIND_TOTAL
+    return KIND_PROVIDER if is_provider_key(key) else KIND_HAT
+
+
 def _ordered_keys(caps: dict) -> list[str]:
+    """The capped keys in display order: hats in lineup order, then providers
+    (by name), then `total`."""
     named = {name for level in LEVELS if isinstance(caps.get(level), dict)
              for name in caps[level]}
-    return [k for k in CAP_KEYS if k in named]
+    hats = [k for k in CAP_KEYS if k in named and k != TOTAL]
+    providers = sorted(k for k in named if is_provider_key(k))
+    return hats + providers + ([TOTAL] if TOTAL in named else [])
+
+
+def lineup_hats(job) -> dict[str, list[str]]:
+    """`{provider: [hat, ...]}` for the hats whose models run on each
+    provider (`lineup_providers`), in lineup order."""
+    return {provider: list(dict.fromkeys(hat for hat, _m in pairs))
+            for provider, pairs in lineup_providers(job).items()}
+
+
+def _entry_label(name: str, hats: list[str]) -> str:
+    """`aigw-openai (verify, review)`; `(no hat)` when none runs on it."""
+    return f"{name} ({', '.join(hats) if hats else 'no hat'})"
+
+
+def _cap_entry(name: str, notional, lineup: dict | None) -> dict:
+    """The fields every display entry carries: `hat` (the cap's key, whatever
+    its kind), `kind`, `notional`, `label` and, for a provider, `hats` (the
+    hats whose models run on it) and `inert` (no model of the lineup is on
+    it)."""
+    kind = cap_kind(name)
+    entry: dict = {"hat": name, "kind": kind, "notional": name in notional}
+    if kind == KIND_PROVIDER:
+        hats = list((lineup or {}).get(name) or [])
+        entry["hats"] = hats
+        entry["inert"] = lineup is not None and name not in lineup
+        entry["notional"] = bool(set(hats) & set(notional))
+        entry["label"] = _entry_label(name, hats)
+    else:
+        entry["label"] = name
+    return entry
 
 
 def format_cap_usd(usd: float) -> str:
@@ -730,25 +793,33 @@ def format_cell(cell: dict) -> str:
 
 
 def status_entries(caps: object, spend: object, approach: object,
-                   notional: set[str] | frozenset[str] = frozenset()) -> list[dict]:
-    """One entry per capped hat (and `total`) for `status`, `status --json`
-    and `GET /status`: `{hat, notional, overall, perApproach, line}`, each
-    level `{cap, spend, source}` or null when that level carries no cap;
-    `perApproach` is the current approach's bucket. A run with no caps gives
-    `[]`, so the surfaces print nothing and publish no key."""
+                   notional: set[str] | frozenset[str] = frozenset(),
+                   lineup: dict[str, list[str]] | None = None) -> list[dict]:
+    """One entry per capped hat, capped provider and `total` for `status`,
+    `status --json` and `GET /status`: `{hat, kind, notional, label,
+    overall, perApproach, line}` (`hat` is the cap's key, `kind` is `hat`,
+    `provider` or `total`), each level `{cap, spend, source}` or null when
+    that level carries no cap; `perApproach` is the current approach's
+    bucket. A provider entry also carries `hats` (the hats whose models run
+    on it, from `lineup`, `{provider: [hat, ...]}`) and `inert` (no model of
+    the lineup is on it); it is notional when any of its hats is. Hats come
+    first, then providers, then `total`. A run with no caps gives `[]`, so
+    the surfaces print nothing and publish no key."""
     if not isinstance(caps, dict) or not any(
             isinstance(caps.get(level), dict) and caps[level] for level in LEVELS):
         return []
     overall, bucket = _counters(spend, approach)
+    p_overall, p_bucket = provider_counters(spend, approach)
     entries = []
     for name in _ordered_keys(caps):
-        entries.append({
-            "hat": name,
-            "notional": name in notional,
-            "overall": _level_cell(caps.get("overall"), name, overall),
-            "perApproach": _level_cell(caps.get("per_approach"), name, bucket),
-        })
-    width = max((len(e["hat"]) for e in entries), default=0)
+        prov = cap_kind(name) == KIND_PROVIDER
+        e = _cap_entry(name, notional, lineup)
+        e["overall"] = _level_cell(caps.get("overall"), name,
+                                   p_overall if prov else overall)
+        e["perApproach"] = _level_cell(caps.get("per_approach"), name,
+                                       p_bucket if prov else bucket)
+        entries.append(e)
+    width = max((len(e["label"]) for e in entries), default=0)
     for e in entries:
         e["line"] = format_status_line(e, width)
     return entries
@@ -756,16 +827,21 @@ def status_entries(caps: object, spend: object, approach: object,
 
 def format_status_line(entry: dict, width: int = 0) -> str:
     """`review  $38.10 / $150 overall · $12.40 / $50 this approach`, with a
-    trailing ` (notional, list-equivalent)` on a notional hat. A level with
-    no cap is left out."""
+    trailing ` (notional, list-equivalent)` on a notional entry and
+    ` (unused, inert cap)` on a provider cap no model is on. A provider's
+    name is followed by its hats: `aigw-openai (verify, review)  $21.40 /
+    $100 overall`. A level with no cap is left out."""
     parts = []
     if entry.get("overall"):
         parts.append(f"{format_cell(entry['overall'])} overall")
     if entry.get("perApproach"):
         parts.append(f"{format_cell(entry['perApproach'])} this approach")
-    line = f"{entry['hat']:<{max(width, len(entry['hat']))}}  " + " · ".join(parts)
+    label = entry.get("label") or entry["hat"]
+    line = f"{label:<{max(width, len(label))}}  " + " · ".join(parts)
     if entry.get("notional"):
         line += f"  ({NOTIONAL_NOTE})"
+    if entry.get("inert"):
+        line += f"  ({INERT_NOTE})"
     return line
 
 
@@ -803,12 +879,14 @@ def bar_entries(entries: object) -> list[dict]:
 
 
 def cost_entries(caps: object, spend: object,
-                 notional: set[str] | frozenset[str] = frozenset()) -> list[dict]:
-    """One entry per capped hat for `ralphctl cost`: `{hat, notional,
-    overall, approaches}`, `overall` as in `status_entries` and `approaches`
-    a list of `{approach, cap, spend, source}` for every approach with
-    counters (or the first, when none ran) -- empty when the hat has no
-    per-approach cap. No caps gives `[]`."""
+                 notional: set[str] | frozenset[str] = frozenset(),
+                 lineup: dict[str, list[str]] | None = None) -> list[dict]:
+    """One entry per capped hat, capped provider and `total` for `ralphctl
+    cost`: `{hat, kind, notional, label, overall, approaches}` (plus `hats`
+    and `inert` on a provider, as in `status_entries`), `overall` as in
+    `status_entries` and `approaches` a list of `{approach, cap, spend,
+    source}` for every approach with counters (or the first, when none ran)
+    -- empty when the key has no per-approach cap. No caps gives `[]`."""
     if not isinstance(caps, dict) or not any(
             isinstance(caps.get(level), dict) and caps[level] for level in LEVELS):
         return []
@@ -816,19 +894,25 @@ def cost_entries(caps: object, spend: object,
     overall = doc.get("overall") if isinstance(doc.get("overall"), dict) else {}
     by_approach = (doc.get("byApproach")
                    if isinstance(doc.get("byApproach"), dict) else {})
+    provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+    p_overall = provs.get("overall") if isinstance(provs.get("overall"), dict) else {}
+    p_by = provs.get("byApproach") if isinstance(provs.get("byApproach"), dict) else {}
     numbers = sorted(int(k) for k in by_approach if str(k).isdigit()) or [1]
     out = []
     for name in _ordered_keys(caps):
+        prov = cap_kind(name) == KIND_PROVIDER
         approaches = []
         for n in numbers:
-            bucket = by_approach.get(str(n))
+            bucket = (p_by if prov else by_approach).get(str(n))
             cell = _level_cell(caps.get("per_approach"), name,
                                bucket if isinstance(bucket, dict) else {})
             if cell is not None:
                 approaches.append({"approach": n, **cell})
-        out.append({"hat": name, "notional": name in notional,
-                    "overall": _level_cell(caps.get("overall"), name, overall),
-                    "approaches": approaches})
+        e = _cap_entry(name, notional, lineup)
+        e["overall"] = _level_cell(caps.get("overall"), name,
+                                   p_overall if prov else overall)
+        e["approaches"] = approaches
+        out.append(e)
     return out
 
 
@@ -838,6 +922,8 @@ def run_entries(job, status: object, *, cost: bool = False) -> list[dict]:
     status = status if isinstance(status, dict) else {}
     caps = job.spend_caps
     notional = notional_hats(job)
+    lineup = lineup_hats(job)
     if cost:
-        return cost_entries(caps, status.get("spend"), notional)
-    return status_entries(caps, status.get("spend"), status.get("approach"), notional)
+        return cost_entries(caps, status.get("spend"), notional, lineup)
+    return status_entries(caps, status.get("spend"), status.get("approach"),
+                          notional, lineup)

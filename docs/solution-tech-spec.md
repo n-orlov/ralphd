@@ -1522,7 +1522,9 @@ family, never $0. At 80 % of a cap the engine warns once per cap.
 
 The events are `spend.warning`, `spend.exhausted`, `spend.interrupted` and
 `spend.unpriced`; the first two are also POSTed to `notifier_url`. `GET /status`
-carries `spendCaps` (one entry per capped hat) only when the job has caps, the
+carries `spendCaps` (one entry per capped hat, provider and `total`, each with a
+`kind`: `hat`, `provider` or `total`; the events of a provider cap add `kind:
+provider`) only when the job has caps, the
 same entries `ralphctl status` and `cost` print, and the hub run page draws one
 bar per cap. `ralphctl budget <run> --spend` / `--spend-approach` tops up, sets or
 removes a cap (`PATCH /config/budget`'s `spendCaps`), and `resume` of a

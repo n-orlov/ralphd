@@ -6468,19 +6468,23 @@ class LoopSupervisor:
         hat = state.spend_hat(phase)
         amount = None
         provider = state.spend_provider(model)
-        if (spend_caps_mod.has_cap(self.cfg.spend_caps, hat)
-                or (provider is not None and provider
-                    in spend_caps_mod.provider_caps(self.cfg.spend_caps))):
+        provider_capped = (provider is not None and provider
+                           in spend_caps_mod.provider_caps(self.cfg.spend_caps))
+        if spend_caps_mod.has_cap(self.cfg.spend_caps, hat) or provider_capped:
             counted, unpriced = spend_caps_mod.counted_spend(
                 usage, model, self._pricing)
             if unpriced is not None:
                 amount = counted
+                # v0.40: an iteration on a capped provider says so (`kind`,
+                # `provider`); a hat or `total` cap's event keeps its fields.
+                extra = ({"kind": spend_caps_mod.KIND_PROVIDER,
+                          "provider": provider} if provider_capped else {})
                 self.run.emit("spend.unpriced", hat=hat, model=model,
                               rate=unpriced["rate"], counted=counted,
-                              number=number)
+                              number=number, **extra)
         self.run.record_spend(approach, phase, usage, number, amount=amount,
                               model=model)
-        self._warn_after_iteration(approach, phase)
+        self._warn_after_iteration(approach, phase, provider)
 
     def _spend_approach(self) -> int:
         """The approach whose per-approach counters a dispatch is checked
@@ -6588,7 +6592,8 @@ class LoopSupervisor:
                                 and not isinstance(approach, bool) else 1),
                       cap=cap.cap, spend=cap.spend,
                       threshold=spend_caps_mod.WARN_FRACTION,
-                      source=cap.source)
+                      source=cap.source,
+                      **spend_caps_mod.event_kind(cap.hat))
         scope = "per-approach" if cap.level == "per_approach" else "overall"
         self._notify_spend(
             f"spend warning: {self._spend_cap_label(cap.hat)} has spent "
@@ -6604,21 +6609,24 @@ class LoopSupervisor:
             log.exception("spend notification failed for run %s",
                           self.cfg.run_id)
 
-    def _warn_after_iteration(self, approach, phase: str) -> None:
+    def _warn_after_iteration(self, approach, phase: str,
+                              provider: str | None = None) -> None:
         """The boundary check for `_spend_warn`: after an iteration's spend
-        is counted, every cap its hat is held against that has reached 80 %."""
+        is counted, every cap its hat, its model's `provider` and `total` are
+        held against that has reached 80 %."""
         if not self.cfg.spend_caps:
             return
         for cap in spend_caps_mod.warnings_reached(
                 self.cfg.spend_caps, self.run.read_spend(), approach,
-                state.spend_hat(phase)):
+                state.spend_hat(phase), provider):
             self._spend_warn(cap, approach)
 
     def _emit_spend_exhausted(self, spent, action: str, *, phase: str) -> None:
         self.run.emit("spend.exhausted", hat=spent.hat, level=spent.level,
                       cap=spent.cap, spend=spent.spend, action=action,
                       refusedHat=state.spend_hat(phase),
-                      source=spent.source)
+                      source=spent.source,
+                      **spend_caps_mod.event_kind(spent.hat))
         scope = "per-approach" if spent.level == "per_approach" else "overall"
         self._notify_spend(
             f"spend cap spent: {self._spend_cap_label(spent.hat)} has spent "
