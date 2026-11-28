@@ -2607,14 +2607,15 @@ $ ralphctl budget my-run --input-timeout 0      # never auto-proceed
 ```
 
 `--spend HAT=…` and `--spend-approach HAT=…` change a spend cap (v0.39, #321;
-see "Spend caps"). `HAT` is a hat name or `total`; the value takes three forms,
-at either level:
+see "Spend caps"). `HAT` is a hat name or `total`, or (v0.40, #325) a provider
+name such as `aigw-openai` (`--spend <PROVIDER>=…` caps every hat whose model is
+on that provider); the value takes three forms, at either level:
 
 | value | meaning |
 | --- | --- |
-| `HAT=+USD` | top up: add USD to the cap the run has now (`review=+5`); refused with exit `2` when that hat has no cap at that level |
-| `HAT=USD` | set the cap absolutely (`review=40`) |
-| `HAT=0` or `HAT=none` | remove the cap |
+| `HAT=+USD` | top up: add USD to the cap the run has now (`review=+5`, `aigw-openai=+5`); refused with exit `2` when that hat or provider has no cap at that level |
+| `HAT=USD` | set the cap absolutely (`review=40`); replaces an entry that came from the registry, a template or a `start` flag, whatever its source |
+| `HAT=0` or `HAT=none` | remove the cap: the entry leaves that level of `job.yaml` entirely (the other level's entry is untouched) |
 
 `--spend` is the overall cap, `--spend-approach` the cap on one approach, which
 then applies to the current approach and every later one. Both are repeatable
@@ -2623,7 +2624,10 @@ unknown hat name or a non-positive amount exits `2` with nothing changed, and a
 cap that is set or topped up on a hat whose resolved model has no price in the
 pricing chain is refused the way `start --spend-cap` refuses it (exit `2`, the
 hat, its model and `no price in the pricing chain`, checked against the run's own
-`job.yaml`); removing a cap is never refused.
+`job.yaml`); removing a cap is never refused. A provider key is refused the same
+way: a provider no model of the run's lineup is on exits `2`, naming it and the
+providers in use, and a provider with an unpriceable model on it exits `2` naming
+each hat and model; nothing is written either way.
 
 ```console
 $ ralphctl budget my-run --spend review=+5 --spend-approach worker=none
@@ -2652,7 +2656,12 @@ $ ralphctl budget my-run --spend review=+5 && ralphctl resume my-run
 ```
 
 The capped hat is dispatched again by the resumed engine. The per-approach caps
-are compared with the current approach's spend.
+are compared with the current approach's spend. A run `exhausted` with
+`spend:<provider>` (or `spend:<provider>:approach`) is gated the same way: `resume`
+names each provider cap still spent (`overall cap on aigw-openai: $1.80 spent of
+$1.50 ...; ralphctl budget my-run --spend aigw-openai=+USD`) and accepts once a
+top-up or removal lifts every cap, after which that provider's hats are
+dispatched again.
 
 **Persistence across a resume — one row per knob (#94 (d); task 010, v0.27
 requirement C.3 adds the cure-pass row):**

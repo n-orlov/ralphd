@@ -1527,7 +1527,12 @@ same entries `ralphctl status` and `cost` print, and the hub run page draws one
 bar per cap. `ralphctl budget <run> --spend` / `--spend-approach` tops up, sets or
 removes a cap (`PATCH /config/budget`'s `spendCaps`), and `resume` of a
 spend-`exhausted` run is refused, naming each cap still spent, until every cap is
-above its spend.
+above its spend. The same forms take a provider key (`--spend <PROVIDER>=+USD`):
+a set or top-up replaces an entry from the registry, a template or a `start`
+flag with source `budget`, `0` or `none` removes the entry from that level, and a
+provider no lineup model is on or one with an unpriceable model is refused (exit
+`2`, `422`) before anything is written; a run `exhausted` with
+`spend:<provider>` resumes by the same rule once every provider cap is lifted.
 
 ## 10. Steering, amendments, and petitions
 

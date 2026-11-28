@@ -720,6 +720,9 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                     flag = "--spend" if level == "overall" else "--spend-approach"
                     specs[level] = [spend_caps_mod.parse_budget_spec(flag, i)
                                     for i in items]
+                unused = spend_caps_mod.unused_provider_spec_refusal(specs, cfg)
+                if unused:
+                    raise spend_caps_mod.SpendCapError(unused)
                 new_caps = spend_caps_mod.apply_budget_specs(cfg.spend_caps, specs)
                 touched = {
                     level: {hat: new_caps[level][hat] for hat, kind, _u in items

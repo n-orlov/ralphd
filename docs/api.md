@@ -1653,9 +1653,12 @@ It also accepts `spendCaps` (v0.39, #321; the operator front-end is `ralphctl
 budget <run-id> --spend HAT=+USD|USD|none` and `--spend-approach`):
 `{"spendCaps": {"overall": ["review=+5"], "per_approach": ["total=none"]}}`,
 each level a list of `HAT=+USD` (top up), `HAT=USD` (set) or `HAT=0`/`HAT=none`
-(remove) specs. `422 invalid spendCaps` for an unknown level or hat, a
-non-positive amount or a top-up of a cap the run does not have, changing
-nothing. The response carries `spendCaps` (the caps after the change, each entry
+(remove) specs; `HAT` may also be a provider name (v0.40, #325), e.g.
+`"aigw-openai=+5"`, where a set or top-up overrides an entry from the registry,
+a template or a `start` flag and `=0`/`=none` removes the entry from that level.
+`422 invalid spendCaps` for an unknown level or hat, a provider no lineup model is
+on (the message lists the providers in use), a non-positive amount or a top-up of
+a cap the run does not have, changing nothing. The response carries `spendCaps` (the caps after the change, each entry
 `{usd, source}` with source `budget` for what the request touched) and
 `previousSpendCaps`; the engine applies them at the next dispatch boundary.
 Like `inputTimeoutMin` the engine cannot write the read-only job.yaml:

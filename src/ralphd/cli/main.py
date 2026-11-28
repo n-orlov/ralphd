@@ -2367,6 +2367,20 @@ def _refuse_unpriceable_for_job(job, caps, *, unused_sources=None) -> None:
         die(2, refusal)
 
 
+def _budget_job_config(job: dict) -> JobConfig:
+    """The run's own model tables, as `job.yaml` records them."""
+    try:
+        return JobConfig(
+            model=job.get("model"),
+            model_overrides=dict(job.get("model_overrides") or {}),
+            models=dict(job.get("models") or {}),
+            model_tiers=dict(job.get("model_tiers") or {}),
+            pricing=job.get("pricing") or {},
+            price_strategy=job.get("price_strategy") or DEFAULT_PRICE_STRATEGY)
+    except (TypeError, ValueError) as e:
+        die(2, f"spend caps: the run's model tables do not load: {e}")
+
+
 def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
     """`budget --spend` / `--spend-approach` (#321 D): the parsed specs
     `{level: [(hat, kind, usd)]}`, the caps `job.yaml` records now and the
@@ -2386,6 +2400,14 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
         job_path = config_root(run_id) / "job.yaml"
         job = _read_job_yaml(job_path) if job_path.is_file() else {}
         before = spend_caps_mod.normalize_recorded(job.get("spend_caps"))
+        cfg = None
+        if any(spend_caps_mod.is_provider_key(hat)
+               and kind != spend_caps_mod.BUDGET_REMOVE
+               for items in specs.values() for hat, kind, _u in items):
+            cfg = _budget_job_config(job)
+            unused = spend_caps_mod.unused_provider_spec_refusal(specs, cfg)
+            if unused:
+                die(2, unused)
         after = spend_caps_mod.apply_budget_specs(before, specs)
     except spend_caps_mod.SpendCapError as e:
         die(2, str(e))
@@ -2395,17 +2417,7 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
             if kind != spend_caps_mod.BUDGET_REMOVE and hat in after.get(level, {}):
                 touched.setdefault(level, {})[hat] = after[level][hat]
     if touched:
-        try:
-            cfg = JobConfig(
-                model=job.get("model"),
-                model_overrides=dict(job.get("model_overrides") or {}),
-                models=dict(job.get("models") or {}),
-                model_tiers=dict(job.get("model_tiers") or {}),
-                pricing=job.get("pricing") or {},
-                price_strategy=job.get("price_strategy") or DEFAULT_PRICE_STRATEGY)
-        except (TypeError, ValueError) as e:
-            die(2, f"spend caps: the run's model tables do not load: {e}")
-        _refuse_unpriceable_for_job(cfg, touched)
+        _refuse_unpriceable_for_job(cfg or _budget_job_config(job), touched)
     return specs, before, after
 
 

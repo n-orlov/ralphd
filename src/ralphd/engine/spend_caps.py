@@ -285,6 +285,19 @@ def unused_provider_refusal(caps: object, job, *,
             f"{', '.join(CAP_KEYS)})")
 
 
+def unused_provider_spec_refusal(specs: dict, job) -> str | None:
+    """The refusal for a `budget` spec (`{level: [(key, kind, usd)]}`) that
+    sets or tops up a provider no model of `job`'s lineup is on, listing the
+    providers in use. Made before a top-up is applied, so a provider with no
+    model is refused as such whether or not it already has a cap. Removing
+    a provider's cap is never refused."""
+    named = {level: {key: {"usd": 1.0, "source": "budget"}
+                     for key, kind, _usd in items
+                     if kind != BUDGET_REMOVE and is_provider_key(key)}
+             for level, items in specs.items()}
+    return unused_provider_refusal(named, job)
+
+
 def unpriceable_hats(job, pricing, hats) -> list[tuple[str, str | None]]:
     """`(hat, model)` for each of `hats` whose resolved model has no rate in
     `pricing` (an engine `PricingSource` or None) and is not declared free."""
@@ -488,7 +501,8 @@ def spent_caps(caps: object, spend: object, approach: object) -> list[SpentCap]:
             continue
         for name in entries:
             hit = spent_cap({level: {name: entries[name]}}, spend, approach,
-                            name, level=level)
+                            name, level=level,
+                            provider=name if is_provider_key(name) else None)
             if hit is not None:
                 found.append(hit)
     return found

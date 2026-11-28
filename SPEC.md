@@ -6724,8 +6724,13 @@ sets the input timeout in minutes (`0` = never, §4.5); it is applied live
 job.yaml (`input_timeout_min`) by the CLI, so it persists across a resume.
 `--spend HAT=+USD|USD|none` and `--spend-approach HAT=+USD|USD|none` (v0.39, #321;
 repeatable, combinable with every lever above) top up (`+USD`), set (`USD`) or
-remove (`0` or `none`) the overall and the per-approach spend cap of a hat or
-`total`: `PATCH /config/budget` carries `spendCaps` (`{"overall": ["review=+5"],
+remove (`0` or `none`) the overall and the per-approach spend cap of a hat, of
+`total` or (v0.40, #325) of a provider (`--spend <PROVIDER>=+USD`): a set or
+top-up overrides an entry from the registry, a template or a `start` flag and
+records source `budget`, `0` or `none` removes the entry from that level
+entirely, and a provider no lineup model is on is refused (exit `2`, `422`
+live) listing the providers in use, as is one with an unpriceable model on it
+(each hat and model named): `PATCH /config/budget` carries `spendCaps` (`{"overall": ["review=+5"],
 "per_approach": [...]}`), the engine rebinds its caps at the next boundary (a
 running iteration keeps the caps it was dispatched with) and the CLI writes the
 result to the run's job.yaml `spend_caps` with source `budget`, so a `resume`
@@ -6733,9 +6738,9 @@ keeps it; a run with no live container is changed in job.yaml alone. A top-up of
 a cap the run does not have, a malformed spec or a non-positive amount exits `2`
 with nothing changed, and a cap set or topped up on a hat with no price in the
 pricing chain is refused as `start` refuses it (exit `2`, §6.2). A run
-`exhausted` by spend is resumed by a plain `resume` once the top-up lifts every
-spent cap above its spend; until then `resume` exits `2` naming each cap still
-spent with its spend (§4.5).
+`exhausted` by spend, a provider cap (`spend:<provider>`) included, is resumed by
+a plain `resume` once the top-up lifts every spent cap above its spend; until then
+`resume` exits `2` naming each cap still spent with its spend (§4.5).
 
 `abort` terminates the job, honouring the run's on-complete mode. `stop` shuts
 down an idle *finished* container — `/shutdown`, then `docker rm -f`, then
