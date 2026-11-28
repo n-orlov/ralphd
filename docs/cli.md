@@ -3781,8 +3781,9 @@ provider refusal) and the router and contract re-ask calls. A paid attempt that
 fails is checked again at once, ahead of any infra retry limit or outage budget
 the same attempt reached, so a cap it spent ends or replans the run under its
 spend reason, not as an infra fault. A live iteration on a
-capped hat is also held to its caps while it runs: once its running cost reaches
-a cap the iteration is interrupted (the same kill path as `iteration_timeout`,
+capped hat is also held to its caps while it runs: once its running cost plus a
+capped key's own prior spend (the hat's, the provider's or the run total's)
+reaches that key's cap the iteration is interrupted (the same kill path as `iteration_timeout`,
 its reply discarded, its files kept) and the dispatch check then finds the cap
 spent. A cap warns at 80 % of itself through `spend.warning` (the `spend.warning`,
 `spend.exhausted` and `spend.interrupted` events of a provider cap carry

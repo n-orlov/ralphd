@@ -1528,7 +1528,8 @@ approach archived and the job loop re-entered at `replan` (the new approach is
 reflected on within its own counters). An operator abort keeps its veto. The interrupt covers an iteration already
 running: the runner (`pi`, `claude-code`, `codex`) holds a live iteration on a
 capped hat to its caps after each assistant message, and the first message whose
-running cost reaches a cap ends it through the iteration-timeout kill path, with
+running cost, added to a capped key's own prior spend (the hat's counter, the
+provider's or the run total), reaches that key's cap ends it through the iteration-timeout kill path, with
 its reply discarded and its files kept. A cap on the provider of the iteration's
 model ref counts among them (the provider interrupt): the engine builds the
 watch for it even when the hat and `total` carry no cap, `spend.interrupted`

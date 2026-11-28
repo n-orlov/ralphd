@@ -6543,6 +6543,10 @@ class LoopSupervisor:
         nothing to the runner."""
         hat = state.spend_hat(phase)
         provider = state.spend_provider(model)
+        # A provider spelled as a hat name or `total` is no provider key: its
+        # counter must never stand in for that hat's or the total's own.
+        if not spend_caps_mod.is_provider_key(provider):
+            provider = None
         if not spend_caps_mod.has_cap(self.cfg.spend_caps, hat, provider):
             return None
         doc = self.run.read_spend()

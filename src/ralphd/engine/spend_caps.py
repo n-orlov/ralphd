@@ -424,6 +424,7 @@ def spent_cap(caps: object, spend: object, approach: object,
     `level` restricts the check to one level."""
     if not isinstance(caps, dict) or not caps:
         return None
+    provider = provider if is_provider_key(provider) else None
     doc = spend if isinstance(spend, dict) else {}
     overall = doc.get("overall") if isinstance(doc.get("overall"), dict) else {}
     by_approach = (doc.get("byApproach")
@@ -437,10 +438,7 @@ def spent_cap(caps: object, spend: object, approach: object,
     prov_levels = {
         "overall": provs.get("overall") if isinstance(provs.get("overall"), dict) else {},
         "per_approach": prov_by.get(key) if isinstance(prov_by.get(key), dict) else {}}
-    names = [hat]
-    if provider and is_provider_key(provider):
-        names.append(provider)
-    names.append(TOTAL)
+    names = [hat] + ([provider] if provider else []) + [TOTAL]
     for lvl, counters in (("overall", overall), ("per_approach", bucket)):
         if level is not None and lvl != level:
             continue
@@ -449,7 +447,9 @@ def spent_cap(caps: object, spend: object, approach: object,
             continue
         for name in dict.fromkeys(names):
             usd = _cap_usd(entries.get(name))
-            counter = prov_levels[lvl] if name == provider else counters
+            # A provider key is never a hat name or `total` (`is_provider_key`),
+            # so only the provider's own cap reads the provider counters.
+            counter = prov_levels[lvl] if provider and name == provider else counters
             spent = counter.get(name) or 0
             if usd is not None and spent >= usd:
                 entry = entries.get(name)
@@ -485,13 +485,11 @@ def warnings_reached(caps: object, spend: object, approach: object,
     found: list[SpentCap] = []
     if not isinstance(caps, dict) or not caps:
         return found
+    provider = provider if is_provider_key(provider) else None
     doc = spend if isinstance(spend, dict) else {}
     overall, bucket = _counters(doc, approach)
     p_overall, p_bucket = provider_counters(doc, approach)
-    names = [hat]
-    if provider and is_provider_key(provider):
-        names.append(provider)
-    names.append(TOTAL)
+    names = [hat] + ([provider] if provider else []) + [TOTAL]
     for lvl, counters, p_counters in (("overall", overall, p_overall),
                                       ("per_approach", bucket, p_bucket)):
         entries = caps.get(lvl)
@@ -499,7 +497,8 @@ def warnings_reached(caps: object, spend: object, approach: object,
             continue
         for name in dict.fromkeys(names):
             usd = _cap_usd(entries.get(name))
-            spent = float((p_counters if name == provider else counters).get(name) or 0)
+            spent = float((p_counters if provider and name == provider
+                           else counters).get(name) or 0)
             if usd is not None and warning_due(spent, usd):
                 entry = entries.get(name)
                 source = entry.get("source") if isinstance(entry, dict) else None
@@ -614,8 +613,8 @@ def running_spend(usage: object, model: str | None, pricing: object) -> float:
 class SpendWatch:
     """The caps one live iteration is held against. A runner folds each
     message's cost into the iteration's usage, then calls `observe` with the
-    running cost; when the hat's prior spend plus that cost reaches a cap the
-    watch records the crossing, emits `spend.interrupted` once and the runner
+    running cost; when a capped key's own prior spend (the hat's counter, the
+    provider's, or the run total) plus that cost reaches its cap the watch records the crossing, emits `spend.interrupted` once and the runner
     ends the iteration through its `iteration_timeout_s` kill path.
 
     `caps` is `job.yaml`'s recorded `{level: {hat: {usd, source}}}`; `prior`

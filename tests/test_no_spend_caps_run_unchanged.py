@@ -15,9 +15,14 @@ the hub bars. A fixture plan with no caps therefore
 
 A run with only hat caps (no provider key anywhere) dispatches the same hats in
 the same order as the run with no caps, and every event it emits and every
-status line it shows is the one 0.39 produced: the goldens below were captured
-from 0.39's own engine over the same scripted hats, and the only addition is
-the provider counters in `status.json`'s `spend` (empty without a provider cap).
+status line it shows is the one 0.39 produced. The goldens in
+`tests/data/golden/spend-0.39/runs.json` were captured from 0.39's own engine
+over the same scripted hats: every event payload, the hats dispatched with their
+model refs, `status.json` and `ralphctl status` (text and `--json`) for a run
+with no caps, runs whose hat caps never fire, warn, are spent, and runs whose
+models sit on providers spelled `worker` and `total`. The only additions 0.40
+makes there are the provider counters in `spend` and each `spendCaps` entry's
+`kind` and `label`.
 
 Driven through the real `run_job` with fake hats and a fake clock source;
 nothing sleeps.
@@ -26,21 +31,31 @@ nothing sleeps.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import httpx
 import pytest
-from test_cli_docker import ctl, unix_sock          # noqa: F401
+from test_cli_docker import ctl, unix_sock
 from test_cli_spend_caps import _job_path, _start
 from test_engine_finishing_state import _review_ok, _supervisor
-from test_no_petition_run_unchanged import (EVENT_TYPES_0_37, EXPECTED_ORDER,
-                                            PLAN, _all_events, _bounded, _drive,
-                                            _plan_hat, _worker_hat)
+from test_no_petition_run_unchanged import (
+    EVENT_TYPES_0_37,
+    EXPECTED_ORDER,
+    PLAN,
+    _all_events,
+    _bounded,
+    _drive,
+    _plan_hat,
+    _worker_hat,
+)
 from test_spend_display import _ctl, _dead_run
 
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.spend_caps import run_entries
 from ralphd.engine.state import RunDir
+from tests.conftest import make_supervisor
 
 pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
@@ -262,3 +277,223 @@ def test_hat_cap_status_lines_and_the_spend_counters_are_0_39s(
         "byApproach": {"1": {"planning": 0.05, "worker": 1.2, "review": 0.1,
                              "total": 1.35}},
     }
+
+
+# -- v0.40 K.1: complete payloads against the goldens 0.39's own engine wrote ---------
+#
+# Each scripted run below is driven on this code and normalised the same way
+# its golden was when 0.39 (7ab4eb73) drove it: every event with every field
+# (only `ts`, the `*Path` fields, the engine version and the run's temporary
+# root are masked), the hats dispatched in order with their model refs and
+# spend watches, `status.json`, and `ralphctl status` (text and `--json`) over
+# the finished run. The provider counters (`spend.providers`) are the one
+# addition 0.40 makes to a run without a provider cap, and the only key the
+# comparison drops.
+#
+# `collide` puts every hat on providers spelled as cap keys (`worker`, `total`)
+# with hat caps only: a provider that is not a provider key must never lend its
+# counter to the hat or the total of the same name. 0.39 held the worker to its
+# own prior spend, so its first interrupt comes only on the fourth iteration.
+
+GOLDEN_039 = (Path(__file__).resolve().parent / "data" / "golden" / "spend-0.39"
+              / "runs.json")
+
+COLLIDE = _caps(overall={"worker": 1.0, "total": 20.0},
+                per_approach={"review": 1.0})
+COLLIDE_MODELS = {"planning": "worker/m1", "worker": "worker/m1",
+                  "review": "total/m2"}
+
+
+class _StreamingRunner:
+    """Each script entry is `(step, per_message, messages)`: `step(sup)` builds
+    the result, then its cost streams in `messages` messages through the spend
+    watch the engine passed, cut off like a real runner's once the watch says
+    a cap is reached. The last entry repeats; every dispatch is recorded."""
+
+    def __init__(self, sup, script):
+        self.sup, self.script = sup, script
+        self.calls = 0
+        self.dispatched: list[dict] = []
+
+    def interrupt(self) -> bool:
+        return False
+
+    async def run(self, prompt, transcript, **kw):
+        step, per_message, messages = self.script[
+            min(self.calls, len(self.script) - 1)]
+        self.calls += 1
+        watch = kw.get("spend_watch")
+        self.dispatched.append({
+            "phase": self.sup.run.read_status().get("phase"),
+            "model": kw.get("model"), "watched": watch is not None})
+        result = step(self.sup)
+        cost = 0.0
+        for _ in range(messages):
+            cost = round(cost + per_message, 6)
+            result.usage = {**result.usage, "costUSD": cost}
+            if watch is not None and watch.observe(cost):
+                result.spend_interrupted = True
+                result.timed_out, result.interrupted = True, True
+                result.exit_code, result.final_text = -9, ""
+                break
+        return result
+
+
+def _scripted_run(tmp_path, monkeypatch, caps, models, script):
+    for k in ("RALPHD_HOST_WORKSPACE", "RALPHD_HOST_WORKSPACES",
+              "RALPHD_HOST_RUN_DIR"):
+        monkeypatch.delenv(k, raising=False)
+    root = tmp_path / "run"
+    RunDir(root=root).update_status(state="starting")
+    cfg = {"iterations": 20}
+    if caps:
+        cfg["spend_caps"] = caps
+    if models:
+        cfg["models"] = dict(models)
+    sup = make_supervisor(
+        root, runner_factory=lambda s: _StreamingRunner(s, script),
+        run_id="v08-finishing", max_approaches=1, vigilant=False,
+        on_complete="exit", infra_retry_backoff_s=[0.0],
+        infra_retry_backoff_max_s=0.0, infra_outage_budget_s=1000.0, **cfg)
+    final = _bounded(sup.run_job())
+    return sup, final
+
+
+def _scenario_script(name):
+    order: list[str] = []
+    review = (_review_ok, COSTS["review"], 1)
+    if name.startswith("collide"):
+        # planning on provider `worker` spends $0.80 before any worker runs;
+        # each worker iteration streams $0.25 in two messages
+        return order, [(_plan_hat, 0.8, 1)] + [
+            (_worker_hat(order), 0.125, 2)] * 6 + [review]
+    return order, ([(_plan_hat, COSTS["planning"], 1)]
+                   + [(_worker_hat(order), COSTS["worker"], 1)] * len(PLAN)
+                   + [review])
+
+
+# the worker on a provider spelled `total`: the run total, not that provider's
+# counter, crosses the total cap on the third worker iteration
+COLLIDE_TOTAL = _caps(overall={"worker": 1.0, "total": 1.5})
+COLLIDE_TOTAL_MODELS = {"planning": "worker/m1", "worker": "total/m2",
+                        "review": "total/m2"}
+
+SCENARIOS = {"none": (None, None), "under": (UNDER, None),
+             "warned": (WARNED, None), "spent": (SPENT, None),
+             "collide": (COLLIDE, COLLIDE_MODELS),
+             "collide-total": (COLLIDE_TOTAL, COLLIDE_TOTAL_MODELS)}
+
+
+# wall-clock spans of a run that took about a second
+_SECONDS = {"activeSeconds", "wallSeconds", "durationSeconds",
+            "sinceLastUpdateSeconds"}
+
+
+def _mask(value, root: str, version: str):
+    if isinstance(value, dict):
+        return {k: ("<version>" if k in ("engineVersion", "workspaceVersion")
+                    else "<n>" if k in _SECONDS
+                    else _mask(v, root, version))
+                for k, v in value.items()
+                if k != "ts" and not k.endswith("Path")}
+    if isinstance(value, list):
+        return [_mask(v, root, version) for v in value]
+    if isinstance(value, str):
+        value = value.replace(root, "<root>").replace(version, "<version>")
+        value = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?"
+                       r"( ?Z| ?[+-]\d\d:?\d\d)?", "<time>", value)
+        # the wall-clock spans `status` prints for a run that took a second
+        return re.sub(r"^(duration|wall|active):(\s+)\d+s\b", r"\1:\2<n>s",
+                      value, flags=re.MULTILINE)
+    return value
+
+
+def _without_providers(doc):
+    """`doc` without what 0.40 adds to a run that has no provider cap: the
+    provider counters in `spend`, and each `spendCaps` entry's `kind` and
+    `label` (a hat's `label` is its name, `total`'s is `total`)."""
+    doc = json.loads(json.dumps(doc))
+    spend = doc.get("spend")
+    if isinstance(spend, dict):
+        spend.pop("providers", None)
+    for entry in doc.get("spendCaps") or []:
+        # (0.39's own entries, captured into the golden, carry neither)
+        assert entry.pop("kind", None) in (
+            None, "total" if entry["hat"] == "total" else "hat"), entry
+        assert entry.pop("label", None) in (None, entry["hat"]), entry
+    return doc
+
+
+def capture(name, tmp_path, monkeypatch, capsys) -> dict:
+    """The normalised record of scripted run `name`, as its golden holds it."""
+    from ralphd import __version__
+    caps, models = SCENARIOS[name]
+    order, script = _scenario_script(name)
+    sup, final = _scripted_run(tmp_path / name, monkeypatch, caps, models,
+                               script)
+    root = str(tmp_path)
+    status = sup.run.read_status()
+    registry = _dead_run(tmp_path / name / "dead", caps=caps,
+                         spend=status.get("spend"))
+    (registry / "runs" / "capped" / "status.json").write_text(json.dumps(
+        {**status, "runId": "capped"}))
+    capsys.readouterr()
+    text = _ctl(registry, capsys, "status", "capped")
+    as_json = _ctl(registry, capsys, "--json", "status", "capped")
+    record = {
+        "final": final, "order": order, "dispatched": sup.runner.dispatched,
+        "events": _all_events(sup.run.root), "status": status,
+        "statusText": [text.returncode, text.stdout],
+        "statusJson": [as_json.returncode, json.loads(as_json.stdout)],
+    }
+    record = _mask(record, root, __version__)
+    record["status"] = _without_providers(record["status"])
+    record["statusJson"][1] = _without_providers(record["statusJson"][1])
+    return json.loads(json.dumps(record))
+
+
+@pytest.mark.parametrize("name", list(SCENARIOS))
+def test_every_event_dispatch_and_status_line_is_the_one_0_39_produced(
+        name, tmp_path, monkeypatch, capsys):
+    golden = json.loads(GOLDEN_039.read_text())[name]
+    got = capture(name, tmp_path, monkeypatch, capsys)
+    for key in ("final", "order", "dispatched", "statusText", "statusJson",
+                "status"):
+        assert got[key] == golden[key], key
+    assert len(got["events"]) == len(golden["events"])
+    for n, (event, want) in enumerate(zip(got["events"], golden["events"])):
+        assert event == want, n
+
+
+def test_a_provider_spelled_as_a_hat_never_lends_its_counter_to_that_hat(
+        tmp_path, monkeypatch, capsys):
+    got = capture("collide", tmp_path, monkeypatch, capsys)
+    # $0.80 of planning on provider `worker` before the worker ran: 0.39 held
+    # the worker hat to its own $0.75 + $0.25, on its fourth iteration
+    (interrupted,) = [e for e in got["events"] if e["type"] == "spend.interrupted"]
+    assert (interrupted["hat"], interrupted["spend"], interrupted["overshoot"]) == (
+        "worker", 1.0, 0.0)
+    assert "kind" not in interrupted
+    assert got["order"] == EXPECTED_ORDER
+    assert got["status"]["exhaustedBudget"] == "spend:worker"
+
+
+def test_a_provider_spelled_total_never_lends_its_counter_to_the_run_total(
+        tmp_path, monkeypatch, capsys):
+    got = capture("collide-total", tmp_path, monkeypatch, capsys)
+    (interrupted,) = [e for e in got["events"] if e["type"] == "spend.interrupted"]
+    # $0.80 + three worker iterations of $0.25: the run total reaches $1.55
+    assert (interrupted["hat"], interrupted["spend"]) == ("total", 1.55)
+    assert got["status"]["exhaustedBudget"] == "spend:total"
+
+
+@pytest.mark.parametrize("key", ["worker", "total"])
+def test_the_boundary_and_the_warning_read_a_hat_spelled_provider_as_no_provider(key):
+    from ralphd.engine import spend_caps
+    caps = _caps(overall={key: 1.0})
+    # the hat's (or the total's) own counter is $0.50; the same-named
+    # provider's is $1.20 -- 0.39 had no provider counter and held $0.50
+    spend = {"overall": {"worker": 0.5, "total": 0.5}, "byApproach": {},
+             "providers": {"overall": {key: 1.2}, "byApproach": {}}}
+    assert spend_caps.spent_cap(caps, spend, 1, "worker", provider=key) is None
+    assert spend_caps.warnings_reached(caps, spend, 1, "worker", provider=key) == []
