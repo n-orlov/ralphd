@@ -224,8 +224,10 @@ def test_a_live_provider_change_applies_at_the_next_dispatch_boundary(
     """`ralphctl budget` on a live run: the engine's answer is reported as a
     provider cap, written to job.yaml, and decides the next dispatch."""
     _start(ctl, "bp-live", cap_flag, f"{AIGW}=1")
+    # the engine prices the lineup from the same `pricing:` job.yaml carries
     sup = enf._direct(ctl.tmp, [0.6, 0.6, 0.6, 0.6],
-                      spend_caps=enf._caps(**{level: {AIGW: 1.0}}))
+                      spend_caps=enf._caps(**{level: {AIGW: 1.0}}),
+                      pricing=yaml.safe_load(PRICING)["pricing"])
     assert enf._refused(sup) is None
     assert enf._refused(sup) is None
     assert enf._refused(sup) is not None        # $1.20 of $1.00: spent
@@ -250,6 +252,26 @@ def test_the_engine_refuses_a_live_provider_no_lineup_model_has(tmp_path, word):
     assert resp.status_code == 422, resp.text
     # the engine's own lineup, each provider with the hats on it
     assert f"{AIGW} (worker" in resp.text and "anthropic (planning" in resp.text
+    assert sup.cfg.spend_caps == caps
+
+
+@pytest.mark.parametrize("level", ["overall", "per_approach"])
+@pytest.mark.parametrize("word", ["5", "+2"])
+def test_the_engine_refuses_a_live_unpriceable_provider_naming_each_hat_and_model(
+        tmp_path, level, word):
+    """PATCH /config/budget refuses a provider cap set or topped up on a
+    provider a lineup model of which has no price (422), as `start` and
+    `ralphctl budget` refuse it, and the live caps are left as they were."""
+    models = {**enf._MODELS, "review": "anthropic/model-r",
+              "verify": "anthropic/model-v"}
+    caps = enf._caps(**{level: {"anthropic": 3.0}})
+    sup = enf._direct(tmp_path, [], spend_caps=caps, models=models)
+    resp = _patch(sup, {"spendCaps": {level: [f"anthropic={word}"]}})
+    assert resp.status_code == 422, resp.text
+    assert "review" in resp.text and "anthropic/model-r" in resp.text
+    assert "verify" in resp.text and "anthropic/model-v" in resp.text
+    assert ("a spend cap on the 'anthropic' provider needs every model on it "
+            "priceable") in resp.text
     assert sup.cfg.spend_caps == caps
 
 

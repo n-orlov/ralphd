@@ -31,6 +31,7 @@ from .creds import (
 from . import spend_caps as spend_caps_mod
 from .llm import apply_llm, current_env
 from .loop import LoopSupervisor
+from .pricing import resolve_pricing
 from .redact import refresh_redaction_map, scrub_text
 from .skills import (
     InvalidSkillTar,
@@ -732,6 +733,20 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                 unused = spend_caps_mod.unused_provider_refusal(touched, cfg)
                 if unused:
                     raise spend_caps_mod.SpendCapError(unused)
+                # A provider cap set or topped up here is refused when a
+                # lineup model on that provider has no price, as `start` and
+                # `ralphctl budget` refuse it. Hat and `total` entries keep
+                # 0.39's API behaviour: only provider entries are checked.
+                provider_touched = {
+                    level: {k: v for k, v in entries.items()
+                            if spend_caps_mod.is_provider_key(k)}
+                    for level, entries in touched.items()}
+                if any(provider_touched.values()):
+                    unpriced = spend_caps_mod.unpriceable_refusal(
+                        provider_touched, cfg,
+                        resolve_pricing(cfg.pricing, cfg.price_strategy))
+                    if unpriced:
+                        raise spend_caps_mod.SpendCapError(unpriced)
             except spend_caps_mod.SpendCapError as exc:
                 raise problem(422, "invalid spendCaps", str(exc)) from exc
             previous = cfg.spend_caps
