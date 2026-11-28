@@ -721,6 +721,14 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                     specs[level] = [spend_caps_mod.parse_budget_spec(flag, i)
                                     for i in items]
                 new_caps = spend_caps_mod.apply_budget_specs(cfg.spend_caps, specs)
+                touched = {
+                    level: {hat: new_caps[level][hat] for hat, kind, _u in items
+                            if kind != spend_caps_mod.BUDGET_REMOVE
+                            and hat in new_caps.get(level, {})}
+                    for level, items in specs.items()}
+                unused = spend_caps_mod.unused_provider_refusal(touched, cfg)
+                if unused:
+                    raise spend_caps_mod.SpendCapError(unused)
             except spend_caps_mod.SpendCapError as exc:
                 raise problem(422, "invalid spendCaps", str(exc)) from exc
             previous = cfg.spend_caps

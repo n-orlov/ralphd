@@ -17,12 +17,13 @@ recorded form, and nowhere else.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import state
 from .config import HARNESS_FORCED_BASIS, MODEL_HATS, ZERO_PRICED_BASES
-from .llm import _tier_leaf_ref
+from .llm import _provider_key, _tier_leaf_ref
 from .pricing import RATE_KEYS
 
 TOTAL = "total"
@@ -30,6 +31,9 @@ CAP_KEYS: tuple[str, ...] = (*MODEL_HATS, TOTAL)
 LEVELS: tuple[str, ...] = ("overall", "per_approach")
 SOURCES: tuple[str, ...] = ("registry", "template", "flag", "budget")
 UNPRICEABLE_REASON = "no price in the pricing chain"
+# A provider cap key: the provider half of a pi `provider/model` ref.
+PROVIDER_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+PROVIDER_SHAPE = "a provider name matching ^[a-z0-9][a-z0-9._-]*$"
 
 
 class SpendCapError(ValueError):
@@ -48,11 +52,21 @@ def _amount(where: str, key: str, value: object) -> float:
     return float(value)
 
 
+def is_provider_key(key: object) -> bool:
+    """True for a cap key that names a provider: a lowercase name of the
+    provider shape that is not a hat name or `total`."""
+    return (isinstance(key, str) and key not in CAP_KEYS
+            and PROVIDER_KEY_RE.fullmatch(key) is not None)
+
+
 def check_key(where: str, key: object) -> str:
-    if key not in CAP_KEYS:
+    """`key` when it is a hat name, `total` or a provider name; a key spelled
+    as a hat name is that hat. Anything else raises, naming the valid hat
+    names, `total` and the provider shape."""
+    if key not in CAP_KEYS and not is_provider_key(key):
         raise SpendCapError(
             f"{where}: unknown spend cap key {key!r} "
-            f"(valid names: {', '.join(CAP_KEYS)})")
+            f"(valid names: {', '.join(CAP_KEYS)}, or {PROVIDER_SHAPE})")
     return key  # type: ignore[return-value]
 
 
@@ -227,6 +241,41 @@ def hat_models(job, hat: str) -> list[str | None]:
     return list(dict.fromkeys(refs))
 
 
+def lineup_providers(job) -> dict[str, list[tuple[str, str]]]:
+    """Every provider some model of `job`'s lineup runs on, as
+    `{provider: [(hat, model), ...]}`: each hat's plain model and every tier
+    leaf (`hat_models`). The provider is the text before the first `/` of a
+    `provider/model` ref; a hat with no model has none."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for hat in MODEL_HATS:
+        for model in hat_models(job, hat):
+            if model:
+                out.setdefault(_provider_key(model), []).append((hat, model))
+    return out
+
+
+def provider_caps(caps: object) -> set[str]:
+    """The provider keys `caps` (`{level: {key: ...}}`) names at any level."""
+    if not isinstance(caps, dict):
+        return set()
+    return {key for entries in caps.values() if isinstance(entries, dict)
+            for key in entries if is_provider_key(key)}
+
+
+def unused_provider_refusal(caps: object, job) -> str | None:
+    """The refusal text for a provider cap no model of `job`'s lineup runs
+    on, listing the providers in use; None when every provider key `caps`
+    names is in use."""
+    in_use = lineup_providers(job)
+    unused = sorted(provider_caps(caps) - set(in_use))
+    if not unused:
+        return None
+    return (f"spend cap on {', '.join(repr(k) for k in unused)}: no model of "
+            f"the lineup is on that provider (providers in use: "
+            f"{', '.join(sorted(in_use)) or 'none'}; hat names: "
+            f"{', '.join(CAP_KEYS)})")
+
+
 def unpriceable_hats(job, pricing, hats) -> list[tuple[str, str | None]]:
     """`(hat, model)` for each of `hats` whose resolved model has no rate in
     `pricing` (an engine `PricingSource` or None) and is not declared free."""
@@ -243,19 +292,36 @@ def unpriceable_hats(job, pricing, hats) -> list[tuple[str, str | None]]:
 def unpriceable_refusal(caps: dict[str, dict], job, pricing) -> str | None:
     """The refusal text for `caps` (`{level: {hat: ...}}`, any value shape),
     or None when every capped hat can be priced. A `total` cap needs every
-    hat of the lineup priceable, and names each that is not."""
+    hat of the lineup priceable, a provider cap needs every lineup model on
+    that provider priceable; each offender is named by hat and model."""
     capped = {hat for entries in caps.values() for hat in entries}
+    providers = {k for k in capped if is_provider_key(k)}
     hats = list(MODEL_HATS) if TOTAL in capped else [h for h in MODEL_HATS if h in capped]
     bad = unpriceable_hats(job, pricing, hats)
+    for hat, model in unpriceable_hats(job, pricing, MODEL_HATS):
+        if (hat, model) not in bad and model and _provider_key(model) in providers:
+            bad.append((hat, model))
+    bad.sort(key=lambda hm: MODEL_HATS.index(hm[0]))
     if not bad:
         return None
     lines = [f"hat {hat!r} (model {model or 'unset'}): {UNPRICEABLE_REASON}"
              for hat, model in bad]
-    head = ("a spend cap on total needs every hat priceable"
-            if TOTAL in capped else "a spend cap needs a priceable hat")
+    if TOTAL in capped:
+        head = "a spend cap on total needs every hat priceable"
+    elif hats:
+        head = "a spend cap needs a priceable hat"
+    else:
+        head = "a spend cap on a provider needs every model on it priceable"
     return head + ":\n  " + "\n  ".join(lines) + (
         "\n  (add the model to `pricing:` in the registry config.yaml, or set "
         "price_strategy, or drop the cap)")
+
+
+def refusal(caps: dict[str, dict], job, pricing) -> str | None:
+    """The one refusal `start` and `budget` make for `caps` under `job`: an
+    unused provider first, then an unpriceable one."""
+    return (unused_provider_refusal(caps, job)
+            or unpriceable_refusal(caps, job, pricing))
 
 
 # ---------------------------------------------------------------------------

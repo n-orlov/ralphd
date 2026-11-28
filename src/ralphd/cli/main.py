@@ -2355,8 +2355,9 @@ def _refuse_unpriceable_spend_caps(args, llm_profile, *, caps=None) -> None:
 
 
 def _refuse_unpriceable_for_job(job, caps) -> None:
-    """Exit 2 with the unpriceable refusal for `caps` under `job`."""
-    refusal = spend_caps_mod.unpriceable_refusal(
+    """Exit 2 with the refusal for `caps` under `job`: a provider no lineup
+    model is on, or a capped hat or provider whose model has no price."""
+    refusal = spend_caps_mod.refusal(
         caps, job, resolve_pricing(job.pricing, job.price_strategy))
     if refusal:
         die(2, refusal)
