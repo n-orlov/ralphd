@@ -1488,7 +1488,16 @@ event and no status line.
 
 Enforcement runs at two boundaries over the counters above. The dispatch check
 (`LoopSupervisor._enforce_spend_caps`) holds the hat about to run to its own caps
-and `total`'s at both levels. A spent overall cap, or a per-approach cap on the
+and `total`'s at both levels, and (v0.40, #325) to the caps of the provider of the
+model ref about to be dispatched, the ref `LoopSupervisor._dispatch_bundle` resolves
+for the dispatch (the tier leaf for a tiered hat; the router's model for a side call),
+against the provider counters. The cap reported when several are spent is chosen
+overall before per-approach, then hat before provider before `total`; a hat moved to
+another provider in `job.yaml` counts its next iteration under the new one and its
+earlier spend stays with the old. A spent overall provider cap holds the run
+`exhausted` with `spend:<provider>`, and a per-approach one on the last approach with
+`spend:<provider>:approach`; a per-approach one on any other approach replans, with the
+next approach's provider counter at zero. A spent overall cap, or a per-approach cap on the
 last approach, holds the run `exhausted` with `exhaustedBudget` `spend:<hat>`,
 `spend:total` or `spend:<hat>:approach`; a per-approach cap on any other approach
 archives the approach and replans, from whichever step was about to dispatch

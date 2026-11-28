@@ -371,11 +371,14 @@ def has_cap(caps: object, hat: str) -> bool:
 
 
 def spent_cap(caps: object, spend: object, approach: object,
-              hat: str, *, level: str | None = None) -> SpentCap | None:
-    """The first cap `hat` is blocked by, or None. The hat's own caps and
-    `total`'s are checked at both levels, overall first (an overall cap ends
-    the run whatever the approach says); a cap is spent once the counter
-    reaches it. `level` restricts the check to one level."""
+              hat: str, *, level: str | None = None,
+              provider: str | None = None) -> SpentCap | None:
+    """The first cap `hat` is blocked by, or None. The hat's own caps, the
+    caps of `provider` (the provider of the model ref about to be dispatched)
+    and `total`'s are checked at both levels, overall first (an overall cap
+    ends the run whatever the approach says), and within a level in the order
+    hat, provider, `total`; a cap is spent once the counter reaches it.
+    `level` restricts the check to one level."""
     if not isinstance(caps, dict) or not caps:
         return None
     doc = spend if isinstance(spend, dict) else {}
@@ -385,15 +388,26 @@ def spent_cap(caps: object, spend: object, approach: object,
     key = str(approach if isinstance(approach, int)
               and not isinstance(approach, bool) and approach > 0 else 1)
     bucket = by_approach.get(key) if isinstance(by_approach.get(key), dict) else {}
+    provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+    prov_by = (provs.get("byApproach")
+               if isinstance(provs.get("byApproach"), dict) else {})
+    prov_levels = {
+        "overall": provs.get("overall") if isinstance(provs.get("overall"), dict) else {},
+        "per_approach": prov_by.get(key) if isinstance(prov_by.get(key), dict) else {}}
+    names = [hat]
+    if provider and is_provider_key(provider):
+        names.append(provider)
+    names.append(TOTAL)
     for lvl, counters in (("overall", overall), ("per_approach", bucket)):
         if level is not None and lvl != level:
             continue
         entries = caps.get(lvl)
         if not isinstance(entries, dict):
             continue
-        for name in dict.fromkeys((hat, TOTAL)):
+        for name in dict.fromkeys(names):
             usd = _cap_usd(entries.get(name))
-            spent = counters.get(name) or 0
+            counter = prov_levels[lvl] if name == provider else counters
+            spent = counter.get(name) or 0
             if usd is not None and spent >= usd:
                 entry = entries.get(name)
                 source = entry.get("source") if isinstance(entry, dict) else None

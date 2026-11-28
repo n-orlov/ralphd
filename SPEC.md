@@ -1987,9 +1987,26 @@ outcome below. What follows depends on the cap:
 | cap spent | what the engine does | `exhaustedBudget` |
 |---|---|---|
 | **overall**, on a hat | the run holds `exhausted` exactly as the iteration budget holds it (`_finish_exhausted`) | `spend:<hat>` |
+| **overall**, on a provider (v0.40, #325) | the same | `spend:<provider>` (`spend:aigw-openai`) |
 | **overall**, on `total` | the same | `spend:total` |
 | **per approach**, not the last approach | the approach is archived (`approaches/NN/`) and the run replans as approach + 1 through the same `stagnation_exhausted` edge into `replan` a stalled approach takes (`replan -> planning` follows), from whichever step was about to dispatch: `planning`, `worker`, `review` and the peer verdict gate declare that edge themselves, and `steer`, the peer plan review and `verify` carry it as an engine-only edge (`transitions.ENGINE_EDGES`, never offered to a hat or the router). The next approach's per-approach counters start at zero while the overall counters carry on | none, the run goes on |
-| **per approach**, last approach (`approach == max_approaches`) | the run holds `exhausted` | `spend:<hat>:approach` (`spend:total:approach` for `total`) |
+| **per approach**, last approach (`approach == max_approaches`) | the run holds `exhausted` | `spend:<hat>:approach` (`spend:total:approach` for `total`, and `spend:<provider>:approach` for a provider) |
+
+**The provider check (v0.40, #325).** A provider cap (`spend_caps` key a provider
+name, §6.2) is checked at the same boundary as the hat caps, against the provider
+counters (`spend.providers`, §8.6). The provider checked is that of the model ref about to
+be dispatched: the ref the dispatch itself resolves (`_dispatch_bundle`, so the tier leaf
+of a tiered hat), or the router's own model for a side call. A hat whose model moves to
+another provider in `job.yaml` and is resumed counts its next iteration under the new
+provider; its earlier spend stays with the old one. When more than one spent cap blocks
+a dispatch, the cap reported is chosen in a fixed order: overall before per-approach,
+then, within a level, the hat's own cap, then the provider's, then `total`'s. A provider cap
+acts exactly as a hat cap does: an overall one holds the run `exhausted` with
+`spend:<provider>`, no hat on that provider is dispatched after it while a hat on
+another provider keeps running until then, and a per-approach one archives a non-last
+approach and replans (the next approach's provider counter starting at zero while the
+overall one carries on), or holds the run `exhausted` with `spend:<provider>:approach`
+on the last approach. The `spend.exhausted` event's `hat` field names the provider.
 
 The hold's `reason` opens `exhausted: spend:<hat>` and names the level, the hat,
 the spend and the cap; `ralphctl status` shows `exhausted (spend:<hat>)`. A
