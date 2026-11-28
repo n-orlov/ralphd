@@ -1660,7 +1660,11 @@ a template or a `start` flag and `=0`/`=none` removes the entry from that level.
 on (the message lists the providers in use, each with the hats on it), a provider
 set or topped up while a lineup model on it has no price in the pricing chain (the
 message names the provider and each hat and model), a non-positive amount or a top-up of
-a cap the run does not have, changing nothing. The response carries `spendCaps` (the caps after the change, each entry
+a cap the run does not have, changing nothing. The refusal is decided before any
+knob in the request is applied: a request that carries `iterations` (or any other
+budget) beside a refused `spendCaps` changes no budget and emits no
+`budget_changed` event. A valid combined request applies both and emits one event
+per changed field. The response carries `spendCaps` (the caps after the change, each entry
 `{usd, source}` with source `budget` for what the request touched) and
 `previousSpendCaps`; the engine applies them at the next dispatch boundary.
 Like `inputTimeoutMin` the engine cannot write the read-only job.yaml:

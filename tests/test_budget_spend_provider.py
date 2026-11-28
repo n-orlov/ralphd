@@ -275,6 +275,73 @@ def test_the_engine_refuses_a_live_unpriceable_provider_naming_each_hat_and_mode
     assert sup.cfg.spend_caps == caps
 
 
+UNPRICED = {**enf._MODELS, "review": "anthropic/model-r",
+            "verify": "anthropic/model-v"}
+PRICED = yaml.safe_load(PRICING)["pricing"]
+
+
+def _budget_events(sup) -> list[dict]:
+    path = Path(sup.run.root) / "events.jsonl"
+    rows = ([json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+            if path.exists() else [])
+    return [r for r in rows if r.get("type") == "budget_changed"]
+
+
+@pytest.mark.parametrize("level", ["overall", "per_approach"])
+@pytest.mark.parametrize("word", ["5", "+2"])
+def test_a_refused_provider_cap_changes_no_budget_in_a_combined_request(
+        tmp_path, level, word):
+    """The refusal is decided before any knob is applied: an iteration top-up
+    riding with an unpriceable provider cap leaves the iteration budget
+    unchanged and emits no budget_changed event."""
+    caps = enf._caps(**{level: {"anthropic": 3.0}})
+    sup = enf._direct(tmp_path, [], spend_caps=caps, models=UNPRICED)
+    resp = _patch(sup, {"iterations": "+10",
+                        "spendCaps": {level: [f"anthropic={word}"]}})
+    assert resp.status_code == 422, resp.text
+    assert "anthropic/model-r" in resp.text and "anthropic/model-v" in resp.text
+    assert sup.cfg.iterations == enf._CFG["iterations"]
+    assert sup.cfg.spend_caps == caps
+    assert _budget_events(sup) == []
+
+
+def test_a_refused_provider_entry_blocks_a_valid_entry_beside_it(tmp_path):
+    """One request naming a priceable hat cap at one level and an unpriceable
+    provider cap at the other applies neither."""
+    caps = enf._caps(overall={"anthropic": 3.0})
+    sup = enf._direct(tmp_path, [], spend_caps=caps, models=UNPRICED)
+    resp = _patch(sup, {"spendCaps": {"overall": ["anthropic=+1"],
+                                       "per_approach": [f"{AIGW}=2", "worker=1"]},
+                        "maxApproaches": 5})
+    assert resp.status_code == 422, resp.text
+    assert sup.cfg.spend_caps == caps
+    assert sup.cfg.max_approaches == enf._CFG["max_approaches"]
+    assert _budget_events(sup) == []
+
+
+@pytest.mark.parametrize("level", ["overall", "per_approach"])
+def test_a_removal_of_an_unpriceable_provider_cap_is_not_refused(tmp_path, level):
+    caps = enf._caps(**{level: {"anthropic": 3.0}})
+    sup = enf._direct(tmp_path, [], spend_caps=caps, models=UNPRICED)
+    resp = _patch(sup, {"spendCaps": {level: ["anthropic=none"]}})
+    assert resp.status_code == 200, resp.text
+    assert "anthropic" not in sup.cfg.spend_caps.get(level, {})
+
+
+@pytest.mark.parametrize("level", ["overall", "per_approach"])
+def test_a_valid_combined_iteration_and_provider_cap_update_applies_both(
+        tmp_path, level):
+    caps = enf._caps(**{level: {AIGW: 1.0}})
+    sup = enf._direct(tmp_path, [], spend_caps=caps, pricing=PRICED)
+    resp = _patch(sup, {"iterations": "+10",
+                        "spendCaps": {level: [f"{AIGW}=+4"]}})
+    assert resp.status_code == 200, resp.text
+    assert sup.cfg.iterations == enf._CFG["iterations"] + 10
+    assert sup.cfg.spend_caps[level][AIGW]["usd"] == 5.0
+    fields = [e["field"] for e in _budget_events(sup)]
+    assert fields == ["iterations", "spendCaps"]
+
+
 @pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
 def test_a_provider_change_is_still_in_force_after_resume(ctl, level, flag, cap_flag):
     _start(ctl, "bp-persist", cap_flag, f"{AIGW}=1")

@@ -1274,7 +1274,9 @@ knobs in flight with the same `+N`/`N` grammar: `iterations`, `maxApproaches`,
 `rateLimitMaxWaitS` (`ralphctl budget <run> <+N|N>` with `--approaches`,
 `--timeout`, `--iteration-timeout`, `--cure-passes`, `--rate-limit-wait`).
 A further field, `spendCaps`, changes a spend cap (`--spend`, `--spend-approach`,
-below).
+below). Every `spendCaps` refusal (422) is decided before any other knob in the
+request is applied, so a refused request changes no budget and emits no
+`budget_changed` event; an unpriceable provider cap is refused at either level, for a set and for a top-up.
 Startup seeds the iteration budget and the rate-limit ceiling from the greater
 of the configured and persisted values, so an operator top-up survives a
 container restart. A `curePassCeiling` change is a top-up for the current
