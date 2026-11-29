@@ -36,7 +36,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_cli_docker import ctl, unix_sock
+from test_cli_docker import STUB_DOCKER, ctl, unix_sock
 from test_cli_spend_caps import _job_path, _start
 from test_engine_finishing_state import _review_ok, _supervisor
 from test_no_petition_run_unchanged import (
@@ -427,6 +427,13 @@ def _without_providers(doc):
 def capture(name, tmp_path, monkeypatch, capsys) -> dict:
     """The normalised record of scripted run `name`, as its golden holds it."""
     from ralphd import __version__
+    # The goldens were taken where a docker client answered "no such
+    # container" for the dead run; pin that answer so the capture does not
+    # depend on whether this host carries a docker binary at all.
+    monkeypatch.setenv("RALPHD_DOCKER", str(STUB_DOCKER))
+    monkeypatch.delenv("STUB_DOCKER_INSPECT_OK", raising=False)
+    monkeypatch.delenv("STUB_DOCKER_CONTAINERS", raising=False)
+    monkeypatch.setenv("STUB_DOCKER_LOG", str(tmp_path / "docker-argv.jsonl"))
     caps, models = SCENARIOS[name]
     order, script = _scenario_script(name)
     sup, final = _scripted_run(tmp_path / name, monkeypatch, caps, models,
