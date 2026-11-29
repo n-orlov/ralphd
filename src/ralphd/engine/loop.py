@@ -2719,7 +2719,7 @@ class LoopSupervisor:
         `_run_iteration_once` records `None` for both, exactly like an
         omitted `tier` degrades to the default). Pure pass-through here too.
         """
-        self._enforce_spend_caps(phase)
+        self._enforce_spend_caps(phase, tier)
         if phase not in self.INFRA_RETRY_PHASES:
             return await self._run_iteration_once(phase, extra, prompt_name, tier,
                                                   task_id=task_id)
@@ -2811,7 +2811,7 @@ class LoopSupervisor:
             # that just failed (an infra fault, a rate-limit wait, a
             # refusal pause) may itself have spent the cap, so the check
             # runs again before each runner start, not once per phase.
-            self._enforce_spend_caps(phase)
+            self._enforce_spend_caps(phase, tier)
             result = await self._run_iteration_once(phase, extra, prompt_name, tier,
                                                     task_id=task_id)
             if getattr(result, "spend_interrupted", False) is True:
@@ -2832,7 +2832,7 @@ class LoopSupervisor:
                     iterationsUsed=self.iterations_used_charged)
                 # v0.39 (#321): a paid attempt that spent a cap ends here, not
                 # after sitting out the reset it can never use.
-                self._enforce_spend_caps(phase)
+                self._enforce_spend_caps(phase, tier)
                 outcome = await self._wait_out_rate_limit(phase, result.rate_limit)
                 if outcome == "abort":
                     return result
@@ -2845,7 +2845,7 @@ class LoopSupervisor:
                 self._refund_iteration("infra")
                 self.run.update_status(
                     iterationsUsed=self.iterations_used_charged)
-                self._enforce_spend_caps(phase)
+                self._enforce_spend_caps(phase, tier)
                 outcome = await self._pause_for_provider_refusal(phase, result)
                 if outcome == "abort":
                     return result
@@ -2872,7 +2872,7 @@ class LoopSupervisor:
                 # into this wrapper. v0.39 (#321, B.2): that attempt was
                 # paid, so a cap it spent ends the step here instead of
                 # being handed to the phase's own retry.
-                self._enforce_spend_caps(phase)
+                self._enforce_spend_caps(phase, tier)
                 return result
             # Score this attempt against the broken-environment carve-out (a
             # streak of identical instant zero-work failures). True == the
@@ -2932,7 +2932,7 @@ class LoopSupervisor:
             # the broken-environment carve-out) and ahead of any backoff: the
             # run ends `exhausted` or replans, never an infra abort.
             try:
-                self._enforce_spend_caps(phase)
+                self._enforce_spend_caps(phase, tier)
             except _SpendCapSpent:
                 if broken_env:
                     self._abort_reason = None
@@ -3619,6 +3619,19 @@ class LoopSupervisor:
         if updated != current:
             state.atomic_write(self.run.notes_file, updated)
 
+    def _dispatch_bundle(self, phase: str, tier: str | None):
+        """`(effective tier, bundle)` a dispatch of `phase` at `tier` runs
+        with: the ONE place the (model, thinking) bundle is chosen. The
+        dispatch itself (`_run_iteration_once`) and the provider spend check
+        before it (`_enforce_spend_caps`) both read it here, so the provider
+        checked is that of the very ref dispatched."""
+        effective_tier = tier if tiers.is_tier(tier) else tiers.DEFAULT_TIER
+        host_map = tiers.default_host_map(self.cfg)
+        bundle = tiers.resolve_bundle(phase, effective_tier, host_map)
+        if self._judge_retry_step_down:
+            bundle = tiers.lower_bundle(bundle)
+        return effective_tier, bundle
+
     async def _run_iteration_once(self, phase: str, extra: str = "",
                                   prompt_name: str | None = None,
                                   tier: str | None = None,
@@ -3662,11 +3675,7 @@ class LoopSupervisor:
         # and is never tiered (requirement I names planning/reflect/
         # run-level review as the non-task hats; the router is the fourth,
         # pre-existing one, untouched by this task).
-        effective_tier = tier if tiers.is_tier(tier) else tiers.DEFAULT_TIER
-        host_map = tiers.default_host_map(self.cfg)
-        bundle = tiers.resolve_bundle(phase, effective_tier, host_map)
-        if self._judge_retry_step_down:
-            bundle = tiers.lower_bundle(bundle)
+        effective_tier, bundle = self._dispatch_bundle(phase, tier)
         model = bundle.model
         pending = (self.run.pending_steering()
                    if phase in STEERING_ACTIONABLE_PHASES else [])
@@ -3791,7 +3800,7 @@ class LoopSupervisor:
                 extension_kw["extensions"] = exts
             # v0.39 (#321, C): a hat that carries a cap (its own or `total`'s)
             # is held to it while it runs; any other call is unchanged.
-            if watch := self._spend_watch_for(phase):
+            if watch := self._spend_watch_for(phase, model=model):
                 extension_kw["spend_watch"] = watch
             runner = self._runner_for(bundle.harness)
             result = await runner.run(
@@ -6450,23 +6459,32 @@ class LoopSupervisor:
 
     def _record_iteration_spend(self, approach, phase: str, model, usage,
                                 number: int) -> None:
-        """Count one finished iteration's spend. An iteration on a capped hat
-        (its own cap or `total`'s) that came back unpriced counts at the
+        """Count one finished iteration's spend, under its hat and under the
+        provider of `model`. An iteration on a capped hat (its own cap or
+        `total`'s) or on a provider with a cap that came back unpriced counts at the
         highest rate the pricing chain knows for the model's family -- never
         $0 -- and emits `spend.unpriced`. Anything else counts exactly what
         `state.iteration_spend` says, as before."""
         hat = state.spend_hat(phase)
         amount = None
-        if spend_caps_mod.has_cap(self.cfg.spend_caps, hat):
+        provider = state.spend_provider(model)
+        provider_capped = (provider is not None and provider
+                           in spend_caps_mod.provider_caps(self.cfg.spend_caps))
+        if spend_caps_mod.has_cap(self.cfg.spend_caps, hat) or provider_capped:
             counted, unpriced = spend_caps_mod.counted_spend(
                 usage, model, self._pricing)
             if unpriced is not None:
                 amount = counted
+                # v0.40: an iteration on a capped provider says so (`kind`,
+                # `provider`); a hat or `total` cap's event keeps its fields.
+                extra = ({"kind": spend_caps_mod.KIND_PROVIDER,
+                          "provider": provider} if provider_capped else {})
                 self.run.emit("spend.unpriced", hat=hat, model=model,
                               rate=unpriced["rate"], counted=counted,
-                              number=number)
-        self.run.record_spend(approach, phase, usage, number, amount=amount)
-        self._warn_after_iteration(approach, phase)
+                              number=number, **extra)
+        self.run.record_spend(approach, phase, usage, number, amount=amount,
+                              model=model)
+        self._warn_after_iteration(approach, phase, provider)
 
     def _spend_approach(self) -> int:
         """The approach whose per-approach counters a dispatch is checked
@@ -6477,10 +6495,14 @@ class LoopSupervisor:
             return raw
         return self._approach or 1
 
-    def _enforce_spend_caps(self, phase: str) -> None:
+    def _enforce_spend_caps(self, phase: str, tier: str | None = None, *,
+                            model: str | None = None) -> None:
         """v0.39 (#321): the check before EVERY dispatch. The hat about to
         run is held against its own caps and `total`'s at both levels
-        (`spend_caps.spent_cap`); a spent cap refuses the dispatch with
+        (`spend_caps.spent_cap`), and (v0.40) against the caps of the provider
+        of the model ref about to be dispatched: `model` for a side call, else
+        the ref `_dispatch_bundle` resolves for `phase` at `tier` (the tier
+        leaf of a tiered hat). A spent cap refuses the dispatch with
         `_SpendCapSpent` and emits `spend.exhausted`. An overall cap, or a
         per-approach cap on the last approach, ends the run; a per-approach
         cap on any other approach archives it and replans. A run with no caps
@@ -6489,8 +6511,13 @@ class LoopSupervisor:
             return
         hat = state.spend_hat(phase)
         approach = self._spend_approach()
+        provider = None
+        if spend_caps_mod.provider_caps(self.cfg.spend_caps):
+            ref = model if model is not None else self._dispatch_bundle(phase, tier)[1].model
+            provider = state.spend_provider(ref)
         spent = spend_caps_mod.spent_cap(
-            self.cfg.spend_caps, self.run.read_spend(), approach, hat)
+            self.cfg.spend_caps, self.run.read_spend(), approach, hat,
+            provider=provider)
         if spent is None:
             return
         last = approach >= self.cfg.max_approaches
@@ -6507,27 +6534,47 @@ class LoopSupervisor:
         self._emit_spend_exhausted(spent, action, phase=phase)
         raise _SpendCapSpent(spent, action, phase)
 
-    def _spend_watch_for(self, phase: str):
-        """The `SpendWatch` for an iteration of `phase`'s hat: the caps it is
-        subject to, the counters before it (overall, and the current
-        approach's), and the run's event writer. None for a hat with no cap,
-        so a run with no caps passes nothing to the runner."""
+    def _spend_watch_for(self, phase: str, model: str | None = None):
+        """The `SpendWatch` for an iteration of `phase`'s hat running `model`:
+        the caps it is subject to (the hat's, its model's provider's and the
+        total's), the counters before it (overall, and the current approach's;
+        the provider's from `spend.providers`), and the run's event writer.
+        None when none of those carries a cap, so a run with no caps passes
+        nothing to the runner."""
         hat = state.spend_hat(phase)
-        if not spend_caps_mod.has_cap(self.cfg.spend_caps, hat):
+        provider = state.spend_provider(model)
+        # A provider spelled as a hat name or `total` is no provider key: its
+        # counter must never stand in for that hat's or the total's own.
+        if not spend_caps_mod.is_provider_key(provider):
+            provider = None
+        if not spend_caps_mod.has_cap(self.cfg.spend_caps, hat, provider):
             return None
         doc = self.run.read_spend()
         by_approach = doc.get("byApproach") if isinstance(doc.get("byApproach"), dict) else {}
         bucket = by_approach.get(str(self._spend_approach()))
+        overall = dict(doc.get("overall") or {})
+        per_approach = dict(bucket) if isinstance(bucket, dict) else {}
+        if provider is not None:
+            provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+            p_all = provs.get("overall") if isinstance(provs.get("overall"), dict) else {}
+            p_by = provs.get("byApproach") if isinstance(provs.get("byApproach"), dict) else {}
+            p_bucket = p_by.get(str(self._spend_approach()))
+            overall[provider] = p_all.get(provider) or 0
+            per_approach[provider] = ((p_bucket or {}).get(provider) or 0
+                                      if isinstance(p_bucket, dict) else 0)
         return spend_caps_mod.SpendWatch(
-            caps=self.cfg.spend_caps, hat=hat,
-            prior={"overall": doc.get("overall") or {},
-                   "per_approach": bucket if isinstance(bucket, dict) else {}},
+            caps=self.cfg.spend_caps, hat=hat, provider=provider,
+            prior={"overall": overall, "per_approach": per_approach},
             emit=self.run.emit,
             warn=lambda cap, a=self._spend_approach(): self._spend_warn(cap, a))
 
     @staticmethod
     def _spend_cap_label(hat: str) -> str:
-        return "the run total" if hat == spend_caps_mod.TOTAL else f"the {hat} hat"
+        if hat == spend_caps_mod.TOTAL:
+            return "the run total"
+        if spend_caps_mod.is_provider_key(hat):
+            return f"the {hat} provider"
+        return f"the {hat} hat"
 
     def _spend_warn(self, cap, approach) -> None:
         """v0.39 (#321): `spend.warning` the first time a cap's spend reaches
@@ -6549,7 +6596,8 @@ class LoopSupervisor:
                                 and not isinstance(approach, bool) else 1),
                       cap=cap.cap, spend=cap.spend,
                       threshold=spend_caps_mod.WARN_FRACTION,
-                      source=cap.source)
+                      source=cap.source,
+                      **spend_caps_mod.event_kind(cap.hat))
         scope = "per-approach" if cap.level == "per_approach" else "overall"
         self._notify_spend(
             f"spend warning: {self._spend_cap_label(cap.hat)} has spent "
@@ -6565,21 +6613,24 @@ class LoopSupervisor:
             log.exception("spend notification failed for run %s",
                           self.cfg.run_id)
 
-    def _warn_after_iteration(self, approach, phase: str) -> None:
+    def _warn_after_iteration(self, approach, phase: str,
+                              provider: str | None = None) -> None:
         """The boundary check for `_spend_warn`: after an iteration's spend
-        is counted, every cap its hat is held against that has reached 80 %."""
+        is counted, every cap its hat, its model's `provider` and `total` are
+        held against that has reached 80 %."""
         if not self.cfg.spend_caps:
             return
         for cap in spend_caps_mod.warnings_reached(
                 self.cfg.spend_caps, self.run.read_spend(), approach,
-                state.spend_hat(phase)):
+                state.spend_hat(phase), provider):
             self._spend_warn(cap, approach)
 
     def _emit_spend_exhausted(self, spent, action: str, *, phase: str) -> None:
         self.run.emit("spend.exhausted", hat=spent.hat, level=spent.level,
                       cap=spent.cap, spend=spent.spend, action=action,
                       refusedHat=state.spend_hat(phase),
-                      source=spent.source)
+                      source=spent.source,
+                      **spend_caps_mod.event_kind(spent.hat))
         scope = "per-approach" if spent.level == "per_approach" else "overall"
         self._notify_spend(
             f"spend cap spent: {self._spend_cap_label(spent.hat)} has spent "
@@ -9538,12 +9589,12 @@ class LoopSupervisor:
         None of that touches the iteration budget: no slot is charged and
         `iterations_used` stays as it was. A call a cap interrupted has its
         answer discarded, and the run then takes the spent cap's outcome."""
-        self._enforce_spend_caps(spend_phase)
         model = self.cfg.model_for(model_hat)
+        self._enforce_spend_caps(spend_phase, model=model)
         harness = self.cfg.harness_for(model_hat)
         runner = self._runner_for(harness)
         kw = {}
-        if watch := self._spend_watch_for(spend_phase):
+        if watch := self._spend_watch_for(spend_phase, model=model):
             kw["spend_watch"] = watch
         result = await runner.run(
             prompt, transcript, model=model,
@@ -9556,7 +9607,7 @@ class LoopSupervisor:
                 self.iterations_used)
         if getattr(result, "spend_interrupted", False):
             # The answer of a call a cap cut is not a claim anyone may use.
-            self._enforce_spend_caps(spend_phase)
+            self._enforce_spend_caps(spend_phase, model=model)
             return "", (result.usage or {})
         return (result.final_text or ""), (result.usage or {})
 

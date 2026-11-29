@@ -2351,15 +2351,34 @@ def _refuse_unpriceable_spend_caps(args, llm_profile, *, caps=None) -> None:
             pricing=pricing_cfg or {}, price_strategy=strategy or DEFAULT_PRICE_STRATEGY)
     except (TypeError, ValueError) as e:
         die(2, f"spend caps: the merged model tables do not load: {e}")
-    _refuse_unpriceable_for_job(job, caps)
+    # An unused provider from the registry or a template is accepted and
+    # inert; one from `--spend-cap`/`--spend-cap-approach` is refused.
+    _refuse_unpriceable_for_job(job, caps, unused_sources=("flag",))
 
 
-def _refuse_unpriceable_for_job(job, caps) -> None:
-    """Exit 2 with the unpriceable refusal for `caps` under `job`."""
-    refusal = spend_caps_mod.unpriceable_refusal(
-        caps, job, resolve_pricing(job.pricing, job.price_strategy))
+def _refuse_unpriceable_for_job(job, caps, *, unused_sources=None) -> None:
+    """Exit 2 with the refusal for `caps` under `job`: a provider no lineup
+    model is on (only from `unused_sources` when given), or a capped hat or
+    provider whose model has no price."""
+    refusal = spend_caps_mod.refusal(
+        caps, job, resolve_pricing(job.pricing, job.price_strategy),
+        unused_sources=unused_sources)
     if refusal:
         die(2, refusal)
+
+
+def _budget_job_config(job: dict) -> JobConfig:
+    """The run's own model tables, as `job.yaml` records them."""
+    try:
+        return JobConfig(
+            model=job.get("model"),
+            model_overrides=dict(job.get("model_overrides") or {}),
+            models=dict(job.get("models") or {}),
+            model_tiers=dict(job.get("model_tiers") or {}),
+            pricing=job.get("pricing") or {},
+            price_strategy=job.get("price_strategy") or DEFAULT_PRICE_STRATEGY)
+    except (TypeError, ValueError) as e:
+        die(2, f"spend caps: the run's model tables do not load: {e}")
 
 
 def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
@@ -2381,6 +2400,14 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
         job_path = config_root(run_id) / "job.yaml"
         job = _read_job_yaml(job_path) if job_path.is_file() else {}
         before = spend_caps_mod.normalize_recorded(job.get("spend_caps"))
+        cfg = None
+        if any(spend_caps_mod.is_provider_key(hat)
+               and kind != spend_caps_mod.BUDGET_REMOVE
+               for items in specs.values() for hat, kind, _u in items):
+            cfg = _budget_job_config(job)
+            unused = spend_caps_mod.unused_provider_spec_refusal(specs, cfg)
+            if unused:
+                die(2, unused)
         after = spend_caps_mod.apply_budget_specs(before, specs)
     except spend_caps_mod.SpendCapError as e:
         die(2, str(e))
@@ -2390,17 +2417,7 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
             if kind != spend_caps_mod.BUDGET_REMOVE and hat in after.get(level, {}):
                 touched.setdefault(level, {})[hat] = after[level][hat]
     if touched:
-        try:
-            cfg = JobConfig(
-                model=job.get("model"),
-                model_overrides=dict(job.get("model_overrides") or {}),
-                models=dict(job.get("models") or {}),
-                model_tiers=dict(job.get("model_tiers") or {}),
-                pricing=job.get("pricing") or {},
-                price_strategy=job.get("price_strategy") or DEFAULT_PRICE_STRATEGY)
-        except (TypeError, ValueError) as e:
-            die(2, f"spend caps: the run's model tables do not load: {e}")
-        _refuse_unpriceable_for_job(cfg, touched)
+        _refuse_unpriceable_for_job(cfg or _budget_job_config(job), touched)
     return specs, before, after
 
 
@@ -2418,8 +2435,21 @@ def _spend_cap_lines(before: dict, after: dict) -> list[str]:
                 continue
             was = f"${a:g}" if a is not None else "none"
             now = f"${b:g}" if b is not None else "none"
+            if spend_caps_mod.is_provider_key(hat):
+                # v0.40 (#325 D): a provider cap says so, and names the layer
+                # each side came from, so an override of a registry or
+                # template entry is visible. A hat's line is 0.39's.
+                was += _cap_source_suffix(old.get(hat))
+                now += _cap_source_suffix(new.get(hat))
+                lines.append(f"{label} {hat} (provider): {was} -> {now}")
+                continue
             lines.append(f"{label} {hat}: {was} -> {now}")
     return lines
+
+
+def _cap_source_suffix(entry) -> str:
+    source = entry.get("source") if isinstance(entry, dict) else None
+    return f" ({source})" if source else ""
 
 
 def cmd_start(args):
@@ -3453,8 +3483,10 @@ def _exhausted_resume_refusal(run_id: str, status: dict, args) -> str | None:
         for cap in still:
             flag = "--spend-approach" if cap.level == "per_approach" else "--spend"
             where = "per approach" if cap.level == "per_approach" else "overall"
+            name = (f"the {cap.hat} provider"
+                    if spend_caps_mod.is_provider_key(cap.hat) else cap.hat)
             lines.append(
-                f"{where} cap on {cap.hat}: ${cap.spend:.2f} spent of "
+                f"{where} cap on {name}: ${cap.spend:.2f} spent of "
                 f"${cap.cap:.2f} (source {cap.source}); "
                 f"ralphctl budget {run_id} {flag} {cap.hat}=+USD")
         return (f"exhausted: {budget} \u2014 {len(still)} spend cap(s) still "
@@ -10089,9 +10121,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "job.yaml so a resume keeps it")
     s.add_argument("--spend", action="append", metavar="HAT=+USD|USD|none",
                    default=None,
-                   help="the overall spend cap of a hat (or `total`): "
+                   help="the overall spend cap of a hat, `total` or a "
+                        "provider (e.g. `aigw-openai`, v0.40): "
                         "`HAT=+5` tops it up, `HAT=20` sets it, `HAT=0` or "
-                        "`HAT=none` removes it (#321). Repeatable. Applies at "
+                        "`HAT=none` removes it (#321). Repeatable. A provider "
+                        "no lineup model is on is refused. Applies at "
                         "the next boundary and is written to the run's "
                         "job.yaml with source `budget`, so a resume keeps it; "
                         "also the way to resume a run `exhausted` by spend")

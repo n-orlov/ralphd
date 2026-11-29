@@ -42,6 +42,7 @@ from .faults import (
 )
 from .redact import redact_job_yaml, scrub_text
 from . import tiers
+from .llm import _provider_key as _llm_provider_key
 
 log = logging.getLogger("ralphd.state")
 
@@ -11158,14 +11159,17 @@ def cost_breakdown_lines(bd: dict) -> list[str]:
 
 
 def spend_cap_cost_lines(entries: Any) -> list[str]:
-    """The `spend caps:` group of `ralphctl cost` (#321): each capped hat's
-    cap beside its spend, overall and then per approach, a notional hat's
-    rows marked. Nothing for a run with no caps."""
+    """The `spend caps:` group of `ralphctl cost` (#321): each capped hat's,
+    provider's (v0.40; named with its hats) and `total`'s cap beside its
+    spend, overall and then per approach, a notional entry's rows marked and
+    an unused provider cap's too. Nothing for a run with no caps."""
     if not isinstance(entries, list) or not entries:
         return []
     rows: list[tuple[str, str, str]] = []
     for e in entries:
         mark = "  (notional, list-equivalent)" if e.get("notional") else ""
+        if e.get("inert"):
+            mark += "  (unused, inert cap)"
         cells = []
         if e.get("overall"):
             cells.append(("overall", e["overall"]))
@@ -11173,7 +11177,8 @@ def spend_cap_cost_lines(entries: Any) -> list[str]:
         for label, c in cells:
             cap = c["cap"]
             cap_s = f"${cap:.0f}" if float(cap).is_integer() else f"${cap:.2f}"
-            rows.append((e["hat"], label, f"${c['spend']:.2f} / {cap_s}{mark}"))
+            rows.append((e.get("label") or e["hat"], label,
+                         f"${c['spend']:.2f} / {cap_s}{mark}"))
     hat_w = max((len(r[0]) for r in rows), default=0)
     lab_w = max((len(r[1]) for r in rows), default=0)
     return ["spend caps:"] + [f"  {h:<{hat_w}}  {lab:<{lab_w}}  {cell}"
@@ -11257,16 +11262,38 @@ def iteration_spend(usage: Any) -> float:
     return round(total, 6)
 
 
+SPEND_PROVIDERS_KEY = "providers"
+
+
+def spend_provider(model: Any) -> str | None:
+    """The provider an iteration's spend is counted under: the provider half
+    of its `meta.json` `model` ref (`llm._provider_key`; the tier leaf for a
+    tiered hat). None when the record carries no model (a 0.39 record that
+    never stamped one): the iteration then counts under no provider."""
+    if not isinstance(model, str) or not model.strip():
+        return None
+    return _llm_provider_key(model.strip()) or None
+
+
 def _add_spend_to(bucket: dict, hat: str, amount: float) -> None:
     for key in {hat, SPEND_TOTAL}:
         if key:
             bucket[key] = round(float(bucket.get(key) or 0) + amount, 6)
 
 
-def add_spend(spend: Any, approach: Any, phase: Any, amount: float) -> dict:
+def _sub_map(parent: dict, key: str) -> dict:
+    sub = parent.get(key)
+    return sub if isinstance(sub, dict) else {}
+
+
+def add_spend(spend: Any, approach: Any, phase: Any, amount: float,
+              model: Any = None) -> dict:
     """Add `amount` to `spend`'s overall and `approach`'s counters for the
-    hat `phase` belongs to, and to `total` at both levels. Returns the
-    (new) spend document; `spend` may be missing or malformed."""
+    hat `phase` belongs to, and to `total` at both levels. With a `model`,
+    the same amount also lands in the `providers` counters (overall and the
+    approach's bucket) under that model's provider, beside the hat counters,
+    which are left exactly as they were. Returns the (new) spend document;
+    `spend` may be missing or malformed."""
     doc = spend if isinstance(spend, dict) else {}
     overall = doc.get("overall") if isinstance(doc.get("overall"), dict) else {}
     by_approach = (doc.get("byApproach")
@@ -11278,7 +11305,29 @@ def add_spend(spend: Any, approach: Any, phase: Any, amount: float) -> dict:
     _add_spend_to(overall, hat, amount)
     _add_spend_to(bucket, hat, amount)
     by_approach[key] = bucket
-    return {"overall": overall, "byApproach": by_approach}
+    out = {k: v for k, v in doc.items() if k not in ("overall", "byApproach")}
+    out["overall"] = overall
+    out["byApproach"] = by_approach
+    providers = _sub_map(doc, SPEND_PROVIDERS_KEY)
+    p_overall = _sub_map(providers, "overall")
+    p_by_approach = _sub_map(providers, "byApproach")
+    provider = spend_provider(model)
+    if provider is not None:
+        p_bucket = _sub_map(p_by_approach, key)
+        for counters in (p_overall, p_bucket):
+            counters[provider] = round(float(counters.get(provider) or 0) + amount, 6)
+        p_by_approach[key] = p_bucket
+    if provider is not None or SPEND_PROVIDERS_KEY in doc:
+        out[SPEND_PROVIDERS_KEY] = {"overall": p_overall,
+                                    "byApproach": p_by_approach}
+    return out
+
+
+def has_provider_counters(spend: Any) -> bool:
+    """True iff `spend` carries the provider counters. A 0.39 document does
+    not, and has them rebuilt from its iteration records."""
+    return (isinstance(spend, dict)
+            and isinstance(spend.get(SPEND_PROVIDERS_KEY), dict))
 
 
 def rebuild_spend(run_root: Path, *, exclude: int | None = None) -> dict:
@@ -11300,8 +11349,24 @@ def rebuild_spend(run_root: Path, *, exclude: int | None = None) -> dict:
         if not isinstance(meta, dict) or not meta.get("endedAt"):
             continue
         doc = add_spend(doc, meta.get("approach"), meta.get("phase"),
-                        iteration_spend(meta.get("usage")))
+                        iteration_spend(meta.get("usage")),
+                        meta.get("model"))
     return doc
+
+
+def with_rebuilt_providers(spend: dict, run_root: Path, *,
+                           exclude: int | None = None) -> dict:
+    """`spend` (a 0.39 document: hat counters, no provider counters) with the
+    provider counters rebuilt from the run dir's iteration records' `model`.
+    The hat counters are the persisted ones, untouched: a rebuild never
+    rewrites a legacy key or value."""
+    if has_provider_counters(spend):
+        return spend
+    rebuilt = rebuild_spend(run_root, exclude=exclude)
+    out = dict(spend)
+    out[SPEND_PROVIDERS_KEY] = rebuilt.get(
+        SPEND_PROVIDERS_KEY) or {"overall": {}, "byApproach": {}}
+    return out
 
 
 @dataclass
@@ -12004,15 +12069,23 @@ class RunDir:
         `record_spend` adds to."""
         spend = self.read_status().get(SPEND_STATUS_KEY)
         if isinstance(spend, dict):
-            return spend
+            return with_rebuilt_providers(spend, self.root)
         return rebuild_spend(self.root)
 
     def seed_spend(self) -> bool:
         """Persist rebuilt counters into a status.json that has records but
         no counters (an engine process opening a 0.38 run dir). Writes
         nothing for a run with no recorded spend. True iff it wrote."""
-        if isinstance(self.read_status().get(SPEND_STATUS_KEY), dict):
-            return False
+        spend = self.read_status().get(SPEND_STATUS_KEY)
+        if isinstance(spend, dict):
+            # A 0.39 document: keep its counters, add rebuilt providers.
+            if has_provider_counters(spend):
+                return False
+            seeded = with_rebuilt_providers(spend, self.root)
+            if not seeded[SPEND_PROVIDERS_KEY]["byApproach"]:
+                return False
+            self.update_status(**{SPEND_STATUS_KEY: seeded})
+            return True
         rebuilt = rebuild_spend(self.root)
         if not rebuilt["byApproach"]:
             return False
@@ -12021,19 +12094,24 @@ class RunDir:
 
     def record_spend(self, approach: Any, phase: Any, usage: Any,
                      number: int | None = None, *,
-                     amount: float | None = None) -> dict:
+                     amount: float | None = None, model: Any = None) -> dict:
         """Add one finished iteration's spend to the persisted counters.
         `number` names the iteration, whose own record is already on disk:
         counters that must first be rebuilt (a 0.38 run dir) leave it out
         so it is not counted twice. `amount` overrides the iteration's own
         `iteration_spend(usage)`: an unpriced iteration on a capped hat
         counts at the family rate (`spend_caps.counted_spend`), live only;
-        a rebuilt counter has only the record's own figure to go on."""
+        a rebuilt counter has only the record's own figure to go on. `model`
+        is the iteration's model ref: its provider is the one the same
+        amount is counted under (`add_spend`)."""
         spend = self.read_status().get(SPEND_STATUS_KEY)
         if not isinstance(spend, dict):
             spend = rebuild_spend(self.root, exclude=number)
+        else:
+            spend = with_rebuilt_providers(spend, self.root, exclude=number)
         doc = add_spend(spend, approach, phase,
-                        iteration_spend(usage) if amount is None else amount)
+                        iteration_spend(usage) if amount is None else amount,
+                        model)
         self.update_status(**{SPEND_STATUS_KEY: doc})
         return doc
 

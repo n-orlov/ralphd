@@ -31,6 +31,7 @@ from .creds import (
 from . import spend_caps as spend_caps_mod
 from .llm import apply_llm, current_env
 from .loop import LoopSupervisor
+from .pricing import resolve_pricing
 from .redact import refresh_redaction_map, scrub_text
 from .skills import (
     InvalidSkillTar,
@@ -586,6 +587,52 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             raise problem(422, "iterations required",
                          'expected {"iterations": "+10"} or {"iterations": 40}')
 
+        # Every spendCaps refusal is decided before any knob in the request is
+        # applied, so a refused request changes nothing and emits no event.
+        new_caps = None
+        if has_spend_caps:
+            raw = body["spendCaps"]
+            if not isinstance(raw, dict) or not raw or any(
+                    k not in spend_caps_mod.LEVELS or not isinstance(v, list)
+                    for k, v in raw.items()):
+                raise problem(422, "invalid spendCaps",
+                             'expected {"overall": ["review=+5"], '
+                             '"per_approach": ["total=none"]}')
+            specs: dict = {}
+            try:
+                for level, items in raw.items():
+                    flag = "--spend" if level == "overall" else "--spend-approach"
+                    specs[level] = [spend_caps_mod.parse_budget_spec(flag, i)
+                                    for i in items]
+                unused = spend_caps_mod.unused_provider_spec_refusal(specs, cfg)
+                if unused:
+                    raise spend_caps_mod.SpendCapError(unused)
+                new_caps = spend_caps_mod.apply_budget_specs(cfg.spend_caps, specs)
+                touched = {
+                    level: {hat: new_caps[level][hat] for hat, kind, _u in items
+                            if kind != spend_caps_mod.BUDGET_REMOVE
+                            and hat in new_caps.get(level, {})}
+                    for level, items in specs.items()}
+                unused = spend_caps_mod.unused_provider_refusal(touched, cfg)
+                if unused:
+                    raise spend_caps_mod.SpendCapError(unused)
+                # A provider cap set or topped up here is refused when a
+                # lineup model on that provider has no price, as `start` and
+                # `ralphctl budget` refuse it. Hat and `total` entries keep
+                # 0.39's API behaviour: only provider entries are checked.
+                provider_touched = {
+                    level: {k: v for k, v in entries.items()
+                            if spend_caps_mod.is_provider_key(k)}
+                    for level, entries in touched.items()}
+                if any(provider_touched.values()):
+                    unpriced = spend_caps_mod.unpriceable_refusal(
+                        provider_touched, cfg,
+                        resolve_pricing(cfg.pricing, cfg.price_strategy))
+                    if unpriced:
+                        raise spend_caps_mod.SpendCapError(unpriced)
+            except spend_caps_mod.SpendCapError as exc:
+                raise problem(422, "invalid spendCaps", str(exc)) from exc
+
         result: dict = {}
 
         if has_iterations:
@@ -707,22 +754,6 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             result.update(inputTimeoutMin=value, previousInputTimeoutMin=previous)
 
         if has_spend_caps:
-            raw = body["spendCaps"]
-            if not isinstance(raw, dict) or not raw or any(
-                    k not in spend_caps_mod.LEVELS or not isinstance(v, list)
-                    for k, v in raw.items()):
-                raise problem(422, "invalid spendCaps",
-                             'expected {"overall": ["review=+5"], '
-                             '"per_approach": ["total=none"]}')
-            specs: dict = {}
-            try:
-                for level, items in raw.items():
-                    flag = "--spend" if level == "overall" else "--spend-approach"
-                    specs[level] = [spend_caps_mod.parse_budget_spec(flag, i)
-                                    for i in items]
-                new_caps = spend_caps_mod.apply_budget_specs(cfg.spend_caps, specs)
-            except spend_caps_mod.SpendCapError as exc:
-                raise problem(422, "invalid spendCaps", str(exc)) from exc
             previous = cfg.spend_caps
             loop.set_spend_caps(new_caps)
             run.emit("budget_changed", field="spendCaps", previous=previous,

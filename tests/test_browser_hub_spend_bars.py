@@ -25,17 +25,21 @@ pytestmark = [pytest.mark.browser,
               pytest.mark.skipif(PLAYWRIGHT_CLI is None,
                                  reason="playwright-cli not on PATH")]
 
-CAPS = {"overall": {"review": {"usd": 150.0, "source": "flag"}},
+CAPS = {"overall": {"review": {"usd": 150.0, "source": "flag"},
+                    "aigw-openai": {"usd": 100.0, "source": "flag"}},
         "per_approach": {"review": {"usd": 50.0, "source": "flag"}}}
 SPEND = {"overall": {"review": 38.1, "total": 38.1},
-         "byApproach": {"1": {"review": 12.4, "total": 12.4}}}
+         "byApproach": {"1": {"review": 12.4, "total": 12.4}},
+         "providers": {"overall": {"aigw-openai": 21.4},
+                       "byApproach": {"1": {"aigw-openai": 21.4}}}}
 
 
 def _write(registry: Path, run_id: str, caps) -> None:
     _write_dead_run(registry, run_id, state="exhausted", spend=SPEND)
     cdir = registry / "configs" / run_id
     cdir.mkdir(parents=True, exist_ok=True)
-    job = {"run_id": run_id, "harnesses": {"review": "claude-code"}}
+    job = {"run_id": run_id, "harnesses": {"review": "claude-code"},
+           "models": {"review": "aigw-openai/gpt-5"}}
     if caps:
         job["spend_caps"] = caps
     (cdir / "job.yaml").write_text(yaml.safe_dump(job))
@@ -50,11 +54,18 @@ def test_one_bar_per_cap_for_a_capped_run_and_none_without_caps(tmp_path, pw):
     try:
         pw.open(f"{server.base}/#/run/run-capped")
         _wait_for(pw, "document.body.innerText", "exhausted")
-        assert int(pw.eval_js("document.querySelectorAll('.spend-bar').length")) == 2
+        assert int(pw.eval_js("document.querySelectorAll('.spend-bar').length")) == 3
         levels = pw.eval_js(
             "Array.from(document.querySelectorAll('.spend-bar'))"
             ".map(b => b.dataset.level).join(',')")
-        assert levels.strip('"') == "overall,per_approach"
+        assert levels.strip('"') == "overall,per_approach,overall"
+        kinds = pw.eval_js(
+            "Array.from(document.querySelectorAll('.spend-bar'))"
+            ".map(b => b.dataset.kind).join(',')")
+        assert sorted(kinds.strip('"').split(",")) == ["hat", "hat", "provider"]
+        provider = pw.eval_js(
+            "document.querySelector('.spend-bar[data-kind=provider]').innerText")
+        assert "aigw-openai" in provider and "$21.40 / $100 overall" in provider
         text = pw.eval_js("document.querySelector('.spend-bars').innerText")
         assert "$38.10 / $150 overall" in text
         assert "$12.40 / $50 this approach" in text

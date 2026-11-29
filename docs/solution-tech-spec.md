@@ -263,7 +263,7 @@ freezes the run in this non-terminal, resume-eligible state with `verdict: null`
 and `exhaustedBudget` set to `iterations`, `time` or `approaches`, instead of
 ending it `failed`. A spent spend cap (v0.39, #321) holds the run the same way,
 before the capped hat is dispatched, with `exhaustedBudget` set to
-`spend:<hat>`, `spend:total` or `spend:<hat>:approach`; `resume` refuses that
+`spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`; `resume` refuses that
 hold naming each cap still spent with its spend, until `ralphctl budget <run> --spend` or
 `--spend-approach` lifts it above its spend. A hold skips the `on_complete` command. `ralphctl resume`
 refuses it without a top-up of the named budget and then continues the run from
@@ -296,7 +296,7 @@ non-terminal states, each with one owner:
 |---|---|---|
 | `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause` |
 | `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout |
-| `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:total` or `spend:<hat>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
+| `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
 No other engine path parks a run, and every stop is written to `status.json`
@@ -1274,7 +1274,9 @@ knobs in flight with the same `+N`/`N` grammar: `iterations`, `maxApproaches`,
 `rateLimitMaxWaitS` (`ralphctl budget <run> <+N|N>` with `--approaches`,
 `--timeout`, `--iteration-timeout`, `--cure-passes`, `--rate-limit-wait`).
 A further field, `spendCaps`, changes a spend cap (`--spend`, `--spend-approach`,
-below).
+below). Every `spendCaps` refusal (422) is decided before any other knob in the
+request is applied, so a refused request changes no budget and emits no
+`budget_changed` event; an unpriceable provider cap is refused at either level, for a set and for a top-up.
 Startup seeds the iteration budget and the rate-limit ceiling from the greater
 of the configured and persisted values, so an operator top-up survives a
 container restart. A `curePassCeiling` change is a top-up for the current
@@ -1461,6 +1463,19 @@ new `byApproach` key while `overall` carries on. A 0.38 run dir has no `spend` k
 engine start (`RunDir.seed_spend`) rebuilds it from `iterations/NNNN/meta.json`
 with `state.rebuild_spend`, which uses the same per-iteration function.
 
+v0.40 adds provider counters to the same key: `providers: {overall, byApproach}`, each
+a map of provider to dollars, next to the hat counters. `record_spend` takes the
+iteration's `model` and `state.add_spend` adds the same amount that goes to the hat and
+`total` to the counter of `state.spend_provider(model)` (`llm._provider_key`, the text
+before the first `/`; the tier leaf's provider for a tiered hat) at both levels. A record
+with no `model` counts under no provider. `loop._record_iteration_spend` charges an
+unpriced iteration at the family rate when its hat, `total` or its provider has a cap,
+so a run with only a provider cap adds the `counted` amount, not $0, to the hat and
+provider counters. A `spend` map without `providers` (a 0.39 run dir, or no `spend` key
+at all) has them rebuilt from the records' `model` by `state.with_rebuilt_providers`
+(`read_spend`, `record_spend`, and `seed_spend` which persists them); the legacy hat keys
+and values are never rewritten.
+
 ### Spend caps
 
 `spend_caps` in `job.yaml` (`{overall: {hat: {usd, source}}, per_approach: {...}}`)
@@ -1473,11 +1488,36 @@ pricing chain is refused at `start` and at `budget`; the engine reads caps from
 `job.yaml` only, and a run with no caps has no `spend_caps` key, no `spend.*`
 event and no status line.
 
+A key is a hat name, `total` or (v0.40, #325) a provider name, the provider half of a
+`provider/model` ref (`aigw-openai`, `amazon-bedrock`), matching
+`^[a-z0-9][a-z0-9._-]*$`; `spend_caps.check_key` is the one validator behind the registry,
+the template, the flags and `budget`, and a key spelled as a hat name is that hat. A key of
+any other shape is refused with the valid hat names, `total` and the provider shape.
+Provider caps resolve per key and per level through the same layers as hat caps and are
+recorded in `job.yaml` with their source. The lineup is every hat's plain model and every
+tier leaf of the resolved job (`spend_caps.lineup_hats`). A provider cap given by a flag, at
+`start` or at `budget`, that no lineup model runs on is refused (exit `2`, `422`) listing the
+providers in use; the same cap from the registry or a template is accepted, recorded and
+inert (no iteration is charged to it, so it never ends or pauses a run; the status line and
+the `spendCaps` entry mark it unused). A provider cap whose lineup models include one with
+no rate in the pricing chain is refused at `start` and at `budget`, naming each hat and
+model, as a hat cap is.
+
 Enforcement runs at two boundaries over the counters above. The dispatch check
 (`LoopSupervisor._enforce_spend_caps`) holds the hat about to run to its own caps
-and `total`'s at both levels. A spent overall cap, or a per-approach cap on the
+and `total`'s at both levels, and (v0.40, #325) to the caps of the provider of the
+model ref about to be dispatched, the ref `LoopSupervisor._dispatch_bundle` resolves
+for the dispatch (the tier leaf for a tiered hat; the router's model for a side call),
+against the provider counters. The cap reported when several are spent is chosen
+overall before per-approach, then hat before provider before `total`; a hat moved to
+another provider in `job.yaml` counts its next iteration under the new one and its
+earlier spend stays with the old. A spent overall provider cap holds the run
+`exhausted` with `spend:<provider>`, and a per-approach one on the last approach with
+`spend:<provider>:approach`; a per-approach one on any other approach replans, with the
+next approach's provider counter at zero. A spent overall cap, or a per-approach cap on the
 last approach, holds the run `exhausted` with `exhaustedBudget` `spend:<hat>`,
-`spend:total` or `spend:<hat>:approach`; a per-approach cap on any other approach
+`spend:<provider>`, `spend:total`, `spend:<hat>:approach` or
+`spend:<provider>:approach`; a per-approach cap on any other approach
 archives the approach and replans, from whichever step was about to dispatch
 (`steer`, the peer plan review and `verify` take an engine-only
 `stagnation_exhausted` edge, `transitions.ENGINE_EDGES`, that no hat or router is
@@ -1490,19 +1530,30 @@ approach archived and the job loop re-entered at `replan` (the new approach is
 reflected on within its own counters). An operator abort keeps its veto. The interrupt covers an iteration already
 running: the runner (`pi`, `claude-code`, `codex`) holds a live iteration on a
 capped hat to its caps after each assistant message, and the first message whose
-running cost reaches a cap ends it through the iteration-timeout kill path, with
-its reply discarded and its files kept. An iteration that comes back unpriced on
+running cost, added to a capped key's own prior spend (the hat's counter, the
+provider's or the run total), reaches that key's cap ends it through the iteration-timeout kill path, with
+its reply discarded and its files kept. A cap on the provider of the iteration's
+model ref counts among them (the provider interrupt): the engine builds the
+watch for it even when the hat and `total` carry no cap, `spend.interrupted`
+names the provider, and the provider's B.2 outcome then applies. An iteration that comes back unpriced on
 a capped hat counts at the highest rate the pricing chain knows for the model's
 family, never $0. At 80 % of a cap the engine warns once per cap.
 
 The events are `spend.warning`, `spend.exhausted`, `spend.interrupted` and
 `spend.unpriced`; the first two are also POSTed to `notifier_url`. `GET /status`
-carries `spendCaps` (one entry per capped hat) only when the job has caps, the
+carries `spendCaps` (one entry per capped hat, provider and `total`, each with a
+`kind`: `hat`, `provider` or `total`; the events of a provider cap add `kind:
+provider`) only when the job has caps, the
 same entries `ralphctl status` and `cost` print, and the hub run page draws one
 bar per cap. `ralphctl budget <run> --spend` / `--spend-approach` tops up, sets or
 removes a cap (`PATCH /config/budget`'s `spendCaps`), and `resume` of a
 spend-`exhausted` run is refused, naming each cap still spent, until every cap is
-above its spend.
+above its spend. The same forms take a provider key (`--spend <PROVIDER>=+USD`):
+a set or top-up replaces an entry from the registry, a template or a `start`
+flag with source `budget`, `0` or `none` removes the entry from that level, and a
+provider no lineup model is on or one with an unpriceable model is refused (exit
+`2`, `422`) before anything is written; a run `exhausted` with
+`spend:<provider>` resumes by the same rule once every provider cap is lifted.
 
 ## 10. Steering, amendments, and petitions
 

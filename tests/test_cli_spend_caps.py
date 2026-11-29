@@ -66,15 +66,30 @@ def test_an_unknown_key_is_refused_with_the_valid_names(ctl, flag):
     assert not list(ctl.tmp.glob("**/configs/caps-unknown"))
 
 
-def test_an_unknown_key_in_a_template_or_the_registry_is_refused_with_the_names(ctl):
-    _template(ctl, "spend_caps:\n  overall:\n    bogus: 3\n")
+def test_a_malformed_key_in_a_template_or_the_registry_is_refused_with_the_names(ctl):
+    _template(ctl, "spend_caps:\n  overall:\n    Bad/Key: 3\n")
     res = _start(ctl, "caps-tpl-unknown", "--template", "caps")
     assert res.returncode == 2, res.stderr
-    assert "bogus" in res.stderr and "verdict_gate" in res.stderr
-    _registry(ctl, "spend_caps:\n  per_approach:\n    nope: 3\n")
+    assert "Bad/Key" in res.stderr and "verdict_gate" in res.stderr
+    assert "total" in res.stderr and "provider" in res.stderr
+    _registry(ctl, "spend_caps:\n  per_approach:\n    _x: 3\n")
     res = _start(ctl, "caps-reg-unknown")
     assert res.returncode == 2, res.stderr
-    assert "nope" in res.stderr and "verdict_gate" in res.stderr
+    assert "_x" in res.stderr and "verdict_gate" in res.stderr
+    assert "total" in res.stderr and "provider" in res.stderr
+
+
+def test_a_valid_unused_provider_in_a_template_or_the_registry_is_accepted(ctl):
+    _template(ctl, "spend_caps:\n  overall:\n    bogus: 3\n")
+    res = _start(ctl, "caps-tpl-unused", "--template", "caps")
+    assert res.returncode == 0, res.stderr
+    assert _job(ctl, "caps-tpl-unused")["spend_caps"] == {
+        "overall": {"bogus": {"usd": 3.0, "source": "template"}}}
+    _registry(ctl, "spend_caps:\n  per_approach:\n    nope: 3\n")
+    res = _start(ctl, "caps-reg-unused")
+    assert res.returncode == 0, res.stderr
+    assert _job(ctl, "caps-reg-unused")["spend_caps"] == {
+        "per_approach": {"nope": {"usd": 3.0, "source": "registry"}}}
 
 
 @pytest.mark.parametrize("amount", ["0", "-1", "-0.5"])

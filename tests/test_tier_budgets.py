@@ -1129,8 +1129,33 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # (6 in tests/test_spend_reflection.py, 2 in tests/test_spend_interrupt.py:
     # a spend cut reported in dollars with no tokens) -> fast 9644/594,
     # smoke 7863/467.
-    "fast": {"tests": 9644, "modules": 594},
-    "smoke": {"tests": 7863, "modules": 467},
+    # v0.40 task 001: +34 tests / +1 module (tests/test_spend_provider_keys.py),
+    # in both tiers -> fast 9678/595, smoke 7897/468.
+    # v0.40 task 002: +9 tests / +1 module (tests/test_spend_provider_counters.py),
+    # in both tiers -> fast 9687/596, smoke 7906/469.
+    # v0.40 task 003: +14 tests / +1 module (tests/test_spend_provider_enforcement.py),
+    # in both tiers -> fast 9701/597, smoke 7920/470.
+    # v0.40 task 004: +9 tests net (tests/test_spend_provider_keys.py, +8;
+    # tests/test_cli_spend_caps.py, +1), in both tiers -> fast 9710/597,
+    # smoke 7929/470.
+    # v0.40 task 005: +16 tests / +1 module (tests/test_spend_provider_interrupt.py),
+    # in both tiers -> fast 9726/598, smoke 7945/471.
+    # v0.40 task 006: +44 tests / +1 module (tests/test_budget_spend_provider.py),
+    # in both tiers -> fast 9770/599, smoke 7989/472.
+    # v0.40 task 007: +12 tests / +1 module (tests/test_spend_provider_display.py),
+    # in both tiers -> fast 9782/600, smoke 8001/473.
+    # v0.40 task 008: +2 tests (tests/test_hub_spend_bars.py), in both tiers
+    # -> fast 9784/600, smoke 8003/473.
+    # v0.40 task 009: +12 tests / +1 module (tests/test_spend_provider_compat_039.py;
+    # the guard, release-version tests), in both tiers -> fast 9796/601, smoke 8015/474.
+    # v0.40 task 009 retry: +10 tests (tests/test_no_spend_caps_run_unchanged.py:
+    # the 0.39 goldens, the hat- and total-spelled provider checks), in both
+    # tiers -> fast 9806/601, smoke 8025/474.
+    # v0.40 task 009 second retry: +4 tests (tests/test_budget_spend_provider.py:
+    # the engine's live unpriceable-provider refusal), in both tiers -> fast
+    # 9810/601, smoke 8029/474.
+    "fast": {"tests": 9810, "modules": 601},
+    "smoke": {"tests": 8029, "modules": 474},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

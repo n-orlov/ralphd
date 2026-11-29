@@ -1,4 +1,4 @@
-"""v0.39 G: the package version is the one this wave ships, in both places a
+"""v0.39 G, v0.40 G: the package version is the one this wave ships, in both places a
 build reads it (`pyproject.toml` and `ralphd.__version__`), and the version
 `docs/api.md` shows for `GET /version` is the same one."""
 
@@ -15,7 +15,7 @@ import ralphd
 pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
 ROOT = Path(__file__).resolve().parent.parent
-RELEASE = "0.39.0"
+RELEASE = "0.40.0"
 
 
 def test_pyproject_and_the_package_name_the_same_release():
@@ -54,4 +54,26 @@ DOC_NEEDLES = {
 def test_the_documents_describe_spend_caps_and_the_minimums(doc):
     text = (ROOT / doc).read_text()
     missing = [n for n in DOC_NEEDLES[doc] if n not in text]
+    assert not missing, f"{doc} does not mention {missing}"
+
+
+# v0.40 G: the same four documents describe provider caps in the present tense.
+PROVIDER_NEEDLES = {
+    "SPEC.md": ["spend:<provider>", "spend:<provider>:approach", "kind: provider",
+                "inert", "aigw-openai", "`providers`"],
+    "docs/cli.md": ["spend:<provider>", "spend:<provider>:approach",
+                    "kind: provider", "inert", "aigw-openai",
+                    "providers in use"],
+    "docs/api.md": ["spend:<provider>", "spend:<provider>:approach",
+                    "kind: provider", "inert", "aigw-openai"],
+    "docs/solution-tech-spec.md": [
+        "spend:<provider>", "spend:<provider>:approach", "`kind`", "inert",
+        "check_key", "lineup_hats", "provider counters"],
+}
+
+
+@pytest.mark.parametrize("doc", sorted(PROVIDER_NEEDLES))
+def test_the_documents_describe_provider_spend_caps(doc):
+    text = (ROOT / doc).read_text()
+    missing = [n for n in PROVIDER_NEEDLES[doc] if n not in text]
     assert not missing, f"{doc} does not mention {missing}"

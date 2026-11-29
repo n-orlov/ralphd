@@ -609,7 +609,7 @@ out of scope (#319 item 2).
 | `src/ralphd/engine/api.py` | The FastAPI app: every route in §3.1, bearer-token enforcement, the SSE event stream, `GET /logs` tail and live-follow on top of `log_merge`, `PATCH /config/budget`, and the config CRUD that writes into the overlay and re-places creds/skills immediately. |
 | `src/ralphd/engine/faults.py` | `classify_fault()` — a pure function mapping a finished iteration to `"infra"`, `"work"`, `"signal"`, `"rate_limit"`, `"refused"` or `None` (§8.2), with `INFRA_SIGNATURES` and `REFUSED_SIGNATURES` as the two reviewable signature tables (one row per pattern, labelled by family) and the `aborted`/operator carve-out. No engine state. |
 | `src/ralphd/engine/pricing.py` | `PricingMap`: the optional host-side per-million-token rate table with gateway alias globs and declared-free patterns, used *only* when the provider quoted no usable price, producing a cost marked derived and never merged into `costUSD`. `PricingChain` layers the operator map over a built-in table so exactly one of them prices any message, and `resolve_pricing()` builds whichever of the two `price_strategy` asks for (§8.6). |
-| `src/ralphd/engine/spend_caps.py` | Spend caps (#321, §6.2 `spend_caps`): the valid names (`MODEL_HATS` plus `total`) and levels (`overall`, `per_approach`), validation of a block or a `HAT=USD` flag, `resolve()` (registry < template < flag, per hat and per level, each entry stamped with its source), `normalize_recorded()` (the engine's read of `job.yaml`) and the unpriceable check `ralphctl start` runs before any run directory exists. |
+| `src/ralphd/engine/spend_caps.py` | Spend caps (#321, §6.2 `spend_caps`): the valid keys (`MODEL_HATS`, `total` and a provider name) and levels (`overall`, `per_approach`), validation of a block or a `HAT=USD` flag, `resolve()` (registry < template < flag, per hat and per level, each entry stamped with its source), `normalize_recorded()` (the engine's read of `job.yaml`) and the unpriceable check `ralphctl start` runs before any run directory exists. |
 | `src/ralphd/engine/pricing_aws.py` | The shipped AWS Bedrock rate table: canonical per-model USD/Mtok rates, a generated alias map for the gateway spellings, and a machine-readable `AS_OF` date with a `staleness()` verdict. Exposed as a `PricingMap` through `pricing_map()`, so there is one matcher rather than a second resolver, and refreshed by `tools/refresh_bedrock_rates.py`. |
 | `src/ralphd/engine/redact.py` | The mechanical secret scrubber: build the value set from env vars and placed cred files, rebuild it after any creds/llm mutation, keep it in memory only, and expose `scrub_text` to the three write/serve points. `scrub_text` and the `codex` wrapper's mask share `mask_values`, which masks a value however JSON escaping spells it, at any nesting depth (§13.1). Enforces the ≥8-character floor. |
 | `src/ralphd/harness/__init__.py` | The package for agent harnesses other than pi; docstring only. |
@@ -1490,7 +1490,7 @@ the run; the run goes on by itself, or ends with a named cause.
 |---|---|---|
 | **No progress**: three consecutive worker iterations make no progress, on any approach, whether or not the approach gained commits (`approachProgressed` on the `log` event records it) | Archives the approach (`approaches/NN/`) and replans on approach + 1 over the same workspace tree: `worker -> replan` on the `stagnation_exhausted` edge, then `planning` | the next approach's `planning` |
 | **No progress with no approach left** | The same archive, then `replan` finds `approach == max_approaches` | `exhausted`, `exhaustedBudget: approaches`, `verdict: null`; `ralphctl resume --approaches +N` continues at the replan |
-| **A spend cap is spent** (§4.5): a hat is about to be dispatched whose own cap or `total`'s has been reached | The hat is not dispatched. An overall cap, or a per-approach cap on the last approach, holds the run; a per-approach cap on any other approach archives it and replans on approach + 1, like a no-progress approach | `exhausted` with `exhaustedBudget: spend:<hat>`, `spend:total` or `spend:<hat>:approach`, `verdict: null`; or the next approach's `planning` |
+| **A spend cap is spent** (§4.5): a hat is about to be dispatched whose own cap, its model's provider's cap or `total`'s has been reached | The hat is not dispatched. An overall cap, or a per-approach cap on the last approach, holds the run; a per-approach cap on any other approach archives it and replans on approach + 1, like a no-progress approach | `exhausted` with `exhaustedBudget: spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, `verdict: null`; or the next approach's `planning` |
 | **Exhausted forced split child**: a `superseded` parent's own split child spends its `progressBudget` | The doomed second split is not dispatched; the same archive-and-replan as a no-progress approach | as the two rows above |
 | **Same structural wall twice**: this approach stalled on the blocker signature the previous approach recorded (`blockerSignatures`), and another approach would still follow | Ends `failed` instead of spending an approach on the same wall; with no approach left the run holds `exhausted` instead | `failed` (a successor approach was left) or `exhausted` |
 | **Dependency cycle** among actionable tasks, or an actionable task's `dependsOn` naming an id that is not in the plan (first graph fault on this approach) | An uncharged replan of the SAME approach, the way `empty_plan` is: `worker -> replan` on `unschedulable_task_graph`, `replan -> planning` on `graph_fault_excluded_from_charge`; the planning prompt names the offending edges and the tasks blocked behind them. `graphFaultApproaches` on status.json records the approach and a `graph_fault` event is emitted | `planning` on the same approach number, `health: degraded` |
@@ -1987,12 +1987,30 @@ outcome below. What follows depends on the cap:
 | cap spent | what the engine does | `exhaustedBudget` |
 |---|---|---|
 | **overall**, on a hat | the run holds `exhausted` exactly as the iteration budget holds it (`_finish_exhausted`) | `spend:<hat>` |
+| **overall**, on a provider (v0.40, #325) | the same | `spend:<provider>` (`spend:aigw-openai`) |
 | **overall**, on `total` | the same | `spend:total` |
 | **per approach**, not the last approach | the approach is archived (`approaches/NN/`) and the run replans as approach + 1 through the same `stagnation_exhausted` edge into `replan` a stalled approach takes (`replan -> planning` follows), from whichever step was about to dispatch: `planning`, `worker`, `review` and the peer verdict gate declare that edge themselves, and `steer`, the peer plan review and `verify` carry it as an engine-only edge (`transitions.ENGINE_EDGES`, never offered to a hat or the router). The next approach's per-approach counters start at zero while the overall counters carry on | none, the run goes on |
-| **per approach**, last approach (`approach == max_approaches`) | the run holds `exhausted` | `spend:<hat>:approach` (`spend:total:approach` for `total`) |
+| **per approach**, last approach (`approach == max_approaches`) | the run holds `exhausted` | `spend:<hat>:approach` (`spend:total:approach` for `total`, and `spend:<provider>:approach` for a provider) |
 
-The hold's `reason` opens `exhausted: spend:<hat>` and names the level, the hat,
-the spend and the cap; `ralphctl status` shows `exhausted (spend:<hat>)`. A
+**The provider check (v0.40, #325).** A provider cap (`spend_caps` key a provider
+name, §6.2) is checked at the same boundary as the hat caps, against the provider
+counters (`spend.providers`, §8.6). The provider checked is that of the model ref about to
+be dispatched: the ref the dispatch itself resolves (`_dispatch_bundle`, so the tier leaf
+of a tiered hat), or the router's own model for a side call. A hat whose model moves to
+another provider in `job.yaml` and is resumed counts its next iteration under the new
+provider; its earlier spend stays with the old one. When more than one spent cap blocks
+a dispatch, the cap reported is chosen in a fixed order: overall before per-approach,
+then, within a level, the hat's own cap, then the provider's, then `total`'s. A provider cap
+acts exactly as a hat cap does: an overall one holds the run `exhausted` with
+`spend:<provider>`, no hat on that provider is dispatched after it while a hat on
+another provider keeps running until then, and a per-approach one archives a non-last
+approach and replans (the next approach's provider counter starting at zero while the
+overall one carries on), or holds the run `exhausted` with `spend:<provider>:approach`
+on the last approach. The `spend.exhausted` event's `hat` field names the provider.
+
+The hold's `reason` opens `exhausted: spend:<hat>` (`spend:<provider>` for a provider
+cap) and names the level, the hat or provider, the spend and the cap; `ralphctl status`
+shows `exhausted (spend:<hat>)` (`exhausted (spend:<provider>)`). A
 `resume` without lifting the spent cap is refused (exit `2`): `resume` compares
 the `spend_caps` in the run's `job.yaml` with the counters in `status.json` and,
 while any cap (either level; the per-approach caps against the current
@@ -2031,7 +2049,7 @@ kill, not a reflection failure, so no `FAILED.md` and no contract re-ask), and a
 reflection attempt that failed on its own before a spent cap refused its retry
 or re-ask keeps its ordinary failure record (`ok: false`, `FAILED.md`). In every
 case the cap's action then replaces the settled outcome -- the run
-holds `exhausted` with `spend:<hat>`, `spend:total` or `spend:<hat>:approach` (an
+holds `exhausted` with `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach` (an
 overall cap, or a per-approach cap on the last approach), or archives the
 approach and replans (a per-approach cap on any other approach, after which the
 job loop runs again and the new approach is reflected on within its own
@@ -2040,17 +2058,33 @@ its post-mortem. An operator abort keeps its veto over a spent reflect cap.
 
 Spend against caps is shown on four surfaces, all shaped by one function
 (`engine/spend_caps.py`), so the figures agree. `ralphctl status` prints a
-`spend caps:` block with one line per capped hat (and `total`), e.g.
+`spend caps:` block with one line per capped hat, then one per capped
+provider, then `total`, e.g.
 `review  $38.10 / $150 overall · $12.40 / $50 this approach` (spend / cap; a
-level with no cap is left out). `status --json` and `GET /status` carry the
-same figures as `spendCaps`, one `{hat, notional, overall, perApproach, line}`
-entry per capped hat, each level `{cap, spend, source}` or `null`. A hat whose
+level with no cap is left out). The provider lines name the hats whose models
+run on each provider: `aigw-openai (worker, verify, review)  $21.40 / $100 overall`.
+`status --json` and `GET /status` carry the same figures as `spendCaps`, one
+`{hat, kind, notional, label, overall, perApproach, line}` entry per capped key,
+each level `{cap, spend, source}` or `null`. `hat` is the cap's key and `kind`
+says what it is: `hat`, `provider` or `total`; a `kind: provider` entry also has
+`hats` (the hats whose models run on it) and `inert`. A hat whose
 route bills nothing per token counts its list-equivalent price, so its line
 ends `(notional, list-equivalent)` and its entry has `notional: true`; `total`
-is notional when any hat is. `ralphctl cost` prints a `spend caps:` group with
-each cap beside its spend, overall and then per approach (`spendCaps` entries
-`{hat, notional, overall, approaches}` in `--json`). A run with no caps prints
-none of it and carries no `spendCaps` key.
+is notional when any hat is, and a provider when any of its hats is. A provider
+cap no model of the lineup runs on (accepted from the registry or a template)
+is inert: its line ends `(unused, inert cap)` and its entry has `inert: true`.
+`ralphctl cost` prints a `spend caps:` group with each cap beside its spend,
+overall and then per approach, with provider rows named with their hats
+(`spendCaps` entries `{hat, kind, notional, label, overall, approaches}` in
+`--json`). A run with no caps prints none of it and carries no `spendCaps` key.
+The `spend.warning`, `spend.exhausted` and `spend.interrupted` events of a
+provider cap carry `kind: provider` and the cap's key, the provider name, in
+`hat` (a hat's or `total`'s events keep their 0.39 fields), and the configured
+notifier receives the warning and the exhaustion as it does a hat's.
+`spend.unpriced` is an iteration's event, not a cap's: its `hat` stays the hat
+that ran, and when the model's provider carries a cap it adds `kind: provider`
+and the provider name in `provider`, its `counted` being the amount added to
+that provider's overall and per-approach counters.
 
 An iteration that comes back **unpriced** on a capped hat -- tokens billed that
 nothing priced (`state` marks it: `costPriced: false`, an implausible zero quote,
@@ -2071,11 +2105,20 @@ hands the runner a `SpendWatch` -- the caps the hat is subject to (its own and
 `total`'s, at both levels), the counters before the iteration (overall, and the
 current approach's) and the run's event writer -- only for a hat that carries a
 cap; any other iteration, and every iteration of a run with no caps, runs
-exactly as before. After each assistant message the runner folds into the
-iteration's usage, it adds the **running cost** to the hat's prior spend and
-compares the sum with every cap, overall before per-approach, the hat's own
-before `total`'s; a cap is crossed once the sum reaches it, the same rule as the
-dispatch check. The first message that does so ends the iteration through the
+exactly as before. A cap on a **provider** (v0.40) is one of the caps the hat is
+subject to: the watch carries the provider of the model ref the iteration runs
+on (the tier leaf for a tiered hat), so a cap on that provider alone, with no hat
+cap and no `total` cap, is enough for the engine to hand the runner a watch, and
+the watch holds the iteration to it with the provider's own counter (overall, and
+the current approach's) as the prior spend. A cap on any other provider never
+applies to it, and a provider whose name is a hat name or `total` is no provider
+key: its counter never stands in for that hat's or the run total's. After each
+assistant message the runner folds into the iteration's usage, it adds the
+**running cost** to each capped key's own prior spend -- the hat's counter for
+the hat's cap, the provider's counter for the provider's cap, the run total for
+`total`'s -- and compares each sum with its cap, overall before per-approach, within a level the
+hat's own, then the provider's, then `total`'s; a cap is crossed once the sum
+reaches it, the same rule as the dispatch check. The first message that does so ends the iteration through the
 `iteration_timeout_s` kill path: the runner stops reading its stream (no later
 message is folded), `SIGINT`s the agent's process group, waits the shutdown grace
 and `SIGKILL`s what is left, and the result carries the timeout verdict (`timedOut`) with a non-zero exit
@@ -2085,9 +2128,12 @@ workspace, and the iteration is a recorded failure like any timeout (its
 `meta.json` also carries `spendInterrupted: true`), charged and never classified
 `infra`, even when the runner reported its cost with no token counts (§8.2's
 `produced_traffic`). The runner emits
-`spend.interrupted` (§5.4) with the capped `hat` (a hat name or `total`), the
-`level`, the `cap`, the `spend` (prior plus running cost at the crossing) and the
-`overshoot` (`spend - cap`). Rule B.2 then applies unchanged at the next
+`spend.interrupted` (§5.4) with the capped `hat` (a hat name, a provider name or `total`), the
+`level`, the `cap`, the `spend` (the capped key's prior spend plus the running cost at the crossing) and the
+`overshoot` (`spend - cap`). The provider interrupt discards the claim the
+iteration streamed and keeps its workspace edits like any other, and rule B.2 for
+that provider (`spend:<provider>`, `spend:<provider>:approach`) then applies at
+the next boundary. Rule B.2 applies unchanged at the next
 boundary: the iteration's cost is counted, the dispatch check finds the cap
 spent, and the run ends `exhausted` (an overall cap, or a per-approach cap on the
 last approach) or archives the approach and replans (a per-approach cap on any
@@ -2939,7 +2985,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `verdict` | string \| null | `verified` \| `verified-with-residuals` \| `unverified` \| `unreviewed`; `null` until terminal, and also the value while `state` is the non-terminal `exhausted` hold (a budget exhaustion does not end the approach terminal, see §4.5) -- `verified-with-residuals` (task 012, requirement D.3) is review's own VERIFIED edge written instead of plain `verified` when the settled findings channel carries at least one `severity: "residual"` finding (`LoopSupervisor._review_success_verdict_label`), so a clean approach still reads `verified`; `unverified` is the ordinary negative (review ran and rejected with no approach/budget left, or the run was aborted). A deadline that lands mid-review (self-loop exhaustion) used to write `unreviewed` here too; v0.24 task 009 (requirement B.2, #169) carved that case out to carry `null` instead (`reason` still reads `"deadline during review"`), because the run is resumable and a resumed review may still render a real verdict -- `unreviewed` is written by exactly THREE cases, all in `_finish_tail_unverified` and all reached only when the iteration/wall-clock budget is ALSO exhausted at that point: (a) review ran to completion and its own contract ladder never got a readable verdict claim out of the hat (`LoopSupervisor._review_contract_unrepaired`, GH #209 defect 2), so `reason` reads `"review never produced a parseable contract payload; no verdict was ever scored"` (or names the spent outage budget), since a run with budget left instead retries review -- its `judge_retry_max` judge retries first, then under the infra outage budget (v0.36 F.3) -- and ends `unreviewed` the same way once that budget is spent; (b) #300: review rendered `verified`, but the peer verdict gate produced no verdict at all across its first attempt and every `judge_retry_max` retry (`output_truncated` or `empty_reply`, `LoopSupervisor._park_judge_no_verdict`, §8.4), so `reason` names the gate (`"verdict_gate: no verdict: output truncated, and no budget or wall clock remained to ask again; review's verdict is unchanged and no rejection was recorded"`, or `no verdict: empty reply`), since a run with budget left instead retries the gate under the infra outage budget (v0.36 F.3), and ends `unreviewed` the same way once that budget is spent. and (c) #300: the review hat itself produced no verdict (`stopReason: length` with no text, or an exhausted contract ladder of empty replies, on its first attempt and every `judge_retry_max` retry, `LoopSupervisor._park_judge_no_verdict`, §8.4), so `reason` names review (`"review: no verdict: output truncated, and no budget or wall clock remained to ask again; no rejection was recorded and the recorded review verdict is unchanged"`), since a run with budget left instead retries review under the same outage budget, ending `unreviewed` once it is spent. In cases (b) and (c) the recorded review verdict is left as it is and `gateRejectionEnding` reads `"no_verdict_output_truncated"`: this `unreviewed` is a judging hat's silence, never a rejection. Either way `reason` is not a real rejection reason, and neither writer overrides an actual operator abort (which keeps `unverified`) |
 | `pendingTerminalState` | string | present only while `state` is `finishing`: the terminal state this run is going to become once the reflect window closes (§12.2) |
 | `reason` | string | why a non-succeeded run ended, including the `exhausted` hold's own note (§4.5); **episode-scoped** like `endedAt` |
-| `exhaustedBudget` | string | present only while `state` is `exhausted`: `iterations`, `time` or `approaches`, the budget that ran out, for which `ralphctl resume` needs a top-up of exactly that budget; or (v0.39, #321) `spend:<hat>`, `spend:total` or `spend:<hat>:approach`, the spend cap that was spent (an overall cap on a hat, the overall `total` cap, a per-approach cap on the last approach), for which `ralphctl resume` is refused, naming each cap still spent with its spend, until `ralphctl budget <run> --spend` or `--spend-approach` lifts it (§4.5, §10.4); no `--iterations`/`--timeout`/`--approaches` top-up lifts it; removed when the run resumes |
+| `exhaustedBudget` | string | present only while `state` is `exhausted`: `iterations`, `time` or `approaches`, the budget that ran out, for which `ralphctl resume` needs a top-up of exactly that budget; or (v0.39, #321) `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, the spend cap that was spent (an overall cap on a hat, the overall `total` cap, a per-approach cap on the last approach), for which `ralphctl resume` is refused, naming each cap still spent with its spend, until `ralphctl budget <run> --spend` or `--spend-approach` lifts it (§4.5, §10.4); no `--iterations`/`--timeout`/`--approaches` top-up lifts it; removed when the run resumes |
 | `ending` | string | present only on a run that ended `failed` for a named structural cause rather than a verdict (v0.36 requirement F). `"unschedulable_task_graph"`: a second `dependsOn` cycle or unresolvable edge on the same approach, after the uncharged replan the first one took (§4.2). The rate-limit-ceiling ending: the rate-limit waiting ceiling was reached (§4.2, §8.4); `ralphctl resume --rate-limit-wait +N` resumes it. The refusal ending: the provider refused an iteration (§4.2, §8.2); fix the LLM profile or credentials (`PUT /config/llm`), then `ralphctl resume`. The identifier table in the compatibility text below spells both values. Cleared when a new episode starts (`ralphctl resume`). Absent otherwise |
 | `graphFaultApproaches` | array | `[<approach>, ...]` -- the approaches that already took the uncharged graph-fault replan (v0.36 requirement F.2, §4.2), written by `_self_heal_graph_fault` so a fresh process sees it: a second graph fault on an approach listed here ends the run `failed` with `ending: "unschedulable_task_graph"`. Absent for a run that never had a graph fault |
 | `termination` | object \| null | present only for the CURRENT episode, and only once it was told to stop: `{class, action, at, signal, reason, evidence}`, where `class` is `operator` (someone asked through `POST /abort`) or `self-inflicted` (a signal reached the engine and nobody claimed it — §4.6). `evidence` is the last tool call before the signal (`{iteration, tool, args, transcript}`) or `null`. Task 005 (#173): a resume that opens a fresh episode folds the SUPERSEDED episode's `termination` into the matching `previousEndings` entry (below) and **removes the top-level key outright** (not `null`: a presence test is how consumers ask "was this run told to stop?"), so a run stopped by an operator and then resumed into a clean ending carries no `termination` key at all, and a `--json` consumer/the hub/any future classifier reading a terminal run's `termination` is reading the CURRENT episode's own record, never a stale one two episodes old |
@@ -2949,7 +2995,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `deadlineBeatVerdict` | object \| absent | present only on a `failed`/`unverified` terminal write where every task was done, `COMPLETE` was already honoured, and review never rendered a verdict because the deadline took the last attempt (v0.10 requirement B, #72): `{deadline, completeHonouredAt}`, naming the wall-clock deadline and the `ts` of the honoured `COMPLETE` event -- see §4.2 |
 | `onComplete` | string | `exit` \| `idle` |
 | `usage` | object | token and cost totals, plus `byPhase`, `byApproach` and `byTier` buckets |
-| `spend` | object \| absent | v0.39 (#321): the spend counters, `{overall: {<hat>: usd, total: usd}, byApproach: {"<n>": {<hat>: usd, total: usd}}}`, in dollars. See §8.6 "What counts as spend". Absent on a run with no finished iteration; a run dir from 0.38 gets it rebuilt at engine start |
+| `spend` | object \| absent | v0.39 (#321): the spend counters, `{overall: {<hat>: usd, total: usd}, byApproach: {"<n>": {<hat>: usd, total: usd}}}`, in dollars. See §8.6 "What counts as spend". Absent on a run with no finished iteration; a run dir from 0.38 gets it rebuilt at engine start. v0.40 (#325) adds a sibling `providers: {overall: {<provider>: usd}, byApproach: {"<n>": {<provider>: usd}}}`, the same spend per provider (the provider of the iteration's `model`); a 0.39 `spend` has none and gets it rebuilt from the iteration records' `model` |
 | `spendWarned` | array of strings \| absent | v0.39 (#321): the spend caps already warned about (`spend.warning`, §4.5), one string per cap and approach (`<level>[:<approach>]:<hat>:<cap>`), so a resumed run does not warn twice. Absent until a cap first reaches 80 % |
 | `createdAt` | string | UTC ISO-8601, first status write |
 | `startedAt` | string | when the loop entered `running` in the CURRENT episode; each episode rewrites it |
@@ -3765,10 +3811,10 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `reflect_done` | `ok`, `error` | the reflect phase's verdict |
 | `reflect_tombstone_cleared` | `path` | a successful reflect attempt removed a stale `reflection/FAILED.md` left by an earlier one (§12.2) |
 | `reflect_skipped` | `attempted`, `signal`, `reason` | a signal was taking the engine down, or a spend cap on `reflect` or `total` refused the reflection (`attempted: false`) or interrupted it mid-attempt (`attempted: true`; `signal` is null in both; §4.5), so the reflect phase rendered no verdict (§8.4) |
-| `spend.warning` | `hat`, `level`, `approach`, `cap`, `spend`, `threshold`, `source` | v0.39 (#321): a cap's spend first reached 80 % of it (`threshold` is `0.8`), once per overall cap and once per approach for a per-approach cap (§4.5). `hat` is the capped key (a hat or `total`), `level` is `overall` or `per_approach`, `approach` the approach it was reached in. The engine POSTs the same fact to the configured notifier (a `notification.sent`/`notification.failed` event follows). Emitted only on a run with `spend_caps` |
-| `spend.exhausted` | `hat`, `level`, `cap`, `spend`, `action`, `refusedHat`, `source` | v0.39 (#321): a hat was about to be dispatched past a spent spend cap and was not. `hat` is the capped key (a hat or `total`), `level` is `overall` or `per_approach`, `action` is `replan` (a per-approach cap on a non-last approach, from any step), or `exhausted`, whichever hat was refused, the post-terminal `reflect` included (§4.5). Emitted only on a run with `spend_caps`; the engine also POSTs it to the configured notifier |
-| `spend.unpriced` | `hat`, `model`, `rate`, `counted`, `number` | v0.39 (#321): an iteration on a capped hat came back unpriced and was counted at the highest rate the pricing chain knows for the model's family (`rate`, USD per million tokens per counter), `counted` dollars (§4.5) |
-| `spend.interrupted` | `hat`, `level`, `cap`, `spend`, `overshoot`, `source`, `iterationHat` | v0.39 (#321): a live iteration's running cost plus its hat's prior spend reached a spend cap and the runner ended the iteration through the `iteration_timeout_s` kill path (§4.5). `hat` is the capped key (a hat or `total`), `level` is `overall` or `per_approach`, `spend` is the figure at the crossing, `overshoot` is `spend - cap`, `iterationHat` the hat that was running. Emitted only on a run with `spend_caps`; the next dispatch check then applies B.2 |
+| `spend.warning` | `hat`, `level`, `approach`, `cap`, `spend`, `threshold`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a cap's spend first reached 80 % of it (`threshold` is `0.8`), once per overall cap and once per approach for a per-approach cap (§4.5). `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `approach` the approach it was reached in. The engine POSTs the same fact to the configured notifier (a `notification.sent`/`notification.failed` event follows). Emitted only on a run with `spend_caps` |
+| `spend.exhausted` | `hat`, `level`, `cap`, `spend`, `action`, `refusedHat`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a hat was about to be dispatched past a spent spend cap and was not. `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `action` is `replan` (a per-approach cap on a non-last approach, from any step), or `exhausted`, whichever hat was refused, the post-terminal `reflect` included (§4.5). Emitted only on a run with `spend_caps`; the engine also POSTs it to the configured notifier |
+| `spend.unpriced` | `hat`, `model`, `rate`, `counted`, `number`, `kind`, `provider` (the last two when the model's provider carries a cap: `kind: provider`) | v0.39 (#321): an iteration on a capped hat (v0.40: or on a capped provider, whose overall and per-approach counters take `counted`) came back unpriced and was counted at the highest rate the pricing chain knows for the model's family (`rate`, USD per million tokens per counter), `counted` dollars (§4.5) |
+| `spend.interrupted` | `hat`, `level`, `cap`, `spend`, `overshoot`, `source`, `iterationHat`, `kind` (provider caps only: `provider`) | v0.39 (#321): a live iteration's running cost plus the capped key's own prior spend (the hat's counter for a hat cap, the provider's counter for a provider cap, the run total for `total`) reached a spend cap and the runner ended the iteration through the `iteration_timeout_s` kill path (§4.5). `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `spend` is the figure at the crossing, `overshoot` is `spend - cap`, `iterationHat` the hat that was running. Emitted only on a run with `spend_caps`; the next dispatch check then applies B.2 |
 | `budget_changed` | `field`, `previous`, `iterations`\|`maxApproaches`\|`iterationTimeoutS`\|`jobDeadlineEpochS`\|`curePassCeiling`\|`rateLimitMaxWaitS`\|`spendCaps`, `delta`, `iterationsUsed` (`iterations` field only), `source` | a live-engine budget knob was changed in flight via `PATCH /config/budget` -- task 003/#94 (a) widens `field` past `iterations` alone, task 010 (v0.27 requirement C.3) adds `curePassCeiling`, `rateLimitMaxWaitS` is the rate-limit wait ceiling (§8.4), and `spendCaps` (v0.39, #321; carries `previous` and `spendCaps`, the caps before and after, and no `delta`) is a `budget --spend`/`--spend-approach` change |
 | `log` | `level`, `message` | anything the loop wants an operator to see: a no-progress approach, batching violations, instant-failure streaks, abort diagnostics |
 | `operator_escalation` | `approach`, `reason` (the escalating park's own key -- review's, the gate's or a plan phase gate's `phase_gate_operator_input_needed`, which also carries `planPhase`, §5.2's identifier table; all carry `replanAvailable`), `escalation`, and -- v0.23 requirement A.7 (#224, task 017; cure task cure-01-04, F04, widens the scope below) -- six more fields on EVERY review ladder park (an `awaiting_input` park, whichever trigger held it; a pause handed no `cure_preview` builds these off `LoopSupervisor._effective_cure_preview`'s own fresh `state.cure_pass_preview` walk over the current tasks and its blocking findings) -- never on any other park in this list: `taskIdsValidatedToPending` (`state.cure_pass_preview`'s own `reopenedTaskIds`, `[]` when nothing would be reopened), `insertCount` (that same preview's `insertCount`, still counted even when nothing would be reopened), `costSpentThisApproach`/`tokensSpentThisApproach` (`usage.byApproach[str(approach)]`'s own `state.format_cost` text and `totalTokens`, both possibly `null` for an approach with no usage yet), `approachOfMax` (`"approach <n> of <N>"`), and `hubLink` -- `JobConfig.hub_base_url` (optional, `RALPHD_HUB_BASE_URL` or a job.yaml `hub_base_url:` key, unconfigured by default, same shape as `notifier_url`) joined with `"/#/run/<runId>"` when configured, else the hub's own default loopback host with no port (`"http://127.0.0.1/#/run/<runId>"` -- the engine has no channel to learn the port `ralphctl ui --port` chose), never the bare relative fragment F04 named as not actionable from a phone notification. Task 007 (v0.26, #269) adds a SEVENTH field to that same widened set, `nextStepIfUnanswered` -- `"cure_pass"` \| `"archive_and_replan"` \| `"finishing"` (cure task cure-01-05, PRD v0.27 requirement C.4, DoD 3, adds the third value), `LoopSupervisor._review_cure_pass_available(approach)`'s own fresh, read-only verdict at the moment of pausing (never inferred from `taskIdsValidatedToPending`/`insertCount` above -- a reviewer-requested gate can be curable while reopening nothing), refined by `replan_available`/`approach < cfg.max_approaches` when no cure pass is available -- `"archive_and_replan"` when a fresh approach is still budgeted, `"finishing"` when this pause fires on the run's own LAST approach, since the archive/replan-or-finish tail (`_step_review`/`_step_verdict_gate`) then ends the run instead of starting a new one -- so the hub's own `parkedQuestion.consequence` (below) can name which of the three an unanswered pause is about to take without re-deriving it. Task 011 (v0.27 requirement C.4, #275), extended by cure task cure-01-05 and widened once more by task 003 (this wave): the six-item preview itself now names the edge `nextStepIfUnanswered` names, not the raw findings' own reopen prediction, whenever those two disagree -- exactly when `LoopSupervisor._review_cure_pass_available` says no, whatever the reason: the approach's own cure-round allowance already spent (`LoopSupervisor._cure_pass_ceiling_spent`; a same-set or superset rejection is not a reason on its own, since with rounds left it spends a round and cures, v0.36 requirement C.2), OR the findings were never curable at all (a mixed set, an all-incurable set, a criteria-tamper finding) -- reads `taskIdsValidatedToPending: []`/`insertCount: 0` here, never the real reopen/insert numbers a cure pass over the identical findings would have produced (task 003: before this task, a mixed/all-incurable set's own preview still read its "honest partial" `state.cure_pass_preview` reopen/insert count computed off the findings themselves -- one slot per finding whether or not that finding was itself curable -- even though no cure pass ever ran over it either; `_review_cure_pass_available` alone, not a narrower "was this structurally curable" gate first, is what this task's zeroing now keys off). The `escalation` text names the live lever that would change the outcome (`ralphctl budget <run> --cure-passes +N|N`, v0.27 requirement C.3, task 010) ONLY when the spent allowance is that actual cause -- never for a mixed/all-incurable set, which raising the allowance cannot fix. The delivered notification digest (`LoopSupervisor._operator_escalation_digest_text`) carries that note on exactly the same condition as the `escalation` text, and the note contrasts the cure edge with the edge an unanswered pause takes -- archive-and-replan while an approach is left, finishing the run on the last one. A park whose trigger is `cure_rounds_spent` names it too, on both surfaces, when the approach's cure-round allowance is what refuses its all-curable rejection a cure pass. The gate's park now carries this SAME six-item payload too (before task 011 it carried none): the gate's own C.1 park fires ONLY when the current approach's shared cure-round allowance is spent (task 002, this wave: for every blocking-set shape, not only the all-curable one), so its preview is always the zeroed `taskIdsValidatedToPending: []`/`insertCount: 0`; its text and its delivered notification digest both name `--cure-passes` only for an all-curable rejection (raising the ceiling cannot cure a mixed/all-incurable one, so that note is never appended to either surface for it) -- but (cure-01-05) `nextStepIfUnanswered` still reads `"finishing"`, never `"archive_and_replan"`, on this pause's own last approach, and (task 002) for ANY mixed/all-incurable rejection whatever approaches remain. The rendered `escalation` text for every one of these pauses also names each blocking finding's own `cured_when` verbatim, beside its `clause`/`evidence` (cure task cure-01-04, F04) | the engine paused or parked itself (§4.6): a rejection ladder park (§4.2), or one of the non-findings holds below; `reason` tells them apart. A no-progress approach, dependency-graph faults and a broken review channel raise no escalation (v0.36 requirements F, §4.2). v0.36 requirement B: review's park key names review's rejection-ladder park (§4.2, state `awaiting_input`) -- a rejection whose unwaived blocking findings include a `curable: false` one, that the reviewer escalated with `raise_operator_gate`, or that arrives with the approach's cure rounds spent holds, ON by default (`JobConfig.operator_input_needed_pause`), with `replanAvailable` recording whether an unanswered park would replan or end the approach budget. v0.27 requirement C.1 (task 008) adds the gate's park key: the peer verdict gate's park by the same ladder, for every blocking-set shape -- all-curable, mixed and all-incurable alike -- when a blocking finding is `curable: false` or the approach's `cure_pass_ceiling` allowance is spent. The 0.35 discretionary gate, repeated-signature park and per-ruling re-park are gone: nothing else raises this event for a rejection. Task 001 (PRD requirement A, #269): for review's park, this event's own `escalation` field always keeps the FULL text above, unedited; the notification actually POSTED for either park reason is a separate, bounded DIGEST (§4.6) that never carries a finding's evidence. Task 002 (#269 follow-on): each finding's own `resolve with:` `ralphctl amend` invocation -- present on the FULL text of every pause reason in this list, never only the two the digest above covers -- now names the finding by id (`F<n>`, matching the `Finding <n> (...)` header immediately above it) plus its own `clause`, instead of repeating that finding's `evidence` a second time inside the `--waive` argument; the evidence still appears exactly once, on the finding's own `evidence:` line, never inside the resolve command too |
@@ -4133,7 +4179,7 @@ Every field:
 | `thinking_overrides` | map hat→setting | `{}` | per-hat thinking/reasoning table (task 007, §4.7), same key vocabulary as `model_overrides` but never merged into it -- a model ref and its thinking setting are two independent axes. Each entry is either a plain `pi --thinking` string (the same vocabulary `thinking` speaks) or a provider-shaped object (`{thinking: ...}`/`{effort: ...}`); read together with `model_overrides` by `JobConfig.bundle_for`/`tiers.resolve_bundle` into a hat's `(model, thinking)` bundle. `job.yaml`-only |
 | `model_tiers` | map hat→tier→leaf | `{}` | the hat x tier host map's own job.yaml surface (task 002, §4.7): one leaf per `(hat, tier)` rung a job.yaml wants to name explicitly, `hat`/`tier` drawn from `MODEL_HATS`/`tiers.TIERS` (`trivial\|normal\|hard`) and `leaf` shaped like a `model_overrides` entry widened with an optional `model` key (`{model: ..., thinking: ...}`/`{model: ..., effort: ...}`, or a plain ref string). A rung this table leaves unset falls through to `bundle_for`'s already-resolved bundle for that hat, so a job.yaml naming only `model`/`models` still collapses every rung to the same bundle -- see §4.7. Settable in `job.yaml` directly, or from `start` with the repeatable `--model-for-tier HAT:TIER=REF` flag (task 004, §10.2), which merges rung by rung into this table over the `--template`'s and the registry's own `model_tiers:` key |
 | `harnesses` | map hat→harness | `{}` | the agent harness each hat runs on, one of `pi\|claude-code\|codex` (§4.7); `hat` is drawn from `MODEL_HATS`. An absent hat runs on `pi`, and an unrecognised hat name follows `planning`. A hat's tiers all share its harness. `start` writes the resolved map with every hat in `MODEL_HATS`, merging per hat, weakest to strongest: the LLM profile's `harness:` (§7.1) < the registry `config.yaml`'s `harnesses:` < the `--template`'s `harnesses:` < the repeatable `--harness-for HAT=NAME` flag (§10.2); an unknown hat or harness name in any layer exits `2`. `resume` replays the written map unchanged, and a job.yaml with no `harnesses:` key resolves every hat to `pi` |
-| `spend_caps` | map level→hat→entry | `{}` | optional spend caps in USD (#321): two maps, `overall` (the run so far) and `per_approach` (one approach), each from a hat name to `{usd, source}`. A hat name is one of `MODEL_HATS` (`planning`, `worker`, `verify`, `review`, `plan_review`, `reflect`, `router`, `steer`, `verdict_gate`) or the pseudo-hat `total` (every hat together); any other key, level or a zero, negative or non-numeric amount is refused with the list of valid names. `source` is the layer that set the entry: `registry`, `template`, `flag` or `budget` (`ralphctl budget <run> --spend HAT=+USD|USD|none` and `--spend-approach` top up, set or remove an entry and write `budget`, so the change survives a `resume`; removing the last entry removes the key; the unpriceable refusal below applies to them too). `start` resolves per hat and per level, weakest to strongest: the registry `config.yaml`'s `spend_caps:` < the `--template`'s `spend_caps:` < the repeatable `--spend-cap HAT=USD` (overall) and `--spend-cap-approach HAT=USD` (per approach) flags (§10.2), so a flag for one hat replaces only that one entry; the registry and template layers write a bare number (`review: 20`). `start` writes the resolved map, and the engine reads caps from this key and nowhere else. A run with no caps writes no `spend_caps:` key and behaves as before. `start` exits `2` when a cap names a hat whose resolved model (its plain model and every tier leaf) has no rate in the operator `pricing:` map or the `price_strategy` table, a model declared in `free:` counting as priced: the message names the hat, its model and `no price in the pricing chain`. A `total` cap is refused when any hat of the lineup is unpriceable, naming each. The refusal comes before any run directory exists |
+| `spend_caps` | map level→hat→entry | `{}` | optional spend caps in USD (#321): two maps, `overall` (the run so far) and `per_approach` (one approach), each from a hat name to `{usd, source}`. A hat name is one of `MODEL_HATS` (`planning`, `worker`, `verify`, `review`, `plan_review`, `reflect`, `router`, `steer`, `verdict_gate`) or the pseudo-hat `total` (every hat together), or a provider name matching `^[a-z0-9][a-z0-9._-]*$` (the provider half of a pi `provider/model` ref, e.g. `aigw-openai`), a key spelled as a hat name being that hat; any other key, level or a zero, negative or non-numeric amount is refused with the valid hat names, `total` and the provider shape. `source` is the layer that set the entry: `registry`, `template`, `flag` or `budget` (`ralphctl budget <run> --spend HAT=+USD|USD|none` and `--spend-approach` top up, set or remove an entry and write `budget`, so the change survives a `resume`; removing the last entry removes the key; the unpriceable refusal below applies to them too). `start` resolves per hat and per level, weakest to strongest: the registry `config.yaml`'s `spend_caps:` < the `--template`'s `spend_caps:` < the repeatable `--spend-cap HAT=USD` (overall) and `--spend-cap-approach HAT=USD` (per approach) flags (§10.2), so a flag for one hat replaces only that one entry; the registry and template layers write a bare number (`review: 20`). `start` writes the resolved map, and the engine reads caps from this key and nowhere else. A run with no caps writes no `spend_caps:` key and behaves as before. A provider cap from the registry or a template may name a provider that no model of the resolved lineup (each hat's plain model and every tier leaf) runs on: `start` accepts it and records it with its source, and it is inert (no iteration is charged to that provider, so it never exhausts and no `spend.exhausted` names it). `start` exits `2` when `--spend-cap` or `--spend-cap-approach` names such a provider, listing the providers in use, every hat name and `total`. `start` also exits `2` when a cap names a hat whose resolved model (its plain model and every tier leaf) has no rate in the operator `pricing:` map or the `price_strategy` table, a model declared in `free:` counting as priced: the message names the hat, its model and `no price in the pricing chain`. A `total` cap is refused when any hat of the lineup is unpriceable, naming each; a provider cap is refused when any lineup model on that provider is unpriceable, naming each hat and model. Both refusals come before any run directory exists, and `ralphctl budget --spend` and `PATCH /config/budget` refuse a provider cap no lineup model is on the same way as the flags (exit `2`, `422`), and refuse one set or topped up while a lineup model on that provider is unpriceable, naming each hat and model (exit `2`, `422`) |
 | `api_token` | string \| null | `null` | bearer token the API requires; `RALPHD_API_TOKEN` (how `start --api-token` delivers it) overrides |
 | `infra_startup_timeout_s` | float | `150.0` | how long a phase may run with **zero** parseable pi events before the engine kills it as an infra fault instead of waiting out `iteration_timeout_s` |
 | `infra_retry_backoff_s` | list[float] | `[2, 5, 15, 30, 60, 120, 300]` | sleep before each retry of the same phase after an infra-classified failure; the last value repeats. Fast at the start on purpose — a 30-second gateway blip should cost seconds, not minutes |
@@ -5658,6 +5704,28 @@ dir with iteration records and no `spend` key (0.38) has the counters rebuilt at
 engine start from `iterations/NNNN/meta.json`, with the same function, so they equal
 the sum of those records' costs. A run with no finished iteration writes no key.
 
+**Provider counters (#325, v0.40).** The `spend` key also carries the same spend per
+provider, beside the hat counters:
+`providers: {overall: {<provider>: usd}, byApproach: {"<n>": {<provider>: usd}}}`. At the
+end of every iteration (`RunDir.record_spend`) the amount that goes to the hat and
+`total` counters is added, unchanged, to the counter of the iteration's provider at both
+levels. The provider is `llm._provider_key` of the iteration's `meta.json` `model`: the
+text before the first `/`, and the tier leaf's own provider for a tiered hat, so two
+tier leaves on different providers count under their own. A subscription-billed
+iteration counts at its list-equivalent price under its provider. An iteration whose
+record carries no `model` counts under no provider; its hat counters are unaffected. An
+unpriced iteration is charged at the family rate (`spend_caps.counted_spend`, the dearest
+rate of the model's family, never $0) when its hat or `total` has a cap, and also when
+only its provider has one: that `counted` amount, not $0, is added to the hat counters
+and to both counters of its provider. A run with no cap at all counts it as on 0.39. The
+provider counters live in status.json and `resume` reads them back unchanged. A 0.39 run
+dir has no provider counters, because its `spend` key has none or is absent: they are
+rebuilt at engine start (`RunDir.seed_spend`, and on every read until then) from the
+iteration records' `model`, with the same per-iteration function. The rebuild leaves
+every legacy hat key and value in `overall` and `byApproach` exactly as persisted, so
+only the `providers` map is added, and a hat counter later rises by what the iteration
+cost, as before.
+
 `cost_status()` in `src/ralphd/engine/state.py` collapses a usage dict to
 `None` (fully priced, or nothing billed), `"derived"`, `"partial"` or
 `"unknown"`. Run totals mix priced and unpriced iterations, and the mix reads
@@ -6293,7 +6361,7 @@ returns immediately.
 | `--model-for HAT=REF` | none | per-hat model override (repeatable), e.g. `--model-for worker=amazon-bedrock/eu.anthropic.claude-sonnet-5`; merges into the job's `models:` table over the `--template`'s and the registry's own `models:`/`model_overrides:` key -- see docs/cli.md |
 | `--harness-for HAT=NAME` | none | per-hat agent harness (`pi`, `claude-code` or `codex`), repeatable, e.g. `--harness-for worker=claude-code`; merges per hat into the job's `harnesses:` table (§6.2) over the `--template`'s, the registry's and the LLM profile's `harness:`; an unknown hat or harness exits `2` -- see docs/cli.md |
 | `--model-for-tier HAT:TIER=REF` | none | per-hat-per-tier model override (task 004, #68), repeatable, e.g. `--model-for-tier worker:hard=amazon-bedrock/eu.anthropic.claude-opus-5`; merges rung by rung (hat AND tier) into the job's `model_tiers:` table (§4.1) over the `--template`'s and the registry's own `model_tiers:` key -- see docs/cli.md |
-| `--spend-cap HAT=USD` | none | overall spend cap in USD for a hat or `total`, repeatable, e.g. `--spend-cap review=20` (#321); merges per hat into the job's `spend_caps.overall` over the `--template`'s and the registry's, recorded with source `flag`; an unknown name, a non-positive amount or an unpriceable hat exits `2` (§6.2) -- see docs/cli.md |
+| `--spend-cap HAT=USD` | none | overall spend cap in USD for a hat or `total`, repeatable, e.g. `--spend-cap review=20` (#321); merges per hat into the job's `spend_caps.overall` over the `--template`'s and the registry's, recorded with source `flag`; `HAT` may also be a provider name; an unknown name, a non-positive amount, a provider no lineup model is on or an unpriceable hat or provider exits `2` (§6.2) -- see docs/cli.md |
 | `--spend-cap-approach HAT=USD` | none | the same for the per-approach cap, repeatable, e.g. `--spend-cap-approach worker=5`; merges into `spend_caps.per_approach` -- see docs/cli.md |
 | `--fast-model` (retired) | n/a | accepted-but-hidden (`argparse.SUPPRESS`); `cmd_start` refuses it with exit `2` naming the replacement (`models:`/`model_overrides:`, §4.1) rather than silently doing nothing |
 | `--model-strategy` (retired) | n/a | same shape as `--fast-model` above -- accepted-but-hidden, refused with exit `2` naming the replacement |
@@ -6676,8 +6744,17 @@ sets the input timeout in minutes (`0` = never, §4.5); it is applied live
 job.yaml (`input_timeout_min`) by the CLI, so it persists across a resume.
 `--spend HAT=+USD|USD|none` and `--spend-approach HAT=+USD|USD|none` (v0.39, #321;
 repeatable, combinable with every lever above) top up (`+USD`), set (`USD`) or
-remove (`0` or `none`) the overall and the per-approach spend cap of a hat or
-`total`: `PATCH /config/budget` carries `spendCaps` (`{"overall": ["review=+5"],
+remove (`0` or `none`) the overall and the per-approach spend cap of a hat, of
+`total` or (v0.40, #325) of a provider (`--spend <PROVIDER>=+USD`): a set or
+top-up overrides an entry from the registry, a template or a `start` flag and
+records source `budget`, `0` or `none` removes the entry from that level
+entirely, and a provider no lineup model is on is refused (exit `2`, `422`
+live) listing the providers in use, each with the hats whose models run on it,
+as is one with an unpriceable model on it (the provider, each hat and model
+named). Each changed cap prints one line; a provider cap's line reads
+`spend cap <provider> (provider): $<old> (<source>) -> $<new> (budget)` (`none`
+for a side with no entry), naming the layer it overrides, while a hat's line is
+0.39's `spend cap <hat>: $<old> -> $<new>`: `PATCH /config/budget` carries `spendCaps` (`{"overall": ["review=+5"],
 "per_approach": [...]}`), the engine rebinds its caps at the next boundary (a
 running iteration keeps the caps it was dispatched with) and the CLI writes the
 result to the run's job.yaml `spend_caps` with source `budget`, so a `resume`
@@ -6685,9 +6762,10 @@ keeps it; a run with no live container is changed in job.yaml alone. A top-up of
 a cap the run does not have, a malformed spec or a non-positive amount exits `2`
 with nothing changed, and a cap set or topped up on a hat with no price in the
 pricing chain is refused as `start` refuses it (exit `2`, §6.2). A run
-`exhausted` by spend is resumed by a plain `resume` once the top-up lifts every
-spent cap above its spend; until then `resume` exits `2` naming each cap still
-spent with its spend (§4.5).
+`exhausted` by spend, a provider cap (`spend:<provider>`) included, is resumed by
+a plain `resume` once the top-up lifts every spent cap above its spend; until then
+`resume` exits `2` naming each cap still spent with its spend (§4.5), a provider
+cap as `the <provider> provider`.
 
 `abort` terminates the job, honouring the run's on-complete mode. `stop` shuts
 down an idle *finished* container — `/shutdown`, then `docker rm -f`, then
@@ -7314,12 +7392,19 @@ panel's own name/text fields are cleared on a successful answer.
   the very entries `GET /status` serves (read from the live answer when there is
   one, otherwise derived from `job.yaml` and `status.json`'s `spend` with the
   same `spend_caps.run_entries`), worded server-side by `spend_caps.bar_entries`
-  into `status.spendBars`: `{hat, level, label, cap, spend, percent, notional,
-  text}`, `percent` being spend over cap clamped to 0..100 (the bar turns
+  into `status.spendBars`: `{hat, kind, level, label, cap, spend, percent,
+  notional, text}`, `percent` being spend over cap clamped to 0..100 (the bar turns
   amber from 80% and red when spent). A notional hat's bars say
   `(notional, list-equivalent)`, because its figure is a list price and not a
-  bill. A run with no caps carries neither `spendCaps` nor `spendBars` and draws
-  no bar.
+  bill. A capped provider (v0.40) gets its own bars beside the hat bars, after
+  them and before `total`: `kind: provider` (hat and total bars carry `kind:
+  hat` and `kind: total`), `data-kind="provider"` on the `.spend-bar`, `hat` the
+  provider name and `label` the provider with the hats on it (`aigw-openai
+  (worker, review) overall`); the line reads `provider aigw-openai (worker,
+  review): $21.40 / $100 overall`, and a provider bar also carries `hats` and
+  `inert` (an unused cap says `(unused, inert cap)`). A provider bar is
+  notional when any of its hats is. A run with no caps carries neither
+  `spendCaps` nor `spendBars` and draws no bar.
 - **Task table** — one row per task, each clickable and keyboard-reachable
   (`role="button"`, `tabindex=0`, Enter and Space), opening that task's detail
   in a modal `<dialog>`: `status`, `priority`, `dependsOn` when set,

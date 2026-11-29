@@ -26,19 +26,21 @@ SPEND = {"overall": {"review": 38.1, "worker": 3.0, "total": 41.1},
                         "2": {"review": 12.4, "worker": 3.0, "total": 15.4}}}
 
 
-def _run(tmp_path: Path, *, caps=None, run_id="capped") -> Path:
+def _run(tmp_path: Path, *, caps=None, run_id="capped", spend=None, models=None) -> Path:
     registry = tmp_path / "registry"
     run_dir = registry / "runs" / run_id
     run_dir.mkdir(parents=True)
     (run_dir / "status.json").write_text(json.dumps({
         "runId": run_id, "state": "exhausted", "approach": 2, "iterationsUsed": 4,
-        "spend": SPEND}))
+        "spend": spend or SPEND}))
     (run_dir / "tasks.json").write_text(json.dumps({"tasks": []}))
     cdir = registry / "configs" / run_id
     cdir.mkdir(parents=True)
     job = {"run_id": run_id, "harnesses": {"review": "claude-code"}}
     if caps:
         job["spend_caps"] = caps
+    if models:
+        job["models"] = models
     (cdir / "job.yaml").write_text(yaml.safe_dump(job))
     return registry
 
@@ -89,3 +91,39 @@ def test_a_spent_cap_fills_the_bar_and_never_overflows():
         {"overall": {"worker": 12.5}}, 1, set())
     (bar,) = spend_caps.bar_entries(entries)
     assert bar["percent"] == 100.0 and bar["text"] == "$12.50 / $10 overall"
+
+
+AIGW = "aigw-openai"
+PROVIDER_CAPS = {"overall": {"review": {"usd": 150.0, "source": "flag"},
+                             AIGW: {"usd": 100.0, "source": "flag"}},
+                 "per_approach": {AIGW: {"usd": 50.0, "source": "flag"}}}
+PROVIDER_SPEND = {**SPEND, "providers": {
+    "overall": {AIGW: 21.4}, "byApproach": {"2": {AIGW: 16.4}}}}
+MODELS = {"worker": f"{AIGW}/gpt-5", "review": f"{AIGW}/gpt-5"}
+
+
+def test_the_run_detail_draws_one_provider_bar_per_cap_beside_the_hat_bars(tmp_path):
+    registry = _run(tmp_path, caps=PROVIDER_CAPS, spend=PROVIDER_SPEND, models=MODELS)
+    bars = run_detail(registry, "capped")["status"]["spendBars"]
+    by_key = {(b["hat"], b["level"]): b for b in bars}
+    assert set(by_key) == {("review", "overall"), (AIGW, "overall"),
+                           (AIGW, "per_approach")}
+    assert [b["kind"] for b in bars if b["hat"] == "review"] == ["hat"]
+    provider = [b for b in bars if b["kind"] == "provider"]
+    assert [b["level"] for b in provider] == ["overall", "per_approach"]
+    overall = by_key[(AIGW, "overall")]
+    assert overall["label"] == f"{AIGW} (worker, review) overall"
+    assert overall["hats"] == ["worker", "review"] and overall["inert"] is False
+    assert (overall["spend"], overall["cap"], overall["percent"]) == (21.4, 100.0, 21.4)
+    # the review hat runs on a subscription harness, so the provider is notional
+    assert overall["notional"] is True
+    assert overall["text"] == f"$21.40 / $100 overall ({spend_caps.NOTIONAL_NOTE})"
+    assert by_key[(AIGW, "per_approach")]["text"].startswith("$16.40 / $50 this approach")
+
+
+def test_a_provider_bar_for_a_provider_no_model_runs_on_is_marked_inert(tmp_path):
+    registry = _run(tmp_path, caps=PROVIDER_CAPS, spend=PROVIDER_SPEND,
+                    models={"worker": "anthropic/claude-opus-5"})
+    bars = run_detail(registry, "capped")["status"]["spendBars"]
+    provider = [b for b in bars if b["kind"] == "provider"]
+    assert provider and all(b["inert"] is True and b["hats"] == [] for b in provider)

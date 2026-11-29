@@ -2724,9 +2724,17 @@ function renderSummary(el, detail) {
         (Number(bar.percent) >= 100 ? " spent" : (Number(bar.percent) >= 80 ? " warn" : ""));
       const fill = h("span", { class: "spend-bar-fill" }, []);
       fill.style.width = String(Number(bar.percent) || 0) + "%";
-      const attrs = { class: cls, "data-hat": String(bar.hat), "data-level": String(bar.level) };
+      const kind = bar.kind ? String(bar.kind) : "hat";
+      const attrs = { class: cls, "data-hat": String(bar.hat), "data-kind": kind,
+                      "data-level": String(bar.level) };
+      // A provider bar is labelled with the provider (and the hats on it) and
+      // says so; a hat or total bar keeps its key.
+      const who = kind === "provider"
+        ? "provider " + String(bar.label ? String(bar.label).replace(/ (overall|this approach)$/, "") : bar.hat)
+        : String(bar.hat);
       box.appendChild(h("div", attrs, [
-        h("span", { class: "spend-bar-text" }, [String(bar.hat) + ": " + String(bar.text)]),
+        h("span", { class: "spend-bar-text" }, [who + ": " + String(bar.text) +
+          (bar.inert ? " (unused, inert cap)" : "")]),
         h("span", { class: "spend-bar-track" }, [fill]),
       ]));
     }
