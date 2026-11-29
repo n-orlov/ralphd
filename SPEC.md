@@ -2018,7 +2018,8 @@ approach's counters) is still spent, names each such cap with its spend and the
 `ralphctl budget <run> --spend` / `--spend-approach` command that lifts it. Once
 a top-up lifts every cap above its spend, a plain `resume` is accepted and the
 capped hat is dispatched again (§10.4). Every refused dispatch emits one `spend.exhausted` event (§5.4)
-carrying the capped `hat` (a hat name or `total`), the `level` (`overall` or
+carrying the capped `hat` (a hat name, a provider name or `total`; `kind: provider`
+for a provider cap), the `level` (`overall` or
 `per_approach`), the `cap`, the `spend` and the `action`: `replan` for the
 per-approach case on a non-last approach, `exhausted` for the other three.
 Before a cap is spent it warns: the first time a cap's spend reaches 80 % of it
