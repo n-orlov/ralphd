@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -175,6 +176,40 @@ def _wait_for(session: Pw, expr: str, expected_substr: str, timeout=15):
             return last
         time.sleep(0.3)
     raise AssertionError(f"timed out waiting for {expected_substr!r} in eval({expr!r}); last={last!r}")
+
+
+class _KeepRunDirMoving:
+    """Bump `path`'s mtime every `every` seconds until `stop()`.
+
+    The run-detail `ETag` (`ui_server.run_detail_etag`) is the max mtime of
+    the run dir's state files, and the hub widens its poll to
+    `BACKOFF_POLL_MS` (20 s) after two `304`s in a row. A test that leaves a
+    file untouched for a few polls, then waits a fixed window for the next
+    write to render, races that back-off: a write landing just after a
+    backed-off poll is only seen ~20 s later plus the fetch and render. A
+    running engine rewrites `status.json` far more often than that, so
+    keeping the mtime moving holds the view at the 4 s cadence this kind of
+    test is about. The back-off itself has its own tests
+    (`test_browser_hub_backoff.py`).
+    """
+
+    def __init__(self, path: Path, every: float = 1.0):
+        self._path = path
+        self._every = every
+        self._stopped = threading.Event()
+        self._thread = threading.Thread(target=self._bump, daemon=True)
+        self._thread.start()
+
+    def _bump(self):
+        while not self._stopped.wait(self._every):
+            try:
+                os.utime(self._path)
+            except OSError:
+                pass
+
+    def stop(self):
+        self._stopped.set()
+        self._thread.join()
 
 
 def _wait_for_count_ge(session: Pw, expr: str, minimum: int, timeout=15):
@@ -1575,6 +1610,7 @@ def test_run_detail_labels_a_stale_task_read_and_never_blinks_empty(tmp_path, pw
 
     server = UiServer(registry)
     server.wait_ready()
+    keep_moving = None
     try:
         pw.open(f"{server.base}/#/run/run-stale-tasks")
         _wait_for(pw, "document.body.innerText", "third task")
@@ -1595,6 +1631,11 @@ def test_run_detail_labels_a_stale_task_read_and_never_blinks_empty(tmp_path, pw
         assert row_counts == {3}, row_counts
 
         # -- phase 2: left truncated, so staleness is certain, not lucky ---
+        # From here tasks.json sits still for several polls, so the run dir
+        # is kept moving the way a running engine's status.json is: without
+        # it the hub backs off to 20 s and phase 3's window races that poll
+        # (see `_KeepRunDirMoving`).
+        keep_moving = _KeepRunDirMoving(run_dir / "status.json")
         tasks_path.write_text(TRUNCATED_TASKS)
         text = _wait_for(pw, _STALE_LABEL_TEXT, TASKS_STALE_LABEL, timeout=20)
         assert TASKS_STALE_NOTICE in text, text
@@ -1619,6 +1660,8 @@ def test_run_detail_labels_a_stale_task_read_and_never_blinks_empty(tmp_path, pw
             time.sleep(0.3)
         assert cleared, "stale label never cleared after tasks.json parsed again"
     finally:
+        if keep_moving is not None:
+            keep_moving.stop()
         server.stop()
 
 
