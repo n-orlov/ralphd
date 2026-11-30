@@ -1,0 +1,155 @@
+"""v0.40 B.1 / D / E: the read-only readers of a run dir an older engine left
+see the provider spend the engine itself rebuilds.
+
+A 0.39 `status.json` has hat counters and no `providers`; a 0.38 one has no
+`spend` at all. `RunDir.read_spend` rebuilds the provider counters from the
+iteration records' `model`, and `resume` preflight, `status`, `cost` and the
+hub's cost view and run-detail bars must read that same document rather than
+the raw `status.spend` (which has no provider counters): a spent provider cap
+shows its true amount and refuses `resume`, exit 2, with no container started.
+The persisted hat counters are never replaced by a rebuilt figure.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from test_budget_spend_provider import AIGW, LEVELS, _docker_runs, _start, ctl  # noqa: F401
+from test_spend_provider_compat_039 import SPEND_039, _write_039_run_dir
+
+from ralphd.cli.ui_server import cost_view, run_detail
+from ralphd.engine.state import RunDir
+
+pytestmark = [pytest.mark.smoke, pytest.mark.fast]
+
+LEVEL_KEY = {"overall": "overall", "per_approach": "approaches"}
+
+
+def _legacy(ctl, run_id="legacy", *, exhausted=True, **status):
+    """A started run (hat cap `worker=0.5`) whose dir is rewritten as 0.39
+    left it: records for $0.70 on `AIGW`, hat counters, no provider counters."""
+    _start(ctl, run_id, "--spend-cap", "worker=0.5")
+    root = next(ctl.tmp.glob(f"**/runs/{run_id}"))
+    extra = {"exhaustedBudget": "spend:worker"} if exhausted else {}
+    _write_039_run_dir(root, "exhausted" if exhausted else "stopped",
+                       **extra, **status)
+    return root
+
+
+def _provider_cell(entry, level):
+    if level == "overall":
+        return entry["overall"]
+    # `status` carries the current approach's cell, `cost` one per approach
+    cell = entry["perApproach"] if "perApproach" in entry else entry["approaches"][0]
+    return {k: cell[k] for k in ("cap", "spend", "source")}
+
+
+def _provider_entry(ctl, command, run_id="legacy"):
+    result = ctl.run("--json", command, run_id)
+    assert result.returncode == 0, result.stderr
+    [entry] = [e for e in json.loads(result.stdout)["spendCaps"]
+               if e["kind"] == "provider"]
+    return entry
+
+
+@pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
+def test_resume_of_an_upgraded_039_run_names_the_spent_provider_cap(
+        ctl, level, flag, cap_flag):
+    root = _legacy(ctl)
+    assert ctl.run("budget", "legacy", "--spend", "worker=+2").returncode == 0
+    assert ctl.run("budget", "legacy", flag, f"{AIGW}=0.5").returncode == 0
+    assert RunDir(root).read_spend()["providers"]["overall"][AIGW] == pytest.approx(0.7)
+    starts = len(_docker_runs(ctl))
+    result = ctl.run("resume", "legacy")
+    assert (result.returncode, len(_docker_runs(ctl)) - starts) == (2, 0), (
+        result.stdout, result.stderr)
+    where = "overall" if level == "overall" else "per approach"
+    assert f"{where} cap on the {AIGW} provider: $0.70 spent of $0.50" in result.stderr
+    assert "worker" not in result.stderr.split("still spent:")[1].split("raise or")[0]
+
+
+@pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
+def test_resume_of_a_038_run_dir_with_no_spend_key_names_the_spent_provider_cap(
+        ctl, level, flag, cap_flag):
+    root = _legacy(ctl)
+    status = json.loads((root / "status.json").read_text())
+    del status["spend"]
+    (root / "status.json").write_text(json.dumps(status))
+    assert ctl.run("budget", "legacy", "--spend", "worker=+2").returncode == 0
+    assert ctl.run("budget", "legacy", flag, f"{AIGW}=0.5").returncode == 0
+    starts = len(_docker_runs(ctl))
+    result = ctl.run("resume", "legacy")
+    assert (result.returncode, len(_docker_runs(ctl)) - starts) == (2, 0), result.stderr
+    assert f"the {AIGW} provider: $0.70 spent of $0.50" in result.stderr
+
+
+def test_resume_of_an_upgraded_run_whose_provider_cap_is_above_its_spend_starts(ctl):
+    _legacy(ctl)
+    assert ctl.run("budget", "legacy", "--spend", "worker=+2").returncode == 0
+    assert ctl.run("budget", "legacy", "--spend", f"{AIGW}=5").returncode == 0
+    starts = len(_docker_runs(ctl))
+    result = ctl.run("resume", "legacy")
+    assert (result.returncode, len(_docker_runs(ctl)) - starts) == (0, 1), result.stderr
+
+
+@pytest.mark.parametrize("command", ["status", "cost"])
+@pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
+def test_status_and_cost_show_the_rebuilt_provider_spend_at_each_level(
+        ctl, command, level, flag, cap_flag):
+    _legacy(ctl)
+    assert ctl.run("budget", "legacy", flag, f"{AIGW}=0.5").returncode == 0
+    entry = _provider_entry(ctl, command)
+    assert _provider_cell(entry, level) == {"cap": 0.5, "spend": pytest.approx(0.7),
+                                            "source": "budget"}
+    # the hat cap keeps its persisted counter
+    result = ctl.run("--json", command, "legacy")
+    [hat] = [e for e in json.loads(result.stdout)["spendCaps"] if e["kind"] == "hat"]
+    assert hat["overall"]["spend"] == pytest.approx(SPEND_039["overall"]["worker"])
+
+
+def test_the_text_status_line_of_an_upgraded_run_carries_the_provider_spend(ctl):
+    _legacy(ctl)
+    assert ctl.run("budget", "legacy", "--spend", f"{AIGW}=0.5").returncode == 0
+    result = ctl.run("status", "legacy")
+    assert result.returncode == 0, result.stderr
+    [line] = [x for x in result.stdout.splitlines() if AIGW in x and "overall" in x]
+    assert "$0.70 / $0.50 overall" in line
+
+
+def test_a_038_run_dir_without_a_spend_key_shows_its_rebuilt_provider_spend(ctl):
+    root = _legacy(ctl)
+    status = json.loads((root / "status.json").read_text())
+    del status["spend"]
+    (root / "status.json").write_text(json.dumps(status))
+    assert ctl.run("budget", "legacy", "--spend", f"{AIGW}=0.5").returncode == 0
+    entries = json.loads(ctl.run("--json", "status", "legacy").stdout)["spendCaps"]
+    by_kind = {e["kind"]: e["overall"]["spend"] for e in entries}
+    assert by_kind == {"hat": pytest.approx(0.6), "provider": pytest.approx(0.7)}
+
+
+def test_the_hub_bar_and_cost_view_use_the_rebuilt_provider_spend(ctl):
+    _legacy(ctl)
+    assert ctl.run("budget", "legacy", "--spend", f"{AIGW}=0.5").returncode == 0
+    [bar] = [b for b in run_detail(ctl.registry, "legacy")["status"]["spendBars"]
+             if b["kind"] == "provider"]
+    assert (bar["cap"], bar["spend"], bar["percent"]) == (0.5, pytest.approx(0.7), 100.0)
+    [row] = [e for e in cost_view(ctl.registry, "legacy")["spendCaps"]
+             if e["kind"] == "provider"]
+    assert row["overall"]["spend"] == pytest.approx(0.7)
+
+
+def test_persisted_provider_counters_are_shown_as_they_are_not_rebuilt(ctl):
+    # a 0.40 document: its own provider counter (0.9) wins over the records' 0.7
+    _legacy(ctl, spend={**SPEND_039, "providers": {
+        "overall": {AIGW: 0.9}, "byApproach": {"1": {AIGW: 0.9}}}})
+    assert ctl.run("budget", "legacy", "--spend", f"{AIGW}=2").returncode == 0
+    assert _provider_entry(ctl, "status")["overall"]["spend"] == pytest.approx(0.9)
+
+
+def test_a_run_with_no_provider_caps_shows_only_its_hat_caps_unchanged(ctl):
+    _legacy(ctl)
+    entries = json.loads(ctl.run("--json", "status", "legacy").stdout)["spendCaps"]
+    assert [(e["kind"], e["overall"]["spend"]) for e in entries] == [("hat", 0.6)]
+    assert "providers" not in json.loads(
+        (next(ctl.tmp.glob("**/runs/legacy")) / "status.json").read_text())["spend"]

@@ -924,11 +924,18 @@ def cost_entries(caps: object, spend: object,
     return out
 
 
-def run_entries(job, status: object, *, cost: bool = False) -> list[dict]:
+def run_entries(job, status: object, *, cost: bool = False,
+                run_root=None) -> list[dict]:
     """The display entries for a run from its `JobConfig` and status
-    document: `status_entries`, or `cost_entries` with `cost=True`."""
+    document: `status_entries`, or `cost_entries` with `cost=True`. Given
+    `run_root` (a reader of a run dir on disk, not of the engine's own live
+    answer), the counters are the persisted ones with the provider counters
+    of a legacy run rebuilt from its iteration records (`state.status_spend`),
+    so a spent cap of an upgraded run shows its true amount."""
     status = status if isinstance(status, dict) else {}
     caps = job.spend_caps
+    if run_root is not None and caps:
+        status = state.with_effective_spend(status, run_root)
     notional = notional_hats(job)
     lineup = lineup_hats(job)
     if cost:

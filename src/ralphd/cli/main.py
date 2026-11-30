@@ -72,6 +72,7 @@ from ..engine.transitions import OPERATOR_RULEABLE_TASK_STATUSES, TASK_STATUSES
 from ..engine.state import (
     DEFAULT_INPUT_TIMEOUT_MIN,
     format_money,
+    status_spend as state_status_spend,
     CURRENT_SCHEMA_VERSION,
     GATE_REJECTION_ENDING_CURE_TAKEN,
     GATE_REJECTION_ENDING_CURE_UNAVAILABLE,
@@ -3476,7 +3477,8 @@ def _exhausted_resume_refusal(run_id: str, status: dict, args) -> str | None:
         except (spend_caps_mod.SpendCapError, ValueError):
             caps = {}
         still = spend_caps_mod.spent_caps(
-            caps, status.get("spend"), status.get("approach"))
+            caps, state_status_spend(status, run_root(run_id)),
+            status.get("approach"))
         if not still:
             return None
         lines = []
@@ -4489,7 +4491,8 @@ def cmd_status(args):
     # run's job.yaml and status.json. No caps, no key, no lines.
     if "spendCaps" not in status and not live and _cfg_path.is_file():
         _spend_entries = spend_caps_mod.run_entries(
-            JobConfig.load(_cfg_path), status)
+            JobConfig.load(_cfg_path), status,
+            run_root=run_root(args.run_id))
         if _spend_entries:
             status["spendCaps"] = _spend_entries
 
@@ -5439,7 +5442,8 @@ def _cost_spend_caps(job_path: Path, root: Path) -> list[dict]:
     if not job_path.is_file():
         return []
     status = _read_json(root / "status.json")
-    return spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True)
+    return spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True,
+                                      run_root=root)
 
 
 def cmd_cost(args):
