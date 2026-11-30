@@ -11369,24 +11369,32 @@ def with_rebuilt_providers(spend: dict, run_root: Path, *,
     return out
 
 
-def status_spend(status: Any, run_root: Path) -> dict:
+def status_spend(status: Any, run_root: Path, *,
+                 provider_caps: bool = True) -> dict:
     """The spend counters a read-only consumer of `status` (an on-disk
-    status.json, possibly of a stopped run) works from: the persisted ones
-    with the provider counters rebuilt from the iteration records when the
-    document predates them (0.39), or all of them rebuilt when there is no
-    `spend` key at all (0.38). The same document `RunDir.read_spend` gives
-    the engine, so preflight and display never read a legacy run's provider
-    spend as zero."""
+    status.json, possibly of a stopped run) works from. With `provider_caps`
+    (the run configures a provider cap) these are the persisted ones with the
+    provider counters rebuilt from the iteration records when the document
+    predates them (0.39), or all of them rebuilt when there is no `spend`
+    key at all (0.38): the same document `RunDir.read_spend` gives the
+    engine, so preflight and display never read a legacy run's provider
+    spend as zero. Without one nothing is rebuilt: the persisted `spend` is
+    read exactly as 0.39 read it (an absent key is no counters, so a
+    completed record whose counter update never landed shows $0.00)."""
     spend = status.get(SPEND_STATUS_KEY) if isinstance(status, dict) else None
+    if not provider_caps:
+        return spend if isinstance(spend, dict) else {}
     if isinstance(spend, dict):
         return with_rebuilt_providers(spend, run_root)
     return rebuild_spend(run_root)
 
 
-def with_effective_spend(status: Any, run_root: Path) -> dict:
+def with_effective_spend(status: Any, run_root: Path, *,
+                         provider_caps: bool = True) -> dict:
     """A copy of `status` whose `spend` is `status_spend`."""
     out = dict(status) if isinstance(status, dict) else {}
-    out[SPEND_STATUS_KEY] = status_spend(out, run_root)
+    out[SPEND_STATUS_KEY] = status_spend(out, run_root,
+                                         provider_caps=provider_caps)
     return out
 
 

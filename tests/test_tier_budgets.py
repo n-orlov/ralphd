@@ -1157,8 +1157,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # v0.40 task steer-011-01: +3 tests, no new module (tests/test_spend_
     # provider_legacy_readers.py: CLI `cost --json` and the hub cost view keep
     # a hat-recorded approach on a provider row), in both tiers -> +3 each.
-    "fast": {"tests": 9813, "modules": 601},
-    "smoke": {"tests": 8032, "modules": 474},
+    # v0.40 task cure-01-02-2: +15 tests, no new module (tests/test_spend_
+    # provider_legacy_readers.py: a hat-only run's offline readers keep 0.39's
+    # persisted counters; a provider cap still rebuilds), in both tiers -> +15 each.
+    "fast": {"tests": 9828, "modules": 601},
+    "smoke": {"tests": 8047, "modules": 474},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

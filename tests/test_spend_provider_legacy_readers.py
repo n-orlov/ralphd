@@ -317,3 +317,105 @@ def test_cost_lists_a_provider_only_approach_beside_a_hat_recorded_one(ctl):
         # the hat rows are the persisted hat approaches, never padded with 3
         assert [a for a, *_ in _cap_rows(entries, "hat")] == [1, 2], surface
         assert [a for a, *_ in _cap_rows(entries, "total")] == [1, 2], surface
+
+
+# -- a hat-only run's offline readers keep 0.39 behaviour ----------------------
+# K.1 / Non-negotiable 5: a run with no provider cap has nothing to rebuild. 0.39
+# writes a completed iteration's `meta.json` before its separate spend counter
+# update, so a stopped run can hold a paid record and no committed `spend` key;
+# every offline reader shows the persisted counters (none) as 0.39 does. Only a
+# run with a provider cap rebuilds missing provider counters from the records.
+
+def _paid_record_no_spend_key(ctl, *caps, state="stopped", **status):
+    """A stopped run configured with `caps` (`--spend-cap` specs) whose only
+    completed record cost $0.60 on `AIGW` and whose status.json has no
+    `spend` key."""
+    args = [a for cap in caps for a in ("--spend-cap", cap)]
+    _start(ctl, "legacy", *args)
+    root = next(ctl.tmp.glob("**/runs/legacy"))
+    (root / "status.json").write_text(json.dumps(
+        {"state": state, "phase": "worker", "approach": 1, **status}))
+    record = root / "iterations" / "0001" / "meta.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({
+        "number": 1, "phase": "worker", "approach": 1, "model": f"{AIGW}/gpt-5",
+        "endedAt": "2026-01-01T00:00:00Z", "usage": {"costUSD": 0.6}}))
+    return root
+
+
+def _surface_cells(ctl, surface):
+    """`{(kind, key): overall spend}` for every cap the surface shows."""
+    if surface == "hub":
+        bars = run_detail(ctl.registry, "legacy")["status"]["spendBars"]
+        return {(b["kind"], b["hat"]): b["spend"] for b in bars}
+    result = ctl.run("--json", surface, "legacy")
+    assert result.returncode == 0, result.stderr
+    return {(e["kind"], e.get("hat") or e.get("provider")): e["overall"]["spend"]
+            for e in json.loads(result.stdout)["spendCaps"]}
+
+
+SURFACES = ["status", "cost", "hub"]
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_a_hat_only_run_with_no_spend_key_shows_039_spend_not_a_rebuilt_one(
+        ctl, surface):
+    _paid_record_no_spend_key(ctl, "worker=3")
+    assert _surface_cells(ctl, surface) == {("hat", "worker"): 0.0}
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_a_total_only_run_with_no_spend_key_shows_039_spend_not_a_rebuilt_one(
+        ctl, surface):
+    _paid_record_no_spend_key(ctl, "total=3")
+    assert list(_surface_cells(ctl, surface).values()) == [0.0]
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_a_hat_only_run_shows_its_persisted_counters_whatever_the_records_say(
+        ctl, surface):
+    # the persisted figure is the one shown, even when the records disagree
+    _paid_record_no_spend_key(ctl, "worker=3", spend={
+        "overall": {"worker": 0.25, "total": 0.25},
+        "byApproach": {"1": {"worker": 0.25, "total": 0.25}}})
+    assert _surface_cells(ctl, surface) == {("hat", "worker"): 0.25}
+
+
+def test_resume_of_a_hat_only_run_with_no_spend_key_reads_no_spent_cap(ctl):
+    # 0.39's preflight reads the raw `spend`: no key, no spent cap, so the
+    # cap below the records' $0.60 does not refuse the resume
+    _paid_record_no_spend_key(ctl, "worker=0.5", state="exhausted",
+                              exhaustedBudget="spend:worker")
+    starts = len(_docker_runs(ctl))
+    result = ctl.run("resume", "legacy")
+    assert (result.returncode, len(_docker_runs(ctl)) - starts) == (0, 1), result.stderr
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_a_provider_cap_with_no_spend_key_rebuilds_the_counters_from_the_records(
+        ctl, surface):
+    _paid_record_no_spend_key(ctl, "worker=3", f"{AIGW}=1")
+    assert _surface_cells(ctl, surface) == {
+        ("hat", "worker"): pytest.approx(0.6),
+        ("provider", AIGW): pytest.approx(0.6)}
+
+
+@pytest.mark.parametrize("surface", ["cost", "hub"])
+def test_a_per_approach_provider_cap_with_no_spend_key_rebuilds_its_approach(
+        ctl, surface):
+    _start(ctl, "legacy", "--spend-cap", "worker=3")
+    root = next(ctl.tmp.glob("**/runs/legacy"))
+    (root / "status.json").write_text(json.dumps(
+        {"state": "stopped", "phase": "worker", "approach": 1}))
+    record = root / "iterations" / "0001" / "meta.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({
+        "number": 1, "phase": "worker", "approach": 1, "model": f"{AIGW}/gpt-5",
+        "endedAt": "2026-01-01T00:00:00Z", "usage": {"costUSD": 0.6}}))
+    assert ctl.run("budget", "legacy", "--spend-approach",
+                   f"{AIGW}=1").returncode == 0
+    if surface == "cost":
+        entries = json.loads(ctl.run("--json", "cost", "legacy").stdout)["spendCaps"]
+    else:
+        entries = cost_view(ctl.registry, "legacy")["spendCaps"]
+    assert _cap_rows(entries, "provider") == [(1, pytest.approx(0.6), 1.0)]

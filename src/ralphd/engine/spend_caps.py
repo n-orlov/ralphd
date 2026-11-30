@@ -447,6 +447,13 @@ def has_cap(caps: object, hat: str, provider: str | None = None) -> bool:
                for entries in caps.values())
 
 
+def has_provider_caps(caps: object) -> bool:
+    """True iff any cap, at either level, names a provider."""
+    return isinstance(caps, dict) and any(
+        isinstance(entries, dict) and any(is_provider_key(n) for n in entries)
+        for entries in caps.values())
+
+
 def spent_cap(caps: object, spend: object, approach: object,
               hat: str, *, level: str | None = None,
               provider: str | None = None) -> SpentCap | None:
@@ -978,10 +985,14 @@ def run_entries(job, status: object, *, cost: bool = False,
     `run_root` (a reader of a run dir on disk, not of the engine's own live
     answer), the counters are the persisted ones with the provider counters
     of a legacy run rebuilt from its iteration records (`state.status_spend`),
-    so a spent cap of an upgraded run shows its true amount."""
+    so a spent provider cap of an upgraded run shows its true amount; a run
+    with no provider cap has nothing rebuilt."""
     status = status if isinstance(status, dict) else {}
     caps = job.spend_caps
-    if run_root is not None and caps:
+    if run_root is not None and has_provider_caps(caps):
+        # Only a run with a provider cap needs counters its status.json may
+        # not hold; a hat-only run's persisted counters are shown as 0.39
+        # showed them, whatever its iteration records say.
         status = state.with_effective_spend(status, run_root)
     notional = notional_hats(job)
     lineup = lineup_hats(job)

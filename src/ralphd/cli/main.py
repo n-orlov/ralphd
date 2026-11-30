@@ -3481,7 +3481,9 @@ def _exhausted_resume_refusal(run_id: str, status: dict, args) -> str | None:
         except (spend_caps_mod.SpendCapError, ValueError):
             caps = {}
         still = spend_caps_mod.spent_caps(
-            caps, state_status_spend(status, run_root(run_id)),
+            caps, state_status_spend(
+                status, run_root(run_id),
+                provider_caps=spend_caps_mod.has_provider_caps(caps)),
             status.get("approach"))
         if not still:
             return None
