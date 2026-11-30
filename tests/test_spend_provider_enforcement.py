@@ -286,6 +286,59 @@ def test_a_hat_moved_to_another_provider_and_resumed_counts_under_the_new_one_an
     assert resumed.runner.models == ["anthropic/claude-opus-5"] * 2
 
 
+# -- a side call checks the provider of the model it actually runs on ------------
+
+_SIDE_MODELS = {**_MODELS, "router": "anthropic/claude-opus-5"}
+
+
+def _side_refused(sup, call):
+    try:
+        asyncio.run(call)
+    except _SpendCapSpent as exc:
+        return exc
+    return None
+
+
+def test_a_router_call_is_held_to_the_routers_provider_not_the_workers(tmp_path):
+    # the router sits on anthropic, the worker on aigw-openai
+    sup = _direct(tmp_path, [0.0, 0.0], models=dict(_SIDE_MODELS),
+                  spend_caps=_caps(overall={_AIGW: 0.5, "anthropic": 0.5}))
+    sup.run.record_spend(1, "worker", {"costUSD": 0.5}, amount=None,
+                         model="aigw-openai/gpt-5")
+    # the aigw-openai cap is spent; the router's call goes to anthropic
+    assert _side_refused(sup, sup._ask_router("pick an edge")) is None
+    assert sup.runner.models == ["anthropic/claude-opus-5"]
+    sup.run.record_spend(1, "router", {"costUSD": 0.5}, amount=None,
+                         model="anthropic/claude-opus-5")
+    spent = _side_refused(sup, sup._ask_router("pick an edge"))
+    assert spent is not None and spent.cap.reason == "spend:anthropic"
+    assert sup.runner.models == ["anthropic/claude-opus-5"]
+
+
+def test_a_contract_re_ask_is_held_to_the_provider_of_the_hat_that_owns_the_contract(
+        tmp_path):
+    sup = _direct(tmp_path, [0.0, 0.0, 0.0], models=dict(_SIDE_MODELS),
+                  spend_caps=_caps(overall={_AIGW: 0.5}))
+    sup.run.record_spend(1, "worker", {"costUSD": 0.5}, amount=None,
+                         model="aigw-openai/gpt-5")
+    # review is on anthropic: its re-ask is not held to the aigw-openai cap
+    assert _side_refused(sup, sup._ask_contract_fix("review", ["x"], None)) is None
+    # the router is on anthropic too
+    assert _side_refused(sup, sup._ask_router("pick an edge")) is None
+    # a worker re-ask runs on aigw-openai and is refused before a runner starts
+    spent = _side_refused(sup, sup._ask_contract_fix("worker", ["x"], None))
+    assert spent is not None and spent.cap.reason == "spend:aigw-openai"
+    assert sup.runner.models == ["anthropic/claude-opus-5"] * 2
+
+
+@pytest.mark.parametrize("doc", ["SPEC.md", "docs/solution-tech-spec.md"])
+def test_the_spec_names_the_provider_a_side_call_is_checked_against(doc):
+    text = " ".join((_ROOT / doc).read_text().split())
+    assert "router's model for a router call" in text
+    assert "contract" in text and "re-ask" in text
+    assert "hat that owns the contract" in text or "contract-owning hat's model" in text
+
+
 # -- the documents -----------------------------------------------------------------
 
 _ROOT = Path(__file__).resolve().parent.parent

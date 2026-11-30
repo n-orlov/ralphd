@@ -184,6 +184,30 @@ def test_an_unpriceable_provider_is_refused_naming_each_hat_and_model(
     assert path.read_text() == before
 
 
+@pytest.mark.parametrize("level,flag,cap_flag", LEVELS)
+@pytest.mark.parametrize("specs", [("anthropic=5", "anthropic=none"),
+                                   ("anthropic=+2", "anthropic=0")])
+def test_an_unpriceable_provider_set_a_later_spec_removes_is_still_refused(
+        ctl, level, flag, cap_flag, specs):
+    """`budget` judges each provider set or top-up as written: a removal later
+    in the same command does not mask an unpriceable one."""
+    _start(ctl, "bp-masked", "--model-for", "review=anthropic/model-r",
+           "--model-for", "verify=anthropic/model-v", cap_flag, f"{AIGW}=4")
+    path = _job_path(ctl, "bp-masked")
+    if specs[0].startswith("anthropic=+"):
+        # job.yaml is one `key: <json>` line per key
+        job = _job(ctl, "bp-masked")
+        job["spend_caps"].setdefault(level, {})["anthropic"] = _entry(3.0, "budget")
+        path.write_text("".join(f"{k}: {json.dumps(v)}\n" for k, v in job.items()))
+    before = path.read_text()
+    args = [a for spec in specs for a in (flag, spec)]
+    res = ctl.run("budget", "bp-masked", *args)
+    assert res.returncode == 2, res.stderr
+    assert ("a spend cap on the 'anthropic' provider needs every model on it "
+            "priceable") in res.stderr
+    assert path.read_text() == before
+
+
 # -- (4) live at the next boundary, and surviving resume ------------------------
 
 

@@ -72,6 +72,7 @@ from ..engine.transitions import OPERATOR_RULEABLE_TASK_STATUSES, TASK_STATUSES
 from ..engine.state import (
     DEFAULT_INPUT_TIMEOUT_MIN,
     format_money,
+    status_spend as state_status_spend,
     CURRENT_SCHEMA_VERSION,
     GATE_REJECTION_ENDING_CURE_TAKEN,
     GATE_REJECTION_ENDING_CURE_UNAVAILABLE,
@@ -2402,8 +2403,7 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
         before = spend_caps_mod.normalize_recorded(job.get("spend_caps"))
         cfg = None
         if any(spend_caps_mod.is_provider_key(hat)
-               and kind != spend_caps_mod.BUDGET_REMOVE
-               for items in specs.values() for hat, kind, _u in items):
+               for items in specs.values() for hat, _kind, _u in items):
             cfg = _budget_job_config(job)
             unused = spend_caps_mod.unused_provider_spec_refusal(specs, cfg)
             if unused:
@@ -2416,6 +2416,11 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
         for hat, kind, _usd in items:
             if kind != spend_caps_mod.BUDGET_REMOVE and hat in after.get(level, {}):
                 touched.setdefault(level, {})[hat] = after[level][hat]
+    # A provider cap a spec sets or tops up is judged even when a later spec
+    # removes it again; a hat or `total` entry keeps 0.39's rule above.
+    for level, entries in spend_caps_mod.provider_specs_set(specs).items():
+        for key, entry in entries.items():
+            touched.setdefault(level, {}).setdefault(key, entry)
     if touched:
         _refuse_unpriceable_for_job(cfg or _budget_job_config(job), touched)
     return specs, before, after
@@ -3476,7 +3481,8 @@ def _exhausted_resume_refusal(run_id: str, status: dict, args) -> str | None:
         except (spend_caps_mod.SpendCapError, ValueError):
             caps = {}
         still = spend_caps_mod.spent_caps(
-            caps, status.get("spend"), status.get("approach"))
+            caps, state_status_spend(status, run_root(run_id)),
+            status.get("approach"))
         if not still:
             return None
         lines = []
@@ -4489,7 +4495,8 @@ def cmd_status(args):
     # run's job.yaml and status.json. No caps, no key, no lines.
     if "spendCaps" not in status and not live and _cfg_path.is_file():
         _spend_entries = spend_caps_mod.run_entries(
-            JobConfig.load(_cfg_path), status)
+            JobConfig.load(_cfg_path), status,
+            run_root=run_root(args.run_id))
         if _spend_entries:
             status["spendCaps"] = _spend_entries
 
@@ -5439,7 +5446,8 @@ def _cost_spend_caps(job_path: Path, root: Path) -> list[dict]:
     if not job_path.is_file():
         return []
     status = _read_json(root / "status.json")
-    return spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True)
+    return spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True,
+                                      run_root=root)
 
 
 def cmd_cost(args):

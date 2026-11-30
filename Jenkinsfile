@@ -17,7 +17,7 @@
 @Library('homelab') _
 
 pipeline {
-  agent { label 'linux && amd64 && docker' }
+  agent { label 'ralphd-dedicated' }
 
   options {
     ansiColor('xterm')
@@ -79,7 +79,7 @@ pipeline {
               catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
                 script {
                   env.LINT_RESULT = 'failing'
-                  sh 'ci/jenkins-lane.sh lint 15 "$PY_IMAGE" --cpus=4 --cpuset-cpus=4-11 -- ci/jenkins-tier.sh lint'
+                  sh 'ci/jenkins-lane.sh lint 15 "$PY_IMAGE" --cpus=4 --cpuset-cpus=4-7 -- ci/jenkins-tier.sh lint'
                   env.LINT_RESULT = 'passing'
                 }
               }
@@ -104,7 +104,7 @@ pipeline {
           steps {
             timeout(time: 120, unit: 'MINUTES') {
               catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                sh 'ci/jenkins-lane.sh docker 120 "$DOCKER_TIER_IMAGE" --cpus=4 --cpuset-cpus=4-11 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock -- ci/jenkins-tier.sh docker'
+                sh 'ci/jenkins-lane.sh docker 120 "$DOCKER_TIER_IMAGE" --cpus=4 --cpuset-cpus=4-7 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock -- ci/jenkins-tier.sh docker'
               }
             }
           }
@@ -113,7 +113,7 @@ pipeline {
           steps {
             timeout(time: 60, unit: 'MINUTES') {
               catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                sh 'ci/jenkins-lane.sh browser 60 "$BROWSER_IMAGE" --cpus=4 --cpuset-cpus=4-11 --memory=16g --pids-limit=4096 --shm-size=1g -- ci/jenkins-tier.sh browser'
+                sh 'ci/jenkins-lane.sh browser 60 "$BROWSER_IMAGE" --cpus=4 --cpuset-cpus=4-7 --memory=16g --pids-limit=4096 --shm-size=1g -- ci/jenkins-tier.sh browser'
               }
             }
           }

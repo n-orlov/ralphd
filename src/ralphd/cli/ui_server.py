@@ -967,7 +967,8 @@ def cost_view(reg: Path, run_id: str) -> dict:
     caps = []
     if job_path.is_file():
         status = _read_json(root / "status.json", {})
-        caps = spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True)
+        caps = spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True,
+                                          run_root=root)
     bd = cost_breakdown(root, caps)
     return {"runId": run_id, **bd, "text": cost_breakdown_text(bd)}
 
@@ -1520,7 +1521,8 @@ def _with_provisioning(doc: dict, cfg_path: Path) -> dict:
             "provisioningTable": cells}
 
 
-def _with_spend_bars(doc: dict, cfg_path: Path, recorded_status: dict) -> dict:
+def _with_spend_bars(doc: dict, cfg_path: Path, recorded_status: dict,
+                     run_root: Path | None = None) -> dict:
     """#321: the run detail's spend-against-caps bars. `spendCaps` is the very
     list `GET /status` serves (a live answer's own is kept; otherwise it is
     derived from the run's job.yaml and recorded status with the same
@@ -1535,7 +1537,8 @@ def _with_spend_bars(doc: dict, cfg_path: Path, recorded_status: dict) -> dict:
         if cfg_path.is_file():
             try:
                 entries = spend_caps_mod.run_entries(
-                    JobConfig.load(cfg_path), recorded_status)
+                    JobConfig.load(cfg_path), recorded_status,
+                    run_root=run_root)
             except Exception:
                 entries = []
     bars = spend_caps_mod.bar_entries(entries)
@@ -2542,7 +2545,8 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
     shaped_status = _with_docker_access(
         shaped_status, _config_dir(reg, run_id) / "job.yaml")
     shaped_status = _with_spend_bars(
-        shaped_status, _config_dir(reg, run_id) / "job.yaml", recorded_status)
+        shaped_status, _config_dir(reg, run_id) / "job.yaml", recorded_status,
+        run_dir)
 
     # Task 005 (PRD requirement A.5, #269): both markers, on the SAME doc
     # whichever branch produced it -- see `_with_pause_markers`'s own

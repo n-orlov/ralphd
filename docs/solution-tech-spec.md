@@ -1274,9 +1274,9 @@ knobs in flight with the same `+N`/`N` grammar: `iterations`, `maxApproaches`,
 `rateLimitMaxWaitS` (`ralphctl budget <run> <+N|N>` with `--approaches`,
 `--timeout`, `--iteration-timeout`, `--cure-passes`, `--rate-limit-wait`).
 A further field, `spendCaps`, changes a spend cap (`--spend`, `--spend-approach`,
-below). Every `spendCaps` refusal (422) is decided before any other knob in the
+below). A `spendCaps` request that names a provider is decided (422) before any other knob in the
 request is applied, so a refused request changes no budget and emits no
-`budget_changed` event; an unpriceable provider cap is refused at either level, for a set and for a top-up.
+`budget_changed` event; one with only hat and `total` entries keeps 0.39's order (decided where applied, after the earlier knobs). An unpriceable provider cap is refused at either level, for a set and for a top-up, even when a later entry of the same request removes it again (`spend_caps.provider_specs_set`), and a provider no lineup model is on is refused for a set, a top-up and a removal.
 Startup seeds the iteration budget and the rate-limit ceiling from the greater
 of the configured and persisted values, so an operator top-up survives a
 container restart. A `curePassCeiling` change is a top-up for the current
@@ -1507,7 +1507,9 @@ Enforcement runs at two boundaries over the counters above. The dispatch check
 (`LoopSupervisor._enforce_spend_caps`) holds the hat about to run to its own caps
 and `total`'s at both levels, and (v0.40, #325) to the caps of the provider of the
 model ref about to be dispatched, the ref `LoopSupervisor._dispatch_bundle` resolves
-for the dispatch (the tier leaf for a tiered hat; the router's model for a side call),
+for the dispatch (the tier leaf for a tiered hat; for a side call, the model the call
+runs on: the router's model for a router call, the contract-owning hat's model for a
+re-ask),
 against the provider counters. The cap reported when several are spent is chosen
 overall before per-approach, then hat before provider before `total`; a hat moved to
 another provider in `job.yaml` counts its next iteration under the new one and its

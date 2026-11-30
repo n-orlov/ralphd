@@ -59,6 +59,22 @@ def is_provider_key(key: object) -> bool:
             and PROVIDER_KEY_RE.fullmatch(key) is not None)
 
 
+def names_provider_cap(raw: object) -> bool:
+    """True when a `spendCaps` request body (level -> `HAT=USD` specs) has an
+    entry whose key is a provider. Never raises: a malformed body or spec
+    simply does not name one."""
+    if not isinstance(raw, dict):
+        return False
+    for items in raw.values():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if (isinstance(item, str)
+                    and is_provider_key(item.partition("=")[0].strip())):
+                return True
+    return False
+
+
 def check_key(where: str, key: object) -> str:
     """`key` when it is a hat name, `total` or a provider name; a key spelled
     as a hat name is that hat. Anything else raises, naming the valid hat
@@ -295,15 +311,33 @@ def providers_in_use(in_use: dict[str, list[tuple[str, str]]]) -> str:
 
 def unused_provider_spec_refusal(specs: dict, job) -> str | None:
     """The refusal for a `budget` spec (`{level: [(key, kind, usd)]}`) that
-    sets or tops up a provider no model of `job`'s lineup is on, listing the
-    providers in use. Made before a top-up is applied, so a provider with no
-    model is refused as such whether or not it already has a cap. Removing
-    a provider's cap is never refused."""
+    names a provider no model of `job`'s lineup is on, whether it sets, tops
+    up or removes its cap (`=0` / `=none`), listing the providers in use. Made
+    before a top-up is applied, so a provider with no model is refused as
+    such whether or not it already has a cap, and an inert registry or
+    template cap is not removable through `budget`. Removing the cap of a
+    provider in use is not refused."""
     named = {level: {key: {"usd": 1.0, "source": "budget"}
-                     for key, kind, _usd in items
-                     if kind != BUDGET_REMOVE and is_provider_key(key)}
+                     for key, _kind, _usd in items
+                     if is_provider_key(key)}
              for level, items in specs.items()}
     return unused_provider_refusal(named, job)
+
+
+def provider_specs_set(specs: dict) -> dict[str, dict[str, dict]]:
+    """Every provider cap a `budget` spec (`{level: [(key, kind, usd)]}`)
+    sets or tops up, as `{level: {provider: {usd, source}}}`, whether or not
+    a later spec of the same request removes it again. The provider rules
+    (an unpriceable model on that provider) judge each set or top-up as
+    written, so `anthropic=+6` followed by `anthropic=none` is refused when
+    `anthropic=+6` alone would be. Hat and `total` entries are left out."""
+    out: dict[str, dict[str, dict]] = {}
+    for level, items in specs.items():
+        for key, kind, usd in items:
+            if kind != BUDGET_REMOVE and is_provider_key(key):
+                out.setdefault(level, {})[key] = {
+                    "usd": float(usd or 0), "source": "budget"}
+    return out
 
 
 def unpriceable_hats(job, pricing, hats) -> list[tuple[str, str | None]]:
@@ -886,6 +920,11 @@ def bar_entries(entries: object) -> list[dict]:
     return bars
 
 
+def _approach_numbers(by_approach: dict) -> list[int]:
+    """The approach numbers keyed in a `byApproach` map, or `[1]`."""
+    return sorted(int(k) for k in by_approach if str(k).isdigit()) or [1]
+
+
 def cost_entries(caps: object, spend: object,
                  notional: set[str] | frozenset[str] = frozenset(),
                  lineup: dict[str, list[str]] | None = None) -> list[dict]:
@@ -905,12 +944,16 @@ def cost_entries(caps: object, spend: object,
     provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
     p_overall = provs.get("overall") if isinstance(provs.get("overall"), dict) else {}
     p_by = provs.get("byApproach") if isinstance(provs.get("byApproach"), dict) else {}
-    numbers = sorted(int(k) for k in by_approach if str(k).isdigit()) or [1]
+    # A provider row enumerates the approaches its own counters cover: a
+    # legacy run's provider buckets are rebuilt from the iteration records
+    # and can hold an approach whose hat bucket was never persisted.
+    numbers = _approach_numbers(by_approach)
+    p_numbers = _approach_numbers(p_by)
     out = []
     for name in _ordered_keys(caps):
         prov = cap_kind(name) == KIND_PROVIDER
         approaches = []
-        for n in numbers:
+        for n in (p_numbers if prov else numbers):
             bucket = (p_by if prov else by_approach).get(str(n))
             cell = _level_cell(caps.get("per_approach"), name,
                                bucket if isinstance(bucket, dict) else {})
@@ -924,11 +967,18 @@ def cost_entries(caps: object, spend: object,
     return out
 
 
-def run_entries(job, status: object, *, cost: bool = False) -> list[dict]:
+def run_entries(job, status: object, *, cost: bool = False,
+                run_root=None) -> list[dict]:
     """The display entries for a run from its `JobConfig` and status
-    document: `status_entries`, or `cost_entries` with `cost=True`."""
+    document: `status_entries`, or `cost_entries` with `cost=True`. Given
+    `run_root` (a reader of a run dir on disk, not of the engine's own live
+    answer), the counters are the persisted ones with the provider counters
+    of a legacy run rebuilt from its iteration records (`state.status_spend`),
+    so a spent cap of an upgraded run shows its true amount."""
     status = status if isinstance(status, dict) else {}
     caps = job.spend_caps
+    if run_root is not None and caps:
+        status = state.with_effective_spend(status, run_root)
     notional = notional_hats(job)
     lineup = lineup_hats(job)
     if cost:

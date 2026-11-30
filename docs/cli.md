@@ -2631,12 +2631,15 @@ unknown hat name or a non-positive amount exits `2` with nothing changed, and a
 cap that is set or topped up on a hat whose resolved model has no price in the
 pricing chain is refused the way `start --spend-cap` refuses it (exit `2`, the
 hat, its model and `no price in the pricing chain`, checked against the run's own
-`job.yaml`); removing a cap is never refused. A provider key is refused the same
-way: a provider no model of the run's lineup is on exits `2`, naming it and the
+`job.yaml`); removing the cap of a hat, `total` or a provider in use is never
+refused. A provider key is refused the same
+way: a provider no model of the run's lineup is on exits `2`, whether the spec sets,
+tops up or removes (`=0` / `=none`) its cap, naming it and the
 providers in use, each followed by the hats whose models run on it
 (`providers in use: aigw-openai (planning, worker, verify, ...)`), and a provider
 with an unpriceable model on it exits `2` naming the provider, each hat and
-model; nothing is written either way.
+model, for each spec that sets or tops it up even when a later spec of the same
+call removes it again; nothing is written either way.
 
 Each cap the call changes prints one line. A provider cap's line says
 `(provider)` and names the layer each side came from, so overriding an entry
@@ -3767,7 +3770,11 @@ in a `providers` map beside the hat counters: the provider of the iteration's
 model (the text before the first `/`; a tier leaf counts under its own
 provider). An unpriced iteration on a provider with a cap is charged at the
 family rate, as for a hat cap. A 0.39 run directory has its provider counters
-rebuilt from its iteration records' `model`; its hat counters are untouched.
+rebuilt from its iteration records' `model`; its hat counters are untouched. `resume`'s
+preflight and the offline `status`, `cost` and hub views of such a stopped run read the same
+rebuilt counters, so a spent provider cap shows its true amount, and `cost` lists a
+provider cap's row for every approach those counters cover, even one whose hat
+counters were never written.
 
 Before every dispatch the engine holds the hat about to run to its own caps and
 `total`'s, at both levels. A spent cap refuses the dispatch: an overall cap, or a
