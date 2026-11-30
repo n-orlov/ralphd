@@ -944,11 +944,15 @@ def cost_entries(caps: object, spend: object,
     provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
     p_overall = provs.get("overall") if isinstance(provs.get("overall"), dict) else {}
     p_by = provs.get("byApproach") if isinstance(provs.get("byApproach"), dict) else {}
-    # A provider row enumerates the approaches its own counters cover: a
-    # legacy run's provider buckets are rebuilt from the iteration records
-    # and can hold an approach whose hat bucket was never persisted.
+    # A hat or total row enumerates the persisted hat approach set. A provider
+    # row enumerates every approach either side represents: a legacy run's
+    # provider buckets are rebuilt from the iteration records and can hold an
+    # approach whose hat bucket was never persisted, and an approach with hat
+    # spend but no provider cell is still an approach the provider cap
+    # governs (its attributable spend is zero).
     numbers = _approach_numbers(by_approach)
-    p_numbers = _approach_numbers(p_by)
+    p_numbers = sorted({int(k) for k in (*by_approach, *p_by) if str(k).isdigit()}
+                       ) or [1]
     out = []
     for name in _ordered_keys(caps):
         prov = cap_kind(name) == KIND_PROVIDER
