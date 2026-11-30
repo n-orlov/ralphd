@@ -17,6 +17,7 @@ network fetch ever happens here -- the same technique
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -292,7 +293,7 @@ def test_the_header_documents_the_supplemental_default_run():
     assert "disables the" in prose and "supplemental pass" in prose, prose[-3000:]
 
 
-def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browser_leave_out():
+def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browser_leave_out(tmp_path):
     """Criterion (2)'s collection proof: every collected node belongs to
     exactly one of fast/docker/browser/"the supplemental leftover" (`smoke`
     is a subset of `fast`, so it adds nothing to the partition) -- so the
@@ -311,34 +312,49 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
     # Use `sys.executable` instead, exactly like `test_tier_budgets.py`'s
     # own recursive `--collect-only` child does -- the interpreter already
     # running this test process is always the right one to recurse with.
+    #
+    # One collection, not five: five serial full-tree `--collect-only`
+    # children (total, fast, docker, browser, leftover) sat close to the
+    # global per-test timeout on a loaded CI agent and crossed it there,
+    # killing an xdist worker mid-test (the Fast lane then ran into its own
+    # internal kill) and a whole dev-layout cell. The child now collects
+    # once and reports each node's marker names (`item.iter_markers()`,
+    # exactly what pytest's own `-m` deselection matches against, read
+    # after every `pytest_collection_modifyitems` -- conftest's tier
+    # stamping included -- has run), and pytest's own expression evaluator
+    # applies each `-m` expression to those names here.
+    from _pytest.mark.expression import Expression
+
+    child = (
+        "import json, sys, pytest\n"
+        "class _Dump:\n"
+        "    rows = []\n"
+        "    @pytest.hookimpl(trylast=True)\n"
+        "    def pytest_collection_finish(self, session):\n"
+        "        self.rows = [sorted({m.name for m in item.iter_markers()})\n"
+        "                     for item in session.items]\n"
+        "dump = _Dump()\n"
+        "rc = pytest.main(['-q', '--collect-only'], plugins=[dump])\n"
+        "with open(sys.argv[1], 'w') as fh:\n"
+        "    json.dump(dump.rows, fh)\n"
+        "sys.exit(rc)\n"
+    )
+    out = tmp_path / "markers.json"
+    proc = subprocess.run(
+        [sys.executable, "-c", child, str(out)],
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+    rows = [set(names) for names in json.loads(out.read_text())]
+
     def _collected_count(marker_expr):
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "--collect-only", "-m", marker_expr],
-            cwd=str(REPO),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert proc.returncode in (0, 1), proc.stdout + proc.stderr
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if line.endswith("tests collected") or "tests collected (" in line:
-                return int(line.split("/", 1)[0].split()[-1])
-        raise AssertionError(f"no collected-count summary line: {proc.stdout}")
+        expr = Expression.compile(marker_expr)
+        return sum(1 for names in rows if expr.evaluate(lambda name, _n=names, **kw: name in _n))
 
-    def _total_count():
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "--collect-only"],
-            cwd=str(REPO),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        last = [l for l in proc.stdout.splitlines() if l.strip()][-1]
-        return int(last.split()[0])
-
-    total = _total_count()
+    total = len(rows)
     fast = _collected_count("fast")
     docker = _collected_count("docker")
     browser = _collected_count("browser")
