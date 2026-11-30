@@ -1507,7 +1507,9 @@ Enforcement runs at two boundaries over the counters above. The dispatch check
 (`LoopSupervisor._enforce_spend_caps`) holds the hat about to run to its own caps
 and `total`'s at both levels, and (v0.40, #325) to the caps of the provider of the
 model ref about to be dispatched, the ref `LoopSupervisor._dispatch_bundle` resolves
-for the dispatch (the tier leaf for a tiered hat; the router's model for a side call),
+for the dispatch (the tier leaf for a tiered hat; for a side call, the model the call
+runs on: the router's model for a router call, the contract-owning hat's model for a
+re-ask),
 against the provider counters. The cap reported when several are spent is chosen
 overall before per-approach, then hat before provider before `total`; a hat moved to
 another provider in `job.yaml` counts its next iteration under the new one and its

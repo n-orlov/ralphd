@@ -1996,7 +1996,12 @@ outcome below. What follows depends on the cap:
 name, §6.2) is checked at the same boundary as the hat caps, against the provider
 counters (`spend.providers`, §8.6). The provider checked is that of the model ref about to
 be dispatched: the ref the dispatch itself resolves (`_dispatch_bundle`, so the tier leaf
-of a tiered hat), or the router's own model for a side call. A hat whose model moves to
+of a tiered hat), or, for a side call, the model the call actually runs on
+(`_run_side_call`'s `model_for(model_hat)`, the same ref its runner receives): the
+router's model for a router call, and the model of the hat that owns the contract
+for a contract re-ask, which can sit on another provider than the router. The
+check, the live cap watch and the cost counted afterwards all use that one provider,
+and none of it changes where the call is dispatched. A hat whose model moves to
 another provider in `job.yaml` and is resumed counts its next iteration under the new
 provider; its earlier spend stays with the old one. When more than one spent cap blocks
 a dispatch, the cap reported is chosen in a fixed order: overall before per-approach,
