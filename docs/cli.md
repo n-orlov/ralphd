@@ -3769,7 +3769,9 @@ provider). An unpriced iteration on a provider with a cap is charged at the
 family rate, as for a hat cap. A 0.39 run directory has its provider counters
 rebuilt from its iteration records' `model`; its hat counters are untouched. `resume`'s
 preflight and the offline `status`, `cost` and hub views of such a stopped run read the same
-rebuilt counters, so a spent provider cap shows its true amount.
+rebuilt counters, so a spent provider cap shows its true amount, and `cost` lists a
+provider cap's row for every approach those counters cover, even one whose hat
+counters were never written.
 
 Before every dispatch the engine holds the hat about to run to its own caps and
 `total`'s, at both levels. A spent cap refuses the dispatch: an overall cap, or a

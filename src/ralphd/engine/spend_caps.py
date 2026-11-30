@@ -886,6 +886,11 @@ def bar_entries(entries: object) -> list[dict]:
     return bars
 
 
+def _approach_numbers(by_approach: dict) -> list[int]:
+    """The approach numbers keyed in a `byApproach` map, or `[1]`."""
+    return sorted(int(k) for k in by_approach if str(k).isdigit()) or [1]
+
+
 def cost_entries(caps: object, spend: object,
                  notional: set[str] | frozenset[str] = frozenset(),
                  lineup: dict[str, list[str]] | None = None) -> list[dict]:
@@ -905,12 +910,16 @@ def cost_entries(caps: object, spend: object,
     provs = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
     p_overall = provs.get("overall") if isinstance(provs.get("overall"), dict) else {}
     p_by = provs.get("byApproach") if isinstance(provs.get("byApproach"), dict) else {}
-    numbers = sorted(int(k) for k in by_approach if str(k).isdigit()) or [1]
+    # A provider row enumerates the approaches its own counters cover: a
+    # legacy run's provider buckets are rebuilt from the iteration records
+    # and can hold an approach whose hat bucket was never persisted.
+    numbers = _approach_numbers(by_approach)
+    p_numbers = _approach_numbers(p_by)
     out = []
     for name in _ordered_keys(caps):
         prov = cap_kind(name) == KIND_PROVIDER
         approaches = []
-        for n in numbers:
+        for n in (p_numbers if prov else numbers):
             bucket = (p_by if prov else by_approach).get(str(n))
             cell = _level_cell(caps.get("per_approach"), name,
                                bucket if isinstance(bucket, dict) else {})

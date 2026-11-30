@@ -153,3 +153,102 @@ def test_a_run_with_no_provider_caps_shows_only_its_hat_caps_unchanged(ctl):
     assert [(e["kind"], e["overall"]["spend"]) for e in entries] == [("hat", 0.6)]
     assert "providers" not in json.loads(
         (next(ctl.tmp.glob("**/runs/legacy")) / "status.json").read_text())["spend"]
+
+
+# -- a 0.39 run that stopped inside a later approach -------------------------
+# 0.39 persists its hat counters per approach only after the approach's first
+# bucket is written; a run that stopped after an approach's first completed
+# iteration record but before that bucket leaves provider spend only the
+# records carry. The rebuilt provider counters enumerate their own approaches.
+
+def _later_approach_records(root, costs, *, status_approach=None):
+    """Iteration records after the 0.39 fixture's two, one per `(approach,
+    cost)` on `AIGW`; the persisted hat counters are left untouched."""
+    for n, (approach, cost) in enumerate(costs, 3):
+        d = root / "iterations" / f"{n:04d}"
+        d.mkdir(parents=True)
+        (d / "meta.json").write_text(json.dumps({
+            "number": n, "phase": "worker", "approach": approach,
+            "model": f"{AIGW}/gpt-5", "endedAt": "2026-01-01T00:00:00Z",
+            "usage": {"costUSD": cost}}))
+    if status_approach is not None:
+        status = json.loads((root / "status.json").read_text())
+        status["approach"] = status_approach
+        (root / "status.json").write_text(json.dumps(status))
+
+
+def _cost_rows(entries, kind):
+    [entry] = [e for e in entries if e["kind"] == kind]
+    return {a["approach"]: a["spend"] for a in entry["approaches"]}
+
+
+def test_cost_lists_a_rebuilt_provider_approach_with_no_persisted_hat_bucket(ctl):
+    root = _legacy(ctl, exhausted=False)
+    _later_approach_records(root, [(2, 0.65)], status_approach=2)
+    assert ctl.run("budget", "legacy", "--spend-approach",
+                   f"{AIGW}=0.5").returncode == 0
+    cli = json.loads(ctl.run("--json", "cost", "legacy").stdout)["spendCaps"]
+    hub = cost_view(ctl.registry, "legacy")["spendCaps"]
+    for entries in (cli, hub):
+        assert _cost_rows(entries, "provider") == {
+            1: pytest.approx(0.7), 2: pytest.approx(0.65)}
+    # offline status and the hub bar read the same approach 2 cell
+    [cell] = [e["perApproach"] for e in json.loads(
+        ctl.run("--json", "status", "legacy").stdout)["spendCaps"]
+        if e["kind"] == "provider"]
+    assert (cell["cap"], cell["spend"]) == (0.5, pytest.approx(0.65))
+
+
+def test_cost_lists_every_later_approach_the_records_cover(ctl):
+    # a case the finding did not name: two later approaches, neither persisted
+    root = _legacy(ctl, exhausted=False)
+    _later_approach_records(root, [(2, 0.2), (3, 0.3), (3, 0.05)],
+                            status_approach=3)
+    assert ctl.run("budget", "legacy", "--spend-approach",
+                   f"{AIGW}=1").returncode == 0
+    assert _cost_rows(json.loads(ctl.run("--json", "cost", "legacy").stdout)
+                      ["spendCaps"], "provider") == {
+        1: pytest.approx(0.7), 2: pytest.approx(0.2), 3: pytest.approx(0.35)}
+    text = ctl.run("cost", "legacy")
+    assert text.returncode == 0, text.stderr
+    assert "$0.35" in text.stdout
+
+
+def test_a_038_run_with_two_approaches_lists_both_provider_approaches(ctl):
+    # a case the finding did not name: no `spend` key at all, rebuilt whole
+    root = _legacy(ctl, exhausted=False)
+    _later_approach_records(root, [(2, 0.4)], status_approach=2)
+    status = json.loads((root / "status.json").read_text())
+    del status["spend"]
+    (root / "status.json").write_text(json.dumps(status))
+    assert ctl.run("budget", "legacy", "--spend-approach",
+                   f"{AIGW}=2").returncode == 0
+    assert _cost_rows(cost_view(ctl.registry, "legacy")["spendCaps"],
+                      "provider") == {1: pytest.approx(0.7), 2: pytest.approx(0.4)}
+
+
+def test_the_hat_rows_of_such_a_run_keep_their_persisted_approaches(ctl):
+    # the legacy hat counters are never re-derived or padded with a $0 row
+    root = _legacy(ctl, exhausted=False)
+    _later_approach_records(root, [(2, 0.65)], status_approach=2)
+    assert ctl.run("budget", "legacy", "--spend-approach", "worker=5").returncode == 0
+    assert ctl.run("budget", "legacy", "--spend-approach",
+                   f"{AIGW}=5").returncode == 0
+    entries = json.loads(ctl.run("--json", "cost", "legacy").stdout)["spendCaps"]
+    assert _cost_rows(entries, "hat") == {
+        1: pytest.approx(SPEND_039["byApproach"]["1"]["worker"])}
+    assert set(_cost_rows(entries, "provider")) == {1, 2}
+
+
+def test_resume_refuses_a_spent_approach_cap_rebuilt_only_from_later_records(ctl):
+    root = _legacy(ctl)
+    _later_approach_records(root, [(2, 0.65)], status_approach=2)
+    assert ctl.run("budget", "legacy", "--spend", "worker=+2").returncode == 0
+    assert ctl.run("budget", "legacy", "--spend-approach",
+                   f"{AIGW}=0.5").returncode == 0
+    starts = len(_docker_runs(ctl))
+    result = ctl.run("resume", "legacy")
+    assert (result.returncode, len(_docker_runs(ctl)) - starts) == (2, 0), (
+        result.stdout, result.stderr)
+    assert f"per approach cap on the {AIGW} provider: $0.65 spent of $0.50" in (
+        result.stderr)
