@@ -324,6 +324,22 @@ def unused_provider_spec_refusal(specs: dict, job) -> str | None:
     return unused_provider_refusal(named, job)
 
 
+def provider_specs_set(specs: dict) -> dict[str, dict[str, dict]]:
+    """Every provider cap a `budget` spec (`{level: [(key, kind, usd)]}`)
+    sets or tops up, as `{level: {provider: {usd, source}}}`, whether or not
+    a later spec of the same request removes it again. The provider rules
+    (an unpriceable model on that provider) judge each set or top-up as
+    written, so `anthropic=+6` followed by `anthropic=none` is refused when
+    `anthropic=+6` alone would be. Hat and `total` entries are left out."""
+    out: dict[str, dict[str, dict]] = {}
+    for level, items in specs.items():
+        for key, kind, usd in items:
+            if kind != BUDGET_REMOVE and is_provider_key(key):
+                out.setdefault(level, {})[key] = {
+                    "usd": float(usd or 0), "source": "budget"}
+    return out
+
+
 def unpriceable_hats(job, pricing, hats) -> list[tuple[str, str | None]]:
     """`(hat, model)` for each of `hats` whose resolved model has no rate in
     `pricing` (an engine `PricingSource` or None) and is not declared free."""

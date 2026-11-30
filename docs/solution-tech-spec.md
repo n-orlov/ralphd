@@ -1276,7 +1276,7 @@ knobs in flight with the same `+N`/`N` grammar: `iterations`, `maxApproaches`,
 A further field, `spendCaps`, changes a spend cap (`--spend`, `--spend-approach`,
 below). A `spendCaps` request that names a provider is decided (422) before any other knob in the
 request is applied, so a refused request changes no budget and emits no
-`budget_changed` event; one with only hat and `total` entries keeps 0.39's order (decided where applied, after the earlier knobs). An unpriceable provider cap is refused at either level, for a set and for a top-up, and a provider no lineup model is on is refused for a set, a top-up and a removal.
+`budget_changed` event; one with only hat and `total` entries keeps 0.39's order (decided where applied, after the earlier knobs). An unpriceable provider cap is refused at either level, for a set and for a top-up, even when a later entry of the same request removes it again (`spend_caps.provider_specs_set`), and a provider no lineup model is on is refused for a set, a top-up and a removal.
 Startup seeds the iteration budget and the rate-limit ceiling from the greater
 of the configured and persisted values, so an operator top-up survives a
 container restart. A `curePassCeiling` change is a top-up for the current

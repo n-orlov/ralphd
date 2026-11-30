@@ -2638,7 +2638,8 @@ tops up or removes (`=0` / `=none`) its cap, naming it and the
 providers in use, each followed by the hats whose models run on it
 (`providers in use: aigw-openai (planning, worker, verify, ...)`), and a provider
 with an unpriceable model on it exits `2` naming the provider, each hat and
-model; nothing is written either way.
+model, for each spec that sets or tops it up even when a later spec of the same
+call removes it again; nothing is written either way.
 
 Each cap the call changes prints one line. A provider cap's line says
 `(provider)` and names the layer each side came from, so overriding an entry

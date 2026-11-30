@@ -616,12 +616,10 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                     raise spend_caps_mod.SpendCapError(unused)
                 # A provider cap set or topped up here is refused when a
                 # lineup model on that provider has no price, as `start` and
-                # `ralphctl budget` refuse it. Hat and `total` entries keep
+                # `ralphctl budget` refuse it, even when a later entry of the
+                # same request removes it again. Hat and `total` entries keep
                 # 0.39's API behaviour: only provider entries are checked.
-                provider_touched = {
-                    level: {k: v for k, v in entries.items()
-                            if spend_caps_mod.is_provider_key(k)}
-                    for level, entries in touched.items()}
+                provider_touched = spend_caps_mod.provider_specs_set(specs)
                 if any(provider_touched.values()):
                     unpriced = spend_caps_mod.unpriceable_refusal(
                         provider_touched, cfg,

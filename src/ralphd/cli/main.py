@@ -2416,6 +2416,11 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
         for hat, kind, _usd in items:
             if kind != spend_caps_mod.BUDGET_REMOVE and hat in after.get(level, {}):
                 touched.setdefault(level, {})[hat] = after[level][hat]
+    # A provider cap a spec sets or tops up is judged even when a later spec
+    # removes it again; a hat or `total` entry keeps 0.39's rule above.
+    for level, entries in spend_caps_mod.provider_specs_set(specs).items():
+        for key, entry in entries.items():
+            touched.setdefault(level, {}).setdefault(key, entry)
     if touched:
         _refuse_unpriceable_for_job(cfg or _budget_job_config(job), touched)
     return specs, before, after

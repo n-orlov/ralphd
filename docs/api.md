@@ -1661,7 +1661,9 @@ on, whether the spec sets, tops up or removes it, so an inert registry or templa
 cap on an unused provider cannot be removed here (the message lists the providers
 in use, each with the hats on it), a provider
 set or topped up while a lineup model on it has no price in the pricing chain (the
-message names the provider and each hat and model), a non-positive amount or a top-up of
+message names the provider and each hat and model; each set or top-up is judged as
+written, so `anthropic=+6` followed by `anthropic=none` in the same request is refused
+when `anthropic=+6` alone would be), a non-positive amount or a top-up of
 a cap the run does not have, changing nothing. A request whose `spendCaps` names a provider
 (any entry whose key is a provider, whether it sets, tops up or removes) is decided before
 any knob in the request is applied: a request that carries `iterations` (or any other
