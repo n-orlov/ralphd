@@ -1154,8 +1154,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # v0.40 task 009 second retry: +4 tests (tests/test_budget_spend_provider.py:
     # the engine's live unpriceable-provider refusal), in both tiers -> fast
     # 9810/601, smoke 8029/474.
-    "fast": {"tests": 9810, "modules": 601},
-    "smoke": {"tests": 8029, "modules": 474},
+    # v0.40 task steer-011-01: +3 tests, no new module (tests/test_spend_
+    # provider_legacy_readers.py: CLI `cost --json` and the hub cost view keep
+    # a hat-recorded approach on a provider row), in both tiers -> +3 each.
+    "fast": {"tests": 9813, "modules": 601},
+    "smoke": {"tests": 8032, "modules": 474},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

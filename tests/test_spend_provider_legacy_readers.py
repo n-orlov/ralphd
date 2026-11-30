@@ -161,10 +161,10 @@ def test_a_run_with_no_provider_caps_shows_only_its_hat_caps_unchanged(ctl):
 # iteration record but before that bucket leaves provider spend only the
 # records carry. The rebuilt provider counters enumerate their own approaches.
 
-def _later_approach_records(root, costs, *, status_approach=None):
+def _later_approach_records(root, costs, *, status_approach=None, first=3):
     """Iteration records after the 0.39 fixture's two, one per `(approach,
     cost)` on `AIGW`; the persisted hat counters are left untouched."""
-    for n, (approach, cost) in enumerate(costs, 3):
+    for n, (approach, cost) in enumerate(costs, first):
         d = root / "iterations" / f"{n:04d}"
         d.mkdir(parents=True)
         (d / "meta.json").write_text(json.dumps({
@@ -252,3 +252,68 @@ def test_resume_refuses_a_spent_approach_cap_rebuilt_only_from_later_records(ctl
         result.stdout, result.stderr)
     assert f"per approach cap on the {AIGW} provider: $0.65 spent of $0.50" in (
         result.stderr)
+
+
+# -- an approach only the hat counters represent keeps its provider row ------
+# E.2 / G: the per-approach provider cap is shown beside its spend for every
+# approach either the hat or the provider counters represent. An approach whose
+# records name no model has hat spend and no provider cell: its provider row is
+# `0.0` against the cap, on the CLI and the hub alike.
+
+def _hat_only_second_approach(ctl, *, saved_providers):
+    """Approach 1 spent $0.70 on `AIGW`; approach 2 has hat spend ($0.30) and
+    a completed record that names no model, so no provider attribution."""
+    root = _legacy(ctl, exhausted=False)
+    status = json.loads((root / "status.json").read_text())
+    status["approach"] = 2
+    status["spend"]["byApproach"]["2"] = {"worker": 0.3, "total": 0.3}
+    status["spend"]["overall"] = {"worker": 0.9, "total": 1.0}
+    if saved_providers:
+        status["spend"]["providers"] = {
+            "overall": {AIGW: 0.7}, "byApproach": {"1": {AIGW: 0.7}}}
+    (root / "status.json").write_text(json.dumps(status))
+    record = root / "iterations" / "0003" / "meta.json"
+    record.parent.mkdir()
+    record.write_text(json.dumps({
+        "number": 3, "phase": "worker", "approach": 2,
+        "endedAt": "2026-01-01T00:00:00Z", "usage": {"costUSD": 0.3}}))
+    for cap in (f"{AIGW}=1", "worker=5", "total=5"):
+        assert ctl.run("budget", "legacy", "--spend-approach", cap).returncode == 0
+    return root
+
+
+def _cap_rows(entries, kind):
+    [entry] = [e for e in entries if e["kind"] == kind]
+    return [(a["approach"], a["spend"], a["cap"]) for a in entry["approaches"]]
+
+
+def _cost_surfaces(ctl):
+    cli = json.loads(ctl.run("--json", "cost", "legacy").stdout)["spendCaps"]
+    hub = cost_view(ctl.registry, "legacy")["spendCaps"]
+    return {"cli": cli, "hub": hub}
+
+
+@pytest.mark.parametrize("saved_providers", [False, True],
+                         ids=["rebuilt-providers", "persisted-providers"])
+def test_cost_keeps_a_hat_recorded_approach_with_zero_attributable_provider_spend(
+        ctl, saved_providers):
+    _hat_only_second_approach(ctl, saved_providers=saved_providers)
+    for surface, entries in _cost_surfaces(ctl).items():
+        assert _cap_rows(entries, "provider") == [
+            (1, pytest.approx(0.7), 1.0), (2, 0.0, 1.0)], surface
+        # the hat and total rows keep the persisted hat approach set
+        assert [a for a, *_ in _cap_rows(entries, "hat")] == [1, 2], surface
+
+
+def test_cost_lists_a_provider_only_approach_beside_a_hat_recorded_one(ctl):
+    # both sides of the approach set at once: approach 2 is hat-only, approach 3
+    # exists only in the records' provider attribution
+    root = _hat_only_second_approach(ctl, saved_providers=False)
+    _later_approach_records(root, [(3, 0.65)], first=4)
+    for surface, entries in _cost_surfaces(ctl).items():
+        assert _cap_rows(entries, "provider") == [
+            (1, pytest.approx(0.7), 1.0), (2, 0.0, 1.0),
+            (3, pytest.approx(0.65), 1.0)], surface
+        # the hat rows are the persisted hat approaches, never padded with 3
+        assert [a for a, *_ in _cap_rows(entries, "hat")] == [1, 2], surface
+        assert [a for a, *_ in _cap_rows(entries, "total")] == [1, 2], surface
