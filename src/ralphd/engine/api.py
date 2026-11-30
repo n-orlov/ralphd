@@ -587,10 +587,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             raise problem(422, "iterations required",
                          'expected {"iterations": "+10"} or {"iterations": 40}')
 
-        # Every spendCaps refusal is decided before any knob in the request is
-        # applied, so a refused request changes nothing and emits no event.
-        new_caps = None
-        if has_spend_caps:
+        def decide_spend_caps() -> dict:
+            """The new spendCaps map, or the 422 for a refused request."""
             raw = body["spendCaps"]
             if not isinstance(raw, dict) or not raw or any(
                     k not in spend_caps_mod.LEVELS or not isinstance(v, list)
@@ -632,6 +630,16 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                         raise spend_caps_mod.SpendCapError(unpriced)
             except spend_caps_mod.SpendCapError as exc:
                 raise problem(422, "invalid spendCaps", str(exc)) from exc
+            return new_caps
+
+        # A request that sets, tops up or removes a provider cap is decided
+        # before any knob in it is applied, so a refused request changes
+        # nothing and emits no event. A request naming only hat and `total`
+        # entries keeps 0.39's order: its spendCaps are decided where the
+        # knob is applied, after the knobs before it.
+        new_caps = None
+        if has_spend_caps and spend_caps_mod.names_provider_cap(body["spendCaps"]):
+            new_caps = decide_spend_caps()
 
         result: dict = {}
 
@@ -754,6 +762,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             result.update(inputTimeoutMin=value, previousInputTimeoutMin=previous)
 
         if has_spend_caps:
+            if new_caps is None:
+                new_caps = decide_spend_caps()
             previous = cfg.spend_caps
             loop.set_spend_caps(new_caps)
             run.emit("budget_changed", field="spendCaps", previous=previous,

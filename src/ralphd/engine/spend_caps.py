@@ -59,6 +59,22 @@ def is_provider_key(key: object) -> bool:
             and PROVIDER_KEY_RE.fullmatch(key) is not None)
 
 
+def names_provider_cap(raw: object) -> bool:
+    """True when a `spendCaps` request body (level -> `HAT=USD` specs) has an
+    entry whose key is a provider. Never raises: a malformed body or spec
+    simply does not name one."""
+    if not isinstance(raw, dict):
+        return False
+    for items in raw.values():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if (isinstance(item, str)
+                    and is_provider_key(item.partition("=")[0].strip())):
+                return True
+    return False
+
+
 def check_key(where: str, key: object) -> str:
     """`key` when it is a hat name, `total` or a provider name; a key spelled
     as a hat name is that hat. Anything else raises, naming the valid hat
