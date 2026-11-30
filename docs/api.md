@@ -1657,7 +1657,9 @@ each level a list of `HAT=+USD` (top up), `HAT=USD` (set) or `HAT=0`/`HAT=none`
 `"aigw-openai=+5"`, where a set or top-up overrides an entry from the registry,
 a template or a `start` flag and `=0`/`=none` removes the entry from that level.
 `422 invalid spendCaps` for an unknown level or hat, a provider no lineup model is
-on (the message lists the providers in use, each with the hats on it), a provider
+on, whether the spec sets, tops up or removes it, so an inert registry or template
+cap on an unused provider cannot be removed here (the message lists the providers
+in use, each with the hats on it), a provider
 set or topped up while a lineup model on it has no price in the pricing chain (the
 message names the provider and each hat and model), a non-positive amount or a top-up of
 a cap the run does not have, changing nothing. The refusal is decided before any

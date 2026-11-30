@@ -295,13 +295,15 @@ def providers_in_use(in_use: dict[str, list[tuple[str, str]]]) -> str:
 
 def unused_provider_spec_refusal(specs: dict, job) -> str | None:
     """The refusal for a `budget` spec (`{level: [(key, kind, usd)]}`) that
-    sets or tops up a provider no model of `job`'s lineup is on, listing the
-    providers in use. Made before a top-up is applied, so a provider with no
-    model is refused as such whether or not it already has a cap. Removing
-    a provider's cap is never refused."""
+    names a provider no model of `job`'s lineup is on, whether it sets, tops
+    up or removes its cap (`=0` / `=none`), listing the providers in use. Made
+    before a top-up is applied, so a provider with no model is refused as
+    such whether or not it already has a cap, and an inert registry or
+    template cap is not removable through `budget`. Removing the cap of a
+    provider in use is not refused."""
     named = {level: {key: {"usd": 1.0, "source": "budget"}
-                     for key, kind, _usd in items
-                     if kind != BUDGET_REMOVE and is_provider_key(key)}
+                     for key, _kind, _usd in items
+                     if is_provider_key(key)}
              for level, items in specs.items()}
     return unused_provider_refusal(named, job)
 

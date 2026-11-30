@@ -2631,8 +2631,10 @@ unknown hat name or a non-positive amount exits `2` with nothing changed, and a
 cap that is set or topped up on a hat whose resolved model has no price in the
 pricing chain is refused the way `start --spend-cap` refuses it (exit `2`, the
 hat, its model and `no price in the pricing chain`, checked against the run's own
-`job.yaml`); removing a cap is never refused. A provider key is refused the same
-way: a provider no model of the run's lineup is on exits `2`, naming it and the
+`job.yaml`); removing the cap of a hat, `total` or a provider in use is never
+refused. A provider key is refused the same
+way: a provider no model of the run's lineup is on exits `2`, whether the spec sets,
+tops up or removes (`=0` / `=none`) its cap, naming it and the
 providers in use, each followed by the hats whose models run on it
 (`providers in use: aigw-openai (planning, worker, verify, ...)`), and a provider
 with an unpriceable model on it exits `2` naming the provider, each hat and

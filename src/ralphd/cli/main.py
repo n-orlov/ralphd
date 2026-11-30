@@ -2403,8 +2403,7 @@ def _budget_spend_caps(args, run_id: str) -> tuple[dict, dict, dict]:
         before = spend_caps_mod.normalize_recorded(job.get("spend_caps"))
         cfg = None
         if any(spend_caps_mod.is_provider_key(hat)
-               and kind != spend_caps_mod.BUDGET_REMOVE
-               for items in specs.values() for hat, kind, _u in items):
+               for items in specs.values() for hat, _kind, _u in items):
             cfg = _budget_job_config(job)
             unused = spend_caps_mod.unused_provider_spec_refusal(specs, cfg)
             if unused:
