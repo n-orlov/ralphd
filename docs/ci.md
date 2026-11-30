@@ -17,10 +17,10 @@ build's counts: look at the Jenkins build itself.
   with a `Jenkinsfile` are built; pull requests are not discovered (a pull
   request's branch is built as a branch). There is no fork trust gate: only
   branches of this repository are ever built.
-- **Agent:** label `linux && amd64 && docker`, a host where the agent user can
-  run Docker (root-equivalent on that host, which is fine only because every
-  build is trusted code). Every lane runs in its own container through that
-  Docker.
+- **Agent:** label `ralphd-dedicated`, one dedicated 8-CPU node reserved for
+  this project's builds, where the agent user can run Docker (root-equivalent
+  on that host, which is fine only because every build is trusted code). Every
+  lane runs in its own container through that Docker.
 - Builds of one branch never overlap (`disableConcurrentBuilds`); a build is
   never cancelled by a newer push, it finishes and the next one starts.
 - Builds of different branches never overlap either: the whole pipeline holds
@@ -55,19 +55,19 @@ lane's own trap or, at the latest, by the next reap.
 
 | lane | stage timeout | image | limits | command |
 |---|---|---|---|---|
-| Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs of 4-11 | `ruff check . --select E9,F63,F7,F821` |
+| Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs of 4-7 | `ruff check . --select E9,F63,F7,F821` |
 | Fast | 45 min | `python:3.12.3` | CPUs 0-3 (`--cpu-shares=4096`), 12 GB, 4096 pids | `pytest -q -m fast -n 4 --dist loadfile` |
-| Docker | 120 min | docker-tier | 4 CPUs of 4-11, 12 GB, 4096 pids, host docker socket | `pytest -q -m docker` |
-| Browser | 60 min | browser | 4 CPUs of 4-11, 16 GB, 4096 pids, 1 GB shm | `pytest -q -m browser` |
+| Docker | 120 min | docker-tier | 4 CPUs of 4-7, 12 GB, 4096 pids, host docker socket | `pytest -q -m docker` |
+| Browser | 60 min | browser | 4 CPUs of 4-7, 16 GB, 4096 pids, 1 GB shm | `pytest -q -m browser` |
 
-The lanes share one 12-CPU agent. The Fast lane has CPUs 0-3 to itself, with
-four times the default CPU weight against the Docker lane's unpinned sibling
-containers; the other lanes share CPUs 4-11. Those are hyperthreads: on
-int21h-ws CPUs 0-3 sit on the same four cores as 6-9, so the Fast lane is
-isolated from other containers' scheduling, not from their load. Several fast tests hold
-millisecond-scale deadlines that miss when the lanes contend (the old runner
-scaler avoided that by never admitting more than 11 CPUs of jobs at once).
-An agent with fewer than 12 CPUs needs these sets changed.
+The lanes share one dedicated 8-CPU node. The Fast lane has CPUs 0-3 to
+itself, with four times the default CPU weight against the Docker lane's
+unpinned sibling containers; the other lanes share CPUs 4-7. Only this
+project's builds run on the node, so the Fast lane is isolated from other
+projects' load as well as from the other lanes' scheduling. Several fast tests
+hold millisecond-scale deadlines that miss when the lanes contend (the old
+runner scaler avoided that by never admitting more than 11 CPUs of jobs at
+once). A node with fewer than 8 CPUs needs these sets changed.
 
 The Docker lane's sibling containers are started on the agent's Docker, which
 is why the lane's checkout sits at the same path inside and outside its
