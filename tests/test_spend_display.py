@@ -206,3 +206,50 @@ def test_the_docs_describe_the_status_line_the_entry_and_the_cost_group(doc, nee
     text = (Path(__file__).resolve().parent.parent / doc).read_text()
     for needle in needles:
         assert needle in text, (doc, needle)
+
+
+# -- provider cost rows cover every spending approach -------------------------
+
+PROV_CAPS = {"per_approach": {"anthropic": {"usd": 4.0, "source": "flag"},
+                              "review": {"usd": 50.0, "source": "flag"},
+                              "total": {"usd": 60.0, "source": "flag"}}}
+
+
+def _rows(spend):
+    rows = {e["hat"]: [(a["approach"], a["spend"]) for a in e["approaches"]]
+            for e in spend_caps.cost_entries(PROV_CAPS, spend)}
+    return rows
+
+
+def test_a_provider_row_lists_an_approach_that_only_the_hat_counters_represent():
+    spend = {"byApproach": {"1": {"review": 1.0, "total": 1.0},
+                            "2": {"review": 2.0, "total": 2.0}},
+             "providers": {"overall": {"anthropic": 1.5},
+                           "byApproach": {"1": {"anthropic": 1.5}}}}
+    rows = _rows(spend)
+    assert rows["anthropic"] == [(1, 1.5), (2, 0.0)]
+    assert rows["review"] == [(1, 1.0), (2, 2.0)]
+    assert rows["total"] == [(1, 1.0), (2, 2.0)]
+
+
+def test_a_provider_row_with_no_provider_counters_at_all_still_shows_every_hat_approach():
+    spend = {"byApproach": {"1": {"review": 1.0}, "3": {"review": 2.0}}}
+    rows = _rows(spend)
+    assert rows["anthropic"] == [(1, 0.0), (3, 0.0)]
+    assert rows["review"] == [(1, 1.0), (3, 2.0)]
+
+
+def test_a_provider_only_reconstructed_approach_is_shown_and_hat_rows_keep_the_persisted_set():
+    spend = {"byApproach": {"2": {"review": 2.0, "total": 2.0}},
+             "providers": {"overall": {"anthropic": 6.0},
+                           "byApproach": {"1": {"anthropic": 4.5},
+                                          "2": {"anthropic": 1.5}}}}
+    rows = _rows(spend)
+    assert rows["anthropic"] == [(1, 4.5), (2, 1.5)]
+    assert rows["review"] == [(2, 2.0)]
+    assert rows["total"] == [(2, 2.0)]
+
+
+def test_a_run_with_no_counters_shows_the_first_approach_on_every_row():
+    assert _rows({}) == {"anthropic": [(1, 0.0)], "review": [(1, 0.0)],
+                         "total": [(1, 0.0)]}
