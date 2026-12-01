@@ -403,6 +403,10 @@ class Ctl:
 
     def force_cleanup(self):
         for name in self.cleanup:
+            # What the engine said, kept in the captured output of a failing node only.
+            logs = subprocess.run([REAL_DOCKER, "logs", "--tail", "60", name],
+                                  capture_output=True, text=True)
+            print(f"--- docker logs {name} (tail) ---\n{logs.stdout[-3000:]}{logs.stderr[-3000:]}")
             subprocess.run([REAL_DOCKER, "rm", "-f", name], capture_output=True)
 
 
