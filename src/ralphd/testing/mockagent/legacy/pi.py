@@ -805,7 +805,10 @@ _env_final = marker("env.json")
 _env_tmp = f"{_env_final}.tmp.{os.getpid()}"
 try:
     with open(_env_tmp, "w") as _f:
-        json.dump(dict(os.environ), _f)
+        # The environment the engine handed this program, not the one mockagent's
+        # observer has since extended (its PYTHONPATH exec hook): the front-end
+        # snapshots it before observing and passes it in as `_STUB_ENGINE_ENV`.
+        json.dump(dict(globals().get("_STUB_ENGINE_ENV", os.environ)), _f)
     os.replace(_env_tmp, _env_final)
 except BaseException:
     try:

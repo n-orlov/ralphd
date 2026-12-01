@@ -39,10 +39,12 @@ def main(argv: list[str], scenario, path: str | None) -> int:
         sys.stdin = io.StringIO(prompt)
     ctx = core.Context(prompt, argv, frontend, run_dir=os.environ.get("STUB_RUN_DIR"),
                        count_visit=False)
+    engine_env = dict(os.environ)
     observe.record(ctx, path)
     code = 0
     try:
-        runpy.run_path(os.path.join(LEGACY_DIR, SCRIPTS[frontend]), run_name="__main__")
+        runpy.run_path(os.path.join(LEGACY_DIR, SCRIPTS[frontend]), init_globals={"_STUB_ENGINE_ENV": engine_env},
+                       run_name="__main__")
     except SystemExit as e:
         code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     finally:

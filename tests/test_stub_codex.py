@@ -255,7 +255,11 @@ def test_hang_writes_marker_file_and_can_be_silent(tmp_path):
                                           "STUB_CODEX_WRITE_FILE": "edit.txt"})
     try:
         deadline = time.monotonic() + 10
-        while not (tmp_path / "edit.txt").exists() and time.monotonic() < deadline:
+        # The file is created and then written: wait for its content, not just for
+        # its existence, or a read in between sees it empty.
+        while time.monotonic() < deadline:
+            if (tmp_path / "edit.txt").exists() and (tmp_path / "edit.txt").read_text():
+                break
             time.sleep(0.05)
         assert (tmp_path / "edit.txt").read_text().startswith("written by stub-codex")
         time.sleep(0.3)
