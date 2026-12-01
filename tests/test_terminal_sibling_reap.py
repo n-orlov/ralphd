@@ -27,7 +27,7 @@ import subprocess
 
 import pytest
 from test_cli_docker import ctl
-from test_engine_finishing_state import (
+from tests.component.engine.test_engine_finishing_state import (
     _abort,
     _events,
     _finish_task,

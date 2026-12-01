@@ -1937,7 +1937,7 @@ The `0.20.2` edition of this section cited a focused 279-test run and two contai
 reproductions. Both boundaries now have agent-identity tests:
 `tests/test_control_plane_auth_docker.py` covers credential reads before and after
 `resume`, and `tests/test_engine_uid_docker.py` covers replacement of the protected
-task record. Commit-scan hook placement has `tests/test_commit_scan_engine_boundary.py`
+task record. Commit-scan hook placement has `tests/component/engine/test_commit_scan_engine_boundary.py`
 and `tests/test_commit_scan_hooks_docker.py`. For this revision, a focused
 non-docker run passed 260 tests with 5 skipped. It covered the UID-boundary,
 control-plane auth, commit-scan boundary, run-secrets, task-record-dir, payer
@@ -1952,7 +1952,7 @@ For changes to the harness:
 - Extend role schemas, declared transitions, and the consuming handler together;
   update generated transition documentation when the table changes.
 - Apply task changes through the shared status applier and the single
-  `RunDir.write_tasks` writer (AST-audited by `tests/test_task_state_writer.py`),
+  `RunDir.write_tasks` writer (AST-audited by `tests/unit/test_task_state_writer.py`),
   and preserve provenance, criteria fingerprints and dependency semantics.
 - Keep infrastructure faults, work failures, interruptions, holds (`exhausted`,
   recorded pauses) and contract failures distinct in both accounting and recovery.

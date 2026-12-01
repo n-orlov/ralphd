@@ -1171,13 +1171,20 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # pytest -q --collect-only -m fast` -> modules 605 and `-m smoke` -> modules 475.
     # Task 007: +3 modules (tests/component/docs/test_unit_boundary.py, test_covers_guard.py,
     # test_below_e2e_ratchets.py), measured the same way -> fast 608, smoke 478.
-    "fast": {"tests": 9844, "modules": 608},
-    "smoke": {"tests": 8063, "modules": 478},
+    # Task 008: +1 module (tests/component/docs/test_area_table.py, 5 nodes), measured
+    # `.venv/bin/python -m pytest -q --collect-only -m fast` -> modules 609 and `-m smoke` ->
+    # modules 479 (the move itself changes no tier's membership).
+    "fast": {"tests": 9844, "modules": 609},
+    "smoke": {"tests": 8063, "modules": 479},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
     # ceiling in the commit that moves it, naming the measurement.
-    "unit": {"tests": 0, "modules": 0},
+    # Task 008: the engine, judges and spend modules that pass the unit boundary move in, and
+    # the ones that do not move to tests/component/<area>/, measured
+    # `.venv/bin/python -m pytest -q --collect-only -m unit` -> 933/37 and `-m component` ->
+    # 5187/348 (this task's own area-table guard is 5 of the component nodes).
+    "unit": {"tests": 933, "modules": 37},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1217,7 +1224,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 176/16.
     # Task 007: +103 tests / +3 modules (test_unit_boundary.py: 18 nodes, test_covers_guard.py:
     # 24, test_below_e2e_ratchets.py: 61), measured the same way -> 279/19.
-    "component": {"tests": 279, "modules": 19},
+    "component": {"tests": 5187, "modules": 348},
     "e2e": {"tests": 0, "modules": 0},
 }
 

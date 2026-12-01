@@ -22,7 +22,7 @@ import yaml
 from ralphd.cli import main as cli
 from ralphd.engine.config import CODEX_MIN_VERSION
 from tests.conftest import call_ralphctl_in_process
-from tests.test_llm_test_real_path import PINNED_IMAGE, Ctl, _ping_args
+from tests.component.engine.test_llm_test_real_path import PINNED_IMAGE, Ctl, _ping_args
 
 REPO = Path(__file__).parent.parent
 STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"

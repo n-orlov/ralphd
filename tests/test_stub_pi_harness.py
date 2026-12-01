@@ -221,11 +221,23 @@ _LIVERUN_BYPASS_RE = re.compile(r"LiveRun\.__new__\(")
 _JOB_YAML_LITERAL_RE = re.compile(r"[\"']job\.yaml[\"']")
 
 
+def _moved_modules() -> list[Path]:
+    """The modules this scan covered while they were flat, at the path the
+    rename map moved them to (tests/data/layers/rename-map.json): moving a
+    module never takes it out of this scan, and a module added under a layer
+    directory since the launch is not put into it."""
+    from tests import tier_layers
+    rename_map = tier_layers.load_rename_map(TESTS_DIR.parent)
+    return sorted(TESTS_DIR.parent / new for new in rename_map.values()
+                  if "::" not in new and new.endswith(".py"))
+
+
 def _all_files() -> list[Path]:
     """Every `tests/test_*.py` and `tests/flows/test_*.py` module, this
     checker's own module excluded (its synthetic snippets below are literal
     violation SHAPES on purpose and would otherwise flag themselves)."""
     files = sorted(TESTS_DIR.glob("test_*.py")) + sorted(FLOWS_DIR.glob("test_*.py"))
+    files += _moved_modules()
     return [f for f in files if f.name != Path(__file__).name]
 
 
@@ -269,7 +281,7 @@ _REAL_BACKOFF_MARK_RE = re.compile(r"pytest\.mark\.real_backoff")
 
 
 def test_exempt_modules_are_the_prds_named_three_and_carry_the_marker():
-    names = {p.name for p in TESTS_DIR.glob("test_*.py")}
+    names = {p.name for p in TESTS_DIR.glob("test_*.py")} | {p.name for p in _moved_modules()}
     for exempt in EXEMPT_MODULES:
         assert exempt in names, f"exempt module {exempt} no longer exists on disk"
     assert EXEMPT_MODULES == {

@@ -33,7 +33,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
-from test_route_inventory import EXPECTED_MUTATING
+from tests.component.engine.test_route_inventory import EXPECTED_MUTATING
 from tests.conftest import make_supervisor
 
 CONTROL_TOKEN = "control-secret-for-tests"

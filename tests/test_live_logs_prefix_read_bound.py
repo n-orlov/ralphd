@@ -71,7 +71,7 @@ from ralphd import collapse_index, render_index
 from ralphd.cli import ui_server
 from ralphd.cli.log_render import new_render_state, render_to_lines
 
-from test_d1_real_pirunner_active_iteration_reads_within_cap import _fixture_lines
+from tests.component.engine.test_d1_real_pirunner_active_iteration_reads_within_cap import _fixture_lines
 from test_log_render_bounded_tail import _count_transcript_bytes  # noqa: F401 (re-exported via _measured_call)
 from test_tail_whole_call_read_bound import _FROZEN_CAP, _measured_call
 

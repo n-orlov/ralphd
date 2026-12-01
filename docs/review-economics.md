@@ -244,7 +244,7 @@ limit is the lookup's reach: it never leaves the one task's own criteria
 string — the quantifier lint runs per task, so a bound sitting in some
 OTHER task's criteria rescues nothing.
 
-`tests/test_criteria_bound_lint.py` covers one clause the rule now accepts
+`tests/unit/test_criteria_bound_lint.py` covers one clause the rule now accepts
 beside one clause in the same criteria that is still refused:
 `test_an_anaphoric_quantifier_bound_by_an_earlier_clause_is_accepted` and
 `test_an_anaphoric_bound_elsewhere_does_not_rescue_an_unrelated_bare_quantifier`.

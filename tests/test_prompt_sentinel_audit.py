@@ -503,6 +503,14 @@ def test_no_shipped_template_reproduces_an_absence_checked_sentinel():
         f"it is rendered instead of quoting it: {hits}")
 
 
+def _scanned_test_sources() -> list[Path]:
+    """The helper modules at the top of tests/ and every module of the layer
+    directories (the modules this scan covered while they were flat)."""
+    layers = ("unit", "component", "e2e", "flows")
+    return sorted({*TESTS_DIR.glob("*.py"),
+                   *(p for d in layers for p in (TESTS_DIR / d).rglob("*.py"))})
+
+
 def test_the_enumeration_covers_every_hit_of_its_own_search(tmp_path):
     """The list above is the COMPLETE enumerated set, not a sample: re-run
     the report's own search and refuse any test module that grows an
@@ -513,7 +521,7 @@ def test_the_enumeration_covers_every_hit_of_its_own_search(tmp_path):
     pattern = re.compile(SEARCH_PATTERN)
     declared = {e.module for e in ENUMERATED_ABSENCE_ASSERTIONS}
     found: dict = {}
-    for path in sorted(TESTS_DIR.glob("*.py")):
+    for path in sorted(_scanned_test_sources()):
         if path.name == Path(__file__).name:
             continue  # this module quotes the pattern and the literals
         for i, line in enumerate(path.read_text().splitlines(), 1):

@@ -29,7 +29,7 @@ import json
 import stat
 
 import pytest
-from test_llm_api import wait_for_env_marker
+from tests.component.engine.test_llm_api import wait_for_env_marker
 
 from ralphd.engine.config import CONTROL_PLANE_ENV_VARS
 from ralphd.engine.runner import PiRunner

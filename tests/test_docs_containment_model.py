@@ -220,4 +220,4 @@ def test_the_behavioural_proof_of_the_guarantee_still_exists():
     black-box modules. If those disappear, this doc claim is unbacked."""
     for name in ("test_iteration_timeout_contained.py",
                  "test_iteration_cancellation_contained.py"):
-        assert (REPO_ROOT / "tests" / name).is_file(), name
+        assert any(p.is_file() for p in (REPO_ROOT / "tests").rglob(name)), name

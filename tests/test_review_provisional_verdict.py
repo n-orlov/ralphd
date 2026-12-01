@@ -40,7 +40,7 @@ from ralphd.cli.main import _format_provisional_verdict_lines
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_browser_hub import _wait_for, pw  # noqa: F401 (browser fixture)
-from test_review_interrupted_not_rejection import (
+from tests.component.judges.test_review_interrupted_not_rejection import (
     _complete_task as _rir_complete_task,
     _interrupted as _rir_interrupted,
     _ok as _rir_ok,

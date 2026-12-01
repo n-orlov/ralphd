@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 from test_cli_features import _recovered_run
-from test_tier_cost_breakdown import _two_tier_run
+from tests.component.spend.test_tier_cost_breakdown import _two_tier_run
 from tests.conftest import call_ralphctl_in_process
 
 from ralphd.cli.main import (CONTAINER_LIVENESS_UNKNOWN, _container_liveness,

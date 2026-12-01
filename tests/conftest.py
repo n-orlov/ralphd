@@ -736,6 +736,22 @@ class InProcessHub:
         self._thread.join(timeout=10)
 
 
+STUB_PI_MISSING = "stub pi entrypoint (tests/stub-pi/pi) is absent or not executable"
+
+
+@pytest.fixture
+def require_stub_pi():
+    """The precondition the stub-`pi` flow modules carry: the stub `pi`
+    entrypoint is a plain repo file, not a resolved console script, so a tree
+    where it is missing or not executable SKIPS the module's tests rather than
+    erroring out of a fixture 15 s later. `tests/flows/conftest.py` applied it
+    by directory while the flows lived there; a flow module that moved into a
+    layer directory asks for it with `pytestmark`."""
+    entry = STUB_PI / "pi"
+    if not entry.exists() or not os.access(entry, os.X_OK):
+        pytest.skip(STUB_PI_MISSING)
+
+
 @pytest.fixture
 def hub_in_process():
     """Factory fixture: `hub_in_process(registry)` -> a live `InProcessHub`,

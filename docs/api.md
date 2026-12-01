@@ -50,7 +50,7 @@ unconditionally for any run started or resumed by `ralphctl` after task
 `POST /retry`, `POST /abort`, `POST /shutdown`, `PATCH /config/budget`,
 `PUT /config/prompts/{name}`, `PUT`/`DELETE /config/skills/{name}`,
 `PUT`/`DELETE /config/creds/{name}`, `PUT /config/llm`. This list is
-code-derived, not hand-maintained: `tests/test_route_inventory.py`'s
+code-derived, not hand-maintained: `tests/component/engine/test_route_inventory.py`'s
 `EXPECTED_MUTATING` is exactly this set, checked against the live app's own
 `app.routes` on every test run.
 

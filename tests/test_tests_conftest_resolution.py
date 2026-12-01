@@ -271,7 +271,9 @@ def test_bare_top_level_import_style_still_resolves():
         "pytest's prepend import mode should have put tests/ itself on sys.path"
     )
 
-    for bare_name in ("test_cli_docker", "test_e2e", "test_llm_api"):
+    # Helper modules that live at the top of tests/ for good: the test modules
+    # that used to be named here moved into layer directories.
+    for bare_name in ("event_wait", "tier_layers", "no_route"):
         spec = importlib.util.find_spec(bare_name)
         assert spec is not None, f"bare top-level import of {bare_name} no longer resolves"
         assert spec.origin == str(REPO / "tests" / f"{bare_name}.py"), spec.origin

@@ -194,11 +194,27 @@ def _spawn_reasons(tree: ast.Module) -> list[str]:
     return why
 
 
+def _flat_launch_modules(pattern: str) -> list[str]:
+    """The `tests/<pattern>` modules of the launch tree, where they live now:
+    the ones still at the top of tests/ and the ones the rename map moved into
+    a layer directory (modules added under a layer since do not count)."""
+    import fnmatch
+
+    from tests import tier_layers
+    found = glob.glob(str(TESTS_DIR / pattern))
+    rename_map = tier_layers.load_rename_map(TESTS_DIR.parent)
+    for old, new in rename_map.items():
+        if (old.startswith("tests/test_") and old.count("/") == 1 and "::" not in new
+                and fnmatch.fnmatch(os.path.basename(old), pattern)):
+            found.append(str(TESTS_DIR.parent / new))
+    return found
+
+
 def _boundary_set(pattern: str) -> dict[str, list[str]]:
     """{module basename: reasons} for every module matching `pattern` under
     tests/ whose own source spawns a real ralphctl process."""
     out: dict[str, list[str]] = {}
-    for p in sorted(glob.glob(str(TESTS_DIR / pattern))):
+    for p in sorted(_flat_launch_modules(pattern)):
         why = _spawns(Path(p))
         if why:
             out[os.path.basename(p)] = why

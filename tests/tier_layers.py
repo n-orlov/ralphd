@@ -33,8 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 LAYER_MARKERS = ("unit", "component", "e2e")
-# The fixed set of component areas (PRD Decision 3). The path table that maps a
-# package path to an area is recorded by the task that moves the modules.
+# The fixed set of component areas (PRD Decision 3). The table that maps a
+# package path to an area is tests/data/layers/area-table.json.
 AREAS = (
     "engine", "judges", "spend", "cli", "hub",
     "container", "distributed", "docs", "install",
@@ -45,6 +45,7 @@ DUMPED_MARKERS = REFERENCE_MARKERS + LAYER_MARKERS
 DATA_DIR = Path("tests") / "data" / "layers"
 RENAME_MAP_FILE = "rename-map.json"
 ALLOWLIST_FILE = "flat-modules-allowlist.txt"
+AREA_TABLE_FILE = "area-table.json"
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -261,6 +262,22 @@ def list_test_modules(root: Path) -> list[str]:
             if is_test_module(name):
                 found.append(Path(dirpath, name).relative_to(root).as_posix())
     return sorted(found)
+
+
+def load_area_table(root: Path) -> dict[str, str]:
+    """src path prefix -> component area (tests/data/layers/area-table.json)."""
+    return json.loads((_data_dir(root) / AREA_TABLE_FILE).read_text(encoding="utf-8"))
+
+
+def area_for_path(rel_path: str, table: Mapping[str, str]) -> str | None:
+    """The area a repo-relative source path belongs to: the longest table key
+    that is the path itself or a directory prefix (a key ending in `/`)."""
+    best = None
+    for key in table:
+        if rel_path == key or (key.endswith("/") and rel_path.startswith(key)):
+            if best is None or len(key) > len(best):
+                best = key
+    return table[best] if best is not None else None
 
 
 def flat_allowlist(root: Path) -> list[str]:

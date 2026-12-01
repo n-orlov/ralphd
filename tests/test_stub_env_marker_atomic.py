@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 from pathlib import Path
 
 import pytest
-from test_llm_api import wait_for_env_marker
+from tests.component.engine.test_llm_api import wait_for_env_marker
 
 REPO = Path(__file__).parent.parent
 STUB_PI = REPO / "tests" / "stub-pi" / "pi"
@@ -143,14 +144,15 @@ def test_every_env_marker_poller_waits_for_a_parsable_document(module) -> None:
     """The two modules the criteria name must poll through the shared helper:
     no site may read the marker directly, because a direct read is exactly the
     line that raised JSONDecodeError in task 018's sweep."""
-    src = (REPO / "tests" / module).read_text()
+    (path,) = [p for p in (REPO / "tests").rglob(module) if p.is_file()]
+    src = path.read_text()
     assert "wait_for_env_marker(env_marker" in src
     assert "json.loads(env_marker" not in src, \
         f"{module} reads the env marker without waiting for a parsable document"
     assert "env_marker.exists()" not in src, \
         f"{module} still gates on mere existence of the env marker"
     if module != "test_llm_api.py":
-        assert "from test_llm_api import wait_for_env_marker" in src
+        assert re.search(r"^from \S*test_llm_api import wait_for_env_marker", src, re.M)
 
 def test_the_reader_waits_through_a_zero_byte_marker(tmp_path) -> None:
     """Exactly the shape that reddened task 018's fast lane: the file exists

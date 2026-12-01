@@ -16,7 +16,7 @@ import os
 
 from test_cli_docker import Ctl, ctl, unix_sock
 from test_cli_start_nodetach import _live_env, _wait_for_supervisor
-from test_llm_api import wait_for_env_marker
+from tests.component.engine.test_llm_api import wait_for_env_marker
 
 __all__ = ["ctl", "unix_sock"]
 

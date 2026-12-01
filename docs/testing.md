@@ -84,6 +84,23 @@ layer marker from the node id's directory (`tests.tier_layers.layer_of`), so no
 module sets `unit`, `component` or `e2e` by hand. Shared data, fixtures and the
 stub programs stay in non-test directories (`tests/data/`, `tests/fixtures/`).
 
+### The area table
+
+One checked-in table, `tests/data/layers/area-table.json`, maps `src/ralphd/` path
+prefixes to the nine areas (`tests.tier_layers.area_for_path`): a key is a file or a
+directory ending in `/`, and the longest matching key wins. The engine package is the
+default (`engine`); the table carves out the files that belong elsewhere: the review,
+verify, verdict-gate and plan-review prompts with `petitions.py` and `findings.py` go to
+`judges`, `pricing.py`, `pricing_aws.py` and `spend_caps.py` to `spend`, `privsep.py` and
+`siblings.py` to `container`, `cli/web/`, `cli/ui_server.py` and the run-index renderers to
+`hub`, the image and version-pin code with the skills install to `install`, and the L2
+harness package `testing/l2/` to `distributed`. The guard
+(`tests/component/docs/test_area_table.py`) fails on a value that is not one of the nine
+areas, on an area no key names, on a key that names no path, and on a source file of the
+package the table does not resolve. A module that spans areas lives where most of what it
+drives lives, and a module that starts a process, opens a socket, sleeps or reads the wall
+clock is a component test even when it drives a pure function.
+
 The modules that have not moved yet are the *flat* modules: `tests/test_*.py`
 and `tests/flows/test_*.py`. They carry no layer marker. New tests never add a
 flat module: they go straight into a layer directory.
@@ -611,14 +628,14 @@ reaches a terminal phase -- and a bare `asyncio.run(...)` over either one hangs
 the test process, and with it whichever lane collected that test. Bound the
 await instead: `asyncio.run(asyncio.wait_for(coro, timeout))`, or a per-module
 `_bounded(coro, timeout=30.0)` helper when several call sites in one module
-need the same wrapping (`tests/test_peer_verdict_gate.py` and `tests/test_
+need the same wrapping (`tests/component/judges/test_peer_verdict_gate.py` and `tests/test_
 peer_plan_review_gate.py` both added one for task 072). A bound written in the
 module that only *imports* a loop-driving helper from elsewhere does not reach
 an `asyncio.run(...)` inside that helper's own module -- the helper's own
 module needs its own bound, which is exactly what task 072's second commit
 had to add after its first missed it.
 
-`tests/test_loop_driving_await_guard.py` (task 073, steer 001 §2) enforces
+`tests/unit/test_loop_driving_await_guard.py` (task 073, steer 001 §2) enforces
 this for the three named calls: it fails on a NEW bare `asyncio.run(...)` over
 any of them, in any module under `tests/`, against a per-file allowlist of the
 pre-existing occurrences it grandfathers (`LOOP_DRIVING_AWAIT_ALLOWLIST`,
@@ -734,25 +751,27 @@ Deleting or loosening the assertion is not on that list.
 
 ### The stub-`pi` flow lane (`tests/flows/`)
 
-The flow modules requirement G.5 asks for live in their own directory, are
+The flow modules requirement G.5 asks for are `test_flow_*.py` modules, are
 `fast`-only by rule 3 above (each one spawns a real engine), and each has to
-stay under 20 s serial. Measured serially in this container, one module per
-invocation (`.venv/bin/python -m pytest -q tests/flows/<module>.py`):
+stay under 20 s serial. The ones the area table places in `engine`, `judges` and
+`spend` live under `tests/component/<area>/` and ask for the stub-`pi` precondition
+(`require_stub_pi` in `tests/conftest.py`) through `pytestmark`; `flowlib.py`, the
+directory conftest and the hub flow stay in `tests/flows/` until that directory goes.
+Measured serially in this container, one module per invocation
+(`.venv/bin/python -m pytest -q <module path>`):
 
 | module | wall clock |
 |---|---|
-| `tests/flows/test_flow_happy_path.py` | 1.41 s |
-| `tests/flows/test_flow_review_replan_pause.py` | 2.40 s |
-| `tests/flows/test_flow_petition_adjudication.py` | 1.40 s |
-| `tests/flows/test_flow_cure_pass.py` | 1.59 s |
-| `tests/flows/test_flow_validation_ladder.py` | 2.32 s |
-| `tests/flows/test_flow_peer_gates.py` | 2.13 s |
-| the whole directory (`tests/flows`) | 10.81 s |
+| `tests/component/engine/test_flow_happy_path.py` | 1.41 s |
+| `tests/component/judges/test_flow_review_replan_pause.py` | 2.40 s |
+| `tests/component/judges/test_flow_petition_adjudication.py` | 1.40 s |
+| `tests/component/engine/test_flow_cure_pass.py` | 1.59 s |
+| `tests/component/judges/test_flow_validation_ladder.py` | 2.32 s |
+| `tests/component/judges/test_flow_peer_gates.py` | 2.13 s |
 
 That table is prose, not the budget table `tests/test_tier_budgets.py` parses
 (the one under "## Budgets" above): this one carries no `wall clock`/`budget
-wall clock` header pair, so the guard leaves it alone. The 10.81 s the
-directory adds is inside the fast lane's own recorded measurement above.
+wall clock` header pair, so the guard leaves it alone.
 
 ### The stub Claude Code CLI (`tests/stub-claude/claude`)
 

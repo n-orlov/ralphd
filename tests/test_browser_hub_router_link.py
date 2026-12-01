@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from test_browser_hub import _skip_reason, _wait_for, pw  # noqa: F401
 from test_cli_ui import UiServer, _write_dead_run
 from test_hub_iteration_dialog import _meta, _write_iteration
-from test_router_task_selection import _ts_event
+from tests.component.engine.test_router_task_selection import _ts_event
 
 pytestmark = [pytest.mark.browser, pytest.mark.skipif(_skip_reason() is not None, reason=_skip_reason() or "")]
 

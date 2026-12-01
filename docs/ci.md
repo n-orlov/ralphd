@@ -179,7 +179,7 @@ command, image, limits and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,
 `EXTENDED` and cells, the reports, the badges, `notifyTelegram` last in
 cleanup, the README badge block, and that the lane images are built locally
-by content hash. `tests/test_run_bounded_timeout_marker.py` holds
+by content hash. `tests/component/engine/test_run_bounded_timeout_marker.py` holds
 `scripts/run_bounded.sh` to the behaviour above.
 
 ## Changing CI

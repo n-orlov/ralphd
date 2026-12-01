@@ -1167,7 +1167,7 @@ This does not change what secrets can leak: redaction
 transcript at write/serve time, upstream of rendering, so a full `bash`
 command or file path shown here is exactly what a `--raw` reader already
 sees -- rendering it is not a new exposure surface (see
-tests/test_secret_redaction.py, which asserts this stays true).
+tests/component/engine/test_secret_redaction.py, which asserts this stays true).
 
 **Live tool start-lines (task 003) and in-place TTY rewrite (task 004).**
 In a `-f`/`--follow` (live) session the invocation line above prints the
@@ -4618,7 +4618,7 @@ JSON endpoints served under `/api/`:
   just as well while the iteration this tail is served against is still
   RUNNING, between two of the live writer's own geometric publishes (task
   cure-01-01-4, v0.27 PRD D.1 and D.2/D.3 together, DoD 4,
-  `tests/test_d1_real_pirunner_active_iteration_reads_within_cap.py`,
+  `tests/component/engine/test_d1_real_pirunner_active_iteration_reads_within_cap.py`,
   which drives the real engine subprocess, kept alive before its own
   EOF), and just as well at an arbitrary PREFIX of either named fixture --
   not only wherever a real subprocess happens to publish at

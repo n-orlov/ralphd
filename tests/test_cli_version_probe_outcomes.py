@@ -280,11 +280,11 @@ def _live(h, tmp_path: Path, monkeypatch, cli: str):
     """Run the real wrapper subprocess with its CLI pointed at `cli`; returns
     the IterationResult. No query is ever sent: the gate refuses first."""
     if h["mod"] is cc_mod:
-        from test_claude_code_runner import _run, _runner, _stub_env
+        from tests.component.engine.test_claude_code_runner import _run, _runner, _stub_env
         _stub_env(monkeypatch, tmp_path)
         monkeypatch.setenv(h["cli_env"], cli)
         return _run(_runner(tmp_path), tmp_path)
-    from test_codex_runner import _run, _setup
+    from tests.component.engine.test_codex_runner import _run, _setup
     _setup(monkeypatch, tmp_path)
     monkeypatch.setenv(h["cli_env"], cli)
     return _run(tmp_path)[0]

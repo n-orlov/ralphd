@@ -5,7 +5,7 @@ the `<!-- BEGIN GENERATED TRANSITION DIAGRAM -->` /
 `<!-- END GENERATED TRANSITION DIAGRAM -->` markers.
 
 Task 005 (PRD requirement C.1, finding 4): the FSM diagram in the docs is
-not hand-drawn — this script (and `tests/test_transitions.py`,
+not hand-drawn — this script (and `tests/component/engine/test_transitions.py`,
 which calls the same function) is the only place that turns
 `transitions.table_for(...)`'s data into a diagram, so a changed edge shows
 up as doc drift instead of silently going stale, exactly like
@@ -69,7 +69,7 @@ def render() -> str:
         f"`scripts/render_transition_diagram.py` — do not hand-edit this "
         f"block; regenerate it with `python "
         f"scripts/render_transition_diagram.py --write` and let "
-        f"`tests/test_transitions.py` catch drift."
+        f"`tests/component/engine/test_transitions.py` catch drift."
     )
     lines.append("")
     edges = _edges()
@@ -131,7 +131,7 @@ def render_task_status_diagram() -> str:
         "superset variant) by `scripts/render_transition_diagram.py` \u2014 do "
         "not hand-edit this block; regenerate it with `python "
         "scripts/render_transition_diagram.py --write` and let "
-        "`tests/test_transitions.py` catch drift. The one non-vigilant edge "
+        "`tests/component/engine/test_transitions.py` catch drift. The one non-vigilant edge "
         "the vigilant variant replaces (`in-progress -> completed`) is drawn "
         "as `non_vigilant_only`; every other edge is declared in both "
         "variants."

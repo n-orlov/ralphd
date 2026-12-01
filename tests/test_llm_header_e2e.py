@@ -44,7 +44,7 @@ import pytest
 
 from test_cli_llm_profiles import Ctl, ctl  # noqa: F401 (fixture factory reused)
 from test_cli_start_nodetach import _live_env, _wait_for_supervisor
-from test_llm_api import wait_for_env_marker
+from tests.component.engine.test_llm_api import wait_for_env_marker
 
 __all__ = ["ctl"]
 
