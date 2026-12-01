@@ -1161,7 +1161,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # v0.40 task cure-01-02-2: +15 tests, no new module (tests/test_spend_
     # provider_legacy_readers.py: a hat-only run's offline readers keep 0.39's
     # persisted counters; a provider cap still rebuilds), in both tiers -> +15 each.
-    "fast": {"tests": 9844, "modules": 601},
+    # Task 005: +4 modules (the component modules named at the `component` row), the
+    # fast tier collects 602 modules, measured `.venv/bin/python -m pytest -q
+    # --collect-only -m fast` -> modules 602 (the tests stay under their ceiling).
+    "fast": {"tests": 9844, "modules": 602},
     "smoke": {"tests": 8063, "modules": 474},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1191,7 +1194,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 004 retry: +1 test in tests/component/engine/test_mockagent_hats.py
     # (the no-stub check catches a stub program run below mockagent), measured
     # the same way -> 120/9.
-    "component": {"tests": 120, "modules": 9},
+    # Task 005: +22 tests / +4 modules (tests/component/engine/
+    # test_mockmodel_shapes.py, test_mockmodel_faults.py, test_mockmodel_offline.py and
+    # tests/component/install/test_wheel_ships_mocks.py), measured the same way -> 142/13.
+    "component": {"tests": 142, "modules": 13},
     "e2e": {"tests": 0, "modules": 0},
 }
 

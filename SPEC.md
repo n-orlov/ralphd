@@ -634,6 +634,24 @@ out of scope (#319 item 2).
 | `src/ralphd/cli/web/index.html` | The hub shell — one page, no framework, no build step. |
 | `src/ralphd/cli/web/app.js` | Hub behaviour: run list with client-side sorting whose state lives outside the DOM (the table is rebuilt every few seconds), run detail with task table, iteration timeline, log tail, steering form and history, state-document/artifact/fault/cost/iteration dialogs, the delete affordance, degraded card with countdown and retry-now. Agent-authored text is rendered with `textContent` only, never `innerHTML`. |
 | `src/ralphd/cli/web/style.css` | Hub styling, including the warning/degraded/snapshot treatments the JS keys off. |
+| `src/ralphd/testing/__init__.py` | The test doubles that ship with the package (`mockagent`, `mockmodel` and the scenario directory they share); docstring only. |
+| `src/ralphd/testing/mockagent/__init__.py` | The scripted agent's package marker. |
+| `src/ralphd/testing/mockagent/__main__.py` | `python -m ralphd.testing.mockagent`: picks the front-end, runs one invocation, and carries the `list`, `path` and `launchers` subcommands. |
+| `src/ralphd/testing/mockagent/core.py` | One invocation's context: the prompt, the hat it names, the visit count and the `{run_id}`/`{task_id}`/`{visit}`/`{phase}` substitution. |
+| `src/ralphd/testing/mockagent/dsl.py` | The scenario DSL parser, the eight step kinds and the shared scenario directory. |
+| `src/ralphd/testing/mockagent/hats.py` | Which of the nine hats a prompt addresses and the contract payload each hat's `claim` produces. |
+| `src/ralphd/testing/mockagent/steps.py` | Runs a scenario's steps through a front-end's emitter. |
+| `src/ralphd/testing/mockagent/observe.py` | The observation log: invocation, measured exec and answer lines, and `read`. |
+| `src/ralphd/testing/mockagent/exechook/sitecustomize.py` | The start-up hook mockagent puts on its children's `PYTHONPATH` so each Python program started below an invocation logs itself. |
+| `src/ralphd/testing/mockagent/frontends/__init__.py` | The three front-end names and the argv detector. |
+| `src/ralphd/testing/mockagent/frontends/pi.py` | The `pi -p --mode json` NDJSON front-end. |
+| `src/ralphd/testing/mockagent/frontends/claude.py` | The Claude Code stream-json front-end. |
+| `src/ralphd/testing/mockagent/frontends/codex.py` | The `codex exec --json` NDJSON front-end. |
+| `src/ralphd/testing/mockmodel/__init__.py` | The scripted model endpoint's package marker. |
+| `src/ralphd/testing/mockmodel/__main__.py` | `python -m ralphd.testing.mockmodel serve`: binds loopback, prints its address, queues `--fault`s; also `list` and `path`. |
+| `src/ralphd/testing/mockmodel/server.py` | The HTTP server: the OpenAI responses, Anthropic messages and Bedrock runtime routes, the fault queue (429, 5xx, truncated, slow) and the request log. |
+| `src/ralphd/testing/mockmodel/shapes.py` | The three wire shapes as pure functions of an answer, SSE and AWS event-stream framing, and the event-stream decoder. |
+| `src/ralphd/testing/mockmodel/answers.py` | The scenario's answer for the hat a request addresses: reasoning, reply text, usage or a deliberate failure. |
 | `src/ralphd/{cli,engine}/__init__.py` | Empty package markers. |
 ## 4. The loop
 

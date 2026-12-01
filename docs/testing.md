@@ -374,6 +374,80 @@ invocation names, and that no measured `exec` line names a program or script und
 repository's stub directories. A further node runs the codex stub below mockagent and shows
 that the same check catches it.
 
+## mockmodel: a scripted model endpoint for tests
+
+`python -m ralphd.testing.mockmodel serve` (package `src/ralphd/testing/mockmodel/`) is an HTTP
+server that answers the model APIs the engine's clients call, from the same scenario files
+mockagent reads. It binds loopback only (`--port 0` picks a free port, `--port-file FILE`
+writes it, and the first line on stdout is `mockmodel listening on http://HOST:PORT`), needs no
+credential and makes no outbound call. In a test, `MockModel(scenario)` from
+`ralphd.testing.mockmodel.server` is the same server in-process (`.url`, `.requests`,
+`.add_fault`). `list` and `path` print the shared scenarios, as for mockagent. It ships in the
+wheel.
+
+### Shapes
+
+| shape | routes | stream | the engine's client that speaks it |
+|---|---|---|---|
+| OpenAI responses | `POST /v1/responses` (also `/responses`) | SSE: `response.created` to `response.completed`, with usage | `ralphd.harness.codex` over the `codex` CLI |
+| Anthropic messages | `POST /v1/messages` | SSE: `message_start` to `message_stop`, thinking then text blocks | `ralphd.harness.claude_code` over the Claude CLI |
+| Bedrock runtime (the gateway shape) | `POST /model/<id>/converse`, `/converse-stream`, `/invoke`, `/invoke-with-response-stream` | AWS event stream (length and CRC32 framed); `invoke-with-response-stream` carries Anthropic events in `chunk` frames | the same Claude wrapper with the CLI set to Bedrock |
+
+The reply is the scenario's answer for the hat the request's text addresses (hats are found as
+mockagent finds them). `claim` becomes the reply text (the contract JSON after the claim's
+line), `think` a reasoning block, `emit_usage` the reported usage, and `fail` a 500. Steps that
+are an agent's own side effects (`tool_call`, `file_edit`, `hang`, `ignore_signal`) are not a
+model's and are skipped. Visits are counted per hat in the server. A structured-output side
+request (Claude Code asks one to name its session) is answered from its schema and is neither
+a visit nor a target of a fault. `GET /_mockmodel/requests` (or `.requests`) lists every model
+call: shape, path, hat, fault, whether the whole reply was `delivered`, `frames` written and
+`elapsed_s`.
+
+The shape nodes (`tests/component/engine/test_mockmodel_shapes.py`) run the wrapper the engine
+spawns against a live server and check that the reply the engine's own router validator
+accepts is the scenario's. The Claude CLI ships in the `claude-agent-sdk` wheel (the `dev`
+extra). The wrapper scrubs the routing variables from its own environment, so the node hands
+it a launcher as `RALPHD_CLAUDE_CLI_PATH` that sets them for the CLI alone
+(`tests/mockmodel_clients.py`). The `codex` node needs the `codex` executable, which the job
+image installs: a lane without it reports that node as skipped, and the wire node beside it
+still reads the responses stream event by event.
+
+### Faults
+
+A fault is queued with `POST /_mockmodel/fault` (`{"fault": KIND, "count": N or null,
+"status": 5xx, "delay_s": S, "retry": bool}`), with `--fault KIND[:COUNT]` on the command line,
+or for one request with the `X-Mockmodel-Fault` header. Queued faults are taken in order, one
+per model call, each lasting `count` calls (default 1, `null` until `POST /_mockmodel/reset`).
+
+| fault | what the client sees |
+|---|---|
+| `429` | status 429 in the shape's own error body (`rate_limit_error`, `ThrottlingException`) |
+| `5xx` | status 503 (or `status`), the shape's server-error body (`ServiceUnavailableException` for Bedrock) |
+| `truncated` | the reply cut in half and the connection dropped with no closing frame |
+| `slow` | each frame (or the whole reply) held back `delay_s` (default 0.2 s) |
+
+An error reply carries `x-should-retry: false` (the header the SDKs obey) unless `retry` is
+true, so one instructed fault is not turned into minutes of client backoff. The fault nodes
+(`tests/component/engine/test_mockmodel_faults.py`) instruct each fault over the wire, run the
+claude-code wrapper against it and read the result: the 429 and 5xx end the stream with an
+error the engine's `faults.classify_fault` calls `infra` (families `backpressure` and
+`http-5xx`), the truncated stream is cut and the CLI's own retry completes, and the slow
+stream completes paced by its pauses.
+
+### No route out, no credential
+
+`tests/component/engine/test_mockmodel_offline.py` runs mockagent (two front-ends) and
+mockmodel (three shapes) as real processes with no variable named like a credential and a
+start-up guard that refuses and records any socket connect or name lookup outside loopback. A
+node proves the guard refuses first. The credential check reads the running server's own
+`/proc/<pid>/environ`. The clients the shape nodes drive do need a placeholder token in their
+own environment (the harness wrappers insist on one), which mockmodel never reads.
+
+`tests/component/install/test_wheel_ships_mocks.py` builds a wheel from the tree
+(`python -m build --wheel --no-isolation`) and fails unless it holds `ralphd.testing.mockagent`,
+`ralphd.testing.mockmodel` and every file of the shared scenario directory, then runs both
+entry points from the unpacked wheel alone.
+
 ## Loop-driving tests must be bounded
 
 A test that drives the engine loop through `run_job`, `_run_job_core` or
