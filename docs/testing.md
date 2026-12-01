@@ -307,7 +307,8 @@ nowhere else. With no scenario every hat gives its contract's happy answer.
 
 Top-level keys: `name`, `description`, `expect` (what the harness asserts: `state` is
 `succeeded`, `failed` or `timeout`; mockagent never reads it), `model` (the model name reported
-in usage) and `phases`. `phases` maps a hat to its steps. The hats are `planning`, `worker`,
+in usage), `legacy` (set only by the stub shims, see "The stub shims and the `STUB_*` ratchet")
+and `phases`. `phases` maps a hat to its steps. The hats are `planning`, `worker`,
 `verify`, `review`, `plan_review`, `verdict_gate`, `steer`, `reflect` and `router`, found by
 the role line the engine writes into each prompt (the router's two questions carry none and are
 told apart by their first sentence). A hat's body is a step list that every visit runs, or
@@ -373,6 +374,48 @@ For each front-end and hat they check that every reply came from the mockagent p
 invocation names, and that no measured `exec` line names a program or script under the
 repository's stub directories. A further node runs the codex stub below mockagent and shows
 that the same check catches it.
+
+### The stub shims and the `STUB_*` ratchet
+
+`tests/stub-pi/pi`, `tests/stub-claude/claude` and `tests/stub-codex/codex` are shims. Each
+reads the `STUB_*` variables of its environment, writes them into a mockagent scenario (a JSON
+file named for the SHA-256 of its content, in a per-user directory under the temp directory)
+and replaces itself with `python -m ralphd.testing.mockagent`, so the process id, the pipes,
+the signals and the exit code stay the caller's. The scenario has one top-level key beside
+`name` and `description`:
+
+```json
+{"name": "stub-pi", "legacy": {"frontend": "pi", "env": {"STUB_TASKS": "3"}}}
+```
+
+mockagent's `legacy` front-end (`frontends/legacy.py`) drops every `STUB_*` variable from its
+own environment, puts `legacy.env` back, and runs the scripted behaviour of the former stub,
+now kept in `src/ralphd/testing/mockagent/legacy/` (`pi.py`, `claude.py`, `codex.py`). Every
+`STUB_*` knob and scenario is documented in the docstring of that file. Because the scenario is
+the only source of the knobs, a shim that fails to translate a variable loses its effect. The
+observation log records the invocation, the programs started below it and one `answer` line of
+kind `stub`. A shim is standard library only, so any `python3` can run it, and it falls back to
+the checkout's `src/` when the package is not installed for that interpreter. `tests/stub-docker`
+is not a shim and is unchanged.
+
+`tests/component/engine/test_stub_shims.py` has one node per shim. It runs the shim with a
+`STUB_*` setting and reads mockagent's observation log: one invocation of that front-end by the
+mockagent package, whose scenario file carries exactly the setting, answered by the process that
+started, with an `answer` line written by mockagent. The same check fails on a program that
+answers without mockagent and on a shim whose scenario does not carry the setting.
+
+The **ratchet** stops new tests from using the knobs. `tests/stub_env_ratchet.py` and
+`tests/component/docs/test_stub_env_ratchet.py` fail on a test module that sets a `STUB_*`
+variable (a string literal in its code that names one, except where it is only read) and is not
+on `tests/data/ratchets/stub-env-allowlist.txt`, and on an allowlist entry whose module no longer
+sets one. The allowlist is seeded from the modules that set a `STUB_*` variable at the launch
+sha, frozen as `tests/data/ratchets/stub-env-launch.txt` (its digest is pinned), and only
+shrinks: an entry must be a launch module or the module the rename map carries one to. A moved
+module needs no edit, because the guard reads each entry through
+`tests/data/layers/rename-map.json`, while the same content under a name the map does not
+carry is a new offender. The shim's own proof module is the one exemption besides the list.
+New tests drive mockagent with a scenario instead. Migrating the listed modules and then
+removing the shims is later work.
 
 ## mockmodel: a scripted model endpoint for tests
 
@@ -620,14 +663,16 @@ directory adds is inside the fast lane's own recorded measurement above.
 
 Beside stub-`pi`, `tests/stub-claude/claude` is a fake Claude Code CLI that the
 real `claude_agent_sdk.query()` drives over the stream-json control protocol
-(`cli_path` or `RALPHD_CLAUDE_CLI_PATH`). Its scenarios and every `STUB_CLAUDE_*`
-knob are documented in the script's module docstring, and
+(`cli_path` or `RALPHD_CLAUDE_CLI_PATH`). It is a shim over mockagent (see "The stub shims and the `STUB_*`
+ratchet"). Its scenarios and every `STUB_CLAUDE_*` knob are documented in the docstring of
+`src/ralphd/testing/mockagent/legacy/claude.py`, and
 `tests/test_stub_claude.py` (smoke) covers each scenario.
 
 ### The stub Codex CLI (`tests/stub-codex/codex`)
 
 `tests/stub-codex/codex` is a fake `codex` CLI for the codex harness
-(`RALPHD_CODEX_CLI_PATH`). It answers `--version` with `codex-cli
+(`RALPHD_CODEX_CLI_PATH`), a shim over mockagent whose behaviour lives in
+`src/ralphd/testing/mockagent/legacy/codex.py`. It answers `--version` with `codex-cli
 $STUB_CODEX_VERSION` (default `0.156.1`), reads the prompt from stdin, writes
 its observations (argv, env, cwd, uid, pid, stdin, the `$CODEX_HOME/config.toml`
 text) as JSON to `$STUB_CODEX_OBSERVE`, and replays the `codex exec --json`

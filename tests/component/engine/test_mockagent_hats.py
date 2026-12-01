@@ -250,11 +250,15 @@ def test_the_no_stub_check_catches_a_stub_program_run_below_mockagent(tmp_path):
                              env={**env, "MOCKAGENT_SCENARIO": str(scenario),
                                   "MOCKAGENT_OBSERVE": str(log)})
         assert out.returncode == 0, out.stderr
-        (inv,) = observe.read(str(log))
+        invocations = observe.read(str(log))
+        inv = invocations[0]        # the worker scenario's own invocation
         assert inv["answers"] and inv["execs"], inv
         caught = stub_execs([inv])
         if command.startswith("echo"):
             assert caught == [], caught
+            assert len(invocations) == 1, invocations
         else:
             assert caught, (command, inv["execs"])
+            # the stub is a shim over mockagent: it hands its invocation to a second mockagent
+            assert len(invocations) == 2 and invocations[1]["program"] == inv["program"]
             assert "codex-cli" in out.stdout          # the stub really ran and answered

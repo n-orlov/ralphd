@@ -349,7 +349,13 @@ def test_a_named_scenario_resolves_from_the_shared_directory(tmp_path):
 
 
 def test_mockagent_names_no_stub_program():
+    # The moved stub bodies (mockagent/legacy/) are the stub behaviours themselves and print
+    # their own names (`written by stub-codex`, `.stub-claude-observed.json`); the native
+    # hats, front-ends and every other file are checked as before.
+    legacy = REPO / "src" / "ralphd" / "testing" / "mockagent" / "legacy"
     for path in (REPO / "src" / "ralphd" / "testing").rglob("*.py"):
+        if legacy in path.parents:
+            continue
         text = path.read_text()
         assert not re.search(r"stub-(pi|claude|codex)|tests/stub", text), path
 

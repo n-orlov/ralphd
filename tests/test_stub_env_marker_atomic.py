@@ -32,8 +32,12 @@ STUB_PI = REPO / "tests" / "stub-pi" / "pi"
 MARKER = ".stub-env.json"
 
 
+STUB_PI_BODY = REPO / "src" / "ralphd" / "testing" / "mockagent" / "legacy" / "pi.py"
+
+
 def _source() -> str:
-    return STUB_PI.read_text()
+    # the shim hands the invocation to this body, which is where the marker is written
+    return STUB_PI_BODY.read_text()
 
 
 def _run_stub(run_dir: Path, extra_env: dict | None = None) -> None:

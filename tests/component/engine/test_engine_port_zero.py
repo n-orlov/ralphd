@@ -19,8 +19,8 @@ import urllib.request
 
 def test_two_engines_and_a_hub_on_port_zero_read_back_three_distinct_ports(
         tmp_path, live, hub_in_process):
-    first = live(run_id="port-zero-a", stub_env={"STUB_TASKS": "1"})
-    second = live(run_id="port-zero-b", stub_env={"STUB_TASKS": "1"})
+    first = live(run_id="port-zero-a")
+    second = live(run_id="port-zero-b")
     hub = hub_in_process(tmp_path / "hub-registry")
 
     ports = [first.port, second.port, hub.port]
@@ -64,7 +64,7 @@ def test_a_fixed_port_already_held_writes_no_api_port(live):
         holder.listen(1)
         held = holder.getsockname()[1]
 
-        run = live(run_id="port-held", stub_env={"STUB_TASKS": "1"}, port=held)
+        run = live(run_id="port-held", port=held)
         output = _read_until(run.proc, "address already in use", timeout=60)
 
         assert "address already in use" in output.lower(), output

@@ -7,31 +7,39 @@ import json
 import os
 import re
 
-import yaml
-
 from . import hats
 
 _TEMPLATE = re.compile(r"\{(run_id|task_id|visit|phase)\}")
 
 
 class Context:
-    def __init__(self, prompt: str, argv: list[str], frontend: str):
+    def __init__(self, prompt: str, argv: list[str], frontend: str, run_dir: str | None = None,
+                 count_visit: bool = True):
         self.prompt = prompt
         self.argv = argv
         self.frontend = frontend
-        self.run_dir = os.environ.get("RALPHD_RUN_DIR") or os.getcwd()
+        self.run_dir = run_dir or os.environ.get("RALPHD_RUN_DIR") or os.getcwd()
         self.config_dir = os.environ.get("RALPHD_CONFIG_DIR", "")
         self.workspace = os.environ.get("RALPHD_WORKSPACE_DIR") or os.getcwd()
         self.hat = hats.detect_hat(prompt)
         self.task_id = hats.assigned_task_id(prompt)
         self.run_id = self._run_id()
-        self.visit = self._bump_visit()
+        self.visit = self._bump_visit() if count_visit else 1
 
     def _run_id(self) -> str:
         try:
             with open(os.path.join(self.config_dir, "job.yaml")) as fh:
-                return str((yaml.safe_load(fh) or {}).get("run_id", ""))
-        except (OSError, yaml.YAMLError):
+                text = fh.read()
+        except OSError:
+            return ""
+        try:
+            import yaml
+        except ImportError:      # a bare interpreter (a shim's): the one key, read by hand
+            m = re.search(r"^run_id:\s*['\"]?([^'\"\s#]+)", text, re.M)
+            return m.group(1) if m else ""
+        try:
+            return str((yaml.safe_load(text) or {}).get("run_id", ""))
+        except (yaml.YAMLError, AttributeError):
             return ""
 
     def _bump_visit(self) -> int:

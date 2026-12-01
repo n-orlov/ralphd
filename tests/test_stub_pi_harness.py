@@ -169,8 +169,12 @@ def test_hold_is_a_noop_when_unset(tmp_path):
     assert wall < MARGIN_S
 
 
+STUB_PI_BODY = REPO / "src" / "ralphd" / "testing" / "mockagent" / "legacy" / "pi.py"
+
+
 def test_help_text_documents_the_env_var_and_the_fallback_bound():
-    source = STUB_PI.read_text()
+    # the shim hands the invocation to this body, whose docstring is the stub's help text
+    source = STUB_PI_BODY.read_text()
     assert "STUB_HOLD_FILE" in source
     assert "STUB_HOLD_TIMEOUT_S" in source
     # The docstring itself (this stub's own help/usage text) names both the

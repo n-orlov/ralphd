@@ -8,6 +8,7 @@ As an agent (the engine or a launcher runs it with the agent CLI's own argv)::
 Without ``MOCKAGENT_FRONTEND`` the front-end is read off the argv (``exec`` is codex,
 stream-json flags are claude, anything else is pi). ``MOCKAGENT_SCENARIO`` is a path or a bare
 name from the shared scenario directory; unset, every hat gives its contract's happy answer.
+A scenario with a ``legacy`` key (written by the stub shims) is served by the ``legacy`` front-end.
 
 Subcommands (only as the first argument)::
 
@@ -56,6 +57,14 @@ def main(argv: list[str]) -> int:
         print("\n".join(write_launchers(argv[1])))
         return 0
     frontend = os.environ.get("MOCKAGENT_FRONTEND") or detect(argv)
+    try:
+        scenario, path = dsl.load_from_env()
+        if scenario.legacy:      # a shim's translated STUB_* environment
+            from .frontends import legacy
+            return legacy.main(argv, scenario, path)
+    except dsl.ScenarioError as e:
+        print(f"mockagent: {e}", file=sys.stderr)
+        return 2
     if frontend not in FRONTENDS:
         print(f"mockagent: unknown front-end {frontend!r} (one of {', '.join(FRONTENDS)})",
               file=sys.stderr)

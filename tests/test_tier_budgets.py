@@ -1164,7 +1164,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 005: +4 modules (the component modules named at the `component` row), the
     # fast tier collects 602 modules, measured `.venv/bin/python -m pytest -q
     # --collect-only -m fast` -> modules 602 (the tests stay under their ceiling).
-    "fast": {"tests": 9844, "modules": 602},
+    # Task 006: +2 modules (tests/component/engine/test_stub_shims.py and
+    # tests/component/docs/test_stub_env_ratchet.py), measured the same way -> modules 604.
+    "fast": {"tests": 9844, "modules": 604},
     "smoke": {"tests": 8063, "modules": 474},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1203,7 +1205,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 005 second retry: +4 tests, no new module (tests/component/engine/
     # test_mockmodel_offline.py: mockmodel serves on each loopback host its docs accept,
     # ::1 included), measured the same way -> 148/13.
-    "component": {"tests": 148, "modules": 13},
+    # Task 006: +22 tests / +2 modules (test_stub_shims.py: 10 nodes, test_stub_env_ratchet.py:
+    # 12 nodes), measured `.venv/bin/python -m pytest -q -m component --collect-only` -> 170/15.
+    "component": {"tests": 170, "modules": 15},
     "e2e": {"tests": 0, "modules": 0},
 }
 

@@ -2,11 +2,10 @@
 (a component test fails when the doc and the parser disagree)."""
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import yaml
 
 # The one directory every layer reads scenarios from (L1 component tests, L2 workers).
 SCENARIO_DIR = Path(__file__).resolve().parent.parent / "scenarios"
@@ -16,7 +15,8 @@ HATS = ("planning", "worker", "verify", "review", "plan_review", "verdict_gate",
         "reflect", "router")
 STEP_KINDS = ("think", "tool_call", "file_edit", "claim", "fail", "hang", "ignore_signal",
               "emit_usage")
-TOP_KEYS = ("name", "description", "expect", "model", "phases")
+TOP_KEYS = ("name", "description", "expect", "model", "phases", "legacy")
+LEGACY_FRONTENDS = ("pi", "claude", "codex")
 SCENARIO_ENV = "MOCKAGENT_SCENARIO"
 
 
@@ -37,6 +37,7 @@ class Scenario:
     expect: dict = field(default_factory=dict)
     model: str | None = None
     description: str = ""
+    legacy: dict | None = None    # {frontend, env}: a shim's STUB_* environment, see parse
 
     def steps_for(self, hat: str | None, visit: int) -> list[Step] | None:
         visits = self.phases.get(hat) if hat else None
@@ -61,6 +62,24 @@ def _parse_steps(raw, where: str) -> list[Step]:
     return out
 
 
+def _parse_legacy(raw) -> dict | None:
+    """``legacy: {frontend: pi|claude|codex, env: {STUB_X: "value"}}``: the scripted behaviour
+    of a former stub program, selected and tuned by the ``STUB_*`` environment a shim
+    translated into this scenario. ``phases`` does not apply to it."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"frontend", "env"}:
+        raise ScenarioError("legacy: a mapping of exactly {frontend, env}")
+    if raw.get("frontend") not in LEGACY_FRONTENDS:
+        raise ScenarioError(f"legacy.frontend: one of {', '.join(LEGACY_FRONTENDS)}")
+    env = raw.get("env") or {}
+    if not isinstance(env, dict) or not all(
+            isinstance(k, str) and k.startswith("STUB_") and isinstance(v, str)
+            for k, v in env.items()):
+        raise ScenarioError("legacy.env: a mapping of STUB_* names to string values")
+    return {"frontend": raw["frontend"], "env": dict(env)}
+
+
 def parse(doc) -> Scenario:
     if not isinstance(doc, dict):
         raise ScenarioError("scenario must be a mapping")
@@ -80,7 +99,8 @@ def parse(doc) -> Scenario:
             phases[hat] = [_parse_steps(body, f"phases.{hat}")]
     return Scenario(name=str(doc.get("name", "unnamed")), phases=phases,
                     expect=doc.get("expect") or {}, model=doc.get("model"),
-                    description=str(doc.get("description", "")))
+                    description=str(doc.get("description", "")),
+                    legacy=_parse_legacy(doc.get("legacy")))
 
 
 def resolve(ref: str) -> Path:
@@ -95,7 +115,11 @@ def resolve(ref: str) -> Path:
 
 
 def load(ref: str) -> Scenario:
-    with open(resolve(ref)) as fh:
+    path = resolve(ref)
+    with open(path) as fh:
+        if path.suffix == ".json":     # a shim's translation: stdlib only, no YAML reader needed
+            return parse(json.load(fh))
+        import yaml
         return parse(yaml.safe_load(fh))
 
 
