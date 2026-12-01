@@ -114,6 +114,13 @@ def test_a_sigkilled_session_is_reaped_by_the_next_session_start(placement, imag
         child.kill()          # SIGKILL: no finally, no teardown
         child.wait(timeout=30)
     assert child.returncode == -signal.SIGKILL
-    assert labelled(attempt)["ps"], "a killed session leaves its stack behind"
-    l2.reap_stale(placement)  # what the next session does first
+    left = labelled(attempt)
+    assert left["ps"] and left["network"] and left["volume"], \
+        "a killed session leaves its stack behind"
+    # The next session start, and nothing else, removes it: no explicit reap call here.
+    with l2.Stack.up(placement, images) as nxt:
+        nothing_left(attempt)
+        assert sum(r["containers"] for r in nxt.reaped.values()) >= len(left["ps"])
+        assert nxt.get("/workers")["body"]["online"] == ["worker-1", "worker-2"]
     nothing_left(attempt)
+    nothing_left(nxt.attempt)

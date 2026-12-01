@@ -548,8 +548,8 @@ Cleanup is by label. Every container, network and volume carries `ralphd.ci=<att
 success, failure and timeout alike: it removes by the recorded ids, then lists what still carries
 the attempt's label and removes that by exact id, and a leftover is a `CleanupError`. The harness
 never runs a filtered `prune` or a wildcard remove; a guard over its source fails on both. A session
-that is SIGKILLed runs no teardown, so the next session start calls `reap_stale`: it removes an
-attempt whose creating process is gone (same machine) or that is older than three hours (created
+that is SIGKILLed runs no teardown, so `Stack.up` starts every session with `reap_stale`, before it
+creates anything: it removes an attempt whose creating process is gone (same machine) or that is older than three hours (created
 elsewhere), and leaves a live sibling session's stack alone. The same reap is
 `python -m ralphd.testing.l2 reap --stale`, or `--attempt <id>` for one attempt.
 

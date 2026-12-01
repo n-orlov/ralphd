@@ -6,9 +6,10 @@ creation time, which the session-start reap reads) and its id is recorded as it 
 attempt's label and removes that by exact id. Nothing here runs a filtered ``prune`` or a
 wildcard remove, and tests/component/l2 keeps a guard over this source that says so.
 
-A session that is SIGKILLed runs no teardown, so ``reap_stale`` at the next session start removes
-what an earlier attempt left: an attempt whose creating process is gone (same machine), or one
-older than ``MAX_AGE_S`` (created elsewhere). A live sibling session's objects are left alone.
+A session that is SIGKILLed runs no teardown, so ``Stack.up`` starts every session with
+``reap_stale``, which removes what an earlier attempt left: an attempt whose creating process is
+gone (same machine), or one older than ``MAX_AGE_S`` (created elsewhere). A live sibling
+session's objects are left alone.
 """
 from __future__ import annotations
 
@@ -194,6 +195,7 @@ class Stack:
     objects: list[tuple[str, str, str]] = field(default_factory=list)   # (endpoint, kind, id)
     addr: dict[str, str] = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
+    reaped: dict = field(default_factory=dict)      # what the session-start reap removed
 
     def __post_init__(self):
         self.records = self.records or Records(self.placement.redact)
@@ -311,11 +313,14 @@ class Stack:
            cpusets: dict[str, str] | None = None, deadline: float = 60.0,
            docker: DockerFactory | None = None, records: Records | None = None
            ) -> Iterator[Stack]:
-        """Bring the stack up, hand it over, and tear it down on success, on failure and on
-        timeout alike."""
+        """Reap what dead sessions left (``reap_stale``), bring the stack up, hand it over, and
+        tear it down on success, on failure and on timeout alike."""
         stack = cls(placement, images, attempt or attempt_id(),
                     cpusets=cpusets if cpusets is not None else cpusets_from_env(),
                     deadline=deadline, docker=docker, records=records or images.records)
+        t0 = time.monotonic()
+        stack.reaped = reap_stale(placement, docker=docker, records=stack.records)
+        stack.timings["reap_s"] = round(time.monotonic() - t0, 3)
         failed = False
         try:
             stack.start()

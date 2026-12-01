@@ -185,12 +185,27 @@ def test_reap_by_attempt_takes_only_that_attempt_and_by_exact_id(tmp_path):
 
 
 def test_a_session_up_after_a_kill_reaps_the_dead_attempt_first(rig):
-    daemon, placement, _ = rig
-    old_object(daemon, "", "containers", "ghost", "ghost-1",
-               f"{socket.gethostname()}:{dead_pid()}", 5)
-    l2.reap_stale(placement, docker=daemon.docker_for(placement))
-    with up(rig):
-        assert "ghost" not in {oid for _, _, oid, _ in daemon.objects()}
+    """Stack.up itself reaps: no explicit reap_stale call, and the dead attempt's objects are
+    removed before the new session creates anything."""
+    daemon = rig[0]
+    dead = f"{socket.gethostname()}:{dead_pid()}"
+    old_object(daemon, "", "containers", "ghost", "ghost-1", dead, 5)
+    old_object(daemon, "", "networks", "ghost-n", "ghost-1", dead, 5)
+    old_object(daemon, "", "volumes", "ghost-v", "ghost-1", dead, 5)
+    old_object(daemon, "", "containers", "sibling", "live-1",
+               f"{socket.gethostname()}:{os.getpid()}", 5)
+    with up(rig) as stack:
+        held = {oid for _, _, oid, _ in daemon.objects()}
+        assert not {"ghost", "ghost-n", "ghost-v"} & held
+        assert "sibling" in held, "a live sibling session's objects are not reaped"
+        assert stack.reaped["endpoint:local"] == {"containers": 1, "networks": 1, "volumes": 1}
+    log = [a for _, a in daemon.log]
+    first_create = min(i for i, a in enumerate(log)
+                       if a[:1] == ["run"] or a[:2] in (["network", "create"],
+                                                        ["volume", "create"]))
+    assert log.index(["rm", "-f", "-v", "ghost"]) < first_create
+    assert log.index(["network", "rm", "ghost-n"]) < first_create
+    assert log.index(["volume", "rm", "-f", "ghost-v"]) < first_create
 
 
 # ---- the guard over the harness source ------------------------------------------------------
