@@ -6,18 +6,23 @@ One node per (front-end, hat): a real engine runs with the hat under test on the
 other hat on mockagent's pi front-end, and the scenario file of the same name from the shared
 scenario directory. Each node asserts the transition from the run's own record
 (events.jsonl, tasks.json, status.json), and from mockagent's observation log that mockagent
-itself answered the hat: no PATH entry, CLI path or recorded argv names a stub program.
+itself answered the hat: every reply came from the mockagent process the log names, and no
+program measured starting below any invocation (the log's `exec` lines) is a stub program.
+A last node proves that measurement: a scenario that runs a stub program below mockagent is
+caught by the same check.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+import ralphd.testing.mockagent as mockagent_pkg
 from ralphd.testing.mockagent import dsl, observe
 from ralphd.testing.mockagent.__main__ import write_launchers
 from tests.event_wait import wait_for_event
@@ -30,6 +35,8 @@ HATS = ("planning", "worker", "verify", "review", "plan_review", "verdict_gate",
 HARNESS = {"pi": "pi", "claude": "claude-code", "codex": "codex"}
 MODEL = {"pi": None, "claude": "anthropic/claude-sonnet-5-5", "codex": "aigw-openai/gpt-5"}
 STUB_DIRS = ("stub-pi", "stub-claude", "stub-codex")
+STUB_ROOTS = tuple(str((REPO / "tests" / d).resolve()) for d in STUB_DIRS)
+MOCKAGENT = str(Path(mockagent_pkg.__file__).resolve().parent)
 
 # Job settings that make a hat reachable on the default path.
 HAT_JOB = {
@@ -69,15 +76,35 @@ def _hat_calls(run, hat: str) -> list[dict]:
     return [r for r in _observed(run) if r["hat"] == hat]
 
 
+def stub_execs(invocations: list[dict]) -> list[dict]:
+    """The measured `exec` lines whose program, or a file in whose argv, is a stub program."""
+    def is_stub(path: str) -> bool:
+        return any(path == root or path.startswith(root + os.sep) for root in STUB_ROOTS)
+    return [e for inv in invocations for e in inv["execs"]
+            if is_stub(e["program"]) or any(is_stub(f) for f in e["files"])]
+
+
 def _assert_mockagent_answered(run, frontend: str, hat: str, env_path: str) -> None:
     calls = _hat_calls(run, hat)
     assert calls, f"mockagent never saw a {hat} prompt: {_observed(run)}"
     assert {c["frontend"] for c in calls} == {frontend}, calls
     everything = _observed(run)
-    assert {r["answered_by"] for r in everything} == {"mockagent"}
-    assert all(r["stub_programs"] == [] for r in everything)
-    # No stub program can have run: none is on the PATH the engine gave its hats, none is a CLI
-    # path, and no recorded argv or launcher names one.
+    log = str(run.run_dir / ".mockagent-observed.jsonl")
+    assert observe.orphans(log) == []
+    # mockagent answered: each invocation's reply was written by mockagent's own emitter, in
+    # the very process the invocation line names, from the installed mockagent package.
+    for inv in everything:
+        assert inv["program"] == MOCKAGENT, inv
+        assert inv["answers"], f"no reply recorded for {inv['hat']}: {inv}"
+        assert all(a["pid"] == inv["pid"] and a["program"] == MOCKAGENT
+                   and a["answered_by"] == "mockagent" for a in inv["answers"]), inv
+    # and no stub program ran below it, as measured by the exec lines
+    assert stub_execs(everything) == []
+    if hat in ("worker", "steer"):  # these scenarios' worker runs a shell: the measurement is live
+        workers = _hat_calls(run, "worker")
+        assert any(e["via"] == "spawn" and e["program"].endswith("sh")
+                   for c in workers for e in c["execs"]), workers
+    # nor could one: none is on the PATH the engine gave its hats, and no argv names one
     for d in STUB_DIRS:
         assert d not in env_path
         assert all(d not in " ".join(r["argv"]) for r in everything)
@@ -195,3 +222,39 @@ def test_mockagent_answers_the_hat_and_the_engine_takes_its_next_transition(
     CHECKS[hat](run)
     _assert_mockagent_answered(run, frontend, hat, env_path)
     assert dsl.load(f"hat-{hat}").expect["state"] == "succeeded"
+
+
+def test_the_no_stub_check_catches_a_stub_program_run_below_mockagent(tmp_path):
+    """The check the 27 nodes use is a measurement: a worker scenario that runs the codex stub
+    (by absolute path, through nested shells, through `env`, and by relative path from the repo)
+    is caught by it, and one that runs no stub is not."""
+    stub = REPO / "tests" / "stub-codex" / "codex"
+    runs = [f"{stub} --version", f"sh -c 'bash -c \"{stub} --version\"'",
+            f"env {stub} --version", f"cd {REPO} && tests/stub-codex/codex --version"]
+    run_dir, ws = tmp_path / "run", tmp_path / "ws"
+    run_dir.mkdir()
+    ws.mkdir()
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("RALPHD_", "MOCKAGENT_", "STUB_"))}
+    env.update(RALPHD_RUN_DIR=str(run_dir), RALPHD_WORKSPACE_DIR=str(ws),
+               MOCKAGENT_FRONTEND="pi", PYTHONPATH=str(REPO / "src"))
+    prompt = "Role: Worker\n\n## Task assigned this iteration\n\n- **id**: 001\n"
+    for i, command in enumerate([*runs, "echo no stub here"]):
+        scenario = tmp_path / f"s{i}.yaml"
+        scenario.write_text(json.dumps({"name": f"s{i}", "phases": {"worker": [
+            {"tool_call": {"name": "bash", "args": {"command": command}, "run": True}},
+            {"claim": "complete"}]}}))
+        log = tmp_path / f"observed-{i}.jsonl"
+        out = subprocess.run([sys.executable, "-m", "ralphd.testing.mockagent"], input=prompt,
+                             capture_output=True, text=True, timeout=60, cwd=ws,
+                             env={**env, "MOCKAGENT_SCENARIO": str(scenario),
+                                  "MOCKAGENT_OBSERVE": str(log)})
+        assert out.returncode == 0, out.stderr
+        (inv,) = observe.read(str(log))
+        assert inv["answers"] and inv["execs"], inv
+        caught = stub_execs([inv])
+        if command.startswith("echo"):
+            assert caught == [], caught
+        else:
+            assert caught, (command, inv["execs"])
+            assert "codex-cli" in out.stdout          # the stub really ran and answered

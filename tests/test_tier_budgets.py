@@ -1188,7 +1188,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 004: +52 tests / +2 modules (tests/component/engine/
     # test_mockagent_hats.py, test_mockagent_dsl.py), measured the same way
     # -> 119/9.
-    "component": {"tests": 119, "modules": 9},
+    # Task 004 retry: +1 test in tests/component/engine/test_mockagent_hats.py
+    # (the no-stub check catches a stub program run below mockagent), measured
+    # the same way -> 120/9.
+    "component": {"tests": 120, "modules": 9},
     "e2e": {"tests": 0, "modules": 0},
 }
 

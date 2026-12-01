@@ -346,15 +346,33 @@ second task.
 
 ### The observation log
 
-Every invocation appends one JSON line to `$MOCKAGENT_OBSERVE`, else to
-`.mockagent-observed.jsonl` in `$RALPHD_RUN_DIR` (the working directory when neither is set).
-A test asserts on it. The fields are `argv`, `env_names` (names only: the only values recorded
-are the `MOCKAGENT_*` settings), `cwd`, `uid` and `stdin_sha256` (the digest of the prompt the
-agent read: stdin for `pi` and `codex`, the first user message for `claude`), plus `frontend`,
-`hat`, `visit`, `task_id`, `scenario`, `answered_by` (always `mockagent`) and `stub_programs`
-(the programs run on a hat's behalf, always empty). The tests under `tests/component/engine/`
-(`test_mockagent_hats.py`, `test_mockagent_dsl.py`) read it to prove that mockagent answered
-the hat itself on each front-end.
+mockagent appends JSON lines to `$MOCKAGENT_OBSERVE`, else to `.mockagent-observed.jsonl` in
+`$RALPHD_RUN_DIR` (the working directory when neither is set). A test asserts on it. There are
+three kinds of line, joined by an `invocation` id:
+
+- `invocation`: one per run, written first. The fields are `argv`, `env_names` (names only:
+  the only values recorded are the `MOCKAGENT_*` settings), `cwd`, `uid` and `stdin_sha256`
+  (the digest of the prompt the agent read: stdin for `pi` and `codex`, the first user message
+  for `claude`), plus `frontend`, `hat`, `visit`, `task_id`, `scenario`, `pid` and `program`
+  (the real path of the mockagent package that ran).
+- `exec`: one per program that starts below the invocation, measured as it starts. A `spawn`
+  line comes from an audit hook (`sys.addaudithook`) in the mockagent process and covers each
+  subprocess it starts itself. A `python-startup` line comes from the start-up hook in
+  `src/ralphd/testing/mockagent/exechook/`, which mockagent puts first on its children's
+  `PYTHONPATH`. It covers Python programs started at any depth below the invocation, through
+  shells or `env`, as long as they keep the environment (`env -i` and `python -I` opt out).
+  The fields are `program` (the executable's real path), `argv`, `files` (the real paths of
+  the argv entries that are files, so a script run by an interpreter is named), `pid` and
+  `ppid`.
+- `answer`: one per final reply that mockagent's own emitter wrote, with `pid`, `program` and
+  `answer` (`claim`, `final` or `fail`).
+
+`observe.read` returns the invocations, each with its `execs` and `answers`. The tests under
+`tests/component/engine/` (`test_mockagent_hats.py`, `test_mockagent_dsl.py`) read the log.
+For each front-end and hat they check that every reply came from the mockagent process its
+invocation names, and that no measured `exec` line names a program or script under the
+repository's stub directories. A further node runs the codex stub below mockagent and shows
+that the same check catches it.
 
 ## Loop-driving tests must be bounded
 

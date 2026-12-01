@@ -12,7 +12,7 @@ import signal
 import subprocess
 import time
 
-from . import hats
+from . import hats, observe
 
 # The neutral usage keys `emit_usage` merges into; each front-end maps them onto its own shape.
 DEFAULT_USAGE = {"input_tokens": 100, "output_tokens": 10, "cache_read_tokens": 0,
@@ -82,10 +82,12 @@ def execute(ctx, steps, em) -> int:
         elif st.kind == "claim":
             text, payload = hats.claim(ctx, st.arg)
             em.final(text, payload)
+            observe.answered(ctx, "claim")
             claimed = True
         elif st.kind == "fail":
             a = a if isinstance(a, dict) else {"exit": int(a) if a is not None else 1}
             em.final(str(a.get("text", "mockagent: deliberate work failure")), None)
+            observe.answered(ctx, "fail")
             code = int(a.get("exit", 1)) or 1
             em.finish(code)
             return code
@@ -95,5 +97,6 @@ def execute(ctx, steps, em) -> int:
             hang(ignore)
     if not claimed:
         em.final("done", None)
+        observe.answered(ctx, "final")
     em.finish(0)
     return 0
