@@ -6,6 +6,7 @@
 It prints ``mockmodel listening on http://HOST:PORT`` once the socket is bound (and writes the
 port to ``--port-file``), then serves until it is signalled. ``--host`` must be a loopback
 address or ``localhost``: any other is refused with exit status 2 before a socket is made.
+``::1`` binds an IPv6 socket. A bind the host refuses (port in use, IPv6 off) exits 1.
 ``list`` prints the shared scenario names and ``path`` the shared scenario directory. It needs
 no network beyond the loopback socket it binds and no credential. A scenario defaults to
 ``$MOCKMODEL_SCENARIO``.
@@ -45,6 +46,9 @@ def main(argv: list[str]) -> int:
     except (dsl.ScenarioError, ValueError) as exc:
         print(f"mockmodel: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:                    # e.g. ::1 on a host with IPv6 switched off
+        print(f"mockmodel: cannot bind {args.host}:{args.port}: {exc}", file=sys.stderr)
+        return 1
     if args.port_file:
         with open(args.port_file, "w") as fh:
             fh.write(str(mm.port))

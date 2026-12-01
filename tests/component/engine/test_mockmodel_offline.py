@@ -13,8 +13,8 @@ test owns (on a non-loopback address where the host has one), once unguarded, wh
 it, and once guarded, which does not. Then a mockagent scenario on two front-ends and a
 mockmodel scenario over its three shapes must each complete under the guard with an empty
 attempt log. The credential check reads the running mockmodel's own `/proc/<pid>/environ`, and
-mockagent's from its observation log. A last node shows that mockmodel refuses to bind outside
-loopback.
+mockagent's from its observation log. The last nodes show that mockmodel refuses to bind outside
+loopback and serves on each loopback host its docs accept, `::1` included.
 """
 
 from __future__ import annotations
@@ -250,3 +250,46 @@ def test_mockmodel_refuses_to_bind_outside_loopback(tmp_path, listener):
             MockModel(host=host)
     with MockModel(host="localhost") as mm:
         assert mm.url.startswith("http://127.0.0.1:")
+
+
+def _host_binds_ipv6_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "localhost", "::1"])
+def test_mockmodel_serves_on_each_loopback_host_the_docs_accept(tmp_path, host):
+    """docs/testing.md: ``--host`` takes a loopback address or ``localhost``. An IPv6 loopback
+    (``::1``) is served over an AF_INET6 socket, with the address bracketed in the URL. Where the
+    host itself cannot bind ``::1`` (IPv6 switched off), the CLI says so and exits 1 with no
+    traceback and no port file, instead of crashing."""
+    port_file = tmp_path / "port"
+    cmd = [*NO_ROUTE, sys.executable, "-m", "ralphd.testing.mockmodel", "serve",
+           "--scenario", "hat-router", "--host", host, "--port-file", str(port_file)]
+    if host == "::1" and not _host_binds_ipv6_loopback():
+        proc = subprocess.run(cmd, env=_guarded_env(tmp_path), capture_output=True, text=True,
+                              timeout=30)
+        assert proc.returncode == 1, proc
+        assert "cannot bind ::1" in proc.stderr and "Traceback" not in proc.stderr, proc
+        assert not port_file.exists()
+        return
+    proc = subprocess.Popen(cmd, env=_guarded_env(tmp_path), stdout=subprocess.PIPE, text=True)
+    try:
+        line = proc.stdout.readline()
+        authority = {"localhost": "127.0.0.1", "::1": "[::1]"}.get(host, host)
+        url = f"http://{authority}:{port_file.read_text()}"
+        assert line.strip() == f"mockmodel listening on {url}", line
+        reply = _post(url, "/v1/messages", {"messages": [{"role": "user", "content": "hi"}]})
+        assert reply["type"] == "message" and reply["content"], reply
+    finally:
+        proc.terminate()
+        proc.wait(10)
+    with MockModel(host=host) as mm:
+        assert mm.url == f"http://{authority}:{mm.port}"
+        assert _post(mm.url, "/v1/messages", {"messages": [{"role": "user", "content": "hi"}]})[
+            "content"]
+    assert _attempts(tmp_path) == []

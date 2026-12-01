@@ -25,6 +25,7 @@ import ipaddress
 import itertools
 import json
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -145,6 +146,18 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def _server_class(host: str) -> type[ThreadingHTTPServer]:
+    """The server class for ``host``: an IPv6 literal (``::1``) needs an ``AF_INET6`` socket,
+    which ``ThreadingHTTPServer`` (``AF_INET``) cannot bind."""
+    try:
+        v6 = ipaddress.ip_address(host).version == 6
+    except ValueError:
+        v6 = False
+    if not v6:
+        return ThreadingHTTPServer
+    return type("ThreadingHTTPServerV6", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
+
+
 class MockModel:
     """An in-process mockmodel on loopback. ``MockModel().start()`` then ``.url``."""
 
@@ -159,7 +172,7 @@ class MockModel:
         self.requests: list[dict] = []
         self.lock = threading.Lock()
         self.ids = itertools.count(1)
-        self._server = ThreadingHTTPServer((host, port), _handler(self))
+        self._server = _server_class(host)((host, port), _handler(self))
         self._server.daemon_threads = True
         self._thread: threading.Thread | None = None
 
@@ -169,7 +182,8 @@ class MockModel:
 
     @property
     def url(self) -> str:
-        return f"http://{self._server.server_address[0]}:{self.port}"
+        host = self._server.server_address[0]
+        return f"http://[{host}]:{self.port}" if ":" in host else f"http://{host}:{self.port}"
 
     def start(self) -> MockModel:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True,

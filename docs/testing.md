@@ -380,7 +380,10 @@ that the same check catches it.
 server that answers the model APIs the engine's clients call, from the same scenario files
 mockagent reads. It binds loopback only: `--host` takes a loopback address or `localhost`
 (default `127.0.0.1`), and any other host, `0.0.0.0` and `::` included, is refused with exit
-status 2 before a socket is made (`MockModel` raises `ValueError` for one). `--port 0` picks a
+status 2 before a socket is made (`MockModel` raises `ValueError` for one). An IPv6 loopback
+(`::1`) is served over an IPv6 socket and printed bracketed (`http://[::1]:PORT`), and
+`localhost` binds `127.0.0.1`. A bind the host itself refuses (a port in use, `::1` where IPv6
+is switched off) exits 1 with a `cannot bind` message and writes no port file. `--port 0` picks a
 free port, `--port-file FILE` writes it, and the first line on stdout is `mockmodel listening on
 http://HOST:PORT`. It needs no credential and makes no outbound call. In a test,
 `MockModel(scenario)` from `ralphd.testing.mockmodel.server` is the same server in-process
