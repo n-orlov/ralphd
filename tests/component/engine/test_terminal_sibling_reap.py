@@ -26,7 +26,7 @@ import json
 import subprocess
 
 import pytest
-from test_cli_docker import ctl
+from tests.test_cli_docker import ctl
 from tests.component.engine.test_engine_finishing_state import (
     _abort,
     _events,

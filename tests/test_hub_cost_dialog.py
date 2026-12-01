@@ -57,7 +57,7 @@ from ralphd.engine.state import (
 from tests.conftest import RALPHCTL
 
 sys.path.insert(0, str(Path(__file__).parent))
-from test_cli_cost_breakdown import MIXED_USAGE, ZERO_QUOTE
+from tests.component.engine.test_cli_cost_breakdown import MIXED_USAGE, ZERO_QUOTE
 from test_cli_ui import (
     StubEngineApi,
     UiServer,

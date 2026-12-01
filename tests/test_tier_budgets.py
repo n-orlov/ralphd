@@ -1187,7 +1187,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 008 retry: +13 modules / +130 tests that the area table places in engine and judges
     # (plan ingestion, prompt conformance, verify provisioning, ...) pass the unit boundary,
     # measured `.venv/bin/python -m pytest -q --collect-only -m unit` -> 1063/50.
-    "unit": {"tests": 1063, "modules": 50},
+    # Task 008 second retry: +2 modules / +57 tests the area table places in engine by what
+    # their nodes drive (harness version pins, SPEC state vocabulary), measured the same way
+    # -> 1120/52.
+    "unit": {"tests": 1120, "modules": 52},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1229,7 +1232,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # 24, test_below_e2e_ratchets.py: 61), measured the same way -> 279/19.
     # Task 008 retry: +15 engine modules / +212 tests that breach the unit boundary (run-dir
     # compat fixtures, control-plane auth, ...), measured the same way -> 5399/363.
-    "component": {"tests": 5399, "modules": 363},
+    # Task 008 second retry: +10 modules / +279 tests whose nodes mostly drive engine/state.py's
+    # shaping before their CLI or hub cases (fault explanation, cost breakdown, ...), measured
+    # the same way -> 5678/373.
+    "component": {"tests": 5678, "modules": 373},
     "e2e": {"tests": 0, "modules": 0},
 }
 

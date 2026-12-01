@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from tests.test_cli_iteration_detail import _base_meta, _write_iteration
+from tests.component.engine.test_cli_iteration_detail import _base_meta, _write_iteration
 
 from ralphd.cli.ui_server import _with_task_totals
 from ralphd.engine.state import iteration_detail, task_totals, task_totals_zero

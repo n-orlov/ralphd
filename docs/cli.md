@@ -1436,7 +1436,7 @@ steering:  001-focus.md
 - Exit codes: `0` · `3` run not found · `1` no such iteration in that run,
   naming the ones on disk (`run X has no iteration 47 (iterations on disk:
   1..12)`), the same code the live `logs --iteration` path returns for the
-  engine's 404. Pinned by `tests/test_cli_iteration_detail.py`.
+  engine's 404. Pinned by `tests/component/engine/test_cli_iteration_detail.py`.
 - The three region bodies are worded ONCE, by
   `ralphd.engine.state.iteration_detail_text` (the outcome region is
   `iteration_summary_lines`, the input region is `read_iteration_prompt`, the
@@ -1574,7 +1574,7 @@ reconstructed by knowing `engine/faults.py`' table by heart and grepping
   `summaryLines` and `text` (the human block, verbatim).
 - Exit codes: `0` · `3` run not found. A run with no fault is **not** an error:
   "nothing went wrong" is an answer. Pinned by
-  `tests/test_cli_fault_explanation.py`.
+  `tests/component/engine/test_cli_fault_explanation.py`.
 - The block below the `run:` line is worded ONCE, by
   `ralphd.engine.state.fault_summary_lines`, so the hub's fault dialog (task
   026) explains the same fault in the same words: the hub's `GET
@@ -1720,7 +1720,7 @@ much of this figure is actually known" meant reading JSON by hand.
   row with `basis`, `costDisplay`, `footnote`, `listEquivalentDisplay` and its
   `models`); the key is absent otherwise.
 - Exit codes: `0` · `3` run not found. Pinned by
-  `tests/test_cli_cost_breakdown.py`.
+  `tests/component/engine/test_cli_cost_breakdown.py`.
 - The block below the `run:` line is worded ONCE, by
   `ralphd.engine.state.cost_breakdown_lines`, so the hub's cost-breakdown
   dialog (task 028, `GET /api/runs/<id>/cost`, opened by the usage card's cost
@@ -1807,7 +1807,7 @@ reached `finishing` (task 006, B.1) -- absent before that, same
   not the same as the document being missing.
 - Exit codes: `0` · `1` the named document is not there · `2` unknown document
   name (the message lists the keys) · `3` run not found. Pinned by
-  `tests/test_cli_run_documents.py`.
+  `tests/component/engine/test_cli_run_documents.py`.
 - The header block and the listing are worded ONCE, by
   `ralphd.engine.state.run_document_summary_lines` /
   `format_run_document_listing` / `format_run_document_size`, so the hub's

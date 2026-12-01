@@ -64,7 +64,7 @@ from ralphd.engine.state import (
 )
 from tests.conftest import call_ralphctl_in_process
 
-REPO = Path(__file__).parent.parent
+REPO = Path(__file__).parent.parent.parent.parent
 STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
 
 SECRET = "ghp_liveTokenValue0123456789"

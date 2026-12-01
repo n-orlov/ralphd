@@ -38,7 +38,7 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node not i
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_cli_ui import StubEngineApi, UiServer, _get_raw, _write_run_with_api, ui  # noqa: E402
-from test_hub_parked_payload import (  # noqa: E402
+from tests.component.engine.test_hub_parked_payload import (  # noqa: E402
     _CURE_REOPEN_FINDING,
     _RESIDUAL,
     _supervisor,

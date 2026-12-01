@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ralphd.engine.state import NONTERMINAL_STATES, TERMINAL_STATES
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 SPEC = REPO / "SPEC.md"
 
 

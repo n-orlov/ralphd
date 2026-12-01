@@ -101,7 +101,9 @@ package the table does not resolve. A module is placed by the source it drives, 
 its name: a module that checks the hat prompts drives `src/ralphd/prompts/` and is an
 `engine` test, and a run-directory compatibility module drives the engine's state loader
 and is one too. A module that spans areas lives where most of what it
-drives lives, and a module that starts a process, opens a socket, sleeps or reads the wall
+drives lives, counted in collected nodes: a `ralphctl fault` module whose nodes mostly call
+`engine/state.py`'s fault shaping before a few CLI cases is an `engine` test, whatever its
+name says. A module that starts a process, opens a socket, sleeps or reads the wall
 clock is a component test even when it drives a pure function.
 
 The modules that have not moved yet are the *flat* modules: `tests/test_*.py`

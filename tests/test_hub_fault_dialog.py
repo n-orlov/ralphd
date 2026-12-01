@@ -50,7 +50,7 @@ from ralphd.engine.state import (
 from tests.conftest import RALPHCTL
 
 sys.path.insert(0, str(Path(__file__).parent))
-from test_cli_fault_explanation import (
+from tests.component.engine.test_cli_fault_explanation import (
     _events_file,
     _fault_meta,
     _retry,

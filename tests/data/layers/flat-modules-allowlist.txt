@@ -1,5 +1,4 @@
 tests/flows/test_flow_hub_live.py
-tests/test_absolute_timestamps.py
 tests/test_allure_env_script.py
 tests/test_allure_report_script.py
 tests/test_allure_summary.py
@@ -29,7 +28,6 @@ tests/test_cli_auto_resume_guard.py
 tests/test_cli_auto_resume_operator_terminated.py
 tests/test_cli_budget.py
 tests/test_cli_config.py
-tests/test_cli_cost_breakdown.py
 tests/test_cli_creds.py
 tests/test_cli_creds_crud.py
 tests/test_cli_dead_container_report_docker.py
@@ -42,9 +40,7 @@ tests/test_cli_doctor_image_staleness.py
 tests/test_cli_doctor_notifier_config.py
 tests/test_cli_doctor_operator_skill.py
 tests/test_cli_exited_container_dangling.py
-tests/test_cli_fault_explanation.py
 tests/test_cli_features.py
-tests/test_cli_iteration_detail.py
 tests/test_cli_leftover_positional_182.py
 tests/test_cli_llm_profiles.py
 tests/test_cli_logs.py
@@ -71,7 +67,6 @@ tests/test_cli_rm_force.py
 tests/test_cli_route_task_selection.py
 tests/test_cli_rubric_status.py
 tests/test_cli_rule.py
-tests/test_cli_run_documents.py
 tests/test_cli_runs_sort.py
 tests/test_cli_skills.py
 tests/test_cli_skills_crud.py
@@ -93,7 +88,6 @@ tests/test_cli_suggestions_subset.py
 tests/test_cli_suggestions_verb.py
 tests/test_cli_templates.py
 tests/test_cli_ui.py
-tests/test_cli_version_pins.py
 tests/test_cli_watch_resumed_run.py
 tests/test_cli_workspace.py
 tests/test_collapse_index.py
@@ -114,7 +108,6 @@ tests/test_engine_uid_boundary.py
 tests/test_engine_uid_boundary_docker.py
 tests/test_engine_uid_config_owner_mismatch_docker.py
 tests/test_engine_uid_docker.py
-tests/test_finishing_state_docs.py
 tests/test_flaky_allure_pipeline.py
 tests/test_flaky_infra_marker.py
 tests/test_home_isolation_default.py
@@ -138,7 +131,6 @@ tests/test_hub_live_log_tail_reask.py
 tests/test_hub_log_tail_cache.py
 tests/test_hub_parked_actions.py
 tests/test_hub_parked_panel.py
-tests/test_hub_parked_payload.py
 tests/test_hub_path_prefix.py
 tests/test_hub_prd_dialog.py
 tests/test_hub_real_render_cap_whole_call.py
@@ -153,7 +145,6 @@ tests/test_hub_spend_bars.py
 tests/test_hub_steer_now_interrupt.py
 tests/test_hub_steer_roundtrip.py
 tests/test_hub_steer_textarea_and_rule_rows.py
-tests/test_hub_steering.py
 tests/test_hub_undefer_button_gate.py
 tests/test_hub_undefer_route_missing.py
 tests/test_hub_unpause.py
@@ -204,8 +195,6 @@ tests/test_spec_state_surface.py
 tests/test_spec_stop_states.py
 tests/test_status_docker_absent_task080.py
 tests/test_status_docker_removed_from_path_task026.py
-tests/test_status_image_engine_version_032.py
-tests/test_status_provisioning.py
 tests/test_steer.py
 tests/test_stub_claude.py
 tests/test_stub_codex.py
@@ -216,7 +205,6 @@ tests/test_tail_whole_call_read_bound.py
 tests/test_task_failure_kind_surfaces.py
 tests/test_tasks_record_docker.py
 tests/test_tasks_stale_cli.py
-tests/test_terminal_sibling_reap.py
 tests/test_tests_conftest_resolution.py
 tests/test_tier_budgets.py
 tests/test_writing_a_prd_skill.py

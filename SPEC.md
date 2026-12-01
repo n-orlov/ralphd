@@ -565,7 +565,7 @@ runs after the terminal state is on disk and never changes the outcome.
 for the running `ralphd.run=<run>` containers and prints a `warning:` line with the
 count when there are any; `--json` carries the count as `liveSiblings` (`null` while
 the run is running or docker could not answer, `0` when none remain). Tested by
-`tests/test_terminal_sibling_reap.py`. Grandchild containers without the label stay
+`tests/component/engine/test_terminal_sibling_reap.py`. Grandchild containers without the label stay
 out of scope (#319 item 2).
 
 ### 3.5 Module map

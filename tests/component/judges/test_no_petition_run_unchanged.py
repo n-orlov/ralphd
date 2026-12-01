@@ -25,7 +25,7 @@ import json
 import pytest
 
 from tests.component.engine.test_engine_finishing_state import _events, _ok, _review_ok, _supervisor
-from tests.test_terminal_sibling_reap import FakeDocker, _c
+from tests.component.engine.test_terminal_sibling_reap import FakeDocker, _c
 
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json

@@ -2353,7 +2353,7 @@ def test_timeline_row_and_dialog_show_the_same_cause_for_a_faulted_iteration(tmp
     from ralphd.engine.faults import FAULT_REASON_SIGNATURE, FAULT_REASON_WORK
 
     sys.path.insert(0, str(Path(__file__).parent))
-    from test_cli_iteration_detail import DNS_ERROR, WORK_ERROR, _base_meta
+    from tests.component.engine.test_cli_iteration_detail import DNS_ERROR, WORK_ERROR, _base_meta
 
     registry = tmp_path / "registry"
     run_dir = _write_dead_run(registry, "run-cause-parity", state="failed",
@@ -2428,7 +2428,7 @@ def test_timeline_row_shows_task_id_tier_and_cost(tmp_path, pw):
     from ralphd.cli.ui_server import run_detail
 
     sys.path.insert(0, str(Path(__file__).parent))
-    from test_cli_iteration_detail import _base_meta
+    from tests.component.engine.test_cli_iteration_detail import _base_meta
 
     registry = tmp_path / "registry"
     run_dir = _write_dead_run(registry, "run-task-tier-cost", state="failed",
@@ -2503,7 +2503,7 @@ def test_task_table_shows_summed_time_and_cost_across_two_iterations(tmp_path, p
     from ralphd.cli.ui_server import run_detail
 
     sys.path.insert(0, str(Path(__file__).parent))
-    from test_cli_iteration_detail import _base_meta
+    from tests.component.engine.test_cli_iteration_detail import _base_meta
 
     registry = tmp_path / "registry"
     run_dir = _write_dead_run(registry, "run-task-totals", state="succeeded",
@@ -2599,7 +2599,7 @@ def test_task_dialog_lists_the_iterations_behind_its_total(tmp_path, pw):
     from ralphd.cli.ui_server import run_detail
 
     sys.path.insert(0, str(Path(__file__).parent))
-    from test_cli_iteration_detail import _base_meta
+    from tests.component.engine.test_cli_iteration_detail import _base_meta
 
     registry = tmp_path / "registry"
     run_dir = _write_dead_run(registry, "run-task-breakdown", state="succeeded",
@@ -2691,7 +2691,7 @@ def test_pre_dispatch_record_run_dir_still_renders(tmp_path, pw):
     from ralphd.cli.ui_server import run_detail
 
     sys.path.insert(0, str(Path(__file__).parent))
-    from test_cli_iteration_detail import _base_meta
+    from tests.component.engine.test_cli_iteration_detail import _base_meta
 
     registry = tmp_path / "registry"
     run_dir = _write_dead_run(registry, "run-pre-dispatch-record",

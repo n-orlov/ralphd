@@ -368,7 +368,7 @@ def test_cli_cost_and_status_agree_on_the_headline(tmp_path):
 
 
 def test_cli_cost_is_documented(tmp_path):
-    doc = (Path(__file__).resolve().parents[1] / "docs" / "cli.md").read_text()
+    doc = (Path(__file__).resolve().parents[3] / "docs" / "cli.md").read_text()
     assert "ralphctl cost" in doc
     assert COST_BREAKDOWN_LEGEND.split(":", 1)[1].strip()[:30] in doc \
         or "legend" in doc

@@ -49,8 +49,8 @@ from ralphd.engine.state import (
     steering_entries,
 )
 
-sys.path.insert(0, str(Path(__file__).parent))
-from test_cli_ui import (
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+from tests.test_cli_ui import (
     StubEngineApi,
     UiServer,
     _write_dead_run,
@@ -440,7 +440,7 @@ def test_a_forged_tslocal_from_a_live_answer_is_recomputed(tmp_path, ui):
 def test_app_js_renders_the_server_side_arrival_string(tmp_path):
     """The panel must not grow a second timestamp vocabulary in JS: it renders
     `tsLocal` and never parses the raw `ts` itself."""
-    app_js = (Path(__file__).parents[1] / "src" / "ralphd" / "cli" / "web"
+    app_js = (Path(__file__).parents[3] / "src" / "ralphd" / "cli" / "web"
               / "app.js").read_text()
     assert "e.tsLocal" in app_js
     steering_part = app_js[app_js.index("function renderSteering"):]

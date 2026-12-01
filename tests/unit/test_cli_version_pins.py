@@ -19,7 +19,7 @@ from ralphd.cli.versions import compare_versions
 from ralphd.engine import config
 from ralphd.harness import claude_code, codex
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 
 
 def sdk_pin_problem(dockerfile: str, pyproject: str) -> str | None:

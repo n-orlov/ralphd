@@ -19,8 +19,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from test_cli_docker import Ctl
-from test_cli_ui import _write_dead_run
+from tests.test_cli_docker import Ctl
+from tests.test_cli_ui import _write_dead_run
 
 from ralphd.cli.ui_server import run_detail
 from ralphd.engine.config import JobConfig, MODEL_HATS
