@@ -647,6 +647,11 @@ out of scope (#319 item 2).
 | `src/ralphd/testing/mockagent/frontends/pi.py` | The `pi -p --mode json` NDJSON front-end. |
 | `src/ralphd/testing/mockagent/frontends/claude.py` | The Claude Code stream-json front-end. |
 | `src/ralphd/testing/mockagent/frontends/codex.py` | The `codex exec --json` NDJSON front-end. |
+| `src/ralphd/testing/mockagent/frontends/legacy.py` | The `legacy` front-end: serves a scenario carrying `legacy: {frontend, env}` with the scripted behaviour of the former stub programs, with the `STUB_*` variables dropped and the scenario's `env` put back. |
+| `src/ralphd/testing/mockagent/legacy/__init__.py` | The package marker of the former stub programs' scripted behaviours. |
+| `src/ralphd/testing/mockagent/legacy/pi.py` | The scripted behaviour of the former `tests/stub-pi/pi`, run by the `legacy` front-end. |
+| `src/ralphd/testing/mockagent/legacy/claude.py` | The scripted behaviour of the former `tests/stub-claude/claude`, run by the `legacy` front-end. |
+| `src/ralphd/testing/mockagent/legacy/codex.py` | The scripted behaviour of the former `tests/stub-codex/codex`, run by the `legacy` front-end. |
 | `src/ralphd/testing/mockmodel/__init__.py` | The scripted model endpoint's package marker. |
 | `src/ralphd/testing/mockmodel/__main__.py` | `python -m ralphd.testing.mockmodel serve`: binds loopback, prints its address, queues `--fault`s; also `list` and `path`. |
 | `src/ralphd/testing/mockmodel/server.py` | The HTTP server: the OpenAI responses, Anthropic messages and Bedrock runtime routes, the fault queue (429, 5xx, truncated, slow) and the request log. |

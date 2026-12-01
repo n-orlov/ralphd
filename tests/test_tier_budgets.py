@@ -1166,8 +1166,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only -m fast` -> modules 602 (the tests stay under their ceiling).
     # Task 006: +2 modules (tests/component/engine/test_stub_shims.py and
     # tests/component/docs/test_stub_env_ratchet.py), measured the same way -> modules 604.
-    "fast": {"tests": 9844, "modules": 604},
-    "smoke": {"tests": 8063, "modules": 474},
+    # Task 006 retry: +1 module (tests/component/engine/test_docker_image_share.py), red at
+    # aad28d7a9 (the commit added the module and not its room), measured `.venv/bin/python -m
+    # pytest -q --collect-only -m fast` -> modules 605 and `-m smoke` -> modules 475.
+    "fast": {"tests": 9844, "modules": 605},
+    "smoke": {"tests": 8063, "modules": 475},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1207,7 +1210,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # ::1 included), measured the same way -> 148/13.
     # Task 006: +22 tests / +2 modules (test_stub_shims.py: 10 nodes, test_stub_env_ratchet.py:
     # 12 nodes), measured `.venv/bin/python -m pytest -q -m component --collect-only` -> 170/15.
-    "component": {"tests": 170, "modules": 15},
+    # Task 006 retry: +6 tests / +1 module (test_docker_image_share.py), red at aad28d7a9:
+    # the commit raised no ceiling, measured `.venv/bin/python -m pytest -q -m component
+    # --collect-only` -> 176/16.
+    "component": {"tests": 176, "modules": 16},
     "e2e": {"tests": 0, "modules": 0},
 }
 
