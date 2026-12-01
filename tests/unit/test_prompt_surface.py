@@ -27,7 +27,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-pfr_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts"
+pfr_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts"
 WORKER = pfr_PROMPTS_DIR / "worker.md"
 
 
@@ -122,7 +122,7 @@ def test_resolving_one_task_does_not_touch_another_task_status():
 import re
 from pathlib import Path
 
-pnjw_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts"
+pnjw_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts"
 
 WRITE_VERB_RE = re.compile(
     r"\b(write|edit|save|modify|update|overwrite|rewrite|touch)\b"
@@ -246,7 +246,7 @@ import re
 import shutil
 from pathlib import Path
 
-rps026_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts"
+rps026_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts"
 
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
 
@@ -480,7 +480,7 @@ def test_re_placement_picks_up_a_changed_source_each_time(
 import re
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 LOOP_PY = REPO_ROOT / "src" / "ralphd" / "engine" / "loop.py"
 CONTRACT_ENFORCEMENT_PY = (
     REPO_ROOT / "src" / "ralphd" / "engine" / "contract_enforcement.py")

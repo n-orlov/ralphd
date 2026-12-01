@@ -3621,7 +3621,7 @@ gate's park are not on this path: `_notify_input_event` sends each one ONE
 best-effort notification (`max_attempts=1`, the park's own text, no digest, no
 backoff, no retry, never `notification.escalation_undelivered`).
 Tests: `tests/component/engine/test_commit_scan_escalation_digest.py`,
-`tests/test_escalation_delivery.py`, `tests/test_pause_ruling_release_
+`tests/component/engine/test_escalation_delivery.py`, `tests/test_pause_ruling_release_
 sequence.py`. SPEC.md §4.6.
 
 ## 5. Configuration & injection
@@ -4911,14 +4911,14 @@ suite never mistakes one for behavioral coverage of the thing it describes.
   `review.md`, `verdict_gate.md` and `task-verify.md` must check the spec
   against live behaviour and never treat other prose as evidence or as a
   rejection ground; `worker.md` and `steer.md` must keep run evidence out of
-  commits. Pinned by `tests/test_prompt_no_paperwork_rules.py` (and, for
+  commits. Pinned by `tests/unit/test_prompt_no_paperwork_rules.py` (and, for
   verify's substance rubric, `tests/component/judges/test_verify.py`), asserting phrases in
   each prompt's raw text; no agent is run.
 - **Revision-history-free prompts** — no prompt file under
   `src/ralphd/prompts/` may contain phrasing that only makes sense relative
   to an earlier revision of itself (`previously`, `no longer`, `used to
   be`, …), since a fresh-context agent has no notion of "before" the
-  current text. Pinned by `tests/test_prompt_lint.py`'s banned-pattern scan
+  current text. Pinned by `tests/unit/test_prompt_lint.py`'s banned-pattern scan
   over every prompt file; it does not run any prompt through an agent, so
   it cannot detect a prompt that is confusing for reasons other than these
   named phrases.

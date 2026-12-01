@@ -32,7 +32,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-PROMPTS_DIR = Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts"
+PROMPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts"
 
 # the literal heading the planner writes and the worker preserves; both prompts
 # must agree on it byte-for-byte or the worker cannot recognize the block

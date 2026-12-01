@@ -29,7 +29,7 @@ from ralphd.engine.state import (
     artifact_raw,
 )
 
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from test_cli_ui import UiServer, _get_raw, ui  # noqa: E402
 
 __all__ = ["UiServer", "ui"]

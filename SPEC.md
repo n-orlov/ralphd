@@ -2622,7 +2622,7 @@ best-effort notification attempt (`_notify_input_event`, `max_attempts=1`), neve
 retried and never followed by `notification.escalation_undelivered`.
 An incurable finding is persisted like every other ladder park, never held in
 memory only; its delivery is still retried and still recorded undelivered the
-same way. `tests/test_escalation_delivery.py` covers the retry, the bounded
+same way. `tests/component/engine/test_escalation_delivery.py` covers the retry, the bounded
 attempts and backoff, the undelivered event, that the hold takes effect
 regardless, and the incurable park.
 
@@ -3224,7 +3224,7 @@ for a stop of its own. `ralphd-engine` applies it once at startup
 before its first status write of the episode, and the write keeps the
 migrated `awaiting_input` or `exhausted` state. Committed fixture run
 directories under `tests/fixtures/compat_035/` and
-`tests/test_compat_035_run_dirs.py` pin each case.
+`tests/component/engine/test_compat_035_run_dirs.py` pin each case.
 
 | a 0.35 `status.json` carrying | loads on 0.36 as |
 |---|---|
@@ -8527,7 +8527,7 @@ checked against `X-Ralphd-Control-Token`, a header distinct from `--api-token`'s
 `Authorization: Bearer`. `PiRunner` strips `RALPHD_CONTROL_TOKEN` (and
 `RALPHD_PORT`/`RALPHD_API_TOKEN`/`RALPHD_BIND`) from a spawned iteration's own
 environment (task 003), so an iteration's own HTTP client can never present
-it — asserted per mutating route in `tests/test_control_plane_auth.py`. See
+it — asserted per mutating route in `tests/component/engine/test_control_plane_auth.py`. See
 `docs/api.md`'s "container boundary" section for the full route inventory and
 the fact-5 measurement this closes. This is not a sandbox claim (fact 17): a
 container with its own docker socket mounted can still reach the control plane
@@ -8815,17 +8815,17 @@ expensive to rediscover.
 | The auto-resume default lives in exactly one literal: `AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`. Every reader — the flag layering, the registry-config default, the pre-existing-run fallback, `doctor --fix` — goes through it, and the tests are parameterised over its value rather than spelling the boolean out, so flipping it is a one-line change that does not rewrite the suite. v0.7 flipped it (§8.8) and that is exactly what it cost: the one literal, the two tests that are *about* the default, and the fixtures that meant "an opted-out run" and now say `--no-auto-resume`. | `tests/test_cli_auto_resume.py` (imports the constant and greps the source line) |
 | There is exactly one log-merge implementation. Only `src/ralphd/log_merge.py` may synthesise a `ralphd.iteration` boundary out of a `meta.json`, and only a named allowlist of modules may read `output.jsonl` at all (`log_merge.py`, `engine/api.py`'s single-iteration raw route, `engine/loop.py` which writes it, `engine/redact.py`). | `tests/test_log_merge.py::test_no_duplicate_merge_implementation`, plus `::test_api_and_on_disk_merge_are_identical` asserting the live and on-disk paths agree byte-for-byte |
 | The documented sibling-cleanup command leaves the job container alive. The two-filter form is run for real against a real daemon and the job container must survive; the forbidden one-filter form is *also* run, and must really delete it, so the test fails if the danger it guards ever stops being real. | `tests/test_sibling_cleanup_job_safe.py` (`-m docker`): `::test_documented_cleanup_removes_siblings_and_spares_the_job`, `::test_the_forbidden_form_really_does_delete_the_job_container`, `::test_ralphctl_stop_and_rm_still_reap_everything` |
-| No copy of the docs, prompts or example skills teaches the run-label-only form, and every rendered prompt carries the safe one. | `tests/test_docs_consistency.py::test_docs_and_examples_teach_the_sibling_only_cleanup_filter`, `::test_no_run_label_only_cleanup_command_in_docs_or_examples`, `::test_rendered_prompt_has_no_run_label_only_cleanup_command`, `::test_example_skill_run_sh_labels_siblings_with_the_role_label`; `tests/test_sibling_cleanup_guidance.py` for the per-prompt and self-id cases |
+| No copy of the docs, prompts or example skills teaches the run-label-only form, and every rendered prompt carries the safe one. | `tests/test_docs_consistency.py::test_docs_and_examples_teach_the_sibling_only_cleanup_filter`, `::test_no_run_label_only_cleanup_command_in_docs_or_examples`, `::test_rendered_prompt_has_no_run_label_only_cleanup_command`, `::test_example_skill_run_sh_labels_siblings_with_the_role_label`; `tests/component/engine/test_sibling_cleanup_guidance.py` for the per-prompt and self-id cases |
 | The infra signature table holds family by family, with negative cases. Each family — DNS, TCP connect/teardown, half-closed stream, TLS, the SDK's opaque `Connection error.`, gateway 5xx, back-pressure, Bedrock/capacity — is asserted, and so is the converse: ordinary agent failure text is **not** infra. Named regression cases pin the exact strings observed in real incidents. | `tests/unit/test_fault_classifier.py` (`::test_infra_signature_family_classifies_infra` and `::test_ordinary_agent_failure_text_is_not_infra`, both parameterised, plus the `::test_regression_*` cases) |
 | An operator-initiated termination is never an infra fault, and never enters the retry loop, whatever the text says. | `tests/component/engine/test_operator_abort_carve_out.py` (`::test_operator_abort_beats_every_infra_signal`, `::test_operator_abort_never_triggers_the_infra_retry_loop`, `::test_stale_interrupt_with_nothing_running_does_not_shield`) |
 | A secret value never reaches `output.jsonl`, `events.jsonl`, `GET /logs` (tail or follow), the host-side on-disk merge, or the hub's dead-run fallback — while a non-secret sentinel passes through untouched, so redaction is not overzealous. | `tests/component/engine/test_secret_redaction.py::test_secrets_redacted_from_output_events_and_logs` |
-| Credential *values* never appear in a prompt, an event, stdout or an API response; only names do — including through full CRUD with read-back. | `tests/component/engine/test_creds_prompt.py`, `tests/test_creds_placement.py`, `tests/component/engine/test_creds_api.py`, `tests/component/engine/test_creds_guidance.py::test_source_files_have_no_stray_secret_and_pattern_present` |
+| Credential *values* never appear in a prompt, an event, stdout or an API response; only names do — including through full CRUD with read-back. | `tests/component/engine/test_creds_prompt.py`, `tests/component/engine/test_creds_placement.py`, `tests/component/engine/test_creds_api.py`, `tests/component/engine/test_creds_guidance.py::test_source_files_have_no_stray_secret_and_pattern_present` |
 | A reflect phase that produces no report is recorded as a failure, not silence — including the clean-exit-wrote-nothing case. | `tests/component/engine/test_reflection.py::test_reflect_that_writes_no_report_is_recorded_as_a_failure`, `::test_reflect_agent_error_is_recorded_as_a_failure`; `tests/test_cli_status_reflect.py` for the operator surface |
 | Reflection never rewrites how the job ended, and gets its own capped budget rather than the job's. | `tests/component/engine/test_reflect_infra_retry.py::test_reflect_gets_a_capped_outage_budget_every_other_phase_does_not`, `::test_operator_abort_keeps_its_veto_over_reflect`, `tests/component/engine/test_reflection.py::test_reflect_runs_after_terminal_state_leaves_run_state_untouched` |
 | The completion hook cannot change the outcome. | `tests/component/engine/test_on_complete_cmd.py::test_hook_nonzero_exit_logged_but_state_verdict_and_exit_code_unaffected` |
 | Every `ralphctl` verb the tutorial uses really exists in `--help`, and the tutorial's steps stay in the order an operator would follow them. | `tests/test_docs_consistency.py::test_every_ralphctl_command_in_tutorial_exists_in_help`, `::test_tutorial_exists_and_covers_required_steps_in_order` |
 | Every flag, subcommand invocation, route and response field the reference docs document really exists in the code — a documented-but-nonexistent `--flag`, `ralphctl <verb> <action>`, route or JSON field fails the suite. | `tests/test_docs_consistency.py::test_every_flag_documented_in_cli_md_exists_in_the_parser`, `::test_every_option_table_row_names_a_flag_of_its_own_command`, `::test_every_documented_subcommand_invocation_exists`, `::test_every_route_documented_in_api_md_is_served`, `::test_every_field_documented_in_api_md_exists_in_the_code`, plus `::test_a_fake_cli_flag_in_the_docs_is_reported` / `::test_a_fake_api_route_or_field_in_the_docs_is_reported` keeping the demonstration |
-| No prompt file narrates its own revision history. | `tests/test_prompt_lint.py::test_no_revision_history_phrases_in_prompts` |
+| No prompt file narrates its own revision history. | `tests/unit/test_prompt_lint.py::test_no_revision_history_phrases_in_prompts` |
 | The hub ships with no build step: the static bundle contains no npm/node build artifacts. | `tests/test_cli_ui.py::test_static_bundle_js_has_no_npm_or_node_build_artifacts` |
 | The shipped default retry schedule really rides out a 30-minute outage. | `tests/component/engine/test_v05_definition_of_done.py::test_defaults_can_ride_out_a_thirty_minute_outage` |
 

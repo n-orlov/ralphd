@@ -97,7 +97,10 @@ verify, verdict-gate and plan-review prompts with `petitions.py` and `findings.p
 harness package `testing/l2/` to `distributed`. The guard
 (`tests/component/docs/test_area_table.py`) fails on a value that is not one of the nine
 areas, on an area no key names, on a key that names no path, and on a source file of the
-package the table does not resolve. A module that spans areas lives where most of what it
+package the table does not resolve. A module is placed by the source it drives, never by
+its name: a module that checks the hat prompts drives `src/ralphd/prompts/` and is an
+`engine` test, and a run-directory compatibility module drives the engine's state loader
+and is one too. A module that spans areas lives where most of what it
 drives lives, and a module that starts a process, opens a socket, sleeps or reads the wall
 clock is a component test even when it drives a pure function.
 

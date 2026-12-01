@@ -41,7 +41,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 PROMPTS_DIR = REPO / "src" / "ralphd" / "prompts"
 
 FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)

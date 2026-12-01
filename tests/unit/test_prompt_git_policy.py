@@ -21,7 +21,7 @@ import re
 from pathlib import Path
 
 WORKER_MD = (
-    Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts" / "worker.md"
+    Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts" / "worker.md"
 )
 
 

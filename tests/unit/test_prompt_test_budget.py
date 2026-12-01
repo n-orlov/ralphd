@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-PROMPTS_DIR = Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts"
+PROMPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts"
 
 # prompts whose agent runs tests inside an iteration's wall-clock cap
 SHELL_PROMPTS = ["worker", "task-verify"]

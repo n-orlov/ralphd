@@ -42,7 +42,7 @@ Two independent gates, and only the second is the boundary:
   `CONTROL_PLANE_ENV_VARS` strips — same mechanism as `RALPHD_PORT` and
   `RALPHD_API_TOKEN`, task 003), so an iteration's own HTTP client can never
   present it — asserted per route in
-  `tests/test_control_plane_auth.py`.
+  `tests/component/engine/test_control_plane_auth.py`.
 
 **Mutating routes** (require `control_token` when one is configured, i.e.
 unconditionally for any run started or resumed by `ralphctl` after task

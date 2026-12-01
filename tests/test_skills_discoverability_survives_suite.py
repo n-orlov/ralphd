@@ -89,7 +89,7 @@ SAFE_SUITE_SUBSET = [
 # process's own `HOME` pointed at `ambient_home` (below) no longer lets
 # their child engine's startup touch `ambient_home` at all.
 PREVIOUSLY_AMBIENT_SUBSET = [
-    "tests/test_iteration_env_strip.py",
+    "tests/component/engine/test_iteration_env_strip.py",
     "tests/component/engine/test_stagnation_signature.py",
 ]
 

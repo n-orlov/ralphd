@@ -37,7 +37,7 @@ from tests.conftest import ScriptedRunner, attach_runner
 
 __all__ = ["ctl", "unix_sock"]
 
-FIXTURES = Path(__file__).parent / "fixtures" / "compat_038"
+FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "compat_038"
 NOW = 1_795_000_000.0          # before the fixtures' expiry
 CASES = ("mid_worker", "awaiting_input", "exhausted_iterations")
 

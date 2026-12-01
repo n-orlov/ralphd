@@ -36,7 +36,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
 from tests.conftest import ScriptedRunner, attach_runner
 
-FIXTURES = Path(__file__).parent / "fixtures" / "compat_037"
+FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "compat_037"
 NOW = 1_795_000_000.0          # 2026-11-18 .. before the fixtures' expiry
 
 

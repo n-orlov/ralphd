@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-PROMPTS_DIR = Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts"
+PROMPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts"
 
 # Each pattern targets a phrase that only makes sense when comparing the
 # current prompt text to some prior revision of itself. Kept as regexes so

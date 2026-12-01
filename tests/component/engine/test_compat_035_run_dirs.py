@@ -29,7 +29,7 @@ from ralphd.engine import state
 from ralphd.engine.state import RunDir, utc_from_epoch
 from tests.conftest import make_supervisor
 
-FIXTURES = Path(__file__).parent / "fixtures" / "compat_035"
+FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "compat_035"
 NOW = 1_790_000_000.0
 TIMEOUT_MIN = 45
 

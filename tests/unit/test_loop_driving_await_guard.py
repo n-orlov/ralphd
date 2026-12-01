@@ -154,7 +154,7 @@ LOOP_DRIVING_AWAIT_ALLOWLIST: list[dict[str, object]] = [
     {"path": "component/engine/test_router_engine.py", "count": 2, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_run_record.py", "count": 4, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_stagnation_excludes_nonwork_faults.py", "count": 1, "reason": _GRANDFATHER_REASON},
-    {"path": "test_standing_rules_pin.py", "count": 1, "reason": _GRANDFATHER_REASON},
+    {"path": "component/engine/test_standing_rules_pin.py", "count": 1, "reason": _GRANDFATHER_REASON},
     {"path": "test_steer.py", "count": 1, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_transitions.py", "count": 10, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_unconsumed_steering_live.py", "count": 1, "reason": _GRANDFATHER_REASON},

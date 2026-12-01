@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-PROMPTS_DIR = Path(__file__).resolve().parents[1] / "src" / "ralphd" / "prompts"
+PROMPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "prompts"
 
 # the step that writes the task plan; the fact-check must come before it.
 # Task 120 (#60 pillar 3) retooled step 3 to draft a file-borne
