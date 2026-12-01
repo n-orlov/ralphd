@@ -13,8 +13,9 @@ from __future__ import annotations
 import os
 import select
 import socket
-import time
 import urllib.request
+
+from tests.event_wait import wait_for_event
 
 
 def test_two_engines_and_a_hub_on_port_zero_read_back_three_distinct_ports(
@@ -41,18 +42,24 @@ def _read_until(proc, needle: str, timeout: float) -> str:
     """Read the engine's merged output until `needle` appears (or it exits)."""
     fd = proc.stdout.fileno()
     seen = b""
-    deadline = time.monotonic() + timeout
-    while needle.encode() not in seen.lower():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            break
-        ready, _, _ = select.select([fd], [], [], left)
+
+    def check():
+        nonlocal seen
+        if needle.encode() in seen.lower():
+            return True
+        ready, _, _ = select.select([fd], [], [], 0)
         if not ready:
-            break
+            return None
         chunk = os.read(fd, 65536)
         if not chunk:
-            break
+            return False
         seen += chunk
+        return True if needle.encode() in seen.lower() else None
+
+    try:
+        wait_for_event(check, what=f"engine output {needle!r}", bound=timeout)
+    except TimeoutError:
+        pass
     return seen.decode(errors="replace")
 
 

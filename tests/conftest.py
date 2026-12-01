@@ -26,6 +26,10 @@ import pytest
 
 from tests import tier_layers as _tier_layers
 
+# The unit boundary (PRD A.3): the plugin's `pytest_runtest_call` wrapper, registered by being a hook
+# of this conftest. It guards only the bodies of tests under tests/unit/.
+from tests.unit_boundary import pytest_runtest_call  # noqa: E402,F401
+
 REPO = Path(__file__).parent.parent
 STUB_PI = REPO / "tests" / "stub-pi"
 

@@ -22,9 +22,9 @@ import signal
 import subprocess
 import sys
 import textwrap
-import time
 
 from tests.conftest import sigint_default_for_children
+from tests.event_wait import settle
 
 DRIVER = textwrap.dedent(
     """
@@ -106,7 +106,7 @@ def test_cancel_before_setsid_spares_the_callers_group_and_kills_the_child(
     sentinel_pid = None
     try:
         out, _ = proc.communicate(timeout=30)
-        time.sleep(0.2)
+        settle(0.2)
         sentinel_pid = int((work / "sentinel.pid").read_text())
         group_survived = _alive(sentinel_pid)
     finally:

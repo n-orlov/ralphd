@@ -66,3 +66,13 @@ def wait_for_event(
         if remaining <= 0:
             raise TimeoutError(f"{what} (waited {limit:g}s)")
         sleep(min(interval, remaining))
+
+
+def settle(seconds: float, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Pause for `seconds` of real time, for a test that must see something NOT happen.
+
+    An absence has no event to wait on, so the pause is the proof's own grace window. It
+    lives here, with the other real-clock reads, so a test module below e2e carries none
+    (the fake-clock ratchet) and the unit boundary has one clock adapter to allow.
+    """
+    sleep(seconds)

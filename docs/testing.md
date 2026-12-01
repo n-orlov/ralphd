@@ -147,6 +147,90 @@ listed, and swapping a new module in for a moved one fails the same way at an
 unchanged length. The guard is shown on planted temp trees: a stray module, and a
 new module swapped into the allowlist for a moved one, both of which it names.
 
+### The unit boundary
+
+A module goes to `tests/unit/` only if its tests stay inside their own process and their own
+temp dir. `tests/unit_boundary.py` enforces that while the body of each `tests/unit/` test
+runs (the `call` phase, in the test's own thread; `tests/conftest.py` registers its
+`pytest_runtest_call` wrapper). Five breaches fail the test, each with a message that names
+it (`unit boundary breach (<kind>): ...`):
+
+| kind | what trips it |
+|---|---|
+| `subprocess` | `subprocess.Popen` (so `run`, `check_output`, asyncio subprocesses), `os.system`, `os.posix_spawn`, `os.fork` |
+| `socket` | a `socket.socket` that is not the wrapper of an existing descriptor (`socket.socketpair()` and asyncio's self-pipe stay legal) |
+| `sleep` | `time.sleep`, however the name was imported |
+| `wall clock` | `time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`, `date.today` |
+| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link` on a path outside the session's pytest temp dir |
+
+The guarded call raises `UnitBoundaryBreach` at the call site; a test that swallows it still
+fails when the body ends. `tempfile` is pointed at the pytest temp dir for the body, so
+`tempfile.TemporaryDirectory()` stays legal. Sleeps and clock reads are caught by a per-thread
+profile hook on the C call, which sees a name imported before the test began. Only a call made
+from Python source outside the standard library and installed packages counts, so asyncio's
+monotonic clock and a logging record's timestamp are not the test's. The **clock adapter**,
+`tests/event_wait.py` (`CLOCK_ADAPTER_MODULES` in the plugin), may sleep and read the real
+clock on purpose, and a call made from it is allowed: that is where `wait_for_event` and
+`settle` (a bounded pause for a test that must see something *not* happen) keep the real
+clock. A test that needs a real process, socket or clock belongs in
+`tests/component/<area>/`. `tests/component/docs/test_unit_boundary.py` proves each
+breach kind with one `pytester` node that plants the breach in a temp module under
+`tests/unit/`, and proves that the adapter, library clock reads, in-process sockets and writes
+under the temp dir pass.
+
+### `covers`: which test owns a SPEC clause
+
+`@covers("SPEC §4.2")` (`tests/covers.py`, also `pytest.mark.covers(...)`, `pytestmark`
+and parametrize `marks=`) says the test owns that clause. It is registered and usable at
+every layer. A clause is `SPEC §<number>`, the number of a numbered heading of `SPEC.md`
+outside a code fence, or a PRD requirement id that SPEC absorbed (not checked against SPEC).
+`reference=True` marks a test that only exercises a clause another layer owns, and a
+reference is never an owner.
+
+`tests/covers_ratchet.py` and `tests/component/docs/test_covers_guard.py` read the
+`covers` calls from each test module's syntax tree and fail on:
+
+* a SPEC clause no test owns that `tests/data/ratchets/covers-baseline.txt` does not list;
+* a clause owned at two different layers (two owners in one layer are fine, and a module
+  not yet moved counts at the layer its rename-map entry gives it, else as `flat`);
+* a `SPEC §` clause that no heading carries (a typo, or a removed section);
+* a baseline entry that a test owns now, that SPEC no longer has, or that was not unowned at
+  the launch tree.
+
+The baseline is the shrink-only list of clauses nothing owns yet: the frozen seed
+`covers-launch.txt` (digest pinned) holds the clauses unowned at the launch tree, and the
+baseline starts equal to it. So a SPEC clause added later is refused until a test owns it, and
+owning an old one means deleting its baseline line in the same change. Draining the baseline is
+later work. The guard is shown on planted trees: a new unowned clause, a clause owned at two
+layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
+
+### The fake-clock and nested-pytest ratchets
+
+Below e2e, a test should neither wait on the real clock nor start a second collection.
+`tests/below_e2e_ratchets.py` scans the test modules under `tests/unit/` and
+`tests/component/` and the flat modules of the layout allowlist (the e2e-bound ones that hold a
+`docker` or `browser` reference node included, until they move to `tests/e2e/`, which is
+outside the scan) on the syntax tree, with imports resolved:
+
+* **fake clock**: `time.sleep`, `asyncio.sleep` with a non-zero numeric literal, and a use of
+  `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along;
+* **nested pytest**: `pytest.main`, `pytester.runpytest_subprocess`, a subprocess call whose
+  arguments name `pytest`, and a `"-m", "pytest"` command line. `pytester`'s in-process run is
+  not nested pytest in this sense.
+
+Each ratchet has a shrink-only allowlist of modules, `tests/data/ratchets/fake-clock-allowlist.txt`
+and `tests/data/ratchets/nested-pytest-allowlist.txt`, seeded from the same scan at the launch
+tree (the frozen `*-launch.txt`, digests pinned). The guards,
+`tests/component/docs/test_below_e2e_ratchets.py`, fail on an offending module that is not listed
+(a new module with the offence, in any layer or flat), on a stale entry whose module left the scan
+(moved to `tests/e2e/`, or deleted) or no longer offends, and on an entry that was not a launch
+module. Entries are keyed by module path and read through the rename map: a `git mv` of a listed
+offender into `tests/component/<area>/` passes once the map carries it there, and a new module with
+the same offence still fails. A move to `tests/e2e/` deletes the entries in the same commit, and a
+move never adds one. Draining the lists, onto a fake clock and out of nested collection, is later
+work. Real-clock reads that a test needs on purpose go through the clock adapter
+(`tests/event_wait.py`), which is not a test module and so is not scanned.
+
 ## The `flaky_infra` marker: one rerun, for named nodes only
 
 `flaky_infra` marks a node whose only known failure is the host it runs on (a
