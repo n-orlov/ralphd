@@ -419,3 +419,86 @@ def test_a_per_approach_provider_cap_with_no_spend_key_rebuilds_its_approach(
     else:
         entries = cost_view(ctl.registry, "legacy")["spendCaps"]
     assert _cap_rows(entries, "provider") == [(1, pytest.approx(0.6), 1.0)]
+
+
+# -- a stale but present snapshot is not an absent one -------------------------
+# The persisted `spend` document is read as it stands. A document that is absent
+# shows $0.00; one that is present but written before the latest record's
+# counter update shows its persisted counters, never replayed from the records
+# and never dropped. A counter the document lacks is zero.
+
+def _two_records_stale_snapshot(ctl, caps, spend, *, state="stopped", **status):
+    """`caps` configured; iteration 1 ($0.25) is in the persisted `spend`,
+    iteration 2 ($0.60, approach 1) was recorded before its counter update."""
+    args = [a for cap in caps for a in ("--spend-cap", cap)]
+    _start(ctl, "legacy", *args)
+    root = next(ctl.tmp.glob("**/runs/legacy"))
+    (root / "status.json").write_text(json.dumps(
+        {"state": state, "phase": "worker", "approach": 1, "spend": spend,
+         **status}))
+    for number, cost in ((1, 0.25), (2, 0.6)):
+        record = root / "iterations" / f"{number:04d}" / "meta.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({
+            "number": number, "phase": "worker", "approach": 1,
+            "model": f"{AIGW}/gpt-5", "endedAt": "2026-01-01T00:00:00Z",
+            "usage": {"costUSD": cost}}))
+    return root
+
+
+STALE = {"overall": {"worker": 0.25, "total": 0.25},
+         "byApproach": {"1": {"worker": 0.25, "total": 0.25}}}
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("cap", ["worker=3", "total=3"])
+def test_a_stale_snapshot_shows_its_persisted_counters_not_the_later_record(
+        ctl, cap, surface):
+    _two_records_stale_snapshot(ctl, [cap], STALE)
+    assert list(_surface_cells(ctl, surface).values()) == [0.25]
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_a_counter_the_stale_snapshot_lacks_reads_as_zero(ctl, surface):
+    # `review` has a cap but no counter in the snapshot: zero, not replayed
+    _two_records_stale_snapshot(ctl, ["worker=3", "review=3"], STALE)
+    assert _surface_cells(ctl, surface) == {
+        ("hat", "worker"): 0.25, ("hat", "review"): 0.0}
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_a_snapshot_with_no_total_counter_reads_total_as_zero(ctl, surface):
+    _two_records_stale_snapshot(ctl, ["total=3"], {"overall": {"worker": 0.25}})
+    assert list(_surface_cells(ctl, surface).values()) == [0.0]
+
+
+@pytest.mark.parametrize("surface", ["cost", "hub"])
+def test_a_stale_snapshot_shows_its_persisted_approach_counter(ctl, surface):
+    root = _two_records_stale_snapshot(ctl, ["worker=3"], STALE)
+    assert ctl.run("budget", "legacy", "--spend-approach",
+                   "worker=1").returncode == 0
+    if surface == "cost":
+        entries = json.loads(ctl.run("--json", "cost", "legacy").stdout)["spendCaps"]
+    else:
+        entries = cost_view(ctl.registry, "legacy")["spendCaps"]
+    assert _cap_rows(entries, "hat") == [(1, 0.25, 1.0)]
+    assert json.loads((root / "status.json").read_text())["spend"] == STALE
+
+
+def test_resume_reads_a_stale_snapshot_as_it_stands(ctl):
+    # persisted $0.25 is under the $0.5 cap although the records say $0.85
+    _two_records_stale_snapshot(ctl, ["worker=0.5"], STALE, state="exhausted",
+                                exhaustedBudget="spend:worker")
+    starts = len(_docker_runs(ctl))
+    result = ctl.run("resume", "legacy")
+    assert (result.returncode, len(_docker_runs(ctl)) - starts) == (0, 1), result.stderr
+
+
+def test_resume_refuses_a_stale_snapshot_that_already_spent_the_cap(ctl):
+    # the other side: the persisted counter itself is at the cap
+    _two_records_stale_snapshot(ctl, ["worker=0.25"], STALE, state="exhausted",
+                                exhaustedBudget="spend:worker")
+    starts = len(_docker_runs(ctl))
+    result = ctl.run("resume", "legacy")
+    assert (result.returncode, len(_docker_runs(ctl)) - starts) == (2, 0), result.stderr
+    assert "$0.25 spent of $0.25" in result.stderr

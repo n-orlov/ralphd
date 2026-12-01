@@ -5734,8 +5734,10 @@ cost, as before.
 
 The read-only readers of a stopped run's dir (`resume`'s preflight, `status`, `cost`, the
 hub) rebuild only when the run configures a provider cap (`spend_caps.has_provider_caps`).
-Without one they read `status.json`'s persisted `spend` as 0.39 does, an absent key being
-no counters, so a record whose counter update never landed shows $0.00 on every surface.
+Without one they read `status.json`'s persisted `spend` as 0.39 does and never replay the
+records: a counter the document lacks reads as zero, so an absent `spend` key shows $0.00
+on every surface, while a present but stale document (its latest record's counter update
+never landed) shows its persisted counters on every surface.
 
 `cost_status()` in `src/ralphd/engine/state.py` collapses a usage dict to
 `None` (fully priced, or nothing billed), `"derived"`, `"partial"` or

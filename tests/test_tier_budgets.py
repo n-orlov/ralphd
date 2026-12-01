@@ -1160,8 +1160,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # v0.40 task cure-01-02-2: +15 tests, no new module (tests/test_spend_
     # provider_legacy_readers.py: a hat-only run's offline readers keep 0.39's
     # persisted counters; a provider cap still rebuilds), in both tiers -> +15 each.
-    "fast": {"tests": 9828, "modules": 601},
-    "smoke": {"tests": 8047, "modules": 474},
+    "fast": {"tests": 9844, "modules": 601},
+    "smoke": {"tests": 8063, "modules": 474},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

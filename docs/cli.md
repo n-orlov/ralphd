@@ -3778,8 +3778,11 @@ provider cap's row for every approach those counters cover, even one whose hat
 counters were never written.
 
 A run with no provider cap rebuilds nothing: those same readers show the persisted
-counters as 0.39 does, so a stopped hat-only (or `total`-only) run whose last iteration's
-record was written before its counters were has no `spend` key and shows $0.00.
+counters as 0.39 does, never replaying the iteration records, and a counter the persisted
+`spend` document does not hold reads as zero. So a stopped hat-only (or `total`-only) run
+with no `spend` key at all shows $0.00, while one whose `spend` document is present but
+was last written before its latest iteration's record (the record lands before the
+counter update) shows that document's counters, and the later iteration's cost is not in them.
 
 Before every dispatch the engine holds the hat about to run to its own caps and
 `total`'s, at both levels. A spent cap refuses the dispatch: an overall cap, or a
