@@ -67,6 +67,16 @@ say so: it is a network control (who on the network the operator exposed
 the port to may call the API at all), not a defence against the iteration
 running inside the same container the API is served from.
 
+## The port the API listens on
+
+The engine serves the API on `RALPHD_PORT` (default `7777`) at `RALPHD_BIND`
+(default `0.0.0.0`). `RALPHD_PORT=0` asks the kernel for an ephemeral port: the
+engine binds and listens on it itself, so nothing has to probe for a free
+port first. Whatever port is bound, the engine reports it in the run dir's
+`api.port` file: decimal digits and a newline, written atomically once the
+socket is listening and before the job starts. Read that file instead of
+guessing the port. It is a run-dir file, not a `status.json` key.
+
 ## Conventions
 
 - All state-reading endpoints work in every lifecycle state, including `idle` after

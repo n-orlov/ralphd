@@ -35,7 +35,7 @@ import urllib.request
 from ralphd.cli.ui_server import make_server, run_list
 from ralphd.engine.state import format_task_fraction, task_counts
 
-from tests.conftest import free_port, wait_hold_entered
+from tests.conftest import wait_hold_entered
 from tests.flows.flowlib import assert_steps_include, flow_steps
 
 # Subsequence, not exact: unlike the happy path's own reference sequence,
@@ -68,8 +68,8 @@ class _InProcessHub:
     docstring."""
 
     def __init__(self, registry):
-        self.port = free_port()
-        self.httpd = make_server(registry, "127.0.0.1", self.port)
+        self.httpd = make_server(registry, "127.0.0.1", 0)
+        self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever,
                                        daemon=True)
         self.thread.start()

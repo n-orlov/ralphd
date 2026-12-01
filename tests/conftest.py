@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import functools
 import json
 import os
@@ -15,7 +14,6 @@ import re
 import shutil
 import signal
 import site
-import socket
 import subprocess
 import sys
 import threading
@@ -666,36 +664,6 @@ def pytest_collection_modifyitems(config, items):
     _stamp_flaky_in_allure(config)
 
 
-def free_port() -> int:
-    """An ephemeral TCP port, currently free on 127.0.0.1.
-
-    `bind(("127.0.0.1", 0))` asks the kernel for a free port and releases it
-    the instant the probe socket above closes -- a TOCTOU race under a
-    loaded parallel run (`-n 8`, task 003/G.3): many workers racing for
-    ephemeral ports at once can have the OS hand the same just-released
-    number to a second bind before the first caller ever gets to use it.
-    Re-verify the candidate with a second, immediate bind right before
-    returning it, and retry with a fresh candidate on `EADDRINUSE` instead
-    of handing back a port that already lost the race -- this does not
-    close the window entirely (the port is released again after this
-    second bind too), but it shrinks it from "since the probe socket
-    closed" to "since this line ran".
-    """
-    for _ in range(10):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        try:
-            with socket.socket() as s2:
-                s2.bind(("127.0.0.1", port))
-        except OSError as e:
-            if e.errno != errno.EADDRINUSE:
-                raise
-            continue
-        return port
-    raise RuntimeError("free_port: no free port after 10 EADDRINUSE retries")
-
-
 class InProcessHub:
     """The hub's own HTTP server, served on a daemon thread in THIS process
     (task 003, requirement F) instead of a spawned `ralphctl ui` subprocess.
@@ -717,21 +685,9 @@ class InProcessHub:
 
         self.registry = Path(registry)
         self.registry.mkdir(parents=True, exist_ok=True)
-        last: OSError | None = None
-        server = None
-        for _ in range(5):
-            port = free_port()
-            try:
-                server = ui_server.make_server(self.registry, "127.0.0.1", port)
-            except OSError as exc:  # lost the free_port race, try another
-                if exc.errno != errno.EADDRINUSE:
-                    raise
-                last = exc
-                continue
-            break
-        if server is None:
-            raise RuntimeError(f"InProcessHub: no bindable port ({last})")
-        self._server = server
+        # Port 0: the kernel assigns the port at bind, and the bound port is
+        # read back from the server's own socket -- nothing is probed for.
+        self._server = ui_server.make_server(self.registry, "127.0.0.1", 0)
         self.port = self._server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._server.serve_forever,
@@ -1229,7 +1185,10 @@ class LiveRun:
         (self.config_dir / "job.yaml").write_text(
             "".join(f"{k}: {json.dumps(v)}\n"
                     for k, v in _with_zero_backoff(job, stub_env).items()))
-        self.port = free_port()
+        # `RALPHD_PORT=0`: the engine binds an ephemeral port itself and
+        # reports it in `<run dir>/api.port`; `port` below reads it back.
+        self._port: int | None = None
+        (self.run_dir / "api.port").unlink(missing_ok=True)
         # The engine's PATH: STUB_PI stays *first*, because tests depend on the
         # stub `pi` shadowing any real one the operator has installed. After it
         # come the two directories that can hold this repo's own scripts -- the
@@ -1252,17 +1211,47 @@ class LiveRun:
             "RALPHD_RUN_DIR": str(self.run_dir),
             "RALPHD_CONFIG_DIR": str(self.config_dir),
             "RALPHD_WORKSPACE_DIR": str(self.workspace),
-            "RALPHD_PORT": str(self.port),
+            "RALPHD_PORT": "0",
             **_resolved_home_env(self.home, stub_env),
         })
         self.proc = subprocess.Popen([str(RALPHD_ENGINE)], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True)
         if registry:
+            try:
+                port = self.port
+            except RuntimeError:  # the engine died before binding
+                port = 0
             (self.run_dir / "host.json").write_text(json.dumps({
-                "runId": self.run_id, "container": "f" * 12, "port": self.port,
-                "apiUrl": f"http://127.0.0.1:{self.port}", "image": "n/a",
+                "runId": self.run_id, "container": "f" * 12, "port": port,
+                "apiUrl": f"http://127.0.0.1:{port}", "image": "n/a",
             }))
+
+    @property
+    def port(self) -> int:
+        """The API port the engine bound, read from its `api.port` file."""
+        if self._port is None:
+            self._port = self._read_bound_port()
+        return self._port
+
+    @port.setter
+    def port(self, value: int) -> None:
+        self._port = value
+
+    def _read_bound_port(self, timeout: float = 30) -> int:
+        deadline = time.time() + timeout
+        f = self.run_dir / "api.port"
+        while time.time() < deadline:
+            try:
+                return int(f.read_text())
+            except (FileNotFoundError, ValueError):
+                pass
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"engine exited ({self.proc.returncode}) before it "
+                    f"reported a bound port")
+            time.sleep(0.02)
+        raise TimeoutError(f"engine never reported a bound port in {f}")
 
     # -- black-box surface -------------------------------------------------
     def api(self, method: str, path: str, body: dict | None = None,

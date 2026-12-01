@@ -439,6 +439,7 @@ Everything host-side lives under one directory, `~/.ralphd/`, overridable in ful
 │   ├── vigilant-verified.json   # engine-owned record of tasks that passed verify
 │   ├── operator-termination.json# durable record of an operator abort/stop
 │   ├── auto-resume.json         # crash-loop guard: attempts, lastAt, maxAttempts
+│   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
 │   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace
 │   └── .lock
 ├── control/<run-id>/           # HOST-ONLY -- never bind-mounted into any container (task 003, #201)
@@ -2866,6 +2867,7 @@ strictly append-only.
 ├── vigilant-verified.json   # engine-owned ids of tasks that passed verification
 ├── operator-termination.json # the operator's abort/stop intent (§4.6), when recorded -- archived on resume (below), never carried forward
 ├── auto-resume.json         # host-side crash-loop guard bookkeeping
+├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
 ├── host.json                # host-side container/registry metadata
 ├── .tasks-last-good.json    # last `tasks.json` that parsed; written only on a failed read (§5.3)
 │                           #   (the AUTHORITATIVE task record is NOT in the run dir:
@@ -5994,6 +5996,14 @@ published ports are reachable, but the argument fails under host networking —
 there is no port-publish boundary and `0.0.0.0` would expose the API on every
 host interface — so the host side sets `RALPHD_BIND` explicitly to the address
 the operator asked for.
+
+`RALPHD_PORT=0` asks the kernel for the port: the engine binds and listens on an
+ephemeral port itself (on `RALPHD_BIND`) and serves the API on that socket, so a
+caller never probes for a free port and races other processes for it. The
+bound port is reported in the run dir's `api.port` file, decimal digits and a
+newline, written atomically once the socket is listening. The engine writes the
+file for every port it binds, a fixed `RALPHD_PORT` included, so it is always
+the port serving.
 
 Authentication is a bearer token. `api_token` on `JobConfig` (settable via
 `RALPHD_API_TOKEN`) enables one middleware check:

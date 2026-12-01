@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import time
 
 import httpx
@@ -29,12 +28,6 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @pytest.fixture
@@ -126,11 +119,13 @@ async def test_the_first_status_write_already_carries_the_denominator(
     monkeypatch.setattr(skills_mod, "CONFIG_DIR", cfg_dir)
     monkeypatch.setenv("RALPHD_RUN_DIR", str(run_dir))
     monkeypatch.setenv("RALPHD_WORKSPACE_DIR", str(ws))
-    monkeypatch.setenv("RALPHD_PORT", str(_free_port()))
+    # Port 0: the engine binds an ephemeral port itself and reports it in
+    # the run dir's `api.port`, so no free port is probed for here.
+    monkeypatch.setenv("RALPHD_PORT", "0")
 
     seen: list[dict] = []
 
-    async def fake_serve(self):          # no socket, no port bound
+    async def fake_serve(self, sockets=None):   # serves nothing
         return None
 
     async def fake_run_job(self):
@@ -141,6 +136,7 @@ async def test_the_first_status_write_already_carries_the_denominator(
     monkeypatch.setattr(LoopSupervisor, "run_job", fake_run_job)
 
     assert await main_mod.amain() == 1    # not succeeded -> 1, as ever
+    assert int((run_dir / "api.port").read_text()) > 0, "bound port reported"
     assert len(seen) == 1
     assert seen[0]["state"] == "starting", "the loop had not started yet"
     assert seen[0]["maxApproaches"] == 5, seen[0]

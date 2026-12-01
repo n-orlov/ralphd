@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import fcntl
 import json
-import socket
 import threading
 import time
 
@@ -34,12 +33,6 @@ import pytest
 
 from ralphd.engine import state as state_mod
 from ralphd.engine.state import RunDir, RunDirLocked
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def test_acquire_lock_bound_is_a_named_constant_justified_against_216(tmp_path):
@@ -163,7 +156,9 @@ async def _run_amain_over_locked_dir(tmp_path, monkeypatch, *, timeout_s):
     monkeypatch.setattr(skills_mod, "CONFIG_DIR", cfg_dir)
     monkeypatch.setenv("RALPHD_RUN_DIR", str(run_dir))
     monkeypatch.setenv("RALPHD_WORKSPACE_DIR", str(ws))
-    monkeypatch.setenv("RALPHD_PORT", str(_free_port()))
+    # Port 0: the engine binds an ephemeral port itself and reports it in
+    # the run dir's `api.port`, so no free port is probed for here.
+    monkeypatch.setenv("RALPHD_PORT", "0")
     monkeypatch.setattr(state_mod, "ACQUIRE_LOCK_TIMEOUT_S", timeout_s)
     monkeypatch.setattr(state_mod, "ACQUIRE_LOCK_POLL_INTERVAL_S", 0.02)
 

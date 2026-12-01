@@ -33,8 +33,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import free_port
-
 sys.path.insert(0, str(Path(__file__).parent))
 from test_browser_hub import Pw  # noqa: E402  (its own pytestmark stays there)
 from test_cli_ui import UiServer, _write_dead_run  # noqa: E402
@@ -58,7 +56,6 @@ class _StripPrefixProxy:
     def __init__(self, upstream: str, mount: str = MOUNT):
         self.upstream = upstream.rstrip("/")
         self.mount = mount
-        self.port = free_port()
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -106,7 +103,9 @@ class _StripPrefixProxy:
             def log_message(self, *a):
                 pass
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        # Port 0: the kernel picks, and the bound port is read back.
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever,
                                        daemon=True)
         self.thread.start()

@@ -30,7 +30,6 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
-from tests.conftest import free_port
 
 __all__ = ["ui"]
 
@@ -51,8 +50,17 @@ class _RealEngine:
                              infra_retry_backoff_max_s=0.0)
         self.loop = LoopSupervisor(self.cfg, self.run, tmp_path / "engine-ws")
         app = create_app(self.cfg, self.run, self.loop)
-        self.port = free_port()
+        import socket
+
         import uvicorn
+
+        # Bind port 0 here and hand the listening socket to uvicorn, so the
+        # port is the one the kernel gave this socket and nothing else can
+        # have taken it in between.
+        self._sock = socket.socket()
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(128)
+        self.port = self._sock.getsockname()[1]
         self.server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=self.port,
                            log_level="warning"))
@@ -61,7 +69,7 @@ class _RealEngine:
         self._wait_ready()
 
     def _serve(self) -> None:
-        asyncio.run(self.server.serve())
+        asyncio.run(self.server.serve(sockets=[self._sock]))
 
     def _wait_ready(self, timeout: float = 5.0) -> None:
         deadline = time.time() + timeout
@@ -79,6 +87,7 @@ class _RealEngine:
     def stop(self) -> None:
         self.server.should_exit = True
         self._thread.join(timeout=5)
+        self._sock.close()
 
 
 def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, ui):

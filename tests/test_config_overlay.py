@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from tests.conftest import STUB_PI, LiveRun, _with_zero_backoff, free_port
+from tests.conftest import STUB_PI, LiveRun, _with_zero_backoff
 
 from tests.conftest import RALPHD_ENGINE, with_ralphd_importable
 from tests.flows.flowlib import wait_engine_exit
@@ -58,7 +58,6 @@ def overlay_engine(tmp_path):
         if readonly_config:
             _chmod_tree_ro(config_dir)
 
-        port = free_port()
         fake_home = tmp_path / "fakehome"
         fake_home.mkdir(exist_ok=True)
         base_env = {
@@ -80,7 +79,7 @@ def overlay_engine(tmp_path):
             "RALPHD_RUN_DIR": str(run_dir),
             "RALPHD_CONFIG_DIR": str(config_dir),
             "RALPHD_WORKSPACE_DIR": str(workspace),
-            "RALPHD_PORT": str(port),
+            "RALPHD_PORT": "0",
             "HOME": str(fake_home),
             "STUB_SLEEP": "0",
             **stub_env,
@@ -89,7 +88,7 @@ def overlay_engine(tmp_path):
         e.run_dir = run_dir
         e.config_dir = config_dir
         e.workspace = workspace
-        e.port = port
+        e._port = None   # read back from the engine's `api.port`
         e.proc = subprocess.Popen(
             [str(RALPHD_ENGINE)], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

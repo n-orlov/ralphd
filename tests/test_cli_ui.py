@@ -24,21 +24,17 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import RALPHCTL, call_ralphctl_in_process, free_port
+from tests.conftest import RALPHCTL, call_ralphctl_in_process
 
 
 class UiServer:
-    # `free_port()`'s own docstring (tests/conftest.py) names the residual
-    # TOCTOU window it cannot close: the port can still lose the
-    # release-then-bind race between this fixture calling it and the
-    # *subprocess* actually binding, under a loaded `-n 8` run (sha
-    # 6064fac3, tests/test_tasks_stale_cli.py::
-    # test_a_forged_label_in_tasks_json_cannot_fake_staleness,
-    # OSError EADDRINUSE). `ralphctl ui` dies fast on that exact error
-    # (main.py's `cmd_ui` lets `make_server`'s bind OSError propagate as an
-    # uncaught traceback), so `wait_ready` below detects that specific
-    # early exit and relaunches on a freshly drawn port instead of handing
-    # a lost race to the caller.
+    # The test never draws a port: `ralphctl ui` without `--port` picks its
+    # own and prints it in its startup line, and this fixture reads the bound
+    # port back from that line. The product's own pick can still lose the
+    # probe-then-bind race under a loaded `-n 8` run (OSError EADDRINUSE,
+    # which `cmd_ui` lets propagate as an uncaught traceback), so
+    # `wait_ready` below detects that specific early exit and relaunches
+    # instead of handing a lost race to the caller.
     _MAX_BIND_RETRIES = 5
 
     def __init__(self, registry: Path, env: dict | None = None,
@@ -51,28 +47,58 @@ class UiServer:
         self._launch()
 
     def _launch(self):
-        self.port = free_port()
+        self.port = None
+        self.startup_line = ""
         env = {**os.environ, "RALPHD_REGISTRY": str(self.registry),
                **(self._env_extra or {})}
         self.proc = subprocess.Popen(
-            [str(RALPHCTL), "ui", "--port", str(self.port), "--bind",
-             self._bind, *self._extra_args],
+            [str(RALPHCTL), "ui", "--bind", self._bind, *self._extra_args],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self._read_startup_line()
         # A non-loopback bind (e.g. 0.0.0.0) still accepts loopback
         # connections, so tests always talk to the server over 127.0.0.1
         # regardless of what was requested on --bind.
         self.base = f"http://127.0.0.1:{self.port}"
 
+    def _read_startup_line(self, timeout: float = 60):
+        """Read the hub's `serving hub at http://<bind>:<port>` line, which
+        names the bound port. Output read before it (an early crash's
+        traceback) is kept in `_early_out` for `wait_ready`."""
+        import re
+        import select
+        self._early_out = ""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            ready, _, _ = select.select([self.proc.stdout], [], [], 0.5)
+            if not ready:
+                continue
+            line = self.proc.stdout.readline()
+            if not line:
+                return  # EOF: the process is gone, `wait_ready` reports it
+            m = re.search(r"serving hub at http://[^:\s]+:(\d+)", line)
+            if m:
+                self.port = int(m.group(1))
+                self.startup_line = line
+                return
+            self._early_out += line
+
+
     def wait_ready(self, timeout=60):
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if self.port is None:
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    raise TimeoutError("ralphctl ui never printed its port")
             if self.proc.poll() is not None:
-                out = self.proc.stdout.read() if self.proc.stdout else ""
+                out = self._early_out + (
+                    self.proc.stdout.read() if self.proc.stdout else "")
                 if ("Address already in use" in out
                         and self._bind_retries < self._MAX_BIND_RETRIES):
-                    # Lost the free_port() race after all -- draw a fresh
-                    # port and relaunch rather than fail the test on a
-                    # known, documented residual window.
+                    # Lost the probe-then-bind race after all: relaunch (the
+                    # server picks a fresh port) rather than fail the test on
+                    # a known, documented residual window.
                     self._bind_retries += 1
                     self._launch()
                     continue
@@ -895,10 +921,9 @@ def test_non_loopback_bind_without_flag_refuses_naming_address_and_flag(tmp_path
     that would have allowed it -- never a generic refusal."""
     registry = tmp_path / "reg"
     registry.mkdir()
-    port = free_port()
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
     res = subprocess.run(
-        [str(RALPHCTL), "ui", "--port", str(port), "--bind", "0.0.0.0"],
+        [str(RALPHCTL), "ui", "--bind", "0.0.0.0"],
         env=env, capture_output=True, text=True, timeout=15)
     assert res.returncode != 0, (res.stdout, res.stderr)
     combined = res.stdout + res.stderr
@@ -916,24 +941,8 @@ def test_non_loopback_bind_with_flag_serves_and_names_routes_on_startup(tmp_path
     status, body = server.get("/api/runs")
     assert status == 200
     assert body == {"runs": []}
-    out = server.proc.stdout
-    # drain whatever startup output is already buffered without blocking on
-    # a running, un-terminated process
-    import select
-    startup_line = ""
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        ready, _, _ = select.select([out], [], [], 0.2)
-        if ready:
-            line = out.readline()
-            if not line:
-                break
-            startup_line += line
-            if "serving hub" in startup_line:
-                break
-        else:
-            if startup_line:
-                break
+    # the startup line `UiServer` already read to learn the bound port
+    startup_line = server.startup_line
     assert "0.0.0.0" in startup_line, startup_line
     for route in _HUB_MUTATING_ROUTE_STRINGS:
         assert route in startup_line, startup_line
@@ -950,22 +959,7 @@ def test_loopback_bind_without_flag_is_unchanged(tmp_path, ui):
     status, body = server.get("/api/runs")
     assert status == 200
     assert body == {"runs": []}
-    out = server.proc.stdout
-    import select
-    startup_line = ""
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        ready, _, _ = select.select([out], [], [], 0.2)
-        if ready:
-            line = out.readline()
-            if not line:
-                break
-            startup_line += line
-            if "serving hub" in startup_line:
-                break
-        else:
-            if startup_line:
-                break
+    startup_line = server.startup_line
     assert "127.0.0.1" in startup_line, startup_line
     for route in _HUB_MUTATING_ROUTE_STRINGS:
         assert route in startup_line, startup_line

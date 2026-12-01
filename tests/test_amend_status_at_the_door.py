@@ -140,7 +140,7 @@ class _RealEngine:
         from ralphd.engine.config import JobConfig
         from ralphd.engine.loop import LoopSupervisor
         from ralphd.engine.state import RunDir
-        from tests.conftest import free_port
+        import socket
 
         self.run = RunDir(root=tmp_path / "engine-run")
         atomic_write_json(self.run.tasks_file, {"version": 1, "tasks": tasks})
@@ -150,12 +150,18 @@ class _RealEngine:
                         infra_retry_backoff_s=[0.0],
                         infra_retry_backoff_max_s=0.0)
         loop = LoopSupervisor(cfg, self.run, tmp_path / "engine-ws")
-        self.port = free_port()
+        # Port 0 bound here, the listening socket handed to uvicorn: the
+        # port is read back from the socket the kernel gave us.
+        self._sock = socket.socket()
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(128)
+        self.port = self._sock.getsockname()[1]
         self.server = uvicorn.Server(uvicorn.Config(
             create_app(cfg, self.run, loop), host="127.0.0.1",
             port=self.port, log_level="warning"))
         self._thread = threading.Thread(
-            target=lambda: asyncio.run(self.server.serve()), daemon=True)
+            target=lambda: asyncio.run(self.server.serve(sockets=[self._sock])),
+            daemon=True)
         self._thread.start()
         deadline = time.time() + 5
         while not getattr(self.server, "started", False):
@@ -170,6 +176,7 @@ class _RealEngine:
     def stop(self):
         self.server.should_exit = True
         self._thread.join(timeout=5)
+        self._sock.close()
 
 
 @pytest.fixture

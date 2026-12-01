@@ -29,12 +29,6 @@ GOOD_VERIFY_REF = f"{GOOD_PROVIDER}/verify-model"
 GOOD_PLANNING_REF = f"{GOOD_PROVIDER}/planning-model"
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _events(run_dir):
     f = run_dir / "events.jsonl"
     if not f.exists():
@@ -78,12 +72,14 @@ async def _run_amain(tmp_path, monkeypatch, *, models_yaml_block: str,
     monkeypatch.setattr(skills_mod, "CONFIG_DIR", cfg_dir)
     monkeypatch.setenv("RALPHD_RUN_DIR", str(run_dir))
     monkeypatch.setenv("RALPHD_WORKSPACE_DIR", str(ws))
-    monkeypatch.setenv("RALPHD_PORT", str(_free_port()))
+    # Port 0: the engine binds an ephemeral port itself and reports it in
+    # the run dir's `api.port`, so no free port is probed for here.
+    monkeypatch.setenv("RALPHD_PORT", "0")
     monkeypatch.setenv("HOME", str(home_dir))
 
     run_job_calls: list[str] = []
 
-    async def fake_serve(self):          # no socket, no port bound
+    async def fake_serve(self, sockets=None):   # serves nothing
         return None
 
     async def fake_run_job(self):
