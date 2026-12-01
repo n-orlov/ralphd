@@ -1170,7 +1170,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     "unit": {"tests": 0, "modules": 0},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
-    "component": {"tests": 35, "modules": 2},
+    # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
+    # membership, a swapped-in and a recreated flat module, a reference node
+    # marked `nightly`, one stripped of its tier after the shim), measured the
+    # same way -> 40/2.
+    "component": {"tests": 40, "modules": 2},
     "e2e": {"tests": 0, "modules": 0},
 }
 

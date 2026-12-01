@@ -95,8 +95,12 @@ The move changes where a module lives, never what `-m smoke`, `-m fast`,
 its `smoke`/`fast` membership from four checked-in node-id lists,
 `tests/data/layers/reference-<marker>.txt`, generated with
 `pytest -q --collect-only -m <marker>` before any module moved, and not from its
-module's path or source. A node the lists do not name is new and is stamped by the
-derivation described above.
+module's path or source. The lists are read before any lane marker is looked at:
+a `nightly`, `docker` or `browser` marker added to a reference node later does not
+take it out of `smoke` or `fast` (and the guard below names the `docker` or
+`browser` one). A node the lists do not name is new and is stamped by the
+derivation described above, where `nightly`, `docker` and `browser` keep it out of
+both tiers.
 
 A moved module's ids reach the lists through the **rename map**,
 `tests/data/layers/rename-map.json`: old node-id prefix to new node-id prefix.
@@ -111,9 +115,10 @@ The **shim guard** (`tests/component/docs/test_tier_shim_guard.py`) collects the
 repository in a child session and fails on a reference node that is not collected
 (missing, or mapped to a path that does not exist), on a reference node collected
 without its marker (reclassified out of its set), and on a node that carries a
-marker the reference puts it under no longer (reclassified into another set). It
-also pins the lists' sizes, because the lists are frozen. Planted mismatches run
-the same guard body over temp trees through `pytester` and see it name the node.
+marker the reference does not put it under (reclassified into another set). It
+also pins the lists' sizes and SHA-256 digests, because the lists are frozen.
+Planted mismatches run the same guard body over temp trees through `pytester` and
+see it name the node.
 
 ### The layout guard
 
@@ -125,13 +130,18 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
 * a layer marker that contradicts its directory, set by a decorator,
   `pytestmark` or a parametrize `marks=` in any file of a layer directory;
 * an entry in `tests/data/layers/flat-modules-allowlist.txt` that is not a flat
-  module any more.
+  module any more, that was not a test module at the launch sha, or that names a
+  module the rename map has moved.
 
 The flat modules are exempt only through that checked-in allowlist. It may only
-shrink: moving a module deletes its entry in the same commit, a new flat module
-fails because it is not listed, and the guard's `FLAT_ALLOWLIST_CEILING` stops an
-entry being added. The guard is shown on a planted stray module in a temp tree,
-which it names.
+shrink, and the guard holds it to that by membership, not by length: an entry
+must be a launch module (a module the frozen reference lists name, plus
+`tests.tier_layers.LAUNCH_MODULES_OUTSIDE_THE_LISTS` for the one nightly-only
+module no list names) that the rename map has not moved. So moving a module
+deletes its entry in the same commit, a new flat module fails because it cannot be
+listed, and swapping a new module in for a moved one fails the same way at an
+unchanged length. The guard is shown on planted temp trees: a stray module, and a
+new module swapped into the allowlist for a moved one, both of which it names.
 
 ## The `flaky_infra` marker: one rerun, for named nodes only
 

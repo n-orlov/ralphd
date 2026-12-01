@@ -591,6 +591,12 @@ def pytest_collection_modifyitems(config, items):
     subset black-box run) rather than merely unoptimised: moving just the
     node, not its whole module, keeps every genuinely fast sibling test in
     the same file inside the fast tier.
+
+    A node the pre-move reference lists name is the exception to both: its
+    `smoke`/`fast` membership is read from the lists (through the rename map)
+    before any lane marker is looked at, so for it a `nightly`, `docker` or
+    `browser` marker added later changes nothing about its tier. The shim guard
+    names a reference node that gains a `docker`/`browser` marker.
     """
     membership = _tier_layers.tier_membership(str(config.rootpath))
     for item in items:
@@ -605,16 +611,22 @@ def pytest_collection_modifyitems(config, items):
             "docker" in keywords or "browser" in keywords or "nightly" in keywords
             or any(path.endswith(name) for name in _NIGHTLY_MODULES)
         )
-        if in_nightly_lane:
-            _apply_nightly_lane_timeout(item)
-            continue
         if membership.knows(item.nodeid):
             # The shim: a node that existed before the move keeps the tier the
-            # checked-in reference lists gave it, whatever its module became.
-            if membership.has("fast", item.nodeid):
-                item.add_marker(pytest.mark.fast)
-            if membership.has("smoke", item.nodeid):
-                item.add_marker(pytest.mark.smoke)
+            # checked-in reference lists gave it, whatever its module became and
+            # whatever lane marker (`nightly`, `docker`, `browser`) its source
+            # carries now. The lists are consulted before the lane exclusion, so
+            # a source edit cannot move a reference node out of `smoke`/`fast`.
+            tiered = False
+            for tier in ("fast", "smoke"):
+                if membership.has(tier, item.nodeid):
+                    item.add_marker(getattr(pytest.mark, tier))
+                    tiered = True
+            if in_nightly_lane and not tiered:
+                _apply_nightly_lane_timeout(item)
+            continue
+        if in_nightly_lane:
+            _apply_nightly_lane_timeout(item)
             continue
         item.add_marker(pytest.mark.fast)
         if _module_is_in_process(path):

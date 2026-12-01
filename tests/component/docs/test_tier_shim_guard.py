@@ -14,6 +14,7 @@ trees, through pytester, and see it fail and name the node.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -29,6 +30,14 @@ REPO = Path(__file__).resolve().parents[3]
 # The size of each reference list at the launch sha. The lists are frozen: a
 # changed length is an edited reference, never a legitimate update.
 REFERENCE_SIZES = {"smoke": 7697, "fast": 9520, "docker": 45, "browser": 98}
+# Their SHA-256, so an id swapped for another (same length) is caught too. The
+# allowlist of the layout guard derives its launch membership from these lists.
+REFERENCE_DIGESTS = {
+    "smoke": "51bcdaa5b8e78c9b9d1077661937e1a6eaf59e0769b999f716caf20bdd307da4",
+    "fast": "57eb52ddfabf58757b66361194828c77df65d34cc68c9bb4af58618cd8f602f2",
+    "docker": "e66c72d78a30f415e51b6483cc81f3fd6d3762c6a6512308e5c9f414e052ab14",
+    "browser": "436e9360d3f0dee9085c33061220be1f65971dfd0d7d278a8818f5aa779b3e43",
+}
 
 
 # --- the real tree ---------------------------------------------------------
@@ -40,6 +49,11 @@ def test_the_shim_selects_the_reference_node_sets():
 def test_the_reference_lists_are_the_frozen_launch_lists():
     lists = reference_ids(REPO)
     assert {m: len(ids) for m, ids in lists.items()} == REFERENCE_SIZES
+    data = REPO / tier_layers.DATA_DIR
+    assert {
+        m: hashlib.sha256((data / f"reference-{m}.txt").read_bytes()).hexdigest()
+        for m in tier_layers.REFERENCE_MARKERS
+    } == REFERENCE_DIGESTS
     for marker, ids in lists.items():
         assert ids == sorted(set(ids)), f"{marker}: sorted, no duplicates"
         assert all(i.startswith("tests/") and "::" in i for i in ids), marker
@@ -92,7 +106,7 @@ def test_an_empty_rename_map_is_the_identity():
 _INI = (
     "[pytest]\nmarkers =\n    unit: layer\n    component: layer\n    e2e: layer\n"
     "    smoke: tier\n    fast: tier\n    docker: tier\n    browser: tier\n"
-    "    flaky_infra: host-only flake\n")
+    "    flaky_infra: host-only flake\n    nightly: nightly lane\n")
 
 _CONFTEST = (
     "import sys\n"
@@ -174,16 +188,63 @@ def test_a_reference_node_through_a_wrong_rename_is_missing(pytester):
             "is not collected") in result.stdout.str()
 
 
+# A later collection hook that drops `smoke`/`fast` from one node: anything that
+# runs after the shim and takes a reference node out of its set (a plugin, a
+# conftest hook, a marker rewrite) looks like this to the guard.
+_STRIP_HOOK = (
+    "import pytest\n\n"
+    "@pytest.hookimpl(trylast=True)\n"
+    "def pytest_collection_modifyitems(items):\n"
+    "    for item in items:\n"
+    "        if item.nodeid == 'tests/test_a.py::test_one':\n"
+    "            item.own_markers[:] = [m for m in item.own_markers if m.name not in ('smoke', 'fast')]\n"
+    "            for name in ('smoke', 'fast'):\n"
+    "                item.keywords.pop(name, None)\n")
+
+
 def test_a_node_reclassified_out_of_smoke_is_named(pytester):
+    _planted_tree(pytester, modules=_MODULES, rename_map=_RENAMES, reference=_REFERENCE)
+    (pytester.path / "conftest.py").write_text(_CONFTEST + "\n" + _STRIP_HOOK)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    text = result.stdout.str()
+    assert "reference smoke node tests/test_a.py::test_one is collected without the smoke marker" in text
+    assert "reference fast node tests/test_a.py::test_one is collected without the fast marker" in text
+
+
+def test_a_reference_node_that_gains_docker_is_named_and_keeps_its_tier(pytester):
+    """The lists, not the source, give a reference node its tier: a `docker`
+    marker added later leaves it in `smoke`/`fast`, and the guard names the
+    marker as a reclassification into another set."""
     modules = dict(_MODULES, **{
         "tests/test_a.py": "import pytest\n\n@pytest.mark.docker\ndef test_one():\n    pass\n"})
     _planted_tree(pytester, modules=modules, rename_map=_RENAMES, reference=_REFERENCE)
     result = _run_guard(pytester)
     result.assert_outcomes(failed=1)
     text = result.stdout.str()
-    assert "reference smoke node tests/test_a.py::test_one is collected without the smoke marker" in text
-    assert "reference fast node tests/test_a.py::test_one is collected without the fast marker" in text
     assert "node tests/test_a.py::test_one carries docker but the reference does not put it there" in text
+    assert "collected without the smoke marker" not in text
+    assert "collected without the fast marker" not in text
+
+
+def _selected(pytester, expr: str) -> set[str]:
+    result = pytester.runpytest_inprocess(
+        "-p", "no:cacheprovider", "-p", "no:xdist", "-q", "--collect-only", "-m", expr, "tests")
+    return {ln for ln in result.stdout.lines if "::" in ln}
+
+
+def test_a_reference_node_marked_nightly_keeps_its_smoke_and_fast_membership(pytester):
+    """`nightly` takes a NEW node out of the tiers, never a reference node: the
+    shim reads the lists before it looks at lane markers."""
+    modules = dict(_MODULES, **{
+        "tests/test_a.py": "import pytest\n\n@pytest.mark.nightly\ndef test_one():\n    pass\n",
+        "tests/test_new.py": "import pytest\n\n@pytest.mark.nightly\ndef test_fresh():\n    pass\n",
+    })
+    _planted_tree(pytester, modules=modules, rename_map=_RENAMES, reference=_REFERENCE)
+    assert "tests/test_a.py::test_one" in _selected(pytester, "smoke")
+    assert "tests/test_a.py::test_one" in _selected(pytester, "fast")
+    assert "tests/test_new.py::test_fresh" not in _selected(pytester, "fast")
+    _run_guard(pytester).assert_outcomes(passed=1)
 
 
 def test_a_docker_node_that_lost_its_marker_is_named(pytester):
