@@ -657,6 +657,22 @@ out of scope (#319 item 2).
 | `src/ralphd/testing/mockmodel/server.py` | The HTTP server: the OpenAI responses, Anthropic messages and Bedrock runtime routes, the fault queue (429, 5xx, truncated, slow) and the request log. |
 | `src/ralphd/testing/mockmodel/shapes.py` | The three wire shapes as pure functions of an answer, SSE and AWS event-stream framing, and the event-stream decoder. |
 | `src/ralphd/testing/mockmodel/answers.py` | The scenario's answer for the hat a request addresses: reasoning, reply text, usage or a deliberate failure. |
+| `src/ralphd/testing/l2/__init__.py` | The L2 harness's package marker and its public names. |
+| `src/ralphd/testing/l2/__main__.py` | `python -m ralphd.testing.l2 reap`: removes one attempt's labelled objects, or the stale ones a dead session left. |
+| `src/ralphd/testing/l2/docker.py` | The `docker` CLI wrapper: one endpoint per call, the injectable runner and the label names; every command and error passes through the placement's redaction. |
+| `src/ralphd/testing/l2/placement.py` | `Placement`: endpoints, roles, reach and the optional registry, loaded from the file `RALPHD_L2_PLACEMENT` names (local-only by default), and the redaction of hosts to placement keys. |
+| `src/ralphd/testing/l2/records.py` | The harness's JSON-lines records and its `ralphd.l2` log line, scrubbed to placement keys. |
+| `src/ralphd/testing/l2/images.py` | `ImageSet`: build contexts hashed over their files and the base image's digest, and the platform-aware `ensure` (local, pull, or build). |
+| `src/ralphd/testing/l2/stack.py` | `Stack`: the labelled network, volumes and containers of one attempt, teardown by recorded id then by label, and the session-start reap of dead attempts. |
+| `src/ralphd/testing/l2/images/l2client.py` | The client that runs in the L2 CLI container: waits for workers, adds labels, submits a job and reads the controller. |
+| `src/ralphd/testing/l2/control/__init__.py` | The L2 controller and worker package marker (copied into the role images as `l2control`). |
+| `src/ralphd/testing/l2/control/common.py` | Listen-address and ready-file helpers shared by the L2 controller and worker. |
+| `src/ralphd/testing/l2/control/controller.py` | The L2 controller: client HTTP API, the worker websocket, the catalogue and label-aware dispatch. |
+| `src/ralphd/testing/l2/control/worker.py` | The L2 worker: dials the controller, launches a real `ralphd-engine` per assignment and ships its events. |
+| `src/ralphd/testing/l2/control/l2engine.py` | The worker-side launch of `ralphd-engine` for an assignment (config dir, workspace clone, agent first on `PATH`) and the deadline kill. |
+| `src/ralphd/testing/l2/control/locks.py` | The L2 worker's run-directory lock and engine-identity check. |
+| `src/ralphd/testing/l2/control/secrets.py` | The L2 controller and worker's secret-envelope helpers. |
+| `src/ralphd/testing/l2/control/transport.py` | Sequenced event buffer, command log and reconnect delays for the controller-worker link. |
 | `src/ralphd/{cli,engine}/__init__.py` | Empty package markers. |
 ## 4. The loop
 

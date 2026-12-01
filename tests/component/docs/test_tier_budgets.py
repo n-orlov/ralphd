@@ -1178,8 +1178,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # asserts no flat module is exempt and tests/flows/ is gone, measured `.venv/bin/python -m
     # pytest -q --collect-only -m smoke` -> modules 480, tests 7972; `-m fast` stays 609 modules,
     # 9835 tests).
-    "fast": {"tests": 9844, "modules": 609},
-    "smoke": {"tests": 8063, "modules": 480},
+    # Task 011: the L2 harness. +35 component tests / +3 modules (tests/component/distributed/
+    # test_l2_images.py, test_l2_stack.py, test_l2_placement_records.py) and +16 unit nodes (the
+    # source-file parametrization over the 16 new src/ralphd/testing/l2 modules), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 9886/612, `-m smoke` -> 8023/483.
+    "fast": {"tests": 9886, "modules": 612},
+    "smoke": {"tests": 8063, "modules": 483},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1197,7 +1201,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 009: the remaining cli, hub, container, docs, install and flow modules that pass the unit
     # boundary move in (+29 modules / +355 tests), measured `.venv/bin/python -m pytest -q
     # --collect-only -m unit` -> 1475/81.
-    "unit": {"tests": 1475, "modules": 81},
+    # Task 011: +16 source-file nodes for the new l2 modules, measured `-m unit --collect-only`
+    # -> 1491/81.
+    "unit": {"tests": 1491, "modules": 81},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1245,11 +1251,15 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 009: the 156 remaining modules that breach the unit boundary move into
     # tests/component/<area>/ (the split-off remainders of the ten mixed modules included),
     # measured `.venv/bin/python -m pytest -q -m component --collect-only` -> 8391/529.
-    "component": {"tests": 8391, "modules": 529},
+    # Task 011: +35 tests / +3 modules (the L2 harness's component tests), measured
+    # `-m component --collect-only` -> 8426/532.
+    "component": {"tests": 8426, "modules": 532},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
-    "e2e": {"tests": 143, "modules": 35},
+    # Task 011: +4 docker nodes / +1 module (tests/e2e/test_l2_cleanup_docker.py), measured
+    # `-m e2e --collect-only` -> 147/36.
+    "e2e": {"tests": 147, "modules": 36},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

@@ -529,6 +529,44 @@ removes it once per module. The fixture's `work_root` is built under a staging n
 into place once its owner marker is written, so a concurrent module's stale-litter sweep never
 reads a live registry as litter.
 
+## The L2 harness: the real controller, CLI and workers in containers
+
+`src/ralphd/testing/l2/` runs a stack of **controller, CLI, git and two workers** as containers on
+one labelled network, so an L2 test drives the real `ralphd-engine` through the controller the way
+an installed worker would. The images carry the wheel built from the tree (the worker runs
+`ralphd-engine` with the `mockagent` launchers first on `PATH`), never a bind mount of the source,
+so a remote endpoint needs no checkout.
+
+| object | what it is |
+|---|---|
+| `Placement` | endpoints (name to docker URL), roles (role to endpoint name), `reach` (how a role on another endpoint is reached, site-provided: the harness reads the published port back and never computes an address) and an optional `registry`. Loaded from the file `RALPHD_L2_PLACEMENT` names; with it unset, or `all-local`, every role is on the local daemon and reaches the others by container name. |
+| `ImageSet` | `ImageSet.plan(placement)` assembles one build context per role (controller, worker, cli, git) and tags each `<registry>/l2/<role>:<hash>` over the context's files, mode bits and the base image's digest, so the same inputs give the same tag on any host and one changed byte gives a new one. A wheel is hashed by its members' names and bytes, not its zip timestamps. `ensure()` per endpoint: the tag is in the daemon (`local`), else with a registry and the endpoint's platform in the registry's manifest list, pull (`pulled`), else build (`built`, for the union of the registry's platforms and the endpoint's, pushed when a registry is set). With no registry the image is built on the endpoint's own daemon, which is the default. |
+| `Stack` | `Stack.up(placement, images, attempt=...)` is a context manager: a network per endpoint, a state volume per role, the containers (per-endpoint cpuset from `RALPHD_L2_CPUSET=<endpoint>=<cpus>,...`), then it waits for both workers to register. `stack.get(path)` reads the controller from inside the CLI container. |
+
+Cleanup is by label. Every container, network and volume carries `ralphd.ci=<attempt id>`, a creator
+(`ralphd.ci.owner`) and a creation time, and its id is recorded as it is created. Teardown runs on
+success, failure and timeout alike: it removes by the recorded ids, then lists what still carries
+the attempt's label and removes that by exact id, and a leftover is a `CleanupError`. The harness
+never runs a filtered `prune` or a wildcard remove; a guard over its source fails on both. A session
+that is SIGKILLed runs no teardown, so the next session start calls `reap_stale`: it removes an
+attempt whose creating process is gone (same machine) or that is older than three hours (created
+elsewhere), and leaves a live sibling session's stack alone. The same reap is
+`python -m ralphd.testing.l2 reap --stale`, or `--attempt <id>` for one attempt.
+
+Records name placement keys, never hosts. Logs (the `ralphd.l2` logger) and records
+(`RALPHD_L2_RECORDS`, a JSON-lines file) map endpoint URLs to `endpoint:<name>`, published addresses to
+`reach:<role>` and the registry to `<registry>`, in every command, event and error.
+
+Tests: `tests/component/distributed/test_l2_*.py` drive the harness against a fake docker daemon
+(`tests/l2_fakes.py`: tag stability, pull-versus-build, the label on everything asked for, the
+guard, the reap, the records). `tests/e2e/test_l2_cleanup_docker.py` runs four nodes against the
+host's daemon, one after teardown on success, failure and timeout and one after a SIGKILLed session
+and the session-start reap, each asking plain `docker` for the attempt's label. Run them alone:
+
+    python -m pytest -q tests/e2e/test_l2_cleanup_docker.py
+
+The first run builds the four role images (a minute or two); later runs find them by tag.
+
 ## mockmodel: a scripted model endpoint for tests
 
 `python -m ralphd.testing.mockmodel serve` (package `src/ralphd/testing/mockmodel/`) is an HTTP
