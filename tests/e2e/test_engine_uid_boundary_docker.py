@@ -1,5 +1,5 @@
 """Docker tier: task 007's proof that the three job-container-only tests in
-`tests/test_engine_uid_boundary.py` cannot become a permanent skip (#57).
+`tests/component/container/test_engine_uid_boundary.py` cannot become a permanent skip (#57).
 
 That module's `_missing_container_precondition()` makes
 `test_the_agent_identity_resolves_by_name_first`,
@@ -82,7 +82,7 @@ def test_the_gated_uid_boundary_tests_are_collected_and_passing_in_a_job_contain
         [REAL_DOCKER, "run", "--rm", "--user", "1000:1000",
          "--entrypoint", "python3", pytest_image,
          "-m", "pytest", "-q", "-k", selector,
-         "/opt/ralphd/tests/test_engine_uid_boundary.py"],
+         "/opt/ralphd/tests/component/container/test_engine_uid_boundary.py"],
         capture_output=True, text=True, timeout=180)
     out = res.stdout + res.stderr
     assert res.returncode == 0, out

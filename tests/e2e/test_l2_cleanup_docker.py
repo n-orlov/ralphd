@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -24,6 +25,7 @@ pytestmark = [
     pytest.mark.docker,
     pytest.mark.skipif(
         os.environ.get("RALPHD_SKIP_DOCKER_PROBE") is not None
+        or shutil.which("docker") is None
         or subprocess.run(["docker", "version"], capture_output=True).returncode != 0,
         reason="no docker daemon"),
 ]
