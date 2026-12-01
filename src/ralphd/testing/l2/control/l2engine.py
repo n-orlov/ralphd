@@ -27,7 +27,8 @@ def launch(worker, job, msg: dict, env: dict) -> subprocess.Popen:
     run_id = job.run_id
     ws = os.path.join(state, "ws", run_id)
     cfg = os.path.join(state, "configs", run_id)
-    home = os.path.join(state, "home", run_id)
+    # An install variant that tests a populated $HOME (pip --user) runs the engine under that home.
+    home = os.environ.get("L2_ENGINE_HOME") or os.path.join(state, "home", run_id)
     for d in (cfg, home):
         os.makedirs(d, exist_ok=True)
     t0 = time.monotonic()
@@ -62,7 +63,9 @@ def launch(worker, job, msg: dict, env: dict) -> subprocess.Popen:
         child["MOCKAGENT_SCENARIO"] = path
     child.update(spec.get("env") or {})
     with open(os.path.join(job.run_dir, "engine.json"), "w") as fh:
-        json.dump({"port": port, "clone_s": round(clone_s, 4), "launched_at": time.time()}, fh)
+        json.dump({"port": port, "clone_s": round(clone_s, 4), "launched_at": time.time(),
+                   "engine_bin": ENGINE, "home": home,
+                   "variant": os.environ.get("L2_VARIANT", "")}, fh)
     return subprocess.Popen([ENGINE], env=child, cwd=ws, stdout=log, stderr=log,
                             start_new_session=True)
 

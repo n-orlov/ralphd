@@ -664,6 +664,8 @@ out of scope (#319 item 2).
 | `src/ralphd/testing/l2/records.py` | The harness's JSON-lines records and its `ralphd.l2` log line, scrubbed to placement keys. |
 | `src/ralphd/testing/l2/images.py` | `ImageSet`: build contexts hashed over their files and the base image's digest, and the platform-aware `ensure` (local, pull, or build). |
 | `src/ralphd/testing/l2/stack.py` | `Stack`: the labelled network, volumes and containers of one attempt, teardown by recorded id then by label, and the session-start reap of dead attempts. |
+| `src/ralphd/testing/l2/scenario.py` | `Scenario`: one test's run id, label namespace, job repo and deadline on the shared stack, its own route to the controller, and `Run`, the result read back through the controller. |
+| `src/ralphd/testing/l2/faultproxy.py` | The TCP fault proxy that runs in the L2 CLI container: one named route per scenario, each with its own mode (pass, drop, stall, blackhole), so a fault reaches one scenario's client only. |
 | `src/ralphd/testing/l2/images/l2client.py` | The client that runs in the L2 CLI container: waits for workers, adds labels, submits a job and reads the controller. |
 | `src/ralphd/testing/l2/control/__init__.py` | The L2 controller and worker package marker (copied into the role images as `l2control`). |
 | `src/ralphd/testing/l2/control/common.py` | Listen-address and ready-file helpers shared by the L2 controller and worker. |

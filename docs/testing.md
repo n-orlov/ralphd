@@ -542,6 +542,8 @@ so a remote endpoint needs no checkout.
 | `Placement` | endpoints (name to docker URL), roles (role to endpoint name), `reach` (how a role on another endpoint is reached, site-provided: the harness reads the published port back and never computes an address) and an optional `registry`. Loaded from the file `RALPHD_L2_PLACEMENT` names; with it unset, or `all-local`, every role is on the local daemon and reaches the others by container name. |
 | `ImageSet` | `ImageSet.plan(placement)` assembles one build context per role (controller, worker, cli, git) and tags each `<registry>/l2/<role>:<hash>` over the context's files, mode bits and the base image's digest, so the same inputs give the same tag on any host and one changed byte gives a new one. A wheel is hashed by its members' names and bytes, not its zip timestamps. `ensure()` per endpoint: the tag is in the daemon (`local`), else with a registry and the endpoint's platform in the registry's manifest list, pull (`pulled`), else build (`built`, for the union of the registry's platforms and the endpoint's, pushed when a registry is set). With no registry the image is built on the endpoint's own daemon, which is the default. |
 | `Stack` | `Stack.up(placement, images, attempt=...)` is a context manager: a network per endpoint, a state volume per role, the containers (per-endpoint cpuset from `RALPHD_L2_CPUSET=<endpoint>=<cpus>,...`), then it waits for both workers to register. `stack.get(path)` reads the controller from inside the CLI container. |
+| `Scenario` | `with stack.scenario(deadline=60) as sc:` gives one test its own run id (`s-<attempt>-<n>`, also the job id), its own label namespace (`ns=<id>`, added to the worker chosen for it before the submit, required by its job, removed on exit), its own bare repo in the git container and its own deadline. `sc.submit("happy")` runs a mockagent scenario (a path, or a name in `src/ralphd/testing/l2/scenarios/`) and returns a `Run`, which ends in the job's terminal state or in `timeout` when the deadline sent the abort (the worker then kills the engine's tree). Everything is read back through the controller: `run.job()`, `run.tasks()`, `sc.events()`, `sc.observed()`. |
+| fault proxy | `sc.fault("drop" / "stall" / "blackhole")` puts a fault on the scenario's own route. The CLI container runs one proxy process (`faultproxy.py`) with a named route per scenario to the controller, and the scenario's client goes through its route once it has one. A fault changes what that scenario's client sees (`RouteFault`) and nothing else: another scenario's route is not on it, and the workers' own connections to the controller do not go through it. `sc.clear_fault()` lifts it, and a route is back to `pass` when the scenario closes. |
 
 Cleanup is by label. Every container, network and volume carries `ralphd.ci=<attempt id>`, a creator
 (`ralphd.ci.owner`) and a creation time, and its id is recorded as it is created. Teardown runs on
@@ -566,6 +568,50 @@ and the session-start reap, each asking plain `docker` for the attempt's label. 
     python -m pytest -q tests/e2e/test_l2_cleanup_docker.py
 
 The first run builds the four role images (a minute or two); later runs find them by tag.
+
+### Scenarios, concurrency and the gate nodes
+
+Scenarios share the session's stack, up to `RALPHD_L2_CONCURRENCY` open at once (default 8): a
+scenario over the bound waits for a free slot instead of starting. Workers are chosen round-robin
+unless a test names one. `stack.crosstalk([a, b])` takes the scenarios open together and returns a
+problem for each foreign `ns` label held by a worker, foreign run id in a run's events, foreign
+commit in a repo, and job that ran on a worker its label was not on. The fixtures are in
+`tests/e2e/conftest.py`: `l2_stack` (one per session, from `RALPHD_L2_PLACEMENT`) and `scenario`
+(one per test).
+
+The `gate` marker names the e2e nodes that run in the pull-request gate (`-m "e2e and gate"`), the
+others run in the full matrix. It is set by hand, together with the e2e layer, and these nodes carry it:
+
+- `tests/e2e/test_l2_scenarios_docker.py`: a happy path ending `succeeded` and read back through
+  the controller, an agent that exits nonzero ending `failed`, and an agent that hangs ending at the
+  scenario's deadline (`timeout`, the job `aborted`);
+- `tests/e2e/test_l2_install_variants_docker.py`: one worker per install variant, built from the
+  tree's wheel, that signs up and finishes a stub job. `pipx` installs the wheel with pipx
+  (`~/.local/pipx/venvs/ralphd`) and the engine and the mockagent launchers run from that venv.
+  `pipuser` is `pip install --user` on Python 3.11 into a home populated before the install (an
+  ambient `~/.pi/agent/models.json` naming a provider nothing in the run names), with no
+  `PYTHONUSERBASE`, and the engine runs with that `$HOME` (`L2_ENGINE_HOME`). The node asserts the
+  floor interpreter, ralphd imported from the home's user site and the ambient file left as it was.
+  The engine rebuilds `~/.pi/agent/skills` at startup by design, so no skill is placed there.
+  `stack.variant_worker("pipx")` starts one such worker next to the stack's own and removes it by
+  its recorded id on exit.
+
+`tests/e2e/test_l2_concurrency_docker.py` (full matrix) runs two scenarios at once, on two workers
+and on one, and checks `crosstalk` and each scenario's own events and repo, and it sets a fault on
+scenario A's route while B's job runs and finds A faulted and B finished `succeeded`.
+`tests/component/distributed/test_l2_scenario.py` covers the same objects against the fake daemon
+and real loopback sockets: two routes of the proxy in each mode, the scenario's own id, label,
+repo and deadline, the bound, and `crosstalk` over planted foreign data.
+
+Recipes. Run one node alone (each needs the daemon, and the first run builds the images):
+
+    python -m pytest -q tests/e2e/test_l2_scenarios_docker.py -k happy
+    python -m pytest -q tests/e2e/test_l2_install_variants_docker.py -k pipx
+    python -m pytest -q tests/e2e/test_l2_concurrency_docker.py
+
+The gate set is `python -m pytest -q -m "e2e and gate"`. Fewer scenarios at once:
+`RALPHD_L2_CONCURRENCY=2`. A stack killed mid-run is reaped by `python -m ralphd.testing.l2 reap
+--stale`.
 
 ## mockmodel: a scripted model endpoint for tests
 

@@ -37,14 +37,19 @@ from .docker import (
 from .images import ROLE_IMAGE, ImageSet
 from .placement import ROLES, WORKERS, Placement
 from .records import Records
+from .scenario import DEFAULT_DEADLINE, Scenario, last_json
 
 CPUSET_ENV = "RALPHD_L2_CPUSET"
+CONCURRENCY_ENV = "RALPHD_L2_CONCURRENCY"
+DEFAULT_CONCURRENCY = 8
+PROXY_CONTROL_PORT = 8099
 MAX_AGE_S = 3 * 3600
 PORTS = {"controller": 8000, "git": 9418}
-MEM = {"controller": "1g", "cli": "512m", "git": "512m", "worker-1": "3g", "worker-2": "3g"}
+MEM = {"controller": "1g", "cli": "512m", "git": "512m", "worker-1": "3g", "worker-2": "3g",
+       "worker-pipx": "3g", "worker-pipuser": "3g"}
 # role -> (volume purpose, mount point): state that outlives a container restart
 VOLUMES = {"controller": "/state", "git": "/srv/repos", "worker-1": "/state",
-           "worker-2": "/state"}
+           "worker-2": "/state", "worker-pipx": "/state", "worker-pipuser": "/state"}
 # Image Dockerfiles run as uid 1000 and create the mount points, so a fresh volume is theirs.
 KINDS = ("containers", "networks", "volumes")
 
@@ -70,6 +75,17 @@ def cpusets_from_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
         if name and cpus:
             out[name.strip()] = cpus.strip()
     return out
+
+
+def concurrency_from_env(env: Mapping[str, str] | None = None) -> int:
+    """``RALPHD_L2_CONCURRENCY``: how many scenarios share the stack at once (default 8)."""
+    env = os.environ if env is None else env
+    raw = (env.get(CONCURRENCY_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_CONCURRENCY
+    if not raw.isdigit() or int(raw) < 1:
+        raise ValueError(f"{CONCURRENCY_ENV} must be a positive integer, got {raw!r}")
+    return int(raw)
 
 
 def owner_label() -> str:
@@ -182,6 +198,48 @@ def reap_stale(placement: Placement, *, docker: DockerFactory | None = None,
     return reap(placement, all_attempts=True, docker=docker, records=records, select=stale)
 
 
+class ProxyControl:
+    """The stack's fault proxy: one process in the cli container, one named route per scenario."""
+
+    def __init__(self, stack: Stack):
+        self.stack = stack
+        self._lock = threading.Lock()
+        self._up = False
+
+    def start(self) -> ProxyControl:
+        with self._lock:
+            if not self._up:
+                s = self.stack
+                s.dr("cli").run("exec", "-d", s.name("cli"), "python", "/app/faultproxy.py",
+                                "serve", "--control-port", str(PROXY_CONTROL_PORT))
+                deadline = time.monotonic() + 30
+                while True:
+                    r = self.ctl("routes", check=False)
+                    if r.returncode == 0:
+                        break
+                    if time.monotonic() > deadline:
+                        raise StackTimeout("the fault proxy did not start in the cli container")
+                    time.sleep(0.2)
+                self._up = True
+        return self
+
+    def ctl(self, *words: str, check: bool = True):
+        return self.stack.exec("cli", "python", "/app/faultproxy.py", "ctl",
+                               str(PROXY_CONTROL_PORT), *words, check=check, timeout=30)
+
+    def route(self, name: str) -> dict:
+        """A route named ``name`` to the controller, through which that scenario's client goes."""
+        target = self.stack._url("cli", "controller", "http").partition("://")[2]
+        out = self.ctl("route", name, target).stdout.strip()
+        return {"name": name, "port": int(out.split()[1]), "mode": "pass"}
+
+    def mode(self, name: str, mode: str) -> None:
+        self.ctl("mode", name, mode)
+
+    def routes(self) -> dict:
+        return last_json(self.ctl("routes").stdout)
+
+
 # ---- the stack --------------------------------------------------------------------------------
 @dataclass
 class Stack:
@@ -196,10 +254,18 @@ class Stack:
     addr: dict[str, str] = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
     reaped: dict = field(default_factory=dict)      # what the session-start reap removed
+    concurrency: int = field(default_factory=concurrency_from_env)
+    hosts: dict[str, str] = field(default_factory=dict)   # variant worker id -> placement role
+    peak: int = 0                                   # most scenarios open at once so far
 
     def __post_init__(self):
         self.records = self.records or Records(self.placement.redact)
         self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(self.concurrency)
+        self._open = 0
+        self._n = 0
+        self._rr = 0
+        self._proxy: ProxyControl | None = None
         self.owner = owner_label()
         self.created = str(int(time.time()))
 
@@ -207,8 +273,12 @@ class Stack:
     def d(self, endpoint: str) -> Docker:
         return _docker(self.placement, endpoint, self.docker, self.records)
 
+    def placed(self, role: str) -> str:
+        """The placement role a container runs as (a variant worker runs where its host does)."""
+        return role if role in self.placement.roles else self.hosts[role]
+
     def dr(self, role: str) -> Docker:
-        return self.d(self.placement.endpoint_name(role))
+        return self.d(self.placement.endpoint_name(self.placed(role)))
 
     def name(self, role: str) -> str:
         return f"l2-{self.attempt}-{role}"
@@ -231,11 +301,12 @@ class Stack:
 
     # ---- use ----------------------------------------------------------------------------
     def exec(self, role: str, *args: str, input: str | None = None, timeout: float = 300,
-             check: bool = True):
+             check: bool = True, env: Mapping[str, str] | None = None):
+        flags = (["-i"] if input is not None else []) + [
+            x for k, v in (env or {}).items() for x in ("-e", f"{k}={v}")]
         try:
-            return self.dr(role).run("exec", *(["-i"] if input is not None else []),
-                                     self.name(role), *args, input=input, timeout=timeout,
-                                     check=check)
+            return self.dr(role).run("exec", *flags, self.name(role), *args, input=input,
+                                     timeout=timeout, check=check)
         except DockerTimeout as exc:
             raise StackTimeout(str(exc)) from None
 
@@ -244,9 +315,96 @@ class Stack:
         r = self.exec("cli", "python", "/app/l2client.py", "get", path)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
+
+    # ---- scenarios ----------------------------------------------------------------------
+    def repo_url(self, sid: str, worker: str) -> str:
+        return self._url(worker, "git", "git") + f"/{sid}.git"
+
+    def _next(self, worker: str | None) -> tuple[str, str]:
+        with self._lock:
+            self._n += 1
+            if worker is None:
+                worker = WORKERS[self._rr % len(WORKERS)]
+                self._rr += 1
+            return f"s-{self.attempt}-{self._n}", worker
+
+    @contextlib.contextmanager
+    def scenario(self, *, deadline: float = DEFAULT_DEADLINE, worker: str | None = None
+                 ) -> Iterator[Scenario]:
+        """A scenario of its own on this stack: run id, ``ns`` label, job repo and deadline. Blocks
+        while ``concurrency`` scenarios are already open, so a session never runs more than the
+        bound at once. Its label and route are released on exit, whatever the test did."""
+        with self._slots:
+            sid, worker = self._next(worker)
+            sc = Scenario(self, sid, worker, deadline)
+            with self._lock:
+                self._open += 1
+                self.peak = max(self.peak, self._open)
+            try:
+                yield sc.open()
+            finally:
+                try:
+                    sc.close()
+                finally:
+                    with self._lock:
+                        self._open -= 1
+
+    @contextlib.contextmanager
+    def variant_worker(self, variant: str) -> Iterator[str]:
+        """Start one install-variant worker (``pipx`` or ``pipuser``) next to the stack's own,
+        wait until it has signed up with the controller, hand over its worker id, and remove it by
+        its recorded id on exit."""
+        role = f"worker-{variant}"
+        if role not in ROLE_IMAGE:
+            raise ValueError(f"no install variant {variant!r}")
+        self.hosts[role] = WORKERS[0]
+        ep = self.placement.endpoint_name(WORKERS[0])
+        t0 = time.monotonic()
+        self.images.plan_role(ROLE_IMAGE[role])
+        self.images.ensure_role(self.d(ep), ROLE_IMAGE[role])
+        self.timings[f"variant_{variant}_image_s"] = round(time.monotonic() - t0, 3)
+        mark = len(self.objects)
+        try:
+            self._run(role, ["--controller", self._url(role, "controller", "ws") + "/ws/worker",
+                             "--worker-id", role, "--labels",
+                             f"pool=l2,host={ep},variant={variant}"])
+            self.exec("cli", "python", "/app/l2client.py", "wait-workers",
+                      str(len(WORKERS) + 1), "--timeout", str(self.deadline),
+                      timeout=self.deadline + 30)
+            yield role
+        finally:
+            mine, self.objects[mark:] = self.objects[mark:], []
+            for kind in KINDS:
+                remove_ids(self.d(ep), kind, [oid for _, k, oid in mine if k + "s" == kind])
+
+    def fault_proxy(self) -> ProxyControl:
+        with self._lock:
+            if self._proxy is None:
+                self._proxy = ProxyControl(self)
+        return self._proxy.start()
+
+    def crosstalk(self, scenarios: list[Scenario]) -> list[str]:
+        """What one scenario saw of another's, as a list of problems. ``scenarios`` are all the
+        scenarios open on this stack, still open. Each one's job must have run on the worker its
+        label was on, that worker must hold the ``ns`` labels of the listed scenarios placed on it
+        and no other, its events must name only its own run id, and its repo only its own commits."""
+        problems = []
+        for s in scenarios:
+            seen = s.observed()
+            if seen["worker"] not in (None, s.worker):
+                problems.append(f"{s.id}: ran on {seen['worker']}, label was on {s.worker}")
+            want = sorted(x.ns for x in scenarios if x.worker == s.worker)
+            if seen["worker_labels"] != want:
+                problems.append(f"{s.id}: {s.worker} holds {seen['worker_labels']}, want {want}")
+            if set(seen["event_run_ids"]) - {s.id}:
+                problems.append(f"{s.id}: events name {seen['event_run_ids']}")
+            if set(seen["repo_ids"]) - {s.id}:
+                problems.append(f"{s.id}: repo names {seen['repo_ids']}")
+        return problems
+
     # ---- bring-up -----------------------------------------------------------------------
     def _url(self, from_role: str, to_role: str, scheme: str) -> str:
-        if self.placement.same_endpoint(from_role, to_role):
+        if self.placement.same_endpoint(self.placed(from_role), to_role):
             return f"{scheme}://{to_role}:{PORTS[to_role]}"
         return f"{scheme}://{self.addr[to_role]}"
 
@@ -255,14 +413,14 @@ class Stack:
             not self.placement.same_endpoint(role, r) for r in ROLES)
 
     def _volume(self, role: str) -> str:
-        ep = self.placement.endpoint_name(role)
+        ep = self.placement.endpoint_name(self.placed(role))
         vid = self.d(ep).out("volume", "create", *label_args("--label", self.labels(
             **{ROLE_LABEL: role})), f"l2-{self.attempt}-{role}")
         self._record(ep, "volume", vid)
         return f"l2-{self.attempt}-{role}"
 
     def _run(self, role: str, args: list[str], env: dict | None = None) -> None:
-        ep = self.placement.endpoint_name(role)
+        ep = self.placement.endpoint_name(self.placed(role))
         extra: list[str] = []
         if self.cpusets.get(ep):
             extra += ["--cpuset-cpus", self.cpusets[ep]]

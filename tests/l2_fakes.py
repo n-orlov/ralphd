@@ -26,6 +26,12 @@ class FakeDaemon:
         self.fail: list = []                    # predicates (host, args) -> Result | None
         self.refuse_rm = False                  # leave objects behind: a daemon that ignores rm
         self.workers_online = 2
+        self.outcome = "succeeded"              # what a fake `l2client submit` reports
+        self.controller: dict[str, object] = {}  # GET path -> body, for `l2client get`
+        self.git_logs: dict[str, str] = {}      # bare repo name -> `git log` stdout
+        self.worker_labels: dict[str, set[str]] = {}
+        self.routes: dict[str, dict] = {}       # fault proxy route name -> {port, mode, target}
+        self.calls: list[dict] = []             # l2client and faultproxy calls, in order
         self._n = 0
 
     # ---- the runner ---------------------------------------------------------------------
@@ -98,11 +104,7 @@ class FakeDaemon:
         if a[0] == "port":
             return Result(0, "0.0.0.0:49153\n")
         if a[0] == "exec":
-            tail = " ".join(a)
-            if "wait-workers" in tail:
-                return Result(0, json.dumps({"online": ["worker-1", "worker-2"][
-                    :self.workers_online]}) + "\n")
-            return Result(0, json.dumps({"status": 200, "body": {}}) + "\n")
+            return self._exec(a)
         if a[0] == "ps":
             return self._ls(st["containers"], a)
         if a[:2] == ["network", "ls"]:
@@ -116,6 +118,79 @@ class FakeDaemon:
         if a[:2] == ["volume", "rm"]:
             return self._rm(st["volumes"], [x for x in a[2:] if not x.startswith("-")])
         return Result(1, "", f"fake daemon: unsupported {a}")
+
+    def _exec(self, a: list[str]) -> Result:
+        """``docker exec [-i] [-d] [-e K=V]... NAME cmd...``: l2client, the fault proxy and a few
+        shell commands the harness runs, answered the way the real ones answer."""
+        i, env = 1, {}
+        while a[i].startswith("-"):
+            if a[i] == "-e":
+                k, _, v = a[i + 1].partition("=")
+                env[k] = v
+                i += 1
+            i += 1
+        name, cmd = a[i], a[i + 1:]
+        text = " ".join(cmd)
+        call = {"name": name, "cmd": cmd, "env": env}
+        if "l2client.py" in text:
+            sub = cmd[cmd.index("/app/l2client.py") + 1:]
+            self.calls.append({**call, "kind": "l2client", "sub": sub})
+            return self._l2client(sub, env)
+        if "faultproxy.py" in text:
+            self.calls.append({**call, "kind": "faultproxy"})
+            return self._faultproxy(cmd)
+        if cmd[:1] == ["git"] and "log" in cmd:
+            repo = cmd[2].rstrip("/").rpartition("/")[2]
+            return Result(0, self.git_logs.get(repo, "seed\n"))
+        self.calls.append({**call, "kind": "exec"})
+        return Result(0, json.dumps({"status": 200, "body": {}}) + "\n")
+
+    def _l2client(self, sub: list[str], env: dict) -> Result:
+        if sub[0] == "wait-workers":
+            return Result(0, json.dumps({"online": ["worker-1", "worker-2"][
+                :self.workers_online]}) + "\n")
+        if sub[0] == "labels":
+            held = self.worker_labels.setdefault(sub[1], set())
+            for i, x in enumerate(sub):
+                if x == "--add":
+                    held.add(sub[i + 1])
+                if x == "--remove":
+                    held.discard(sub[i + 1])
+            return Result(0, json.dumps({"worker_id": sub[1], "labels": sorted(held)}) + "\n")
+        route = self._route_of(env)
+        if route is not None and route["mode"] != "pass":
+            return Result(3, json.dumps({"fault": True, "error": "ConnectError: faulted"}) + "\n")
+        if sub[0] == "submit":
+            return Result(0, json.dumps({"kind": self.outcome, "state": self.outcome}) + "\n")
+        if sub[0] == "get":
+            path = sub[1]
+            body = self.controller.get(path, {})
+            if path == "/workers":
+                body = {"online": ["worker-1"], "labels": {
+                    w: sorted(v) for w, v in self.worker_labels.items()}}
+            return Result(0, json.dumps({"status": 200, "body": body}) + "\n")
+        return Result(0, json.dumps({"status": 200, "body": {}}) + "\n")
+
+    def _route_of(self, env: dict) -> dict | None:
+        base = env.get("L2_CONTROLLER", "")
+        for r in self.routes.values():
+            if base == f"http://127.0.0.1:{r['port']}":
+                return r
+        return None
+
+    def _faultproxy(self, cmd: list[str]) -> Result:
+        sub = cmd[cmd.index("/app/faultproxy.py") + 1:]
+        if sub[0] == "serve":
+            return Result(0)
+        words = sub[2:]               # ctl PORT <words>
+        if words[0] == "route":
+            self.routes[words[1]] = {"port": 40000 + len(self.routes), "mode": "pass",
+                                     "target": words[2]}
+            return Result(0, f"ok {self.routes[words[1]]['port']}\n")
+        if words[0] == "mode":
+            self.routes[words[1]]["mode"] = words[2]
+            return Result(0, f"ok {words[2]}\n")
+        return Result(0, json.dumps(self.routes) + "\n")
 
     @staticmethod
     def _labels(a: list[str]) -> dict[str, str]:

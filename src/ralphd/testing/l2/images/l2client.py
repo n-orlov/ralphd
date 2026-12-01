@@ -7,6 +7,10 @@
       (the worker SIGKILLs the engine tree) and report kind=timeout. Prints one JSON line.
   l2client.py job ID                    GET /jobs/ID
   l2client.py get PATH                  GET PATH on the controller (status code + body as JSON)
+
+L2_CONTROLLER names the route a command goes through (a scenario's own fault-proxy route, or the
+controller). A transport failure, which a fault on that route causes, prints one JSON line
+``{"fault": true, "error": ...}`` and exits 3.
 """
 from __future__ import annotations
 
@@ -93,7 +97,18 @@ def submit(spec: dict, deadline: float, poll: float = 0.2) -> int:
     return 0
 
 
+FAULT_EXIT = 3
+
+
 def main() -> int:
+    try:
+        return run()
+    except httpx.HTTPError as exc:
+        print(json.dumps({"fault": True, "error": f"{type(exc).__name__}: {exc}"}))
+        return FAULT_EXIT
+
+
+def run() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     w = sub.add_parser("wait-workers")

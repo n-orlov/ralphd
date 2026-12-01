@@ -45,12 +45,21 @@ PY_BASE = "python:3.12-slim"
 ROLES: dict[str, dict] = {
     "controller": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control"]},
     "worker": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control", "wheels"]},
-    "cli": {"base": PY_BASE, "copy": ["wheels", "l2client.py"]},
+    "cli": {"base": PY_BASE, "copy": ["wheels", "l2client.py", "faultproxy.py"]},
     "git": {"base": "alpine:3.21", "copy": []},
+    # install variants of the worker (PRD E.1), each built from the tree's wheel. Not part of the
+    # stack's roles: Stack.variant_worker ensures one when a test asks for it.
+    "worker-pipx": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control", "wheels"]},
+    "worker-pipuser": {"base": "python:3.11-slim",
+                       "copy": ["requirements-proto.txt", "l2control", "wheels"]},
 }
+VARIANTS = ("pipx", "pipuser")
+# the roles of the stack itself: planned and ensured with it. A variant is planned when asked for.
+STACK_ROLES = tuple(r for r in ROLES if not r.startswith("worker-"))
 # the image each placement role runs
 ROLE_IMAGE = {"controller": "controller", "cli": "cli", "git": "git",
-              "worker-1": "worker", "worker-2": "worker"}
+              "worker-1": "worker", "worker-2": "worker", "worker-pipx": "worker-pipx",
+              "worker-pipuser": "worker-pipuser"}
 ARCH = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64", "amd64": "amd64"}
 
 
@@ -96,6 +105,8 @@ def assemble(role: str, out_dir: str | Path, *, wheel: str | Path | None) -> Pat
                                  f"{WHEEL_ENV}")
             dst.mkdir()
             shutil.copy(wheel, dst)
+        elif item == "faultproxy.py":
+            shutil.copy(PKG / item, dst)
         else:
             shutil.copy(IMAGES / item, dst)
     return ctx
@@ -166,6 +177,8 @@ class ImageSet:
         self.planned = planned
         self.records = records or Records(placement.redact)
         self._docker = docker or self._default_docker
+        self._wheel: Path | None = None
+        self._work: Path | None = None
 
     # ---- planning -----------------------------------------------------------------------
     @classmethod
@@ -176,16 +189,29 @@ class ImageSet:
         self = cls(placement, {}, docker=docker, records=records)
         work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="ralphd-l2-ctx-"))
         wheel = wheel or os.environ.get(WHEEL_ENV) or None
-        if wheel is None and any("wheels" in ROLES[r]["copy"] for r in (roles or ROLES)):
+        if wheel is None and any("wheels" in ROLES[r]["copy"] for r in (roles or STACK_ROLES)):
             wheel = build_wheel(work / "wheel")
-        probe = self._docker(placement.endpoint_of("controller"), placement.endpoint_name(
-            "controller"))
-        for role in roles or ROLES:
-            ctx = assemble(role, work / "ctx", wheel=wheel)
-            base = f"{ROLES[role]['base']}@{base_digest(probe, ROLES[role]['base'])}"
-            self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
+        self._wheel, self._work = wheel, work
+        for role in roles or STACK_ROLES:
+            self._plan_role(role)
         records.emit("images.plan", tags={r: p.hash for r, p in self.planned.items()})
         return self
+
+    def _plan_role(self, role: str) -> Planned:
+        probe = self._docker(self.placement.endpoint_of("controller"),
+                             self.placement.endpoint_name("controller"))
+        ctx = assemble(role, self._work / "ctx", wheel=self._wheel)
+        base = f"{ROLES[role]['base']}@{base_digest(probe, ROLES[role]['base'])}"
+        self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
+        return self.planned[role]
+
+    def plan_role(self, role: str) -> Planned:
+        """Plan one more role (an install variant) from the wheel and work directory this set
+        was planned with."""
+        if role not in self.planned:
+            self._plan_role(role)
+            self.records.emit("images.plan", tags={role: self.planned[role].hash})
+        return self.planned[role]
 
     def _default_docker(self, endpoint: str, key: str) -> Docker:
         return Docker(endpoint, key=key, redact=self.placement.redact, emit=self.records.emit)
