@@ -1178,7 +1178,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_tier_shim_guard.py (a source `smoke` marker on a fast-only reference
     # node is dropped, a node given `smoke` after the shim is named), measured
     # the same way -> 42/2.
-    "component": {"tests": 42, "modules": 2},
+    # Task 002: +2 tests / +2 modules (tests/component/engine/
+    # test_runner_cancel_before_setsid.py, test_engine_port_zero.py), measured
+    # `.venv/bin/python -m pytest -q --collect-only -m component` -> 44/4.
+    "component": {"tests": 44, "modules": 4},
     "e2e": {"tests": 0, "modules": 0},
 }
 
