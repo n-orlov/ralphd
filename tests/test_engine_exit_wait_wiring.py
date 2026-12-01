@@ -51,6 +51,12 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "it deliberately swallows TimeoutExpired on one branch and is "
          "never wired to tests/flows/flowlib"),
     ],
+    "component/engine/test_mockagent_dsl.py": [
+        (re.compile(r"^\s*assert proc\.wait\(timeout=30\) == 130\s*$"),
+         "proc is the mockagent process the hang-step node spawned itself "
+         "(`_spawn`) and has just sent SIGTERM; it asserts mockagent's own "
+         "exit status 130, never an engine exit"),
+    ],
     "test_cli_watch_resumed_run.py": [
         (re.compile(r"self\.proc\.wait\(timeout="),
          "Watcher.proc is the `ralphctl watch` CLI subprocess it drives, "
