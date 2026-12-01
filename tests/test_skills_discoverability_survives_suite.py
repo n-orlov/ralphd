@@ -90,7 +90,7 @@ SAFE_SUITE_SUBSET = [
 # their child engine's startup touch `ambient_home` at all.
 PREVIOUSLY_AMBIENT_SUBSET = [
     "tests/test_iteration_env_strip.py",
-    "tests/test_stagnation_signature.py",
+    "tests/component/engine/test_stagnation_signature.py",
 ]
 
 
@@ -165,8 +165,8 @@ def test_skill_placed_in_operator_home_survives_a_real_subset_from_task_002s_att
     )
 
     subset = [
-        "tests/test_engine_budget_seed.py",
-        "tests/test_status_max_approaches.py",
+        "tests/component/spend/test_engine_budget_seed.py",
+        "tests/component/engine/test_status_max_approaches.py",
     ]
     res = _run_pytest_subset(operator_home, subset)
     assert res.returncode == 0, (
