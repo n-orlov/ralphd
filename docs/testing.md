@@ -108,7 +108,7 @@ both tiers.
 
 A moved module's ids reach the lists through the **rename map**,
 `tests/data/layers/rename-map.json`: old node-id prefix to new node-id prefix.
-A key is a module path (`tests/test_x.py`), a `module::name` for a test or class
+A key is a module path (`tests/<module>.py`), a `module::name` for a test or class
 split off its module (so one module may map to two layers), or a directory ending
 in `/`. The longest matching key wins and a parametrize suffix is carried over.
 The ratchet allowlists of the other guards are keyed by module path, and a move
