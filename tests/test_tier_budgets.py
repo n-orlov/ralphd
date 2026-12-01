@@ -1185,7 +1185,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # tests/component/container/test_dockerfile_arch_guard.py, tests/component/
     # docs/test_lane_flag_guard.py), measured `.venv/bin/python -m pytest -q
     # --collect-only -m component` -> 67/7.
-    "component": {"tests": 67, "modules": 7},
+    # Task 004: +52 tests / +2 modules (tests/component/engine/
+    # test_mockagent_hats.py, test_mockagent_dsl.py), measured the same way
+    # -> 119/9.
+    "component": {"tests": 119, "modules": 9},
     "e2e": {"tests": 0, "modules": 0},
 }
 

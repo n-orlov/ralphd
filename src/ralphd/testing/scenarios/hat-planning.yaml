@@ -1,0 +1,12 @@
+name: hat-planning
+description: the planner proposes three tasks of its own; the engine ingests them and moves to the worker
+expect: {state: succeeded}
+phases:
+  planning:
+    - think: "Splitting the goal into three parts."
+    - claim:
+        goal: "mockagent planning scenario"
+        tasks:
+          - {id: "001", title: "mockagent planned one", successCriteria: "part one holds"}
+          - {id: "002", title: "mockagent planned two", successCriteria: "part two holds"}
+          - {id: "003", title: "mockagent planned three", successCriteria: "part three holds"}

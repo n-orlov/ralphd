@@ -272,6 +272,90 @@ fails if it waits out a fixed deadline. The stub-supervisor wait
 (`_wait_for_supervisor` in `tests/test_cli_start_nodetach.py`, imported by the
 resume and LLM-header modules) goes through it.
 
+## mockagent: a scripted agent for tests
+
+`python -m ralphd.testing.mockagent` (package `src/ralphd/testing/mockagent/`) is an agent
+that answers the engine's hats from a scenario file instead of a model. It needs no network
+and no credential, and it ships in the wheel so an installed worker can run it too. Nothing in
+it delegates to a stub program: every hat is answered by mockagent itself.
+
+### Front-ends
+
+One scenario, three wire protocols. The front-end is `MOCKAGENT_FRONTEND` (`pi`, `claude` or
+`codex`), else it is read off the agent argv (`exec` is `codex`, the stream-json flags are
+`claude`, anything else is `pi`).
+
+| front-end | speaks | how the engine reaches it |
+|---|---|---|
+| `pi` | `pi -p --mode json` NDJSON events | a `pi` launcher first on the engine's `PATH` |
+| `claude` | Claude Code's stream-json control protocol, driven by the real `claude_agent_sdk` (the `dev` extra installs it) | `RALPHD_CLAUDE_CLI_PATH` names a launcher |
+| `codex` | `codex exec --json` NDJSON events | `RALPHD_CODEX_CLI_PATH` names a launcher |
+
+`python -m ralphd.testing.mockagent launchers DIR` writes executable `pi`, `claude` and `codex`
+launchers into `DIR`. A job runs a hat on a front-end with the job's `harnesses` and `models`
+entries for that hat; a test points the engine's `PATH` and the two CLI-path variables at
+the launchers and names no stub directory. The `codex` wrapper refuses to start without a
+gateway profile, so a test sets `AWS_BEARER_TOKEN_BEDROCK` and `AIGW_OPENAI_BASE_URL` to
+placeholders that name nothing.
+
+### Scenarios and the shared directory
+
+A scenario is a YAML file. `MOCKAGENT_SCENARIO` is a path or a bare name from the one shared
+directory, `src/ralphd/testing/scenarios/` (`python -m ralphd.testing.mockagent list` and
+`path` show it). Component tests and the L2 harness read scenarios from that directory and
+nowhere else. With no scenario every hat gives its contract's happy answer.
+
+Top-level keys: `name`, `description`, `expect` (what the harness asserts: `state` is
+`succeeded`, `failed` or `timeout`; mockagent never reads it), `model` (the model name reported
+in usage) and `phases`. `phases` maps a hat to its steps. The hats are `planning`, `worker`,
+`verify`, `review`, `plan_review`, `verdict_gate`, `steer`, `reflect` and `router`, found by
+the role line the engine writes into each prompt (the router's two questions carry none and are
+told apart by their first sentence). A hat's body is a step list that every visit runs, or
+`{visits: [[steps], [steps]]}`: visit n runs entry n and the last entry repeats. Visits are
+counted per hat in `.mockagent-visits.json` in the run directory. Strings in a step may use
+`{run_id}`, `{task_id}`, `{visit}` and `{phase}`.
+
+A step is a one-key mapping (`- think: text`) or a bare name. The eight steps:
+
+- `think`: text, sent as a thinking block.
+- `tool_call`: `{name, args, result?, run?, sleep?}`, a tool call and its result. With `run` the
+  command really runs in the workspace (a string, or `true` for `args.command`) and its output
+  is the result. A failing command reports an error result.
+- `file_edit`: `{path, content, append?, commit?, push?}`, writes the file in the workspace,
+  optionally commits it and pushes. Reported as a `write` tool call.
+- `claim`: the hat's contract payload. The argument is a mapping merged over the hat's default
+  payload (a string is its `verdict`). A planner's claim takes `tasks` and `goal` and writes
+  `plan-proposal.json`. A rejecting `review` or `verdict_gate` claim takes `findings` and writes
+  the findings files the payload points at. The `router` answers its edge question with the
+  first legal option and its task question with the deterministic pick, unless the claim says
+  otherwise. A `reflect` claim writes the report and the suggestions diff.
+- `fail`: `{exit?, text?}` or an exit code. Final text, then a non-zero exit.
+- `hang`: `{after_text?}`. Sends some traffic first (unless `after_text: false`), then sleeps
+  until a signal ends it (exit 130).
+- `ignore_signal`: `true` or `false`. A later `hang` ignores SIGINT, SIGTERM and SIGHUP, so
+  only SIGKILL of the tree or the engine's own deadline ends it.
+- `emit_usage`: a mapping merged into the usage the turn reports, with the keys
+  `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` and `cost_usd`.
+  Each front-end renders them in its own shape.
+
+The shipped scenarios are one per hat (`hat-<hat>.yaml`), each shaped to take that hat's next
+transition: a plan the engine ingests, an objection and a revision, a worker that edits the
+workspace, a rejected then verified task, a verified review, an agreeing verdict gate, an
+operator message settled by the steer hat, a reflection report, and a router that picks the
+second task.
+
+### The observation log
+
+Every invocation appends one JSON line to `$MOCKAGENT_OBSERVE`, else to
+`.mockagent-observed.jsonl` in `$RALPHD_RUN_DIR` (the working directory when neither is set).
+A test asserts on it. The fields are `argv`, `env_names` (names only: the only values recorded
+are the `MOCKAGENT_*` settings), `cwd`, `uid` and `stdin_sha256` (the digest of the prompt the
+agent read: stdin for `pi` and `codex`, the first user message for `claude`), plus `frontend`,
+`hat`, `visit`, `task_id`, `scenario`, `answered_by` (always `mockagent`) and `stub_programs`
+(the programs run on a hat's behalf, always empty). The tests under `tests/component/engine/`
+(`test_mockagent_hats.py`, `test_mockagent_dsl.py`) read it to prove that mockagent answered
+the hat itself on each front-end.
+
 ## Loop-driving tests must be bounded
 
 A test that drives the engine loop through `run_job`, `_run_job_core` or

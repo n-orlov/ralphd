@@ -1,0 +1,9 @@
+name: hat-plan_review
+description: the peer plan review objects once, the planner revises, the second review approves
+expect: {state: succeeded}
+phases:
+  plan_review:
+    visits:
+      - - think: "The plan has no ordering."
+        - claim: {verdict: objected, reason: "order the tasks"}
+      - - claim: {verdict: approved}

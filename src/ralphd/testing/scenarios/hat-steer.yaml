@@ -1,0 +1,13 @@
+name: hat-steer
+description: the worker waits for the test's release file, so an operator message is pending when it ends; the steer hat settles it
+expect: {state: succeeded}
+phases:
+  worker:
+    - tool_call:
+        name: bash
+        args: {command: "hold"}
+        run: "i=0; while [ ! -e \"$RALPHD_RUN_DIR/release\" ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done"
+    - claim: complete
+  steer:
+    - think: "Reading the operator's message."
+    - claim: {settled: true, notes: "no plan change"}

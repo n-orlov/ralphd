@@ -1,0 +1,7 @@
+name: hat-review
+description: the reviewer verifies the finished plan
+expect: {state: succeeded}
+phases:
+  review:
+    - think: "Checking the requirements against the tasks."
+    - claim: {verdict: verified}

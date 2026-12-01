@@ -1,0 +1,8 @@
+name: hat-verify
+description: the task verifier rejects the first attempt of a task, then verifies
+expect: {state: succeeded}
+phases:
+  verify:
+    visits:
+      - - claim: {verdict: rejected, reason: "the first attempt is not done"}
+      - - claim: {verdict: verified}

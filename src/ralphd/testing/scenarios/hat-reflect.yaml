@@ -1,0 +1,7 @@
+name: hat-reflect
+description: the reflector writes its report and suggestions after the run ends
+expect: {state: succeeded}
+phases:
+  reflect:
+    - think: "Summarising what worked."
+    - claim: {}
