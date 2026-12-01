@@ -103,6 +103,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import docker_image_share
 from tests.conftest import RALPHCTL
 
 REPO = Path(__file__).parent.parent
@@ -287,21 +288,36 @@ def test_image():
     # session left in this repo, which the build context walk would
     # otherwise trip over (see `_reap_stale_litter`).
     _reap_stale_litter()
-    res = subprocess.run(
-        [REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile"),
-         "-t", BASE_IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}", str(REPO)],
-        capture_output=True, text=True, timeout=1800)
-    assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
-    res = subprocess.run(
-        [REAL_DOCKER, "build", "-f", str(OVERLAY_DOCKERFILE),
-         "--build-arg", f"BASE_IMAGE={BASE_IMAGE_TAG}",
-         "-t", IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}",
-         str(REPO / "tests")],
-        capture_output=True, text=True, timeout=300)
-    assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
+
+    def build() -> None:
+        res = subprocess.run(
+            [REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile"),
+             "-t", BASE_IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}", str(REPO)],
+            capture_output=True, text=True, timeout=1800)
+        assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
+        res = subprocess.run(
+            [REAL_DOCKER, "build", "-f", str(OVERLAY_DOCKERFILE),
+             "--build-arg", f"BASE_IMAGE={BASE_IMAGE_TAG}",
+             "-t", IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}",
+             str(REPO / "tests")],
+            capture_output=True, text=True, timeout=300)
+        assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
+
+    def present() -> bool:
+        return subprocess.run([REAL_DOCKER, "image", "inspect", IMAGE_TAG],
+                              capture_output=True, timeout=60).returncode == 0
+
+    def remove() -> None:
+        subprocess.run([REAL_DOCKER, "rmi", "-f", IMAGE_TAG], capture_output=True)
+        subprocess.run([REAL_DOCKER, "rmi", "-f", BASE_IMAGE_TAG], capture_output=True)
+
+    # Shared across the xdist workers of this host: the first user builds,
+    # the last one removes (`tests/docker_image_share.py`). Serially, each
+    # module still builds and removes the image itself.
+    state = docker_image_share.state_path(IMAGE_TAG)
+    docker_image_share.acquire(state, build, present)
     yield IMAGE_TAG
-    subprocess.run([REAL_DOCKER, "rmi", "-f", IMAGE_TAG], capture_output=True)
-    subprocess.run([REAL_DOCKER, "rmi", "-f", BASE_IMAGE_TAG], capture_output=True)
+    docker_image_share.release(state, remove)
 
 
 @pytest.fixture(scope="module")
@@ -309,7 +325,13 @@ def work_root():
     """Everything under here is bind-mounted into siblings (via the
     hostpath-wrapper's REPO-prefix translation), so it must live under this
     repo's own workspace root -- never /tmp."""
-    root = REPO / f".docker-e2e-tmp-{uuid.uuid4().hex[:8]}"
+    # Built under a name `_reap_stale_litter` does not glob, then renamed
+    # into place with its session marker already written: a concurrent
+    # module's sweep (xdist workers start their fixtures in lockstep) must
+    # never see a `.docker-e2e-tmp-*` directory whose marker is missing or
+    # half-written, or it reads the live registry as litter and deletes it.
+    tag = uuid.uuid4().hex[:8]
+    root = REPO / f".docker-e2e-stage-{tag}"
     ws = root / "ws"
     ws.mkdir(parents=True)
     (root / "registry").mkdir()
@@ -322,6 +344,7 @@ def work_root():
     # whoever sweeps stale litter later can tell a live registry from a
     # dead one by this marker (`_is_stale_litter`).
     (root / SESSION_MARKER).write_text(f"{os.getpid()}\n")
+    root = root.rename(REPO / f".docker-e2e-tmp-{tag}")
     yield root
     # root first (the task record's own directory, if any test in this
     # module left one behind), then the ordinary unprivileged sweep.

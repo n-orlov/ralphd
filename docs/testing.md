@@ -417,6 +417,17 @@ carry is a new offender. The shim's own proof module is the one exemption beside
 New tests drive mockagent with a scenario instead. Migrating the listed modules and then
 removing the shims is later work.
 
+The listed modules run on the shims as one targeted run, by the list itself:
+`pytest -q -n 8 --dist loadfile $(cat tests/data/ratchets/stub-env-allowlist.txt)`. The
+docker-tier modules among them all use the module-scoped `test_image` fixture of
+`tests/test_docker_sibling_e2e.py`, which `tests/docker_image_share.py` shares across the xdist
+workers of one host. Under a file lock, the first live user builds the image and the last one
+removes it, so no worker removes the image, or lets the daemon collect its layers, while
+another worker builds or uses it. A serial run, as in the Jenkins docker lane, still builds and
+removes it once per module. The fixture's `work_root` is built under a staging name and renamed
+into place once its owner marker is written, so a concurrent module's stale-litter sweep never
+reads a live registry as litter.
+
 ## mockmodel: a scripted model endpoint for tests
 
 `python -m ralphd.testing.mockmodel serve` (package `src/ralphd/testing/mockmodel/`) is an HTTP
