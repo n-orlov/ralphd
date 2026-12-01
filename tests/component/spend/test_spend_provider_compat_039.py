@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.component.spend.test_budget_spend_provider import _docker_runs, _entry, _job_path, ctl  # noqa: F401
-from tests.test_cli_docker import Ctl
+from tests.component.cli.test_cli_docker import Ctl
 
 from ralphd.engine import spend_caps
 from ralphd.engine.config import JobConfig

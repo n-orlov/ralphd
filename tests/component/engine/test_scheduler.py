@@ -15,7 +15,7 @@ import json
 
 import pytest
 from tests.conftest import STUB_PI, LiveRun  # noqa: F401
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 
 @pytest.fixture

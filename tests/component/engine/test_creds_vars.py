@@ -10,7 +10,7 @@ import json
 import stat
 
 import pytest
-from tests.test_cli_docker import Ctl
+from tests.component.cli.test_cli_docker import Ctl
 
 from ralphd.engine import creds, redact
 

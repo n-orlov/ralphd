@@ -39,7 +39,7 @@ import pytest
 
 import json
 
-from tests.flows.flowlib import (assert_step_sequence, events, events_of,
+from tests.flowlib import (assert_step_sequence, events, events_of,
                                  flow_steps, status, tasks, wait_engine_exit)
 
 # Task cure-01-01 (requirement I): the deadline this module gives a real

@@ -37,7 +37,7 @@ import pytest
 
 import json
 
-from tests.flows.flowlib import (assert_step_sequence, events_of, flow_steps,
+from tests.flowlib import (assert_step_sequence, events_of, flow_steps,
                                  status, wait_engine_exit)
 
 OBLIGATION = "requirement Z.9: mint a token from the sealed vault"

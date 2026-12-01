@@ -2369,7 +2369,7 @@ full state copy per line (the 0.26 shape, `version` 4, now refused like any
 other wrong version). It matters because `load_index` reads the whole file
 on every tail call, and a whole tail call -- transcript, index and side
 state together -- reads at most 1,000,000 bytes on PRD Q's fixtures
-(`tests/test_tail_whole_call_read_bound.py`). `decode_index` refuses
+(`tests/component/hub/test_tail_whole_call_read_bound.py`). `decode_index` refuses
 columns that are missing, of unequal length, non-integer, or that name a
 state that does not exist; decoded checkpoints naming the same state share
 one dict, so each distinct state's shape is validated once and readers
@@ -2406,7 +2406,7 @@ copy at every shard boundary, which would otherwise reintroduce the same
 O(distinct states<sup>2</sup>) cost across shards alone. One more open
 tool call now costs one new `tool_pending` entry's own bytes, on every
 sequence a transcript can carry, not a fresh copy of every entry already
-open (`tests/test_render_index_linear_writer.py`).
+open (`tests/component/hub/test_render_index_linear_writer.py`).
 
 **Write timing.** `engine/runner.py`'s `pump()` -- the one place
 `output.jsonl` is written *while the iteration is still running* -- feeds
@@ -3000,10 +3000,10 @@ Without the boundary (`separated()` false -- the whole test suite, `docker run
 lands owned by the agent uid exactly as every other file does, and the engine
 logs exactly one warning per process the first time it happens -- the same
 degrade-don't-fail discipline every other function in `privsep.py` already
-follows, not a second code path. `tests/test_engine_uid_docker.py`'s
+follows, not a second code path. `tests/e2e/test_engine_uid_docker.py`'s
 `test_a_worker_iteration_cannot_kill_the_engine` proves the root-owned shape in
 a real container (ownership, mode, and a `docker exec --user 1000:1000` write
-attempt refused with `Permission denied`); `tests/test_engine_uid_boundary.py`
+attempt refused with `Permission denied`); `tests/component/container/test_engine_uid_boundary.py`
 covers the degrade and the elevate/restore bracketing at the fast-lane tier.
 
 ### Run-dir schema version (PRD req 18)
@@ -4141,7 +4141,7 @@ bounded in turn: `log_render.render_tail_lines` (task 043/H.1) renders
 backwards from the newest `ralphd.iteration` boundary in growing chunks
 (1, 2, 4, 8... boundaries back) instead of rendering the full blob and
 slicing, byte-identical to the old output across a many-delta thinking
-flood (task 044/H.2, `tests/test_log_render_bounded_tail.py`); the route
+flood (task 044/H.2, `tests/component/cli/test_log_render_bounded_tail.py`); the route
 itself is `ETag`-conditional and cache-keyed on the newest iteration's
 number and transcript size (task 045/H.3); a LIVE run's fetch from the
 container asks `GET /logs?tail=N` for a bound derived from the requested
@@ -4161,7 +4161,7 @@ the moment it has collected enough content lines, so `merged_lines(...,
 tail=N)` -- and, through it, `engine.api`'s `GET /logs?tail=N` and the
 hub's dead-run fallback, `ui_server`'s new nested `_fetch_dead_tail` -- read
 only the iterations a tail actually needs.
-`tests/test_log_merge_bounded_reads.py::
+`tests/component/hub/test_log_merge_bounded_reads.py::
 test_merged_lines_reads_a_bounded_number_of_iteration_transcripts_regardless_of_run_length`
 pins this as work, not just output: a run of 300 iterations and a run of
 3000, one content line each, both cost exactly 200 `output.jsonl` reads to
@@ -4209,7 +4209,7 @@ arrive, decode, and then be silently discarded rather than painted over the
 newer screen. The same guard, checked a second time against a per-render
 `loadSeq` counter, catches a slow *periodic refresh* tick response landing
 after a newer tick of the *same* render superseded it. A test in
-`tests/test_docs_semantics.py` derives this paragraph's claim from the code
+`tests/component/docs/test_docs_semantics.py` derives this paragraph's claim from the code
 (the `myGen !== renderGeneration` guard is present in both renderers) and
 fails, by mutation, if the guard is removed.
 
@@ -4799,7 +4799,7 @@ decoy planted ahead of this repository on `PYTHONPATH` (F2/#74, #64, #50),
 and a fresh, empty `$HOME`. The docker tier is filtered out (`-m "not
 docker"`) rather than run nested, since this container always has a real,
 working docker socket bind-mounted in — there is no clean self-skip to fall
-into. `tests/test_host_like_pytest_script.py` proves the mechanism by
+into. `tests/component/docs/test_host_like_pytest_script.py` proves the mechanism by
 running a throwaway probe module through it and reading the properties back
 from inside the subprocess.
 
@@ -4807,7 +4807,7 @@ This script's `$HOME` being fresh and *empty* is itself a blind spot:
 `check_hat_routes` (§5, `engine/llm.py`) documents an empty provider list as
 "this profile hasn't declared anything yet" and skips its whole check, so a
 host_like_pytest.sh run is silent about the ambient-`$HOME`-read class §5
-and `tests/test_ambient_home_allowlist_guard.py` close (#83, #85).
+and `tests/unit/test_ambient_home_allowlist_guard.py` close (#83, #85).
 
 ### `scripts/host_like_dev_layout.sh` — install layout and dotfiles
 
@@ -4834,8 +4834,8 @@ environment-only shape cannot reach:
   re-reads that skill's `SKILL.md` and reports on stdout whether it
   survived — the #83 class is exactly a suite run silently deleting it.
 
-`tests/test_host_like_dev_layout_script.py` proves the mechanism the same
-way `tests/test_host_like_pytest_script.py` does for the environment-only
+`tests/component/docs/test_host_like_dev_layout_script.py` proves the mechanism the same
+way `tests/component/docs/test_host_like_pytest_script.py` does for the environment-only
 script: a probe module executed through the script, its assertions read
 back from inside that subprocess, plus a check that the post-run survival
 report actually appears.
@@ -4853,7 +4853,7 @@ script now also runs a second pytest pass, in the same already-built
 not browser"`: exactly that leftover set. Naming an explicit tier or
 passing any pytest argument of the caller's own retains the caller's
 requested selection alone; the exit code is nonzero if either pass is.
-`tests/test_host_like_dev_layout_supplemental_run.py` proves the trigger
+`tests/component/docs/test_host_like_dev_layout_supplemental_run.py` proves the trigger
 condition, the shared environment between both passes, the nonzero-if-
 either-fails contract and the fast/docker/browser/leftover collection
 partition, all through a stub interpreter so no real install or pytest run
@@ -4881,7 +4881,7 @@ suite never mistakes one for behavioral coverage of the thing it describes.
   `tests/unit/test_prompt_steering_durability.py`, which regex-matches these
   phrases inside `worker.md`'s own section text. No part of this module
   drives a real steering delivery — that is `tests/component/engine/test_e2e.py`'s and
-  `tests/test_steer.py`'s job.
+  `tests/component/engine/test_steer.py`'s job.
 - **Dependency-doom prose** — `worker.md`'s `## Completion signal` section
   must say that neither failed-task resolution (carve a residual task;
   relabel `skipped`) ever moves the original failed task into

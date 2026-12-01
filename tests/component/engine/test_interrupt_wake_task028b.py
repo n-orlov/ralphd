@@ -67,8 +67,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.test_cli_docker import Ctl, ctl
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl
+from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.engine.api import create_app
 from ralphd.engine.loop import LoopSupervisor

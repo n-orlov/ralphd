@@ -33,8 +33,8 @@ import logging
 
 import pytest
 import yaml
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
 from tests.conftest import LiveRun
 
 from ralphd.cli import llm_profiles

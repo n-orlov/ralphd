@@ -30,8 +30,8 @@ import json
 import pytest
 import yaml
 from fastapi.testclient import TestClient
-from tests.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401  (fixtures)
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401  (fixtures)
+from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.cli import main as cli_main
 from ralphd.engine import state

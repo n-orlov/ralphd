@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import json
 
-from tests.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401
+from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor

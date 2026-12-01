@@ -54,7 +54,7 @@ from ralphd.engine.state import (
     atomic_write_json,
 )
 
-from tests.test_steer import _ok, _supervisor
+from tests.component.engine.test_steer import _ok, _supervisor
 
 PROMPT = (Path(__file__).resolve().parents[3] / "src" / "ralphd" / "prompts"
           / "steer.md")

@@ -173,7 +173,7 @@ So a red lane is one of three things, and the build tells which:
 
 ## Guards
 
-`tests/test_jenkinsfile_guard.py` (fast tier) pins this page's rules, each
+`tests/unit/test_jenkinsfile_guard.py` (fast tier) pins this page's rules, each
 against a mutated fixture: the stage order and parallel lanes, each lane's
 command, image, limits and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,

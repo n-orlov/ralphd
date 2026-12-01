@@ -50,7 +50,7 @@ from ralphd.engine.state import (
 )
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from tests.test_cli_ui import (
+from tests.component.hub.test_cli_ui import (
     StubEngineApi,
     UiServer,
     _write_dead_run,

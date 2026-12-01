@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import LiveRun
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 SECRET_VALUE = "sekret-token-do-not-leak-prompt-abc123"
 SOURCING_RULE = "set -a; . ~/.creds/<name>.env; set +a"

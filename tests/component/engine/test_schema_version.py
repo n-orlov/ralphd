@@ -15,7 +15,7 @@ import pytest
 from tests.conftest import LiveRun
 
 from ralphd.engine.state import CURRENT_SCHEMA_VERSION
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 # Mirrors ralphd.engine.main.EXIT_SCHEMA_TOO_NEW without importing engine
 # internals into the test (this is a black-box suite) -- the value is part

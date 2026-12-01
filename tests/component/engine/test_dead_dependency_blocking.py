@@ -44,9 +44,9 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
-from tests.test_cli_status_dead_run import _seed_status
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_status_dead_run import _seed_status
 
 import ralphd.cli.main as cli_main
 from ralphd.cli import ui_server

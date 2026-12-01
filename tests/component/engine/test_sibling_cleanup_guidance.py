@@ -22,7 +22,7 @@ import pytest
 from tests.conftest import LiveRun
 
 from ralphd.engine.loop import LoopSupervisor
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 HOST_ENV = {"RALPHD_HOST_WORKSPACE": "/host/path/ws",
             "RALPHD_HOST_RUN_DIR": "/host/path/run",

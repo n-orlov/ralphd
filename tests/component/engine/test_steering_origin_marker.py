@@ -33,8 +33,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.cli import ui_server
 from ralphd.engine.api import create_app

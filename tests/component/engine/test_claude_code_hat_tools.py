@@ -21,7 +21,7 @@ from ralphd.engine import hat_tools
 from ralphd.engine.runner import ClaudeCodeRunner
 from ralphd.engine.state import RunDir, atomic_write_json, read_events
 
-from tests.test_steer import _supervisor
+from tests.component.engine.test_steer import _supervisor
 
 REPO = Path(__file__).resolve().parents[3]
 STUB = REPO / "tests" / "stub-claude" / "claude"

@@ -32,8 +32,8 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json, read_events
 from tests.conftest import make_supervisor
 
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
 
 
 def _bounded(coro, timeout: float = 30.0):

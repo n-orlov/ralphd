@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api, ui  # noqa: F401
+from tests.component.hub.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api, ui  # noqa: F401
 
 from tests.conftest import call_ralphctl_in_process
 

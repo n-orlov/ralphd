@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_cli_docker import Ctl
+from tests.component.cli.test_cli_docker import Ctl
 
 from ralphd.cli import llm_profiles
 from ralphd.cli.ui_server import provisioning_table_cells, run_detail
@@ -100,7 +100,7 @@ def test_provisioning_lines_print_codex_for_a_codex_hat():
 
 
 def test_ralphctl_status_prints_codex(ctl):
-    from test_cli_ui import _write_dead_run
+    from tests.component.hub.test_cli_ui import _write_dead_run
     run_id = "cx-status"
     _write_dead_run(ctl.registry, run_id, iterationsUsed=0, iterationsBudget=25)
     cdir = ctl.registry / "configs" / run_id

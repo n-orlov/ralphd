@@ -29,8 +29,8 @@ from __future__ import annotations
 
 import asyncio
 
-from tests.test_cli_docker import Ctl, ctl  # noqa: F401  (ctl is a fixture)
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl  # noqa: F401  (ctl is a fixture)
+from tests.component.cli.test_cli_resume import _seed_run
 from tests.component.engine.test_episode_scoped_ending import (
     _abort,
     _episode,

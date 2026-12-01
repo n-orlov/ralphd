@@ -21,7 +21,7 @@ run gets the shared stub-`pi` launcher's all-zero schedule (task 010, B.4).
 from __future__ import annotations
 
 import json
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 
 __all__ = ["engine_factory"]

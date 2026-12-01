@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 from ralphd.engine.state import REVIEW_EARLY_VERDICT_FILE
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["engine_factory"]
 

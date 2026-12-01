@@ -25,8 +25,8 @@ import json
 import shutil
 from pathlib import Path
 
-from test_cli_docker import ctl, unix_sock          # noqa: F401
-from test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import ctl, unix_sock          # noqa: F401
+from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.engine import loop as loop_mod
 from ralphd.engine.config import JobConfig

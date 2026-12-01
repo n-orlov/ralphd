@@ -46,7 +46,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import call_ralphctl_in_process
-from tests.test_cli_llm_profiles import Ctl
+from tests.component.cli.test_cli_llm_profiles import Ctl
 
 REPO = Path(__file__).resolve().parents[3]
 FIXTURE = REPO / "tests" / "fixtures" / "payer_deck_phase4k.json"

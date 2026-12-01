@@ -25,10 +25,10 @@ from ralphd.cli import main as cli_main
 from ralphd.engine import state as state_mod
 from ralphd.engine import transitions as tr
 
-from tests.test_cli_docker import Ctl, ctl  # noqa: F401 (fixture re-export)
-from tests.test_cli_resume import _seed_run
-from tests.test_cli_rm_force import HAS_CONTAINER, rm_targets
-from tests.test_cli_rm_force import ctl as rm_ctl  # noqa: F401 (fixture re-export)
+from tests.component.cli.test_cli_docker import Ctl, ctl  # noqa: F401 (fixture re-export)
+from tests.component.cli.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_rm_force import HAS_CONTAINER, rm_targets
+from tests.component.cli.test_cli_rm_force import ctl as rm_ctl  # noqa: F401 (fixture re-export)
 
 __all__ = ["ctl", "rm_ctl"]
 

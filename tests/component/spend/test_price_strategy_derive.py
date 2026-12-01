@@ -49,7 +49,7 @@ from ralphd.engine.pricing import (
 )
 from ralphd.engine.runner import IterationResult, PiRunner
 from ralphd.engine.state import COST_UNAVAILABLE, RunDir, cost_status, format_cost
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 # The verbatim iteration-1 usage of the v0.6 self-development run: a zero money
 # quote next to 505 628 billed tokens (artifacts/reports/pricing-anomaly.md).

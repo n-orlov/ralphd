@@ -18,7 +18,8 @@ Three files carry the facts:
   seed and may only shrink: every entry must be a seed module, or the module the rename map
   (tests/data/layers/rename-map.json) carries a seed module to.
 * the rename map moves an entry with its module, so a moved module needs no edit here, and the
-  same content under a name the map does not carry is a new offender.
+  same content under a name the map does not carry is a new offender. A module split across
+  layers (a `module::name` key) keeps its one entry for every half the map carries it to.
 """
 
 from __future__ import annotations
@@ -120,8 +121,14 @@ def stub_env_problems(root: Path, entries: Iterable[str] | None = None) -> list[
     seen = setters(root)
     problems: list[str] = []
     allowed: dict[str, str] = {}
+    images: dict[str, set[str]] = {}
     for entry in entries:
-        allowed[tier_layers.map_id(entry, rename_map)] = entry
+        # A module split across layers is carried to every half the map names: the allowlist
+        # holds the one entry, the offence is the same nodes, and no module is added.
+        images[entry] = {tier_layers.map_id(entry, rename_map),
+                         *tier_layers.split_images(entry, rename_map)}
+        for image in images[entry]:
+            allowed[image] = entry
         if entry not in launch_images:
             problems.append(
                 f"{entry}: on the STUB_* allowlist but not a launch module (the list only "
@@ -132,8 +139,9 @@ def stub_env_problems(root: Path, entries: Iterable[str] | None = None) -> list[
         problems.append(
             f"{module}: sets {', '.join(sorted(names))}, and is not on the STUB_* allowlist "
             "(drive mockagent with a scenario instead)")
-    for module, entry in sorted(allowed.items()):
-        if module not in seen:
+    for entry in sorted(images):
+        module = tier_layers.map_id(entry, rename_map)
+        if not images[entry] & set(seen):
             where = entry if entry == module else f"{entry} (now {module})"
             problems.append(
                 f"{where}: on the STUB_* allowlist but the module sets no STUB_* variable "

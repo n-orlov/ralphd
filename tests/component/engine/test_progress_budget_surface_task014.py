@@ -32,8 +32,8 @@ import json
 import subprocess
 from pathlib import Path
 
-from tests.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401
+from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.cli.main import _format_progress_budget_lines
 from ralphd.engine.config import JobConfig

@@ -23,8 +23,8 @@ from ralphd.cli.ui_server import iteration_view, run_detail
 from ralphd.engine import state as state_mod
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from tests.test_cli_ui import _write_dead_run
-from tests.test_hub_iteration_dialog import _meta, _write_iteration
+from tests.component.hub.test_cli_ui import _write_dead_run
+from tests.component.hub.test_hub_iteration_dialog import _meta, _write_iteration
 from tests.component.engine.test_router_task_selection import (
     TWO_TASKS,
     _make_sup,

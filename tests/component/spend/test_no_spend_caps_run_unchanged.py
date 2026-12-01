@@ -36,8 +36,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.test_cli_docker import STUB_DOCKER, ctl, unix_sock
-from tests.test_cli_spend_caps import _job_path, _start
+from tests.component.cli.test_cli_docker import STUB_DOCKER, ctl, unix_sock
+from tests.component.cli.test_cli_spend_caps import _job_path, _start
 from tests.component.engine.test_engine_finishing_state import _review_ok, _supervisor
 from tests.component.judges.test_no_petition_run_unchanged import (
     EVENT_TYPES_0_37,

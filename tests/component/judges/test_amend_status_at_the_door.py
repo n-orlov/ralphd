@@ -23,7 +23,7 @@ import os
 from pathlib import Path
 
 import pytest
-from tests.test_cli_docker import ctl  # noqa: F401  (fixture)
+from tests.component.cli.test_cli_docker import ctl  # noqa: F401  (fixture)
 
 from ralphd.engine import loop as loop_mod
 from ralphd.engine.state import (AMENDMENT_REFUSED_EVENT, atomic_write_json,
@@ -274,7 +274,7 @@ def test_a_denied_record_without_a_reachable_engine_records_nothing(ctl):
 
 
 def test_a_denied_record_with_a_dead_engine_api_records_nothing(ctl):
-    from tests.test_cli_ui import StubEngineApi, _write_run_with_api
+    from tests.component.hub.test_cli_ui import StubEngineApi, _write_run_with_api
     cdir, _ = _seed(ctl, [_task("petitioned")])
     engine = StubEngineApi()
     _write_run_with_api(ctl.registry, "tmp-unused", engine, state="running")
@@ -291,7 +291,7 @@ def test_a_denied_record_with_a_dead_engine_api_records_nothing(ctl):
 
 
 def test_a_denied_record_with_an_engine_lacking_the_route_records_nothing(ctl):
-    from tests.test_cli_ui import StubEngineApi, _write_run_with_api
+    from tests.component.hub.test_cli_ui import StubEngineApi, _write_run_with_api
     cdir, _ = _seed(ctl, [_task("petitioned")])
     engine = StubEngineApi()   # answers 404 for every route it does not know
     try:

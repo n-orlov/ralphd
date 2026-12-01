@@ -23,9 +23,9 @@ import json
 
 import pytest
 import yaml
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
-from tests.test_cli_ui import _write_dead_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
+from tests.component.hub.test_cli_ui import _write_dead_run
 
 from ralphd.cli.log_render import new_render_state, render_to_lines
 from ralphd.cli.main import _summarize_usage
@@ -36,7 +36,7 @@ from ralphd.engine.pricing import PricingMap
 from ralphd.engine.runner import IterationResult, PiRunner
 from ralphd.engine.state import COST_UNAVAILABLE, cost_status, format_cost
 from ralphd.log_merge import boundary_line
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["ctl", "engine_factory", "unix_sock"]
 

@@ -45,7 +45,7 @@ from ralphd.engine import pricing_aws as aws
 from ralphd.engine.pricing import resolve_pricing
 from ralphd.engine.runner import IterationResult, PiRunner
 from ralphd.engine.state import COST_UNAVAILABLE, format_cost, model_ids
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 # The gateway-shaped pair pi reports for this project's own route: the two
 # halves that `state.model_ids` joins into GATEWAY_MODEL.

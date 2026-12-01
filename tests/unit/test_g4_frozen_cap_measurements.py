@@ -68,7 +68,7 @@ import tempfile
 from ralphd import collapse_index
 from ralphd.log_merge import OUTPUT_FILENAME, merged_lines
 
-from tests.test_log_merge_bounded_reads import (
+from tests.component.hub.test_log_merge_bounded_reads import (
     _count_transcript_bytes,
     _grown_rendered_tail,
     _write_iteration_with_ignored_head,

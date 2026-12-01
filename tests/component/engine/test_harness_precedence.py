@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import pytest
 import yaml
-from tests.test_cli_docker import Ctl
-from tests.test_cli_resume_llm_wiring import _stop_container
+from tests.component.cli.test_cli_docker import Ctl
+from tests.component.cli.test_cli_resume_llm_wiring import _stop_container
 
 from ralphd.cli import llm_profiles
 from ralphd.engine.config import HARNESSES, MODEL_HATS, JobConfig

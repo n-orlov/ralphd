@@ -29,7 +29,7 @@ import json
 import pytest
 
 from tests.conftest import LiveRun
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 
 @pytest.fixture

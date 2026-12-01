@@ -22,7 +22,7 @@ scenario (the iteration that completes the LAST task also exhausts the
 budget) now holds `exhausted` with no review at all, whether or not a
 review would have verified.
 
-Four nodes, each exercising a different corner:
+Three nodes here, each exercising a different corner:
 
   * **ordinary exhaustion, tasks incomplete** -- the iteration count runs out
     with work still outstanding; no review, straight to `exhausted`
@@ -34,18 +34,11 @@ Four nodes, each exercising a different corner:
     ordinary review slot exists, and (task 015/E.1) no off-budget one
     either, so the run holds `exhausted` with no review phase at all,
     regardless of `STUB_REVIEW_FAILS`;
-  * **the deadline, not the iteration count, ends the cycle** -- a
-    `job_timeout_s` far below what the iteration budget would allow forces
-    `budget_left()` false on the wall clock, not on `cfg.iterations`, with
-    tasks still incomplete. Because how
-    many worker iterations fit before a wall-clock deadline fires is itself
-    a race against process-spawn/scheduler jitter, this node's own worker
-    count is NOT pinned exactly -- `flowlib.assert_steps_include` checks the
-    fixed prefix/suffix in order instead of the whole sequence, and the
-    deadline-not-iteration-count claim is pinned instead on `status.json`
-    (`iterationsUsed` strictly under `iterationsBudget`, `deadlineAt`
-    published with no `endedAt` at all -- task 011/C.1's `exhausted` hold
-    is not a terminal outcome, so there is nothing to end).
+  * **the deadline, not the iteration count, ends the cycle** -- the node that
+    forced `budget_left()` false on the wall clock, with tasks still incomplete, is
+    `tests/component/engine/test_deadline.py::test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does_on_a_fake_clock`
+    now: a one-second deadline against a real engine's process spawn is a race, and the
+    fake clock moves the supervisor's own deadline instead.
 
 Every job below uses `max_approaches: 1` -- a budget-exhaustion ending must
 never spend a fresh approach, so keeping only one available and still
@@ -59,7 +52,7 @@ import pytest
 import json
 import time
 
-from tests.flows.flowlib import (assert_step_sequence, assert_steps_include,
+from tests.flowlib import (assert_step_sequence, assert_steps_include,
                                  events_of, flow_steps, status, tasks,
                                  wait_engine_exit)
 
@@ -199,59 +192,11 @@ def test_last_task_exhausting_the_budget_holds_exhausted_regardless_of_a_would_b
 
 
 # -- the deadline, not the iteration count, ends the cycle ------------------
-
-def test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does(
-        engine_factory):
-    """`job_timeout_s: 1` against an `iterations` budget (50) no wall-clock
-    second could ever exhaust: whichever worker attempt is running when the
-    deadline fires is the run's last, and `_all_tasks_completed()` is False
-    (`STUB_TASKS: 50` guarantees outstanding work at any single-digit
-    iteration count) -- so this is the SAME ordinary tail-exit write the
-    first node pins, reached over the deadline half of `budget_left()`
-    instead of its iteration-count half."""
-    run = engine_factory(
-        job={"run_id": "flow-budget-deadline", "on_complete": "exit",
-             "iterations": 50, "max_approaches": 1, "job_timeout_s": 1},
-        stub_env={"STUB_TASKS": "50"})
-    assert wait_engine_exit(run, timeout=60) == 1, (
-        "flow budget/deadline/grace (deadline): the engine must exit "
-        "non-zero once the wall-clock deadline ends the cycle")
-
-    steps = flow_steps(run)
-    # Fixed prefix/suffix; however many "iteration:worker" steps land
-    # between them is a race against process-spawn jitter, not the subject.
-    assert_steps_include(
-        steps,
-        ["state:running", "phase:planning@1", "iteration:planning",
-         "iteration:worker", "state:exhausted"],
-        flow="flow budget/deadline/grace (deadline)")
-    assert steps[-1] == "state:exhausted", steps
-    assert "phase:review" not in " ".join(steps), (
-        "flow budget/deadline/grace (deadline): no review slot existed and "
-        f"tasks were incomplete, so no review phase may appear: {steps}")
-
-    st = status(run)
-    # Task 011 (v0.24 requirement C.1, #169): plain out-of-budget ending
-    # (over the deadline half of `budget_left()`) holds `exhausted`/
-    # `verdict: null`, never `failed`/`unverified`.
-    assert st.get("state") == "exhausted" and st.get("verdict") is None, (
-        f"flow budget/deadline/grace (deadline): expected exhausted/None, "
-        f"got state={st.get('state')!r} verdict={st.get('verdict')!r}")
-    assert not st.get("graceReview"), st
-    budget = st.get("iterationsBudget")
-    used = st.get("iterationsUsed")
-    assert isinstance(budget, int) and isinstance(used, int) and used < budget, (
-        "flow budget/deadline/grace (deadline): the cycle must end well "
-        f"short of the 50-iteration budget -- the WALL CLOCK ended it, not "
-        f"the iteration count -- got iterationsUsed={used!r} against "
-        f"iterationsBudget={budget!r}")
-    assert st.get("deadlineAt"), st
-    # Task 010 (v0.24 requirement B.3, #169): `_finish(EXHAUSTED_STATE, ...)`
-    # deliberately pops `endedAt` rather than defaulting it -- the run has
-    # not ended, it is frozen exactly where it stands and immediately
-    # resumable -- so there is no `endedAt` to compare the deadline
-    # against here any more.
-    assert st.get("endedAt") is None, st
+#
+# This node lives in tests/component/engine/test_deadline.py now, driven on a fake
+# clock: `test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does_on_a_fake_clock`.
+# It raced a real one-second deadline against a real engine's process spawn and went red
+# under CI load, so no real second is waited any more.
 
 
 # ---------------------------------------------------------------------------

@@ -33,8 +33,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from tests.test_cli_docker import Ctl, ctl  # noqa: F401  (ctl is a fixture)
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl  # noqa: F401  (ctl is a fixture)
+from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import PREVIOUS_ENDINGS_MAX, LoopSupervisor

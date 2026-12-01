@@ -741,6 +741,68 @@ def test_worker_budget_exhaustion_with_all_tasks_complete_holds_exhausted(tmp_pa
 
 
 # ---------------------------------------------------------------------------
+# 2b. The wall-clock half of `budget_left()` on a fake clock. This node replaces
+#     tests/flows/test_flow_budget_deadline_grace.py::
+#     test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does,
+#     which raced a real one-second deadline against a real engine's process spawn
+#     and went red under CI load at a07d1e960 (the deadline fired before the first
+#     worker attempt began). Here the clock is the supervisor's own `deadline`, moved
+#     into the past while a worker attempt runs, so no real second is waited.
+# ---------------------------------------------------------------------------
+
+def _worker_attempt_during_which_the_deadline_passes(sup: LoopSupervisor, _prompt: str = "") -> IterationResult:
+    sup.deadline = real_time.monotonic() - 1.0  # the fake clock: the wall clock is past the deadline
+    return _ok("still working\n" + json.dumps({"verdict": "no_verdict"}))
+
+
+def test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does_on_a_fake_clock(tmp_path):
+    """`iterations` is 50, a budget the worker attempts below could never exhaust: whichever
+    worker attempt is running when the deadline passes is the run's last, and the sole task is
+    still incomplete -- so this is the SAME plain out-of-budget `exhausted` hold the
+    iteration-count half of `budget_left()` reaches, with no review phase at all."""
+    from types import SimpleNamespace
+
+    from tests.flowlib import assert_steps_include, flow_steps
+
+    handlers = {
+        "planning": [_plan],
+        "worker": [_worker_attempt_during_which_the_deadline_passes],
+    }
+    sup = make_supervisor(
+        tmp_path / "run", run_id="flow-budget-deadline", status={"state": "starting"},
+        prd="# PRD\n\nDo the thing.\n", max_approaches=1, vigilant=False, on_complete="exit",
+        iterations=50, infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+        infra_outage_budget_s=1000.0, runner_factory=lambda s: _ScriptedAgent(s, handlers))
+    state = asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    assert state == "exhausted"
+
+    steps = flow_steps(SimpleNamespace(run_dir=sup.run.root))
+    assert_steps_include(
+        steps,
+        ["state:running", "phase:planning@1", "iteration:planning",
+         "iteration:worker", "state:exhausted"],
+        flow="flow budget/deadline/grace (deadline, fake clock)")
+    assert steps[-1] == "state:exhausted", steps
+    assert "phase:review" not in " ".join(steps), (
+        "flow budget/deadline/grace (deadline, fake clock): no review slot existed and "
+        f"tasks were incomplete, so no review phase may appear: {steps}")
+
+    st = sup.run.read_status()
+    assert st.get("state") == "exhausted" and st.get("verdict") is None, (
+        f"expected exhausted/None, got state={st.get('state')!r} verdict={st.get('verdict')!r}")
+    assert not st.get("graceReview"), st
+    budget = st.get("iterationsBudget")
+    used = st.get("iterationsUsed")
+    assert isinstance(budget, int) and isinstance(used, int) and used < budget, (
+        "the cycle must end well short of the 50-iteration budget -- the WALL CLOCK ended "
+        f"it, not the iteration count -- got iterationsUsed={used!r} against "
+        f"iterationsBudget={budget!r}")
+    assert st.get("deadlineAt"), st
+    assert st.get("endedAt") is None, st
+    assert sup.run.read_tasks()["tasks"][0]["status"] != "completed"
+
+
+# ---------------------------------------------------------------------------
 # 3. Resume with a fresh window re-reviews the SAME approach.
 # ---------------------------------------------------------------------------
 

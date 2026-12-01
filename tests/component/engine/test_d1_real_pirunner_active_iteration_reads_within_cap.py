@@ -58,7 +58,7 @@ from ralphd.cli.log_render import new_render_state, render_to_lines
 from ralphd.engine.runner import PiRunner
 from ralphd.log_merge import merged_lines
 
-from tests.test_tail_whole_call_read_bound import _FROZEN_CAP, _measured_call
+from tests.component.hub.test_tail_whole_call_read_bound import _FROZEN_CAP, _measured_call
 
 # Same event shapes `_write_iteration_with_recognized_nonrendering_gap`
 # builds, kept as a local copy here (not imported) because that helper

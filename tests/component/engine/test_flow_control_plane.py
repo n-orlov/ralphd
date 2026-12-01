@@ -45,7 +45,7 @@ import json
 import urllib.error
 import urllib.request
 
-from tests.flows.flowlib import assert_step_sequence, flow_steps, wait_engine_exit
+from tests.flowlib import assert_step_sequence, flow_steps, wait_engine_exit
 
 API_TOKEN = "flow-control-plane-api-token"
 CONTROL_TOKEN = "flow-control-plane-control-token"

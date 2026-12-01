@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 import yaml
-from tests.test_cli_docker import Ctl
+from tests.component.cli.test_cli_docker import Ctl
 
 from tests.component.spend.test_spend_provider_enforcement import _direct, _events, _plan, _refused, _run, _work
 

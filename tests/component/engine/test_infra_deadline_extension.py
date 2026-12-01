@@ -32,7 +32,7 @@ from tests.component.engine.test_infra_retry_schedule import (
 )
 
 from ralphd.engine.state import parse_utc
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["engine_factory"]
 

@@ -166,7 +166,7 @@ def test_new_run_pending_task_shows_zero_before_any_dispatch_via_run_detail(tmp_
     import sys as _sys
     from ralphd.cli.ui_server import run_detail
     _sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-    from tests.test_cli_ui import _write_dead_run
+    from tests.component.hub.test_cli_ui import _write_dead_run
 
     reg = tmp_path / "registry"
     run = _write_dead_run(reg, "new-v024", state="running", engineVersion="0.24.0",

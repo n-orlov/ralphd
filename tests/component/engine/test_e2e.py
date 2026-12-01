@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import RALPHD_ENGINE, wait_hold_entered
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 
 # --------------------------------------------------------------------------

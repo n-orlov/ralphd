@@ -44,7 +44,7 @@ from ralphd.engine.loop import (
 )
 from ralphd.engine.state import RunDir, atomic_write_json
 
-from tests.test_steer import _ok, _supervisor
+from tests.component.engine.test_steer import _ok, _supervisor
 
 STEER_EDGES = transitions.successors("steer", vigilant=False)
 

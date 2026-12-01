@@ -15,8 +15,8 @@ import json
 import httpx
 import pytest
 import yaml
-from tests.test_cli_budget import _StubEngine
-from tests.test_cli_docker import Ctl
+from tests.component.cli.test_cli_budget import _StubEngine
+from tests.component.cli.test_cli_docker import Ctl
 from tests.component.spend.test_spend_enforcement import _caps, _plan, _work
 
 from ralphd.engine import spend_caps

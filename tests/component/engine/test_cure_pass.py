@@ -63,7 +63,7 @@ from ralphd.engine.state import (
     DEPENDENCY_REPOINTED_EVENT, RunDir, atomic_write_json, insert_cure_tasks,
 )
 
-from tests.test_steer import TASK_1, _ok, _run_resumed
+from tests.component.engine.test_steer import TASK_1, _ok, _run_resumed
 from tests.conftest import supervisor_factory
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

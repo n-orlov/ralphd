@@ -13,10 +13,9 @@ Three facts live here and nowhere else:
   the checked-in reference lists (tests/data/layers/reference-<marker>.txt)
   through the rename map (tests/data/layers/rename-map.json), never recomputed
   from the module's path or source (`TierMembership`);
-* the flat modules that have not moved yet are exempt from the layout guard only
-  through tests/data/layers/flat-modules-allowlist.txt, which may only shrink:
-  it names launch-sha modules the rename map has not moved, and nothing else
-  (`launch_flat_modules`).
+* the layout guard's own scan of tests/ (`list_test_modules`) defines the module set:
+  a test module outside tests/unit/, tests/component/<area>/ and tests/e2e/ is a
+  problem, with no exemption (`layout_problems`).
 """
 
 from __future__ import annotations
@@ -44,7 +43,6 @@ DUMPED_MARKERS = REFERENCE_MARKERS + LAYER_MARKERS
 
 DATA_DIR = Path("tests") / "data" / "layers"
 RENAME_MAP_FILE = "rename-map.json"
-ALLOWLIST_FILE = "flat-modules-allowlist.txt"
 AREA_TABLE_FILE = "area-table.json"
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -126,6 +124,13 @@ def map_id(old_id: str, rename_map: Mapping[str, str]) -> str:
         if new is not None:
             return new + old_id[len(cand):]
     return old_id
+
+
+def split_images(module: str, rename_map: Mapping[str, str]) -> set[str]:
+    """The modules the rename map carries single nodes of `module` to (a `module::name` key):
+    the halves a module was split into, apart from the one `map_id(module)` names."""
+    prefix = module + "::"
+    return {new.split("::", 1)[0] for key, new in rename_map.items() if key.startswith(prefix)}
 
 
 @dataclass(frozen=True)
@@ -280,27 +285,6 @@ def area_for_path(rel_path: str, table: Mapping[str, str]) -> str | None:
     return table[best] if best is not None else None
 
 
-def flat_allowlist(root: Path) -> list[str]:
-    return read_lines(_data_dir(root) / ALLOWLIST_FILE)
-
-
-# The one flat test module of the launch sha that no reference list names: its
-# only node runs in the nightly lane alone (tests/conftest.py `_NIGHTLY_MODULES`),
-# so `-m smoke/fast/docker/browser` never selected it. Frozen with the lists.
-LAUNCH_MODULES_OUTSIDE_THE_LISTS = ("tests/test_host_like_dev_layout_script.py",)
-
-
-def launch_flat_modules(root: Path) -> frozenset[str]:
-    """The test modules that existed before any module moved: every module path
-    the frozen reference lists of `root` name, plus
-    `LAUNCH_MODULES_OUTSIDE_THE_LISTS`. The flat-modules allowlist may name
-    these and nothing else, which is what makes it shrink-only by membership
-    and not merely by length: a module added after the launch can never be
-    listed, and one swapped in for a moved module is refused the same way."""
-    named = {i.split("::", 1)[0] for ids in reference_ids(Path(root)).values() for i in ids}
-    return frozenset(named | set(LAUNCH_MODULES_OUTSIDE_THE_LISTS))
-
-
 def _layer_marker_uses(source: str) -> set[str]:
     """Layer marker names applied anywhere in a source file as `<x>.mark.<layer>`
     (a decorator, a `pytestmark`, a parametrize `marks=`, a call)."""
@@ -315,43 +299,20 @@ def _layer_marker_uses(source: str) -> set[str]:
     }
 
 
-def layout_problems(root: Path, allowlist: Iterable[str] | None = None) -> list[str]:
-    """Every way the tree at `root` breaks the layout rule: a test module
-    outside tests/unit/, tests/component/<area>/ and tests/e2e/ that the
-    allowlist does not exempt, a component module outside the nine areas, a
-    layer marker that contradicts the directory, and an allowlist entry that is
-    not a flat module any more, was not a test module at the launch sha, or
-    names a module the rename map has moved (the list only shrinks)."""
+def layout_problems(root: Path) -> list[str]:
+    """Every way the tree at `root` breaks the layout rule: a test module found by the scan
+    of <root>/tests outside tests/unit/, tests/component/<area>/ and tests/e2e/, a component
+    module outside the nine areas, and a layer marker that contradicts the directory."""
     root = Path(root)
-    allowed = set(flat_allowlist(root) if allowlist is None else allowlist)
-    launch = launch_flat_modules(root)
-    rename_map = load_rename_map(root)
-    modules = list_test_modules(root)
     problems: list[str] = []
-    flat = set()
-    for module in modules:
+    for module in list_test_modules(root):
         layer = layer_of(module)
         if layer is None:
-            flat.add(module)
-            if module not in allowed:
-                problems.append(
-                    f"{module}: a test module outside tests/unit/, tests/component/<area>/ and tests/e2e/")
+            problems.append(
+                f"{module}: a test module outside tests/unit/, tests/component/<area>/ and tests/e2e/")
         elif layer == "component" and area_of(module) not in AREAS:
             problems.append(
                 f"{module}: tests/component/ holds only the areas {', '.join(AREAS)}, not {area_of(module)!r}")
-    for entry in sorted(allowed - flat):
-        problems.append(
-            f"{entry}: in the flat-modules allowlist but not a flat test module any more "
-            "(remove the entry: the list only shrinks)")
-    for entry in sorted(allowed):
-        if entry not in launch:
-            problems.append(
-                f"{entry}: in the flat-modules allowlist but not a test module of the launch sha "
-                "(the list only shrinks: a new module goes into a layer directory)")
-        elif map_id(entry, rename_map) != entry:
-            problems.append(
-                f"{entry}: in the flat-modules allowlist but the rename map moved it to "
-                f"{map_id(entry, rename_map)} (remove the entry: the list only shrinks)")
     for path in sorted(Path(root, "tests").rglob("*.py")):
         rel = path.relative_to(root).as_posix()
         layer = layer_of(rel)

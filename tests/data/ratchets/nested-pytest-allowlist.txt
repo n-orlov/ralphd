@@ -1,5 +1,4 @@
 tests/test_allure_tier_labels.py
-tests/test_engine_uid_boundary_docker.py
 tests/test_flaky_allure_pipeline.py
 tests/test_flaky_infra_marker.py
 tests/test_materiality_rubric.py

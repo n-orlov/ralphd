@@ -42,9 +42,9 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
-from tests.test_cli_budget import _seed as _cli_seed
-from tests.test_cli_budget import engine
-from tests.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401 (fixtures)
+from tests.component.cli.test_cli_budget import _seed as _cli_seed
+from tests.component.cli.test_cli_budget import engine
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401 (fixtures)
 
 __all__ = ["ctl", "unix_sock", "engine"]
 

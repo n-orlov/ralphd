@@ -55,9 +55,9 @@ import signal
 import time
 from pathlib import Path
 
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
-from tests.flows.flowlib import wait_engine_exit
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["ctl", "unix_sock", "engine_factory"]
 

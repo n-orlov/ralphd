@@ -26,7 +26,7 @@ import ralphd.testing.mockagent as mockagent_pkg
 from ralphd.testing.mockagent import dsl, observe
 from ralphd.testing.mockagent.__main__ import write_launchers
 from tests.event_wait import wait_for_event
-from tests.flows.flowlib import events, flow_steps, status, tasks, wait_engine_exit
+from tests.flowlib import events, flow_steps, status, tasks, wait_engine_exit
 
 REPO = Path(__file__).resolve().parents[3]
 FRONTENDS = ("pi", "claude", "codex")

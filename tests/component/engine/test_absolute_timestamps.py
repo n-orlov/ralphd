@@ -27,11 +27,11 @@ import time
 
 import pytest
 
-import tests.test_cli_logs_dead_run as _dead_run_module
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_logs_dead_run import _ctl, _dead_run
-from tests.test_cli_status_degraded import _seed_status
-from tests.test_cli_ui import UiServer, _write_dead_run, ui
+import tests.component.cli.test_cli_logs_dead_run as _dead_run_module
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_logs_dead_run import _ctl, _dead_run
+from tests.component.cli.test_cli_status_degraded import _seed_status
+from tests.component.hub.test_cli_ui import UiServer, _write_dead_run, ui
 
 from ralphd.engine.state import format_local_time, parse_utc, utc_from_epoch
 

@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import LiveRun
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 REPO = Path(__file__).parent.parent.parent.parent
 SKILL_DIR = REPO / "examples" / "skills" / "toolchain-sibling"

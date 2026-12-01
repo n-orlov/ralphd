@@ -24,7 +24,7 @@ import pytest
 from tests.conftest import STUB_PI, LiveRun, _with_zero_backoff
 
 from tests.conftest import RALPHD_ENGINE, with_ralphd_importable
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 
 def _chmod_tree_ro(root: Path) -> None:

@@ -50,7 +50,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from ralphd.log_merge import iteration_attempt_dirs, iteration_numbers
 from tests.conftest import make_supervisor
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["engine_factory"]
 

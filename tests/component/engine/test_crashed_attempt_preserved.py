@@ -40,7 +40,7 @@ from ralphd.log_merge import (
     iteration_attempt_dirs,
     iteration_numbers,
 )
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["engine_factory"]
 

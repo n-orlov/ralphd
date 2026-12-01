@@ -28,9 +28,9 @@ from __future__ import annotations
 import json
 
 import pytest
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
-from tests.test_cli_ui import _write_dead_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
+from tests.component.hub.test_cli_ui import _write_dead_run
 
 from ralphd.cli.main import _summarize_usage
 from ralphd.cli.ui_server import run_detail
@@ -45,7 +45,7 @@ from ralphd.engine.state import (
     format_cost,
     is_zero_quote,
 )
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["ctl", "engine_factory", "unix_sock"]
 

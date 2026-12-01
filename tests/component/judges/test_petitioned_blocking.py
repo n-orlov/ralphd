@@ -34,7 +34,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 
 from ralphd.cli import ui_server
 from ralphd.engine.api import create_app
@@ -159,7 +159,7 @@ def test_get_tasks_publishes_the_petitioned_cause(client, tmp_path):
 # --------------------------------------------------------------------------
 
 def test_ralphctl_tasks_shows_the_petitioned_blocked_by_suffix(ctl: Ctl):
-    from tests.test_cli_resume import _seed_run
+    from tests.component.cli.test_cli_resume import _seed_run
     rdir, _ = _seed_run(ctl, "tst-petitioned-blocked")
     (rdir / "tasks.json").write_text(_plan_json(PETITIONED_PLAN))
     res = ctl.run("tasks", "tst-petitioned-blocked")
@@ -171,7 +171,7 @@ def test_ralphctl_tasks_shows_the_petitioned_blocked_by_suffix(ctl: Ctl):
 
 
 def test_ralphctl_tasks_json_carries_the_petitioned_cause(ctl: Ctl):
-    from tests.test_cli_resume import _seed_run
+    from tests.component.cli.test_cli_resume import _seed_run
     rdir, _ = _seed_run(ctl, "tst-petitioned-blocked-json")
     (rdir / "tasks.json").write_text(_plan_json(PETITIONED_PLAN))
     doc = json.loads(

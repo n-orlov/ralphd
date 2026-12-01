@@ -6,10 +6,8 @@ Stdlib only, like tests/tier_layers.py, so the guard modules and the planted tre
 proven against can import it. The behaviour is described in docs/testing.md ("The fake-clock
 and nested-pytest ratchets").
 
-What is scanned: the test modules under tests/unit/ and tests/component/, and the flat
-modules the layout guard still allows (tests/data/layers/flat-modules-allowlist.txt), the
-e2e-bound ones among them included until they move. A module under tests/e2e/ is outside
-the scan, so an entry whose module moved there is stale.
+What is scanned: the test modules under tests/unit/ and tests/component/. A module under
+tests/e2e/ is outside the scan, so an entry whose module moved there is stale.
 
 What counts, found on the syntax tree (a docstring or a string literal is prose, a comment is
 not code), with `import` aliases resolved:
@@ -192,16 +190,10 @@ RATCHETS = (FAKE_CLOCK, NESTED_PYTEST)
 
 
 def scanned_modules(root: Path) -> list[str]:
-    """The test modules the ratchets look at: those under tests/unit/ and tests/component/,
-    and the flat modules the layout guard allows. tests/e2e/ is outside the scan."""
-    root = Path(root)
-    flat = set(tier_layers.flat_allowlist(root))
-    keep = []
-    for module in tier_layers.list_test_modules(root):
-        layer = tier_layers.layer_of(module)
-        if layer in ("unit", "component") or (layer is None and module in flat):
-            keep.append(module)
-    return keep
+    """The test modules the ratchets look at: those under tests/unit/ and tests/component/.
+    tests/e2e/ is outside the scan."""
+    return [m for m in tier_layers.list_test_modules(Path(root))
+            if tier_layers.layer_of(m) in ("unit", "component")]
 
 
 def offenders(root: Path, ratchet: Ratchet) -> dict[str, list[tuple[int, str]]]:

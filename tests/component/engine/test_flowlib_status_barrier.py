@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.flows.flowlib import wait_status_terminal, wait_terminal_recorded
+from tests.flowlib import wait_status_terminal, wait_terminal_recorded
 
 
 class _FakeRun:
@@ -65,7 +65,7 @@ def test_terminal_event_on_disk_with_status_json_still_running_needs_the_new_bar
     # The race: status.json has NOT caught up yet. A caller reading it
     # straight off disk right here -- the only option before this task --
     # observes the wrong, pre-terminal state.
-    from tests.flows.flowlib import status
+    from tests.flowlib import status
     assert status(run).get("state") == "running", (
         "setup check: this test's whole point is that status.json has not "
         "caught up to the terminal event yet")

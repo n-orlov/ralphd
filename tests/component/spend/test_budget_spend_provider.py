@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 import pytest
 import yaml
-from tests.test_cli_docker import Ctl
+from tests.component.cli.test_cli_docker import Ctl
 
 from ralphd.engine import spend_caps
 from ralphd.engine.api import create_app

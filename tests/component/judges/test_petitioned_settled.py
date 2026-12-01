@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from tests.test_cli_docker import ctl, unix_sock  # noqa: F401  (fixtures)
+from tests.component.cli.test_cli_docker import ctl, unix_sock  # noqa: F401  (fixtures)
 
 from ralphd.cli import ui_server
 from ralphd.engine import loop as loop_mod
@@ -462,7 +462,7 @@ def test_control_hub_on_disk_ignores_an_unwitnessed_adjudication_record(tmp_path
 
 
 def test_ralphctl_tasks_on_disk_drops_a_dependency_covered_by_a_clause_waiver(ctl):
-    from tests.test_cli_resume import _seed_run
+    from tests.component.cli.test_cli_resume import _seed_run
     rdir, _ = _seed_run(ctl, "tst-settled-clause")
     (rdir / "tasks.json").write_text(_plan_text([_petitioned(), _dependent()]))
     RunDir(root=rdir).add_waiver(clause=OBLIGATION, finding="not a defect",
@@ -478,7 +478,7 @@ def test_ralphctl_tasks_on_disk_drops_a_dependency_covered_by_a_clause_waiver(ct
 
 
 def test_ralphctl_tasks_on_disk_drops_a_dependency_covered_by_a_task_waiver(ctl):
-    from tests.test_cli_resume import _seed_run
+    from tests.component.cli.test_cli_resume import _seed_run
     rdir, cdir = _seed_run(ctl, "tst-settled-task")
     (rdir / "tasks.json").write_text(_plan_text([_petitioned(), _dependent()]))
     write_amendment(cdir, "001", "accepted", waive=True)
@@ -488,7 +488,7 @@ def test_ralphctl_tasks_on_disk_drops_a_dependency_covered_by_a_task_waiver(ctl)
 
 
 def test_control_ralphctl_tasks_on_disk_still_shows_an_unsettled_blocker(ctl):
-    from tests.test_cli_resume import _seed_run
+    from tests.component.cli.test_cli_resume import _seed_run
     rdir, _ = _seed_run(ctl, "tst-settled-none")
     (rdir / "tasks.json").write_text(_plan_text([_petitioned(), _dependent()]))
 

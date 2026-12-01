@@ -78,7 +78,7 @@ import os
 import signal
 import time
 
-from tests.flows.flowlib import (assert_step_sequence, flow_steps, status,
+from tests.flowlib import (assert_step_sequence, flow_steps, status,
                                  wait_engine_exit, wait_terminal_recorded)
 
 __all__ = ["engine_factory"]

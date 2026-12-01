@@ -30,7 +30,7 @@ from ralphd.engine.state import (
 )
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from test_cli_ui import UiServer, _get_raw, ui  # noqa: E402
+from tests.component.hub.test_cli_ui import UiServer, _get_raw, ui  # noqa: E402
 
 __all__ = ["UiServer", "ui"]
 

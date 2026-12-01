@@ -12,7 +12,7 @@ from tests.component.spend.test_budget_spend_provider import (
     AIGW, BEDROCK, LEVELS, MODEL, PRICED, PRICING, _budget_events, _entry,
     _job, _job_path, _patch, _start,
 )
-from tests.test_cli_docker import Ctl
+from tests.component.cli.test_cli_docker import Ctl
 
 from tests.component.spend import test_spend_provider_enforcement as enf
 

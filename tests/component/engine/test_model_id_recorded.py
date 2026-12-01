@@ -30,13 +30,13 @@ from __future__ import annotations
 import json
 
 import pytest
-from tests.test_cli_docker import Ctl, ctl, unix_sock
-from tests.test_cli_resume import _seed_run
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.component.cli.test_cli_resume import _seed_run
 from tests.conftest import LiveRun
 
 from ralphd.engine.runner import IterationResult, PiRunner
 from ralphd.engine.state import model_ids
-from tests.flows.flowlib import wait_engine_exit
+from tests.flowlib import wait_engine_exit
 
 __all__ = ["ctl", "unix_sock"]
 

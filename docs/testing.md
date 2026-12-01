@@ -3,7 +3,7 @@
 This suite is tiered by pytest marker. A tier is a promise about *cost*: what it
 covers, what it deliberately leaves out, and how long it may take before it stops
 being usable at the point in the loop that runs it. The tiers and their measured
-budgets are checked by `tests/test_tier_budgets.py`, which reads this file.
+budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads this file.
 
 | tier | marker | who runs it | what it covers |
 |---|---|---|---|
@@ -23,7 +23,7 @@ budgets are checked by `tests/test_tier_budgets.py`, which reads this file.
     .venv/bin/python -m pytest -q -m fast -n 8 --dist loadfile
 
     # a single module or node id, while working on it -- seconds
-    .venv/bin/python -m pytest -q tests/test_tier_budgets.py
+    .venv/bin/python -m pytest -q tests/component/docs/test_tier_budgets.py
 
     # the subset a docs-only commit can break: the script discovers every
     # test module that reads docs/, README or SPEC.md, then selects the
@@ -106,9 +106,12 @@ drives lives, counted in collected nodes: a `ralphctl fault` module whose nodes 
 name says. A module that starts a process, opens a socket, sleeps or reads the wall
 clock is a component test even when it drives a pure function.
 
-The modules that have not moved yet are the *flat* modules: `tests/test_*.py`
-and `tests/flows/test_*.py`. They carry no layer marker. New tests never add a
-flat module: they go straight into a layer directory.
+Every test module lives in a layer directory: there are no flat `tests/test_*.py`
+modules and no `tests/flows/` directory. A module holding both `docker` or `browser`
+reference nodes and others is split: those nodes live in `tests/e2e/` (in a module named
+`test_<module>_docker.py` or `test_<module>_browser.py`, marked `e2e` by the directory) and
+the rest stays below, and the rename map carries the nodes with `module::name` keys. New
+tests go straight into a layer directory.
 
 ### The shim: `smoke` and `fast` keep their node sets
 
@@ -155,19 +158,12 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   `tests/e2e/`, and on a `tests/component/` module outside the nine areas;
 * a layer marker that contradicts its directory, set by a decorator,
   `pytestmark` or a parametrize `marks=` in any file of a layer directory;
-* an entry in `tests/data/layers/flat-modules-allowlist.txt` that is not a flat
-  module any more, that was not a test module at the launch sha, or that names a
-  module the rename map has moved.
 
-The flat modules are exempt only through that checked-in allowlist. It may only
-shrink, and the guard holds it to that by membership, not by length: an entry
-must be a launch module (a module the frozen reference lists name, plus
-`tests.tier_layers.LAUNCH_MODULES_OUTSIDE_THE_LISTS` for the one nightly-only
-module no list names) that the rename map has not moved. So moving a module
-deletes its entry in the same commit, a new flat module fails because it cannot be
-listed, and swapping a new module in for a moved one fails the same way at an
-unchanged length. The guard is shown on planted temp trees: a stray module, and a
-new module swapped into the allowlist for a moved one, both of which it names.
+The guard's own scan of `tests/` (`tests.tier_layers.list_test_modules`) defines the module set
+and nothing is exempt: a flat module, or a module under a directory such as `tests/flows/`,
+is named as outside the layer directories. The guard is shown on planted temp trees: a stray
+module (flat and under `tests/flows/`), a `tests/component/` module outside the nine areas and a
+layer marker that contradicts its directory.
 
 ### The unit boundary
 
@@ -213,8 +209,8 @@ reference is never an owner.
 `covers` calls from each test module's syntax tree and fail on:
 
 * a SPEC clause no test owns that `tests/data/ratchets/covers-baseline.txt` does not list;
-* a clause owned at two different layers (two owners in one layer are fine, and a module
-  not yet moved counts at the layer its rename-map entry gives it, else as `flat`);
+* a clause owned at two different layers (two owners in one layer are fine, and the
+  layer is the one the module's directory gives);
 * a `SPEC §` clause that no heading carries (a typo, or a removed section);
 * a baseline entry that a test owns now, that SPEC no longer has, or that was not unowned at
   the launch tree.
@@ -230,9 +226,8 @@ layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
 
 Below e2e, a test should neither wait on the real clock nor start a second collection.
 `tests/below_e2e_ratchets.py` scans the test modules under `tests/unit/` and
-`tests/component/` and the flat modules of the layout allowlist (the e2e-bound ones that hold a
-`docker` or `browser` reference node included, until they move to `tests/e2e/`, which is
-outside the scan) on the syntax tree, with imports resolved:
+`tests/component/` (`tests/e2e/` is outside the scan) on the syntax tree, with imports
+resolved:
 
 * **fake clock**: `time.sleep`, `asyncio.sleep` with a non-zero numeric literal, and a use of
   `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along;
@@ -244,7 +239,7 @@ Each ratchet has a shrink-only allowlist of modules, `tests/data/ratchets/fake-c
 and `tests/data/ratchets/nested-pytest-allowlist.txt`, seeded from the same scan at the launch
 tree (the frozen `*-launch.txt`, digests pinned). The guards,
 `tests/component/docs/test_below_e2e_ratchets.py`, fail on an offending module that is not listed
-(a new module with the offence, in any layer or flat), on a stale entry whose module left the scan
+(a new module with the offence, in any layer below e2e), on a stale entry whose module left the scan
 (moved to `tests/e2e/`, or deleted) or no longer offends, and on an entry that was not a launch
 module. Entries are keyed by module path and read through the rename map: a `git mv` of a listed
 offender into `tests/component/<area>/` passes once the map carries it there, and a new module with
@@ -266,11 +261,11 @@ an `only_rerun` filter, a delay) cannot raise, remove or filter the single rerun
 A `flaky` marker on a node that does not carry `flaky_infra` is untouched.
 A node that fails twice fails; an unmarked node is never rerun. There is no
 global `--reruns` in `pyproject.toml` or in the `Jenkinsfile`, and a guard in
-`tests/test_flaky_infra_marker.py` pins that. Two nodes carry it:
+`tests/component/docs/test_flaky_infra_marker.py` pins that. Two nodes carry it:
 `test_cli_logs_pty_termios.py::test_sigint_restores_termios_mode` and
 `test_cli_logs_signal.py::test_sigint_during_follow_exits_clean_no_traceback`.
 Do not apply it to a node that can fail for a product reason: a rerun would hide
-the regression. `tests/test_flaky_infra_marker.py` shows, through pytester, that
+the regression. `tests/component/docs/test_flaky_infra_marker.py` shows, through pytester, that
 a fail-once marked node passes on its second attempt and is reported as rerun,
 the same node unmarked fails, a fail-twice marked node fails, and a marked node
 that also carries a conflicting `flaky` marker (direct, class or module) still gets
@@ -282,10 +277,10 @@ reads to call a test case flaky. `tests/conftest.py` therefore registers a small
 collection hook (only while allure-pytest is loaded) that sets `statusDetails.flaky` on an attempt
 that passed with `item.execution_count` above one, before the result is written; first-attempt
 passes and final failures are left alone, so the step summary, the results and the report agree.
-`tests/test_flaky_allure_pipeline.py` drives the real hook, pytest-rerunfailures, allure-pytest and
+`tests/component/docs/test_flaky_allure_pipeline.py` drives the real hook, pytest-rerunfailures, allure-pytest and
 `scripts/allure_summary.py` over a mixed child run (fail-once and fail-twice `flaky_infra` nodes, a
-plain `flaky(reruns=2)` node, ordinary passes and failures); its `docker` node runs the pinned
-report generator over the same results and asserts the rerun node's case is `flaky` with a retry.
+plain `flaky(reruns=2)` node, ordinary passes and failures); its `docker` node
+(`tests/e2e/test_flaky_allure_pipeline_docker.py`) runs the pinned report generator over the same results and asserts the rerun node's case is `flaky` with a retry.
 
 ## Allure results: `--alluredir`, one directory per tier
 
@@ -302,7 +297,7 @@ neither docker nor browser reports as `nightly`) is the Allure parent suite and
 its test module is the suite. A `-m fast` run is a superset of `-m smoke`, and a
 node that is both reports under `smoke`. The labels only attach while the
 plugin is loaded, so a run without `allure-pytest` is unchanged.
-`tests/test_allure_tier_labels.py` reads the labels back out of a child run's
+`tests/component/docs/test_allure_tier_labels.py` reads the labels back out of a child run's
 result files, one node per tier.
 
 The Jenkinsfile's `fast`, `docker` and `browser` lanes pass
@@ -320,7 +315,7 @@ run then loses the repository's `pyproject.toml` settings.
 into the directory it is given, creating it if the tier left none. Each tier in
 `ci/jenkins-tier.sh` runs it on exit, whatever the tier's result, so the report
 shows the commit and the build beside the results. A variable Jenkins does not
-set is written as `unknown`; `tests/test_allure_env_script.py` pins both files'
+set is written as `unknown`; `tests/component/docs/test_allure_env_script.py` pins both files'
 exact contents. `runner_image` is the lane's container image, as
 `ci/jenkins-lane.sh` started it.
 
@@ -375,7 +370,7 @@ a fast agent never waits longer than 60 s; an unset, unparsable or non-positive
 value is `1`). The clock and the sleep are parameters; the helper's component
 test (`tests/component/engine/test_event_wait.py`) drives it on a fake clock and
 fails if it waits out a fixed deadline. The stub-supervisor wait
-(`_wait_for_supervisor` in `tests/test_cli_start_nodetach.py`, imported by the
+(`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the
 resume and LLM-header modules) goes through it.
 
 ## mockagent: a scripted agent for tests
@@ -526,7 +521,7 @@ removing the shims is later work.
 The listed modules run on the shims as one targeted run, by the list itself:
 `pytest -q -n 8 --dist loadfile $(cat tests/data/ratchets/stub-env-allowlist.txt)`. The
 docker-tier modules among them all use the module-scoped `test_image` fixture of
-`tests/test_docker_sibling_e2e.py`, which `tests/docker_image_share.py` shares across the xdist
+`tests/e2e/test_docker_sibling_e2e.py`, which `tests/docker_image_share.py` shares across the xdist
 workers of one host. Under a file lock, the first live user builds the image and the last one
 removes it, so no worker removes the image, or lets the daemon collect its layers, while
 another worker builds or uses it. A serial run, as in the Jenkins docker lane, still builds and
@@ -651,7 +646,7 @@ never a deleted assertion, to make the guard pass.
 
 ## Budgets
 
-Two different things are checked under this name, by `tests/test_tier_budgets.py`:
+Two different things are checked under this name, by `tests/component/docs/test_tier_budgets.py`:
 
 * **Wall clock (recorded).** Measuring a tier's wall clock means *running* it,
   which no per-task check can afford (the fast tier is minutes), so the table
@@ -662,7 +657,7 @@ Two different things are checked under this name, by `tests/test_tier_budgets.py
   `fast` collect right now, and how many each of the three layers (`unit`,
   `component`, `e2e`) collects, is asked of pytest itself at check time and
   compared against a ratcheting ceiling, `TIER_CEILINGS` in
-  `tests/test_tier_budgets.py` -- a code constant, not a cell in the table
+  `tests/component/docs/test_tier_budgets.py` -- a code constant, not a cell in the table
   below, so it cannot go stale silently when this file is edited. A ceiling
   moves only with the measured count named in the commit message that moves
   it; neither the count nor its history is written into this doc or into a
@@ -713,7 +708,7 @@ runs.
 **Task cure-01-01-2 (task 018 criterion 3) adds one more pass on top of that
 `-m fast` default, for the exact no-override, no-extra-argument shape
 the nightly cell calls the script with.** `-m fast` alone left the
-`nightly`-marked nodes and `tests/test_host_like_dev_layout_script.py`'s own
+`nightly`-marked nodes and `tests/component/docs/test_host_like_dev_layout_script.py`'s own
 nodes -- neither `fast` nor `smoke` nor `docker` nor `browser` -- uncovered
 by any CI lane: not this cell (it never selected them), not
 the Jenkinsfile's tier lanes (its Docker and Browser lanes do not select
@@ -743,7 +738,7 @@ answers, in order of preference:
    module in-process) so the tier stays inside its ceiling;
 2. move the expensive coverage to the tier that can afford it -- a module that
    spawns a real engine belongs in `fast`, a docker-dependent one in nightly;
-3. raise the ceiling -- `TIER_CEILINGS` in `tests/test_tier_budgets.py` for a
+3. raise the ceiling -- `TIER_CEILINGS` in `tests/component/docs/test_tier_budgets.py` for a
    collected-count ceiling, the `budget wall clock` column above for a
    wall-clock one -- and name the measurement that earned the raise in the
    raising commit's OWN message, never as a fresh row or cell edited into
@@ -754,14 +749,14 @@ answers, in order of preference:
 
 Deleting or loosening the assertion is not on that list.
 
-### The stub-`pi` flow lane (`tests/flows/`)
+### The stub-`pi` flow lane (the `test_flow_*.py` modules)
 
 The flow modules requirement G.5 asks for are `test_flow_*.py` modules, are
 `fast`-only by rule 3 above (each one spawns a real engine), and each has to
 stay under 20 s serial. The ones the area table places in `engine`, `judges` and
 `spend` live under `tests/component/<area>/` and ask for the stub-`pi` precondition
-(`require_stub_pi` in `tests/conftest.py`) through `pytestmark`; `flowlib.py`, the
-directory conftest and the hub flow stay in `tests/flows/` until that directory goes.
+(`require_stub_pi` in `tests/conftest.py`) through `pytestmark`, as does the hub flow (`tests/component/hub/test_flow_hub_live.py`); the
+reading and assertion helpers are `tests/flowlib.py`.
 Measured serially in this container, one module per invocation
 (`.venv/bin/python -m pytest -q <module path>`):
 
@@ -774,7 +769,7 @@ Measured serially in this container, one module per invocation
 | `tests/component/judges/test_flow_validation_ladder.py` | 2.32 s |
 | `tests/component/judges/test_flow_peer_gates.py` | 2.13 s |
 
-That table is prose, not the budget table `tests/test_tier_budgets.py` parses
+That table is prose, not the budget table `tests/component/docs/test_tier_budgets.py` parses
 (the one under "## Budgets" above): this one carries no `wall clock`/`budget
 wall clock` header pair, so the guard leaves it alone.
 
@@ -785,7 +780,7 @@ real `claude_agent_sdk.query()` drives over the stream-json control protocol
 (`cli_path` or `RALPHD_CLAUDE_CLI_PATH`). It is a shim over mockagent (see "The stub shims and the `STUB_*`
 ratchet"). Its scenarios and every `STUB_CLAUDE_*` knob are documented in the docstring of
 `src/ralphd/testing/mockagent/legacy/claude.py`, and
-`tests/test_stub_claude.py` (smoke) covers each scenario.
+`tests/component/docs/test_stub_claude.py` (smoke) covers each scenario.
 
 ### The stub Codex CLI (`tests/stub-codex/codex`)
 
@@ -805,5 +800,5 @@ event stream of the scenario `$STUB_CODEX_SCENARIO` selects: `text` (default),
 (`STUB_CODEX_TEXT`, `STUB_CODEX_USAGE`, `STUB_CODEX_SILENT`,
 `STUB_CODEX_SLEEP_BEFORE`, `STUB_CODEX_CHILD_PIDFILE`, `STUB_CODEX_WRITE_FILE`,
 `STUB_CODEX_HANG_CLAIM`, `STUB_RUN_DIR`) are documented in the script's module docstring, and
-`tests/test_stub_codex.py` covers each scenario and the observation file. The
+`tests/component/docs/test_stub_codex.py` covers each scenario and the observation file. The
 stub touches no network and needs no credential.

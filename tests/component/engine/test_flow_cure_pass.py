@@ -46,7 +46,7 @@ import pytest
 import json
 import subprocess
 
-from tests.flows.flowlib import (assert_step_sequence, engine_exit_timeout_diagnostic,
+from tests.flowlib import (assert_step_sequence, engine_exit_timeout_diagnostic,
                                  events_of, flow_steps, status, tasks,
                                  wait_engine_exit)
 

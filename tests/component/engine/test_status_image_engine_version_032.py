@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import json
 
-from tests.test_image_build import Ctl, ctl  # noqa: F401
-from tests.test_image_recorded import RECORDED_ID, RECORDED_TAG, seed
+from tests.component.install.test_image_build import Ctl, ctl  # noqa: F401
+from tests.component.install.test_image_recorded import RECORDED_ID, RECORDED_TAG, seed
 
 from ralphd.engine.state import format_image
 

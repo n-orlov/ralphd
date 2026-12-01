@@ -135,6 +135,39 @@ def test_a_rename_carried_by_the_rename_map_passes(tmp_path):
     assert ratchet.stub_env_problems(root) == []
 
 
+def test_a_module_split_across_layers_keeps_its_one_entry_for_both_halves(tmp_path):
+    root = _tree(tmp_path,
+                 {"tests/component/engine/test_split.py": SETS_IT,
+                  "tests/e2e/test_split_docker.py": SETS_IT},
+                 allowed=["tests/test_split.py"],
+                 rename_map={"tests/test_split.py": "tests/component/engine/test_split.py",
+                             "tests/test_split.py::test_x": "tests/e2e/test_split_docker.py::test_x"})
+    assert ratchet.stub_env_problems(root) == []
+
+
+def test_a_split_entry_is_stale_once_neither_half_sets_a_variable(tmp_path):
+    root = _tree(tmp_path,
+                 {"tests/component/engine/test_split.py": CLEAN,
+                  "tests/e2e/test_split_docker.py": CLEAN},
+                 allowed=["tests/test_split.py"],
+                 rename_map={"tests/test_split.py": "tests/component/engine/test_split.py",
+                             "tests/test_split.py::test_x": "tests/e2e/test_split_docker.py::test_x"})
+    problems = ratchet.stub_env_problems(root)
+    assert len(problems) == 1 and "sets no STUB_* variable" in problems[0]
+
+
+def test_a_third_module_beside_a_split_pair_still_fails(tmp_path):
+    root = _tree(tmp_path,
+                 {"tests/component/engine/test_split.py": SETS_IT,
+                  "tests/e2e/test_split_docker.py": SETS_IT,
+                  "tests/e2e/test_third.py": SETS_IT},
+                 allowed=["tests/test_split.py"],
+                 rename_map={"tests/test_split.py": "tests/component/engine/test_split.py",
+                             "tests/test_split.py::test_x": "tests/e2e/test_split_docker.py::test_x"})
+    problems = ratchet.stub_env_problems(root)
+    assert len(problems) == 1 and "tests/e2e/test_third.py" in problems[0]
+
+
 def test_the_same_content_under_a_new_unmapped_name_fails(tmp_path):
     root = _tree(tmp_path,
                  {"tests/component/engine/test_other_name.py": SETS_IT},

@@ -51,7 +51,7 @@ import pytest
 
 import json
 
-from tests.flows.flowlib import (assert_step_sequence, events_of, flow_steps,
+from tests.flowlib import (assert_step_sequence, events_of, flow_steps,
                                  status, tasks, wait_engine_exit,
                                  wait_step_recorded)
 

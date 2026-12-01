@@ -193,14 +193,14 @@ def test_a_refused_call_never_clobbers_a_previous_good_checkpoint(tmp_path):
 
 
 def test_hat_extensions_review_is_empty_with_no_live_broker(tmp_path):
-    from tests.test_steer import _supervisor
+    from tests.component.engine.test_steer import _supervisor
 
     sup = _supervisor(tmp_path)
     assert sup._hat_extensions("review") == []
 
 
 def test_hat_extensions_review_carries_the_review_brokers_own_file(tmp_path):
-    from tests.test_steer import _supervisor
+    from tests.component.engine.test_steer import _supervisor
 
     sup = _supervisor(tmp_path)
     run = sup.run
@@ -235,7 +235,7 @@ def test_an_uninterrupted_review_still_ends_on_its_own_refined_verdict(tmp_path)
     ordinary `{"verdict": "verified"}` contract line, non-provisional (this
     task wires no provisional marker at all; that is task 026/H.3's own
     scope)."""
-    from tests.test_steer import TASK_1, _ok, _run_resumed, _worker_completes
+    from tests.component.engine.test_steer import TASK_1, _ok, _run_resumed, _worker_completes
 
     seen_broker_during_step = []
 

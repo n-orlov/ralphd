@@ -34,7 +34,7 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.test_cli_ui import _write_dead_run
+from tests.component.hub.test_cli_ui import _write_dead_run
 
 from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server

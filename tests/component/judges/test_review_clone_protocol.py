@@ -36,7 +36,7 @@ from pathlib import Path
 
 import yaml
 
-from tests.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401  (fixtures)
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401  (fixtures)
 from tests.conftest import supervisor_factory
 
 from ralphd.engine.config import JobConfig, PROMPTS_BUILTIN

@@ -34,7 +34,7 @@ import json
 
 import yaml
 
-from tests.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401  (fixtures)
+from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401  (fixtures)
 
 from ralphd.engine.config import JobConfig
 from tests.conftest import NOTIFIER_ENV_VAR

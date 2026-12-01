@@ -43,7 +43,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import supervisor_factory
 
-from tests.test_cli_docker import Ctl
+from tests.component.cli.test_cli_docker import Ctl
 from tests.component.judges.test_peer_plan_review_gate import (  # noqa: F401 (re-exported fixtures)
     _ok as _pr_ok,
     _plan as _pr_plan,

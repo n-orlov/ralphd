@@ -11,9 +11,9 @@ import json
 
 import pytest
 
-import tests.test_cli_logs_dead_run as _dead_run_module
-from tests.test_cli_logs_dead_run import _ctl
-from tests.test_cli_ui import UiServer, _write_dead_run, ui
+import tests.component.cli.test_cli_logs_dead_run as _dead_run_module
+from tests.component.cli.test_cli_logs_dead_run import _ctl
+from tests.component.hub.test_cli_ui import UiServer, _write_dead_run, ui
 
 from ralphd.engine.state import (
     first_event_ts, format_local_time, format_run_timing_lines, run_timing,

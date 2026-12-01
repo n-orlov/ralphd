@@ -1,0 +1,1510 @@
+"""Task 004 (requirement G.8): the `smoke` and `fast` tiers have declared
+budgets, and a tier that outgrows its budget fails here.
+
+Two halves, because the two facts have very different costs to check:
+
+* **Counts (live).** The tier membership is derived at collection time
+  (tests/conftest.py stamps `smoke`/`fast` onto every collected item), so this
+  module can ask pytest itself, in a `--collect-only` child, how many tests and
+  how many modules each tier currently holds -- about a second and a half per
+  tier -- and compare that against the ratcheting ceiling `TIER_CEILINGS`
+  declares, in this module, as a code constant (v0.21 task 062, requirement
+  N.4: "the ratcheting ceilings ... are code, they cannot go stale silently").
+  Add enough tests to push a tier past its ceiling and this goes red, which is
+  the ratchet requirement G.8 asks for.
+* **Wall clock (recorded).** Measuring a tier's wall clock means *running* the
+  tier, which no per-task records test can afford (the fast tier is minutes).
+  So the wall clock is a recorded measurement in `docs/testing.md`'s budget
+  table, and what is checked here is that every recorded number sits inside the
+  budget declared beside it, and that a number which misses the PRD's target is
+  disclosed as missed *with* that measured number rather than quietly rounded
+  into compliance.
+
+The wall-clock half still reads the doc, since that half checks a *recorded*
+measurement against a *recorded* budget -- both numbers already live nowhere
+else. The live count/module ratchet no longer does: its ceiling is a code
+constant below, not a doc cell, so it cannot drift when `docs/testing.md`'s
+count rows are edited or deleted (v0.21 task 063).
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from tests import tier_layers
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+TESTING_DOC = REPO_ROOT / "docs" / "testing.md"
+PYPROJECT = REPO_ROOT / "pyproject.toml"
+GUARD_SCRIPT = REPO_ROOT / "scripts" / "final_sha_guards.sh"
+VERIFY_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "task-verify.md"
+
+# The PRD's own G.8 targets (docs/prds/v0.19-a-note-is-not-a-rejection.md,
+# requirement G.8): the contract this suite is measured against. Wall-clock
+# targets are per lane and live in the table's own "PRD target" column; the
+# tier-wide test/module counts used to be checked here too, by
+# `test_the_tier_wide_count_targets_are_met_or_disclosed`, which v0.21 task
+# 043 retired -- see that retirement's note below.
+
+TIER_MARKERS = ("smoke", "fast")
+# The new layers (PRD A.7): marker applied from the directory at collection.
+LAYER_MARKERS = ("unit", "component", "e2e")
+
+# The ratcheting ceilings for the live collected-tier check below: a code
+# constant, so it cannot go stale silently. Each value sits on the count
+# `.venv/bin/python -m pytest -q -m <tier> --collect-only` measured when it
+# last moved. Move a value only with that measurement named in the commit
+# message that moves it -- never as history in this comment. A value may be
+# lowered to the measured count freely; raising it needs the tests that
+# earned the room named in the same message.
+TIER_CEILINGS: dict[str, dict[str, int]] = {
+    # Task 008: +18 tests / +1 module (tests/test_hub_parked_panel.py),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # 6232/428, `-m smoke` -> 4553/308.
+    # Task 010: +4 tests / +3 modules (tests/test_hub_steer_roundtrip.py,
+    # tests/test_hub_rule_roundtrip.py, tests/test_hub_steer_textarea_and_
+    # rule_rows.py), measured the same way -> fast 6236/431, smoke 4555/309.
+    # Task 010 retry: +1 test (test_hub_steer_textarea_and_rule_rows.py::
+    # test_steer_apply_now_is_labelled_with_its_cost) -> fast 6237, smoke 4556.
+    # Task 009: +18 tests / +1 module (tests/test_hub_parked_actions.py),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # 6255/432, `-m smoke` -> 4574/310.
+    # Task 009 retry: +7 tests in tests/test_hub_parked_actions.py (byte-
+    # for-byte submit body, blank-line-preserving waive compose, Enter in
+    # #rule-text), measured the same way -> fast 6262, smoke 4581.
+    # Task 012: +5 tests / +1 module (tests/test_render_index.py) plus the
+    # ingestion-lint suite's own automatic +1 parametrization for the new
+    # src/ralphd/render_index.py source file, measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 6268/433, `-m smoke` -> smoke 4587/311.
+    # Task 013 retry: +2 tests in tests/test_hub_real_render_cap_whole_call.py
+    # (lagging live index, streamed text/tool calls at every index lag) ->
+    # fast 6270, smoke 4589.
+    # Task 014: -1 test (tests/test_hub_real_render_cap_whole_call.py::
+    # test_absent_index_residual_costs_measured_through_the_whole_client_
+    # facing_call retired outright -- its own premise, a cheap-but-wrong
+    # absent-index render, is cured; the rewritten tests/test_log_merge_
+    # bounded_reads.py::test_silent_prelude_case_renders_the_full_
+    # renderers_last_two_lines_on_both_real_paths covers the cure without
+    # adding a node) -> fast 6269, smoke 4588.
+    # Task 014 retry: +6 tests (tests/test_log_merge_bounded_reads.py::
+    # test_cold_no_index_legacy_shapes_render_the_exact_full_tail_on_both_
+    # hub_surfaces, 3 shapes x 2 hidden-setter variants), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast 6275,
+    # `-m smoke` -> smoke 4594.
+    # Task 015: +3 tests / +1 module (tests/test_hub_render_index_cache.py:
+    # run-dir-untouched control, the absent-index cache's own C.4 bound at
+    # both silent-prelude depths, and the cache-key-changes-on-append
+    # control), measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> fast 6278/434, `-m smoke` -> smoke 4597/312.
+    # cure-01-01-2: +10 tests / +1 module (the new dev-layout supplemental-
+    # run test module: the default no-argument invocation's primary +
+    # supplemental pass, its explicit-tier/targeted/collect-only opt-outs,
+    # either-run-nonzero, the SUPPLEMENTAL_TIER_MARKER/header pins, and the
+    # fast+docker+browser+leftover collection partition), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 6288/435, `-m smoke` -> smoke 4597/312 (unchanged: every new test
+    # shells out to a subprocess, so none is `smoke`).
+    # cure-01-02: +3 tests, no new module (tests/test_escalation_digest.py:
+    # last_approach/incurable digests are evidence-free, repeated-signature
+    # digest names the ruling command too), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> fast 6292/435, `-m smoke` ->
+    # smoke 4600/312 (every new node runs in-process, so all three count
+    # in both tiers).
+    # cure-01-02 retry: +7 tests, no new module (tests/test_escalation_
+    # digest.py: posted digests' A.7 preview numbers agree with their
+    # event, and the incurable digest is bounded), measured `-m fast
+    # --collect-only` -> fast 6299/435, `-m smoke` -> smoke 4607/312.
+    # cure-01-02 second retry: +3 tests, no new module (tests/test_
+    # escalation_digest.py: the last-approach/incurable full escalation
+    # text names each finding's cured_when), measured `-m fast
+    # --collect-only` -> fast 6302/435, `-m smoke` -> smoke 4610/312.
+    # cure-01-03: +6 tests, no new module (tests/test_hub_real_render_cap_
+    # whole_call.py: same-size leading-checkpoint rewrite, missing/wrong-
+    # typed checkpoint state x4, one append-only-lagging regression guard),
+    # measured `-m fast --collect-only` -> fast 6308/435, `-m smoke` ->
+    # smoke 4616/312.
+    # cure-01-03 retry: +8 tests, no new module (same module: malformed
+    # NESTED state in a later checkpoint x7, a passed-in index whose state
+    # cannot hydrate), measured `-m fast --collect-only` -> fast 6316/435,
+    # `-m smoke` -> smoke 4624/312.
+    # cure-01-03 second retry: +13 tests, no new module (same module: a
+    # same-size rewrite of a later covered line x4, missing/wrong-typed/
+    # inconsistent checkpoint fields x7, a checksum-free version-1 index,
+    # the bounded verification window on a large prefix), measured `-m fast
+    # --collect-only` -> fast 6329/435, `-m smoke` -> smoke 4637/312.
+    # cure-01-04 second retry: +1 test, no new module (tests/test_hub_real_
+    # render_cap_whole_call.py: SPEC.md §11.4 and docs/cli.md describe the
+    # indexed bounded tail read), measured `-m fast --collect-only` -> fast
+    # 6333/435, `-m smoke` -> smoke 4641/312.
+    # cure-01-05: +8 tests, no new module (tests/test_hub_parked_actions.py:
+    # the panel's own name-field-preservation/no-request-toggle tests replace
+    # the retired opposite pin plus 4 more; tests/test_hub_steer_textarea_
+    # and_rule_rows.py: the apply-now plan-review-revision disclosure),
+    # measured `-m fast --collect-only` -> fast 6341/435, `-m smoke` ->
+    # smoke 4649/312.
+    # cure-01-05 retry: +1 test, no new module (tests/test_hub_parked_
+    # actions.py: the named multi-line parked submission), measured
+    # `-m fast --collect-only` -> fast 6342/435, `-m smoke` -> smoke 4650/312.
+    # cure-01-01 (VG-01): +5 tests / +1 module (tests/test_confirmation_
+    # scope_granted_pass.py: the confirmation section/listed ids/diff
+    # range surviving a REFUTED-remedy insertion, the reopen-stays-
+    # blocking control, the fresh-supervisor disk reload, two successive
+    # remedy insertions, and B.4's no-progress refusal after a remedy),
+    # measured `-m fast --collect-only` -> fast 6518/455, `-m smoke
+    # --collect-only` -> smoke 4826/332 (every new node runs in-process
+    # apart from its own `git` subprocess helpers, which still count in
+    # both tiers).
+    # Task cure-01-01-4 (petition remedy for cure-01-03 criterion (1)):
+    # +6 tests in tests/test_hub_real_render_cap_whole_call.py (out-of-
+    # window same-size rewrite/replacement, complete and lagging coverage,
+    # preservation across a later append, safe append/index publication),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # 6348/435, `-m smoke` -> 4656/312.
+    # Task cure-01-01-4 retry: +5 tests, no new module (tests/test_hub_real_
+    # render_cap_whole_call.py: a non-leading out-of-window rewrite refused
+    # across 20 later appends through both writer protocols, a refused
+    # hub-cached index, and the two read-snapshot consistency cases),
+    # measured -> fast 6353/435, smoke 4661/312.
+    # cure-01-01-5: +5 tests, no new module (tests/test_hub_parked_actions.py:
+    # the single-trailing-newline waive round trip across 3 prose shapes plus
+    # an editable-prose-after-the-fix control; tests/test_hub_parked_panel.py:
+    # findings live in the left column, the answer box and actions in the
+    # right column), measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> fast 6358/435, `-m smoke --collect-only` -> smoke
+    # 4666/312.
+    # cure-01-02-2: +1 test, no new module (tests/test_hub_real_render_cap_
+    # whole_call.py: a 200-line tail spanning two absent-index silent-
+    # prelude iterations at depths 1,000/1,700 stays bounded on the
+    # SECOND call), measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> fast 6359/435, `-m smoke --collect-only` -> smoke
+    # 4667/312.
+    # cure-01-03-2: +4 tests, no new module (tests/test_hub_real_render_cap_
+    # whole_call.py: a same-size out-of-window rewrite that restores its
+    # original mtime via os.utime, for full and lagging coverage, a hub-
+    # cached index and a later legitimate append), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 6363/435, `-m smoke --collect-only` -> smoke 4671/312.
+    # cure-01-04-2: +1 test, no new module (tests/test_hub_real_render_cap_
+    # whole_call.py: test_a_cold_positive_tail_fallback_can_render_the_
+    # entire_backlog_exactly, a cold-run growth-loop fallback that reaches
+    # `_TAIL_FULL_ASK_BOUND` and reads the entire backlog for a small
+    # positive tail on both surfaces), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> fast 6364/435, `-m smoke
+    # --collect-only` -> smoke 4672/312.
+    # Cure task cure-01-05-2 (PRD requirement A.1/D.1, DoD 1): +8 tests /
+    # +1 module (tests/test_other_escalations_digest.py), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 6372/436,
+    # `-m smoke` -> 4680/313.
+    # cure-01-01-6 (B.3-B.4, D.1, DoD 2): +2 tests, no new module (tests/
+    # test_hub_parked_actions.py: unchecking removes only the composed
+    # line, never a matching substring in an unrelated operator sentence;
+    # a second waiver checked after a hand edit between two toggles is
+    # separate and removable), measured `.venv/bin/python -m pytest -q -m
+    # fast --collect-only` -> 6374/436, `-m smoke` -> 4682/313.
+    # cure-01-02-3 (C.4, D.1, DoD 3): +1 test, no new module (tests/
+    # test_hub_real_render_cap_whole_call.py: test_unchanged_cached_
+    # iteration_is_not_rescanned_after_another_changes, a two-cold-
+    # iteration tail across the append/rewrite x disk/api matrix,
+    # asserting the unchanged earlier iteration's own cache is reused
+    # untouched), measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> 6375/436, `-m smoke --collect-only` -> 4683/313.
+    # cure-01-02-3 retry: +1 test, no new module (same module: test_spec_
+    # and_cli_docs_key_cache_reuse_on_transcript_identity_not_size, the
+    # docs name identity, not size, as the cache-reuse key), measured the
+    # same way -> fast 6376/436, smoke 4684/313.
+    # cure-01-01-7 (B.3-B.4, D.1, DoD 2): +3 tests, no new module (tests/
+    # test_hub_parked_actions.py: unchecking the EARLIER of two composed
+    # waivers keeps the later one's own separator intact, and removing
+    # every composed waiver in either order restores the exact original
+    # bytes), measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> 6379/436, `-m smoke --collect-only` -> 4687/313.
+    # cure-01-01-8 (A.1/D.1, DoD 1): +4 tests / +1 module (tests/
+    # test_commit_scan_escalation_digest.py: the task-boundary commit-
+    # secret-scan pause's digest carries the run id/pauseReason/approach/
+    # spend/hub/answer fields, plus the pre-existing retry/marker
+    # coverage copied over unchanged), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> 6383/437, `-m smoke
+    # --collect-only` -> 4691/314.
+    # cure-01-01-8 retry: +1 test (the same module: a real synthetic-
+    # secret hit through _scan_task_boundary_commits never reaches the
+    # POSTed digest, and the pause keeps its worker resume routing),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only`
+    # -> 6384/437, `-m smoke --collect-only` -> 4692/314.
+    # cure-01-01-8 second retry: +1 test (the same module: every answer
+    # command the commit-scan digest advertises is run through the real
+    # CLI handler and engine route and must release the pause), measured
+    # `-m fast --collect-only` -> 6385/437, `-m smoke --collect-only`
+    # -> 4693/314.
+    # cure-01-01-9 (A.1/A.6, D.1, DoD 1/4): +12 tests / +1 module -- 11 in
+    # the new tests/test_pause_ruling_release_sequence.py (every advertised
+    # rule/unpause command driven through the real CLI parser + engine
+    # route over the ACTUAL pause it answers, for all five ruling-facing
+    # reasons) plus 1 in tests/test_commit_scan_escalation_digest.py (the
+    # commit-scan hold inherits an earlier rejection signature and becomes
+    # rule-releasable too) -- measured `.venv/bin/python -m pytest -q -m
+    # fast --collect-only` -> 6397/438, `-m smoke --collect-only` ->
+    # 4705/315.
+    # cure-01-01-9 retry: +1 test in tests/test_commit_scan_escalation_
+    # digest.py (test_user_docs_state_the_conditional_commit_scan_ruling_
+    # release: no user doc calls the commit-scan hold universally
+    # ruling-proof) -> fast 6398/438, smoke 4706/315.
+    # cure-01-01-9 second retry: +13 tests in tests/test_pause_ruling_
+    # release_sequence.py (the FULL operator_escalation.escalation text of
+    # rejected_last_approach/rejected_incurable/stagnation, both variants,
+    # names the unpause-alone alternative and the rule-then-unpause
+    # sequence, each advertised route executed; repeated-signature control)
+    # -> fast 6411/438, smoke 4719/315.
+    # cure-01-01-10 (D.1, DoD 4): +1 test / +1 module -- tests/
+    # test_render_index_live_write_cost.py (a real PiRunner probe pinning
+    # LiveRenderIndex.flush's own total write cost across an iteration as
+    # quadratic in the transcript's line count, not the non-quadratic
+    # shape the old architecture doc claimed), measured `.venv/bin/python
+    # -m pytest -q -m fast --collect-only` -> 6414/439, `-m smoke
+    # --collect-only` -> 4722/316.
+    # Render index pending-tool fix: +1 test, no new module (tests/test_
+    # render_index.py::TestPendingToolCallAcrossFlushes: a live index stays
+    # valid across flushes while a tool call is pending, and the hub's
+    # 2-line tail stays bounded), measured `.venv/bin/python -m pytest -q
+    # -m fast --collect-only` -> 6415/439, `-m smoke --collect-only` ->
+    # 4723/316.
+    # Task 001 (A.1, #274): +6 tests / +1 module (tests/
+    # test_review_finding_rule_prompt.py: review.md files the broken rule
+    # via cured_when, probes as evidence examples, one finding per rule;
+    # findings.py's FINDING_SCHEMA field set unchanged), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 6421/440,
+    # `-m smoke --collect-only` -> 4729/317.
+    # Task 002 (A.2, #274): +4 tests / +1 module (tests/
+    # test_cure_worker_prompt.py: `_worker_assignment_extra`'s "Fixing a
+    # review finding" section, present for a review-cure-origin task,
+    # absent for a planner-origin task and for no task selected at all),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # 6425/441, `-m smoke --collect-only` -> 4733/318.
+    # Task 003 (A.3, #274): +4 tests / +1 module (tests/
+    # test_cure_verify_prompt.py: `_verify_task_extra`'s "Checking the
+    # rule, not just the listed cases" section, present for a
+    # review-cure-origin task, absent for a planner-origin task and for a
+    # steering-origin task), measured `.venv/bin/python -m pytest -q -m
+    # fast --collect-only` -> 6429/442, `-m smoke --collect-only` ->
+    # 4737/319.
+    # Task 004 (B.5 foundation, #274): +6 tests / +1 module (tests/
+    # test_cure_lineage.py: the per-cure-pass findings/pre_cure_head
+    # lineage record and a reopen's ancestor field), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 6435/443,
+    # `-m smoke --collect-only` -> 4743/320.
+    # Task 005 (B.1/B.2/B.3 prompt side, #274): +5 tests / +1 module
+    # (tests/test_confirmation_review_section.py: the `## Confirmation
+    # review` section built from `cure-lineage.json`), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 6440/444,
+    # `-m smoke --collect-only` -> 4748/321.
+    # Task 006 (B.3 enforcement, #274): +7 tests / +1 module (tests/
+    # test_confirmation_downgrade.py: the confirmation-review downgrade
+    # of an unlinked blocking finding to residual, the `review.
+    # finding_downgraded` event, and the `reopens`/`regression`/exempt
+    # findings staying blocking), measured `.venv/bin/python -m pytest
+    # -q -m fast --collect-only` -> 6447/445, `-m smoke --collect-only`
+    # -> 4755/322. Task 006 retry: +5 tests (the same module: the
+    # contract-ladder path a `verified` claim takes over a downgraded
+    # finding, its two controls, mid-run exclusion, once-per-pass event),
+    # measured `-m fast --collect-only` -> 6452/445, `-m smoke
+    # --collect-only` -> 4760/322.
+    # Task 007 (B.4, #274): +3 tests / +1 module (tests/test_cure_
+    # progress_identity.py: the identity-based no-progress comparison on
+    # a confirmation review), measured `.venv/bin/python -m pytest -q
+    # --collect-only -m fast` -> 6455/446, `-m smoke` -> 4763/323.
+    # Task 008 (v0.27 requirement C.1, this run): +2 tests / +1 module
+    # (tests/test_gate_pause_before_archive.py: the gate's own pause-
+    # before-archive edge parks instead of archiving with the run-wide
+    # cure ceiling spent, and still takes the cure edge with a pass
+    # left), measured `.venv/bin/python -m pytest -q -m fast --collect-
+    # only` -> fast 6457/447, `-m smoke` -> smoke 4765/324.
+    # Task 009 (v0.27 requirement C.2, #274): +4 tests / +1 module
+    # (tests/test_unpause_one_shot_proceed.py: review's and the gate's
+    # own pause each unpaused with no ruling, then the same rejection
+    # archives-and-replans once while a different rejection still parks),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # fast 6461/448, `-m smoke` -> smoke 4769/325.
+    # Task 010 (v0.27 requirement C.3): +11 tests / +1 module (tests/test_
+    # budget_cure_passes.py), measured `-m fast --collect-only` -> fast
+    # 6472/449, `-m smoke` -> smoke 4780/326.
+    # Task 011 (v0.27 requirement C.4, #275): +4 tests / +1 module (tests/
+    # test_escalation_preview_real_edge.py: review's and the gate's own
+    # A.7 preview zeroed and naming `--cure-passes` with the ceiling
+    # spent, unchanged with a pass left), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> fast 6476/450, `-m smoke` ->
+    # smoke 4784/327.
+    # Task 012 (D.2, #275): -1 test / -1 module (retired tests/test_render_
+    # index_live_write_cost.py, whose whole point -- pinning the old
+    # quadratic write-cost shape -- is now the defect this task fixes) / +1
+    # test / +1 module (tests/test_render_index_linear_writer.py, the
+    # covering replacement, pinning the corrected linear shape) -- net
+    # unchanged, measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> fast 6476/450, `-m smoke --collect-only` -> smoke
+    # 4784/327.
+    # Task 013 (D.1, #275): +2 tests / +1 module (tests/test_tail_whole_
+    # call_read_bound.py: PRD Q's canonical fixture bounded on every
+    # surface, and the two silent-prelude depths' disclosed residual
+    # measured and pinned exactly), measured `.venv/bin/python -m pytest
+    # -q -m fast --collect-only` -> fast 6478/451, `-m smoke
+    # --collect-only` -> smoke 4786/328.
+    # Task 014 (E.2): +3 tests / +1 module (tests/test_writing_a_prd_
+    # skill.py: the never-converging open-domain skill entry is present
+    # under its heading and the presence check discriminates against the
+    # entry's absence), measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> fast 6498/452, `-m smoke --collect-only` ->
+    # smoke 4806/329.
+    # cure-01-01-4 (D.1/D.2 together, DoD 4): +4 tests / +1 module (tests/
+    # test_d1_real_pirunner_active_iteration_reads_within_cap.py: the real
+    # `PiRunner.run` pump, mid-iteration before EOF, reads within the
+    # whole-call cap on both the disk and live surfaces at both named
+    # silent-prelude depths -- no process-boundary helper named, so this
+    # new module's nodes count in `smoke` too), measured `.venv/bin/python
+    # -m pytest -q -m fast --collect-only` -> fast 6502/453, `-m smoke
+    # --collect-only` -> smoke 4810/330.
+    # cure-01-02-2 (PRD B.3/B.5, DoD 2): +3 tests, no new module (tests/
+    # test_confirmation_downgrade.py: a caller that omits listed_cure_
+    # task_ids resolves nothing, an unrelated/unresolved reopens id must
+    # not bypass the confirmation scope, and _confirmation_review_listed_
+    # cure_task_ids reads the lineage), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> fast 6505/453, `-m smoke
+    # --collect-only` -> smoke 4813/330.
+    # cure-01-03 (PRD B.3, DoD 2): +2 tests, no new module (tests/
+    # test_confirmation_downgrade.py: exception classification reads the
+    # explicit `always_blocking_exception` field, not incidental "secret"
+    # /"absent" text; a unit control on `findings.confirmation_review_
+    # exempt` proves both directions), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> fast 6507/453, `-m smoke
+    # --collect-only` -> smoke 4815/330.
+    # cure-01-04 (PRD B.4-B.5, DoD 2): +2 tests / +1 module (tests/
+    # test_gate_confirmation_progress_identity.py: a gate-origin cure
+    # pass's sole target reopened, worded differently, on a confirmation
+    # review is refused as no-progress; a fresh/unrelated finding after
+    # the same gate pass is still granted), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> fast 6509/454, `-m smoke
+    # --collect-only` -> smoke 4817/331.
+    # cure-01-05 (PRD v0.27 requirement C.4, DoD 3): +4 tests, no new
+    # module (tests/test_escalation_preview_real_edge.py: a confirmation
+    # review's no-progress refusal zeroes the preview with the ceiling
+    # unspent and spent; the gate's own last-approach pause names
+    # `"finishing"`, never `"archive_and_replan"`; tests/test_hub_
+    # parked_actions.py: the panel labels the new `"finishing"`
+    # `nextStepIfUnanswered` value with its own outcome text), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 6513/454, `-m smoke --collect-only` -> smoke 4821/331.
+    # Task 002 (this wave): +6 tests, no new module (tests/test_gate_
+    # pause_before_archive.py: the ceiling-spent park widened to the
+    # mixed/all-incurable/all-curable fixtures, the last-approach mixed
+    # case, and the pause-disabled 32352c15-parity case; tests/test_
+    # unpause_one_shot_proceed.py: a parked mixed rejection's bare
+    # unpause takes its own immediate terminal tail on the next repeat),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # fast 6524/455, `-m smoke --collect-only` -> smoke 4832/332.
+    # Task 002 retry: +4 doc-guard tests, no new module (tests/test_gate_
+    # pause_before_archive.py: SPEC.md's operator_escalation/pauseReason
+    # rows and docs/api.md's pauseReason row state the gate pause covers
+    # all-curable, mixed and all-incurable sets; no doc keeps the
+    # all-curable-only scope), measured the same way -> fast 6528/455,
+    # smoke 4836/332.
+    # Task 003: +5 tests, no new module (tests/test_escalation_preview_
+    # real_edge.py: `test_review_rejection_preview_matches_cure_
+    # availability` parametrized over the four fixtures the task names,
+    # `test_gate_escalation_mixed_with_ceiling_spent_previews_zero`),
+    # measured the same way -> fast 6533/455, smoke 4841/332.
+    # Task 004: +2 tests, no new module (tests/test_render_index_linear_
+    # writer.py rewritten from one text_delta-only case to three sequence
+    # classes -- text_delta_control, matched_tool_pairs, unended_tool_
+    # starts), measured the same way -> fast 6535/455, smoke 4843/332.
+    # Task 004 retry: +2 tests, no new module (tests/test_render_index_
+    # linear_writer.py's TestTailKeepsItsOwnCadenceOnPublishDueCalls),
+    # measured the same way -> fast 6537/455, smoke 4845/332.
+    # Task 005: +60 tests / +1 module (tests/test_live_logs_prefix_read_
+    # bound.py: PRD Q's canonical fixture and both silent-prelude depths,
+    # each truncated one line short and to 35/60/83/97% of its own raw
+    # line count, both index kinds, both surfaces -- an in-process module,
+    # so every new node counts in both tiers), measured `.venv/bin/python
+    # -m pytest -q -m fast --collect-only` -> fast 6597/456, `-m smoke
+    # --collect-only` -> smoke 4905/333.
+    # Task 005 retry: +82 tests, no new module (tests/test_live_logs_prefix_
+    # read_bound.py: every case again with the finished iteration's stale
+    # collapse_index.json left on disk, the malformed/future_version
+    # siblings on the live surface, the render-index flag agreement and
+    # /logs handler answer checks), measured the same way -> fast
+    # 6679/456, smoke 4987/333.
+    # Task 006: +1 test / +1 module (tests/test_docs_no_release_narrative.py:
+    # the release/task-chronology regex guard over SPEC.md and docs/cli.md,
+    # docs/api.md, docs/architecture.md), measured `.venv/bin/python -m
+    # pytest -q -m fast --collect-only` -> fast 6680/457, `-m smoke
+    # --collect-only` -> smoke 4988/334.
+    # VG-01: +5 tests / +1 module (tests/test_one_shot_proceed_cure_edge.py:
+    # the one-shot unpause proceed is spent by the next matching rejection
+    # on the cure edge too -- an in-process module, so every node counts in
+    # both tiers) -> fast 6685/458, smoke 4993/335.
+    # VG-02: +9 tests / +1 module (tests/test_escalation_cure_advice_
+    # matches_edge.py: the gate's mixed/incurable notifier probe, event
+    # text vs delivered digest agreement over three gate shapes, the
+    # all-curable and last-approach gate advice, and the review-side
+    # mixed and last-approach siblings -- in-process, so every node counts
+    # in both tiers), measured the same way -> fast 6689/458, smoke
+    # 4997/335.
+    # VG-03: +27 tests / +1 module (tests/test_render_index_malformed_
+    # state_patch.py: malformed MAIN and TAIL state patches on both
+    # surfaces, malformed first full states, the writer's own round trip --
+    # an in-process module, so every new node counts in both tiers),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # fast 6707/458, `-m smoke --collect-only` -> smoke 5015/335.
+    # VG-01 + VG-02 + VG-03 merged: +41 tests / +3 modules, measured on the
+    # merged tree the same way -> fast 6721/460, smoke 5029/337.
+    # Task 001 (#277): +3 tests / +1 module (tests/test_hub_steer_now_
+    # interrupt.py: now-absent/now-false never touch /interrupt, now:true
+    # interrupts a real running iteration and its steer is consumed --
+    # spawns a real engine, so it counts in fast only, not smoke),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # fast 6724/461, `-m smoke --collect-only` -> smoke unchanged 5029/337.
+    # Task 001 retry: +2 tests (the same module's now:true engine-rejection
+    # passthrough, 409 and 400), measured the same way -> fast 6726/461,
+    # smoke unchanged 5029/337.
+    # Task 002 (#278 B.1/B.4/B.7): +9 tests / +1 module (tests/
+    # test_router_task_selection.py -- all in-process LoopSupervisor flows,
+    # no real subprocess, so it counts in smoke too), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 6735/462, `-m smoke --collect-only` -> smoke 5038/338.
+    # Task 002 retry: +2 tests (the same module: plan_review's real edges
+    # through _route_with_router, chosen and fallback), measured the same
+    # way -> fast 6737/462, smoke 5040/338.
+    # Task 003 (#278 B.5/B.6): +9 tests / +2 modules (tests/
+    # test_router_model_rung_order.py: the four-rung model_for("router")
+    # resolution order; tests/test_cli_route_task_selection.py: the
+    # default-on/--no-route-tasks/resume CLI behaviour -- both in-process,
+    # no real subprocess, so both count in smoke too), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 6746/464, `-m smoke --collect-only` -> smoke 5049/340.
+    # Task 004 (#278 B.2/B.3): +2 tests, no new module (tests/test_router.py:
+    # the task-selection prompt carries every B.2 candidate field, the
+    # deterministic pick, the last worker iteration's outcome and B.3's
+    # ordering rule -- in-process, no real subprocess, counts in smoke
+    # too), measured `.venv/bin/python -m pytest -q -m fast --collect-only`
+    # -> fast 6748/464, `-m smoke --collect-only` -> smoke 5051/340.
+    # Task 005 (#276, PRD v0.28 section C): +8 tests, no new module (the
+    # REFUTED-remedy marker fold/ladder refusal: tests/test_petitions.py,
+    # tests/test_prompt_sentinel_audit.py and tests/test_petitions_
+    # review.py all gained nodes, in-process, no real subprocess, so
+    # all count in smoke too), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 6756/464, `-m smoke --collect-only` -> smoke 5059/340.
+    # Task 005 retry: +4 tests, no new module (review.md's adjudication-
+    # only block + its render helper and the mid-run prompt in tests/
+    # test_petitions_review.py; the selfdev-v027 shape on the inserted
+    # remedy task in tests/test_midrun_refuted_continues.py), measured the
+    # same way -> fast 6760/464, smoke 5063/340.
+    # Task 005 second retry: +1 test, no new module (the overrun post-
+    # marker remedy refused on review's own contract ladder, tests/
+    # test_petitions.py), measured the same way -> fast 6761/464, smoke
+    # 5064/340.
+    # Cure task cure-01-01 (PRD B.8/B.3/DoD 5): +5 tests, no new module
+    # (tests/test_router.py's task-selection prompt now carries a real
+    # ordering-phrase check plus 5 parametrized mutation cases, replacing
+    # a tautological assertion), measured the same way -> fast 6766/464,
+    # smoke 5069/340.
+    # Cure task cure-01-01, second attempt: +37 tests, no new module
+    # (the B.8 check is now a whole-line allowlist of vetted scaffolding,
+    # proven by 35 sentence-x-position mutations, one more rule-constant
+    # mutation and a last-worker-iteration variant of the positive case),
+    # measured the same way -> fast 6803/464, smoke 5106/340.
+    # Task 001 (#279, PRD v0.29 A.1-A.4): +5 tests / +1 module (tests/
+    # test_repoll_backoff.py; the module spawns no real subprocess, an
+    # in-process `LoopSupervisor._step_worker()` with a scripted runner
+    # like `tests/test_progress_claim_corroboration.py`'s own, so it
+    # counts in smoke too), measured the same way -> fast 6808/465,
+    # smoke 5111/341.
+    # Task 003 (#280, PRD v0.29 B.1-B.3): +8 tests / +1 module (tests/
+    # test_cure_sweep_reopen.py; direct `state.insert_cure_tasks`/
+    # `plan_ingestion.validate_proposal_shape` calls against an in-memory
+    # `RunDir`, no real subprocess, so it counts in smoke too), measured
+    # the same way -> fast 6816/466, smoke 5119/342.
+    # Task 003 retry: +1 test (the literal-name event-type node in tests/
+    # test_cure_sweep_reopen.py), measured the same way -> fast 6817/466,
+    # smoke 5120/342.
+    # Task 002 (#279, PRD v0.29 A.5): +4 tests / +1 module (tests/
+    # test_wait_task_prompt.py; the module builds the worker prompt via
+    # `LoopSupervisor.build_prompt("worker")`, no real subprocess, so it
+    # counts in smoke too), measured the same way -> fast 6821/467,
+    # smoke 5124/343.
+    # Task 006: +4 tests / +1 module (tests/test_sweep_shape_rules.py),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # 6828/469, `-m smoke` -> 5131/345.
+    # Task 005 (#281, PRD v0.29 C): +6 tests / +1 module (tests/
+    # test_worker_verdict_recovery.py; direct `LoopSupervisor._step_worker()`
+    # calls against a hand-built `RunDir`, no real subprocess, so it counts
+    # in smoke too), measured the same way -> fast 6834/470, smoke 5137/346.
+    # Task 007 (PRD v0.29 G): +11 tests, no new module (tests/
+    # test_writing_a_prd_skill.py: one presence test per G.1 item plus one
+    # for G.3 and one for G.4, plus a discriminator sanity test; pure text
+    # assertions, no subprocess, so counted in smoke too), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 6845/470,
+    # `-m smoke` -> 5148/346.
+    # Task 008 (PRD v0.29 F.2-F.3): +1 test, no new module (tests/
+    # test_packaging_metadata.py::test_the_declared_version_is_at_least_0_29_0;
+    # the module already spawns a real subprocess elsewhere, so it stays out
+    # of smoke), measured `.venv/bin/python -m pytest -q -m fast
+    # --collect-only` -> 6846/470, `-m smoke` -> 5148/346.
+    # Cure-01-01 (PRD v0.29 B.2/B.5, DoD 2, #280): +4 tests, no new module
+    # (tests/test_cure_invalidates.py: a sweep stays pending through a
+    # test-only cure with empty invalidates, through invalidates naming its
+    # own path, through a cure that lands no commit at all, and the direct
+    # `records_pending_reconciliation` exclusion unit -- pure in-process,
+    # no subprocess, so counted in smoke too), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 6850/470,
+    # `-m smoke` -> 5152/346.
+    # Cure-01-02 (PRD v0.29 C.1-C.3/F.1): +3 tests, no new module (tests/
+    # test_worker_verdict_recovery.py: a schema-invalid verdict beside a
+    # valid fenced payload skips shape 1's recovery and falls to the
+    # generic schema ladder, ladder exhaustion never emits `worker.
+    # verdict_absent`, and a valid-JSON-but-non-dict last line still takes
+    # shape 3 -- pure in-process, no subprocess, so counted in smoke too),
+    # measured `.venv/bin/python -m pytest -q -m fast --collect-only` ->
+    # 6853/470, `-m smoke` -> 5155/346.
+    # Cure-01-02 retry: +6 tests, no new module (the same file: a present
+    # `verdict` key of ANY value -- null, int, empty string, list -- beside
+    # a valid fence skips shape 1, plus a present null with no fence that
+    # exhausts or is repaired by the generic schema ladder), measured the
+    # same way -> fast 6859/470, smoke 5161/346.
+    # G1 (this run): +32 tests / +3 modules (widespread in fast and smoke
+    # both), measured `.venv/bin/python -m pytest -q -m fast --collect-only`
+    # -> fast 6894/473, `-m smoke` -> smoke 5195/349.
+    # G2 (this run): +62 tests / +3 modules (widespread in fast and smoke
+    # both), measured `.venv/bin/python -m pytest -q -m fast --collect-only`
+    # -> fast 6956/477, `-m smoke` -> smoke 5257/353.
+    # G3 (this run): +80 tests / +5 modules (smoke), +80 tests / +5 modules
+    # (fast), measured `.venv/bin/python -m pytest -q -m fast --collect-only`
+    # -> fast 7036/482, `-m smoke` -> smoke 5336/358.
+    # T09 (this run): +104 tests / +1 module in fast and +93 tests / +1
+    # module in smoke (tests/test_refused_fault.py, plus refusal cases in
+    # test_fault_classifier.py and test_cli_fault_explanation.py), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> fast
+    # 7157/484, `-m smoke` -> smoke 5446/360.
+    # v0.31 polish: +28 tests / +1 module in fast and +23 tests / +1 module
+    # in smoke, measured `.venv/bin/python -m pytest -q -m fast --collect-only`
+    # -> fast 7244/488, `-m smoke` -> smoke 5528/364.
+    # v0.31 final-review fix (pi-model_not_found case, one more test per
+    # tier), measured `.venv/bin/python -m pytest -q -m fast --collect-only`
+    # -> fast 7247/488, `-m smoke` -> smoke 5530/364.
+    # v0.31.1 (#288): +5 tests / +1 module (tests/test_hub_current_iteration.py),
+    # measured by the gate's fast tier -> fast 7252/489, smoke 5535/365.
+    # #289 router panel: +5 tests in tests/test_router_task_selection.py (an
+    # existing module) -> fast 7257/489, smoke 5540/365.
+    # #290 iteration thinking/effort: +11 tests in existing modules
+    # (test_tier_dispatch, test_hub_iteration_dialog, test_cli_iteration_detail)
+    # -> fast 7268/489, smoke 5543/365.
+    # #291 run start and pause events: +5 tests in the new
+    # tests/test_run_pause_events.py, +3 in test_episode_scoped_ending.py
+    # -> fast 7276/490, smoke 5551/366.
+    # #291 shared run-timing helper, hub header rows, `ralphctl status` lines:
+    # +10 tests in the new tests/test_run_timing.py -> fast 7286/491,
+    # smoke 5561/367.
+    # #292 undefer route and loop release: +15 tests in the new
+    # tests/test_undefer.py, +2 route-inventory cases -> fast 7301/492,
+    # smoke 5576/368.
+    # #292 `ralphctl undefer`, hub proxy route and button text: +13 tests in
+    # the new tests/test_undefer_surfaces.py -> fast 7314/493, smoke 5589/369.
+    # #293 router-call link: +5 tests in the new tests/test_router_call_link.py
+    # -> fast 7319/494, smoke 5594/370.
+    # #294 paged artifact listing, capped view, download route: +38 tests in
+    # the new tests/test_artifact_paging.py -> fast 7357/495, smoke 5632/371.
+    # #294 artifacts browse modal + bounded summary: +6 tests in
+    # tests/test_artifact_paging.py and +8 in the new
+    # tests/test_artifact_browser_js.py -> fast 7371/496, smoke 5646/372.
+    # #295 hub provisioning table: +7 tests / +1 module
+    # (tests/test_provisioning_table.py) -> fast 7378/497, smoke 5653/373.
+    # #296 run-list COST column: +9 tests / +1 module
+    # (tests/test_run_cost_column.py) -> fast 7387/498, smoke 5662/374.
+    # #291 firstStartedAt resume cure: +3 tests / +0 modules
+    # (tests/test_episode_scoped_ending.py) -> fast 7390/498, smoke 5665/374.
+    # #291 original-start cure, second pass: +5 tests / +0 modules
+    # (tests/test_episode_scoped_ending.py) -> fast 7395/498, smoke 5670/374.
+    # #298 cost grouped by payer: +60 tests / +1 module
+    # (tests/test_payer_billing.py) and +3 in tests/test_llm_profile_examples.py
+    # (the claude-sub example) -> fast 7458/499, smoke 5733/375.
+    # #298 review cures: +10 tests / +0 modules (tests/test_payer_billing.py:
+    # stamped zero-quote, mixed-payer headline, control-character labels)
+    # -> fast 7468/499, smoke 5743/375.
+    # #297 docker access replayed on resume: +22 tests / +1 module
+    # (tests/test_cli_docker_access_replay.py), +1 in
+    # tests/test_cli_docker_integration.py (real daemon, skipped without one)
+    # -> fast 7491/500, smoke 5766/376.
+    # #297 review cures: +3 tests / +0 modules
+    # (tests/test_cli_docker_access_replay.py: a damaged record refuses a bare
+    # resume and auto-resume, and reads as unreadable) -> fast 7494/500,
+    # smoke 5769/376.
+    # #300 A: output_truncated fault class: +21 tests / +1 module
+    # (tests/test_output_truncated_fault_class.py) -> fast 7515/501,
+    # smoke 5790/377.
+    # #300 B (judge retry): +32 tests / +1 module (tests/test_judge_retry.py)
+    # -> fast 7547/502, smoke 5822/378.
+    # #300 B (no-verdict park): +8 tests / +1 module
+    # (tests/test_judge_no_verdict_park.py) -> fast 7555/503, smoke 5830/379.
+    # #300 B (review retry/park): +12 tests / +1 module
+    # (tests/test_review_truncation_retry.py) -> fast 7567/504, smoke 5842/380.
+    # #300 C (undefer missing route): +20 tests / +1 module
+    # (tests/test_hub_undefer_route_missing.py) -> fast 7587/505,
+    # smoke 5862/381.
+    # Version floor (0.32.3): +1 test in tests/test_packaging_metadata.py ->
+    # fast 7600/506, smoke 5874/382.
+    # #300 B.1 (review empty_reply retry): +7 tests in
+    # tests/test_review_truncation_retry.py -> fast 7607/506, smoke 5881/382.
+    # cure-01-01-2: +3 docs tests in tests/test_docs_semantics.py -> fast 7617.
+    # v0.33 task 001 (codex registration): +15 tests / +1 module
+    # (tests/test_codex_harness_registration.py), measured `-m fast
+    # --collect-only` -> fast 7632, `-m smoke --collect-only` -> smoke 5900.
+    # v0.33 task 002 (codex effort table, metered billing): +38 tests in
+    # tests/test_codex_harness_registration.py and +1 ingestion-lint test for
+    # src/ralphd/harness/codex.py, measured `-m fast --collect-only` -> fast
+    # 7671/508, `-m smoke --collect-only` -> smoke 5939/384.
+    # v0.33 task 003 (fake codex CLI): +18 tests / +1 module
+    # (tests/test_stub_codex.py), measured `-m fast --collect-only` -> fast
+    # 7689/509, `-m smoke --collect-only` -> smoke 5957/385.
+    # v0.33 task 004 (codex normaliser): +15 tests / +1 module
+    # (tests/test_codex_normaliser.py) and +1 ingestion-lint test for
+    # src/ralphd/harness/codex_normalise.py, measured `-m fast --collect-only`
+    # -> fast 7705, `-m smoke --collect-only` -> smoke 5973.
+    # v0.33 task 005 (codex usage/failure/tolerance + parity): +15 tests in
+    # tests/test_codex_normaliser.py and +33 tests / +1 module
+    # (tests/test_codex_transcript_parity.py), measured `-m fast
+    # --collect-only` -> fast 7753, `-m smoke --collect-only` -> smoke 6021.
+    # v0.33 task 006 (codex wrapper and CodexRunner config/argv): +26 tests /
+    # +1 module (tests/test_codex_runner.py) and +1 ingestion-lint test for
+    # src/ralphd/harness/skills_index.py, measured `-m fast --collect-only`
+    # -> fast 7780, `-m smoke --collect-only` -> smoke 6048.
+    # v0.33 task 007 (codex env scrub, gateway fault, token masking): +5 tests
+    # in tests/test_codex_runner.py, +3 in tests/test_fault_classifier.py, +6
+    # in tests/test_llm_profile_examples.py, no new module, measured `-m fast
+    # --collect-only` -> fast 7794, `-m smoke --collect-only` -> smoke 6061.
+    # Task 008: +23 tests (tests/test_codex_runner.py, +2 in
+    # tests/test_fault_classifier.py) and no new module, measured `-m fast
+    # --collect-only` -> fast 7817/512, `-m smoke --collect-only` -> smoke
+    # 6082/388. Task 008 retry: +2 tests (both harness gates share
+    # compare_versions), measured `-m fast --collect-only` -> fast 7819/512,
+    # `-m smoke --collect-only` -> smoke 6084/388.
+    # Task 009 (codex B.4): +13 tests / +0 modules (tests/test_codex_runner.py,
+    # tests/test_codex_normaliser.py), measured `-m fast --collect-only` ->
+    # fast 7832/512, `-m smoke --collect-only` -> smoke 6097/388.
+    # Task 009 retry: +4 tests / +0 modules (cap-kill claim discard, live
+    # codex pricing wiring, stub claim knob), measured `-m fast
+    # --collect-only` -> fast 7836/512, `-m smoke --collect-only` -> smoke
+    # 6101/388.
+    # Task 010 (codex hat-tool MCP relay): +16 tests / +1 module
+    # (tests/test_codex_hat_tools.py, 15, plus the ingestion lint for
+    # src/ralphd/harness/codex_mcp.py), measured `-m fast --collect-only` ->
+    # fast 7852/513, `-m smoke --collect-only` -> smoke 6117/389.
+    # Task 011 (codex pin in the image): +10 tests / +1 module
+    # (tests/test_image_codex_pin.py), measured `-m fast --collect-only` ->
+    # fast 7862/514, `-m smoke --collect-only` -> smoke 6127/390.
+    # Task 012 (codex_runtime doctor check, llm test --harness): +31 tests /
+    # +1 module (tests/test_doctor_codex_runtime.py, 31), measured `-m fast
+    # --collect-only` -> fast 7893/515, `-m smoke --collect-only` -> smoke
+    # 6158/391.
+    # Task 013 (version 0.33.0): +2 tests in tests/test_packaging_metadata.py,
+    # measured `-m fast --collect-only` -> fast 7895/515, `-m smoke
+    # --collect-only` -> smoke 6158/391.
+    # cure-01-01 (stderr.log through scrub_text): +4 tests in
+    # tests/test_codex_runner.py, measured `-m fast --collect-only` -> fast
+    # 7899/515, `-m smoke --collect-only` -> smoke 6162/391.
+    # cure-01-01 retry (the wrapper never writes stderr.log): the seeded-log
+    # test is replaced by 3 tests in tests/test_codex_runner.py (+2), measured
+    # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 7901/515,
+    # `-m smoke --collect-only` -> 6164/391.
+    # cure-01-02 (llm ping stderr tail reads the codex wrapper log): +5 tests
+    # in tests/test_llm_test_v031.py, measured `-m fast --collect-only` ->
+    # 7906/515, `-m smoke --collect-only` -> 6169/391.
+    # cure-01-01-2 (codex profile headers travel in the environment, never in
+    # config.toml or wrapper.json): +5 tests in tests/test_codex_runner.py,
+    # measured `-m fast --collect-only` -> 7911/515, `-m smoke
+    # --collect-only` -> 6174/391.
+    # cure-01-01-2 retry (a referenced credential header, end to end): +4
+    # tests in tests/test_codex_runner.py, measured `-m fast --collect-only`
+    # -> 7915/515, `-m smoke --collect-only` -> 6178/391.
+    # cure-01-01-3 (JSON-escaped spellings of a secret are masked): +18 tests
+    # in tests/test_codex_runner.py, measured `-m fast --collect-only` ->
+    # 7933/515, `-m smoke --collect-only` -> 6196/391.
+    # cure-01-01-3 retry (a secret is masked at any JSON nesting depth and in
+    # escapes json.dumps never writes): +41 tests in tests/test_codex_runner.py,
+    # measured `-m fast --collect-only` -> 7974/515, `-m smoke --collect-only`
+    # -> 6237/391.
+    # cure-01-01-3 second retry (a bare escaped string body, and final_text
+    # with a map-only secret, are masked): +8 tests in
+    # tests/test_codex_runner.py, measured `-m fast --collect-only` ->
+    # 7982/515, `-m smoke --collect-only` -> 6245/391.
+    # v0.34 task 001 (runner scaler commands): +22 tests / +1 module
+    # (tests/test_runner_scaler_commands.py), measured `-m fast
+    # --collect-only` -> 8004/516, `-m smoke --collect-only` -> 6267/392.
+    # v0.34 task 002 (queue selection, idempotence, cap): +6 tests / +1 module
+    # (tests/test_runner_scaler_queue.py), measured `-m fast --collect-only`
+    # -> 8010/517, `-m smoke --collect-only` -> 6273/393.
+    # v0.34 task 003 (JIT runner request): +6 tests / +1 module
+    # (tests/test_runner_scaler_jit.py), measured `-m fast --collect-only`
+    # -> 8016/518, `-m smoke --collect-only` -> 6279/394.
+    # v0.34 task 004 (start deadline and reaping): +8 tests / +1 module
+    # (tests/test_runner_scaler_reaping.py), measured `-m fast --collect-only`
+    # -> 8024/519, `-m smoke --collect-only` -> 6287/395.
+    # v0.34 task 005 (API resilience and the trust predicate): +32 tests / +2
+    # modules (tests/test_runner_scaler_resilience.py, tests/test_runner_scaler_
+    # trust.py), measured `-m fast --collect-only` -> 8056/521, `-m smoke
+    # --collect-only` -> 6319/397.
+    # v0.34 runner image task: +12 tests / +1 module (tests/test_runner_image.py),
+    # measured the same way -> fast 8068/522, smoke 6331/398.
+    # v0.34 task 007 (secret delivery and limits): +10 tests / +1 module
+    # (tests/test_runner_scaler_secrets_limits.py), measured the same way ->
+    # fast 8078/523, smoke 6341/399.
+    # v0.34 task 008 (shared caches, build-once image refresh): +10 tests / +1
+    # module (tests/test_runner_scaler_caches_refresh.py), measured the same way
+    # -> fast 8088/524, smoke 6351/400.
+    # v0.34 task 009 (image retention): +12 tests / +1 module
+    # (tests/test_runner_scaler_prune.py), measured the same way ->
+    # fast 8100/525, smoke 6363/401.
+    # v0.34 task 010 (unit, sample config, runbook): +16 tests / +1 module
+    # (tests/test_runner_scaler_unit_runbook.py), measured the same way ->
+    # fast 8116/526, smoke 6379/402.
+    # v0.34 cure 01-07 (hard deadline without job reads): +8 tests, no new
+    # module (tests/test_runner_scaler_reaping.py), measured the same way ->
+    # fast 8124/526, smoke 6387/402.
+    # v0.34 cure 01-07 retry (unconditional exit cleanup): +17 tests, no new
+    # module (tests/test_runner_scaler_reaping.py), measured the same way ->
+    # fast 8141/526, smoke 6404/402.
+    # v0.34 cure 01-01 (JIT file on a tmpfs-style mount, B.2): +9 tests, no new
+    # module (tests/test_runner_scaler_secrets_limits.py), measured the same way
+    # -> fast 8150/526, smoke 6413/402.
+    # v0.34 cure 01-02 (host-wide admission lock and cap recheck): +9 tests, +1
+    # module (tests/test_runner_scaler_admission.py), measured the same way ->
+    # fast 8159/527, smoke 6413/402.
+    # v0.34 cure 01-03 (a failed API call ends the pass): +43 tests, +1 module
+    # (tests/test_runner_scaler_pass_failures.py), measured the same way ->
+    # fast 8202/528, smoke 6455/403.
+    # v0.34 cure 01-03 retry (every failed API call, a 4xx too, ends the pass):
+    # +29 tests, no new module (4xx cases in tests/test_runner_scaler_pass_
+    # failures.py, _resilience.py, _jit.py), measured the same way -> fast
+    # 8231/528, smoke 6484/403.
+    # v0.34 cure 01-04 (Retry-After and reset on a 5xx, backoff cap for any
+    # streak): +21 tests, no new module (tests/test_runner_scaler_resilience.py),
+    # measured the same way -> fast 8252/528, smoke 6505/403.
+    # v0.34 retake of tests/test_runner_scaler_resilience.py: +6 tests, no new
+    # module, measured the same way -> fast 8258/528, smoke 6511/403.
+    # v0.34 cure 01-05 (exit cleanup lifecycle): +4 tests, no new module
+    # (tests/test_runner_scaler_reaping.py), measured the same way -> fast
+    # 8262/528, smoke 6515/403.
+    # v0.34 retake of tests/test_runner_scaler_secrets_limits.py: +1 test (the
+    # exact-boundary load check), no new module, measured the same way -> fast
+    # 8263/528, smoke 6516/403.
+    # v0.34 cure 01-06 (job-image prune by reference age): +13 tests, no new
+    # module (tests/test_runner_scaler_prune.py), measured the same way -> fast
+    # 8276/528, smoke 6529/403.
+    # v0.34 cure 01-06 retries (event-log coverage, then tag-to-image identity
+    # across invocations): +10 and +9 tests, no new module, measured the same
+    # way -> fast 8295/528, smoke 6548/403.
+    # v0.34 re-take of tests/test_runner_image.py: +5 tests, no new module,
+    # measured the same way -> fast 8300/528, smoke 6553/403.
+    # v0.34 re-take of tests/test_runner_scaler_queue.py: +5 tests, no new
+    # module, measured the same way -> fast 8305/528, smoke 6558/403.
+    # v0.34 re-take of tests/test_runner_scaler_prune.py: +4 tests, no new
+    # module, measured the same way -> fast 8309/528, smoke 6562/403.
+    # v0.34 cure 01-01-2 (server-directed waits are never shortened): +76
+    # tests, no new module, measured the same way -> fast 8385/528, smoke
+    # 6638/403.
+    # v0.34 re-take of tests/test_runner_scaler_resilience.py: +7 tests, no new
+    # module, measured the same way -> fast 8392/528, smoke 6645/403.
+    # v0.35 ci.yml (tests/test_ci_workflow_guard.py, new module; the gate
+    # worker-count guard gains two nodes): +19 tests / +1 module, measured the
+    # same way -> fast 8411/529, smoke 6664/404.
+    # v0.35 docker and browser jobs plus browser-image.yml (guard nodes in
+    # tests/test_ci_workflow_guard.py, one more run_bounded workflow
+    # parametrization): +8 tests, no new module, measured the same way ->
+    # fast 8419/529, smoke 6672/404.
+    # v0.35 `required` verdict job (guard nodes in
+    # tests/test_ci_workflow_guard.py): +8 tests, no new module -> fast
+    # 8427/529, smoke 6680/404.
+    # v0.35 run_bounded guard over ci.yml (exempt jobs, inherited bounds,
+    # tests/test_run_bounded_timeout_marker.py): +9 tests, no new module -> fast
+    # 8436/529, smoke 6689/404.
+    # v0.35 flaky_infra marker (tests/test_flaky_infra_marker.py): +6 tests, +1
+    # module, measured `-m fast --collect-only` -> fast 8442/530, `-m smoke`
+    # -> smoke 6695/405.
+    # v0.35 nightly image pull + non-cancelling group (3 guard nodes) -> fast 8452/531.
+    # v0.35 scripts/allure_report.sh (tests/test_allure_report_script.py): +1 fast
+    # node (the wrong-checksum one; the report node is docker) -> fast 8453/532,
+    # smoke 6698/406.
+    # v0.35 history carry-forward + scripts/allure_summary.py: 4 history nodes in
+    # tests/test_allure_report_script.py, 2 in tests/test_allure_summary.py (new
+    # module) -> fast 8459/533, smoke 6704/407.
+    # v0.35 runner scaler job-root nodes (tests/test_runner_scaler_caches_
+    # refresh.py, +4 tests), measured `--collect-only` -> fast 8463/533, smoke
+    # 6708/407.
+    # v0.35 runner scaler removal diagnostics (tests/test_runner_scaler_caches_
+    # refresh.py, +5 tests, no new module), measured `--collect-only` -> fast
+    # 8468/533, smoke 6713/407.
+    # v0.35 runner scaler busy-runner reap guard (tests/test_runner_scaler_
+    # caches_refresh.py, +3 tests, no new module) -> fast 8471/533, smoke
+    # 6716/407.
+    # v0.35 scripts/allure_env.sh: 4 nodes in tests/test_allure_env_script.py
+    # (new module) and 2 guard nodes in tests/test_ci_workflow_guard.py ->
+    # fast 8477/534, smoke 6722/408.
+    # v0.35 nightly result capture: 6 nodes in tests/test_ci_dev_layout_matrix_
+    # guard.py and 2 in tests/test_host_like_dev_layout_supplemental_run.py
+    # (no new module), plus 1 curl-install node -> fast 8486/534, smoke 6722/408.
+    # v0.35 report and publish: 3 nodes in tests/test_ci_workflow_guard.py and the
+    # publish parameter of an exempt-job node in tests/test_run_bounded_timeout_
+    # marker.py -> fast 8490/534.
+    # v0.35 flaky_infra policy enforcement: 11 conflicting-marker nodes in
+    # tests/test_flaky_infra_marker.py (no new module), measured `--collect-only`
+    # -> fast 8500/534, smoke 6724/408.
+    # v0.35 flaky in Allure: 3 fast nodes in the new tests/test_flaky_allure_
+    # pipeline.py (its report-generator node is `docker`), measured
+    # `--collect-only` -> fast 8503/535, smoke 6727/409.
+    # v0.35 runner image in the Allure environment: 3 nodes in tests/test_ci_
+    # workflow_guard.py (no new module), measured `--collect-only` -> fast
+    # 8506/535, smoke 6730/409.
+    # v0.36 requirement G (`exhausted` replaces `timed_out`): the new
+    # tests/test_exhausted_hold.py, measured `--collect-only` -> fast 8526/536,
+    # smoke 6748/410.
+    # v0.36 `awaiting_input` with a persisted `inputQuestion`: the new
+    # tests/test_awaiting_input_question.py, measured `--collect-only` -> fast
+    # 8535/537, smoke 6757/410 (incl. 2 nodes in the hub parked-panel/payload
+    # modules).
+    # v0.36 clause-bound waiver store: the new tests/test_waiver_store_prompts.py,
+    # measured `--collect-only` -> fast 8543/538, smoke 6765/411.
+    # v0.36 per-approach cure rounds: the new tests/test_cure_rounds_per_
+    # approach.py (+7), measured `--collect-only` -> fast 8550/539, smoke
+    # 6772/412.
+    # v0.36 one rejection ladder: the new tests/test_rejection_ladder.py (+25)
+    # and the rewritten ladder tests of the retired discretionary-gate,
+    # repeated-signature and ruling-re-park modules, measured `--collect-only`
+    # -> fast 8555/540, smoke 6777/413.
+    # v0.36 ladder retry: verified verdicts climb the ladder too (+7 nodes in
+    # tests/test_rejection_ladder.py), measured -> fast 8562/540, smoke
+    # 6784/413.
+    # v0.36 `ralphctl answer`/`POST /answer`/hub answer panel over one writer:
+    # the new tests/test_answer_outcomes.py (+40, one module) and the rewritten
+    # retired-proceed, ruling-release and hub-panel nodes, measured
+    # `--collect-only` -> fast 8601/541, smoke 6823/414.
+    # v0.36 input timeout: the new tests/test_input_timeout.py (+32, one
+    # module), measured `--collect-only` -> fast 8633/542, smoke 6855/415.
+    # v0.36 input-park notifications: the new tests/test_input_timeout_
+    # notifications.py (+15, one module), measured `--collect-only` -> fast
+    # 8648/543, smoke 6870/416.
+    # v0.36 self-healing stagnation and graph faults: the new tests/test_self_
+    # heal_stagnation_graph.py (+12, one module) against the retired pause
+    # nodes it replaces (the 0.35 escalation-text/digest/ruling-release nodes
+    # for stagnation, the cycle and the edge), measured `--collect-only` ->
+    # fast 8645/544, smoke 6867/417.
+    # Task 010 (v0.36 F.3-F.6): +13 tests / +1 module
+    # (tests/test_stop_routing_faults.py), measured the same way -> fast
+    # 8658/545, smoke 6880/418.
+    # Task 010 retry 2: the review contract faults take the judge retries
+    # first (+4 nodes in tests/test_stop_routing_faults.py), measured
+    # `--collect-only` -> fast 8662/545, smoke 6884/418.
+    # Task 012 (v0.36 A): +tests/test_paused_is_operator_only.py and
+    # tests/test_hub_unpause_button.py, -tests/test_other_escalations_digest.py
+    # (it pinned the retired review-contract pause methods; covering nodes:
+    # tests/test_stop_routing_faults.py), measured `--collect-only` -> fast
+    # 8696/546, smoke 6918/419.
+    # Task 011 (v0.36 H.1): +17 tests / +1 module (tests/test_compat_035_run_
+    # dirs.py), measured `--collect-only` -> fast 8713/547, smoke 6935/420.
+    # Task 013 (v0.36 I): +41 tests / +1 module (tests/test_spec_stop_states.py),
+    # measured `--collect-only` -> fast 8754/548, smoke 6976/421.
+    # Task 013 retry: +15 tests in the same module (per-occurrence roles, the
+    # 0.35.0 release text), measured `--collect-only` -> fast 8769/548, smoke
+    # 6991/421.
+    # Task 013 second retry: -1 test in the same module (literal confinement:
+    # the per-role pass cases fold into the flag list), measured
+    # `--collect-only` -> fast 8769/548, smoke 6990/421.
+    # v0.37 task 001: +22 tests / +1 module (tests/test_plan_phases_proposal.py),
+    # in both tiers -> fast 8791/549, smoke 7012/422 (ceilings, i.e. the prior
+    # ceiling plus the added tests).
+    # v0.37 task 002: +19 tests / +2 modules (tests/test_plan_phases_insertion.py,
+    # tests/test_plan_phases_planning_prompt.py), in both tiers -> fast
+    # 8810/551, smoke 7031/424 (the prior ceiling plus the added tests).
+    # v0.37 task 003: +25 tests / +1 module (tests/test_plan_phases_scheduler.py),
+    # in both tiers -> fast 8835/552, smoke 7056/425 (the prior ceiling plus
+    # the added tests).
+    # v0.37 task 004: +5 tests / +2 modules (tests/test_phase_review_dispatch.py,
+    # tests/test_phase_review_prompt.py), in both tiers -> fast 8840/554,
+    # smoke 7061/427 (the prior ceiling plus the added tests).
+    # v0.37 task 005: +12 tests / +1 module (tests/test_phase_gate_worker_edges.py),
+    # in both tiers -> fast 8852/555, smoke 7073/428 (the prior ceiling plus
+    # the added tests).
+    # v0.37 task 006: +8 tests / +1 module (tests/test_phase_gate_peer_and_resume.py),
+    # in both tiers -> fast 8860/556, smoke 7081/429 (the prior ceiling plus
+    # the added tests).
+    # v0.37 task 007: +7 tests / +1 module (tests/test_phase_gate_cure.py),
+    # in both tiers -> fast 8867/557, smoke 7088/430 (the prior ceiling plus
+    # the added tests).
+    # v0.37 task 008: +12 tests / +1 module (tests/test_phase_gate_ladder.py),
+    # in both tiers -> fast 8879/558, smoke 7100/431 (the prior ceiling plus
+    # the added tests).
+    # v0.37 task 009: +11 tests / +1 module (tests/test_phase_gate_final_and_record.py),
+    # in both tiers -> fast 8890/559, smoke 7111/432 (the prior ceiling plus
+    # the added tests).
+    # v0.37 task 010: +10 tests / +1 module (tests/test_phase_gate_surfaces.py),
+    # in both tiers -> fast 8900/560, smoke 7121/433 (the prior ceiling plus
+    # the added tests).
+    # v0.37 task 012: +9 tests / +2 modules (tests/test_plan_phases_no_phase_guard.py,
+    # tests/test_plan_phases_036_compat.py), in both tiers -> fast 8909/562,
+    # smoke 7130/435 (the prior ceiling plus the added tests).
+    # v0.37 cure C.5: +9 tests / +0 modules (tests/test_phase_gate_peer_and_
+    # resume.py), in both tiers -> fast 8918/562, smoke 7139/435 (the prior
+    # ceiling plus the added tests).
+    # v0.37 cure D.5: +7 tests / +0 modules (tests/test_phase_gate_ladder.py),
+    # in both tiers -> fast 8925/562, smoke 7146/435 (the prior ceiling plus
+    # the added tests).
+    # v0.37 cure D.5 retake: +15 tests / +0 modules (tests/test_phase_gate_
+    # ladder.py, the real-runner cut-short block), in both tiers -> fast
+    # 8940/562, smoke 7161/435 (the prior ceiling plus the added tests).
+    # v0.37 cure F.2: +6 tests / +1 module (tests/test_plan_phase_status_
+    # publish.py), in both tiers -> fast 8946/563, smoke 7167/436 (the prior
+    # ceiling plus the added tests).
+    # v0.37 cure C.4: +14 tests / +0 modules (tests/test_phase_gate_peer_
+    # and_resume.py), in both tiers -> fast 8960/563, smoke 7181/436 (the
+    # prior ceiling plus the added tests).
+    # v0.38 task 001: +42 tests / +1 module (tests/test_petitioned_settled.py),
+    # in both tiers -> fast 9002/564, smoke 7223/437 (the prior ceiling plus
+    # the added tests).
+    # v0.38 task 006: +18 tests / +1 module in fast (tests/test_cli_version_
+    # probe_outcomes.py, 16, and the two `cli-probe` INFRA_SIGNATURES rows'
+    # parametrized nodes in tests/test_cli_fault_explanation.py), +16 tests /
+    # +1 module in smoke -> fast 9020/565, smoke 7239/438 (the prior ceiling
+    # plus the added tests).
+    # v0.38 CI cure (fast lane red at ca76ee9b0): +2 tests in
+    # tests/test_stub_env_marker_atomic.py, in both tiers -> fast 9022,
+    # smoke 7241.
+    # v0.38 task 006 retry: +18 tests in tests/test_cli_version_probe_
+    # outcomes.py (empty probe output, stderr-only output, a non-executable
+    # CLI on PATH, the live wrappers end to end), in both tiers -> fast
+    # 9040, smoke 7259.
+    # v0.38 task 007: +20 tests / +1 module (tests/test_terminal_sibling_
+    # reap.py), in both tiers -> fast 9060/566, smoke 7279/439 (the prior
+    # ceiling plus the added tests).
+    # v0.38 task 008: +9 tests / +1 module (tests/test_creds_vars.py), in both
+    # tiers -> fast 9069/567, smoke 7288/440.
+    # v0.38 task 008 retry: +3 tests in tests/test_creds_vars.py (template
+    # default `creds/` without job.yaml) -> fast 9072, smoke 7291.
+    # v0.38 task 009: +8 tests / +1 module (tests/test_creds_vars_api_cli.py),
+    # in both tiers -> fast 9080/568, smoke 7299/441.
+    # v0.38 cure-01-01 (REFUTED form remedy fails the task): +4 tests (2 in
+    # tests/test_refuted_remedy_form_vs_substance.py, 2 in tests/test_midrun_
+    # refuted_continues.py), in both tiers -> fast 9084, smoke 7303.
+    # v0.38 cure-01-01 retry: +2 tests in tests/test_midrun_refuted_continues.py
+    # (mid-run form remedy; CONFIRMED and REFUTED in one reply), in both
+    # tiers -> fast 9086, smoke 7305.
+    # v0.38 task 002: +6 tests / +1 module (tests/test_petition_hold_prompt_
+    # adjudication.py), in both tiers -> fast 9092/569, smoke 7311/442.
+    # v0.38 task 002 retry: +1 test in tests/test_petition_hold_prompt_
+    # adjudication.py (a REFUTED outcome fails the task and does not park),
+    # in both tiers -> fast 9093, smoke 7312.
+    # v0.38 task 003: +7 tests / +1 module (tests/test_review_state_key.py),
+    # in both tiers -> fast 9100/570, smoke 7319/443.
+    # v0.38 task 003 retry: +2 tests in tests/test_review_state_key.py (the
+    # deferral stores the dispatch key; an equal key with nothing holding
+    # the VERIFIED reuses it), in both tiers -> fast 9102, smoke 7321.
+    # v0.38 task 003 second retry: +4 tests in tests/test_review_state_key.py
+    # (a retried review binds its VERIFIED to the retry's HEAD; the first
+    # attempt's unjudged HEAD is a changed key, two reply shapes each), in
+    # both tiers -> fast 9106, smoke 7325.
+    # v0.38 task 004: +11 tests / +1 module (tests/test_review_state_key_
+    # edges.py: 8 tests; 3 control nodes added to tests/test_review_state_
+    # key.py), in both tiers -> fast 9117/571, smoke 7336/444.
+    # v0.38 task 004 retry: +1 test in tests/test_review_state_key.py (a
+    # cure-round top-up since the gate's verdict dispatches the gate again),
+    # in both tiers -> fast 9118, smoke 7337.
+    # v0.38 task 005: +24 tests / +1 module (tests/test_amend_status_at_
+    # the_door.py), in both tiers -> fast 9142/572, smoke 7361/445.
+    # v0.38 task 005 retry: +4 tests in tests/test_amend_status_at_the_door.py
+    # (a later ruling ends the status warning for good, by ruling order, and
+    # a later cure-reopen ruling counts), in both tiers -> fast 9146, smoke
+    # 7365.
+    # v0.38 task 005 second retry: +4 tests in tests/test_amend_status_at_
+    # the_door.py (an unreadable record never lets the mirror refuse, x2
+    # ways each for a legal and an illegal ruling; one fallback node became
+    # a degrade-layout node), in both tiers -> fast 9150, smoke 7369.
+    # v0.38 task cure-01-01-2: net +7 tests in tests/test_amend_status_at_
+    # the_door.py (an unreadable record asks the live engine; no engine
+    # answer records nothing; the engine's status-ruling route; the four
+    # unchecked-recording nodes were rewritten), in both tiers -> fast 9157,
+    # smoke 7376.
+    # v0.38 task cure-01-01-2 retry: +15 tests in tests/test_amend_status_
+    # at_the_door.py (an engine that cannot read its own record current --
+    # unparseable, wrong shape, no task list, EACCES, with or without a
+    # last-good cache -- supplies no decision; an answer not marked
+    # authoritative records nothing; the route's 503), in both tiers ->
+    # fast 9172, smoke 7391.
+    # v0.38 task cure-01-01-2 second retry: +31 tests in tests/test_amend_
+    # status_at_the_door.py (a null or non-string status is a task the door
+    # and the applier refuse, never an unknown id; an id only the mirror
+    # names needs --force; the route's 503 on a non-UTF-8 record and its
+    # cache-free read), in both tiers -> fast 9203, smoke 7422.
+    # v0.38 task 010: +10 tests / +2 modules (tests/test_no_petition_run_
+    # unchanged.py, tests/test_compat_037_run_dirs.py), in both tiers ->
+    # fast 9213/574, smoke 7432/447.
+    # v0.38 task cure-01-01-3: +62 tests / +1 module (tests/test_non_
+    # findings_park_contracts.py: the petition_hold and verified_unchanged
+    # answer, event and notification contracts), in both tiers -> fast
+    # 9275/575, smoke 7494/448.
+    # v0.38 task cure-01-01-3 retry: +10 tests in that same module (the
+    # configured-notifier POST counts and the doc overclaim guards), in both
+    # tiers -> fast 9285/575, smoke 7504/448.
+    # v0.38 task cure-01-01-4: +7 tests / +1 module (tests/test_petition_
+    # hold_chain_and_unfiled.py: chain holds, a hold beside a doomed task, an
+    # unfiled petition), in both tiers -> fast 9292/576, smoke 7511/449.
+    # v0.38 task cure-01-01-4 retry: +6 tests in that same module (every
+    # root on every branch: two-root fan-in, deep two-branch joins, a join of
+    # a petitioned and a dead branch, a cycle, the SPEC guard), in both
+    # tiers -> fast 9298/576, smoke 7517/449.
+    # v0.38 task cure-01-01-4 second retry: +8 tests / +1 module (tests/
+    # test_petition_hold_phase_gate.py: a hold behind a closed phase gate),
+    # in both tiers -> fast 9306/577, smoke 7525/450.
+    # v0.38 task cure-01-02: +15 tests / +1 module (tests/test_waiver_survives_
+    # status_ruling.py: a status-only ruling does not revoke a waiver), in
+    # both tiers -> fast 9321/578, smoke 7540/451.
+    # v0.38 task cure-01-03: net +2 tests, no module (tests/test_review_state_
+    # key.py: the reuse-on-equal-key node became three parking nodes), in both
+    # tiers -> fast 9323/578, smoke 7542/451.
+    # v0.38 task cure-01-03 retry: +3 tests, no module (tests/test_review_
+    # state_key.py: an origin marker cleared x2, a withdrawn steering file),
+    # in both tiers -> fast 9326/578, smoke 7545/451.
+    # v0.38 task cure-01-04: +12 tests / +1 module (tests/test_verified_
+    # unchanged_blockers.py), in both tiers -> fast 9338/579, smoke 7557/452.
+    # v0.38 task cure-01-05: +7 tests net, no module (tests/test_review_state_
+    # key.py: the gate's cure_top_up case dropped, 8 nodes on the key-alone
+    # rule added), in both tiers -> fast 9345/579, smoke 7564/452.
+    # v0.38 task cure-01-05 retry: +6 tests, no module (tests/test_review_
+    # state_key.py: the key is compared before the budget -- an equal key
+    # parks with the iteration budget spent x2 or the deadline passed, an
+    # approved key after the deadline; a changed key takes the budget tail;
+    # an abort still ends the run), in both tiers -> fast 9351, smoke 7570.
+    # v0.38 task cure-01-05 red-test cure: +1 test net, no module (tests/
+    # test_budget_cure_passes.py: the top-up-then-unpause node rewritten to
+    # park verified_unchanged, plus the answer path taking the cure pass), in
+    # both tiers -> fast 9352, smoke 7571.
+    # v0.38 task cure-01-05 second retry: +7 tests, no module (tests/test_
+    # review_state_key.py: the gate park holds through the paused step with
+    # no budget left x2, an abort over it still ends the run, other parks
+    # still take the budget tail x2, a raised iteration/approach budget does
+    # not reopen the key x2), in both tiers -> fast 9359, smoke 7578.
+    # v0.38 task cure-01-06: +12 tests, no module (tests/test_cli_version_
+    # probe_outcomes.py: a version on stderr alone at/below the minimum, on
+    # stderr after unparseable stdout, stdout winning over stderr, both
+    # streams below, a bare number on stderr not a version; x2 harnesses), in
+    # both tiers -> fast 9371, smoke 7590.
+    # v0.39 task 001: +51 tests / +1 module (tests/test_cli_version_pins.py:
+    # the SDK and codex pin guards, the bundled-CLI minimum and the 2.1.330
+    # routing scrub for both harnesses), in both tiers -> fast 9422/580,
+    # smoke 7641/453.
+    # v0.39 task 004: +9 tests / +1 module (tests/test_spend_counters.py), in
+    # both tiers -> fast 9431/581, smoke 7650/454.
+    # v0.39 task 003: +27 tests / +1 module (tests/test_cli_spend_caps.py), in
+    # both tiers -> fast 9458/582, smoke 7677/455.
+    # v0.39 task 005: +13 tests / +1 module (tests/test_spend_enforcement.py),
+    # in both tiers -> fast 9471/583, smoke 7690/456.
+    # v0.39 task 006: +17 tests / +1 module (tests/test_spend_interrupt.py),
+    # in both tiers -> fast 9488/584, smoke 7707/457.
+    # v0.39 task 007: +40 tests / +1 module (tests/test_budget_spend.py), in
+    # both tiers -> fast 9528/585, smoke 7747/458.
+    # v0.39 task 008: +12 tests / +1 module (tests/test_spend_display.py), in
+    # both tiers -> fast 9540/586, smoke 7759/459.
+    # v0.39 task 009: +11 tests / +1 module (tests/test_spend_warning.py), in
+    # both tiers -> fast 9551/587, smoke 7770/460.
+    # v0.39 task 010: +5 tests / +1 module (tests/test_hub_spend_bars.py), in
+    # both tiers -> fast 9556/588, smoke 7775/461.
+    # v0.39 task 011: +15 tests / +3 modules (tests/test_compat_038_run_dirs.py,
+    # tests/test_no_spend_caps_run_unchanged.py, tests/test_release_version.py),
+    # in both tiers -> fast 9571/591, smoke 7790/464.
+    # v0.39 task cure-01-01: +15 tests / +1 module (tests/test_spend_every_
+    # dispatch.py) -> fast 9586/592, smoke 7805/465; its second retry: +4
+    # tests in tests/test_spend_enforcement.py (B.2 replans from every
+    # hat-bearing step) -> fast 9590/592, smoke 7809/465.
+    # v0.39 task cure-01-02: +31 tests / +1 module (tests/test_spend_replan_
+    # matrix.py) -> fast 9621/593, smoke 7840/466.
+    # v0.39 task cure-01-03: +12 tests / +1 module (tests/test_spend_
+    # reflection.py) -> fast 9633/594, smoke 7852/467; its retry: +3 tests
+    # in the same module (live-interrupted reflection records) -> fast
+    # 9636/594, smoke 7855/467; its second retry: +8 tests, no new module
+    # (6 in tests/test_spend_reflection.py, 2 in tests/test_spend_interrupt.py:
+    # a spend cut reported in dollars with no tokens) -> fast 9644/594,
+    # smoke 7863/467.
+    # v0.40 task 001: +34 tests / +1 module (tests/test_spend_provider_keys.py),
+    # in both tiers -> fast 9678/595, smoke 7897/468.
+    # v0.40 task 002: +9 tests / +1 module (tests/test_spend_provider_counters.py),
+    # in both tiers -> fast 9687/596, smoke 7906/469.
+    # v0.40 task 003: +14 tests / +1 module (tests/test_spend_provider_enforcement.py),
+    # in both tiers -> fast 9701/597, smoke 7920/470.
+    # v0.40 task 004: +9 tests net (tests/test_spend_provider_keys.py, +8;
+    # tests/test_cli_spend_caps.py, +1), in both tiers -> fast 9710/597,
+    # smoke 7929/470.
+    # v0.40 task 005: +16 tests / +1 module (tests/test_spend_provider_interrupt.py),
+    # in both tiers -> fast 9726/598, smoke 7945/471.
+    # v0.40 task 006: +44 tests / +1 module (tests/test_budget_spend_provider.py),
+    # in both tiers -> fast 9770/599, smoke 7989/472.
+    # v0.40 task 007: +12 tests / +1 module (tests/test_spend_provider_display.py),
+    # in both tiers -> fast 9782/600, smoke 8001/473.
+    # v0.40 task 008: +2 tests (tests/test_hub_spend_bars.py), in both tiers
+    # -> fast 9784/600, smoke 8003/473.
+    # v0.40 task 009: +12 tests / +1 module (tests/test_spend_provider_compat_039.py;
+    # the guard, release-version tests), in both tiers -> fast 9796/601, smoke 8015/474.
+    # v0.40 task 009 retry: +10 tests (tests/test_no_spend_caps_run_unchanged.py:
+    # the 0.39 goldens, the hat- and total-spelled provider checks), in both
+    # tiers -> fast 9806/601, smoke 8025/474.
+    # v0.40 task 009 second retry: +4 tests (tests/test_budget_spend_provider.py:
+    # the engine's live unpriceable-provider refusal), in both tiers -> fast
+    # 9810/601, smoke 8029/474.
+    # v0.40 task steer-011-01: +3 tests, no new module (tests/test_spend_
+    # provider_legacy_readers.py: CLI `cost --json` and the hub cost view keep
+    # a hat-recorded approach on a provider row), in both tiers -> +3 each.
+    # v0.40 task cure-01-02-2: +15 tests, no new module (tests/test_spend_
+    # provider_legacy_readers.py: a hat-only run's offline readers keep 0.39's
+    # persisted counters; a provider cap still rebuilds), in both tiers -> +15 each.
+    # Task 005: +4 modules (the component modules named at the `component` row), the
+    # fast tier collects 602 modules, measured `.venv/bin/python -m pytest -q
+    # --collect-only -m fast` -> modules 602 (the tests stay under their ceiling).
+    # Task 006: +2 modules (tests/component/engine/test_stub_shims.py and
+    # tests/component/docs/test_stub_env_ratchet.py), measured the same way -> modules 604.
+    # Task 006 retry: +1 module (tests/component/engine/test_docker_image_share.py), red at
+    # aad28d7a9 (the commit added the module and not its room), measured `.venv/bin/python -m
+    # pytest -q --collect-only -m fast` -> modules 605 and `-m smoke` -> modules 475.
+    # Task 007: +3 modules (tests/component/docs/test_unit_boundary.py, test_covers_guard.py,
+    # test_below_e2e_ratchets.py), measured the same way -> fast 608, smoke 478.
+    # Task 008: +1 module (tests/component/docs/test_area_table.py, 5 nodes), measured
+    # `.venv/bin/python -m pytest -q --collect-only -m fast` -> modules 609 and `-m smoke` ->
+    # modules 479 (the move itself changes no tier's membership).
+    # Task 009: +1 smoke module (tests/component/docs/test_test_layout_guard.py: the node that
+    # asserts no flat module is exempt and tests/flows/ is gone, measured `.venv/bin/python -m
+    # pytest -q --collect-only -m smoke` -> modules 480, tests 7972; `-m fast` stays 609 modules,
+    # 9835 tests).
+    "fast": {"tests": 9844, "modules": 609},
+    "smoke": {"tests": 8063, "modules": 480},
+    # The per-layer ceilings (PRD A.7) ratchet the collected count per new
+    # layer, measured the same way from the directory-derived `unit`,
+    # `component` and `e2e` markers. A module that moves in raises its layer's
+    # ceiling in the commit that moves it, naming the measurement.
+    # Task 008: the engine, judges and spend modules that pass the unit boundary move in, and
+    # the ones that do not move to tests/component/<area>/, measured
+    # `.venv/bin/python -m pytest -q --collect-only -m unit` -> 933/37 and `-m component` ->
+    # 5187/348 (this task's own area-table guard is 5 of the component nodes).
+    # Task 008 retry: +13 modules / +130 tests that the area table places in engine and judges
+    # (plan ingestion, prompt conformance, verify provisioning, ...) pass the unit boundary,
+    # measured `.venv/bin/python -m pytest -q --collect-only -m unit` -> 1063/50.
+    # Task 008 second retry: +2 modules / +57 tests the area table places in engine by what
+    # their nodes drive (harness version pins, SPEC state vocabulary), measured the same way
+    # -> 1120/52.
+    # Task 009: the remaining cli, hub, container, docs, install and flow modules that pass the unit
+    # boundary move in (+29 modules / +355 tests), measured `.venv/bin/python -m pytest -q
+    # --collect-only -m unit` -> 1475/81.
+    "unit": {"tests": 1475, "modules": 81},
+    # Task 001: the layer scaffolding's own two guard modules, measured
+    # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
+    # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
+    # membership, a swapped-in and a recreated flat module, a reference node
+    # marked `nightly`, one stripped of its tier after the shim), measured the
+    # same way -> 40/2.
+    # Task 001 second retry: +2 tests in tests/component/docs/
+    # test_tier_shim_guard.py (a source `smoke` marker on a fast-only reference
+    # node is dropped, a node given `smoke` after the shim is named), measured
+    # the same way -> 42/2.
+    # Task 002: +2 tests / +2 modules (tests/component/engine/
+    # test_runner_cancel_before_setsid.py, test_engine_port_zero.py), measured
+    # `.venv/bin/python -m pytest -q --collect-only -m component` -> 44/4.
+    # Task 003: +23 tests / +3 modules (tests/component/engine/test_event_wait.py,
+    # tests/component/container/test_dockerfile_arch_guard.py, tests/component/
+    # docs/test_lane_flag_guard.py), measured `.venv/bin/python -m pytest -q
+    # --collect-only -m component` -> 67/7.
+    # Task 004: +52 tests / +2 modules (tests/component/engine/
+    # test_mockagent_hats.py, test_mockagent_dsl.py), measured the same way
+    # -> 119/9.
+    # Task 004 retry: +1 test in tests/component/engine/test_mockagent_hats.py
+    # (the no-stub check catches a stub program run below mockagent), measured
+    # the same way -> 120/9.
+    # Task 005: +22 tests / +4 modules (tests/component/engine/
+    # test_mockmodel_shapes.py, test_mockmodel_faults.py, test_mockmodel_offline.py and
+    # tests/component/install/test_wheel_ships_mocks.py), measured the same way -> 142/13.
+    # Task 005 retry: +2 tests, no new module (tests/component/engine/
+    # test_mockmodel_offline.py: run_shell children are refused a connect under the seccomp
+    # launcher, and mockmodel refuses a host outside loopback), measured the same way -> 144/13.
+    # Task 005 second retry: +4 tests, no new module (tests/component/engine/
+    # test_mockmodel_offline.py: mockmodel serves on each loopback host its docs accept,
+    # ::1 included), measured the same way -> 148/13.
+    # Task 006: +22 tests / +2 modules (test_stub_shims.py: 10 nodes, test_stub_env_ratchet.py:
+    # 12 nodes), measured `.venv/bin/python -m pytest -q -m component --collect-only` -> 170/15.
+    # Task 006 retry: +6 tests / +1 module (test_docker_image_share.py), red at aad28d7a9:
+    # the commit raised no ceiling, measured `.venv/bin/python -m pytest -q -m component
+    # --collect-only` -> 176/16.
+    # Task 007: +103 tests / +3 modules (test_unit_boundary.py: 18 nodes, test_covers_guard.py:
+    # 24, test_below_e2e_ratchets.py: 61), measured the same way -> 279/19.
+    # Task 008 retry: +15 engine modules / +212 tests that breach the unit boundary (run-dir
+    # compat fixtures, control-plane auth, ...), measured the same way -> 5399/363.
+    # Task 008 second retry: +10 modules / +279 tests whose nodes mostly drive engine/state.py's
+    # shaping before their CLI or hub cases (fault explanation, cost breakdown, ...), measured
+    # the same way -> 5678/373.
+    # Task 009: the 156 remaining modules that breach the unit boundary move into
+    # tests/component/<area>/ (the split-off remainders of the ten mixed modules included),
+    # measured `.venv/bin/python -m pytest -q -m component --collect-only` -> 8391/529.
+    "component": {"tests": 8391, "modules": 529},
+    # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
+    # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
+    # --collect-only` -> 143/35.
+    "e2e": {"tests": 143, "modules": 35},
+}
+
+# The budget table: one row per *lane* (a tier plus the recipe that runs it).
+# No `tests`/`modules`/`budget tests`/`budget modules` columns -- those moved
+# out of this doc entirely (v0.21 task 062/063, requirement N.4); this table
+# now carries only the wall-clock half, which is a recorded measurement
+# against a recorded budget, not a live collected count.
+BUDGET_COLUMNS = ("lane", "marker", "recipe", "wall clock",
+                  "budget wall clock", "PRD target", "target met?")
+
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+# A cell that deliberately states "no target of this kind for this lane".
+_NO_TARGET = {"-", "--", "\u2014", "n/a", "none"}
+
+
+def _cells(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _is_separator(cells: list[str]) -> bool:
+    return all(set(c) <= set("-: ") and c for c in cells)
+
+
+def parse_budget_table(text: str) -> list[dict[str, str]]:
+    """Every row of the budget table, as `column name -> raw cell text`.
+
+    The table is found by its header, not by position, so prose may move
+    around it freely.
+    """
+    rows: list[dict[str, str]] = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.lstrip().startswith("|"):
+            continue
+        header = _cells(line)
+        if [c.lower() for c in header] != [c.lower() for c in BUDGET_COLUMNS]:
+            continue
+        for following in lines[index + 1:]:
+            if not following.lstrip().startswith("|"):
+                break
+            cells = _cells(following)
+            if _is_separator(cells):
+                continue
+            if len(cells) != len(BUDGET_COLUMNS):
+                pytest.fail(f"budget table row has {len(cells)} cells, "
+                            f"expected {len(BUDGET_COLUMNS)}: {following!r}")
+            rows.append(dict(zip(BUDGET_COLUMNS, cells)))
+        break
+    return rows
+
+
+def _number(cell: str) -> float | None:
+    match = _NUMBER_RE.search(cell.replace(",", ""))
+    return float(match.group(0)) if match else None
+
+
+def budget_violations(text: str) -> list[str]:
+    """Every lane whose recorded measurement exceeds its declared budget.
+
+    The whole discriminator of this module, kept as a plain function over the
+    doc's text so a mutated table can be checked without touching the file.
+    """
+    problems: list[str] = []
+    for row in parse_budget_table(text):
+        lane = row["lane"]
+        for measured_col, budget_col in (("wall clock", "budget wall clock"),):
+            measured, budget = _number(row[measured_col]), _number(row[budget_col])
+            if measured is None or budget is None:
+                problems.append(f"{lane}: {measured_col}/{budget_col} carries no "
+                                f"number ({row[measured_col]!r} / {row[budget_col]!r})")
+                continue
+            if measured > budget:
+                problems.append(
+                    f"{lane}: measured {measured_col} {row[measured_col]!r} exceeds "
+                    f"the declared budget {row[budget_col]!r}")
+    return problems
+
+
+def _collect(marker: str) -> list[str]:
+    """The node ids `-m <marker>` selects right now, from one real
+    `--collect-only` child session shared by every marker (the nodes carrying
+    the marker, which is exactly what `-m <marker>` selects)."""
+    membership = tier_layers.collect_membership(REPO_ROOT)
+    return sorted(node for node, markers in membership.items() if marker in markers)
+
+
+_COLLECTED: dict[str, list[str]] = {}
+
+
+def collected(marker: str) -> list[str]:
+    if marker not in _COLLECTED:
+        _COLLECTED[marker] = _collect(marker)
+    return _COLLECTED[marker]
+
+
+def _modules(node_ids: list[str]) -> set[str]:
+    return {node.split("::", 1)[0] for node in node_ids}
+
+
+# --------------------------------------------------------------------------
+# the tiers exist and are wired where the requirement says
+# --------------------------------------------------------------------------
+
+def test_both_tier_markers_are_registered_in_pyproject() -> None:
+    text = PYPROJECT.read_text()
+    for marker in TIER_MARKERS:
+        assert re.search(rf'^\s*"{marker}: ', text, re.MULTILINE), (
+            f"pyproject.toml does not register the `{marker}` marker; an "
+            "unregistered marker is a warning pytest can be configured to "
+            "ignore, not a declared tier")
+
+
+def test_the_recorded_tier_doc_exists_and_names_both_recipes() -> None:
+    text = TESTING_DOC.read_text()
+    for marker in TIER_MARKERS:
+        assert f"-m {marker}" in text, (
+            f"docs/testing.md never shows a recipe selecting `-m {marker}`")
+
+
+def test_the_per_task_run_selects_the_smoke_tier() -> None:
+    assert re.search(r"-m\s+'?smoke'?", GUARD_SCRIPT.read_text()), (
+        "scripts/final_sha_guards.sh does not select the smoke tier")
+    # The verify prompt is generic across projects, so it names no marker of
+    # this repository's own: it selects the project's per-task tier from the
+    # measured test commands the Standing rules block records.
+    verify = " ".join(VERIFY_PROMPT.read_text().split())
+    assert re.search(r"cheapest per-task tier -- the measured test commands "
+                     r"the notes' `## Standing rules` block records", verify), (
+        "the verify prompt does not select the project's per-task tier for "
+        "its per-task run")
+
+
+# --------------------------------------------------------------------------
+# the budget guard
+# --------------------------------------------------------------------------
+
+def test_the_budget_table_covers_both_tiers() -> None:
+    rows = parse_budget_table(TESTING_DOC.read_text())
+    assert rows, ("docs/testing.md has no budget table with the columns "
+                  f"{BUDGET_COLUMNS}")
+    markers = {r["marker"].strip("`") for r in rows}
+    assert set(TIER_MARKERS) <= markers, (
+        f"the budget table covers {sorted(markers)}, not both tiers")
+
+
+def test_no_lane_exceeds_its_declared_budget() -> None:
+    problems = budget_violations(TESTING_DOC.read_text())
+    assert not problems, (
+        "docs/testing.md records a tier over its own declared budget:\n"
+        + "\n".join(problems))
+
+
+def test_the_budget_guard_discriminates() -> None:
+    """The mutation this guard exists to catch: a measurement pushed past the
+    budget beside it. Applied to a copy of the real table, so the check is
+    proven on the real column layout rather than on a hand-built fixture."""
+    text = TESTING_DOC.read_text()
+    assert not budget_violations(text)
+    rows = parse_budget_table(text)
+    row = rows[0]
+    blown = text.replace(
+        f"| {row['recipe']} | {row['wall clock']} |",
+        f"| {row['recipe']} | 99999 s |", 1)
+    assert blown != text, "could not mutate the first budget row"
+    problems = budget_violations(blown)
+    assert any("wall clock" in p for p in problems), (
+        f"a 99999 s wall clock inside a smaller budget went unreported: {problems}")
+
+
+def test_a_missed_prd_target_is_disclosed_with_its_measured_number() -> None:
+    """A target the suite does not meet is stated as missed, with the number.
+
+    The PRD's rule for requirement G: "a missed target is disclosed with its
+    number, not hidden".
+    """
+    text = TESTING_DOC.read_text()
+    for row in parse_budget_table(text):
+        target = _number(row["PRD target"])
+        if target is None:
+            assert row["PRD target"].lower() in _NO_TARGET, (
+                f"{row['lane']}: PRD target cell {row['PRD target']!r} carries "
+                "neither a number nor an explicit 'no target' marker")
+            continue
+        measured = _number(row["wall clock"])
+        verdict = row["target met?"]
+        if measured is not None and measured > target:
+            assert "MISSED" in verdict.upper(), (
+                f"{row['lane']}: measured {row['wall clock']} against a "
+                f"{row['PRD target']} target, but the verdict cell says "
+                f"{verdict!r}")
+            assert _NUMBER_RE.search(verdict), (
+                f"{row['lane']}: the miss is declared without its measured "
+                f"number: {verdict!r}")
+        else:
+            assert "MISSED" not in verdict.upper(), (
+                f"{row['lane']}: measured {row['wall clock']} is inside its "
+                f"{row['PRD target']} target, but the verdict says {verdict!r}")
+
+
+# --------------------------------------------------------------------------
+# the live half: what the tiers actually collect
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("marker", TIER_MARKERS)
+def test_the_collected_tier_is_inside_its_declared_budget(marker: str) -> None:
+    node_ids = collected(marker)
+    assert node_ids, f"-m {marker} selects nothing at all"
+    ceiling = TIER_CEILINGS[marker]
+    test_budget = ceiling["tests"]
+    module_budget = ceiling["modules"]
+    assert len(node_ids) <= test_budget, (
+        f"the {marker} tier collects {len(node_ids)} tests, over the "
+        f"{test_budget} ceiling in TIER_CEILINGS")
+    modules = _modules(node_ids)
+    assert len(modules) <= module_budget, (
+        f"the {marker} tier collects {len(modules)} modules, over the "
+        f"{module_budget} ceiling in TIER_CEILINGS")
+
+
+@pytest.mark.parametrize("layer", LAYER_MARKERS)
+def test_the_collected_layer_is_inside_its_declared_ceiling(layer: str) -> None:
+    node_ids = collected(layer)
+    ceiling = TIER_CEILINGS[layer]
+    assert len(node_ids) <= ceiling["tests"], (
+        f"the {layer} layer collects {len(node_ids)} tests, over the "
+        f"{ceiling['tests']} ceiling in TIER_CEILINGS")
+    modules = _modules(node_ids)
+    assert len(modules) <= ceiling["modules"], (
+        f"the {layer} layer collects {len(modules)} modules, over the "
+        f"{ceiling['modules']} ceiling in TIER_CEILINGS")
+
+
+def test_every_ceiling_names_a_tier_or_a_layer() -> None:
+    assert set(TIER_CEILINGS) == set(TIER_MARKERS) | set(LAYER_MARKERS)
+
+
+def test_the_smoke_tier_is_a_subset_of_the_fast_tier() -> None:
+    """The tier table's own definition: fast is "smoke + ...", so a smoke test
+    the fast tier does not run would make the final-sha lane weaker than the
+    per-task one."""
+    extra = sorted(set(collected("smoke")) - set(collected("fast")))
+    assert not extra, (
+        f"{len(extra)} smoke tests are outside the fast tier, e.g. {extra[:5]}")
+
+
+def test_the_smoke_tier_leaves_out_the_process_boundary_modules() -> None:
+    """What makes smoke cheaper than fast: no module that spawns a real
+    engine or `ralphctl` process is in it (a real engine, real sleep or
+    subprocess spawn attributes ~75 % of the serial wall clock)."""
+    smoke_modules = _modules(collected("smoke"))
+    assert smoke_modules, "the smoke tier collects no modules"
+    offenders = []
+    for module in sorted(smoke_modules):
+        source = (REPO_ROOT / module).read_text(errors="replace")
+        if re.search(r"\bLiveRun\b|\bengine_factory\b|\blive\(|\bRALPHCTL\b", source):
+            offenders.append(module)
+    assert not offenders, (
+        f"smoke-tier modules spawn real engine/CLI processes: {offenders}")

@@ -49,7 +49,7 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "a standalone supervisor SCRIPT (the STUB_DOCKER_LIVE_ENGINE "
          "knob's container-entrypoint stand-in), not a pytest test module; "
          "it deliberately swallows TimeoutExpired on one branch and is "
-         "never wired to tests/flows/flowlib"),
+         "never wired to tests/flowlib"),
     ],
     "component/engine/test_mockagent_dsl.py": [
         (re.compile(r"^\s*assert proc\.wait\(timeout=30\) == 130\s*$"),
@@ -57,34 +57,34 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "(`_spawn`) and has just sent SIGTERM; it asserts mockagent's own "
          "exit status 130, never an engine exit"),
     ],
-    "test_cli_watch_resumed_run.py": [
+    "component/cli/test_cli_watch_resumed_run.py": [
         (re.compile(r"self\.proc\.wait\(timeout="),
          "Watcher.proc is the `ralphctl watch` CLI subprocess it drives, "
          "never the engine"),
     ],
-    "test_cli_ui.py": [
+    "component/hub/test_cli_ui.py": [
         (re.compile(r"self\.proc\.wait\(timeout="),
          "UiServer.proc is the ui-server script subprocess, never the "
          "engine"),
     ],
-    "test_cli_logs_resumed_run.py": [
+    "component/cli/test_cli_logs_resumed_run.py": [
         (re.compile(r"self\.proc\.wait\(timeout="),
          "Follower.proc is the `ralphctl logs -f` CLI subprocess, never "
          "the engine (this module's genuine engine wait, `e1.proc.wait`, "
          "is routed through wait_engine_exit and no longer matches this "
          "grep at all)"),
     ],
-    "test_cli_logs_pty_termios.py": [
+    "component/cli/test_cli_logs_pty_termios.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the PTY-driven `ralphctl logs` CLI subprocess "
          "under test, never the engine"),
     ],
-    "test_stub_claude.py": [
+    "component/docs/test_stub_claude.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the stub Claude Code CLI under a SIGINT test, "
          "never the engine"),
     ],
-    "test_stub_codex.py": [
+    "component/docs/test_stub_codex.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the stub codex CLI under a SIGINT test, never "
          "the engine"),
@@ -99,12 +99,12 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "_Relay.proc is the stdio MCP relay subprocess, never the "
          "engine"),
     ],
-    "test_cli_logs_signal.py": [
+    "component/cli/test_cli_logs_signal.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the CLI subprocess under a signal-delivery test, "
          "never the engine"),
     ],
-    "test_cli_logs_follow_liveness.py": [
+    "component/cli/test_cli_logs_follow_liveness.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the `ralphctl logs --follow` CLI subprocess under "
          "test, never the engine"),
@@ -117,7 +117,7 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "the assertion-raising helper in here would break clean teardown "
          "of a hung child"),
     ],
-    "flows/flowlib.py": [
+    "flowlib.py": [
         (re.compile(r".*"),
          "the helper's own implementation: the bottom `run.proc.wait("
          "timeout=timeout)` this whole task wires every genuine call site "
@@ -375,7 +375,7 @@ def test_mutation_b_a_wired_wait_is_not_flagged(tmp_path):
     must not be reported -- it no longer even matches the grep pattern."""
     planted = tmp_path / "test_planted_good_wait.py"
     planted.write_text(
-        "from tests.flows.flowlib import wait_engine_exit\n\n\n"
+        "from tests.flowlib import wait_engine_exit\n\n\n"
         "def test_good(engine_factory):\n"
         "    e = engine_factory(job={})\n"
         "    assert wait_engine_exit(e, timeout=45) == 0\n")

@@ -2481,7 +2481,7 @@ from ralphd.engine import state, transitions
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 
-from tests.test_steer import TASK_1 as svd013_TASK_1, _ok as _svd013_ok, _review_verifies, _steer_settles, _supervisor as _svd013_supervisor
+from tests.component.engine.test_steer import TASK_1 as svd013_TASK_1, _ok as _svd013_ok, _review_verifies, _steer_settles, _supervisor as _svd013_supervisor
 
 STEER_EDGES = transitions.successors("steer", vigilant=False)
 
