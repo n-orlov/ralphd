@@ -125,4 +125,7 @@ def test_no_duplicate_merge_implementation():
     assert set(readers) <= {str(src / "log_merge.py"),
                             str(src / "engine" / "api.py"),     # single-iteration raw route
                             str(src / "engine" / "loop.py"),    # writes it
-                            str(src / "engine" / "redact.py")}, readers
+                            str(src / "engine" / "redact.py"),
+                            # the L2 control worker serves each iteration's raw file
+                            # by byte range and never concatenates them
+                            str(src / "testing" / "l2" / "control" / "worker.py")}, readers
