@@ -95,7 +95,11 @@ The move changes where a module lives, never what `-m smoke`, `-m fast`,
 its `smoke`/`fast` membership from four checked-in node-id lists,
 `tests/data/layers/reference-<marker>.txt`, generated with
 `pytest -q --collect-only -m <marker>` before any module moved, and not from its
-module's path or source. The lists are read before any lane marker is looked at:
+module's path or source: the shim drops a `smoke` or `fast` marker that a
+reference node's source sets (a decorator, a module or class `pytestmark`, a
+parametrize `marks=`), so a source edit can move such a node neither into nor out
+of a tier. A new node in the same module keeps the module's marker. The lists
+are read before any lane marker is looked at:
 a `nightly`, `docker` or `browser` marker added to a reference node later does not
 take it out of `smoke` or `fast` (and the guard below names the `docker` or
 `browser` one). A node the lists do not name is new and is stamped by the

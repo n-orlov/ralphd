@@ -190,21 +190,22 @@ def test_a_reference_node_through_a_wrong_rename_is_missing(pytester):
 
 # A later collection hook that drops `smoke`/`fast` from one node: anything that
 # runs after the shim and takes a reference node out of its set (a plugin, a
-# conftest hook, a marker rewrite) looks like this to the guard.
+# conftest hook, a marker rewrite) looks like this to the guard. It is a plain
+# hookimpl on a plugin object registered beside the imported shim, so it runs
+# after the `tryfirst` shim and before the `trylast` dump the guard reads.
 _STRIP_HOOK = (
-    "import pytest\n\n"
-    "@pytest.hookimpl(trylast=True)\n"
-    "def pytest_collection_modifyitems(items):\n"
-    "    for item in items:\n"
-    "        if item.nodeid == 'tests/test_a.py::test_one':\n"
-    "            item.own_markers[:] = [m for m in item.own_markers if m.name not in ('smoke', 'fast')]\n"
-    "            for name in ('smoke', 'fast'):\n"
-    "                item.keywords.pop(name, None)\n")
+    "class _Later:\n"
+        "    def pytest_collection_modifyitems(self, items):\n"
+    "        for item in items:\n"
+    "            if item.nodeid == 'tests/test_a.py::test_one':\n"
+    "                item.own_markers[:] = [m for m in item.own_markers if m.name not in ('smoke', 'fast')]\n\n"
+    "def pytest_configure(config):\n"
+    "    config.pluginmanager.register(_Later(), 'planted-later-hook')\n")
 
 
 def test_a_node_reclassified_out_of_smoke_is_named(pytester):
     _planted_tree(pytester, modules=_MODULES, rename_map=_RENAMES, reference=_REFERENCE)
-    (pytester.path / "conftest.py").write_text(_CONFTEST + "\n" + _STRIP_HOOK)
+    (pytester.path / "conftest.py").write_text(_CONFTEST + "import pytest\n\n" + _STRIP_HOOK)
     result = _run_guard(pytester)
     result.assert_outcomes(failed=1)
     text = result.stdout.str()
@@ -264,3 +265,54 @@ def test_a_rename_target_outside_the_layers_is_named(pytester):
     result = _run_guard(pytester)
     result.assert_outcomes(failed=1)
     assert "the target is outside the layer directories" in result.stdout.str()
+
+
+def test_a_source_smoke_marker_does_not_move_a_fast_only_reference_node_into_smoke(pytester):
+    """The lists, not the source, give a reference node its tier in both
+    directions: a `smoke` marker set by a decorator, a module `pytestmark`, a
+    class `pytestmark` or a parametrize `marks=` on a node the reference keeps
+    out of `smoke` is dropped by the shim, so `-m smoke` still deselects it and
+    the guard passes. A new node beside it keeps the module's own marker."""
+    fast_only = {
+        "tests/test_dec.py": "import pytest\n\n@pytest.mark.smoke\ndef test_dec():\n    pass\n",
+        "tests/test_mod.py": ("import pytest\n\npytestmark = [pytest.mark.smoke, pytest.mark.fast]\n\n"
+                              "def test_mod():\n    pass\n\n"
+                              "def test_mod_new():\n    pass\n"),
+        "tests/test_cls.py": ("import pytest\n\nclass TestK:\n    pytestmark = pytest.mark.smoke\n\n"
+                              "    def test_cls(self):\n        pass\n"),
+        "tests/test_par.py": ("import pytest\n\n"
+                              "@pytest.mark.parametrize('x', [pytest.param(1, marks=pytest.mark.smoke)])\n"
+                              "def test_par(x):\n    pass\n"),
+    }
+    reference = {k: list(v) for k, v in _REFERENCE.items()}
+    reference["fast"] += ["tests/test_dec.py::test_dec", "tests/test_mod.py::test_mod",
+                          "tests/test_cls.py::TestK::test_cls", "tests/test_par.py::test_par[1]"]
+    _planted_tree(pytester, modules=dict(_MODULES, **fast_only), rename_map=_RENAMES, reference=reference)
+    smoke = _selected(pytester, "smoke")
+    for node in ("tests/test_dec.py::test_dec", "tests/test_mod.py::test_mod",
+                 "tests/test_cls.py::TestK::test_cls", "tests/test_par.py::test_par[1]"):
+        assert node not in smoke
+        assert node in _selected(pytester, "fast")
+    assert "tests/test_mod.py::test_mod_new" in smoke
+    assert "tests/test_a.py::test_one" in smoke
+    _run_guard(pytester).assert_outcomes(passed=1)
+
+
+# A later collection hook that adds `smoke` to a fast-only reference node: the
+# shim cannot see what runs after it, so the guard names the node instead.
+_ADD_HOOK = (
+    "class _Later:\n"
+        "    def pytest_collection_modifyitems(self, items):\n"
+    "        for item in items:\n"
+    "            if item.nodeid == 'tests/e2e/test_split_proc.py::test_proc':\n"
+    "                item.add_marker(pytest.mark.smoke)\n\n"
+    "def pytest_configure(config):\n"
+    "    config.pluginmanager.register(_Later(), 'planted-later-hook')\n")
+
+
+def test_a_node_reclassified_into_smoke_after_the_shim_is_named(pytester):
+    _planted_tree(pytester, modules=_MODULES, rename_map=_RENAMES, reference=_REFERENCE)
+    (pytester.path / "conftest.py").write_text(_CONFTEST + "import pytest\n\n" + _ADD_HOOK)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    assert "carries smoke but the reference does not put it there" in result.stdout.str()

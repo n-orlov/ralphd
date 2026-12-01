@@ -579,6 +579,29 @@ def _stamp_flaky_in_allure(config) -> None:
     pm.register(_AllureFlakyStamp().attach(config), _ALLURE_FLAKY_PLUGIN)
 
 
+_TIER_MARKS = ("smoke", "fast")
+
+
+def _push_tier_marks_down_to_items(items) -> None:
+    """Move every `smoke`/`fast` marker a module, class or package carries
+    onto the items under it, so the shim can drop one item's source tier
+    marker without touching its siblings (a parent node's markers are shared
+    by every item below it, and `-m` reads them through `iter_markers`)."""
+    parents = {}
+    inherited = []
+    for item in items:
+        marks = []
+        for node in item.listchain()[:-1]:
+            if any(m.name in _TIER_MARKS for m in node.own_markers):
+                parents[id(node)] = node
+                marks.extend(m for m in node.own_markers if m.name in _TIER_MARKS)
+        inherited.append(marks)
+    for node in parents.values():
+        node.own_markers[:] = [m for m in node.own_markers if m.name not in _TIER_MARKS]
+    for item, marks in zip(items, inherited, strict=True):
+        item.own_markers.extend(marks)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     """Stamp every collected item with its tier (`smoke`/`fast`), before the
@@ -595,10 +618,13 @@ def pytest_collection_modifyitems(config, items):
     A node the pre-move reference lists name is the exception to both: its
     `smoke`/`fast` membership is read from the lists (through the rename map)
     before any lane marker is looked at, so for it a `nightly`, `docker` or
-    `browser` marker added later changes nothing about its tier. The shim guard
-    names a reference node that gains a `docker`/`browser` marker.
+    `browser` marker added later changes nothing about its tier, and a
+    `smoke`/`fast` marker its source sets is dropped (only the lists grant
+    one). The shim guard names a reference node that gains a
+    `docker`/`browser` marker.
     """
     membership = _tier_layers.tier_membership(str(config.rootpath))
+    _push_tier_marks_down_to_items(items)
     for item in items:
         layer = _tier_layers.layer_of(item.nodeid)
         if layer is not None:
@@ -617,6 +643,10 @@ def pytest_collection_modifyitems(config, items):
             # whatever lane marker (`nightly`, `docker`, `browser`) its source
             # carries now. The lists are consulted before the lane exclusion, so
             # a source edit cannot move a reference node out of `smoke`/`fast`.
+            # A `smoke`/`fast` marker its source sets (decorator, `pytestmark`,
+            # parametrize `marks=`) is dropped first, so a source edit cannot
+            # move it into a tier either: the lists are the only source.
+            item.own_markers[:] = [m for m in item.own_markers if m.name not in _TIER_MARKS]
             tiered = False
             for tier in ("fast", "smoke"):
                 if membership.has(tier, item.nodeid):

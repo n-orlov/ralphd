@@ -1174,7 +1174,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # membership, a swapped-in and a recreated flat module, a reference node
     # marked `nightly`, one stripped of its tier after the shim), measured the
     # same way -> 40/2.
-    "component": {"tests": 40, "modules": 2},
+    # Task 001 second retry: +2 tests in tests/component/docs/
+    # test_tier_shim_guard.py (a source `smoke` marker on a fast-only reference
+    # node is dropped, a node given `smoke` after the shim is named), measured
+    # the same way -> 42/2.
+    "component": {"tests": 42, "modules": 2},
     "e2e": {"tests": 0, "modules": 0},
 }
 
