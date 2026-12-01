@@ -26,6 +26,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import tier_layers as _tier_layers
+
 REPO = Path(__file__).parent.parent
 STUB_PI = REPO / "tests" / "stub-pi"
 
@@ -590,7 +592,11 @@ def pytest_collection_modifyitems(config, items):
     node, not its whole module, keeps every genuinely fast sibling test in
     the same file inside the fast tier.
     """
+    membership = _tier_layers.tier_membership(str(config.rootpath))
     for item in items:
+        layer = _tier_layers.layer_of(item.nodeid)
+        if layer is not None:
+            item.add_marker(getattr(pytest.mark, layer))
         if item.get_closest_marker("flaky_infra") is not None:
             _give_flaky_infra_one_rerun(item)
         keywords = item.keywords
@@ -601,6 +607,14 @@ def pytest_collection_modifyitems(config, items):
         )
         if in_nightly_lane:
             _apply_nightly_lane_timeout(item)
+            continue
+        if membership.knows(item.nodeid):
+            # The shim: a node that existed before the move keeps the tier the
+            # checked-in reference lists gave it, whatever its module became.
+            if membership.has("fast", item.nodeid):
+                item.add_marker(pytest.mark.fast)
+            if membership.has("smoke", item.nodeid):
+                item.add_marker(pytest.mark.smoke)
             continue
         item.add_marker(pytest.mark.fast)
         if _module_is_in_process(path):

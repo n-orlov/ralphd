@@ -1,0 +1,205 @@
+"""The shim guard (PRD A.6, Decision 4): `-m smoke`, `-m fast`, `-m docker` and
+`-m browser` select after the move the same node set they selected before it.
+
+The reference is four checked-in node-id lists, generated before any module
+moved (tests/data/layers/reference-<marker>.txt). A moved module's ids are
+mapped through the checked-in rename map (tests/data/layers/rename-map.json),
+keyed by node-id prefix, so a module split across layers maps too. The shim in
+tests/conftest.py reads `smoke`/`fast` membership from the same lists and map.
+
+The real guard collects this repository in a child session. The planted
+mismatches below run the very same guard body (`assert_shim_holds`) over temp
+trees, through pytester, and see it fail and name the node.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tests import tier_layers
+from tests.tier_layers import map_id, reference_ids
+
+pytest_plugins = ["pytester"]
+
+REPO = Path(__file__).resolve().parents[3]
+
+# The size of each reference list at the launch sha. The lists are frozen: a
+# changed length is an edited reference, never a legitimate update.
+REFERENCE_SIZES = {"smoke": 7697, "fast": 9520, "docker": 45, "browser": 98}
+
+
+# --- the real tree ---------------------------------------------------------
+
+def test_the_shim_selects_the_reference_node_sets():
+    tier_layers.assert_shim_holds(REPO)
+
+
+def test_the_reference_lists_are_the_frozen_launch_lists():
+    lists = reference_ids(REPO)
+    assert {m: len(ids) for m, ids in lists.items()} == REFERENCE_SIZES
+    for marker, ids in lists.items():
+        assert ids == sorted(set(ids)), f"{marker}: sorted, no duplicates"
+        assert all(i.startswith("tests/") and "::" in i for i in ids), marker
+    assert set(lists["smoke"]) <= set(lists["fast"])
+    assert not set(lists["docker"]) & set(lists["fast"])
+    assert not set(lists["browser"]) & set(lists["fast"])
+    assert not set(lists["browser"]) & set(lists["docker"])
+
+
+def test_the_rename_map_targets_the_layer_directories_only():
+    rename_map = tier_layers.load_rename_map(REPO)
+    for old, new in rename_map.items():
+        probe = new + "x.py" if new.endswith("/") else new
+        assert tier_layers.layer_of(probe) is not None, f"{old} -> {new}"
+
+
+# --- the rename map, keyed by node-id prefix -------------------------------
+
+RENAMES = {
+    "tests/test_whole.py": "tests/component/engine/test_whole.py",
+    "tests/test_split.py": "tests/component/hub/test_split.py",
+    "tests/test_split.py::test_docker_half": "tests/e2e/test_split_docker.py::test_docker_half",
+    "tests/test_split.py::TestKlass": "tests/component/hub/test_split_klass.py::TestKlass",
+    "tests/flows/": "tests/e2e/flows/",
+}
+
+
+@pytest.mark.parametrize("old, new", [
+    ("tests/test_whole.py::test_a", "tests/component/engine/test_whole.py::test_a"),
+    ("tests/test_whole.py::test_a[p1-x::y]", "tests/component/engine/test_whole.py::test_a[p1-x::y]"),
+    ("tests/test_whole.py::Cls::test_a", "tests/component/engine/test_whole.py::Cls::test_a"),
+    ("tests/test_split.py::test_other", "tests/component/hub/test_split.py::test_other"),
+    ("tests/test_split.py::test_docker_half", "tests/e2e/test_split_docker.py::test_docker_half"),
+    ("tests/test_split.py::test_docker_half[a]", "tests/e2e/test_split_docker.py::test_docker_half[a]"),
+    ("tests/test_split.py::TestKlass::test_m[1]", "tests/component/hub/test_split_klass.py::TestKlass::test_m[1]"),
+    ("tests/flows/test_x.py::test_f", "tests/e2e/flows/test_x.py::test_f"),
+    ("tests/test_untouched.py::test_a", "tests/test_untouched.py::test_a"),
+    ("tests/test_whole.pyc::test_a", "tests/test_whole.pyc::test_a"),
+])
+def test_the_longest_prefix_in_the_rename_map_wins(old, new):
+    assert map_id(old, RENAMES) == new
+
+
+def test_an_empty_rename_map_is_the_identity():
+    assert map_id("tests/test_a.py::test_x[1]", {}) == "tests/test_a.py::test_x[1]"
+
+
+# --- planted mismatches, run through pytester ------------------------------
+
+_INI = (
+    "[pytest]\nmarkers =\n    unit: layer\n    component: layer\n    e2e: layer\n"
+    "    smoke: tier\n    fast: tier\n    docker: tier\n    browser: tier\n"
+    "    flaky_infra: host-only flake\n")
+
+_CONFTEST = (
+    "import sys\n"
+    f"sys.path.insert(0, {str(REPO)!r})\n"
+    "from tests.conftest import pytest_collection_modifyitems  # noqa: F401\n")
+
+_GUARD = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    f"sys.path.insert(0, {str(REPO)!r})\n"
+    "from tests.tier_layers import assert_shim_holds\n\n"
+    "def test_the_shim_guard():\n"
+    "    assert_shim_holds(Path(__file__).parent)\n")
+
+_PASS = "def test_node():\n    pass\n"
+
+
+def _planted_tree(pytester, *, modules: dict[str, str], rename_map: dict[str, str],
+                  reference: dict[str, list[str]]) -> None:
+    pytester.makeini(_INI)
+    pytester.makeconftest(_CONFTEST)
+    pytester.makepyfile(test_guard=_GUARD)
+    data = pytester.path / "tests" / "data" / "layers"
+    data.mkdir(parents=True)
+    (data / "rename-map.json").write_text(json.dumps(rename_map))
+    for marker in tier_layers.REFERENCE_MARKERS:
+        (data / f"reference-{marker}.txt").write_text(
+            "".join(f"{i}\n" for i in reference.get(marker, [])))
+    for rel, source in modules.items():
+        path = pytester.path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+
+
+_MODULES = {
+    "tests/test_a.py": "def test_one():\n    pass\n",
+    "tests/component/engine/test_split.py": "def test_in_proc():\n    pass\n",
+    "tests/e2e/test_split_proc.py": "def test_proc():\n    pass\n",
+    "tests/test_d.py": "import pytest\n\n@pytest.mark.docker\ndef test_dk():\n    pass\n",
+}
+_RENAMES = {
+    "tests/test_split.py": "tests/component/engine/test_split.py",
+    "tests/test_split.py::test_proc": "tests/e2e/test_split_proc.py::test_proc",
+}
+_REFERENCE = {
+    "smoke": ["tests/test_a.py::test_one", "tests/test_split.py::test_in_proc"],
+    "fast": ["tests/test_a.py::test_one", "tests/test_split.py::test_in_proc",
+             "tests/test_split.py::test_proc"],
+    "docker": ["tests/test_d.py::test_dk"],
+}
+
+
+def _run_guard(pytester):
+    return pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:xdist", "-q", "test_guard.py")
+
+
+def test_a_planted_tree_that_keeps_its_reference_passes_the_guard(pytester):
+    """The control: a module split across layers, mapped by prefix, still passes."""
+    _planted_tree(pytester, modules=_MODULES, rename_map=_RENAMES, reference=_REFERENCE)
+    _run_guard(pytester).assert_outcomes(passed=1)
+
+
+def test_a_reference_node_missing_from_the_collection_is_named(pytester):
+    modules = {k: v for k, v in _MODULES.items() if k != "tests/test_a.py"}
+    _planted_tree(pytester, modules=modules, rename_map=_RENAMES, reference=_REFERENCE)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    text = result.stdout.str()
+    assert "reference smoke node tests/test_a.py::test_one is not collected" in text
+    assert "reference fast node tests/test_a.py::test_one is not collected" in text
+
+
+def test_a_reference_node_through_a_wrong_rename_is_missing(pytester):
+    renames = dict(_RENAMES, **{"tests/test_split.py::test_proc": "tests/e2e/test_nowhere.py::test_proc"})
+    _planted_tree(pytester, modules=_MODULES, rename_map=renames, reference=_REFERENCE)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    assert ("reference fast node tests/test_split.py::test_proc (now tests/e2e/test_nowhere.py::test_proc) "
+            "is not collected") in result.stdout.str()
+
+
+def test_a_node_reclassified_out_of_smoke_is_named(pytester):
+    modules = dict(_MODULES, **{
+        "tests/test_a.py": "import pytest\n\n@pytest.mark.docker\ndef test_one():\n    pass\n"})
+    _planted_tree(pytester, modules=modules, rename_map=_RENAMES, reference=_REFERENCE)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    text = result.stdout.str()
+    assert "reference smoke node tests/test_a.py::test_one is collected without the smoke marker" in text
+    assert "reference fast node tests/test_a.py::test_one is collected without the fast marker" in text
+    assert "node tests/test_a.py::test_one carries docker but the reference does not put it there" in text
+
+
+def test_a_docker_node_that_lost_its_marker_is_named(pytester):
+    modules = dict(_MODULES, **{"tests/test_d.py": "def test_dk():\n    pass\n"})
+    _planted_tree(pytester, modules=modules, rename_map=_RENAMES, reference=_REFERENCE)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    text = result.stdout.str()
+    assert "reference docker node tests/test_d.py::test_dk is collected without the docker marker" in text
+
+
+def test_a_rename_target_outside_the_layers_is_named(pytester):
+    renames = dict(_RENAMES, **{"tests/test_a.py": "tests/misc/test_a.py"})
+    modules = dict(_MODULES)
+    modules["tests/misc/test_a.py"] = modules.pop("tests/test_a.py")
+    _planted_tree(pytester, modules=modules, rename_map=renames, reference=_REFERENCE)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    assert "the target is outside the layer directories" in result.stdout.str()

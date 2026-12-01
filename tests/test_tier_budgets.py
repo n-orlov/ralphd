@@ -29,13 +29,12 @@ count rows are edited or deleted (v0.21 task 063).
 
 from __future__ import annotations
 
-import os
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
+
+from tests import tier_layers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TESTING_DOC = REPO_ROOT / "docs" / "testing.md"
@@ -51,6 +50,8 @@ VERIFY_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "task-verify.md"
 # 043 retired -- see that retirement's note below.
 
 TIER_MARKERS = ("smoke", "fast")
+# The new layers (PRD A.7): marker applied from the directory at collection.
+LAYER_MARKERS = ("unit", "component", "e2e")
 
 # The ratcheting ceilings for the live collected-tier check below: a code
 # constant, so it cannot go stale silently. Each value sits on the count
@@ -1162,6 +1163,15 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # persisted counters; a provider cap still rebuilds), in both tiers -> +15 each.
     "fast": {"tests": 9844, "modules": 601},
     "smoke": {"tests": 8063, "modules": 474},
+    # The per-layer ceilings (PRD A.7) ratchet the collected count per new
+    # layer, measured the same way from the directory-derived `unit`,
+    # `component` and `e2e` markers. A module that moves in raises its layer's
+    # ceiling in the commit that moves it, naming the measurement.
+    "unit": {"tests": 0, "modules": 0},
+    # Task 001: the layer scaffolding's own two guard modules, measured
+    # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
+    "component": {"tests": 35, "modules": 2},
+    "e2e": {"tests": 0, "modules": 0},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).
@@ -1241,15 +1251,11 @@ def budget_violations(text: str) -> list[str]:
 
 
 def _collect(marker: str) -> list[str]:
-    """The node ids `-m <marker>` selects right now, from pytest itself."""
-    env = {k: v for k, v in os.environ.items() if k != "RALPHD_NOTIFIER_URL"}
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--collect-only", "-m", marker],
-        cwd=REPO_ROOT, capture_output=True, text=True, env=env, timeout=600)
-    assert proc.returncode == 0, (
-        f"collect-only for -m {marker} failed ({proc.returncode}):\n"
-        f"{proc.stdout[-3000:]}\n{proc.stderr[-2000:]}")
-    return [line.strip() for line in proc.stdout.splitlines() if "::" in line]
+    """The node ids `-m <marker>` selects right now, from one real
+    `--collect-only` child session shared by every marker (the nodes carrying
+    the marker, which is exactly what `-m <marker>` selects)."""
+    membership = tier_layers.collect_membership(REPO_ROOT)
+    return sorted(node for node, markers in membership.items() if marker in markers)
 
 
 _COLLECTED: dict[str, list[str]] = {}
@@ -1383,6 +1389,23 @@ def test_the_collected_tier_is_inside_its_declared_budget(marker: str) -> None:
     assert len(modules) <= module_budget, (
         f"the {marker} tier collects {len(modules)} modules, over the "
         f"{module_budget} ceiling in TIER_CEILINGS")
+
+
+@pytest.mark.parametrize("layer", LAYER_MARKERS)
+def test_the_collected_layer_is_inside_its_declared_ceiling(layer: str) -> None:
+    node_ids = collected(layer)
+    ceiling = TIER_CEILINGS[layer]
+    assert len(node_ids) <= ceiling["tests"], (
+        f"the {layer} layer collects {len(node_ids)} tests, over the "
+        f"{ceiling['tests']} ceiling in TIER_CEILINGS")
+    modules = _modules(node_ids)
+    assert len(modules) <= ceiling["modules"], (
+        f"the {layer} layer collects {len(modules)} modules, over the "
+        f"{ceiling['modules']} ceiling in TIER_CEILINGS")
+
+
+def test_every_ceiling_names_a_tier_or_a_layer() -> None:
+    assert set(TIER_CEILINGS) == set(TIER_MARKERS) | set(LAYER_MARKERS)
 
 
 def test_the_smoke_tier_is_a_subset_of_the_fast_tier() -> None:

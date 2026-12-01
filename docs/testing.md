@@ -63,6 +63,76 @@ per-task tier affordable at all.
 Nested `pytest --collect-only` children are deliberately *not* in that list, so
 a module that only collects (never runs) a nested suite stays in smoke.
 
+## The three layers
+
+Every test module lives under exactly one of three directories, and the layer is
+declared by the directory alone:
+
+| layer | directory | marker | what lives there |
+|---|---|---|---|
+| unit | `tests/unit/` | `unit` | modules that pass the unit boundary |
+| component | `tests/component/<area>/` | `component` | the in-process and stubbed-boundary tests of one area |
+| e2e | `tests/e2e/` | `e2e` | real processes, real docker, a real browser (browser tests also carry `browser`) |
+
+`<area>` is one of nine: `engine`, `judges` (review, verify, verdict gate,
+petitions, amendments), `spend` (budget, pricing, provider caps), `cli`, `hub`,
+`container` (privsep, uid isolation, run-secrets, the container entry),
+`distributed`, `docs` (docs and spec conformance) and `install` (packaging,
+skills install, bundles). A module that spans areas lives where most of what it
+drives lives. `pytest_collection_modifyitems` in `tests/conftest.py` applies the
+layer marker from the node id's directory (`tests.tier_layers.layer_of`), so no
+module sets `unit`, `component` or `e2e` by hand. Shared data, fixtures and the
+stub programs stay in non-test directories (`tests/data/`, `tests/fixtures/`).
+
+The modules that have not moved yet are the *flat* modules: `tests/test_*.py`
+and `tests/flows/test_*.py`. They carry no layer marker. New tests never add a
+flat module: they go straight into a layer directory.
+
+### The shim: `smoke` and `fast` keep their node sets
+
+The move changes where a module lives, never what `-m smoke`, `-m fast`,
+`-m docker` and `-m browser` select. A node that existed before the move reads
+its `smoke`/`fast` membership from four checked-in node-id lists,
+`tests/data/layers/reference-<marker>.txt`, generated with
+`pytest -q --collect-only -m <marker>` before any module moved, and not from its
+module's path or source. A node the lists do not name is new and is stamped by the
+derivation described above.
+
+A moved module's ids reach the lists through the **rename map**,
+`tests/data/layers/rename-map.json`: old node-id prefix to new node-id prefix.
+A key is a module path (`tests/test_x.py`), a `module::name` for a test or class
+split off its module (so one module may map to two layers), or a directory ending
+in `/`. The longest matching key wins and a parametrize suffix is carried over.
+The ratchet allowlists of the other guards are keyed by module path, and a move
+renames their entries through this same map (`tests.tier_layers.map_id`). Every
+target must sit under a layer directory.
+
+The **shim guard** (`tests/component/docs/test_tier_shim_guard.py`) collects the
+repository in a child session and fails on a reference node that is not collected
+(missing, or mapped to a path that does not exist), on a reference node collected
+without its marker (reclassified out of its set), and on a node that carries a
+marker the reference puts it under no longer (reclassified into another set). It
+also pins the lists' sizes, because the lists are frozen. Planted mismatches run
+the same guard body over temp trees through `pytester` and see it name the node.
+
+### The layout guard
+
+The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
+`tests.tier_layers.layout_problems`) fails on:
+
+* a test module outside `tests/unit/`, `tests/component/<area>/` and
+  `tests/e2e/`, and on a `tests/component/` module outside the nine areas;
+* a layer marker that contradicts its directory, set by a decorator,
+  `pytestmark` or a parametrize `marks=` in any file of a layer directory;
+* an entry in `tests/data/layers/flat-modules-allowlist.txt` that is not a flat
+  module any more.
+
+The flat modules are exempt only through that checked-in allowlist. It may only
+shrink: moving a module deletes its entry in the same commit, a new flat module
+fails because it is not listed, and the guard's `FLAT_ALLOWLIST_CEILING` stops an
+entry being added. The guard is shown on a planted stray module in a temp tree,
+which it names.
+
 ## The `flaky_infra` marker: one rerun, for named nodes only
 
 `flaky_infra` marks a node whose only known failure is the host it runs on (a
@@ -210,7 +280,8 @@ Two different things are checked under this name, by `tests/test_tier_budgets.py
   it and against the PRD's own target, with a miss stated with its measured
   number rather than rounded quietly into compliance.
 * **Collected count (live, in code).** How many tests and modules `smoke`/
-  `fast` collect right now is asked of pytest itself at check time and
+  `fast` collect right now, and how many each of the three layers (`unit`,
+  `component`, `e2e`) collects, is asked of pytest itself at check time and
   compared against a ratcheting ceiling, `TIER_CEILINGS` in
   `tests/test_tier_budgets.py` -- a code constant, not a cell in the table
   below, so it cannot go stale silently when this file is edited. A ceiling
