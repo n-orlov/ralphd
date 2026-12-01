@@ -1166,7 +1166,8 @@ class LiveRun:
     """
 
     def __init__(self, tmp: Path, job: dict, stub_env: dict | None = None,
-                 *, run_id: str | None = None, registry: bool = False):
+                 *, run_id: str | None = None, registry: bool = False,
+                 port: int = 0):
         self.run_id = run_id or job.get("run_id")
         self.registry = tmp / "registry"
         if registry:
@@ -1185,8 +1186,9 @@ class LiveRun:
         (self.config_dir / "job.yaml").write_text(
             "".join(f"{k}: {json.dumps(v)}\n"
                     for k, v in _with_zero_backoff(job, stub_env).items()))
-        # `RALPHD_PORT=0`: the engine binds an ephemeral port itself and
-        # reports it in `<run dir>/api.port`; `port` below reads it back.
+        # `RALPHD_PORT=0` (the default `port`): the engine binds an ephemeral
+        # port itself and reports it in `<run dir>/api.port`; `port` below
+        # reads it back. A fixed `port` is for tests of the fixed-port path.
         self._port: int | None = None
         (self.run_dir / "api.port").unlink(missing_ok=True)
         # The engine's PATH: STUB_PI stays *first*, because tests depend on the
@@ -1211,17 +1213,19 @@ class LiveRun:
             "RALPHD_RUN_DIR": str(self.run_dir),
             "RALPHD_CONFIG_DIR": str(self.config_dir),
             "RALPHD_WORKSPACE_DIR": str(self.workspace),
-            "RALPHD_PORT": "0",
+            "RALPHD_PORT": str(port),
             **_resolved_home_env(self.home, stub_env),
         })
         self.proc = subprocess.Popen([str(RALPHD_ENGINE)], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True)
         if registry:
-            try:
-                port = self.port
-            except RuntimeError:  # the engine died before binding
-                port = 0
+            # A fixed port is the one the caller asked for, bound or not.
+            if not port:
+                try:
+                    port = self.port
+                except RuntimeError:  # the engine died before binding
+                    port = 0
             (self.run_dir / "host.json").write_text(json.dumps({
                 "runId": self.run_id, "container": "f" * 12, "port": port,
                 "apiUrl": f"http://127.0.0.1:{port}", "image": "n/a",
@@ -1790,7 +1794,7 @@ def live(tmp_path):
     All runs created are stopped at teardown."""
     runs = []
 
-    def make(run_id="logtest", job=None, stub_env=None):
+    def make(run_id="logtest", job=None, stub_env=None, port=0):
         defaults = {"run_id": run_id, "iterations": 12, "max_approaches": 3,
                     "on_complete": "idle",
                     # Task 014 (#224): see `DEFAULT_SUPERVISOR_CFG` above for
@@ -1801,7 +1805,7 @@ def live(tmp_path):
                     # wired in to answer a pause.
                     "operator_input_needed_pause": False}
         r = LiveRun(tmp_path, {**defaults, **(job or {})}, stub_env,
-                    run_id=run_id, registry=True)
+                    run_id=run_id, registry=True, port=port)
         runs.append(r)
         return r
 

@@ -6001,9 +6001,11 @@ the operator asked for.
 ephemeral port itself (on `RALPHD_BIND`) and serves the API on that socket, so a
 caller never probes for a free port and races other processes for it. The
 bound port is reported in the run dir's `api.port` file, decimal digits and a
-newline, written atomically once the socket is listening. The engine writes the
-file for every port it binds, a fixed `RALPHD_PORT` included, so it is always
-the port serving.
+newline, written atomically once the socket is listening and never before. The
+engine writes the file for every port it binds, a fixed `RALPHD_PORT` included,
+so it is always the port serving. Each start removes the previous start's file
+first, so a fixed port the engine cannot bind (another process already holds
+it) leaves no `api.port` at all.
 
 Authentication is a bearer token. `api_token` on `JobConfig` (settable via
 `RALPHD_API_TOKEN`) enables one middleware check:

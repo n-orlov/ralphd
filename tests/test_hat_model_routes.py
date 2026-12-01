@@ -79,8 +79,12 @@ async def _run_amain(tmp_path, monkeypatch, *, models_yaml_block: str,
 
     run_job_calls: list[str] = []
 
-    async def fake_serve(self, sockets=None):   # serves nothing
-        return None
+    async def fake_serve(self, sockets=None):   # binds, then stops at once
+        # uvicorn's own serve with `should_exit` already set: the real
+        # startup binds and writes `api.port` (only once listening), the main
+        # loop is skipped and the real shutdown closes it, so nothing is served.
+        self.should_exit = True
+        await self._serve(sockets=sockets)
 
     async def fake_run_job(self):
         run_job_calls.append(self.cfg.run_id)

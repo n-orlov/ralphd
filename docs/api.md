@@ -74,8 +74,10 @@ The engine serves the API on `RALPHD_PORT` (default `7777`) at `RALPHD_BIND`
 engine binds and listens on it itself, so nothing has to probe for a free
 port first. Whatever port is bound, the engine reports it in the run dir's
 `api.port` file: decimal digits and a newline, written atomically once the
-socket is listening and before the job starts. Read that file instead of
-guessing the port. It is a run-dir file, not a `status.json` key.
+socket is listening, never before. Each start removes the previous start's
+file first, so a fixed port the engine cannot bind (another process holds it)
+leaves no `api.port` at all. Read that file instead of guessing the port. It
+is a run-dir file, not a `status.json` key.
 
 ## Conventions
 
