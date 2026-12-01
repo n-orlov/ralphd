@@ -21,6 +21,7 @@ on one request as the ``X-Mockmodel-Fault`` header (``429``, ``5xx``, ``truncate
 """
 from __future__ import annotations
 
+import ipaddress
 import itertools
 import json
 import re
@@ -134,11 +135,23 @@ def _error_body(shape: str, status: int) -> tuple[dict, dict]:
     return {"message": "Service unavailable"}, {"x-amzn-errortype": "ServiceUnavailableException"}
 
 
+def is_loopback(host: str) -> bool:
+    """True for ``localhost`` and for a loopback address (``127.0.0.0/8``, ``::1``)."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class MockModel:
     """An in-process mockmodel on loopback. ``MockModel().start()`` then ``.url``."""
 
     def __init__(self, scenario: str | dsl.Scenario | None = None, host: str = "127.0.0.1",
                  port: int = 0, scratch: str | None = None):
+        if not is_loopback(host):
+            raise ValueError(f"loopback only: refusing to bind {host!r}")
         if isinstance(scenario, str):
             scenario = dsl.load(scenario)
         self.answerer = Answerer(scenario, scratch)

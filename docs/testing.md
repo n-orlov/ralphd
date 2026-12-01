@@ -378,12 +378,14 @@ that the same check catches it.
 
 `python -m ralphd.testing.mockmodel serve` (package `src/ralphd/testing/mockmodel/`) is an HTTP
 server that answers the model APIs the engine's clients call, from the same scenario files
-mockagent reads. It binds loopback only (`--port 0` picks a free port, `--port-file FILE`
-writes it, and the first line on stdout is `mockmodel listening on http://HOST:PORT`), needs no
-credential and makes no outbound call. In a test, `MockModel(scenario)` from
-`ralphd.testing.mockmodel.server` is the same server in-process (`.url`, `.requests`,
-`.add_fault`). `list` and `path` print the shared scenarios, as for mockagent. It ships in the
-wheel.
+mockagent reads. It binds loopback only: `--host` takes a loopback address or `localhost`
+(default `127.0.0.1`), and any other host, `0.0.0.0` and `::` included, is refused with exit
+status 2 before a socket is made (`MockModel` raises `ValueError` for one). `--port 0` picks a
+free port, `--port-file FILE` writes it, and the first line on stdout is `mockmodel listening on
+http://HOST:PORT`. It needs no credential and makes no outbound call. In a test,
+`MockModel(scenario)` from `ralphd.testing.mockmodel.server` is the same server in-process
+(`.url`, `.requests`, `.add_fault`). `list` and `path` print the shared scenarios, as for
+mockagent. It ships in the wheel.
 
 ### Shapes
 
@@ -437,9 +439,18 @@ stream completes paced by its pauses.
 ### No route out, no credential
 
 `tests/component/engine/test_mockmodel_offline.py` runs mockagent (two front-ends) and
-mockmodel (three shapes) as real processes with no variable named like a credential and a
-start-up guard that refuses and records any socket connect or name lookup outside loopback. A
-node proves the guard refuses first. The credential check reads the running server's own
+mockmodel (three shapes) as real processes with no variable named like a credential, each
+started through `tests/no_route.py`. That launcher installs a seccomp filter before it execs the
+program. The kernel applies it to the program and to every process below it (a shell, a
+`run_shell` step's children, `python -I`, `env -i`, a native binary): `connect` to any address,
+`sendto` with a destination, `sendmsg`, `sendmmsg` and `io_uring_setup` fail with EPERM, while
+binding, accepting and answering on loopback still work. A start-up guard (`sitecustomize`, an
+audit hook) also records any connect or name lookup a Python process tries outside loopback. The
+proof nodes run first: a Python connect and lookup are refused and recorded, and a mockagent
+scenario whose `run_shell` step probes a listener the test owns (on the host's non-loopback
+address, where it has one) through `bash`'s `/dev/tcp`, `python -I` and `env -i` reaches it
+unguarded and does not reach it guarded. A last node shows that mockmodel refuses to bind outside
+loopback. The credential check reads the running server's own
 `/proc/<pid>/environ`. The clients the shape nodes drive do need a placeholder token in their
 own environment (the harness wrappers insist on one), which mockmodel never reads.
 

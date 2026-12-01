@@ -1197,7 +1197,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 005: +22 tests / +4 modules (tests/component/engine/
     # test_mockmodel_shapes.py, test_mockmodel_faults.py, test_mockmodel_offline.py and
     # tests/component/install/test_wheel_ships_mocks.py), measured the same way -> 142/13.
-    "component": {"tests": 142, "modules": 13},
+    # Task 005 retry: +2 tests, no new module (tests/component/engine/
+    # test_mockmodel_offline.py: run_shell children are refused a connect under the seccomp
+    # launcher, and mockmodel refuses a host outside loopback), measured the same way -> 144/13.
+    "component": {"tests": 144, "modules": 13},
     "e2e": {"tests": 0, "modules": 0},
 }
 

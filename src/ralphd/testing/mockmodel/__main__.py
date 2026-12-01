@@ -4,9 +4,11 @@
         [--scenario NAME_OR_PATH] [--port-file FILE] [--fault KIND[:COUNT]]...
 
 It prints ``mockmodel listening on http://HOST:PORT`` once the socket is bound (and writes the
-port to ``--port-file``), then serves until it is signalled. ``list`` prints the shared
-scenario names and ``path`` the shared scenario directory. It needs no network beyond the
-loopback socket it binds and no credential. A scenario defaults to ``$MOCKMODEL_SCENARIO``.
+port to ``--port-file``), then serves until it is signalled. ``--host`` must be a loopback
+address or ``localhost``: any other is refused with exit status 2 before a socket is made.
+``list`` prints the shared scenario names and ``path`` the shared scenario directory. It needs
+no network beyond the loopback socket it binds and no credential. A scenario defaults to
+``$MOCKMODEL_SCENARIO``.
 """
 from __future__ import annotations
 
