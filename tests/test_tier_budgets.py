@@ -1181,7 +1181,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 002: +2 tests / +2 modules (tests/component/engine/
     # test_runner_cancel_before_setsid.py, test_engine_port_zero.py), measured
     # `.venv/bin/python -m pytest -q --collect-only -m component` -> 44/4.
-    "component": {"tests": 44, "modules": 4},
+    # Task 003: +23 tests / +3 modules (tests/component/engine/test_event_wait.py,
+    # tests/component/container/test_dockerfile_arch_guard.py, tests/component/
+    # docs/test_lane_flag_guard.py), measured `.venv/bin/python -m pytest -q
+    # --collect-only -m component` -> 67/7.
+    "component": {"tests": 67, "modules": 7},
     "e2e": {"tests": 0, "modules": 0},
 }
 

@@ -39,6 +39,7 @@ build's counts: look at the Jenkins build itself.
 | Prepare | Decides whether this is a nightly build, reaps leftovers, builds the two lane images if their tag is missing: `ci/jenkins-image.sh browser` (from `ci/browser/Dockerfile`) and `ci/jenkins-image.sh docker-tier` (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI). Each is tagged `ralphd-<name>-ci:<hash>`, the hash of the files under `ci/<name>/`, so an unchanged directory is never rebuilt and nothing is pulled from or pushed to a registry. |
 | Tiers | Four lanes in parallel, below. A failed lane marks the build red; the other lanes still finish. |
 | Dev-layout cells | Nightly only, below. |
+| Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set, below. |
 
 Each lane is `ci/jenkins-lane.sh <lane> <minutes> <image> <docker options> --
 ci/jenkins-tier.sh <tier>`. The lane script makes a fresh `git clone --local
@@ -56,9 +57,9 @@ lane's own trap or, at the latest, by the next reap.
 | lane | stage timeout | image | limits | command |
 |---|---|---|---|---|
 | Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs of 4-7 | `ruff check . --select E9,F63,F7,F821` |
-| Fast | 45 min | `python:3.12.3` | CPUs 0-3 (`--cpu-shares=4096`), 12 GB, 4096 pids | `pytest -q -m fast -n 4 --dist loadfile` |
-| Docker | 120 min | docker-tier | 4 CPUs of 4-7, 12 GB, 4096 pids, host docker socket | `pytest -q -m docker` |
-| Browser | 60 min | browser | 4 CPUs of 4-7, 16 GB, 4096 pids, 1 GB shm | `pytest -q -m browser` |
+| Fast | 45 min | `python:3.12.3` | CPUs 0-3 (`--cpu-shares=4096`), 12 GB, 4096 pids | `pytest -q -m fast -n 4 --dist loadfile --max-worker-restart=2 --timeout=120` |
+| Docker | 120 min | docker-tier | 4 CPUs of 4-7, 12 GB, 4096 pids, host docker socket | `pytest -q -m docker --max-worker-restart=2 --timeout=120` |
+| Browser | 60 min | browser | 4 CPUs of 4-7, 16 GB, 4096 pids, 1 GB shm | `pytest -q -m browser --max-worker-restart=2 --timeout=120` |
 
 The lanes share one dedicated 8-CPU node. The Fast lane has CPUs 0-3 to
 itself, with four times the default CPU weight against the Docker lane's
@@ -83,6 +84,26 @@ same way: after the tiers, the Dev-layout cells stage runs the six
 120 minutes each. Every cell gets `PIP_DEFAULT_TIMEOUT=60` and
 `PIP_RETRIES=10`, and the `ci-pip-cache` docker volume as its pip cache. The
 build description says "nightly".
+
+**Arm64 image:** the full matrix (a nightly or `EXTENDED` build) also builds
+`container/Dockerfile` for `linux/arm64` on an arm64 agent
+(`ci/jenkins-arm64-image.sh`), but only when the `ARM64_AGENT_LABEL` parameter
+(empty by default) names that agent's label; with it empty the stage does not
+run. `container/Dockerfile` maps BuildKit's `TARGETARCH` to the docker static
+archive's arch (`x86_64`, `aarch64`) and `ci/browser/Dockerfile` installs Google
+Chrome on amd64 and Playwright's Chromium (linked at Chrome's paths) on arm64,
+because Google ships no Linux arm64 Chrome; `container/Dockerfile` does the
+same for its own browser.
+
+**Lane safeguards.** Every pytest lane passes `--max-worker-restart=2` (a
+crashing xdist worker is restarted at most twice, then the controller stops
+instead of looping) and a per-lane `--timeout=120`, equal to the global
+`pyproject.toml` bound and overridden only by a node's own marker; a guard
+test (`tests/component/docs/test_lane_flag_guard.py`) fails on a pytest lane in
+the `Jenkinsfile` or `ci/jenkins-tier.sh` without either. The `Jenkinsfile`
+sets `RALPHD_TEST_WAIT_SCALE` (the scale of the tests' event-wait bound,
+`docs/testing.md`) once per agent class, and the lane script passes it into
+the container.
 
 **Reruns.** No lane reruns failures globally: there is no `--reruns` in
 `pyproject.toml` or in the `Jenkinsfile`. A test marked `flaky_infra` (a

@@ -50,7 +50,7 @@ case "$tier" in
     report_cpu
     echo "HOME: $HOME"
     python -m pytest --version
-    scripts/run_bounded.sh 1800 "fast tier" -- python -m pytest -q -m fast -n 4 --dist loadfile --durations=15 --alluredir=allure-results-fast --junitxml=junit-fast.xml
+    scripts/run_bounded.sh 1800 "fast tier" -- python -m pytest -q -m fast -n 4 --dist loadfile --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-fast --junitxml=junit-fast.xml
     ;;
 
   docker)
@@ -66,7 +66,7 @@ case "$tier" in
     report_cpu
     echo "mem: $(free -m | awk '/^Mem/{print $2}') MB"
     docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
-    scripts/run_bounded.sh 6000 "docker tier" -- .venv/bin/python -m pytest -q -m docker --durations=15 --alluredir=allure-results-docker --junitxml=junit-docker.xml
+    scripts/run_bounded.sh 6000 "docker tier" -- .venv/bin/python -m pytest -q -m docker --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-docker --junitxml=junit-docker.xml
     ;;
 
   browser)
@@ -88,7 +88,7 @@ case "$tier" in
     google-chrome --version
     echo "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-<unset>}"
     report_cpu
-    scripts/run_bounded.sh 2400 "browser tier" -- .venv/bin/python -m pytest -q -m browser --durations=15 --alluredir=allure-results-browser --junitxml=junit-browser.xml
+    scripts/run_bounded.sh 2400 "browser tier" -- .venv/bin/python -m pytest -q -m browser --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser --junitxml=junit-browser.xml
     ;;
 
   *)

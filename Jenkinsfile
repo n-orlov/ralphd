@@ -37,6 +37,8 @@ pipeline {
   parameters {
     booleanParam(name: 'EXTENDED', defaultValue: false,
                  description: 'Nightly lane: also run the six dev-layout cells')
+    string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there. Empty: no arm64 build')
   }
 
   triggers {
@@ -46,6 +48,9 @@ pipeline {
   environment {
     // The fast and lint lanes' image, and the root helper ci/jenkins-reap.sh runs.
     PY_IMAGE = 'python:3.12.3@sha256:3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6'
+    // The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times
+    // this). One value per agent class; ralphd-dedicated is the fast class.
+    RALPHD_TEST_WAIT_SCALE = '1'
   }
 
   stages {
@@ -141,6 +146,26 @@ pipeline {
               }
             }
             parallel cells
+          }
+        }
+      }
+    }
+
+    // The full matrix's arm64 build of container/Dockerfile: only when a
+    // parameter names an arm64 agent (ci/jenkins-arm64-image.sh).
+    stage('Arm64 image') {
+      when {
+        beforeAgent true
+        allOf {
+          environment name: 'CI_NIGHTLY', value: 'true'
+          expression { params.ARM64_AGENT_LABEL?.trim() }
+        }
+      }
+      agent { label "${params.ARM64_AGENT_LABEL}" }
+      steps {
+        timeout(time: 30, unit: 'MINUTES') {
+          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+            sh 'ci/jenkins-arm64-image.sh'
           }
         }
       }

@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 
 import pytest
 from test_cli_docker import Ctl  # reuse the recording-stub-docker harness
+
+from tests.event_wait import wait_for_event
 
 REPO = Path(__file__).parent.parent
 STUB_PI = REPO / "tests" / "stub-pi"
@@ -35,17 +36,22 @@ def _live_env() -> dict:
     }
 
 
-def _wait_for_supervisor(run_dir: Path, timeout: float = 60) -> dict:
+def _wait_for_supervisor(run_dir: Path, timeout: float | None = None) -> dict:
+    """Wait for the stub supervisor's done-marker: returns when it lands, and
+    only a hung supervisor costs the bound (tests/event_wait.py)."""
     marker = run_dir / ".stub-supervisor-done"
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if marker.exists():
-            try:
-                return json.loads(marker.read_text())
-            except json.JSONDecodeError:
-                pass
-        time.sleep(0.05)
-    raise TimeoutError(f"supervisor never finished (log: {run_dir / '.stub-live-engine.log'})")
+
+    def done() -> dict | None:
+        if not marker.exists():
+            return None
+        try:
+            return json.loads(marker.read_text())
+        except json.JSONDecodeError:
+            return None  # mid-write: the next poll reads the whole file
+
+    return wait_for_event(
+        done, bound=timeout,
+        what=f"supervisor never finished (log: {run_dir / '.stub-live-engine.log'})")
 
 
 def test_no_detach_survives_api_dying_at_container_exit(ctl):

@@ -257,6 +257,21 @@ an unusable ambient store is never consulted. Forcing an override there would
 instead *create* a store where a developer host has none, changing the
 memory-only-key degrade under test.
 
+## Waiting for an event in a test
+
+A test that waits for something its subject produces (a marker file, a status
+transition) waits on that event, not on a fixed deadline: `wait_for_event` in
+`tests/event_wait.py` polls a check every 50 ms and returns the moment it
+yields a value, so the wait costs what the event costs and a hung subject costs
+only the outer bound. The bound is 60 s times `RALPHD_TEST_WAIT_SCALE`, the one
+environment value CI sets per agent class (`1` on the dedicated, fast agent, so
+a fast agent never waits longer than 60 s; an unset, unparsable or non-positive
+value is `1`). The clock and the sleep are parameters; the helper's component
+test (`tests/component/engine/test_event_wait.py`) drives it on a fake clock and
+fails if it waits out a fixed deadline. The stub-supervisor wait
+(`_wait_for_supervisor` in `tests/test_cli_start_nodetach.py`, imported by the
+resume and LLM-header modules) goes through it.
+
 ## Loop-driving tests must be bounded
 
 A test that drives the engine loop through `run_job`, `_run_job_core` or

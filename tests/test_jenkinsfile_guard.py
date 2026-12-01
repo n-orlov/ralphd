@@ -33,7 +33,7 @@ PY_IMAGE = (
     "3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6"
 )
 
-STAGES = ["Prepare", "Tiers", "Lint", "Fast", "Docker", "Browser", "Dev-layout cells"]
+STAGES = ["Prepare", "Tiers", "Lint", "Fast", "Docker", "Browser", "Dev-layout cells", "Arm64 image"]
 
 # stage -> (lane, stage timeout minutes, image, docker run options)
 LANES = {
@@ -59,12 +59,12 @@ TIER_COMMANDS = {
         'scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c',
         "python3.12 -m venv .venv",
         'scripts/run_bounded.sh 1800 "fast tier" -- python -m pytest -q -m fast -n 4 '
-        "--dist loadfile --durations=15 --alluredir=allure-results-fast --junitxml=junit-fast.xml",
+        "--dist loadfile --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-fast --junitxml=junit-fast.xml",
     ],
     "docker": [
         'scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c',
         'scripts/run_bounded.sh 6000 "docker tier" -- .venv/bin/python -m pytest -q -m docker '
-        "--durations=15 --alluredir=allure-results-docker --junitxml=junit-docker.xml",
+        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-docker --junitxml=junit-docker.xml",
         'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
     ],
     "browser": [
@@ -73,7 +73,7 @@ TIER_COMMANDS = {
         "playwright-cli --version",
         "google-chrome --version",
         'scripts/run_bounded.sh 2400 "browser tier" -- .venv/bin/python -m pytest -q -m browser '
-        "--durations=15 --alluredir=allure-results-browser --junitxml=junit-browser.xml",
+        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser --junitxml=junit-browser.xml",
     ],
 }
 # The inner bounds each tier has always had; a tier may never raise them.
@@ -272,6 +272,28 @@ def check_nightly(jenkinsfile: Path, devlayout_script: Path) -> list[str]:
     for want in CELL_COMMANDS:
         if want not in cell:
             problems.append(f"ci/jenkins-devlayout.sh lacks {want!r}")
+    return problems
+
+
+def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
+    """The full matrix builds container/Dockerfile on an arm64 agent, and only
+    when the ARM64_AGENT_LABEL parameter names one."""
+    jf = jenkinsfile.read_text()
+    problems = []
+    if "string(name: 'ARM64_AGENT_LABEL', defaultValue: ''" not in jf:
+        problems.append("the ARM64_AGENT_LABEL parameter is missing or not empty by default")
+    stage = _stage(jf, "Arm64 image")
+    for want in ("beforeAgent true", "environment name: 'CI_NIGHTLY', value: 'true'",
+                 "params.ARM64_AGENT_LABEL?.trim()",
+                 'agent { label "${params.ARM64_AGENT_LABEL}" }',
+                 "sh 'ci/jenkins-arm64-image.sh'",
+                 "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE')"):
+        if want not in stage:
+            problems.append(f"the Arm64 image stage lacks {want!r}")
+    script = arm64_script.read_text()
+    for want in ("--platform linux/arm64", "-f container/Dockerfile"):
+        if want not in script:
+            problems.append(f"ci/jenkins-arm64-image.sh lacks {want!r}")
     return problems
 
 
@@ -540,6 +562,26 @@ def test_the_bounds_check_rejects_bounds_that_outgrow_the_lane(tmp_path):
 ])
 def test_the_nightly_check_rejects_a_broken_jenkinsfile(tmp_path, name, old, new):
     assert check_nightly(_mutate(tmp_path, JENKINSFILE, name, old, new), DEVLAYOUT_SCRIPT), name
+
+
+ARM64_SCRIPT = REPO / "ci" / "jenkins-arm64-image.sh"
+
+
+def test_the_full_matrix_builds_the_product_image_on_arm64_only_when_a_label_is_set():
+    assert check_arm64_image(JENKINSFILE, ARM64_SCRIPT) == []
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("label-default-set", "string(name: 'ARM64_AGENT_LABEL', defaultValue: ''",
+     "string(name: 'ARM64_AGENT_LABEL', defaultValue: 'arm64'"),
+    ("runs-without-a-label", "          expression { params.ARM64_AGENT_LABEL?.trim() }\n", ""),
+    ("not-in-the-full-matrix", "          environment name: 'CI_NIGHTLY', value: 'true'\n          expression",
+     "          expression"),
+    ("on-the-default-agent", 'agent { label "${params.ARM64_AGENT_LABEL}" }', "agent any"),
+    ("no-build", "sh 'ci/jenkins-arm64-image.sh'", "echo skipped"),
+])
+def test_the_arm64_check_rejects_a_broken_stage(tmp_path, name, old, new):
+    assert check_arm64_image(_mutate(tmp_path, JENKINSFILE, name, old, new), ARM64_SCRIPT), name
 
 
 @pytest.mark.parametrize("name,old,new", [
