@@ -755,26 +755,64 @@ def _worker_attempt_during_which_the_deadline_passes(sup: LoopSupervisor, _promp
     return _ok("still working\n" + json.dumps({"verdict": "no_verdict"}))
 
 
-def test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does_on_a_fake_clock(tmp_path):
+def test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does_on_a_fake_clock(
+        tmp_path, monkeypatch):
     """`iterations` is 50, a budget the worker attempts below could never exhaust: whichever
     worker attempt is running when the deadline passes is the run's last, and the sole task is
     still incomplete -- so this is the SAME plain out-of-budget `exhausted` hold the
-    iteration-count half of `budget_left()` reaches, with no review phase at all."""
+    iteration-count half of `budget_left()` reaches, with no review phase at all.
+
+    The engine's own entry point (`ralphd.engine.main.amain`, whose return value is the
+    process exit code) drives the run in-process, so the exit code is the one a real engine
+    process would exit with. Only the supervisor it builds is swapped for one with the
+    scripted hats above and no real backoff or sleep."""
     from types import SimpleNamespace
 
+    from ralphd.engine import config as config_mod
+    from ralphd.engine import main as main_mod
+    from ralphd.engine import skills as skills_mod
+    from tests.conftest import (DEFAULT_SUPERVISOR_CFG, _no_backoff,
+                                _patch_sleep_for_this_test)
     from tests.flowlib import assert_steps_include, flow_steps
+
+    cfg_dir, run_dir, ws = tmp_path / "cfg", tmp_path / "run", tmp_path / "ws"
+    for d in (cfg_dir, run_dir, ws):
+        d.mkdir()
+    (cfg_dir / "prd.md").write_text("# PRD\n\nDo the thing.\n")
+    (cfg_dir / "job.yaml").write_text(json.dumps({
+        "run_id": "flow-budget-deadline", "on_complete": "exit", "iterations": 50,
+        "max_approaches": 1, "vigilant": False, "infra_outage_budget_s": 1000.0,
+        **DEFAULT_SUPERVISOR_CFG}))
+    for mod in (config_mod, main_mod, skills_mod):
+        monkeypatch.setattr(mod, "CONFIG_DIR", cfg_dir)
+    monkeypatch.setenv("RALPHD_RUN_DIR", str(run_dir))
+    monkeypatch.setenv("RALPHD_WORKSPACE_DIR", str(ws))
+    monkeypatch.setenv("RALPHD_PORT", "0")
+    # No sibling reap against the host docker daemon from an in-process engine.
+    for var in ("RALPHD_HOST_WORKSPACE", "RALPHD_HOST_WORKSPACES", "RALPHD_HOST_RUN_DIR"):
+        monkeypatch.delenv(var, raising=False)
 
     handlers = {
         "planning": [_plan],
         "worker": [_worker_attempt_during_which_the_deadline_passes],
     }
-    sup = make_supervisor(
-        tmp_path / "run", run_id="flow-budget-deadline", status={"state": "starting"},
-        prd="# PRD\n\nDo the thing.\n", max_approaches=1, vigilant=False, on_complete="exit",
-        iterations=50, infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-        infra_outage_budget_s=1000.0, runner_factory=lambda s: _ScriptedAgent(s, handlers))
-    state = asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
-    assert state == "exhausted"
+    built: list[LoopSupervisor] = []
+
+    class _FakeClockSupervisor(LoopSupervisor):
+        def __init__(self, cfg, run, workspace):
+            super().__init__(cfg, run, workspace)
+            attach_runner(self, _ScriptedAgent(self, handlers))
+            self._wait_out_backoff = _no_backoff    # type: ignore[method-assign]
+            built.append(self)
+
+    monkeypatch.setattr(main_mod, "LoopSupervisor", _FakeClockSupervisor)
+    _patch_sleep_for_this_test()
+
+    assert asyncio.run(asyncio.wait_for(main_mod.amain(), 30.0)) == 1, (
+        "flow budget/deadline/grace (deadline): the engine must exit "
+        "non-zero once the wall-clock deadline ends the cycle")
+    assert len(built) == 1
+    sup = built[0]
 
     steps = flow_steps(SimpleNamespace(run_dir=sup.run.root))
     assert_steps_include(
