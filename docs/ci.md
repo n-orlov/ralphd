@@ -42,6 +42,7 @@ the pipeline itself holds. Each stage that needs a node asks for one.
 | Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
 | Gate | One `parallel` map of self-contained stages, below. A failed shard or lane marks the build red; the others still finish. |
 | Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set, below. |
+| Risky paths | The last stage: reports whether the full matrix is required for this branch's diff against main, [below](#the-risky-path-rule). |
 
 The controller is `post { always }`: a node of its own that checks out, unstashes every
 shard's and lane's results, prints `N/M shards passed`, combines coverage, builds the
@@ -368,6 +369,35 @@ So a red lane is one of three things, and the build tells which:
 - an abort (a person pressing abort, or the stage timeout itself firing when
   no inner bound did): Jenkins shows the stage as aborted, with no evidence
   file. An aborted lane is not a verdict on the commit.
+
+## The risky-path rule
+
+The gate proves the shards, the lint lane and the browser gate. A change to some paths is not proven
+by that alone: installing and packaging, the container image and privilege separation, the
+distributed transport, and the CI and harness files themselves are exercised in full only by the
+full matrix (`EXTENDED`: the six install variants, the full e2e and browser tiers, the arm64 image).
+[`ci/risky-paths`](../ci/risky-paths) lists those paths as globs, one per line, grouped under a
+comment for each of the four kinds (`*` stays inside one path segment, `**` crosses segments, a
+trailing `/` names a directory, `#` starts a comment). It is a data file: a path that moves or a new
+risky file is a one-line edit of that table, and `ci/**`, `scripts/**`, `Jenkinsfile` and
+`src/ralphd/testing/**` keep a change of the CI or the harness inside it.
+
+The Jenkinsfile's last stage, **Risky paths** (`ci/jenkins-risky.sh`), fetches main, then runs
+[`ci/risky_paths.py`](../ci/risky_paths.py) over the diff from the merge base of `origin/main` and
+`HEAD`. It prints one `risky: <path> matches <glob>` line per risky path and then
+`full matrix required` or `full matrix not required`. The answer is a report: it never marks the
+build red, and a stage that cannot compute it (no main to fetch) makes the build unstable. A
+maintainer reads the line before merging and starts an `EXTENDED=true` build when it says required.
+The same script runs on a workstation, over the working branch against `origin/main` (else `main`)
+with staged, unstaged and untracked files included:
+
+    ci/risky_paths.py                      # this branch against main
+    ci/risky_paths.py --base <ref>         # against another ref
+    ci/risky_paths.py --paths-file <file>  # a list of paths, one per line ("-" is stdin)
+
+`tests/component/docs/test_risky_paths.py` holds the table's four kinds, the matching over planted
+diffs that match and that do not, the script against a planted git history, and the Jenkinsfile's
+last stage.
 
 ## Guards
 

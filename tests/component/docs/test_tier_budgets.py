@@ -1204,8 +1204,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m fast --collect-only` -> 10106/620, `-m smoke` -> 8200/489.
     # Task 016 retry: +5 gate-guard nodes for an image step built on two nodes, measured
     # `-m fast --collect-only` -> 10111/620, `-m smoke` -> 8205/489.
-    "fast": {"tests": 10111, "modules": 620},
-    "smoke": {"tests": 8205, "modules": 489},
+    # Task 017: the risky-path and verify-task modules (tests/component/docs/test_risky_paths.py,
+    # test_verify_task.py) and two area-table guard nodes, measured `-m fast --collect-only`
+    # -> 10189/622, `-m smoke` -> 8283/491.
+    "fast": {"tests": 10189, "modules": 622},
+    "smoke": {"tests": 8283, "modules": 491},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1298,7 +1301,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 016: +36 nodes / +1 module (test_wheelhouse.py), measured `-m component --collect-only`
     # -> 8594/536.
     # Task 016 retry: +5 gate-guard nodes, measured `-m component --collect-only` -> 8599/536.
-    "component": {"tests": 8599, "modules": 536},
+    # Task 017: +78 nodes / +2 modules (test_risky_paths.py, test_verify_task.py, plus the area-table
+    # guard's two nodes), measured `-m component --collect-only` -> 8677/538.
+    "component": {"tests": 8677, "modules": 538},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

@@ -62,3 +62,46 @@ def test_the_longest_matching_key_wins():
 
 def test_the_table_is_read_from_the_data_directory():
     assert (REPO / tier_layers.DATA_DIR / tier_layers.AREA_TABLE_FILE).is_file()
+
+
+# --- every package path is named on purpose (ci/verify-task reaches areas through this table) ---
+
+DEFAULT_KEY = "src/ralphd/"
+
+
+def unnamed_package_paths(src_root: Path, table: dict[str, str]) -> list[str]:
+    """The top-level paths of the package (a module or a subpackage) that no explicit key names.
+    The default key `src/ralphd/` only makes a new path resolve to `engine`, so it does not count:
+    a path placed by default is a path nobody placed."""
+    explicit = {k: v for k, v in table.items() if k != DEFAULT_KEY}
+    rel_root = Path("src") / "ralphd"
+    missing = []
+    for child in sorted(src_root.iterdir()):
+        if child.name == "__pycache__" or (child.is_file() and child.suffix not in SOURCE_SUFFIXES):
+            continue
+        probe = (rel_root / child.name).as_posix() + ("/x" if child.is_dir() else "")
+        if area_for_path(probe, explicit) is None:
+            missing.append((rel_root / child.name).as_posix() + ("/" if child.is_dir() else ""))
+    return missing
+
+
+def test_every_top_level_package_path_is_named_by_an_explicit_key():
+    assert unnamed_package_paths(SRC, load_area_table(REPO)) == []
+
+
+def test_a_planted_package_path_missing_from_the_table_fails(tmp_path):
+    src = tmp_path / "src" / "ralphd"
+    (src / "engine").mkdir(parents=True)
+    (src / "engine" / "loop.py").write_text("")
+    (src / "__init__.py").write_text("")
+    table = {DEFAULT_KEY: "engine", "src/ralphd/engine/": "engine",
+             "src/ralphd/__init__.py": "install"}
+    assert unnamed_package_paths(src, table) == []
+    (src / "newpkg").mkdir()
+    (src / "newpkg" / "__init__.py").write_text("")
+    assert unnamed_package_paths(src, table) == ["src/ralphd/newpkg/"]
+    (src / "newmod.py").write_text("")
+    assert unnamed_package_paths(src, table) == ["src/ralphd/newmod.py", "src/ralphd/newpkg/"]
+    table["src/ralphd/newpkg/"] = "engine"
+    table["src/ralphd/newmod.py"] = "engine"
+    assert unnamed_package_paths(src, table) == []

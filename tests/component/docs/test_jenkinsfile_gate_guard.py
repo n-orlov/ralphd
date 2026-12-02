@@ -82,7 +82,7 @@ def check_shards_are_generated_from_the_plan(jenkinsfile: Path) -> list[str]:
     if "branches[planShards[i].id] = shardBranch(planShards[i])" not in gate:
         problems.append("the Gate stage does not make one branch per plan shard")
     literal = set(re.findall(r"\bstage\(\s*['\"]([^'\"]+)['\"]", code))
-    extra = literal - {"Prepare", "Gate", "Arm64 image"}
+    extra = literal - {"Prepare", "Gate", "Arm64 image", "Risky paths"}
     if extra:
         problems.append(f"stages written by hand, not generated from the plan: {sorted(extra)}")
     for name in re.findall(r"branches\[\s*['\"]([^'\"]+)['\"]", code):

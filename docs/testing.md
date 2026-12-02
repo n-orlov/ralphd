@@ -25,6 +25,9 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
     # a single module or node id, while working on it -- seconds
     .venv/bin/python -m pytest -q tests/component/docs/test_tier_budgets.py
 
+    # verify one task: `unit` plus the component shards of the areas the diff touches
+    ci/verify-task
+
     # the subset a docs-only commit can break: the script discovers every
     # test module that reads docs/, README or SPEC.md, then selects the
     # smoke tier
@@ -246,6 +249,35 @@ the same offence still fails. A move to `tests/e2e/` deletes the entries in the 
 move never adds one. Draining the lists, onto a fake clock and out of nested collection, is later
 work. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned.
+
+## Verifying a task: `ci/verify-task`
+
+A task is verified on `unit` plus the component shards of the areas its diff touches, never on a
+whole tier (a whole tier is the gate's job in CI):
+
+    ci/verify-task                    # this branch against main: committed, staged and untracked files
+    ci/verify-task --list             # print the selection and stop
+    ci/verify-task --base <ref>       # against another base
+    ci/verify-task --paths-file <f>   # changed paths from a file, one per line ("-" is stdin)
+
+The recipe maps each changed path to an area and runs the unit modules and the touched areas'
+component modules in one `pytest -n 8 --dist loadfile` session with the gate's flags
+(`--max-worker-restart=2 --timeout=120`). A `src/ralphd/` path reaches its area through the
+[area table](#the-area-table). A `tests/component/<area>/` path is that area. The files outside the
+package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `README.md`, `examples/`,
+`ci/`, `Jenkinsfile` and `scripts/` to `docs` (the guards over them live there), `container/` to
+`container`, and `pyproject.toml`, `tests_package_pin.py` and `skills/` to `install`. A change to the
+test support outside `tests/unit/`, `tests/component/<area>/` and `tests/e2e/` touches every area. A
+diff that touches no area runs `unit` alone, and the e2e layer is never part of the recipe.
+
+The component modules come from the shard plan (`ci/shard-plan.json`), grouped by the shard each one
+sits in, so a red `component-07` here is the CI stage of that name. A module on disk that the plan
+does not hold yet is listed as `unplanned` and still runs. The recipe is read-only about the plan.
+`tests/component/docs/test_verify_task.py` holds it over planted diffs, and
+`tests/component/docs/test_area_table.py` fails on a `src/ralphd/` package path that no explicit table
+key names (the default key `src/ralphd/` only makes a new path resolve, so a new package must be placed
+on purpose). A change that [`ci/risky-paths`](ci.md#the-risky-path-rule) lists also needs the full
+matrix, which no local recipe runs.
 
 ## A failing test fails once
 

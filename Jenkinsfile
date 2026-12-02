@@ -13,7 +13,8 @@
 // node block); a test failure is never retried. Shards that need a docker host take
 // the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main)
 // adds E2E full (-m "e2e and not browser", the six install variants among it),
-// Browser full (-m browser) and the arm64 image. The controller (post { always })
+// Browser full (-m browser) and the arm64 image. The last stage, Risky paths, reports whether
+// the diff against main needs that matrix (ci/risky-paths). The controller (post { always })
 // unstashes every shard's results, merges the JUnit XML, combines the per-shard
 // coverage files and prints "N/M shards passed". Reports are Jenkins HTML reports on
 // the build page ("Allure", "CI summary"), built in post { always } so a red build
@@ -388,6 +389,20 @@ pipeline {
         timeout(time: 30, unit: 'MINUTES') {
           catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
             sh 'ci/jenkins-arm64-image.sh'
+          }
+        }
+      }
+    }
+
+    // The gate's last stage: does this branch's diff against main touch a path of ci/risky-paths?
+    // It reports `full matrix required` or `full matrix not required` (ci/risky_paths.py) and never
+    // fails the build for the answer; a stage that cannot compute it makes the build unstable.
+    stage('Risky paths') {
+      agent { label agentLabel() }
+      steps {
+        timeout(time: 10, unit: 'MINUTES') {
+          catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+            sh 'ci/jenkins-risky.sh "$PY_IMAGE"'
           }
         }
       }

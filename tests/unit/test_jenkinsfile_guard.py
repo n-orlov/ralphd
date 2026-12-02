@@ -37,7 +37,7 @@ PY_IMAGE = (
     "3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6"
 )
 
-STAGES = ["Prepare", "Gate", "Arm64 image"]
+STAGES = ["Prepare", "Gate", "Arm64 image", "Risky paths"]
 
 # The fixed gate and full-matrix lanes, as the Jenkinsfile's GATE_LANES and FULL_LANES list them:
 # name -> the map literal, verbatim.
