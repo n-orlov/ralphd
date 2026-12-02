@@ -270,9 +270,12 @@ package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `R
 test support outside `tests/unit/`, `tests/component/<area>/` and `tests/e2e/` touches every area. A
 diff that touches no area runs `unit` alone, and the e2e layer is never part of the recipe.
 
-The component modules come from the shard plan (`ci/shard-plan.json`), grouped by the shard each one
-sits in, so a red `component-07` here is the CI stage of that name. A module on disk that the plan
-does not hold yet is listed as `unplanned` and still runs. The recipe is read-only about the plan.
+The modules come from the checkout on disk, never from the plan's lists: the unit modules are the test
+modules under `tests/unit/`, and the component modules are those under the touched areas'
+`tests/component/<area>/` directories. The shard plan (`ci/shard-plan.json`) only groups them by the
+shard each one sits in, so a red `component-07` here is the CI stage of that name. A module on disk
+that the plan does not hold yet (new or moved) is listed as `unplanned` and still runs, and a plan
+module no longer on disk (moved or removed) is dropped. The recipe is read-only about the plan.
 `tests/component/docs/test_verify_task.py` holds it over planted diffs, and
 `tests/component/docs/test_area_table.py` fails on a `src/ralphd/` package path that no explicit table
 key names (the default key `src/ralphd/` only makes a new path resolve, so a new package must be placed

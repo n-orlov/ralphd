@@ -1,7 +1,8 @@
 """The task-verify recipe (PRD E.7, docs/testing.md "Verifying a task"): ci/verify-task runs `unit`
 plus the component shards of the areas a diff touches, through the area table. Proven over planted
 diffs (path lists and a planted git history) against the real shard plan, and against a small
-planted plan for the grouping and the `unplanned` rule. Nothing here starts a pytest."""
+planted plan and planted checkouts for the grouping, the `unplanned` rule and the on-disk rule (a new
+unit module runs, a moved plan module is dropped). Nothing here starts a pytest."""
 
 from __future__ import annotations
 
@@ -78,7 +79,7 @@ def test_test_support_outside_the_layer_directories_touches_every_area(path):
 def test_a_diff_in_one_area_runs_unit_and_that_areas_component_modules_only():
     chosen = vt.select(PLAN, ["src/ralphd/engine/pricing.py"], TABLE)
     assert chosen["areas"] == ["spend"]
-    unit = {m for s in PLAN["selections"]["unit"]["shards"] for m in s["modules"]}
+    unit = {m for m in tier_layers.list_test_modules(REPO) if tier_layers.layer_of(m) == "unit"}
     assert set(chosen["unit"]) == unit and unit
     modules = _chosen_component(chosen)
     assert modules == _component_modules("spend") and modules
@@ -120,22 +121,65 @@ def test_no_e2e_module_is_ever_selected():
     assert not any(m.startswith("tests/e2e/") for m in modules)
 
 
+def _plant(root: Path, *modules: str) -> None:
+    for module in modules:
+        path = root / module
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+
+
+PLANTED_PLAN = {"selections": {
+    "unit": {"shards": [{"id": "unit-01", "modules": ["tests/unit/test_a.py"]}]},
+    "component": {"shards": [
+        {"id": "component-01", "modules": ["tests/component/cli/test_a.py",
+                                           "tests/component/hub/test_b.py"]},
+        {"id": "component-02", "modules": ["tests/component/cli/test_c.py",
+                                           "tests/component/spend/test_old.py"]}]}}}
+
+
 def test_a_module_on_disk_the_plan_lacks_runs_as_unplanned(tmp_path):
-    plan = {"selections": {
-        "unit": {"shards": [{"id": "unit-01", "modules": ["tests/unit/test_a.py"]}]},
-        "component": {"shards": [
-            {"id": "component-01", "modules": ["tests/component/cli/test_a.py",
-                                               "tests/component/hub/test_b.py"]},
-            {"id": "component-02", "modules": ["tests/component/cli/test_c.py"]}]}}}
-    cli = tmp_path / "tests" / "component" / "cli"
-    cli.mkdir(parents=True)
-    for name in ("test_a.py", "test_c.py", "test_new.py", "helper.py"):
-        (cli / name).write_text("")
-    chosen = vt.select(plan, ["src/ralphd/cli/main.py"], TABLE, tmp_path)
+    _plant(tmp_path, "tests/unit/test_a.py", "tests/component/cli/test_a.py",
+           "tests/component/cli/test_c.py", "tests/component/cli/test_new.py",
+           "tests/component/cli/helper.py")
+    chosen = vt.select(PLANTED_PLAN, ["src/ralphd/cli/main.py"], TABLE, tmp_path)
     assert chosen["unit"] == ["tests/unit/test_a.py"]
     assert chosen["component"] == {"component-01": ["tests/component/cli/test_a.py"],
                                    "component-02": ["tests/component/cli/test_c.py"],
                                    "unplanned": ["tests/component/cli/test_new.py"]}
+
+
+def test_a_new_unit_module_the_plan_lacks_runs_beside_a_new_component_module(tmp_path):
+    _plant(tmp_path, "tests/unit/test_a.py", "tests/unit/test_new_leaf.py",
+           "tests/unit/sub/test_nested_leaf.py", "tests/unit/conftest.py",
+           "tests/component/spend/test_old.py", "tests/component/spend/test_new_leaf.py")
+    chosen = vt.select(PLANTED_PLAN, ["tests/unit/test_new_leaf.py",
+                                      "tests/component/spend/test_new_leaf.py"], TABLE, tmp_path)
+    assert chosen["unit"] == ["tests/unit/sub/test_nested_leaf.py", "tests/unit/test_a.py",
+                              "tests/unit/test_new_leaf.py"]
+    assert chosen["component"] == {"component-02": ["tests/component/spend/test_old.py"],
+                                   "unplanned": ["tests/component/spend/test_new_leaf.py"]}
+    args = vt.pytest_args(chosen, 8)
+    assert "tests/unit/test_new_leaf.py" in args and "tests/component/spend/test_new_leaf.py" in args
+
+
+def test_a_plan_module_moved_or_removed_on_disk_is_never_handed_to_pytest(tmp_path):
+    _plant(tmp_path, "tests/component/spend/sub/test_old.py", "tests/component/cli/test_a.py")
+    paths = ["tests/component/spend/test_old.py", "tests/component/spend/sub/test_old.py",
+             "src/ralphd/cli/main.py", "tests/unit/test_a.py"]
+    chosen = vt.select(PLANTED_PLAN, paths, TABLE, tmp_path)
+    assert chosen["unit"] == []
+    assert chosen["component"] == {"component-01": ["tests/component/cli/test_a.py"],
+                                   "unplanned": ["tests/component/spend/sub/test_old.py"]}
+    modules = [a for a in vt.pytest_args(chosen, 8) if a.startswith("tests/")]
+    assert modules and all((tmp_path / m).is_file() for m in modules)
+
+
+def test_the_real_selection_names_only_modules_on_disk_and_every_unit_module():
+    chosen = vt.select(PLAN, ["tests/conftest.py"], TABLE)
+    modules = [a for a in vt.pytest_args(chosen, 8) if a.startswith("tests/")]
+    assert modules and all((REPO / m).is_file() for m in modules)
+    assert set(chosen["unit"]) == {
+        m for m in tier_layers.list_test_modules(REPO) if tier_layers.layer_of(m) == "unit"}
 
 
 def test_the_pytest_command_is_the_gates_parallel_recipe_within_the_worker_cap():
@@ -168,6 +212,8 @@ def test_list_prints_the_selection_for_a_planted_branch_diff(tmp_path):
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
     (repo / "README.md").write_text("x\n")
+    _plant(repo, "tests/unit/test_a.py", "tests/component/hub/test_b.py",
+           "tests/component/cli/test_a.py")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
     _git(repo, "switch", "-q", "-c", "work")
@@ -179,8 +225,9 @@ def test_list_prints_the_selection_for_a_planted_branch_diff(tmp_path):
     assert done.returncode == 0, done.stderr
     lines = done.stdout.splitlines()
     assert lines[0] == "areas touched: hub"
-    assert lines[1].startswith("unit: ") and lines[1] != "unit: 0 modules"
+    assert lines[1] == "unit: 1 modules"
     assert all("(hub)" in line for line in lines[2:]) and len(lines) > 2
+    assert lines[2:] == ["unplanned (hub): 1 modules"]
 
 
 def test_list_over_a_paths_file_runs_nothing_and_a_bad_worker_count_is_refused(tmp_path):

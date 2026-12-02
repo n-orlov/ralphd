@@ -13,8 +13,10 @@ OTHER_PATHS for the files outside the package (docs, CI, the container, packagin
 test support outside tests/unit, tests/component/<area>/ and tests/e2e/ touches every area. The
 component shards are the ones of ci/shard-plan.json: the selection holds the touched areas' modules,
 grouped by the plan shard each sits in, so a red `component-07` here is the CI stage of that name.
-A module on disk that the plan does not hold yet (new work) is added under `unplanned`.
-The e2e layer is the gate's, never this recipe's. Stdlib only.
+The modules run are the ones on disk in the checkout, never the plan's list: a module on disk that
+the plan does not hold yet (new or moved work) is added under `unplanned`, and a plan module no
+longer on disk (moved or removed) is dropped. The unit modules are every test module under
+tests/unit/ on disk. The e2e layer is the gate's, never this recipe's. Stdlib only.
 """
 from __future__ import annotations
 
@@ -75,30 +77,42 @@ def areas_touched(paths: Iterable[str], table: Mapping[str, str]) -> list[str]:
     return [a for a in tier_layers.AREAS if a in hit]
 
 
-def disk_modules(root: Path, area: str) -> list[str]:
-    base = root / "tests" / "component" / area
+def _modules_under(root: Path, *parts: str) -> list[str]:
+    base = root.joinpath("tests", *parts)
+    if not base.is_dir():
+        return []
     return sorted(p.relative_to(root).as_posix() for p in base.rglob("*.py")
-                  if tier_layers.is_test_module(p.name)) if base.is_dir() else []
+                  if tier_layers.is_test_module(p.name) and "__pycache__" not in p.parts)
+
+
+def disk_modules(root: Path, area: str) -> list[str]:
+    """The test modules of tests/component/<area>/ on disk."""
+    return _modules_under(root, "component", area)
+
+
+def unit_modules(root: Path) -> list[str]:
+    """The test modules of tests/unit/ on disk."""
+    return _modules_under(root, "unit")
 
 
 def select(plan: Mapping, paths: Iterable[str], table: Mapping[str, str],
            root: Path = REPO_ROOT) -> dict:
-    """What the recipe runs for a diff: the touched areas, the unit modules, and the component
-    modules of those areas grouped by plan shard id (`unplanned` for a module the plan lacks)."""
+    """What the recipe runs for a diff: the touched areas, the unit modules on disk, and the
+    component modules on disk of those areas, grouped by plan shard id (`unplanned` for a module
+    the plan lacks). A plan module that is not on disk is never selected."""
     areas = areas_touched(paths, table)
-    unit = [m for shard in plan["selections"]["unit"]["shards"] for m in shard["modules"]]
+    on_disk = {m for area in areas for m in disk_modules(root, area)}
     component: dict[str, list[str]] = {}
     planned: set[str] = set()
     for shard in plan["selections"]["component"]["shards"]:
         for module in shard["modules"]:
             planned.add(module)
-            if tier_layers.area_of(module) in areas:
+            if module in on_disk:
                 component.setdefault(shard["id"], []).append(module)
-    for area in areas:
-        for module in disk_modules(root, area):
-            if module not in planned:
-                component.setdefault("unplanned", []).append(module)
-    return {"areas": areas, "unit": unit, "component": component}
+    unplanned = sorted(on_disk - planned)
+    if unplanned:
+        component["unplanned"] = unplanned
+    return {"areas": areas, "unit": unit_modules(root), "component": component}
 
 
 def selection_lines(chosen: Mapping) -> list[str]:
@@ -148,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         return 0
     cmd = [sys.executable, "-m", "pytest", *pytest_args(chosen, args.workers), *extra]
-    os.chdir(REPO_ROOT)
+    os.chdir(args.root)
     os.execv(cmd[0], cmd)
 
 
