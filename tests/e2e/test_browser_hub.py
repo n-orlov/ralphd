@@ -70,7 +70,7 @@ def _skip_reason():
     return None
 
 
-pytestmark = [pytest.mark.browser, pytest.mark.skipif(_skip_reason() is not None, reason=_skip_reason() or "")]
+pytestmark = [pytest.mark.browser, pytest.mark.ambient, pytest.mark.skipif(_skip_reason() is not None, reason=_skip_reason() or "")]
 
 
 class Pw:

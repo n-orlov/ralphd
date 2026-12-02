@@ -321,3 +321,29 @@ def layout_problems(root: Path) -> list[str]:
         for used in sorted(_layer_marker_uses(path.read_text(encoding="utf-8", errors="replace")) - {layer}):
             problems.append(f"{rel}: applies the {used} marker but lives under the {layer} layer")
     return problems
+
+
+# --- the ambient marker's guard --------------------------------------------
+
+AMBIENT_MARKER = "ambient"
+
+
+def ambient_marker_problems(root: Path) -> list[str]:
+    """One line per use of the `ambient` marker (`pytest.mark.ambient`, however
+    it is applied) in a test module outside tests/e2e/. The marker opts a test out of
+    the hermetic environment fixture and only an e2e test may do that."""
+    problems = []
+    for rel in list_test_modules(root):
+        if layer_of(rel) == "e2e":
+            continue
+        try:
+            tree = ast.parse((Path(root) / rel).read_text(encoding="utf-8"), filename=rel)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Attribute) and node.attr == AMBIENT_MARKER
+                    and isinstance(node.value, ast.Attribute) and node.value.attr == "mark"):
+                problems.append(
+                    f"{rel}:{node.lineno}: the `{AMBIENT_MARKER}` marker is for tests under "
+                    f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
+    return problems

@@ -9,7 +9,7 @@ import pytest
 
 from ralphd.testing.l2 import RouteFault
 
-pytestmark = pytest.mark.docker
+pytestmark = [pytest.mark.docker, pytest.mark.ambient]
 
 
 @pytest.mark.parametrize("workers", [("worker-1", "worker-2"), ("worker-1", "worker-1")],

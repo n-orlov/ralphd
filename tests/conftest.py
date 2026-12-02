@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -344,30 +345,6 @@ def pytest_configure(config):
     problem = _startup_error(_INTERPRETER_DIR, os.environ)
     if problem:
         raise pytest.UsageError(problem)
-    # Task 003 (#83 family): the one opt-out from the autouse in-process HOME
-    # isolation fixture below (`_isolate_ambient_home_in_process`) -- reuses
-    # the exact `AMBIENT_HOME` spelling as a marker name so there is still
-    # only one greppable token for "inherit the real ambient $HOME", not a
-    # second one under a different name.
-    config.addinivalue_line(
-        "markers",
-        "AMBIENT_HOME: opt this test out of the autouse in-process HOME "
-        "isolation fixture, so it (and anything it calls in-process, e.g. "
-        "amain()) sees the real ambient $HOME -- the same opt-in spelling "
-        "as the AMBIENT_HOME sentinel used for spawned-child stub_env",
-    )
-    # Task 040 (steer 002, #83-shaped): the one opt-in from the autouse
-    # RALPHD_NOTIFIER_URL scrub below (`_scrub_notifier_env_in_process`) --
-    # a test that genuinely wants to see the ambient notifier URL in its
-    # own os.environ (in-process JobConfig.load() call) marks itself with
-    # this and nothing else, so there stays exactly one greppable spelling
-    # for the opt-in.
-    config.addinivalue_line(
-        "markers",
-        "NOTIFIER_ENV: opt this test out of the autouse RALPHD_NOTIFIER_URL "
-        "scrub, so its own os.environ (and anything it calls in-process, "
-        "e.g. JobConfig.load()) sees the ambient notifier URL",
-    )
     # Task 048 (B.5 follow-on): moves an individual node (never a whole
     # module -- `real_backoff` already marks those three modules, and this
     # is deliberately narrower) out of `fast`/`smoke` into the nightly lane,
@@ -822,56 +799,6 @@ def _resolved_home_env(default_home: Path, stub_env: dict | None) -> dict:
     return stub_env
 
 
-# --- default HOME isolation for the pytest PROCESS itself (task 003) ------
-# `_resolved_home_env()` above only isolates a *spawned* child's HOME. It
-# does nothing for code that runs in-process during a test -- most notably
-# `engine/main.py`'s `amain()`, which several unit tests
-# (tests/test_engine_budget_seed.py, tests/test_status_max_approaches.py)
-# call directly, with no subprocess involved at all. `amain()` calls
-# `place_skills(CONFIG_DIR, home=ambient_home())`, and `ambient_home()`
-# reads `os.environ["HOME"]` -- the pytest PROCESS's own $HOME -- whenever
-# a test doesn't monkeypatch it away first. Before this fixture, a test with
-# no `monkeypatch.setenv("HOME", ...)` of its own ran `amain()` against
-# whatever real $HOME the operator running pytest actually has, and
-# `place_skills`'s clear-then-fill wiped that real `~/.pi/agent/skills/` --
-# the same #83 loss task 001/002 closed for spawned children, left open here
-# for in-process calls. Task 002's attribution named the culprits: all four
-# `tests/test_engine_budget_seed.py` nodes and
-# `tests/test_status_max_approaches.py::test_the_first_status_write_already_carries_the_denominator`.
-#
-# The fix is the same shape as `_resolved_home_env` above, applied to the
-# pytest process's own environment instead of a child's: isolate `HOME` to a
-# throwaway directory by default, for every test in this suite (autouse),
-# with exactly one opt-out -- reusing the `AMBIENT_HOME` name, this time as
-# a marker (registered in `pytest_configure` above) rather than a sentinel
-# value, so there is still only one greppable spelling of "inherit the real
-# ambient $HOME" and not a second one under a different name. A test that
-# overrides `HOME` itself afterwards (`monkeypatch.setenv("HOME", ...)`, as
-# tests/test_skills_placement_ambient_home_loss.py and
-# tests/test_skills_placement_requires_home.py already do) is unaffected
-# either way: its own later call still wins, because this fixture only ever
-# runs before the test body does.
-#
-# task 018: the same fixture also pins PYTHONUSERBASE, to the exact
-# `_USER_BASE` value `with_ralphd_importable()` above already derived from
-# the real ambient HOME at import time -- one derivation, not a second one
-# computed here that could drift from it. Without this, an in-process test
-# that overrides HOME (this fixture, autouse) on a `pip install --user -e .`
-# layout un-installs the world for anything imported AFTER the override took
-# effect, the same #67 shape `with_ralphd_importable()` fixes for a spawned
-# child, just in-process instead. Skipped together with the HOME override,
-# under the same `AMBIENT_HOME` opt-out, for the same reason: a test that
-# asked to see the real ambient HOME gets the real ambient PYTHONUSERBASE
-# (i.e. none pinned here) too, not a second, different opt-out spelling.
-@pytest.fixture(autouse=True)
-def _isolate_ambient_home_in_process(request, monkeypatch, tmp_path_factory):
-    if request.node.get_closest_marker("AMBIENT_HOME"):
-        return
-    isolated = tmp_path_factory.mktemp("ambient-home-in-process")
-    monkeypatch.setenv("HOME", str(isolated))
-    monkeypatch.setenv("PYTHONUSERBASE", _USER_BASE)
-
-
 # --- keep the operator's real notifier URL out of the suite (steer 002, ---
 # --- task 040) ---------------------------------------------------------
 # This container exports `RALPHD_NOTIFIER_URL` (the operator's own
@@ -892,9 +819,8 @@ def _isolate_ambient_home_in_process(request, monkeypatch, tmp_path_factory):
 # `_without_notifier_env()` drops it from a spawned child's env dict
 # unless the caller's own `stub_env` names it explicitly (stub_env is
 # always merged in AFTER this, so an explicit stub_env entry still wins);
-# the autouse fixture below drops it from the pytest PROCESS's own
-# `os.environ`, with the `NOTIFIER_ENV` marker (registered in
-# `pytest_configure` above) as the one opt-in spelling.
+# the hermetic fixture below drops it, with every other `RALPHD_*` name,
+# from the pytest PROCESS's own `os.environ`.
 NOTIFIER_ENV_VAR = "RALPHD_NOTIFIER_URL"
 
 
@@ -908,53 +834,6 @@ def _without_notifier_env(env: dict) -> dict:
     never has to know about that case itself.
     """
     return {k: v for k, v in env.items() if k != NOTIFIER_ENV_VAR}
-
-
-@pytest.fixture(autouse=True)
-def _scrub_notifier_env_in_process(request, monkeypatch, tmp_path_factory):
-    if request.node.get_closest_marker("NOTIFIER_ENV"):
-        return
-    monkeypatch.delenv(NOTIFIER_ENV_VAR, raising=False)
-    # Task 002 (v0.20.2 requirement B.4): the env var is not the whole leak.
-    # `JobConfig.load()` (engine/config.py) falls back to reading
-    # `CONFIG_DIR / "job.yaml"` straight off disk whenever it is called
-    # with no explicit path -- and THIS container's own ambient
-    # `/config/job.yaml` (the job.yaml the engine running this very suite
-    # was started with) genuinely carries the operator's real notifier
-    # URL. Scrubbing the env var alone still left that ambient job-config
-    # FILE read as a second leak path for any in-process, no-argument
-    # `JobConfig.load()` call. Pointing `config.CONFIG_DIR` at a fresh,
-    # empty scratch directory for the same tests this fixture already
-    # scrubs the env var for closes it: no `job.yaml` exists there, so
-    # `JobConfig.load()` falls through to `raw = {}` and `notifier_url`
-    # stays `None` unless a test's own env/stub_env sets it explicitly.
-    from ralphd.engine import config as config_mod
-    isolated_config_dir = tmp_path_factory.mktemp("notifier-scrub-config-dir")
-    monkeypatch.setattr(config_mod, "CONFIG_DIR", isolated_config_dir)
-    # GH #209 defect 6: `engine.loop` holds its OWN binding of the same
-    # default (`from .config import CONFIG_DIR`), and the applier for
-    # operator `mode: status` rulings reads it at every worker and review
-    # step boundary now, not once per episode. Inside a self-dev container
-    # that directory is the operator's REAL `:ro` amendments mount, and
-    # fixture plans overwhelmingly use task id `001` -- so a live ruling on
-    # `001` could rewrite an unrelated test's `tasks.json` from a
-    # `_step_worker` drive. Isolated here, in the same fixture and for the
-    # same class of ambient leak as `config.CONFIG_DIR` above. The eleven
-    # modules that patch `loop.CONFIG_DIR` themselves still win: their own
-    # `monkeypatch.setattr` runs after this autouse fixture.
-    #
-    # Disclosed residual: the `NOTIFIER_ENV` opt-out at the top of this
-    # fixture opts a test out of THIS isolation too (and out of the
-    # `config.CONFIG_DIR` patch above, which has had the same property since
-    # v0.20.2 requirement B.4). A test carrying that marker must therefore
-    # not drive a worker or review step in process -- inside a self-dev
-    # container it would read the operator's real `:ro` `/config/amendments`
-    # mount at every step boundary, and a live `mode: status` ruling on task
-    # `001` (the id nearly every fixture plan uses) would rewrite that test's
-    # own `tasks.json`. Today's only holder spawns a subprocess and never
-    # builds a `LoopSupervisor`, so the hole is unreached rather than closed.
-    from ralphd.engine import loop as loop_mod
-    monkeypatch.setattr(loop_mod, "CONFIG_DIR", isolated_config_dir)
 
 
 # --- the container's own root-owned task record (task 013) --------------
@@ -972,7 +851,7 @@ def _scrub_notifier_env_in_process(request, monkeypatch, tmp_path_factory):
 #   PermissionError: [Errno 13] Permission denied:
 #   '/var/lib/ralphd/record/.tasks-last-good.json'
 #
-# Measured inside such a container before this fixture existed: 13 of 22
+# Measured inside such a container before the redirect existed: 13 of 22
 # nodes in tests/test_verify.py, 3 of 15 in
 # tests/test_operator_rule_channel.py, and (through a spawned engine that
 # dies the same way before it binds a port, reported as the usual
@@ -985,21 +864,15 @@ def _scrub_notifier_env_in_process(request, monkeypatch, tmp_path_factory):
 # `scripts/host_like_pytest.sh` deliberately cannot do, since it scrubs every
 # ambient `RALPHD_*` name to reproduce a developer host.
 #
-# So the fixture points the override at a path that does NOT exist, which is
-# exactly what a developer host has: `task_record_dir()` returns None there
-# and the record falls back to `legacy_protected_tasks_dir()` inside the run
-# dir -- privsep.py's own documented degrade ("the test suite's own
-# unprivileged engine"). It is inert wherever the suite is already green:
-# it fires only when the default directory both exists AND is unusable at
-# this uid, which is never true on a developer host or a CI runner (nothing
-# created it there) and never true when the invocation named its own
-# override (the operator's or the docker tier's explicit choice, left
-# alone). `monkeypatch.setenv` reaches spawned children too -- `_child_base_
-# env()` below copies `os.environ` -- so the live-engine harness inherits it
-# without a second mechanism. It holds its own `MonkeyPatch` instance rather
-# than the shared `monkeypatch` fixture, so a test body's own
-# `monkeypatch.undo()` cannot hand the ambient directory back mid-test (see
-# the fixture's own comment).
+# The hermetic fixture below points the override at a path that does NOT
+# exist, which is exactly what a developer host has: `task_record_dir()`
+# returns None there and the record falls back to `legacy_protected_tasks_dir()`
+# inside the run dir -- privsep.py's own documented degrade ("the test suite's
+# own unprivileged engine"). `monkeypatch.setenv` reaches spawned children too
+# -- `_child_base_env()` below copies `os.environ` -- so the live-engine harness
+# inherits it without a second mechanism. `ambient_task_record_dir_unusable`
+# stays as the pure predicate for the leaking-container shape, pinned by
+# tests/unit/test_ambient_task_record_dir.py.
 #
 # The key store (`petitions.key_store_dir()`, `/var/lib/ralphd/run-secrets`,
 # root-owned 0700 in the same container) needs no counterpart: it resolves
@@ -1026,32 +899,91 @@ def ambient_task_record_dir_unusable(default: Path) -> bool:
     return not os.access(default, os.R_OK | os.W_OK | os.X_OK)
 
 
+# --- the hermetic environment (PRD C): ONE autouse fixture owns it ---------
+# Every test gets its own `$HOME`, no `RALPHD_*` variable (the notifier URL
+# included) and no registry, config or task-record directory but its own, all
+# under one per-test directory below pytest's base temp. It replaces three
+# fixtures that each did a part of this and are gone: the in-process HOME
+# isolation (#83 and #67), the notifier scrub (steer 002, with its
+# `config.CONFIG_DIR` and `loop.CONFIG_DIR` redirects) and the root-owned
+# task-record redirect (task 013). Why each part is needed:
+#
+# * `$HOME`: `engine/main.py`'s `amain()` calls `place_skills(..., home=ambient_home())`
+#   and its clear-then-fill wiped a human's real `~/.pi/agent/skills/` when a
+#   test ran it with no HOME override (#83). `PYTHONUSERBASE` is pinned to the
+#   value derived from the real HOME at import (`_USER_BASE`), so a
+#   `pip install --user -e .` layout keeps importing ralphd (#67).
+# * `RALPHD_*`: the container the suite runs in exports its own run, config and
+#   workspace directories and the operator's notifier URL. `JobConfig.load()`
+#   reads that URL out of `os.environ`, and the last-approach stagnation pause
+#   escalates through it, so a test engine used to POST to the operator's real
+#   endpoint. `CONFIG_DIR` (engine config and loop) is also redirected, because
+#   a no-argument `JobConfig.load()` read the container's own `/config/job.yaml`
+#   and the worker-step amendment applier read its `:ro` `/config/amendments`.
+# * the record directory: a job container has `/var/lib/ralphd/record` mounted
+#   root-owned 0700, which `privsep.task_record_dir()` finds through a 0755
+#   parent and then dies on at the agent uid. The override names a path that
+#   does not exist, which is what a developer host has, so the record falls
+#   back to `legacy_protected_tasks_dir()` inside the run dir.
+#
+# The registry is `~/.ralphd` (`cli.main.registry()`), so it lands in the temp
+# home with no variable of its own: a test that names a different HOME for a
+# spawned child gets that child's own registry, as it always did.
+#
+# The one opt-out is the `ambient` marker, and only an e2e test may carry it:
+# below tests/e2e/ the marker is ignored here and the guard in
+# tests/component/docs/test_hermetic_environment.py fails the module naming it.
+# An e2e test that reads the lane's own variables (`RALPHD_RUN_ID`,
+# `RALPHD_HOST_WORKSPACE`, the L2 placement) or the real HOME says so with it.
+#
+# The fixture holds its own `MonkeyPatch` instance, not the shared `monkeypatch`
+# fixture: a test body that calls `monkeypatch.undo()` mid-test
+# (tests/component/judges/test_confirmed_petition_survives_archive_and_episode.py
+# does) would otherwise hand the ambient values back in the middle of the test.
+# A test that sets one of these names itself afterwards still wins, because the
+# fixture only ever runs before the body does.
+# What the process had before any fixture touched it, for the nodes that prove
+# the fixture hides it. Taken at import, so it is the environment pytest started with.
+AMBIENT_ENVIRON = dict(os.environ)
+
+
+@dataclass(frozen=True)
+class HermeticEnv:
+    """The per-test locations the hermetic fixture points the suite at."""
+    root: Path
+    home: Path
+    registry: Path
+    config: Path
+    record: Path
+
+
 @pytest.fixture(autouse=True)
-def _isolate_ambient_task_record_dir(tmp_path_factory):
-    from ralphd.engine import privsep
-    if os.environ.get(privsep.TASK_RECORD_DIR_ENV) \
-            or not ambient_task_record_dir_unusable(
-                privsep.DEFAULT_TASK_RECORD_DIR):
-        yield
+def hermetic_environment(request, tmp_path_factory):
+    if (request.node.get_closest_marker("ambient") is not None
+            and _tier_layers.layer_of(request.node.nodeid) == "e2e"):
+        yield None
         return
-    # Deliberately NOT created: "there is no mount" is the state being
-    # reproduced. Under the session's own basetemp so that a stray mkdir by
-    # anything downstream lands somewhere writable and disposable rather
-    # than failing on a root-owned parent.
-    absent = tmp_path_factory.getbasetemp() / "no-ambient-task-record-dir"
-    # Its OWN MonkeyPatch instance, not the shared `monkeypatch` fixture the
-    # two fixtures above use: a test body that calls `monkeypatch.undo()`
-    # mid-test (tests/test_confirmed_petition_survives_archive_and_episode.py
-    # does, to mint a key in one episode and read it back in the next) undoes
-    # every action on the shared instance, including a fixture's -- which
-    # would hand the ambient root-owned directory straight back in the middle
-    # of the test that did it. Measured: that module's whitespace-edged-key
-    # node was the one red in the guard subset when this fixture shared the
-    # instance.
+    from ralphd.engine import config as config_mod
+    from ralphd.engine import loop as loop_mod
+    from ralphd.engine import privsep
+
+    root = tmp_path_factory.mktemp("hermetic")
+    env = HermeticEnv(root=root, home=root / "home", registry=root / "home" / ".ralphd",
+                      config=root / "config", record=root / "record-not-mounted")
+    env.home.mkdir()
+    env.config.mkdir()
+    # Deliberately NOT created: "there is no mount" is the state being reproduced.
     mp = pytest.MonkeyPatch()
-    mp.setenv(privsep.TASK_RECORD_DIR_ENV, str(absent))
     try:
-        yield
+        for name in [n for n in os.environ if n.startswith("RALPHD_")]:
+            mp.delenv(name)
+        mp.setenv("HOME", str(env.home))
+        mp.setenv("PYTHONUSERBASE", _USER_BASE)
+        mp.setenv("RALPHD_CONFIG_DIR", str(env.config))
+        mp.setenv(privsep.TASK_RECORD_DIR_ENV, str(env.record))
+        mp.setattr(config_mod, "CONFIG_DIR", env.config)
+        mp.setattr(loop_mod, "CONFIG_DIR", env.config)
+        yield env
     finally:
         mp.undo()
 

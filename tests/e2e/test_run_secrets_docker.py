@@ -50,6 +50,10 @@ from ralphd.engine.state import RunDir
 _privsep_root_skip = pytest.mark.skipif(
     os.geteuid() == 0, reason="models a file root can read and this uid cannot")
 
+# The nodes below label their sibling containers with the lane's own `RALPHD_RUN_ID` and
+# read `RALPHD_HOST_WORKSPACE`, so they run in the ambient environment.
+pytestmark = pytest.mark.ambient
+
 DOCKER = shutil.which("docker")
 
 HOST_WORKSPACE = os.environ.get("RALPHD_HOST_WORKSPACE")

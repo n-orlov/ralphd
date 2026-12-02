@@ -18,15 +18,14 @@ instantiates a higher-scoped fixture before a same-test lower-scoped one,
 autouse or not):
 
 1. `test_a_spawned_engine_that_pauses_never_gets_the_ambient_notifier_url`
-   opts OUT of `tests/conftest.py`'s autouse in-process scrub (the
-   `NOTIFIER_ENV` marker) so its own `os.environ` still carries the
-   ambient export, then spawns a real `LiveRun` (the same subprocess
+   puts the ambient export back into its own `os.environ` after
+   `tests/conftest.py`'s hermetic fixture stripped it, then spawns a real `LiveRun` (the same subprocess
    shape `tests/test_e2e.py` uses) that reaches the last-approach
    stagnation pause -- proving the CHILD-env scrub in
    `LiveRun`/`ralphctl` holds even when the parent process's own env is
    not clean.
 2. `test_jobconfig_load_in_process_never_sees_the_ambient_notifier_url`
-   does NOT opt out, so the autouse fixture strips the same ambient export
+   leaves it stripped, so the autouse fixture strips the same ambient export
    before this test's body runs, and a direct in-process `JobConfig.load()`
    call proves it: `notifier_url` is `None`.
 """
@@ -74,13 +73,12 @@ def engine_factory(tmp_path):
         e.stop()
 
 
-@pytest.mark.NOTIFIER_ENV
 def test_a_spawned_engine_that_pauses_never_gets_the_ambient_notifier_url(
-        engine_factory):
-    # This test's own os.environ still carries the ambient export (the
-    # NOTIFIER_ENV marker opted it out of the autouse scrub) -- the exact
-    # precondition that used to leak into a spawned child via
-    # `{**os.environ, ...}`.
+        engine_factory, monkeypatch):
+    # The hermetic fixture stripped the module's export before this body, so the test
+    # puts the ambient export back in its own os.environ -- the exact precondition that
+    # used to leak into a spawned child via `{**os.environ, ...}`.
+    monkeypatch.setenv(NOTIFIER_ENV_VAR, AMBIENT_NOTIFIER_URL)
     assert os.environ.get(NOTIFIER_ENV_VAR) == AMBIENT_NOTIFIER_URL
 
     # v0.36 F.3: an unreadable review verdict is an infra fault, not a pause;
@@ -109,7 +107,7 @@ def test_a_spawned_engine_that_pauses_never_gets_the_ambient_notifier_url(
 
 
 def test_jobconfig_load_in_process_never_sees_the_ambient_notifier_url():
-    # No NOTIFIER_ENV marker on this test: the autouse fixture in
+    # This test leaves the strip in place: the autouse fixture in
     # tests/conftest.py already stripped the same ambient export (set up
     # by the module fixture above) from this process's os.environ before
     # this body started running.

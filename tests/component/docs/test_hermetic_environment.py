@@ -1,0 +1,207 @@
+"""The hermetic environment (PRD C): one autouse fixture in tests/conftest.py gives each test its
+own `$HOME`, clears every `RALPHD_*` variable and the notifier URL, and points the registry,
+config and task-record directories into the test's own temp dir. It replaces three fixtures
+that each did a part of that (named in the commit that removed them).
+
+The nodes prove it from the outside: a planted unit test and a planted component test run
+through the real fixture under an outer environment seeded with a `RALPHD_*` variable and the
+notifier URL, a component test plants sentinel files in a fake real `$HOME` and the fixture hides
+them, a write to `~` lands in the temp home, and the one opt-out marker (`ambient`) is honoured
+only at tests/e2e/ and is a guard failure below it, shown by a planted component module.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from tests import tier_layers
+from tests.conftest import AMBIENT_ENVIRON, HermeticEnv
+from tests.hermetic_probe import run_planted
+
+pytest_plugins = ["pytester"]
+
+REPO = Path(__file__).resolve().parents[3]
+PROBE = "RALPHD_PLANTED_PROBE"
+NOTIFIER = "RALPHD_NOTIFIER_URL"
+
+# The assertions both planted layers run. `OUTER_HOME` is the HOME the outer test seeded.
+HERMETIC_BODY = '''
+import os
+from pathlib import Path
+
+import pytest
+
+from ralphd.cli import main as cli_main
+from ralphd.engine import config as config_mod
+from ralphd.engine import loop as loop_mod
+from ralphd.engine import privsep
+
+OUTER_HOME = {outer_home!r}
+SEEN = []
+
+
+def _inside(path, root):
+    return Path(path).resolve().is_relative_to(Path(root).resolve())
+
+
+def test_{layer}_environment_is_hermetic(hermetic_environment, tmp_path_factory):
+    env = hermetic_environment
+    assert env is not None
+    assert _inside(env.root, tmp_path_factory.getbasetemp())
+    assert _inside(os.environ["HOME"], env.root) and os.environ["HOME"] != OUTER_HOME
+    assert Path("~").expanduser() == env.home
+    assert "{probe}" not in os.environ
+    assert "{notifier}" not in os.environ
+    assert not [n for n in os.environ if n.startswith("RALPHD_") and n not in (
+        "RALPHD_CONFIG_DIR", privsep.TASK_RECORD_DIR_ENV)]
+    assert _inside(cli_main.registry(), env.root)
+    assert _inside(config_mod.CONFIG_DIR, env.root) and _inside(loop_mod.CONFIG_DIR, env.root)
+    assert _inside(os.environ["RALPHD_CONFIG_DIR"], env.root)
+    assert _inside(os.environ[privsep.TASK_RECORD_DIR_ENV], env.root)
+    assert privsep.task_record_dir() is None
+    SEEN.append(env.root)
+
+
+def test_{layer}_each_test_gets_its_own_directory(hermetic_environment):
+    assert hermetic_environment.root not in SEEN
+'''
+
+
+def _seed_outer(monkeypatch, tmp_path: Path) -> str:
+    outer_home = tmp_path / "outer-home"
+    outer_home.mkdir()
+    monkeypatch.setenv("HOME", str(outer_home))
+    monkeypatch.setenv(PROBE, "must-not-be-seen")
+    monkeypatch.setenv(NOTIFIER, "http://127.0.0.1:9/notify")
+    return str(outer_home)
+
+
+def test_a_planted_unit_test_and_a_planted_component_test_run_in_a_hermetic_environment(
+        pytester, monkeypatch, tmp_path):
+    outer_home = _seed_outer(monkeypatch, tmp_path)
+    assert os.environ[PROBE] and os.environ[NOTIFIER]  # the outer environment really is seeded
+    for layer, where in (("unit", "tests/unit/test_planted_unit.py"),
+                         ("component", "tests/component/engine/test_planted_component.py")):
+        body = HERMETIC_BODY.format(layer=layer, outer_home=outer_home, probe=PROBE,
+                                    notifier=NOTIFIER)
+        result = run_planted(pytester, where, body)
+        result.assert_outcomes(passed=2)
+
+
+def test_a_write_to_tilde_from_a_component_test_lands_in_the_temp_home(hermetic_environment):
+    name = "hermetic-write-probe.txt"
+    Path("~").expanduser().joinpath(name).write_text("written through ~", encoding="utf-8")
+    assert (hermetic_environment.home / name).read_text(encoding="utf-8") == "written through ~"
+    real_home = Path(AMBIENT_ENVIRON["HOME"])
+    assert not (real_home / name).exists()
+    assert real_home.resolve() not in (hermetic_environment.home.resolve(),
+                                       *hermetic_environment.home.resolve().parents)
+
+
+SENTINEL_BODY = '''
+from pathlib import Path
+
+from ralphd.cli import main as cli_main
+
+FAKE_REAL_HOME = Path({fake_home!r})
+
+
+def test_component_the_fake_real_home_is_hidden(hermetic_environment):
+    assert Path.home() != FAKE_REAL_HOME
+    assert not (Path.home() / ".pi").exists()
+    assert not (Path("~/.pi/agent/skills").expanduser() / "sentinel-skill").exists()
+    assert not (cli_main.registry() / "runs" / "sentinel-run").exists()
+    assert not (cli_main.registry() / "config.yaml").exists()
+    # a write through the hidden home never reaches the fake real one
+    (Path.home() / ".pi").mkdir()
+    (Path.home() / ".pi" / "planted.txt").write_text("x")
+    assert not (FAKE_REAL_HOME / ".pi" / "planted.txt").exists()
+'''
+
+
+def test_sentinel_files_in_a_fake_real_home_are_hidden_from_a_component_test(
+        pytester, monkeypatch, tmp_path):
+    fake_home = tmp_path / "fake-real-home"
+    sentinels = {
+        ".pi/agent/skills/sentinel-skill/SKILL.md": "sentinel skill",
+        ".ralphd/runs/sentinel-run/status.json": "{}",
+        ".ralphd/config.yaml": "image: sentinel\n",
+    }
+    for rel, text in sentinels.items():
+        path = fake_home / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    result = run_planted(pytester, "tests/component/cli/test_planted_sentinels.py",
+                         SENTINEL_BODY.format(fake_home=str(fake_home)))
+    result.assert_outcomes(passed=1)
+    for rel, text in sentinels.items():  # the fixture hid them and left them alone
+        assert (fake_home / rel).read_text(encoding="utf-8") == text
+    assert not (fake_home / ".pi" / "planted.txt").exists()
+
+
+AMBIENT_BODY = '''
+import os
+
+import pytest
+
+pytestmark = pytest.mark.ambient
+
+
+def test_{layer}_ambient_marked_test():
+    assert (os.environ["HOME"] == {outer_home!r}) is {ambient}
+    assert (os.environ.get("{probe}") == "must-not-be-seen") is {ambient}
+    assert (os.environ.get("PYTHONUSERBASE") == {userbase!r}) is {ambient}
+'''
+
+
+@pytest.mark.parametrize("layer, where, sees_ambient", [
+    ("e2e", "tests/e2e/test_planted_ambient_e2e.py", True),
+    ("component", "tests/component/engine/test_planted_ambient_component.py", False),
+])
+def test_the_ambient_marker_is_honoured_at_e2e_and_ignored_below_it(
+        pytester, monkeypatch, tmp_path, layer, where, sees_ambient):
+    outer_home = _seed_outer(monkeypatch, tmp_path)
+    monkeypatch.setenv("PYTHONUSERBASE", "/ambient/userbase-sentinel")
+    body = AMBIENT_BODY.format(layer=layer, outer_home=outer_home, probe=PROBE,
+                               userbase="/ambient/userbase-sentinel", ambient=sees_ambient)
+    run_planted(pytester, where, body).assert_outcomes(passed=1)
+
+
+def test_the_ambient_marker_below_e2e_is_a_guard_failure_naming_the_module(tmp_path):
+    planted = {
+        "tests/component/engine/test_planted_marked.py": (
+            "import pytest\n\n\n@pytest.mark.ambient\ndef test_x():\n    pass\n"),
+        "tests/unit/test_planted_marked_unit.py": (
+            "import pytest\n\npytestmark = [pytest.mark.ambient]\n\n\ndef test_y():\n    pass\n"),
+        "tests/e2e/test_planted_marked_e2e.py": (
+            "import pytest\n\npytestmark = pytest.mark.ambient\n\n\ndef test_z():\n    pass\n"),
+    }
+    for rel, source in planted.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    problems = tier_layers.ambient_marker_problems(tmp_path)
+    assert len(problems) == 2, problems
+    assert any(p.startswith("tests/component/engine/test_planted_marked.py:4:") for p in problems)
+    assert any(p.startswith("tests/unit/test_planted_marked_unit.py:3:") for p in problems)
+    assert not any("test_planted_marked_e2e" in p for p in problems)
+
+
+def test_no_test_module_below_e2e_carries_the_ambient_marker():
+    assert tier_layers.ambient_marker_problems(REPO) == []
+
+
+def test_the_fixture_is_the_one_root_fixture_and_the_replaced_ones_are_gone():
+    import ast
+
+    tree = ast.parse((REPO / "tests" / "conftest.py").read_text(encoding="utf-8"))
+    defined = {n.name for n in ast.walk(tree)
+               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert "hermetic_environment" in defined
+    assert not defined & {"_isolate_ambient_home_in_process", "_scrub_notifier_env_in_process",
+                          "_isolate_ambient_task_record_dir"}
+    assert isinstance(HermeticEnv, type)

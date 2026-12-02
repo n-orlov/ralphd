@@ -23,6 +23,7 @@ from ralphd.testing.l2.images import build_wheel
 
 pytestmark = [
     pytest.mark.docker,
+    pytest.mark.ambient,
     pytest.mark.skipif(
         os.environ.get("RALPHD_SKIP_DOCKER_PROBE") is not None
         or shutil.which("docker") is None

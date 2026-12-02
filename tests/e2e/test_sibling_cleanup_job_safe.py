@@ -62,7 +62,7 @@ def _local_image() -> str | None:
     return None
 
 
-pytestmark = [pytest.mark.docker,
+pytestmark = [pytest.mark.docker, pytest.mark.ambient,
               pytest.mark.skipif(not _docker_available(),
                                  reason="docker socket not available")]
 

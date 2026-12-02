@@ -130,7 +130,7 @@ def _docker_available() -> bool:
                           capture_output=True, timeout=10).returncode == 0
 
 
-pytestmark = [pytest.mark.docker,
+pytestmark = [pytest.mark.docker, pytest.mark.ambient,
               pytest.mark.skipif(not _docker_available(),
                                   reason="docker socket not available")]
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-pytestmark = [pytest.mark.docker, pytest.mark.gate]
+pytestmark = [pytest.mark.docker, pytest.mark.ambient, pytest.mark.gate]
 
 HANG_DEADLINE = 20.0     # the hang only needs a deadline, and it costs the whole of it
 

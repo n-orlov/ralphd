@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-pytestmark = [pytest.mark.docker, pytest.mark.gate]
+pytestmark = [pytest.mark.docker, pytest.mark.ambient, pytest.mark.gate]
 
 MODELS = "/home/l2/.pi/agent/models.json"
 

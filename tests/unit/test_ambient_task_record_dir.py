@@ -9,7 +9,7 @@ there by the engine running that job for its own authoritative record.
 this suite aimed at it and died with `PermissionError` on
 `.tasks-last-good.json` at the agent uid, taking with it both the in-process
 supervisor fixtures and (before it could bind a port) every spawned live
-engine. `tests/conftest.py::_isolate_ambient_task_record_dir` neutralises
+engine. `tests/conftest.py::hermetic_environment` neutralises
 that by pointing `$RALPHD_TASK_RECORD_DIR` at a path that does not exist --
 the state a developer host is in, where the degrade to the run-dir location
 (`privsep.legacy_protected_tasks_dir`) is what privsep.py itself documents

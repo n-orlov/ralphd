@@ -1,20 +1,20 @@
-"""Task 005 (v0.12 PRD, #83 class): task 003's autouse fixture
-(`tests/conftest.py::_isolate_ambient_home_in_process`) isolates every
-test's own in-process `$HOME` by default, with exactly one greppable
-opt-in (the `AMBIENT_HOME` pytest marker, registered in
-`pytest_configure`). Nothing at the level of source alone guards THAT
+"""Task 005 (v0.12 PRD, #83 class): the suite's one autouse environment fixture
+(`tests/conftest.py::hermetic_environment`, which replaced task 003's in-process
+HOME fixture) isolates every test's own in-process `$HOME` by default, with
+exactly one greppable opt-in (the `ambient` pytest marker, honoured at tests/e2e/
+only and registered in pyproject.toml). Nothing at the level of source alone guards THAT
 DOOR against itself: nothing stops a future edit from quietly removing
 the unconditional `monkeypatch.setenv("HOME", ...)` call (so the fixture
 still runs on every test, matches every test node, but no longer isolates
 anything), or from weakening the "exactly one opt-in" invariant by adding
 a SECOND marker spelling that also short-circuits isolation (e.g. a new
-`REAL_HOME` marker check next to the existing `AMBIENT_HOME` one) --
+`REAL_HOME` marker check next to the existing `ambient` one) --
 either change reopens the #83 shape task 003 closed, silently, because
-every existing `@pytest.mark.AMBIENT_HOME` test keeps passing regardless
+every existing `@pytest.mark.ambient` test keeps passing regardless
 and the fixture is still present and still autouse.
 
 This module is that static guard. It reads the OUTERMOST function
-literally named `_isolate_ambient_home_in_process` (task 003's own
+literally named `hermetic_environment` (task 003's own
 greppable fixture name) out of a module's source via `ast`, and requires:
 
   1. an unconditional `monkeypatch.setenv("HOME", ...)` call reachable
@@ -34,7 +34,7 @@ Four cases below, entirely against synthetic module sources written to a
     `monkeypatch.setenv("HOME", ...)` call removed -- caught, by exact
     file:line;
   * mutation B: a planted fixture with a second marker name
-    (`REAL_HOME`) checked alongside `AMBIENT_HOME` -- caught, by exact
+    (`REAL_HOME`) checked alongside `ambient` -- caught, by exact
     file:line naming the second spelling;
   * mutation C: a planted fixture shaped exactly like the real one
     (single marker check, unconditional `monkeypatch.setenv("HOME", ...)`
@@ -42,7 +42,7 @@ Four cases below, entirely against synthetic module sources written to a
     on the fixture's mere presence;
   * the real check: the SAME scanner run against the actual `tests/`
     directory, requiring the fixture to actually be found there (so a
-    silent rename of `_isolate_ambient_home_in_process` cannot blind this
+    silent rename of `hermetic_environment` cannot blind this
     guard) and requiring zero violations against it today.
 """
 
@@ -53,7 +53,7 @@ from pathlib import Path
 
 import pytest
 
-# xdist_group (task 003, G.3): an AMBIENT_HOME-family module -- keeps this
+# xdist_group (task 003, G.3): an ambient-HOME-family module -- keeps this
 # module's tests on one worker under a loaded parallel (`-n 8`) run rather
 # than racing another AMBIENT_HOME/nested-pytest module over the real
 # ambient $HOME on a different worker.
@@ -62,7 +62,7 @@ pytestmark = pytest.mark.xdist_group(name="ambient_home")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_ROOT = REPO_ROOT / "tests"
 
-FIXTURE_NAME = "_isolate_ambient_home_in_process"
+FIXTURE_NAME = "hermetic_environment"
 
 
 def _is_setenv_home_call(node: ast.AST) -> bool:
@@ -93,7 +93,7 @@ def _marker_name_checked(node: ast.AST) -> str | None:
 
 def _fixture_defs(root: Path) -> list[tuple[str, ast.FunctionDef]]:
     """Every `(relpath, FunctionDef)` under `root` whose function is
-    literally named `_isolate_ambient_home_in_process`."""
+    literally named `hermetic_environment`."""
     out: list[tuple[str, ast.FunctionDef]] = []
     for path in sorted(root.rglob("*.py")):
         try:
@@ -109,7 +109,7 @@ def _fixture_defs(root: Path) -> list[tuple[str, ast.FunctionDef]]:
 
 def find_in_process_home_isolation_violations(root: Path) -> list[tuple[str, int, str]]:
     """Every violation of the two invariants above, found in every
-    function named `_isolate_ambient_home_in_process` under `root`.
+    function named `hermetic_environment` under `root`.
     Returns `(relpath, 1-based lineno, message)` tuples.
     """
     violations: list[tuple[str, int, str]] = []
@@ -177,8 +177,8 @@ def test_mutation_a_isolation_removed_is_caught(tmp_path):
         "\n"
         "\n"
         "@pytest.fixture(autouse=True)\n"
-        "def _isolate_ambient_home_in_process(request, monkeypatch, tmp_path_factory):\n"
-        "    if request.node.get_closest_marker(\"AMBIENT_HOME\"):\n"
+        "def hermetic_environment(request, monkeypatch, tmp_path_factory):\n"
+        "    if request.node.get_closest_marker(\"ambient\"):\n"
         "        return\n"
         "    # isolation removed: no monkeypatch.setenv(\"HOME\", ...) call left\n"
         "    return\n"
@@ -194,7 +194,7 @@ def test_mutation_a_isolation_removed_is_caught(tmp_path):
 
 def test_mutation_b_second_spelling_is_caught(tmp_path):
     """A planted fixture that checks a SECOND marker name (`REAL_HOME`)
-    alongside the sanctioned `AMBIENT_HOME` one -- a second spelling of
+    alongside the sanctioned `ambient` one -- a second spelling of
     the same opt-in. Must be reported by exact file:line naming the
     second spelling."""
     planted = tmp_path / "conftest_planted_two_spellings.py"
@@ -203,8 +203,8 @@ def test_mutation_b_second_spelling_is_caught(tmp_path):
         "\n"
         "\n"
         "@pytest.fixture(autouse=True)\n"
-        "def _isolate_ambient_home_in_process(request, monkeypatch, tmp_path_factory):\n"
-        "    if request.node.get_closest_marker(\"AMBIENT_HOME\"):\n"
+        "def hermetic_environment(request, monkeypatch, tmp_path_factory):\n"
+        "    if request.node.get_closest_marker(\"ambient\"):\n"
         "        return\n"
         "    if request.node.get_closest_marker(\"REAL_HOME\"):\n"
         "        return\n"
@@ -231,8 +231,8 @@ def test_mutation_c_compliant_fixture_is_not_flagged(tmp_path):
         "\n"
         "\n"
         "@pytest.fixture(autouse=True)\n"
-        "def _isolate_ambient_home_in_process(request, monkeypatch, tmp_path_factory):\n"
-        "    if request.node.get_closest_marker(\"AMBIENT_HOME\"):\n"
+        "def hermetic_environment(request, monkeypatch, tmp_path_factory):\n"
+        "    if request.node.get_closest_marker(\"ambient\"):\n"
         "        return\n"
         "    isolated = tmp_path_factory.mktemp(\"ambient-home-in-process\")\n"
         "    monkeypatch.setenv(\"HOME\", str(isolated))\n"

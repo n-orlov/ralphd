@@ -319,6 +319,41 @@ set is written as `unknown`; `tests/component/docs/test_allure_env_script.py` pi
 exact contents. `runner_image` is the lane's container image, as
 `ci/jenkins-lane.sh` started it.
 
+## The hermetic environment
+
+One autouse fixture in the root `tests/conftest.py`, `hermetic_environment`, gives every test its
+own environment. It replaces three fixtures that each did a part of it (the in-process `$HOME`
+isolation, the notifier scrub and the task-record redirect). Per test it creates one directory
+below pytest's base temp and, for the whole test:
+
+* sets `$HOME` to a fresh directory in it and pins `PYTHONUSERBASE` to the value derived from
+  the real home at import, so a `pip install --user` layout keeps importing ralphd;
+* removes every `RALPHD_*` variable from `os.environ`, the notifier URL included, so a spawned
+  child inherits none of them either;
+* points the three directories at its own tree: the registry is `~/.ralphd` and so lives in the
+  temp home, the config directory is an empty directory (`$RALPHD_CONFIG_DIR`,
+  `engine.config.CONFIG_DIR` and `engine.loop.CONFIG_DIR`, so no `job.yaml` or amendments mount of
+  the container is read), and the task-record directory is a path that does not exist
+  (`$RALPHD_TASK_RECORD_DIR`, see the next section).
+
+The fixture returns a `HermeticEnv` (`root`, `home`, `registry`, `config`, `record`). It holds its
+own `MonkeyPatch`, so a test body's `monkeypatch.undo()` cannot hand the ambient values back, and
+a test that sets one of these names itself afterwards still wins. `tests.conftest.AMBIENT_ENVIRON`
+is the environment pytest started with, for a node that proves the fixture hides it.
+
+A test that needs the ambient environment says so with the one marker, `ambient`, and only an e2e
+test may carry it: an e2e test that reads the lane's own `RALPHD_RUN_ID` or `RALPHD_HOST_WORKSPACE`,
+the L2 placement or the real home. Below `tests/e2e/` the fixture ignores the marker, and the guard in
+`tests/component/docs/test_hermetic_environment.py` (`tier_layers.ambient_marker_problems`) fails
+the run naming the module and line. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
+it asks `LiveRun` to give a spawned child the test process's own `$HOME` instead of a fresh one.
+
+`tests/component/docs/test_hermetic_environment.py` proves all of it from the outside with
+`pytester`: a planted unit test and a planted component test run under an outer environment seeded
+with a `RALPHD_*` variable and the notifier URL, a component test plants sentinel files in a fake
+real home and the fixture hides them, a write to `~` lands in the temp home, and the marker is
+honoured in a planted e2e module and is a guard failure in a planted component one.
+
 ## Running the suite inside a ralphd job container
 
 This repository is developed by ralphd runs of its own, so the suite is often
@@ -333,22 +368,17 @@ suite aims at that directory and dies at the agent uid with `PermissionError:
 spawned live engine dies the same way before it binds a port -- surfacing as
 the misleading `TimeoutError: engine API never came up`.
 
-`tests/conftest.py::_isolate_ambient_task_record_dir` (autouse) closes that
-ambient leak, in the same spirit as the in-process `$HOME` and
-`RALPHD_NOTIFIER_URL` fixtures beside it: when -- and only when -- the default
-record directory both exists and is unusable at this uid, and the invocation
-named no `$RALPHD_TASK_RECORD_DIR` of its own, it points that variable at a
-path that does not exist. That is precisely the state a developer host or a CI
-runner is in, where nothing ever created the directory: `task_record_dir()`
-returns `None` and the record falls back to the run-dir location
-(`privsep.legacy_protected_tasks_dir`), the degrade privsep.py documents for
-"the test suite's own unprivileged engine". The fixture is therefore inert
-wherever the suite is already green, and `monkeypatch.setenv` reaches spawned
-children through `_child_base_env()`, so the live-engine harness needs no
-second mechanism. No hand-exported override is needed to run the suite from
-inside a job container -- which matters for `scripts/host_like_pytest.sh`,
-whose whole job is to scrub every ambient `RALPHD_*` name and which therefore
-cannot carry one.
+The hermetic fixture below ("The hermetic environment") closes that ambient leak: it always
+points `$RALPHD_TASK_RECORD_DIR` at a path inside the test's own directory that does not exist.
+That is precisely the state a developer host or a CI runner is in, where nothing ever created
+the directory: `task_record_dir()` returns `None` and the record falls back to the run-dir
+location (`privsep.legacy_protected_tasks_dir`), the degrade privsep.py documents for "the test
+suite's own unprivileged engine". `monkeypatch.setenv` reaches spawned children through
+`_child_base_env()`, so the live-engine harness needs no second mechanism. No hand-exported
+override is needed to run the suite from inside a job container -- which matters for
+`scripts/host_like_pytest.sh`, whose whole job is to scrub every ambient `RALPHD_*` name and
+which therefore cannot carry one. `ambient_task_record_dir_unusable` stays as the pure predicate
+for the leaking-container shape, pinned in `tests/unit/test_ambient_task_record_dir.py`.
 
 The key store (`petitions.key_store_dir()`, `/var/lib/ralphd/run-secrets`,
 root-owned 0700 in the same container) has no counterpart fixture and needs
