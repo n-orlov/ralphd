@@ -5,7 +5,8 @@
 # take real time is wrapped in scripts/run_bounded.sh with the bound the tier
 # has always had (docs/ci.md). A tier with results always describes its run
 # for Allure (scripts/allure_env.sh) and leaves allure-results-<tier>/ and
-# junit-<tier>.xml in the checkout, whatever the tests did.
+# junit-<tier>.xml in the checkout, whatever the tests did. Every venv is made
+# offline from the wheelhouse (ci/jenkins-venv.sh): no tier installs from an index.
 set -euo pipefail
 
 tier=${1:?"usage: ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full>"}
@@ -28,12 +29,7 @@ report_cpu() {
 
 case "$tier" in
   lint)
-    scripts/run_bounded.sh 300 "lint venv build" -- bash -euo pipefail -c '
-      rm -rf .venv
-      python3 -m venv .venv
-      .venv/bin/python -m pip install --quiet --upgrade pip
-      .venv/bin/python -m pip install --quiet "ruff>=0.4"
-    '
+    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project
     # The CI summary shows ruff's own output (ci/jenkins-report.sh).
     scripts/run_bounded.sh 300 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821 2>&1 | tee ruff-report.txt
     ;;
@@ -59,12 +55,7 @@ case "$tier" in
     else
       workers=(-n 4 --dist loadfile)
     fi
-    scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c '
-      rm -rf .venv
-      python3 -m venv .venv
-      .venv/bin/python -m pip install --quiet --upgrade pip
-      .venv/bin/python -m pip install --quiet -e ".[dev]" "coverage>=7.4" "pytest-cov>=5"
-    '
+    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh
     export PATH="$PWD/.venv/bin:$PATH"
     python -V
     report_cpu
@@ -82,12 +73,7 @@ case "$tier" in
     # lane says so. Any other code, a failure included, fails the lane.
     result_name=browser-gate
     trap describe EXIT
-    scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c '
-      rm -rf .venv
-      python3 -m venv .venv
-      .venv/bin/python -m pip install --quiet --upgrade pip
-      .venv/bin/python -m pip install --quiet -e ".[dev]"
-    '
+    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh
     mkdir -p .playwright
     printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json
     command -v playwright-cli
@@ -109,13 +95,7 @@ case "$tier" in
     result_name=e2e-full
     trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
     : "${RALPHD_RUN_ID:?the e2e lane tags its images with RALPHD_RUN_ID}"
-    scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c '
-      rm -rf .venv
-      python3 -m venv .venv
-      .venv/bin/python -m pip install --quiet --upgrade pip
-      .venv/bin/python -m pip install --quiet -e ".[dev]"
-      .venv/bin/python -V
-    '
+    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh
     report_cpu
     echo "mem: $(free -m | awk '/^Mem/{print $2}') MB"
     docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
@@ -126,12 +106,7 @@ case "$tier" in
     # The full matrix's browser lane: every browser node (`-m browser`).
     result_name=browser-full
     trap describe EXIT
-    scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c '
-      rm -rf .venv
-      python3 -m venv .venv
-      .venv/bin/python -m pip install --quiet --upgrade pip
-      .venv/bin/python -m pip install --quiet -e ".[dev]"
-    '
+    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh
     # Chrome cannot use its sandbox in an unprivileged container.
     mkdir -p .playwright
     printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json

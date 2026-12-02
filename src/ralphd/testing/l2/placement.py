@@ -24,6 +24,9 @@ from urllib.parse import urlsplit
 import yaml
 
 ENV = "RALPHD_L2_PLACEMENT"
+# The registry the images are pushed to and pulled from, when the placement names none (a CI
+# parameter: the Prepare stage pushes and the stages on other agents pull). Unset: no registry.
+REGISTRY_ENV = "RALPHD_L2_REGISTRY"
 ROLES = ("controller", "cli", "git", "worker-1", "worker-2")
 WORKERS = ("worker-1", "worker-2")
 LOCAL_NAMES = ("", "all-local")
@@ -48,10 +51,14 @@ class Placement:
         env = os.environ if env is None else env
         path = path if path is not None else env.get(ENV, "")
         if path in LOCAL_NAMES:
-            return cls.local()
-        with open(path) as fh:
-            doc = yaml.safe_load(fh) or {}
-        return cls.from_doc(doc, source=os.path.basename(path))
+            placement = cls.local()
+        else:
+            with open(path) as fh:
+                doc = yaml.safe_load(fh) or {}
+            placement = cls.from_doc(doc, source=os.path.basename(path))
+        if not placement.registry and env.get(REGISTRY_ENV):
+            placement.registry = env[REGISTRY_ENV].strip() or None
+        return placement
 
     @classmethod
     def from_doc(cls, doc: dict, source: str = "inline") -> Placement:

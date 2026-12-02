@@ -40,6 +40,12 @@ PKG = Path(__file__).resolve().parent
 IMAGES = PKG / "images"
 CONTROL = PKG / "control"
 WHEEL_ENV = "RALPHD_L2_WHEEL"
+# A stage that must not build (a CI shard or lane: the Prepare stage builds every image once)
+# sets this: `ensure_role` then refuses to build and says which tag is missing.
+NO_BUILD_ENV = "RALPHD_L2_NO_BUILD"
+# The CI lanes' own images, built from a directory of the checkout (its Dockerfile pins its
+# base by digest): role -> directory. They are planned and ensured like any other role.
+LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
 
 PY_BASE = "python:3.12-slim"
 ROLES: dict[str, dict] = {
@@ -210,6 +216,26 @@ class ImageSet:
         self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
         return self.planned[role]
 
+    def plan_lane(self, role: str, repo: str | Path) -> Planned:
+        """Plan one CI lane image (a ``LANE_DIRS`` role) from its directory of ``repo``. The
+        directory is the whole build context and its Dockerfile's FROM line the base."""
+        src = Path(repo) / LANE_DIRS[role]
+        dockerfile = src / "Dockerfile"
+        if not dockerfile.is_file():
+            raise ValueError(f"no {dockerfile} to build the {role} image from")
+        base = next((ln.split()[1] for ln in dockerfile.read_text().splitlines()
+                     if ln.upper().startswith("FROM ")), "")
+        if not base:
+            raise ValueError(f"{dockerfile} has no FROM line")
+        work = self._work or Path(tempfile.mkdtemp(prefix="ralphd-l2-ctx-"))
+        ctx = work / "ctx" / role
+        if ctx.exists():
+            shutil.rmtree(ctx)
+        shutil.copytree(src, ctx, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
+        self.records.emit("images.plan", tags={role: self.planned[role].hash})
+        return self.planned[role]
+
     def plan_role(self, role: str) -> Planned:
         """Plan one more role (an install variant) from the wheel and work directory this set
         was planned with."""
@@ -260,6 +286,15 @@ class ImageSet:
             return done("local")
         want = endpoint_platform(d)
         reg = self.placement.registry
+        if os.environ.get(NO_BUILD_ENV):
+            # a stage that must not build may still pull what the Prepare stage pushed
+            have = manifest_platforms(d, ref) if reg else None
+            if have is not None and want in have:
+                d.run("pull", "-q", ref)
+                return done("pulled", platforms=sorted(have))
+            raise RuntimeError(f"image {self.tag(role)} is not on endpoint {d.key} and "
+                               f"{NO_BUILD_ENV} is set: the Prepare stage builds every image "
+                               f"once, a shard or lane never does")
         if not reg:
             d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
                   "-t", ref, str(item.ctx), timeout=3600)

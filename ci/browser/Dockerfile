@@ -1,7 +1,7 @@
 # The browser tier's image (task 011, requirement H, #205 step 3).
 #
 # The Jenkinsfile's Browser lane runs in THIS image, built on the agent by
-# `ci/jenkins-image.sh browser` and tagged by a hash of this directory, and takes
+# `ci/jenkins-images.sh` and tagged by a hash of this directory, and takes
 # `playwright-cli`, Google Chrome and Chrome's system dependencies from it --
 # not from the agent host's ambient provisioning (which drifted once already:
 # the VPS-to-workstation move silently lost python3.12.3, #205's own

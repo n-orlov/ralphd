@@ -10,11 +10,13 @@
 # Runs in a throwaway container of <image> (a python with venv) as the agent's own uid, in the
 # controller's checkout, so the sources the data files name (relative to each shard's checkout,
 # ci/coveragerc) are the build's own. With no data file there is nothing to combine, and the
-# step says so and succeeds. A data file that does not combine fails it.
+# step says so and succeeds. A data file that does not combine fails it. The coverage package
+# comes from the wheelhouse ($WHEELHOUSE, ci/jenkins-wheelhouse.sh locate), never an index.
 set -euo pipefail
 
 image=${1:?"usage: ci/jenkins-coverage.sh <image>"}
 ws=${WORKSPACE:-$PWD}
+: "${WHEELHOUSE:?the wheelhouse the controller installs coverage from}"
 
 shopt -s nullglob
 files=(.lanes/*/src/.coverage.*)
@@ -29,9 +31,10 @@ for f in "${files[@]}"; do
 done
 echo "coverage: combining ${#files[@]} per-shard data files"
 
-docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$ws:/w" -w /w "$image" bash -euo pipefail -c '
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$ws:/w" -v "$WHEELHOUSE:$WHEELHOUSE:ro" \
+  -e WHEELHOUSE -w /w "$image" bash -euo pipefail -c '
   python -m venv /tmp/covenv
-  /tmp/covenv/bin/python -m pip install --quiet "coverage>=7.4"
+  /tmp/covenv/bin/python -m pip install --quiet --no-index --find-links "$WHEELHOUSE" "coverage>=7.4"
   cd coverage
   /tmp/covenv/bin/coverage combine --keep --rcfile=../ci/coveragerc .coverage.*
   cd ..

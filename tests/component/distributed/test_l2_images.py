@@ -201,3 +201,97 @@ def test_the_decoy_provider_of_the_hostile_home_is_declared_by_no_fixture():
             and p not in allowed and p != Path(__file__) and name in p.read_text(errors="ignore")]
     assert hits == [], f"{name!r} is used outside its variant: {hits}"
     assert name in (repo / "tests/e2e/test_l2_install_variants_docker.py").read_text()
+
+
+# --- the CI Prepare stage: every image once, through ImageSet (PRD E.6) --------------------------
+
+ALL_BASES = {**BASES, **{b: "sha256:" + f"{i:x}" * 64 for i, b in enumerate(
+    sorted(set(images_mod.VARIANT_BASES.values()) - set(BASES)), start=1)}}
+
+
+def lane_repo(tmp_path: Path, browser: str = "FROM scratch\n", tier: str = "FROM scratch\n") -> Path:
+    repo = tmp_path / "repo"
+    for name, text in (("browser", browser), ("docker-tier", tier)):
+        (repo / "ci" / name).mkdir(parents=True, exist_ok=True)
+        (repo / "ci" / name / "Dockerfile").write_text(text)
+    return repo
+
+
+def test_a_lane_image_is_tagged_by_the_hash_of_its_directory_and_base(tmp_path):
+    def tags(repo: Path, work: str) -> dict[str, str]:
+        s = ImageSet(Placement.local(), {}, docker=FakeDaemon(bases=BASES).factory)
+        s._work = tmp_path / work
+        for role in images_mod.LANE_DIRS:
+            s.plan_lane(role, repo)
+        return {r: s.tag(r) for r in s.planned}
+    base = tags(lane_repo(tmp_path), "one")
+    assert base == tags(lane_repo(tmp_path), "two")
+    assert set(base) == {"lane-browser", "lane-docker-tier"}
+    changed = tags(lane_repo(tmp_path, browser="FROM scratch\nRUN true\n"), "three")
+    assert changed["lane-browser"] != base["lane-browser"]
+    assert changed["lane-docker-tier"] == base["lane-docker-tier"]
+    rebased = tags(lane_repo(tmp_path, tier="FROM busybox\n"), "four")
+    assert rebased["lane-docker-tier"] != base["lane-docker-tier"]
+
+
+def test_prepare_builds_every_role_and_lane_image_once_and_a_second_run_builds_none(
+        tmp_path, monkeypatch):
+    from ralphd.testing.l2.__main__ import ensure_images
+    daemon = FakeDaemon(bases=ALL_BASES)
+    repo = lane_repo(tmp_path)
+    # the wheel the roles carry comes from RALPHD_L2_WHEEL, so no build backend runs here
+    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
+    refs = ensure_images(Placement.local(), str(repo), work_dir=str(tmp_path / "w"),
+                         docker=daemon.factory)
+    first = len(daemon.commands("build"))
+    again = ensure_images(Placement.local(), str(repo), work_dir=str(tmp_path / "w2"),
+                          docker=daemon.factory)
+    assert set(refs) == set(images_mod.ROLES) | set(images_mod.LANE_DIRS)
+    assert {"worker-pipx", "worker-selfdev", "lane-browser", "lane-docker-tier"} <= set(refs)
+    assert first == len(refs)
+    assert again == refs
+    assert len(daemon.commands("build")) == first      # nothing built the second time
+    assert not daemon.commands("buildx") and not daemon.commands("push")
+
+
+def test_prepare_pushes_only_when_a_registry_is_set(tmp_path, monkeypatch):
+    from ralphd.testing.l2.__main__ import ensure_images
+    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
+    daemon = FakeDaemon(bases=ALL_BASES)
+    ensure_images(registry_placement(), str(lane_repo(tmp_path)), work_dir=str(tmp_path / "w"),
+                  docker=daemon.factory)
+    pushed = daemon.commands("buildx", "build")
+    assert pushed and all("--push" in args for _, args in pushed)
+    assert not daemon.commands("build")
+
+
+def test_a_stage_that_must_not_build_fails_on_a_missing_image_and_names_it(tmp_path, monkeypatch):
+    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
+    daemon = FakeDaemon(bases=BASES)
+    s = plan(tmp_path, "one", daemon=daemon)
+    with pytest.raises(RuntimeError, match=r"image l2/[a-z-]+:[0-9a-f]+ is not on endpoint local"):
+        s.ensure()
+    assert not daemon.commands("build") and not daemon.commands("buildx")
+
+
+def test_a_stage_that_must_not_build_uses_what_the_daemon_has_and_pulls_from_the_registry(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
+    daemon = FakeDaemon(bases=BASES)
+    s = plan(tmp_path, "one", daemon=daemon)
+    daemon.state.setdefault("", {"containers": {}, "networks": {}, "volumes": {},
+                                 "images": set()})["images"].update(s.refs().values())
+    assert {r["path"] for r in s.ensure()} == {"local"}
+    pulled = FakeDaemon(bases=BASES)
+    s = plan(tmp_path, "two", daemon=pulled, placement=registry_placement())
+    for ref in s.refs().values():
+        pulled.registry[ref] = {"linux/amd64"}
+    assert {r["path"] for r in s.ensure()} == {"pulled"}
+    assert not pulled.commands("build") and not pulled.commands("buildx", "build")
+
+
+def test_the_registry_parameter_reaches_a_session_through_the_environment(monkeypatch):
+    env = {"RALPHD_L2_REGISTRY": "registry.invalid:5000"}
+    assert Placement.load(env=env).registry == "registry.invalid:5000"
+    assert Placement.load(env={"RALPHD_L2_REGISTRY": ""}).registry is None
+    assert Placement.load(env={}).registry is None

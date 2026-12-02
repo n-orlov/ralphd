@@ -1199,8 +1199,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # script's tests (test_merge_junit.py) join, the plan's new functions get nodes in
     # test_shard_plan.py, and the Jenkinsfile guard's parametrised nodes change shape, measured
     # `-m fast --collect-only` -> 10069/619, `-m smoke` -> 8164/488.
-    "fast": {"tests": 10069, "modules": 619},
-    "smoke": {"tests": 8164, "modules": 488},
+    # Task 016: the wheelhouse module (tests/component/docs/test_wheelhouse.py), the ImageSet
+    # prepare and no-build nodes, and the Jenkinsfile guards' image and wheelhouse nodes, measured
+    # `-m fast --collect-only` -> 10106/620, `-m smoke` -> 8200/489.
+    "fast": {"tests": 10106, "modules": 620},
+    "smoke": {"tests": 8200, "modules": 489},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1226,7 +1229,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 1503/82.
     # Task 020: the Jenkinsfile guard's nodes for the shard-stage shape, measured `-m unit
     # --collect-only` -> 1510/82.
-    "unit": {"tests": 1510, "modules": 82},
+    # Task 016: the Jenkinsfile guard's image-step nodes, measured `-m unit --collect-only` -> 1511/82.
+    "unit": {"tests": 1511, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1289,7 +1293,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 020: +62 tests / +2 modules (tests/component/docs/test_jenkinsfile_gate_guard.py,
     # test_merge_junit.py) and the plan's new functions' nodes in test_shard_plan.py, measured
     # `-m component --collect-only` -> 8558/535.
-    "component": {"tests": 8558, "modules": 535},
+    # Task 016: +36 nodes / +1 module (test_wheelhouse.py), measured `-m component --collect-only`
+    # -> 8594/536.
+    "component": {"tests": 8594, "modules": 536},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

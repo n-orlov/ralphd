@@ -21,6 +21,12 @@
 #   * The container is labelled ralphd.ci=$BUILD_TAG; the Jenkinsfile removes
 #     whatever is left with that label when the build ends, aborts included.
 #
+# Nothing here builds an image or reaches an index. The image is the tag Prepare built through
+# ImageSet (ci/jenkins-images.sh); a tag this daemon lacks is pulled from $IMAGE_REGISTRY when one
+# is set, and fails the lane otherwise. The lane's venv is made offline from $WHEELHOUSE
+# (ci/jenkins-venv.sh), which is mounted read-only at its own path. RALPHD_L2_NO_BUILD makes the
+# tests' own ImageSet refuse a build too (RALPHD_L2_REGISTRY: the registry to pull from).
+#
 # Extra options before `--` go to `docker run` as they are (CPU, memory and
 # pid limits, the docker socket).
 set -euo pipefail
@@ -43,6 +49,19 @@ mkdir -p "$root/evidence"
 git clone --quiet --local --no-hardlinks --no-checkout "$ws" "$root/src"
 git -C "$root/src" checkout --quiet --detach "$commit"
 
+if [[ "$image" == ralphd-l2-* || "$image" == */l2/* ]] && ! docker image inspect "$image" >/dev/null 2>&1; then
+  if [ -n "${IMAGE_REGISTRY:-}" ]; then
+    docker pull -q "$image" >/dev/null
+  else
+    echo "ci/jenkins-lane.sh: image $image is not on this agent and no IMAGE_REGISTRY is set: Prepare builds it once on its own agent, a lane never does" >&2
+    exit 3
+  fi
+fi
+wheelhouse_opts=()
+if [ -n "${WHEELHOUSE:-}" ]; then
+  wheelhouse_opts=(-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE)
+fi
+
 tag=$(printf '%s' "${BUILD_TAG:-local}" | tr -c 'A-Za-z0-9_.-' '-')
 name="ralphd-ci-$tag-$lane"
 docker_gid=""
@@ -63,6 +82,7 @@ docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   -e ALLURE_RUNNER_IMAGE="$image" \
   -e GIT_COMMIT="$commit" -e BRANCH_NAME -e JOB_NAME -e BUILD_NUMBER -e BUILD_URL \
   -e RALPHD_RUN_ID -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT \
-  "${opts[@]}" \
+  -e RALPHD_L2_NO_BUILD=1 -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" \
+  "${wheelhouse_opts[@]}" "${opts[@]}" \
   "$image" bash "$root/src/ci/jenkins-lane-entry.sh" "$@" &
 wait $!

@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parent.parent.parent
 JENKINSFILE = REPO / "Jenkinsfile"
 TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
 LANE_SCRIPT = REPO / "ci" / "jenkins-lane.sh"
-IMAGE_SCRIPT = REPO / "ci" / "jenkins-image.sh"
+IMAGE_SCRIPT = REPO / "ci" / "jenkins-images.sh"
 README = REPO / "README.md"
 
 PY_IMAGE = (
@@ -58,13 +58,11 @@ LANES = {"Lint": ("lint", 15), "Browser gate": ("browser-gate", 30),
 # tier -> the commands its case arm must run, verbatim
 TIER_COMMANDS = {
     "lint": [
-        'scripts/run_bounded.sh 300 "lint venv build" -- bash -euo pipefail -c',
-        '.venv/bin/python -m pip install --quiet "ruff>=0.4"',
+        'scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project',
         'scripts/run_bounded.sh 300 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821',
     ],
     "shard": [
-        'scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c',
-        '"coverage>=7.4" "pytest-cov>=5"',
+        'scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh',
         'export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon',
         'scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -m "$marker" "${workers[@]}" '
         '--max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" '
@@ -73,20 +71,20 @@ TIER_COMMANDS = {
         'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
     ],
     "browser-gate": [
-        'scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c',
+        'scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh',
         """printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json""",
         'scripts/run_bounded.sh 1200 "browser gate" -- .venv/bin/python -m pytest -q -m "e2e and browser and gate" '
         "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-gate --junitxml=junit-browser-gate.xml",
         'if [ "$status" -eq 5 ]; then',
     ],
     "e2e-full": [
-        'scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c',
+        'scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh',
         'scripts/run_bounded.sh 6000 "e2e full" -- .venv/bin/python -m pytest -q -m "e2e and not browser" '
         "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-e2e-full --junitxml=junit-e2e-full.xml",
         'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
     ],
     "browser-full": [
-        'scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c',
+        'scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh',
         """printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json""",
         "playwright-cli --version",
         "google-chrome --version",
@@ -196,10 +194,12 @@ def check_stages(jenkinsfile: Path) -> list[str]:
             problems.append(f"the Gate stage does not add the {lane}")
     prepare = _stage(jf, "Prepare")
     for want in ("sh 'ci/jenkins-reap.sh'", "sh 'git clean -ffdxq'",
-                 "ci/jenkins-image.sh browser", "ci/jenkins-image.sh docker-tier",
+                 "ci/jenkins-wheelhouse.sh build", "prepareImages()",
                  "ci/jenkins-plan.sh"):
         if want not in prepare:
             problems.append(f"the Prepare stage lacks {want!r}")
+    if not 0 <= prepare.find("prepareImages()") < prepare.find("dockerAgentLabel()"):
+        problems.append("the Prepare stage does not build its images on its own agent first")
     if prepare.find("ci/jenkins-reap.sh") > prepare.find("git clean"):
         problems.append("the workspace is cleaned before it is handed back to the agent")
     for bad in FORBIDDEN_IN_PIPELINE:
@@ -235,7 +235,7 @@ def check_lanes(jenkinsfile: Path) -> list[str]:
         problems.append("laneCommand does not run ci/jenkins-lane.sh <id> <minutes> <image> <opts> "
                         "-- ci/jenkins-tier.sh <id>")
     images = _method(jf, "imageExpr")
-    for want in ("'\"$PY_IMAGE\"'", "ci/jenkins-image.sh"):
+    for want in ("'\"$PY_IMAGE\"'", "'\"$BROWSER_IMAGE\"'", "'\"$DOCKER_TIER_IMAGE\"'"):
         if want not in images:
             problems.append(f"imageExpr lacks {want!r}")
     return problems
@@ -392,15 +392,21 @@ def check_readme_badges(readme: Path, jenkinsfile: Path) -> list[str]:
 
 
 def check_images(image_script: Path) -> list[str]:
+    """The Prepare stage's image step builds through ImageSet (content-hashed tags, tested in
+    tests/component/distributed/test_l2_images.py) and pushes only to a parameter's registry."""
     script = image_script.read_text()
+    code = "\n".join(l for l in script.splitlines() if not l.strip().startswith("#"))
     problems = []
-    if 'git ls-files -s -- "$dir" | sha256sum' not in script:
-        problems.append("the lane image tag is not a hash of ci/<name>/")
-    if 'tag="ralphd-$name-ci:$hash"' not in script:
-        problems.append("the lane image is not tagged ralphd-<name>-ci:<hash>")
+    if "ralphd.testing.l2 images" not in code:
+        problems.append("ci/jenkins-images.sh does not build through ImageSet "
+                        "(python -m ralphd.testing.l2 images)")
+    if re.search(r"docker\s+(buildx\s+|image\s+)?build\b", code):
+        problems.append("ci/jenkins-images.sh runs docker build itself")
     for bad in ("docker push", "docker login", "ghcr.io"):
-        if bad in script:
-            problems.append(f"ci/jenkins-image.sh mentions {bad!r}")
+        if bad in code:
+            problems.append(f"ci/jenkins-images.sh mentions {bad!r}")
+    if 'RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}"' not in code:
+        problems.append("the registry is not the IMAGE_REGISTRY parameter's")
     return problems
 
 
@@ -524,11 +530,11 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
 @pytest.mark.parametrize("name,old,new", [
     ("lanes-in-series", "          parallel branches\n", "          echo 'no parallel'\n"),
     ("gate-renamed", "stage('Gate')", "stage('Tiers')"),
-    ("no-reap", "        sh 'ci/jenkins-reap.sh'\n        sh 'git clean -ffdxq'\n        script {\n          env.BROWSER_IMAGE",
-     "        sh 'git clean -ffdxq'\n        script {\n          env.BROWSER_IMAGE"),
-    ("no-browser-image", "ci/jenkins-image.sh browser", "ci/build-browser.sh"),
+    ("no-reap", "        sh 'ci/jenkins-reap.sh'\n        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse",
+     "        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse"),
+    ("no-images", "prepareImages()\n          if (dockerAgentLabel()", "echo 'no images'\n          if (dockerAgentLabel()"),
     ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"", "cat ci/shard-plan.json"),
-    ("ghcr-pull", "env.BROWSER_IMAGE = sh(", "sh 'docker pull ghcr.io/n-orlov/x'\n          env.BROWSER_IMAGE = sh("),
+    ("ghcr-pull", "prepareImages()\n          if (dockerAgentLabel()", "sh 'docker pull ghcr.io/n-orlov/x'\n          if (dockerAgentLabel()"),
     ("unpinned-python", PY_IMAGE, "python:3.12"),
     ("pipeline-agent", "pipeline {\n  agent none\n", "pipeline {\n  agent { label 'x' }\n"),
     ("full-lanes-dropped", "FULL_LANES.size()", "0"),
@@ -700,9 +706,10 @@ def test_the_readme_check_rejects_a_broken_badge_block(tmp_path, name, old, new)
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("fixed-tag", 'tag="ralphd-$name-ci:$hash"', 'tag="ralphd-$name-ci:latest"'),
-    ("pushed", 'echo "$tag"\n', 'docker push "$tag"\necho "$tag"\n'),
-    ("unhashed", 'git ls-files -s -- "$dir" | sha256sum', "date | sha256sum"),
+    ("not-imageset", "ralphd.testing.l2 images", "ralphd.testing.l2 reap"),
+    ("builds-itself", '"$image" bash -euo pipefail -c', 'true; docker build -t x ci/browser; "$image" bash -euo pipefail -c'),
+    ("pushed", 'wh=$(ci/jenkins-wheelhouse.sh locate)', 'wh=$(ci/jenkins-wheelhouse.sh locate); docker push x'),
+    ("registry-fixed", 'RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}"', 'RALPHD_L2_REGISTRY="registry.example"'),
 ])
-def test_the_image_check_rejects_a_registry_or_unhashed_image(tmp_path, name, old, new):
+def test_the_image_check_rejects_a_registry_or_hand_built_image(tmp_path, name, old, new):
     assert check_images(_mutate(tmp_path, IMAGE_SCRIPT, name, old, new)), name

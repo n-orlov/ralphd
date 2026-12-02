@@ -5,7 +5,7 @@
 #
 # It carries what the retired GitHub runner image gave the tier: Ubuntu 24.04
 # (python3 3.12.3, venv, git) and the docker CLI, the client only -- the tier
-# talks to the agent's daemon through its socket. ci/jenkins-image.sh builds
+# talks to the agent's daemon through its socket. ci/jenkins-images.sh builds
 # it on the agent, tagged by a hash of this directory, and never pushes it.
 FROM ubuntu@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
 

@@ -39,7 +39,7 @@ the pipeline itself holds. Each stage that needs a node asks for one.
 
 | stage | what it does |
 |---|---|
-| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the two lane images if their tag is missing: `ci/jenkins-image.sh browser` (from `ci/browser/Dockerfile`) and `ci/jenkins-image.sh docker-tier` (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI). Each is tagged `ralphd-<name>-ci:<hash>`, the hash of the files under `ci/<name>/`, so an unchanged directory is never rebuilt and nothing is pulled from or pushed to a registry. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
+| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one). Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
 | Gate | One `parallel` map of self-contained stages, below. A failed shard or lane marks the build red; the others still finish. |
 | Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set, below. |
 
@@ -109,6 +109,8 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build; empty means no arm64 build |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
+| `IMAGE_REGISTRY` | empty | a registry Prepare pushes its images to and other agents pull them from; empty means nothing is pushed |
+| `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent; empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
 selection: `AGENT_LABEL`, and `DOCKER_AGENT_LABEL` for `e2e-gate`); nothing about a site is in the
@@ -181,6 +183,70 @@ its agent (above), which runs again from its checkout.
 in `post { cleanup }` so it carries the final result. Only a red or aborted
 build of `main`, or a red nightly, makes a sound; everything else arrives
 silently.
+
+## Images and the wheelhouse
+
+Nothing in a shard stage or a lane builds an image or installs from a network. Prepare does both
+once per build and the stages take the results.
+
+### The image cache
+
+`ci/jenkins-images.sh` runs in Prepare, in a throwaway container of the pinned python image with
+the agent's docker CLI and socket and a venv made offline from the wheelhouse, so the agent needs no python.
+It calls `python -m ralphd.testing.l2 images`, which plans these images through `ImageSet`
+(`src/ralphd/testing/l2/images.py`) and makes each one present on the agent's daemon:
+
+- the L2 stack roles (`controller`, `worker`, `cli`, `git`) and the six install-variant workers
+  (`worker-pipx`, `-pipuser`, `-uvtool`, `-venv`, `-jobimage`, `-selfdev`), each built from the
+  tree's wheel;
+- the two lane images, `lane-browser` (`ci/browser/Dockerfile`) and `lane-docker-tier`
+  (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI), the directory being the build context.
+
+A tag is `l2/<role>:<hash>`, the hash of the whole build context (files and executable bits, a
+wheel by its members, so a rebuild with new zip timestamps keeps its tag) and the base image's
+digest. The same inputs give the same tag on any host and one changed byte a new one, so an image the
+agent's daemon already has is never rebuilt. Without a registry the images live in that daemon and
+nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` builds for the agent's platform and the
+registry's, pushes, and an agent without the tag pulls it (`RALPHD_L2_REGISTRY` carries the value
+into the stages). The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
+and a stage reaches an image only by that tag. When `DOCKER_AGENT_LABEL` names another agent,
+Prepare runs the same step there as well.
+
+A stage never builds: `ci/jenkins-lane.sh` pulls a missing tag from the registry when there is
+one and fails the lane otherwise, and it sets `RALPHD_L2_NO_BUILD=1`, which makes the tests' own
+`ImageSet` raise for an image that is not on the daemon (naming the tag) instead of building it. The
+Jenkinsfile guard (`tests/component/docs/test_jenkinsfile_gate_guard.py`) fails a Prepare that runs a
+docker build of its own, a shard stage, lane script or tier arm that builds an image, and a lane that
+drops the no-build setting. What the docker-marked tests build as their subject (the product image
+`ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`) is theirs: they remove it when they exit,
+and the shard stage's script builds nothing.
+
+### The wheelhouse
+
+`ci/wheelhouse.py` builds every dependency of the gate's venvs as a wheel, once per
+dependency-lock hash and architecture. There is no lock file in the repository: the lock is the
+sorted set of requirement strings in `pyproject.toml` (dependencies, the `dev` extra, the
+build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `editables`), and the hash is
+16 hex digits of that set and the interpreter's major.minor. A version bump or any other edit
+leaves it alone, a changed requirement gives a new one. The directory is
+`<lock hash>-<architecture>` under `WHEELHOUSE_DIR`, written to a temporary directory and renamed,
+with a `.complete` marker last.
+
+Prepare builds it (`ci/jenkins-wheelhouse.sh build`, in a container of the pinned python image,
+the one step that reaches an index; a complete directory is reused) and copies it into
+`.wheelhouse-stash/` for a Jenkins stash (`wheelhouse`). A shard stage or a lane then reaches it one of two ways:
+`ci/jenkins-wheelhouse.sh locate` finds it at the cached path on an agent that has built or
+unstashed it, otherwise the stage unstashes Prepare's copy. It is mounted read-only into the lane's
+container and `ci/jenkins-venv.sh` makes `.venv` from it: `ci/wheelhouse.py install` runs
+`pip install --no-index --find-links <wheelhouse>` and then installs the project itself
+editable with `--no-deps --no-build-isolation`. With no wheelhouse the install fails, it never falls
+back to an index. The controller installs `coverage` from it the same way.
+
+The component tests (`tests/component/docs/test_wheelhouse.py`) prove the hash is stable and moves
+with the lock, and build a wheelhouse and install from it with the index set to an address that
+cannot answer. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
+script that does not install from `$WHEELHOUSE`, and a `pip install` of the wheelhouse module without
+`--no-index`.
 
 ## The shard plan
 
@@ -301,7 +367,7 @@ against a mutated fixture: the stages and the parallel Gate, each lane's
 map entry, command and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,
 `EXTENDED`, the reports, the badges, `notifyTelegram` last in
-cleanup, the README badge block, and that the lane images are built locally
+cleanup, the README badge block, and that the images are built in Prepare through `ImageSet`
 by content hash. `tests/component/docs/test_jenkinsfile_gate_guard.py` holds the gate's shape, each
 check against a planted bad file: a shard stage written by hand and not generated from the plan, a
 shard stage without its bound or over 30 minutes, a literal agent label in a `node()`, the global
@@ -319,7 +385,9 @@ markers and the lanes' `-m` expressions must equal the node set of `pytest --col
   guards' tables, this page and `docs/testing.md`. A new test module needs no entry, but the shard plan
   must hold it (regenerate it, above).
 - A lane image: edit `ci/browser/` or `ci/docker-tier/`; the next build sees
-  a new hash and builds it once on the agent.
+  a new hash and Prepare builds it once on the agent (`ImageSet`, above).
+- A dependency: edit `pyproject.toml`; the lock hash changes and Prepare builds a new wheelhouse
+  (`ci/wheelhouse.py`). A new install step in a tier arm goes through `ci/jenkins-venv.sh`, never pip.
 - A badge: declare it in `post { always }` and add it to the README block; the
   public proxy needs no change.
 - Jenkins itself (plugins, agents, the job, credentials, the badge proxy) is

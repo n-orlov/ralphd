@@ -26,6 +26,9 @@ REPO = Path(__file__).resolve().parents[3]
 JENKINSFILE = REPO / "Jenkinsfile"
 TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
 PLAN = REPO / "ci" / "shard-plan.json"
+LANE_SCRIPT = REPO / "ci" / "jenkins-lane.sh"
+VENV_SCRIPT = REPO / "ci" / "jenkins-venv.sh"
+WHEELHOUSE_PY = REPO / "ci" / "wheelhouse.py"
 
 MAX_STAGE_MINUTES = 30
 RETRY = "retry(count: 2, conditions: [agent(), nonresumable()])"
@@ -239,6 +242,112 @@ def check_f6_flags(tier_script: Path) -> list[str]:
     return problems
 
 
+# Every way a stage could build an image (outside ImageSet) or reach an index.
+IMAGE_BUILD = re.compile(r"docker\s+(buildx\s+|image\s+|builder\s+)?build\b|docker-compose\s+build|"
+                         r"docker\s+compose\s+build|ralphctl\s+image\s+build|jenkins-image\.sh")
+NETWORK_INSTALL = re.compile(r"pip\d?\s+(install|download|wheel)|-m\s+pip\b|npm\s+(install|i|ci)\b|"
+                             r"apt(-get)?\s+install|uv\s+(pip|sync)|poetry\s+install")
+TIER_ARMS = ("lint", "shard", "browser-gate", "e2e-full", "browser-full")
+
+
+def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script: Path,
+                                                 lane_script: Path, images_script: Path) -> list[str]:
+    """Prepare builds every image through ImageSet (ci/jenkins-images.sh, python -m
+    ralphd.testing.l2 images) and never with a docker build of its own, a shard stage or a lane
+    builds none (no build command in the shard and lane closures, the tier arms or the lane
+    script) and refuses an ImageSet build in the tests' own session (RALPHD_L2_NO_BUILD)."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    prepare = _stage_body(code, "Prepare")
+    if "prepareImages()" not in prepare:
+        problems.append("Prepare does not build the images (prepareImages)")
+    if "ci/jenkins-images.sh" not in _method(code, "prepareImages"):
+        problems.append("prepareImages does not run ci/jenkins-images.sh")
+    if "ralphd.testing.l2 images" not in images_script.read_text():
+        problems.append("ci/jenkins-images.sh does not build through ImageSet")
+    for where, text in (("the Prepare stage", prepare), ("prepareImages", _method(code, "prepareImages")),
+                        ("ci/jenkins-images.sh", "\n".join(
+                            l for l in images_script.read_text().splitlines() if not l.startswith("#")))):
+        m = IMAGE_BUILD.search(text)
+        if m:
+            problems.append(f"{where} builds an image outside ImageSet: {m.group(0)!r}")
+    for method in ("shardBranch", "shardCommand", "laneBranch", "laneCommand", "imageExpr"):
+        m = IMAGE_BUILD.search(_method(code, method))
+        if m:
+            problems.append(f"{method} builds an image: {m.group(0)!r}")
+    script = tier_script.read_text()
+    for arm in TIER_ARMS:
+        m = IMAGE_BUILD.search(_tier_arm(script, arm))
+        if m:
+            problems.append(f"the {arm} tier arm builds an image: {m.group(0)!r}")
+    lane = "\n".join(l for l in lane_script.read_text().splitlines() if not l.startswith("#"))
+    m = IMAGE_BUILD.search(lane)
+    if m:
+        problems.append(f"ci/jenkins-lane.sh builds an image: {m.group(0)!r}")
+    if "RALPHD_L2_NO_BUILD=1" not in lane:
+        problems.append("ci/jenkins-lane.sh does not forbid an image build inside the lane")
+    imageexpr = _method(code, "imageExpr")
+    for want in ("$BROWSER_IMAGE", "$DOCKER_TIER_IMAGE"):
+        if want not in imageexpr:
+            problems.append(f"imageExpr does not take the lane image from {want}")
+    return problems
+
+
+def check_installs_come_from_the_offline_wheelhouse(jenkinsfile: Path, tier_script: Path,
+                                                    lane_script: Path, venv_script: Path,
+                                                    wheelhouse_py: Path) -> list[str]:
+    """Prepare builds the wheelhouse once, a shard stage and a lane reach it at the cached path or
+    through the stash and make their venv from it with no network: the tier arms call
+    ci/jenkins-venv.sh and run no pip, the venv script installs from the wheelhouse alone, and
+    every pip install of the wheelhouse module is `--no-index`."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    if "ci/jenkins-wheelhouse.sh build" not in _stage_body(code, "Prepare"):
+        problems.append("Prepare does not build the wheelhouse")
+    for method in ("shardBranch", "laneBranch"):
+        body = _method(code, method)
+        want = "withEnv(['WHEELHOUSE=' + wheelhousePath()])"
+        if want not in body:
+            problems.append(f"{method} gives its stage no wheelhouse")
+        elif body.find(want) > body.find("sh shardCommand(shard)" if method == "shardBranch"
+                                         else "sh laneCommand(lane)"):
+            problems.append(f"{method} runs before it has a wheelhouse")
+    path = _method(code, "wheelhousePath")
+    if "unstash 'wheelhouse'" not in path or "ci/jenkins-wheelhouse.sh locate" not in path:
+        problems.append("wheelhousePath does not take the cached path or the stash")
+    script = tier_script.read_text()
+    for arm in TIER_ARMS:
+        body = _tier_arm(script, arm)
+        if "ci/jenkins-venv.sh" not in body:
+            problems.append(f"the {arm} tier arm does not make its venv from the wheelhouse")
+        m = NETWORK_INSTALL.search(body)
+        if m:
+            problems.append(f"the {arm} tier arm installs outside the wheelhouse: {m.group(0)!r}")
+        if re.search(r"-m\s+venv", body):
+            problems.append(f"the {arm} tier arm makes a venv of its own")
+    venv = "\n".join(l for l in venv_script.read_text().splitlines() if not l.startswith("#"))
+    if 'ci/wheelhouse.py install --wheelhouse "$WHEELHOUSE"' not in venv:
+        problems.append("ci/jenkins-venv.sh does not install from $WHEELHOUSE")
+    if NETWORK_INSTALL.search(venv):
+        problems.append("ci/jenkins-venv.sh runs pip itself")
+    lane = lane_script.read_text()
+    if '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE' not in lane:
+        problems.append("ci/jenkins-lane.sh does not mount the wheelhouse read-only into the lane")
+    py = wheelhouse_py.read_text()
+    install = py[py.index("def install("):py.index("def main(")]
+    pips = [l for l in install.splitlines() if '"pip", "install"' in l]
+    if not pips:
+        problems.append("ci/wheelhouse.py install runs no pip install")
+    if 'offline = ["--no-index", "--find-links"' not in install:
+        problems.append("ci/wheelhouse.py install does not disable the index")
+    for line in pips:
+        if "*offline" not in line:
+            problems.append(f"a pip install of ci/wheelhouse.py is not offline: {line.strip()!r}")
+    if re.search(r"--(extra-)?index-url|PIP_INDEX_URL", install):
+        problems.append("ci/wheelhouse.py install names an index")
+    return problems
+
+
 def selections(jenkinsfile: Path, tier_script: Path, plan: Mapping) -> dict[str, str]:
     """name -> `-m` expression of everything the Jenkinsfile runs: the plan's selections (its
     shard stages), the fixed gate lanes and the full matrix's lanes, the last two read from the
@@ -441,8 +550,8 @@ def test_missing_f6_flags_fail(tmp_path, name, old, new):
     ("no-checkout", "                    checkout scm\n", ""),
     ("no-clean", "                    sh 'git clean -ffdxq'\n", ""),
     ("no-handback", "                    sh 'ci/jenkins-reap.sh'\n                    sh 'git clean", "                    sh 'git clean"),
-    ("clean-after-the-run", "                    sh 'git clean -ffdxq'\n                    sh shardCommand(shard)\n",
-     "                    sh shardCommand(shard)\n                    sh 'git clean -ffdxq'\n"),
+    ("clean-after-the-run", "                    sh 'git clean -ffdxq'\n                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n",
+     "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n                    sh 'git clean -ffdxq'\n"),
     ("stash-not-in-finally", "                } finally {\n                  stashLane(shard.id)\n                }",
      "                } finally {\n                  echo 'done'\n                }\n                stashLane(shard.id)"),
     ("bound-after-checkout", "                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {\n                    checkout scm\n",
@@ -466,6 +575,81 @@ def test_a_shared_coverage_file_name_fails(tmp_path, name, source, old, new):
         assert check_per_shard_coverage_files(JENKINSFILE, planted), name
     else:
         assert check_per_shard_coverage_files(planted, TIER_SCRIPT), name
+
+
+def test_the_images_are_built_once_in_prepare_through_imageset():
+    assert check_images_are_built_once_through_imageset(
+        JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, REPO / "ci" / "jenkins-images.sh") == []
+
+
+def test_the_venvs_are_made_offline_from_the_wheelhouse():
+    assert check_installs_come_from_the_offline_wheelhouse(
+        JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, VENV_SCRIPT, WHEELHOUSE_PY) == []
+
+
+IMAGES_SCRIPT = REPO / "ci" / "jenkins-images.sh"
+
+
+def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path):
+    planted = _plant(tmp_path, JENKINSFILE, "          prepareImages()\n          if (dockerAgentLabel()",
+                     "          sh 'docker build -t planted ci/browser'\n          prepareImages()\n"
+                     "          if (dockerAgentLabel()", name="prepare-builds")
+    problems = check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT)
+    assert any("Prepare stage builds an image outside ImageSet" in p for p in problems), problems
+    planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker run --rm --user', 'docker build -t planted ci/browser\n'
+                     'docker run --rm --user', name="images-script-builds")
+    problems = check_images_are_built_once_through_imageset(JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, planted)
+    assert any("outside ImageSet" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("shard-arm-builds", TIER_SCRIPT, '    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
+     '    docker build -t planted ci/browser\n    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH'),
+    ("shard-command-builds", JENKINSFILE, "  def image = imageExpr('py')\n",
+     "  def image = imageExpr('py')\n  sh 'ci/jenkins-image.sh docker-tier'\n"),
+    ("lane-script-builds", LANE_SCRIPT, 'docker run --rm --init', 'docker build -t planted .\ndocker run --rm --init'),
+    ("lane-allows-a-build-in-the-session", LANE_SCRIPT, "-e RALPHD_L2_NO_BUILD=1 ", ""),
+])
+def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, source, old, new, name=name)
+    files = {"jenkinsfile": JENKINSFILE, "tier": TIER_SCRIPT, "lane": LANE_SCRIPT}
+    for key, original in (("jenkinsfile", JENKINSFILE), ("tier", TIER_SCRIPT), ("lane", LANE_SCRIPT)):
+        if original == source:
+            files[key] = planted
+    assert check_images_are_built_once_through_imageset(
+        files["jenkinsfile"], files["tier"], files["lane"], IMAGES_SCRIPT), name
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("shard-installs-from-an-index", TIER_SCRIPT,
+     '    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
+     '    python3 -m venv .venv\n    .venv/bin/python -m pip install -e ".[dev]"\n    export PATH'),
+    ("lint-lane-installs-from-an-index", TIER_SCRIPT,
+     '    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project\n',
+     '    .venv/bin/python -m pip install "ruff>=0.4"\n'),
+    ("browser-lane-installs-from-an-index", TIER_SCRIPT,
+     '    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh\n    # Chrome',
+     '    pip install -e ".[dev]"\n    # Chrome'),
+    ("venv-script-drops-the-wheelhouse", VENV_SCRIPT, '--wheelhouse "$WHEELHOUSE"', '--wheelhouse /nowhere'),
+    ("wheelhouse-install-reaches-the-index", WHEELHOUSE_PY, 'offline = ["--no-index", "--find-links", str(wheelhouse), "--quiet"]',
+     'offline = ["--find-links", str(wheelhouse), "--quiet"]'),
+    ("project-install-reaches-the-index", WHEELHOUSE_PY, '_run([py, "-m", "pip", "install", *offline, "--no-deps"',
+     '_run([py, "-m", "pip", "install", "--no-deps"'),
+    ("shard-without-a-wheelhouse", JENKINSFILE, "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)",
+     "withEnv(['WHEELHOUSE=']) {\n                      sh shardCommand(shard)"),
+    ("lane-does-not-mount-it", LANE_SCRIPT, '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE', '-e WHEELHOUSE'),
+    ("prepare-does-not-build-it", JENKINSFILE, "          sh 'ci/jenkins-wheelhouse.sh build'\n", ""),
+])
+def test_a_planted_shard_stage_or_lane_that_installs_without_the_offline_wheelhouse_fails(
+        tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, source, old, new, name=name)
+    paths = {"jenkinsfile": JENKINSFILE, "tier": TIER_SCRIPT, "lane": LANE_SCRIPT,
+             "venv": VENV_SCRIPT, "py": WHEELHOUSE_PY}
+    for key, original in list(paths.items()):
+        if original == source:
+            paths[key] = planted
+    assert check_installs_come_from_the_offline_wheelhouse(
+        paths["jenkinsfile"], paths["tier"], paths["lane"], paths["venv"], paths["py"]), name
 
 
 # The nine planted nodes: collected nodes whose markers no gate or full-matrix selection picks.

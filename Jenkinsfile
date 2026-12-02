@@ -1,6 +1,6 @@
 // ralphd CI on the homelab Jenkins: multibranch job ralphd/ci (see docs/ci.md).
 //
-// Every branch: Prepare (reap, lane images, the shard plan) -> Gate: one parallel map
+// Every branch: Prepare (reap, the wheelhouse, every image through ImageSet, the shard plan) -> Gate: one parallel map
 // of self-contained stages, each on its own node(<label parameter>), none relying on
 // another's node or workspace:
 //   unit, component and e2e-gate shards  generated from ci/shard-plan.json (the plan
@@ -36,7 +36,7 @@ import groovy.transform.Field
 @Field def SHARD_MINUTES = 30
 
 // The fixed gate lanes. `first` lanes queue before the shards. image: py (the pinned
-// python image), browser or docker-tier (ci/jenkins-image.sh).
+// python image), browser or docker-tier (the tags ci/jenkins-images.sh printed).
 @Field def GATE_LANES = [
   [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],
   [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
@@ -65,8 +65,43 @@ def shardLabel(Map shard) {
   return shard.docker ? dockerAgentLabel() : agentLabel()
 }
 
+// The lane images are the tags Prepare built through ImageSet (ci/jenkins-images.sh) and kept
+// in the environment: no stage builds an image, and a stage reaches one only by its tag.
 def imageExpr(String image) {
-  return image == 'py' ? '"$PY_IMAGE"' : '"$(ci/jenkins-image.sh ' + image + ')"'
+  return image == 'py' ? '"$PY_IMAGE"' : (image == 'browser' ? '"$BROWSER_IMAGE"' : '"$DOCKER_TIER_IMAGE"')
+}
+
+// Prepare's image step on the current node: every L2 role, install variant and lane image, once,
+// through ImageSet. Sets the lane image tags the stages read.
+def prepareImages() {
+  if (sh(returnStatus: true, script: 'ci/jenkins-wheelhouse.sh locate >/dev/null') != 0) {
+    unstash 'wheelhouse'
+  }
+  def refs = [:]
+  def lines = sh(returnStdout: true, script: 'ci/jenkins-images.sh').trim().split('\n')
+  for (int i = 0; i < lines.size(); i++) {
+    def at = lines[i].indexOf('=')
+    if (at > 0) {
+      refs[lines[i].substring(0, at).trim()] = lines[i].substring(at + 1).trim()
+    }
+  }
+  env.BROWSER_IMAGE = refs['lane-browser']
+  env.DOCKER_TIER_IMAGE = refs['lane-docker-tier']
+  if (!env.BROWSER_IMAGE || !env.DOCKER_TIER_IMAGE) {
+    error('ci/jenkins-images.sh printed no lane image tags: ' + refs)
+  }
+}
+
+// The wheelhouse a stage installs its venv from: the cached path when it is complete on this
+// node, else the stash Prepare made. Never built here.
+def wheelhousePath() {
+  def locate = 'ci/jenkins-wheelhouse.sh locate'
+  def path = sh(returnStdout: true, script: locate + ' || true').trim()
+  if (!path) {
+    unstash 'wheelhouse'
+    path = sh(returnStdout: true, script: locate).trim()
+  }
+  return path
 }
 
 // What a shard stage runs: ci/jenkins-lane.sh around ci/jenkins-tier.sh shard <id>.
@@ -116,7 +151,9 @@ def shardBranch(Map shard) {
                     checkout scm
                     sh 'ci/jenkins-reap.sh'
                     sh 'git clean -ffdxq'
-                    sh shardCommand(shard)
+                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                      sh shardCommand(shard)
+                    }
                   }
                   shardResults[shard.id] = 'passed'
                 } finally {
@@ -156,7 +193,9 @@ def laneBranch(Map lane) {
                     if (lane.id == 'lint') {
                       env.LINT_RESULT = 'failing'
                     }
-                    sh laneCommand(lane)
+                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                      sh laneCommand(lane)
+                    }
                     if (lane.id == 'lint') {
                       env.LINT_RESULT = 'passing'
                     }
@@ -207,6 +246,10 @@ pipeline {
            description: 'Recorded test seconds per shard (the plan script derives the shard count from it). Empty: the plan default of about four minutes')
     string(name: 'SHARD_COUNT', defaultValue: '',
            description: 'An explicit shard count per selection; beats SHARD_TARGET_SECONDS. Empty: derived from the target')
+    string(name: 'IMAGE_REGISTRY', defaultValue: '',
+           description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the Prepare agent daemon')
+    string(name: 'WHEELHOUSE_DIR', defaultValue: '',
+           description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
   }
 
   triggers {
@@ -239,8 +282,22 @@ pipeline {
         sh 'ci/jenkins-reap.sh'
         sh 'git clean -ffdxq'
         script {
-          env.BROWSER_IMAGE = sh(returnStdout: true, script: 'ci/jenkins-image.sh browser').trim()
-          env.DOCKER_TIER_IMAGE = sh(returnStdout: true, script: 'ci/jenkins-image.sh docker-tier').trim()
+          // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
+          // at WHEELHOUSE_DIR and stashed for stages on agents without that path.
+          env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+          sh 'ci/jenkins-wheelhouse.sh build'
+          sh 'ci/jenkins-wheelhouse.sh stage'
+          stash name: 'wheelhouse', includes: '.wheelhouse-stash/**'
+          // Every image, once, through ImageSet (ci/jenkins-images.sh). A second docker agent gets them too.
+          prepareImages()
+          if (dockerAgentLabel() != agentLabel()) {
+            node(dockerAgentLabel()) {
+              checkout scm
+              sh 'ci/jenkins-reap.sh'
+              sh 'git clean -ffdxq'
+              prepareImages()
+            }
+          }
           // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
           def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
           for (int i = 0; i < lines.size(); i++) {
@@ -329,7 +386,9 @@ pipeline {
           }
           echo passed + '/' + planShards.size() + ' shards passed'
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-            sh 'ci/jenkins-coverage.sh "$PY_IMAGE"'
+            withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+              sh 'ci/jenkins-coverage.sh "$PY_IMAGE"'
+            }
           }
           copyArtifacts projectName: env.JOB_NAME, selector: lastCompleted(), filter: 'allure-history/**',
                         target: 'previous', optional: true, fingerprintArtifacts: false
