@@ -120,6 +120,30 @@ def test_an_explicit_count_beyond_the_modules_is_clipped_to_whole_modules(module
     assert all(len(shard) == 1 for shard in shards)
 
 
+def test_an_explicit_count_gives_that_many_shards_when_modules_recorded_zero_seconds(module_seconds):
+    """A junit record of 0.000 s is valid: zero-second modules must still fill the shards one
+    module apiece instead of piling into one shard and leaving another empty."""
+    seconds = dict(module_seconds)
+    zeros = sorted(seconds)[:3]
+    for module in zeros:
+        seconds[module] = 0.0
+    for count in range(1, len(seconds) + 1):
+        shards = sp.cut(seconds, target=60, count=count)
+        assert len(shards) == count, (count, len(shards))
+        assert all(shard for shard in shards)
+        assert sorted(modules_of(shards)) == sorted(seconds)
+    per_module = sp.cut(seconds, target=None, count=len(seconds))
+    assert all(len(shard) == 1 for shard in per_module)
+
+
+def test_an_explicit_count_over_all_zero_second_modules_gives_that_many_shards():
+    seconds = {f"tests/unit/test_z{i}.py": 0.0 for i in range(6)}
+    for count in range(1, 7):
+        shards = sp.cut(seconds, target=None, count=count)
+        assert len(shards) == count
+        assert sorted(len(s) for s in shards)[-1] - sorted(len(s) for s in shards)[0] <= 1
+
+
 def test_flag_beats_environment_and_count_beats_target():
     env = {"SHARD_TARGET_SECONDS": "100", "SHARD_COUNT": "7"}
     assert sp.resolve_limits(None, None, env) == (None, 7)

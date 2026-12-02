@@ -1193,8 +1193,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 015: the shard plan's component tests, +42 nodes / +1 module
     # (tests/component/docs/test_shard_plan.py), measured `-m fast --collect-only` -> 9998/617,
     # `-m smoke` -> 8102/486.
-    "fast": {"tests": 9998, "modules": 617},
-    "smoke": {"tests": 8102, "modules": 486},
+    # Task 015 retry: +2 zero-second explicit-count nodes in test_shard_plan.py, measured
+    # `-m fast --collect-only` -> 10000/617, `-m smoke` -> 8104/486.
+    "fast": {"tests": 10000, "modules": 617},
+    "smoke": {"tests": 8104, "modules": 486},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1276,7 +1278,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8452/532.
     # Task 015: +42 tests / +1 module (tests/component/docs/test_shard_plan.py), measured
     # `-m component --collect-only` -> 8494/533.
-    "component": {"tests": 8494, "modules": 533},
+    # Task 015 retry: +2 tests in test_shard_plan.py, measured `-m component --collect-only`
+    # -> 8496/533.
+    "component": {"tests": 8496, "modules": 533},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

@@ -167,10 +167,13 @@ def _pack(items: list[tuple[str, float]], target: float) -> list[list[tuple[str,
 
 
 def _spread(ordered: list[tuple[str, float]], count: int) -> list[list[tuple[str, float]]]:
+    """Longest first into the lightest shard. Ties go to the shard holding fewer modules, so an
+    empty shard always wins over one that already holds a zero-second module: with `count` no
+    larger than the number of items, no shard is left empty."""
     shards: list[list[tuple[str, float]]] = [[] for _ in range(count)]
     loads = [0.0] * count
     for item in ordered:
-        i = min(range(count), key=lambda k: (loads[k], k))
+        i = min(range(count), key=lambda k: (loads[k], len(shards[k]), k))
         shards[i].append(item)
         loads[i] += item[1]
     return shards

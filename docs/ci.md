@@ -133,7 +133,7 @@ an environment value (a Jenkins parameter of the same name reaches the script as
 | value | flag | effect |
 |---|---|---|
 | `SHARD_TARGET_SECONDS` | `--target-seconds` | recorded seconds per shard; a smaller target gives more shards |
-| `SHARD_COUNT` | `--shards` | an explicit count for each selection, clipped to its number of modules; beats the target |
+| `SHARD_COUNT` | `--shards` | an explicit count for each selection, clipped to its number of modules (an inseparable group counts as one); no shard is left empty, even when modules recorded 0 s; beats the target |
 
 A flag beats the environment, and a count beats a target. Recorded time is the sum of a node's
 junit `time`, as the build measured it (under `-n 4`, so it runs ahead of wall time). A node
