@@ -10,7 +10,7 @@ import os
 
 import pytest
 
-_NAMES = {"smoke", "fast", "docker", "browser", "unit", "component", "e2e"}
+_NAMES = {"smoke", "fast", "docker", "browser", "unit", "component", "e2e", "gate"}
 
 
 @pytest.hookimpl(trylast=True)

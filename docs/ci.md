@@ -112,6 +112,51 @@ in `post { cleanup }` so it carries the final result. Only a red or aborted
 build of `main`, or a red nightly, makes a sound; everything else arrives
 silently.
 
+## The shard plan
+
+The gate runs the `unit`, `component` and `e2e and gate` selections as whole-module
+shards, cut from recorded durations. The cut is the checked-in
+[`ci/shard-plan.json`](../ci/shard-plan.json), written by
+[`ci/shard_plan.py`](../ci/shard_plan.py) (stdlib only). The plan holds, per selection, the
+`pytest -m` expression, the label parameter its shards' `node()` takes
+(`AGENT_LABEL`, and `DOCKER_AGENT_LABEL` for `e2e-gate`, whose shards carry
+`needs_docker_label: true`), and the shards: an id, the recorded seconds and the module paths.
+A module is never split. The e2e gate's `inseparable` list names any gate module the L2 harness
+cannot run apart from another, with the reason; it is empty because each gate module runs in
+its own pytest session on its own stack (`e2e_gate_inseparable` in the plan says why).
+
+**How many shards.** The count is derived, never fixed: modules are placed longest first into
+shards of at most a target duration of recorded test time (default 240 s), and a module longer
+than the target is a shard of its own. Two values change that, as a flag of the script or as
+an environment value (a Jenkins parameter of the same name reaches the script as one):
+
+| value | flag | effect |
+|---|---|---|
+| `SHARD_TARGET_SECONDS` | `--target-seconds` | recorded seconds per shard; a smaller target gives more shards |
+| `SHARD_COUNT` | `--shards` | an explicit count for each selection, clipped to its number of modules; beats the target |
+
+A flag beats the environment, and a count beats a target. Recorded time is the sum of a node's
+junit `time`, as the build measured it (under `-n 4`, so it runs ahead of wall time). A node
+the durations never saw counts 0.1 s.
+
+**Regenerating.** Durations come from a Jenkins build's archived junit XML. Regenerate after a
+test module is added, moved or removed, because the guard fails on a collected node in no shard:
+
+    ci/shard_plan.py --build-url "$JENKINS_URL/job/ralphd/job/ci/job/<branch>/<build>"
+    ci/shard_plan.py --junit <dir-or-file.xml> ...      # the same, from junit already on disk
+    SHARD_TARGET_SECONDS=120 ci/shard_plan.py --junit <dir>
+    ci/shard_plan.py --check                            # the guard alone, against a real collection
+
+`--build-url` reads `$JENKINS_USER` and `$JENKINS_TOKEN` when they are set. The script runs one
+`pytest --collect-only` session, so it needs the dev venv.
+
+**The guard.** `tests/component/docs/test_shard_plan.py` compares the plan with the node set of
+that collection for the three selections. It fails on a collected node whose module is in no
+shard, on a module in two shards, and on a planned module that collects nothing any more. The
+same module proves the cut over a checked-in fixture of junit durations: a smaller target gives
+more shards, an explicit count overrides the target, no module is split, and no shard exceeds
+the target unless it is one module longer than the target.
+
 ## Reports
 
 Everything is on the Jenkins build page, built in `post { always }` so a red
