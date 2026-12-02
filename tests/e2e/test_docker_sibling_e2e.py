@@ -407,6 +407,14 @@ class Ctl:
             logs = subprocess.run([REAL_DOCKER, "logs", "--tail", "60", name],
                                   capture_output=True, text=True)
             print(f"--- docker logs {name} (tail) ---\n{logs.stdout[-3000:]}{logs.stderr[-3000:]}")
+            # What each hat iteration wrote, from the host-side run dir (same captured-output rule).
+            rdir = self.registry / "runs" / name.removeprefix("ralphd-")
+            for f in sorted(rdir.glob("iterations/*/*")) + [rdir / "tasks.json"]:
+                try:
+                    body = f.read_text(errors="replace")[-1500:]
+                except OSError:
+                    continue
+                print(f"--- {f.relative_to(rdir)} (tail) ---\n{body}")
             subprocess.run([REAL_DOCKER, "rm", "-f", name], capture_output=True)
 
 
