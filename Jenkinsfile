@@ -65,6 +65,45 @@ def shardLabel(Map shard) {
   return shard.docker ? dockerAgentLabel() : agentLabel()
 }
 
+// The one label Prepare builds the images on: the docker agents, where the docker shards and the
+// l2 lanes run them.
+def imageAgentLabel() {
+  return dockerAgentLabel()
+}
+
+def imageRegistry() {
+  return (params.IMAGE_REGISTRY ?: '').trim()
+}
+
+// The label a fixed lane's node() takes. A lane that runs a Prepare-built image (browser,
+// docker-tier) queues on the image agents unless IMAGE_REGISTRY is set: without a registry the
+// images live only in the daemon Prepare built them in, and nothing builds them a second time.
+def laneLabel(Map lane) {
+  if (lane.l2) {
+    return dockerAgentLabel()
+  }
+  if (lane.image != 'py' && !imageRegistry()) {
+    return imageAgentLabel()
+  }
+  return agentLabel()
+}
+
+// Runs Prepare's image step exactly once per build, on one node: Prepare's own agent when the
+// image label is its label, else one node of the image label, checked out and cleaned first.
+// Never both.
+def onImageAgent(Closure body) {
+  if (imageAgentLabel() == agentLabel()) {
+    body()
+    return
+  }
+  node(imageAgentLabel()) {
+    checkout scm
+    sh 'ci/jenkins-reap.sh'
+    sh 'git clean -ffdxq'
+    body()
+  }
+}
+
 // The lane images are the tags Prepare built through ImageSet (ci/jenkins-images.sh) and kept
 // in the environment: no stage builds an image, and a stage reaches one only by its tag.
 def imageExpr(String image) {
@@ -180,7 +219,7 @@ def laneBranch(Map lane) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
       retry(count: 2, conditions: [agent(), nonresumable()]) {
-        node(lane.l2 ? dockerAgentLabel() : agentLabel()) {
+        node(laneLabel(lane)) {
           stage(lane.name) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id]) {
@@ -241,13 +280,13 @@ pipeline {
     string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated',
            description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the default dedicated label')
     string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
-           description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full. Empty: the same as AGENT_LABEL')
+           description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full, and of the one node Prepare builds the images on (the browser lanes queue there too while IMAGE_REGISTRY is empty). Empty: the same as AGENT_LABEL')
     string(name: 'SHARD_TARGET_SECONDS', defaultValue: '',
            description: 'Recorded test seconds per shard (the plan script derives the shard count from it). Empty: the plan default of about four minutes')
     string(name: 'SHARD_COUNT', defaultValue: '',
            description: 'An explicit shard count per selection; beats SHARD_TARGET_SECONDS. Empty: derived from the target')
     string(name: 'IMAGE_REGISTRY', defaultValue: '',
-           description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the Prepare agent daemon')
+           description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
            description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
   }
@@ -288,15 +327,10 @@ pipeline {
           sh 'ci/jenkins-wheelhouse.sh build'
           sh 'ci/jenkins-wheelhouse.sh stage'
           stash name: 'wheelhouse', includes: '.wheelhouse-stash/**'
-          // Every image, once, through ImageSet (ci/jenkins-images.sh). A second docker agent gets them too.
-          prepareImages()
-          if (dockerAgentLabel() != agentLabel()) {
-            node(dockerAgentLabel()) {
-              checkout scm
-              sh 'ci/jenkins-reap.sh'
-              sh 'git clean -ffdxq'
-              prepareImages()
-            }
+          // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on one node of the
+          // image label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
+          onImageAgent {
+            prepareImages()
           }
           // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
           def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')

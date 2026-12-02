@@ -198,8 +198,8 @@ def check_stages(jenkinsfile: Path) -> list[str]:
                  "ci/jenkins-plan.sh"):
         if want not in prepare:
             problems.append(f"the Prepare stage lacks {want!r}")
-    if not 0 <= prepare.find("prepareImages()") < prepare.find("dockerAgentLabel()"):
-        problems.append("the Prepare stage does not build its images on its own agent first")
+    if "onImageAgent {" not in prepare or prepare.count("prepareImages()") != 1:
+        problems.append("the Prepare stage does not build its images once, through onImageAgent")
     if prepare.find("ci/jenkins-reap.sh") > prepare.find("git clean"):
         problems.append("the workspace is cleaned before it is handed back to the agent")
     for bad in FORBIDDEN_IN_PIPELINE:
@@ -532,9 +532,9 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
     ("gate-renamed", "stage('Gate')", "stage('Tiers')"),
     ("no-reap", "        sh 'ci/jenkins-reap.sh'\n        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse",
      "        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse"),
-    ("no-images", "prepareImages()\n          if (dockerAgentLabel()", "echo 'no images'\n          if (dockerAgentLabel()"),
+    ("no-images", "onImageAgent {\n            prepareImages()", "onImageAgent {\n            echo 'no images'"),
     ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"", "cat ci/shard-plan.json"),
-    ("ghcr-pull", "prepareImages()\n          if (dockerAgentLabel()", "sh 'docker pull ghcr.io/n-orlov/x'\n          if (dockerAgentLabel()"),
+    ("ghcr-pull", "onImageAgent {\n            prepareImages()", "onImageAgent {\n            sh 'docker pull ghcr.io/n-orlov/x'"),
     ("unpinned-python", PY_IMAGE, "python:3.12"),
     ("pipeline-agent", "pipeline {\n  agent none\n", "pipeline {\n  agent { label 'x' }\n"),
     ("full-lanes-dropped", "FULL_LANES.size()", "0"),
@@ -552,10 +552,10 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
     ("e2e-full-not-l2", "first: false, l2: true]", "first: false, l2: false]"),
     ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
     ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
-    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(lane.l2",
-     "{\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(lane.l2"),
-    ("timeout-around-the-queue", "        node(lane.l2 ? dockerAgentLabel() : agentLabel()) {\n          stage(lane.name) {",
-     "        timeout(time: lane.minutes, unit: 'MINUTES') {\n        node(lane.l2 ? dockerAgentLabel() : agentLabel()) {\n          stage(lane.name) {"),
+    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(laneLabel",
+     "{\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(laneLabel"),
+    ("timeout-around-the-queue", "        node(laneLabel(lane)) {\n          stage(lane.name) {",
+     "        timeout(time: lane.minutes, unit: 'MINUTES') {\n        node(laneLabel(lane)) {\n          stage(lane.name) {"),
     ("lane-cmd-without-id", "' -- ci/jenkins-tier.sh ' + lane.id", "' -- ci/jenkins-tier.sh lint'"),
 ])
 def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):

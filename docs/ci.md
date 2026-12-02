@@ -39,7 +39,7 @@ the pipeline itself holds. Each stage that needs a node asks for one.
 
 | stage | what it does |
 |---|---|
-| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one). Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
+| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
 | Gate | One `parallel` map of self-contained stages, below. A failed shard or lane marks the build red; the others still finish. |
 | Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set, below. |
 
@@ -104,12 +104,12 @@ Agent labels come from parameters, never from a literal in a `node()`:
 
 | parameter | default | what it labels |
 |---|---|---|
-| `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Browser gate, Browser full, Prepare and the controller; empty means the default |
-| `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards and E2E full (they drive a docker host); empty means `AGENT_LABEL` |
+| `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate and Browser full when `IMAGE_REGISTRY` is set; empty means the default |
+| `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards and E2E full (they drive a docker host), the one node Prepare builds the images on, and Browser gate and Browser full while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build; empty means no arm64 build |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
-| `IMAGE_REGISTRY` | empty | a registry Prepare pushes its images to and other agents pull them from; empty means nothing is pushed |
+| `IMAGE_REGISTRY` | empty | a registry Prepare pushes its images to and other agents pull them from; empty means nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
 | `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent; empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
@@ -209,14 +209,23 @@ agent's daemon already has is never rebuilt. Without a registry the images live 
 nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` builds for the agent's platform and the
 registry's, pushes, and an agent without the tag pulls it (`RALPHD_L2_REGISTRY` carries the value
 into the stages). The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
-and a stage reaches an image only by that tag. When `DOCKER_AGENT_LABEL` names another agent,
-Prepare runs the same step there as well.
+and a stage reaches an image only by that tag.
+
+The step runs once per build, on one node: Prepare calls it once, through `onImageAgent`, which
+runs it on Prepare's own agent when `DOCKER_AGENT_LABEL` is empty or equal to `AGENT_LABEL`, and
+otherwise on one node of `DOCKER_AGENT_LABEL` (checked out and cleaned first) and not on Prepare's
+agent. That label is where the docker shards and E2E full run the images. Without a registry the
+browser lanes queue there too, because the images exist only in that one daemon. With
+`IMAGE_REGISTRY` set they stay on `AGENT_LABEL` and pull. A label that matches more than one docker
+host needs `IMAGE_REGISTRY`: an unregistered tag on another daemon fails its stage, it is never built
+there.
 
 A stage never builds: `ci/jenkins-lane.sh` pulls a missing tag from the registry when there is
 one and fails the lane otherwise, and it sets `RALPHD_L2_NO_BUILD=1`, which makes the tests' own
 `ImageSet` raise for an image that is not on the daemon (naming the tag) instead of building it. The
 Jenkinsfile guard (`tests/component/docs/test_jenkinsfile_gate_guard.py`) fails a Prepare that runs a
-docker build of its own, a shard stage, lane script or tier arm that builds an image, and a lane that
+docker build of its own or runs the image step more than once or on more than one node, a browser
+lane off the image label without a registry, a shard stage, lane script or tier arm that builds an image, and a lane that
 drops the no-build setting. What the docker-marked tests build as their subject (the product image
 `ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`) is theirs: they remove it when they exit,
 and the shard stage's script builds nothing.

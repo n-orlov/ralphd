@@ -253,14 +253,35 @@ TIER_ARMS = ("lint", "shard", "browser-gate", "e2e-full", "browser-full")
 def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script: Path,
                                                  lane_script: Path, images_script: Path) -> list[str]:
     """Prepare builds every image through ImageSet (ci/jenkins-images.sh, python -m
-    ralphd.testing.l2 images) and never with a docker build of its own, a shard stage or a lane
-    builds none (no build command in the shard and lane closures, the tier arms or the lane
-    script) and refuses an ImageSet build in the tests' own session (RALPHD_L2_NO_BUILD)."""
+    ralphd.testing.l2 images) and never with a docker build of its own, once per build on one
+    node (a single prepareImages() call, run by onImageAgent on Prepare's agent or on one node of
+    the image label, never both), the lanes that run those images queue on the image label unless
+    a registry is set, a shard stage or a lane builds none (no build command in the shard and lane
+    closures, the tier arms or the lane script) and refuses an ImageSet build in the tests' own
+    session (RALPHD_L2_NO_BUILD)."""
     code = _code(jenkinsfile.read_text())
     problems = []
     prepare = _stage_body(code, "Prepare")
     if "prepareImages()" not in prepare:
         problems.append("Prepare does not build the images (prepareImages)")
+    calls = len(re.findall(r"(?<!def )\bprepareImages\(\)", code))
+    if calls != 1:
+        problems.append(f"prepareImages() is called {calls} times: the images are built more than once per build")
+    if not re.search(r"\bonImageAgent\s*\{\s*prepareImages\(\)\s*\}", prepare):
+        problems.append("Prepare does not run its one image step through onImageAgent (one node per build)")
+    once = _method(code, "onImageAgent")
+    if (once.count("body()") != 2 or "node(imageAgentLabel())" not in once
+            or not 0 <= once.find("return") < once.find("node(imageAgentLabel())")
+            or once.find("body()") > once.find("return")):
+        problems.append("onImageAgent does not run the image step on exactly one node "
+                        "(Prepare's agent, else one node of the image label)")
+    if "lane.image != 'py' && !imageRegistry()" not in _method(code, "laneLabel") or \
+            "return imageAgentLabel()" not in _method(code, "laneLabel"):
+        problems.append("a lane that runs a Prepare-built image does not queue on the image label without a registry")
+    if "node(laneLabel(lane))" not in _method(code, "laneBranch"):
+        problems.append("a lane's node() does not take laneLabel(lane)")
+    if "return dockerAgentLabel()" not in _method(code, "imageAgentLabel"):
+        problems.append("the images are not built on the docker agent label, where the docker shards run them")
     if "ci/jenkins-images.sh" not in _method(code, "prepareImages"):
         problems.append("prepareImages does not run ci/jenkins-images.sh")
     if "ralphd.testing.l2 images" not in images_script.read_text():
@@ -496,7 +517,7 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
 
 @pytest.mark.parametrize("name,old,new", [
     ("literal-shard-label", "node(shardLabel(shard))", "node('ralphd-dedicated')"),
-    ("literal-lane-label", "node(lane.l2 ? dockerAgentLabel() : agentLabel())", 'node("ralphd-dedicated")'),
+    ("literal-lane-label", "node(laneLabel(lane))", 'node("ralphd-dedicated")'),
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
     ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
@@ -591,15 +612,32 @@ IMAGES_SCRIPT = REPO / "ci" / "jenkins-images.sh"
 
 
 def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path):
-    planted = _plant(tmp_path, JENKINSFILE, "          prepareImages()\n          if (dockerAgentLabel()",
-                     "          sh 'docker build -t planted ci/browser'\n          prepareImages()\n"
-                     "          if (dockerAgentLabel()", name="prepare-builds")
+    planted = _plant(tmp_path, JENKINSFILE, "          onImageAgent {\n            prepareImages()",
+                     "          sh 'docker build -t planted ci/browser'\n          onImageAgent {\n"
+                     "            prepareImages()", name="prepare-builds")
     problems = check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT)
     assert any("Prepare stage builds an image outside ImageSet" in p for p in problems), problems
     planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker run --rm --user', 'docker build -t planted ci/browser\n'
                      'docker run --rm --user', name="images-script-builds")
     problems = check_images_are_built_once_through_imageset(JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, planted)
     assert any("outside ImageSet" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("name,old,new", [
+    # The rejected shape: Prepare's own agent and then a node of the docker label, each building.
+    ("prepare-builds-on-two-nodes", "          onImageAgent {\n            prepareImages()\n          }\n",
+     "          prepareImages()\n          if (dockerAgentLabel() != agentLabel()) {\n"
+     "            node(dockerAgentLabel()) {\n              checkout scm\n              prepareImages()\n"
+     "            }\n          }\n"),
+    ("image-step-on-both-nodes", "    body()\n    return\n  }", "    body()\n  }"),
+    ("image-step-outside-onimageagent", "          onImageAgent {\n            prepareImages()\n          }\n",
+     "          prepareImages()\n"),
+    ("browser-lane-off-the-image-agent", "  if (lane.image != 'py' && !imageRegistry()) {\n    return imageAgentLabel()\n  }\n", ""),
+    ("lane-label-bypassed", "node(laneLabel(lane))", "node(agentLabel())"),
+])
+def test_a_planted_prepare_that_builds_an_image_on_two_nodes_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT), name
 
 
 @pytest.mark.parametrize("name,source,old,new", [
