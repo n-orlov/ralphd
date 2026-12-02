@@ -507,7 +507,7 @@ def test_a_compound_tier_expression_is_carried_verbatim(tmp_path):
     ids=["open-paren", "trailing-open-paren", "blank", "stray-character"],
 )
 def test_a_tier_that_is_not_marker_expression_shaped_exits_2_before_the_install(
-    tier, reason
+    tmp_path, tier, reason
 ):
     """The header's exit-code paragraph claims exit 2 for a
     HOST_LIKE_DEV_LAYOUT_TIER that is not even marker-expression shaped, so
@@ -515,8 +515,11 @@ def test_a_tier_that_is_not_marker_expression_shaped_exits_2_before_the_install(
     install step, which is the whole reason the check is worth having (a typo
     in a matrix cell's env otherwise surfaces as a pytest usage error minutes
     later). Observed from the script's own reported invocation and status; no
-    lane is launched."""
-    result = _run(["--collect-only", "-q"], extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": tier})
+    lane is launched. The script runs on the stub interpreter, so the node does not depend on
+    the ambient python3 (a venv on a CI agent is refused by the script before it reads the tier)."""
+    result, log = _run_stubbed(
+        tmp_path, ["--collect-only", "-q"], extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": tier}
+    )
     assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
     # Raw stderr, not whitespace-collapsed: the blank case's own value is
     # whitespace, and the message must quote it as given.
@@ -528,6 +531,7 @@ def test_a_tier_that_is_not_marker_expression_shaped_exits_2_before_the_install(
     # report of this script's was reached.
     assert "pytest tier selection" not in result.stdout, result.stdout
     assert "SURVIVED the run" not in result.stdout, result.stdout
+    assert "-m pip install" not in (log.read_text() if log.exists() else ""), log
 
 
 def test_a_shape_valid_tier_pytest_rejects_is_pytests_own_usage_error(tmp_path):
