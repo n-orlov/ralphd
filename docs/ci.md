@@ -114,8 +114,11 @@ silently.
 
 ## The shard plan
 
-The gate runs the `unit`, `component` and `e2e and gate` selections as whole-module
-shards, cut from recorded durations. The cut is the checked-in
+The shard plan cuts the `unit`, `component` and `e2e and gate` selections into whole-module
+shards from recorded durations. It is prepared for per-shard gate stages and nothing consumes
+it yet: the `Jenkinsfile` still runs the four lanes under [Stages](#stages), and the stages
+that read the plan, take its label parameters and its target and count values are a later
+change. The cut is the checked-in
 [`ci/shard-plan.json`](../ci/shard-plan.json), written by
 [`ci/shard_plan.py`](../ci/shard_plan.py) (stdlib only). The plan holds, per selection, the
 `pytest -m` expression, the label parameter its shards' `node()` takes
@@ -128,7 +131,8 @@ its own pytest session on its own stack (`e2e_gate_inseparable` in the plan says
 **How many shards.** The count is derived, never fixed: modules are placed longest first into
 shards of at most a target duration of recorded test time (default 240 s), and a module longer
 than the target is a shard of its own. Two values change that, as a flag of the script or as
-an environment value (a Jenkins parameter of the same name reaches the script as one):
+an environment value (once the gate stages that read the plan define a Jenkins parameter of
+the same name, it reaches the script as one):
 
 | value | flag | effect |
 |---|---|---|
