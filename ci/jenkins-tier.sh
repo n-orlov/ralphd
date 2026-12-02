@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ci/jenkins-tier.sh <lint|fast|docker|browser> -- one test tier, exactly as
+# ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full> -- one test tier, exactly as
 # the Jenkinsfile's lane runs it: inside the lane's container, as the agent's
 # uid, in the lane's own checkout (ci/jenkins-lane.sh). Every step that can
 # take real time is wrapped in scripts/run_bounded.sh with the bound the tier
@@ -8,12 +8,13 @@
 # junit-<tier>.xml in the checkout, whatever the tests did.
 set -euo pipefail
 
-tier=${1:?"usage: ci/jenkins-tier.sh <lint|fast|docker|browser>"}
+tier=${1:?"usage: ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full>"}
+result_name=$tier
 
 describe() {
   local py=python3
   [ -x .venv/bin/python ] && py=.venv/bin/python
-  PYTHON=$py scripts/allure_env.sh "allure-results-$tier" || true
+  PYTHON=$py scripts/allure_env.sh "allure-results-$result_name" || true
 }
 
 report_cpu() {
@@ -37,25 +38,77 @@ case "$tier" in
     scripts/run_bounded.sh 300 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821 2>&1 | tee ruff-report.txt
     ;;
 
-  fast)
+  shard)
+    # One shard of the gate's plan (ci/shard-plan.json, ci/shard_plan.py --shard): the
+    # shard's own results and coverage file carry its id, so shards run on different
+    # nodes never write the same name. Selection, modules and whether it needs a docker
+    # host come from the plan this build resolves (SHARD_TARGET_SECONDS, SHARD_COUNT).
+    id=${2:?"usage: ci/jenkins-tier.sh shard <shard id>"}
+    result_name=$id
     trap describe EXIT
+    spec=$(python3 ci/shard_plan.py --shard "$id")
+    mapfile -t spec_lines <<<"$spec"
+    marker=${spec_lines[0]#marker=}
+    docker_shard=${spec_lines[1]#docker=}
+    modules=("${spec_lines[@]:2}")
+    echo "shard $id: -m \"$marker\", ${#modules[@]} modules, docker host: $docker_shard"
+    if [ "$docker_shard" = true ]; then
+      : "${RALPHD_RUN_ID:?a docker shard tags its images with RALPHD_RUN_ID}"
+      trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
+      workers=()
+    else
+      workers=(-n 4 --dist loadfile)
+    fi
     scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c '
       rm -rf .venv
-      python3.12 -m venv .venv
+      python3 -m venv .venv
       .venv/bin/python -m pip install --quiet --upgrade pip
-      .venv/bin/python -m pip install --quiet -e ".[dev]"
+      .venv/bin/python -m pip install --quiet -e ".[dev]" "coverage>=7.4" "pytest-cov>=5"
     '
     export PATH="$PWD/.venv/bin:$PATH"
     python -V
     report_cpu
-    echo "HOME: $HOME"
-    python -m pytest --version
-    scripts/run_bounded.sh 1800 "fast tier" -- python -m pytest -q -m fast -n 4 --dist loadfile --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-fast --junitxml=junit-fast.xml
+    if [ "$docker_shard" = true ]; then
+      docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
+    fi
+    # The data file's name is the shard's id: the controller combines one file per shard.
+    export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon
+    scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -m "$marker" "${workers[@]}" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" --junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"
     ;;
 
-  docker)
+  browser-gate)
+    # The browser gate (`e2e and browser and gate`). No node carries all three markers
+    # yet: pytest then exits 5 (nothing collected), which is this lane's pass, and the
+    # lane says so. Any other code, a failure included, fails the lane.
+    result_name=browser-gate
+    trap describe EXIT
+    scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c '
+      rm -rf .venv
+      python3 -m venv .venv
+      .venv/bin/python -m pip install --quiet --upgrade pip
+      .venv/bin/python -m pip install --quiet -e ".[dev]"
+    '
+    mkdir -p .playwright
+    printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json
+    command -v playwright-cli
+    google-chrome --version
+    report_cpu
+    status=0
+    scripts/run_bounded.sh 1200 "browser gate" -- .venv/bin/python -m pytest -q -m "e2e and browser and gate" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-gate --junitxml=junit-browser-gate.xml || status=$?
+    if [ "$status" -eq 5 ]; then
+      echo "browser gate: no collected node carries e2e, browser and gate; nothing to run"
+      status=0
+    fi
+    exit "$status"
+    ;;
+
+  e2e-full)
+    # The full matrix's e2e lane: every e2e node that is not a browser one (the browser
+    # ones run in browser-full), the gate's included and the six install variants with
+    # them (tests/e2e/test_l2_install_variants_docker.py and ..._matrix_docker.py).
+    result_name=e2e-full
     trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
-    : "${RALPHD_RUN_ID:?the docker tier tags its images with RALPHD_RUN_ID}"
+    : "${RALPHD_RUN_ID:?the e2e lane tags its images with RALPHD_RUN_ID}"
     scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c '
       rm -rf .venv
       python3 -m venv .venv
@@ -66,10 +119,12 @@ case "$tier" in
     report_cpu
     echo "mem: $(free -m | awk '/^Mem/{print $2}') MB"
     docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
-    scripts/run_bounded.sh 6000 "docker tier" -- .venv/bin/python -m pytest -q -m docker --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-docker --junitxml=junit-docker.xml
+    scripts/run_bounded.sh 6000 "e2e full" -- .venv/bin/python -m pytest -q -m "e2e and not browser" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-e2e-full --junitxml=junit-e2e-full.xml
     ;;
 
-  browser)
+  browser-full)
+    # The full matrix's browser lane: every browser node (`-m browser`).
+    result_name=browser-full
     trap describe EXIT
     scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c '
       rm -rf .venv
@@ -88,7 +143,7 @@ case "$tier" in
     google-chrome --version
     echo "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-<unset>}"
     report_cpu
-    scripts/run_bounded.sh 2400 "browser tier" -- .venv/bin/python -m pytest -q -m browser --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser --junitxml=junit-browser.xml
+    scripts/run_bounded.sh 2400 "browser full" -- .venv/bin/python -m pytest -q -m browser --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-full --junitxml=junit-browser-full.xml
     ;;
 
   *)

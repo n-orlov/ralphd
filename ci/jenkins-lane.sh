@@ -62,7 +62,7 @@ docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   -e RALPHD_TIMEOUT_EVIDENCE_DIR="$root/evidence" \
   -e ALLURE_RUNNER_IMAGE="$image" \
   -e GIT_COMMIT="$commit" -e BRANCH_NAME -e JOB_NAME -e BUILD_NUMBER -e BUILD_URL \
-  -e RALPHD_RUN_ID -e RALPHD_TEST_WAIT_SCALE \
+  -e RALPHD_RUN_ID -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT \
   "${opts[@]}" \
   "$image" bash "$root/src/ci/jenkins-lane-entry.sh" "$@" &
 wait $!

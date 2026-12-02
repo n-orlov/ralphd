@@ -1195,8 +1195,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m smoke` -> 8102/486.
     # Task 015 retry: +2 zero-second explicit-count nodes in test_shard_plan.py, measured
     # `-m fast --collect-only` -> 10000/617, `-m smoke` -> 8104/486.
-    "fast": {"tests": 10001, "modules": 617},
-    "smoke": {"tests": 8104, "modules": 486},
+    # Task 020: the gate guard (tests/component/docs/test_jenkinsfile_gate_guard.py) and the merge
+    # script's tests (test_merge_junit.py) join, the plan's new functions get nodes in
+    # test_shard_plan.py, and the Jenkinsfile guard's parametrised nodes change shape, measured
+    # `-m fast --collect-only` -> 10069/619, `-m smoke` -> 8164/488.
+    "fast": {"tests": 10069, "modules": 619},
+    "smoke": {"tests": 8164, "modules": 488},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1220,7 +1224,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 1493/81.
     # Task 013: +10 nodes / +1 module (tests/unit/test_dev_layout_removal_guard.py), measured `-m unit
     # --collect-only` -> 1503/82.
-    "unit": {"tests": 1503, "modules": 82},
+    # Task 020: the Jenkinsfile guard's nodes for the shard-stage shape, measured `-m unit
+    # --collect-only` -> 1510/82.
+    "unit": {"tests": 1510, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1280,7 +1286,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8494/533.
     # Task 015 retry: +2 tests in test_shard_plan.py, measured `-m component --collect-only`
     # -> 8496/533.
-    "component": {"tests": 8497, "modules": 533},
+    # Task 020: +62 tests / +2 modules (tests/component/docs/test_jenkinsfile_gate_guard.py,
+    # test_merge_junit.py) and the plan's new functions' nodes in test_shard_plan.py, measured
+    # `-m component --collect-only` -> 8558/535.
+    "component": {"tests": 8558, "modules": 535},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

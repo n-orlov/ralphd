@@ -279,10 +279,10 @@ plugin is loaded, so a run without `allure-pytest` is unchanged.
 `tests/component/docs/test_allure_tier_labels.py` reads the labels back out of a child run's
 result files, one node per tier.
 
-The Jenkinsfile's `fast`, `docker` and `browser` lanes pass
-`--alluredir=allure-results-<tier>`, and the build's `post { always }` merges
-every lane's directory (and every nightly cell's) into one Allure report on the
-build page, so a red tier still keeps its results (`docs/ci.md`). The
+Every shard stage and gate lane of the Jenkinsfile passes
+`--alluredir=allure-results-<id>`, and the build's `post { always }` merges
+every shard's and lane's directory into one Allure report on the
+build page, so a red shard still keeps its results (`docs/ci.md`). The
 directories are ignored by git. Write the flag as `--alluredir=<dir>`, one
 token: pytest's early argument scan reads a bare `--alluredir <dir>` whose
 directory already exists outside the repository as a path to collect, and the

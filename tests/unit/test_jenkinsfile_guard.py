@@ -2,10 +2,14 @@
 the tiers' commands and bounds, the nightly lane, the reports and badges, the
 Telegram notification and the README badge block.
 
-The Jenkinsfile is small and declarative, so it is read as text: stages are
-found by `stage('<name>') {` and cut at their matching brace, comment lines
-are dropped before matching. The per-tier commands live in
-`ci/jenkins-tier.sh` (one `case` arm per tier), which is pinned here too.
+The Jenkinsfile is read as text: declarative stages are found by
+`stage('<name>') {` and cut at their matching brace, the helper methods by
+`def <name>(`, comment lines are dropped before matching. The gate's lanes are
+the `GATE_LANES` and `FULL_LANES` lists, and its shard stages are generated
+from ci/shard-plan.json; the checks on those (labels, locks, retry, bounds,
+coverage names, the union of the selections) are in
+tests/component/docs/test_jenkinsfile_gate_guard.py. The per-tier commands live
+in `ci/jenkins-tier.sh` (one `case` arm per tier), which is pinned here too.
 
 Every check returns a list of problems. Each one is run against the real
 files (no problems) and against mutated fixtures: a copy edited back to a
@@ -33,20 +37,23 @@ PY_IMAGE = (
     "3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6"
 )
 
-STAGES = ["Prepare", "Tiers", "Lint", "Fast", "Docker", "Browser", "Arm64 image"]
+STAGES = ["Prepare", "Gate", "Arm64 image"]
 
-# stage -> (lane, stage timeout minutes, image, docker run options)
-LANES = {
-    "Lint": ("lint", 15, '"$PY_IMAGE"', "--cpus=4 --cpuset-cpus=4-7"),
-    "Fast": ("fast", 45, '"$PY_IMAGE"',
-             "--cpus=4 --cpuset-cpus=0-3 --cpu-shares=4096 --memory=12g --pids-limit=4096"),
-    "Docker": ("docker", 120, '"$DOCKER_TIER_IMAGE"',
-               "--cpus=4 --cpuset-cpus=4-7 --memory=12g --pids-limit=4096 "
-               "-v /var/run/docker.sock:/var/run/docker.sock"),
-    "Browser": ("browser", 60, '"$BROWSER_IMAGE"',
-                "--cpus=4 --cpuset-cpus=4-7 --memory=16g --pids-limit=4096 "
-                "--shm-size=1g"),
+# The fixed gate and full-matrix lanes, as the Jenkinsfile's GATE_LANES and FULL_LANES list them:
+# name -> the map literal, verbatim.
+LANE_LINES = {
+    "Lint": "[name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],",
+    "Browser gate": "[name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', "
+                    "opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],",
+    "E2E full": "[name: 'E2E full', id: 'e2e-full', minutes: 120, image: 'docker-tier', "
+                "opts: '--cpus=4 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock', "
+                "first: false, l2: true],",
+    "Browser full": "[name: 'Browser full', id: 'browser-full', minutes: 60, image: 'browser', "
+                    "opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],",
 }
+# lane name -> (tier arm, stage timeout minutes)
+LANES = {"Lint": ("lint", 15), "Browser gate": ("browser-gate", 30),
+         "E2E full": ("e2e-full", 120), "Browser full": ("browser-full", 60)}
 
 # tier -> the commands its case arm must run, verbatim
 TIER_COMMANDS = {
@@ -55,30 +62,44 @@ TIER_COMMANDS = {
         '.venv/bin/python -m pip install --quiet "ruff>=0.4"',
         'scripts/run_bounded.sh 300 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821',
     ],
-    "fast": [
+    "shard": [
         'scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c',
-        "python3.12 -m venv .venv",
-        'scripts/run_bounded.sh 1800 "fast tier" -- python -m pytest -q -m fast -n 4 '
-        "--dist loadfile --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-fast --junitxml=junit-fast.xml",
-    ],
-    "docker": [
-        'scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c',
-        'scripts/run_bounded.sh 6000 "docker tier" -- .venv/bin/python -m pytest -q -m docker '
-        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-docker --junitxml=junit-docker.xml",
+        '"coverage>=7.4" "pytest-cov>=5"',
+        'export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon',
+        'scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -m "$marker" "${workers[@]}" '
+        '--max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" '
+        '--junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"',
+        "workers=(-n 4 --dist loadfile)",
         'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
     ],
-    "browser": [
+    "browser-gate": [
+        'scripts/run_bounded.sh 300 "venv build" -- bash -euo pipefail -c',
+        """printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json""",
+        'scripts/run_bounded.sh 1200 "browser gate" -- .venv/bin/python -m pytest -q -m "e2e and browser and gate" '
+        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-gate --junitxml=junit-browser-gate.xml",
+        'if [ "$status" -eq 5 ]; then',
+    ],
+    "e2e-full": [
+        'scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c',
+        'scripts/run_bounded.sh 6000 "e2e full" -- .venv/bin/python -m pytest -q -m "e2e and not browser" '
+        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-e2e-full --junitxml=junit-e2e-full.xml",
+        'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
+    ],
+    "browser-full": [
         'scripts/run_bounded.sh 600 "venv build" -- bash -euo pipefail -c',
         """printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json""",
         "playwright-cli --version",
         "google-chrome --version",
-        'scripts/run_bounded.sh 2400 "browser tier" -- .venv/bin/python -m pytest -q -m browser '
-        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser --junitxml=junit-browser.xml",
+        'scripts/run_bounded.sh 2400 "browser full" -- .venv/bin/python -m pytest -q -m browser '
+        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-full --junitxml=junit-browser-full.xml",
     ],
 }
-# The inner bounds each tier has always had; a tier may never raise them.
-TIER_BOUNDS = {"lint": [300, 300], "fast": [300, 1800],
-               "docker": [600, 6000], "browser": [600, 2400]}
+# The inner bounds each tier has always had (a shard's and the browser gate's are the new
+# lanes' own); a tier may never raise them.
+TIER_BOUNDS = {"lint": [300, 300], "shard": [300, 1200], "browser-gate": [300, 1200],
+               "e2e-full": [600, 6000], "browser-full": [600, 2400]}
+# The stage timeout of a shard, in minutes (the Jenkinsfile's SHARD_MINUTES).
+SHARD_MINUTES = 30
 # What a lane keeps back from its stage timeout for the venv-free steps.
 LANE_RESERVE_S = 300
 
@@ -155,20 +176,28 @@ def _tier_arm(script: str, tier: str) -> str:
 
 # --- checks --------------------------------------------------------------------
 
+def _method(jf: str, name: str) -> str:
+    """The body of the top-level `def <name>(...)` method."""
+    code = _code(jf)
+    m = re.search(r"\ndef " + re.escape(name) + r"\(", code)
+    return _block(code, m.start()) if m else ""
+
+
 def check_stages(jenkinsfile: Path) -> list[str]:
     jf = jenkinsfile.read_text()
     problems = []
     if _stages(jf) != STAGES:
         problems.append(f"stages are {_stages(jf)}, want {STAGES}")
-    tiers = _stage(jf, "Tiers")
-    if "parallel {" not in tiers:
-        problems.append("the Tiers stage does not run its lanes in parallel")
-    for lane in LANES:
-        if f"stage('{lane}')" not in tiers:
-            problems.append(f"lane {lane} is not inside the parallel Tiers stage")
+    gate = _stage(jf, "Gate")
+    if "parallel branches" not in gate:
+        problems.append("the Gate stage does not run its shards and lanes in parallel")
+    for lane in ("GATE_LANES", "FULL_LANES"):
+        if f"{lane}.size()" not in gate:
+            problems.append(f"the Gate stage does not add the {lane}")
     prepare = _stage(jf, "Prepare")
     for want in ("sh 'ci/jenkins-reap.sh'", "sh 'git clean -ffdxq'",
-                 "ci/jenkins-image.sh browser", "ci/jenkins-image.sh docker-tier"):
+                 "ci/jenkins-image.sh browser", "ci/jenkins-image.sh docker-tier",
+                 "ci/jenkins-plan.sh"):
         if want not in prepare:
             problems.append(f"the Prepare stage lacks {want!r}")
     if prepare.find("ci/jenkins-reap.sh") > prepare.find("git clean"):
@@ -176,30 +205,39 @@ def check_stages(jenkinsfile: Path) -> list[str]:
     for bad in FORBIDDEN_IN_PIPELINE:
         if bad in _code(jf):
             problems.append(f"the Jenkinsfile mentions {bad!r}")
-    if "    lock('ralphd-ci')\n" not in jf.split("parameters {")[0]:
-        problems.append("builds of different branches are not serialised by lock('ralphd-ci')")
+    if "agent none" not in jf.split("options {")[0]:
+        problems.append("the pipeline holds an agent of its own while its shards wait for nodes")
     if f"PY_IMAGE = '{PY_IMAGE}'" not in jf:
         problems.append("PY_IMAGE is not the pinned python:3.12.3 digest")
     return problems
 
 
 def check_lanes(jenkinsfile: Path) -> list[str]:
-    jf = jenkinsfile.read_text()
+    jf = _code(jenkinsfile.read_text())
     problems = []
-    for name, (lane, minutes, image, opts) in LANES.items():
-        body = _stage(jf, name)
-        if not body:
-            problems.append(f"no {name} stage")
-            continue
-        if f"timeout(time: {minutes}, unit: 'MINUTES')" not in body:
-            problems.append(f"{name}: the stage timeout is not {minutes} minutes")
-        if "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE')" not in body:
-            problems.append(f"{name}: a failed lane no longer fails the build")
-        if body.find("timeout(") > body.find("catchError("):
-            problems.append(f"{name}: the timeout must wrap catchError, so it fails the lane alone")
-        want = f"sh 'ci/jenkins-lane.sh {lane} {minutes} {image} {opts} -- ci/jenkins-tier.sh {lane}'"
-        if want not in body:
-            problems.append(f"{name}: does not run {want}")
+    lane = _method(jf, "laneBranch")
+    for name, line in LANE_LINES.items():
+        if line not in jf:
+            problems.append(f"{name}: the lane is not {line!r}")
+    for want in ("timeout(time: lane.minutes, unit: 'MINUTES')",
+                 "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE')",
+                 "stage(lane.name)", "sh laneCommand(lane)"):
+        if want not in lane:
+            problems.append(f"laneBranch lacks {want!r}")
+    if not 0 <= lane.find("catchError(") < lane.find("retry(") < lane.find("node(") < lane.find("timeout("):
+        problems.append("laneBranch must nest catchError, retry, node and timeout in that order: "
+                        "a failed lane fails the build, a lost agent runs it again, the bound "
+                        "starts when the node does")
+    command = _method(jf, "laneCommand")
+    want = ("'ci/jenkins-lane.sh ' + lane.id + ' ' + lane.minutes + ' ' + imageExpr(lane.image) "
+            "+ ' ' + lane.opts +\n         ' -- ci/jenkins-tier.sh ' + lane.id")
+    if want not in command:
+        problems.append("laneCommand does not run ci/jenkins-lane.sh <id> <minutes> <image> <opts> "
+                        "-- ci/jenkins-tier.sh <id>")
+    images = _method(jf, "imageExpr")
+    for want in ("'\"$PY_IMAGE\"'", "ci/jenkins-image.sh"):
+        if want not in images:
+            problems.append(f"imageExpr lacks {want!r}")
     return problems
 
 
@@ -225,15 +263,19 @@ def check_tier_commands(tier_script: Path) -> list[str]:
 def check_bounds_fit_the_lanes(jenkinsfile: Path, tier_script: Path) -> list[str]:
     problems = []
     script = tier_script.read_text()
-    jf = jenkinsfile.read_text()
-    for name, (lane, minutes, _, _) in LANES.items():
+    jf = _code(jenkinsfile.read_text())
+    minutes = {}
+    for name, (lane, _) in LANES.items():
+        m = re.search(r"\[name: '" + re.escape(name) + r"', id: '[a-z0-9-]+', minutes: (\d+),", jf)
+        minutes[lane] = int(m.group(1)) if m else 0
+    m = re.search(r"def SHARD_MINUTES = (\d+)", jf)
+    minutes["shard"] = int(m.group(1)) if m else 0
+    for lane, stage_min in minutes.items():
         total = sum(int(b) for b in re.findall(r"scripts/run_bounded\.sh (\d+)",
                                                _tier_arm(script, lane)))
-        m = re.search(r"timeout\(time: (\d+), unit: 'MINUTES'\)", _stage(jf, name))
-        stage_s = int(m.group(1)) * 60 if m else 0
-        if total + LANE_RESERVE_S > stage_s:
-            problems.append(f"{name}: inner bounds {total}s + {LANE_RESERVE_S}s reserve "
-                            f"exceed the {stage_s}s stage timeout")
+        if total + LANE_RESERVE_S > stage_min * 60:
+            problems.append(f"{lane}: inner bounds {total}s + {LANE_RESERVE_S}s reserve "
+                            f"exceed the {stage_min * 60}s stage timeout")
     return problems
 
 
@@ -324,7 +366,8 @@ def check_notify_last(jenkinsfile: Path) -> list[str]:
     first = next((i for i, c in enumerate(calls) if c.startswith("notifyTelegram(")), -1)
     if first < 0:
         problems.append("post { cleanup } does not notify Telegram")
-    elif any(not (c.startswith("def ") or c.startswith("extra:")) for c in calls[:first] + calls[first + 1:]):
+    elif any(not (c.startswith("def ") or c.startswith("extra:") or c.startswith("node(agentLabel())"))
+             for c in calls[:first] + calls[first + 1:]):
         problems.append(f"notifyTelegram is not the last thing in post {{ cleanup }}: {calls}")
     return problems
 
@@ -479,55 +522,66 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("lanes-in-series", "      parallel {\n", "      stages {\n"),
-    ("browser-renamed", "stage('Browser')", "stage('Chrome')"),
-    ("no-reap", "        sh 'ci/jenkins-reap.sh'\n        sh 'git clean -ffdxq'",
-     "        sh 'git clean -ffdxq'"),
+    ("lanes-in-series", "          parallel branches\n", "          echo 'no parallel'\n"),
+    ("gate-renamed", "stage('Gate')", "stage('Tiers')"),
+    ("no-reap", "        sh 'ci/jenkins-reap.sh'\n        sh 'git clean -ffdxq'\n        script {\n          env.BROWSER_IMAGE",
+     "        sh 'git clean -ffdxq'\n        script {\n          env.BROWSER_IMAGE"),
     ("no-browser-image", "ci/jenkins-image.sh browser", "ci/build-browser.sh"),
+    ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"", "cat ci/shard-plan.json"),
     ("ghcr-pull", "env.BROWSER_IMAGE = sh(", "sh 'docker pull ghcr.io/n-orlov/x'\n          env.BROWSER_IMAGE = sh("),
     ("unpinned-python", PY_IMAGE, "python:3.12"),
-    ("no-cross-branch-lock", "    lock('ralphd-ci')\n", ""),
+    ("pipeline-agent", "pipeline {\n  agent none\n", "pipeline {\n  agent { label 'x' }\n"),
+    ("full-lanes-dropped", "FULL_LANES.size()", "0"),
 ])
 def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
     assert check_stages(_mutate(tmp_path, JENKINSFILE, name, old, new)), name
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("fast-timeout-raised", "timeout(time: 45, unit: 'MINUTES')", "timeout(time: 90, unit: 'MINUTES')"),
-    ("fast-uncapped", "fast 45 \"$PY_IMAGE\" --cpus=4 ", "fast 45 \"$PY_IMAGE\" "),
-    ("fast-no-cpu-priority", " --cpu-shares=4096", ""),
-    ("fast-shares-its-cpus", "--cpuset-cpus=0-3", "--cpuset-cpus=4-7"),
-    ("browser-on-the-fast-cpus", "--cpus=4 --cpuset-cpus=4-7 --memory=16g", "--cpus=4 --memory=16g"),
-    ("docker-no-socket", " -v /var/run/docker.sock:/var/run/docker.sock", ""),
-    ("browser-wrong-image", 'browser 60 "$BROWSER_IMAGE"', 'browser 60 "$PY_IMAGE"'),
-    ("lint-bound-drift", "ci/jenkins-lane.sh lint 15", "ci/jenkins-lane.sh lint 30"),
-    ("docker-no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
-     "                sh 'ci/jenkins-lane.sh docker", "{\n                sh 'ci/jenkins-lane.sh docker"),
+    ("lint-timeout-raised", "minutes: 15, image: 'py'", "minutes: 45, image: 'py'"),
+    ("lint-uncapped", "opts: '--cpus=4', first: true", "opts: '', first: true"),
+    ("browser-gate-no-shm", "--pids-limit=4096 --shm-size=1g', first: false, l2: false],\n]\n// Added",
+     "--pids-limit=4096', first: false, l2: false],\n]\n// Added"),
+    ("e2e-full-no-socket", " -v /var/run/docker.sock:/var/run/docker.sock', first: false, l2: true", "', first: false, l2: true"),
+    ("e2e-full-not-l2", "first: false, l2: true]", "first: false, l2: false]"),
+    ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
+    ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
+    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(lane.l2",
+     "{\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(lane.l2"),
+    ("timeout-around-the-queue", "        node(lane.l2 ? dockerAgentLabel() : agentLabel()) {\n          stage(lane.name) {",
+     "        timeout(time: lane.minutes, unit: 'MINUTES') {\n        node(lane.l2 ? dockerAgentLabel() : agentLabel()) {\n          stage(lane.name) {"),
+    ("lane-cmd-without-id", "' -- ci/jenkins-tier.sh ' + lane.id", "' -- ci/jenkins-tier.sh lint'"),
 ])
 def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):
     assert check_lanes(_mutate(tmp_path, JENKINSFILE, name, old, new)), name
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("fast-serial", "-m fast -n 4 --dist loadfile", "-m fast"),
-    ("fast-bound-raised", 'run_bounded.sh 1800 "fast tier"', 'run_bounded.sh 2400 "fast tier"'),
-    ("docker-bound-raised", 'run_bounded.sh 6000 "docker tier"', 'run_bounded.sh 6600 "docker tier"'),
-    ("browser-unwrapped", 'scripts/run_bounded.sh 2400 "browser tier" -- .venv', ".venv"),
+    ("shard-serial", 'workers=(-n 4 --dist loadfile)', "workers=()"),
+    ("shard-bound-raised", 'run_bounded.sh 1200 "shard $id"', 'run_bounded.sh 2400 "shard $id"'),
+    ("shard-shared-coverage-file", 'COVERAGE_FILE="$PWD/.coverage.$id"', 'COVERAGE_FILE="$PWD/.coverage"'),
+    ("shard-no-coverage-plugin", ' --cov=ralphd --cov-config=ci/coveragerc --cov-report=', ""),
+    ("e2e-full-bound-raised", 'run_bounded.sh 6000 "e2e full"', 'run_bounded.sh 6600 "e2e full"'),
+    ("browser-full-unwrapped", 'scripts/run_bounded.sh 2400 "browser full" -- .venv', ".venv"),
+    ("browser-gate-selection-widened", '-m "e2e and browser and gate"', '-m "e2e and browser"'),
+    ("browser-gate-tolerates-any-exit", 'if [ "$status" -eq 5 ]; then', 'if [ "$status" -ne 99 ]; then'),
     ("lint-wider-selection", "--select E9,F63,F7,F821", "--select E"),
     ("no-sandbox-dropped", '"args":["--no-sandbox"]', '"args":[]'),
     ("no-allure-on-exit", "    trap describe EXIT\n    scripts/run_bounded.sh 300", "    scripts/run_bounded.sh 300"),
-    ("docker-images-kept", 'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}"', "true"),
+    ("images-kept", 'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}"', "true"),
 ])
 def test_the_tier_check_rejects_a_broken_tier(tmp_path, name, old, new):
     assert check_tier_commands(_mutate(tmp_path, TIER_SCRIPT, name, old, new)), name
 
 
 def test_the_bounds_check_rejects_bounds_that_outgrow_the_lane(tmp_path):
-    tier = _mutate(tmp_path, TIER_SCRIPT, "docker-7000",
-                   'run_bounded.sh 6000 "docker tier"', 'run_bounded.sh 7000 "docker tier"')
+    tier = _mutate(tmp_path, TIER_SCRIPT, "e2e-7000",
+                   'run_bounded.sh 6000 "e2e full"', 'run_bounded.sh 7000 "e2e full"')
     assert check_bounds_fit_the_lanes(JENKINSFILE, tier)
-    jf = _mutate(tmp_path, JENKINSFILE, "browser-50",
-                 "timeout(time: 60, unit: 'MINUTES')", "timeout(time: 50, unit: 'MINUTES')")
+    jf = _mutate(tmp_path, JENKINSFILE, "browser-full-50",
+                 "id: 'browser-full', minutes: 60", "id: 'browser-full', minutes: 50")
+    assert check_bounds_fit_the_lanes(jf, TIER_SCRIPT)
+    jf = _mutate(tmp_path, JENKINSFILE, "shard-20", "def SHARD_MINUTES = 30", "def SHARD_MINUTES = 20")
     assert check_bounds_fit_the_lanes(jf, TIER_SCRIPT)
 
 
@@ -604,19 +658,19 @@ def test_the_report_check_rejects_a_missing_report(tmp_path, name, old, new):
 
 @pytest.mark.parametrize("name,old,new", [
     ("lint-badge-dropped",
-     "        def lintBadge = addEmbeddableBadgeConfiguration(id: 'lint', subject: 'lint', status: 'not run', color: 'lightgrey')\n",
-     "        def lintBadge = null\n"),
+     "            def lintBadge = addEmbeddableBadgeConfiguration(id: 'lint', subject: 'lint', status: 'not run', color: 'lightgrey')\n",
+     "            def lintBadge = null\n"),
     ("tests-badge-stale", "id: 'tests', subject: 'tests', status: 'not run'", "id: 'tests', subject: 'tests', status: 'unknown'"),
-    ("extra-badge", "        def lintBadge =",
-     "        addEmbeddableBadgeConfiguration(id: 'coverage', subject: 'coverage', status: 'not run', color: 'lightgrey')\n        def lintBadge ="),
+    ("extra-badge", "          def lintBadge =",
+     "          addEmbeddableBadgeConfiguration(id: 'coverage', subject: 'coverage', status: 'not run', color: 'lightgrey')\n          def lintBadge ="),
 ])
 def test_the_badge_check_rejects_a_broken_badge(tmp_path, name, old, new):
     assert check_badges(_mutate(tmp_path, JENKINSFILE, name, old, new)), name
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("notify-not-last", "                       extra: env.CI_NIGHTLY == 'true' ? 'nightly (dev-layout cells)' : null)\n",
-     "                       extra: env.CI_NIGHTLY == 'true' ? 'nightly (dev-layout cells)' : null)\n        sh 'ci/jenkins-reap.sh'\n"),
+    ("notify-not-last", "                         extra: env.CI_NIGHTLY == 'true' ? 'nightly' : null)\n",
+     "                         extra: env.CI_NIGHTLY == 'true' ? 'nightly' : null)\n          sh 'ci/jenkins-reap.sh'\n"),
     ("notify-in-always", "    always {\n", "    always {\n      notifyTelegram(notifyOn: 'ALL')\n"),
     ("cleanup-not-last", "    cleanup {", "    failure {\n      echo 'red'\n    }\n    cleanup {"),
     ("no-library", "@Library('homelab') _", ""),

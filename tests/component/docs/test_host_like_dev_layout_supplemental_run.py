@@ -366,9 +366,12 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
         total,
     )
 
-    ci_text = CI_PIPELINE.read_text()
-    assert "-m docker" in ci_text
-    assert "-m browser" in ci_text
+    # The docker and browser nodes live in tests/e2e/ and run as the full matrix's lanes
+    # (ci/jenkins-tier.sh arms e2e-full and browser-full, named by the Jenkinsfile's FULL_LANES):
+    # `-m "e2e and not browser"` takes the docker nodes, `-m browser` the browser ones.
+    ci_text = CI_PIPELINE.read_text() + (REPO / "ci" / "jenkins-tier.sh").read_text()
+    assert "id: 'e2e-full'" in ci_text and '-m "e2e and not browser"' in ci_text
+    assert "id: 'browser-full'" in ci_text and "-m browser " in ci_text
 
 
 @pytest.mark.parametrize(

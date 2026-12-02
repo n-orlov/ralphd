@@ -310,3 +310,80 @@ def test_the_guard_runs_from_the_command_line_against_a_collection(tmp_path, mon
     out.write_text(json.dumps(plan))
     assert sp.main(["--check", "--out", str(out)]) == 1
     assert "tests/unit/test_a.py::t is in no shard" in capsys.readouterr().err
+
+
+# --- what the Jenkinsfile and the tier script read (--emit, --shard, the re-cut) ------------------
+
+def test_the_plan_holds_the_recorded_seconds_of_every_module_it_cuts():
+    for name, sel in checked_in_plan()["selections"].items():
+        planned = sorted(m for shard in sel["shards"] for m in shard["modules"])
+        assert planned == sorted(sel["module_seconds"]), name
+        total = sum(sel["module_seconds"].values())
+        assert abs(total - sum(s["recorded_seconds"] for s in sel["shards"])) < 0.1 * len(sel["shards"]) + 0.5
+
+
+def test_an_environment_that_asks_for_nothing_or_the_plans_own_cut_leaves_the_plan_as_it_is():
+    plan = checked_in_plan()
+    assert sp.resolve_plan(plan, {}) == plan
+    assert sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": "", "SHARD_COUNT": " "}) == plan
+    assert sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": str(sp.DEFAULT_TARGET_SECONDS)}) == plan
+
+
+def test_a_smaller_target_in_the_environment_re_cuts_the_plan_into_more_shards():
+    plan = checked_in_plan()
+    cut = sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": "60"})
+    before = len(plan["selections"]["component"]["shards"])
+    assert len(cut["selections"]["component"]["shards"]) > before
+    assert cut["generated_with"]["target_seconds"] == 60.0
+    for name, sel in cut["selections"].items():
+        planned = sorted(m for shard in sel["shards"] for m in shard["modules"])
+        assert planned == sorted(plan["selections"][name]["module_seconds"]), name
+
+
+def test_an_explicit_count_in_the_environment_beats_the_target_and_gives_that_many_shards():
+    cut = sp.resolve_plan(checked_in_plan(), {"SHARD_COUNT": "3", "SHARD_TARGET_SECONDS": "60"})
+    assert [len(s["shards"]) for s in cut["selections"].values()] == [3, 3, 2]
+    assert cut["generated_with"]["count_override"] == 3
+
+
+def test_a_re_cut_of_a_plan_without_module_seconds_is_refused():
+    plan = checked_in_plan()
+    del plan["selections"]["unit"]["module_seconds"]
+    with pytest.raises(sp.PlanError, match="module_seconds"):
+        sp.resolve_plan(plan, {"SHARD_COUNT": "2"})
+
+
+def test_emit_names_one_line_per_shard_with_its_label_parameter_and_docker_flag():
+    plan = checked_in_plan()
+    lines = [line.split("\t") for line in sp.emit_lines(plan)]
+    ids = [shard["id"] for sel in plan["selections"].values() for shard in sel["shards"]]
+    assert [l[0] for l in lines] == ids
+    assert {l[2] for l in lines if l[1] == "e2e-gate"} == {"DOCKER_AGENT_LABEL"}
+    assert {l[3] for l in lines if l[1] == "e2e-gate"} == {"true"}
+    assert {l[2] for l in lines if l[1] in ("unit", "component")} == {"AGENT_LABEL"}
+    assert {l[3] for l in lines if l[1] != "e2e-gate"} == {"false"}
+    assert all(len(l) == 5 for l in lines)
+
+
+def test_a_shard_spec_is_the_marker_the_docker_flag_and_its_modules():
+    plan = checked_in_plan()
+    shard = plan["selections"]["e2e-gate"]["shards"][0]
+    assert sp.shard_spec(plan, shard["id"]) == ["marker=e2e and gate", "docker=true", *shard["modules"]]
+    unit = plan["selections"]["unit"]["shards"][0]
+    assert sp.shard_spec(plan, unit["id"])[:2] == ["marker=unit", "docker=false"]
+    with pytest.raises(sp.PlanError, match="no shard"):
+        sp.shard_spec(plan, "unit-99")
+
+
+def test_the_command_line_prints_the_stage_list_and_a_shards_spec(capsys, monkeypatch):
+    monkeypatch.delenv("SHARD_COUNT", raising=False)
+    monkeypatch.delenv("SHARD_TARGET_SECONDS", raising=False)
+    assert sp.main(["--emit"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == sp.emit_lines(checked_in_plan())
+    assert sp.main(["--shard", "e2e-gate-01"]) == 0
+    assert capsys.readouterr().out.splitlines()[:2] == ["marker=e2e and gate", "docker=true"]
+    assert sp.main(["--shard", "nope-01"]) == 2
+    monkeypatch.setenv("SHARD_COUNT", "2")
+    assert sp.main(["--emit"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 6

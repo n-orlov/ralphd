@@ -6,12 +6,19 @@ selections into balanced whole-module shards, and write ci/shard-plan.json.
     ci/shard_plan.py --build-url <a ralphd/ci build's URL>   # durations from its archived junit
     ci/shard_plan.py --junit junit-dir-or-file ...           # durations from local junit XML
     ci/shard_plan.py --check                                 # the shard guard, against collection
+    ci/shard_plan.py --emit                                  # the gate's stages, one line per shard
+    ci/shard_plan.py --shard <id>                            # what one shard runs
 
 How many shards: the count is DERIVED from a target duration of recorded test time per
 shard, never fixed. The target is `--target-seconds`, else $SHARD_TARGET_SECONDS, else
 DEFAULT_TARGET_SECONDS. An explicit count, `--shards` or $SHARD_COUNT, overrides the target
 (for each selection, clipped to its number of modules). A Jenkins parameter of either name
 reaches this script as an environment variable.
+
+`--emit` and `--shard` are what the Jenkinsfile and ci/jenkins-tier.sh read: they take the plan
+as checked in, or re-cut it from the recorded seconds it holds per module when
+$SHARD_TARGET_SECONDS or $SHARD_COUNT asks for a different cut than the plan was written with
+(`resolve_plan`). Neither one collects tests.
 
 A module is never split: a shard holds whole modules, so a module longer than the target is a
 shard on its own. With a target, no shard's recorded time exceeds it unless the shard is one
@@ -212,6 +219,17 @@ def cut(module_seconds: Mapping[str, float], *, target: float | None,
     return shards
 
 
+def _selection_shards(name: str, module_seconds: Mapping[str, float], *,
+                      target: float | None, count: int | None) -> list[dict]:
+    shards = cut(module_seconds, target=target, count=count, together=INSEPARABLE[name])
+    width = max(2, len(str(len(shards))))
+    return [{
+        "id": f"{name}-{i:0{width}d}",
+        "recorded_seconds": round(sum(t for _, t in shard), 1),
+        "modules": [m for m, _ in shard],
+    } for i, shard in enumerate(shards, 1)]
+
+
 def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[str, float], *,
                target: float | None, count: int | None) -> dict:
     selections: dict[str, dict] = {}
@@ -221,18 +239,14 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[s
         for node in nodes:
             module_seconds[module_of(node)] = (module_seconds.get(module_of(node), 0.0)
                                                + durations.get(node, DEFAULT_NODE_SECONDS))
-        shards = cut(module_seconds, target=target, count=count, together=INSEPARABLE[name])
-        width = max(2, len(str(len(shards))))
         selections[name] = {
             "marker": spec["marker"],
             "label_parameter": spec["label_parameter"],
             "needs_docker_label": spec["needs_docker_label"],
             "inseparable": INSEPARABLE[name],
-            "shards": [{
-                "id": f"{name}-{i:0{width}d}",
-                "recorded_seconds": round(sum(t for _, t in shard), 1),
-                "modules": [m for m, _ in shard],
-            } for i, shard in enumerate(shards, 1)],
+            # What a re-cut at another target or count starts from (`resolve_plan`).
+            "module_seconds": {m: round(t, 2) for m, t in sorted(module_seconds.items())},
+            "shards": _selection_shards(name, module_seconds, target=target, count=count),
         }
     return {
         "schema": SCHEMA,
@@ -245,6 +259,53 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[s
         "e2e_gate_inseparable": INSEPARABLE_NOTE,
         "selections": selections,
     }
+
+
+def resolve_plan(plan: Mapping, env: Mapping[str, str]) -> dict:
+    """The plan a build runs: `plan` itself when $SHARD_COUNT and $SHARD_TARGET_SECONDS ask for
+    nothing or for the cut the plan was written with, else the same modules cut again over the
+    recorded seconds per module the plan holds. Every caller (the stage list, each shard's own
+    command) resolves with the same environment, so they agree on what shard `unit-02` is."""
+    if not (str(env.get(COUNT_ENV, "")).strip() or str(env.get(TARGET_ENV, "")).strip()):
+        return dict(plan)
+    target, count = resolve_limits(None, None, env)
+    made = plan.get("generated_with", {})
+    if (target, count) == (made.get("target_seconds"), made.get("count_override")):
+        return dict(plan)
+    out = dict(plan)
+    out["generated_with"] = {**made, "target_seconds": target, "count_override": count}
+    out["selections"] = {}
+    for name, sel in plan["selections"].items():
+        seconds = sel.get("module_seconds")
+        if not seconds:
+            raise PlanError(f"{name}: the plan holds no module_seconds to re-cut: regenerate it")
+        out["selections"][name] = {
+            **sel, "shards": _selection_shards(name, seconds, target=target, count=count)}
+    return out
+
+
+def emit_lines(plan: Mapping) -> list[str]:
+    """One tab-separated line per shard, for the Jenkinsfile to read: id, selection, label
+    parameter, needs a docker host (true/false), recorded seconds."""
+    lines = []
+    for name, sel in plan["selections"].items():
+        for shard in sel["shards"]:
+            lines.append("\t".join([shard["id"], name, sel["label_parameter"],
+                                    "true" if sel["needs_docker_label"] else "false",
+                                    f"{shard['recorded_seconds']:.1f}"]))
+    return lines
+
+
+def shard_spec(plan: Mapping, shard_id: str) -> list[str]:
+    """What one shard runs, as lines: `marker=<-m expression>`, `docker=<true|false>`, then its
+    module paths."""
+    for sel in plan["selections"].values():
+        for shard in sel["shards"]:
+            if shard["id"] == shard_id:
+                return [f"marker={sel['marker']}",
+                        f"docker={'true' if sel['needs_docker_label'] else 'false'}",
+                        *shard["modules"]]
+    raise PlanError(f"no shard {shard_id!r} in the plan")
 
 
 def dump_plan(plan: Mapping) -> str:
@@ -361,10 +422,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shards", type=int,
                     help=f"an explicit shard count per selection; beats the target (or ${COUNT_ENV})")
     ap.add_argument("--out", type=Path, default=PLAN_FILE)
+    ap.add_argument("--emit", action="store_true",
+                    help="print one line per shard of the plan this environment resolves to")
+    ap.add_argument("--shard", metavar="ID",
+                    help="print the marker, docker flag and modules of one shard and exit")
     ap.add_argument("--check", action="store_true",
                     help="run the shard guard on --out against a real collection and exit")
     args = ap.parse_args(argv)
     try:
+        if args.emit or args.shard:
+            plan = resolve_plan(json.loads(args.out.read_text(encoding="utf-8")), os.environ)
+            for line in (emit_lines(plan) if args.emit else shard_spec(plan, args.shard)):
+                print(line)
+            return 0
         membership = collect_markers()
         nodes = select_nodes(membership)
         if args.check:

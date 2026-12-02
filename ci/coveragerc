@@ -1,0 +1,11 @@
+# Coverage for the gate's shards (ci/jenkins-tier.sh shard): every shard writes its own data
+# file, relative to the checkout it ran in, so the controller (ci/jenkins-coverage.sh) can
+# combine files measured under different lane roots without a path map.
+[run]
+source = ralphd
+relative_files = True
+
+[paths]
+source =
+    src/ralphd
+    */src/ralphd
