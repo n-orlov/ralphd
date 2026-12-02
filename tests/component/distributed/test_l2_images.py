@@ -182,3 +182,22 @@ def test_a_rebuilt_wheel_with_new_zip_timestamps_keeps_the_tag(tmp_path):
     one = hashes(plan(tmp_path, "one", w=build("w1", (2020, 2, 2, 0, 0, 0))))
     two = hashes(plan(tmp_path, "two", w=build("w2", (2026, 12, 1, 9, 9, 8))))
     assert one == two
+
+
+def test_the_decoy_provider_of_the_hostile_home_is_declared_by_no_fixture():
+    """The ``pipuser`` variant's ambient ``models.json`` declares a provider nothing in the run
+    names, so a read of it could not pass for the wrong reason (the dev-layout script's own
+    guarantee, now the variant's). The name appears in the variant's Dockerfile and its own node
+    and nowhere else in the tests or the product."""
+    repo = Path(__file__).resolve().parents[3]
+    dockerfile = repo / "src/ralphd/testing/l2/images/worker-pipuser.Dockerfile"
+    marker = '"providers": {"'
+    text = dockerfile.read_text()
+    name = text[text.index(marker) + len(marker):].split('"', 1)[0]
+    assert name.startswith("l2-") and name.endswith("-decoy-provider"), name
+    allowed = {dockerfile, repo / "tests/e2e/test_l2_install_variants_docker.py"}
+    hits = [p for root in (repo / "tests", repo / "src") for p in root.rglob("*")
+            if p.is_file() and p.suffix in {".py", ".yaml", ".yml", ".json", ".sh", ".Dockerfile"}
+            and p not in allowed and p != Path(__file__) and name in p.read_text(errors="ignore")]
+    assert hits == [], f"{name!r} is used outside its variant: {hits}"
+    assert name in (repo / "tests/e2e/test_l2_install_variants_docker.py").read_text()

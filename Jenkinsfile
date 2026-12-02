@@ -7,9 +7,10 @@
 //   Fast     -m fast -n 4, python:3.12.3               45 min, CPUs 0-3, 12 GB
 //   Docker   -m docker, host docker socket             120 min, 4 CPUs, 12 GB
 //   Browser  -m browser, playwright-cli + Chrome       60 min, 4 CPUs, 16 GB
-// main also runs nightly (02:23) in the nightly lane, which adds the six
-// dev-layout cells (docs/testing.md); the EXTENDED parameter asks for it on
-// demand. Reports are Jenkins HTML reports on the build page ("Allure", "CI
+// main also runs nightly (02:23) in the nightly lane, which adds the arm64
+// image build when a label names an agent; the EXTENDED parameter asks for
+// it on demand. The install variants (docs/testing.md) are docker-tier nodes
+// and run in the Docker lane. Reports are Jenkins HTML reports on the build page ("Allure", "CI
 // summary"), built in post { always } so a red build still has them.
 //
 // Telegram: notifyTelegram from the homelab shared library
@@ -36,7 +37,7 @@ pipeline {
 
   parameters {
     booleanParam(name: 'EXTENDED', defaultValue: false,
-                 description: 'Nightly lane: also run the six dev-layout cells')
+                 description: 'Nightly lane: also build the arm64 image when ARM64_AGENT_LABEL names an agent')
     string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there. Empty: no arm64 build')
   }
@@ -62,7 +63,7 @@ pipeline {
           // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
           env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
           if (nightly) {
-            currentBuild.description = 'nightly (dev-layout cells)'
+            currentBuild.description = 'nightly'
           }
         }
         // The workspace persists between builds: hand back what the last
@@ -121,31 +122,6 @@ pipeline {
                 sh 'ci/jenkins-lane.sh browser 60 "$BROWSER_IMAGE" --cpus=4 --cpuset-cpus=4-7 --memory=16g --pids-limit=4096 --shm-size=1g -- ci/jenkins-tier.sh browser'
               }
             }
-          }
-        }
-      }
-    }
-
-    // Six cells (three images x PYTHONUSERBASE exported/unset), 2 CPUs each,
-    // three at a time: one wave per mode.
-    stage('Dev-layout cells') {
-      when { environment name: 'CI_NIGHTLY', value: 'true' }
-      steps {
-        script {
-          for (mode in ['exported', 'unset']) {
-            def cells = [:]
-            for (image in ['ubuntu:24.04', 'python:3.11-slim', 'python:3.14-slim']) {
-              def cellImage = image
-              def cellMode = mode
-              cells[cellImage + ' ' + cellMode] = {
-                timeout(time: 120, unit: 'MINUTES') {
-                  catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                    sh "CELL_MINUTES=120 ci/jenkins-devlayout.sh '${cellImage}' ${cellMode}"
-                  }
-                }
-              }
-            }
-            parallel cells
           }
         }
       }
@@ -229,7 +205,7 @@ pipeline {
       script {
         def watched = env.BRANCH_NAME == 'main' || env.CI_NIGHTLY == 'true'
         notifyTelegram(notifyOn: 'ALL', silent: watched ? null : true,
-                       extra: env.CI_NIGHTLY == 'true' ? 'nightly (dev-layout cells)' : null)
+                       extra: env.CI_NIGHTLY == 'true' ? 'nightly' : null)
       }
     }
   }

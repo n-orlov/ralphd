@@ -5,8 +5,7 @@ Telegram notification and the README badge block.
 The Jenkinsfile is small and declarative, so it is read as text: stages are
 found by `stage('<name>') {` and cut at their matching brace, comment lines
 are dropped before matching. The per-tier commands live in
-`ci/jenkins-tier.sh` (one `case` arm per tier) and the dev-layout cell in
-`ci/jenkins-devlayout.sh`; both are pinned here too.
+`ci/jenkins-tier.sh` (one `case` arm per tier), which is pinned here too.
 
 Every check returns a list of problems. Each one is run against the real
 files (no problems) and against mutated fixtures: a copy edited back to a
@@ -20,11 +19,12 @@ from pathlib import Path
 
 import pytest
 
+from tests import dev_layout_removal
+
 REPO = Path(__file__).resolve().parent.parent.parent
 JENKINSFILE = REPO / "Jenkinsfile"
 TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
 LANE_SCRIPT = REPO / "ci" / "jenkins-lane.sh"
-DEVLAYOUT_SCRIPT = REPO / "ci" / "jenkins-devlayout.sh"
 IMAGE_SCRIPT = REPO / "ci" / "jenkins-image.sh"
 README = REPO / "README.md"
 
@@ -33,7 +33,7 @@ PY_IMAGE = (
     "3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6"
 )
 
-STAGES = ["Prepare", "Tiers", "Lint", "Fast", "Docker", "Browser", "Dev-layout cells", "Arm64 image"]
+STAGES = ["Prepare", "Tiers", "Lint", "Fast", "Docker", "Browser", "Arm64 image"]
 
 # stage -> (lane, stage timeout minutes, image, docker run options)
 LANES = {
@@ -83,21 +83,13 @@ TIER_BOUNDS = {"lint": [300, 300], "fast": [300, 1800],
 LANE_RESERVE_S = 300
 
 NIGHTLY_CRON = "cron(env.BRANCH_NAME == 'main' ? '23 2 * * *' : '')"
-CELL_IMAGES = ["ubuntu:24.04", "python:3.11-slim", "python:3.14-slim"]
-CELL_MODES = ["exported", "unset"]
-CELL_COMMANDS = [
-    'scripts/run_bounded.sh" 6300 "dev-layout cell" -- docker run --rm --cpus="2"',
-    "-e HOST_LIKE_DEV_LAYOUT_ALLURE_DIR=/allure-results",
-    "-e PIP_DEFAULT_TIMEOUT=60",
-    "-e PIP_RETRIES=10",
-    "-e HOST_LIKE_DEV_LAYOUT_PIP_CACHE_DIR=/pip-cache",
-    "-v ci-pip-cache:/pip-cache",
-    '-e HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE="$CELL_MODE"',
-    '-v "$WS:/src-ro:ro"',
-    "cp -a /src-ro /src",
-    'setpriv --reuid=1000 --regid="$CELL_GID" --init-groups env HOME="$CELL_HOME" '
-    "scripts/host_like_dev_layout.sh",
-]
+
+# What the removed dev-layout cells were, as text the planted reintroductions below put back (the
+# cell stage as the Jenkinsfile had it, the container run of the cell script, its clone line). The
+# removal guard (tests/dev_layout_removal.py) must reject each, whatever shape the cell is in.
+CELL_STAGE = '    stage(\'Dev-layout cells\') {\n      when { environment name: \'CI_NIGHTLY\', value: \'true\' }\n      steps {\n        script {\n          for (mode in [\'exported\', \'unset\']) {\n            def cells = [:]\n            for (image in [\'ubuntu:24.04\', \'python:3.11-slim\', \'python:3.14-slim\']) {\n              def cellImage = image\n              def cellMode = mode\n              cells[cellImage + \' \' + cellMode] = {\n                timeout(time: 120, unit: \'MINUTES\') {\n                  catchError(buildResult: \'FAILURE\', stageResult: \'FAILURE\') {\n                    sh "CELL_MINUTES=120 ci/jenkins-devlayout.sh \'${cellImage}\' ${cellMode}"\n                  }\n                }\n              }\n            }\n            parallel cells\n          }\n        }\n      }\n    }\n'
+CELL_SCRIPT = '"$src/scripts/run_bounded.sh" 6300 "dev-layout cell" -- docker run --rm --cpus="2" \\\n  --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \\\n  -e HOST_LIKE_DEV_LAYOUT_ALLURE_DIR=/allure-results \\\n  -v "$results:/allure-results" \\\n  -e PIP_DEFAULT_TIMEOUT=60 \\\n  -e PIP_RETRIES=10 \\\n  -e HOST_LIKE_DEV_LAYOUT_PIP_CACHE_DIR=/pip-cache \\\n  -v ci-pip-cache:/pip-cache \\\n  -e HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE="$CELL_MODE" \\\n  -e CELL_IMAGE="$CELL_IMAGE" \\\n  -v "$WS:/src-ro:ro" \\\n  "$CELL_IMAGE" \\\n  bash -c \'\n    set -euo pipefail\n    cp -a /src-ro /src\n    apt-get update -qq\n    apt-get install -y -qq git curl >/dev/null\n    if [ "$CELL_IMAGE" = "ubuntu:24.04" ]; then\n      apt-get install -y -qq python3 python3-pip >/dev/null\n    fi\n    getent passwd 1000 >/dev/null || useradd -u 1000 -m -s /bin/bash dev\n    CELL_USER="$(getent passwd 1000 | cut -d: -f1)"\n    CELL_HOME="$(getent passwd 1000 | cut -d: -f6)"\n    CELL_GID="$(getent passwd 1000 | cut -d: -f4)"\n    mkdir -p "$CELL_HOME"\n    chown -R 1000:"$CELL_GID" "$CELL_HOME" /src /pip-cache /allure-results\n    cd /src\n    setpriv --reuid=1000 --regid="$CELL_GID" --init-groups env HOME="$CELL_HOME" scripts/host_like_dev_layout.sh\n  \'\n'
+CELL_CLONE = 'git clone --quiet --local --no-hardlinks --no-checkout "$ws" "$src"'
 
 BADGE_IDS = ["tests", "lint"]
 BADGE_BASE = "https://int21h.mooo.com/jenkins-static/ralphd/ci/main/"
@@ -245,9 +237,8 @@ def check_bounds_fit_the_lanes(jenkinsfile: Path, tier_script: Path) -> list[str
     return problems
 
 
-def check_nightly(jenkinsfile: Path, devlayout_script: Path) -> list[str]:
+def check_nightly(jenkinsfile: Path) -> list[str]:
     jf = jenkinsfile.read_text()
-    cell = devlayout_script.read_text()
     problems = []
     if NIGHTLY_CRON not in jf:
         problems.append("main is not built nightly at '23 2 * * *'")
@@ -256,22 +247,6 @@ def check_nightly(jenkinsfile: Path, devlayout_script: Path) -> list[str]:
     if ("params.EXTENDED ||" not in jf
             or "getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause')" not in jf):
         problems.append("the nightly lane is not chosen from EXTENDED and the timer cause")
-    stage = _stage(jf, "Dev-layout cells")
-    if "when { environment name: 'CI_NIGHTLY', value: 'true' }" not in stage:
-        problems.append("the dev-layout cells do not run on nightly builds only")
-    if f"for (mode in {CELL_MODES!r})".replace('"', "'") not in stage:
-        problems.append(f"the cells are not one wave per mode {CELL_MODES}")
-    images = "[" + ", ".join(f"'{i}'" for i in CELL_IMAGES) + "]"
-    if f"for (image in {images})" not in stage:
-        problems.append(f"the cell images are not {CELL_IMAGES}")
-    for want in ("timeout(time: 120, unit: 'MINUTES')", "parallel cells",
-                 "CELL_MINUTES=120 ci/jenkins-devlayout.sh",
-                 "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE')"):
-        if want not in stage:
-            problems.append(f"the dev-layout stage lacks {want!r}")
-    for want in CELL_COMMANDS:
-        if want not in cell:
-            problems.append(f"ci/jenkins-devlayout.sh lacks {want!r}")
     return problems
 
 
@@ -386,26 +361,22 @@ def check_images(image_script: Path) -> list[str]:
     return problems
 
 
-CHECKOUT_CLONES = {
-    "ci/jenkins-lane.sh": 'git clone --quiet --local --no-hardlinks --no-checkout "$ws" "$root/src"',
-    "ci/jenkins-devlayout.sh": 'git clone --quiet --local --no-hardlinks --no-checkout "$ws" "$src"',
-}
+CHECKOUT_CLONE = 'git clone --quiet --local --no-hardlinks --no-checkout "$ws" "$root/src"'
 
 
-def check_checkouts(lane_script: Path, devlayout_script: Path) -> list[str]:
+def check_checkouts(lane_script: Path) -> list[str]:
     """A lane's checkout never shares an inode with the workspace's .git: the
     lane chowns its tree to uid 1000, so a hardlinked pack would change owner
     in the workspace too and the next clone could not link it."""
     problems = []
-    for script, (name, want) in zip((lane_script, devlayout_script), CHECKOUT_CLONES.items()):
-        text = script.read_text()
-        if want not in text:
-            problems.append(f"{name} lacks {want!r}")
-        for line in text.splitlines():
-            if line.strip().startswith("#"):
-                continue
-            if "git clone" in line and "--no-hardlinks" not in line:
-                problems.append(f"{name} clones with hardlinks: {line.strip()!r}")
+    text = lane_script.read_text()
+    if CHECKOUT_CLONE not in text:
+        problems.append(f"ci/jenkins-lane.sh lacks {CHECKOUT_CLONE!r}")
+    for line in text.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        if "git clone" in line and "--no-hardlinks" not in line:
+            problems.append(f"ci/jenkins-lane.sh clones with hardlinks: {line.strip()!r}")
     return problems
 
 
@@ -428,7 +399,7 @@ def test_the_inner_bounds_fit_inside_each_lane_timeout():
 
 
 def test_main_runs_the_nightly_lane_by_cron_or_extended():
-    assert check_nightly(JENKINSFILE, DEVLAYOUT_SCRIPT) == []
+    assert check_nightly(JENKINSFILE) == []
 
 
 def test_the_reports_are_built_and_published_after_every_build():
@@ -452,7 +423,7 @@ def test_lane_images_are_built_on_the_agent_by_content_hash():
 
 
 def test_lane_checkouts_are_copied_not_hardlinked():
-    assert check_checkouts(LANE_SCRIPT, DEVLAYOUT_SCRIPT) == []
+    assert check_checkouts(LANE_SCRIPT) == []
 
 
 @pytest.mark.parametrize("which,old,new", [
@@ -461,12 +432,13 @@ def test_lane_checkouts_are_copied_not_hardlinked():
     ("lane", 'git -C "$root/src" checkout', 'git clone --local "$ws" "$root/extra"\ngit -C "$root/src" checkout'),
 ])
 def test_the_checkout_check_rejects_a_hardlinked_clone(tmp_path, which, old, new):
-    lane, devlayout = LANE_SCRIPT, DEVLAYOUT_SCRIPT
     if which == "lane":
-        lane = _mutate(tmp_path, LANE_SCRIPT, which, old, new)
+        assert check_checkouts(_mutate(tmp_path, LANE_SCRIPT, which, old, new)), (which, old)
     else:
-        devlayout = _mutate(tmp_path, DEVLAYOUT_SCRIPT, which, old, new)
-    assert check_checkouts(lane, devlayout), (which, old)
+        # the cell script is removed: a cell script back with a hardlinked clone is rejected
+        assert old in CELL_CLONE
+        root = _planted_tree(tmp_path, {"ci/jenkins-devlayout.sh": CELL_CLONE.replace(old, new)})
+        assert dev_layout_removal.removed_problems(root), (which, old)
 
 
 def test_no_github_actions_workflow_is_left():
@@ -493,6 +465,17 @@ def _mutate(tmp_path: Path, source: Path, name: str, old: str, new: str) -> Path
     out = tmp_path / f"{name}-{source.name}"
     out.write_text(text.replace(old, new, 1))
     return out
+
+
+def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
+    """A lane tree holding the current Jenkinsfile, with ``files`` written on top."""
+    root = tmp_path / "planted"
+    root.mkdir()
+    (root / "Jenkinsfile").write_text(JENKINSFILE.read_text())
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
 
 
 @pytest.mark.parametrize("name,old,new", [
@@ -561,7 +544,16 @@ def test_the_bounds_check_rejects_bounds_that_outgrow_the_lane(tmp_path):
      "timeout(time: 240, unit: 'MINUTES') {\n                  catchError"),
 ])
 def test_the_nightly_check_rejects_a_broken_jenkinsfile(tmp_path, name, old, new):
-    assert check_nightly(_mutate(tmp_path, JENKINSFILE, name, old, new), DEVLAYOUT_SCRIPT), name
+    if old in CELL_STAGE and old not in JENKINSFILE.read_text():
+        # a cell stage put back into the Jenkinsfile, in any of its shapes, is rejected
+        jf = JENKINSFILE.read_text().replace("    // The full matrix's arm64 build",
+                                             CELL_STAGE.replace(old, new, 1)
+                                             + "\n    // The full matrix's arm64 build", 1)
+        root = _planted_tree(tmp_path, {})
+        (root / "Jenkinsfile").write_text(jf)
+        assert dev_layout_removal.removed_problems(root), name
+        return
+    assert check_nightly(_mutate(tmp_path, JENKINSFILE, name, old, new)), name
 
 
 ARM64_SCRIPT = REPO / "ci" / "jenkins-arm64-image.sh"
@@ -593,7 +585,10 @@ def test_the_arm64_check_rejects_a_broken_stage(tmp_path, name, old, new):
     ("writable-source", '-v "$WS:/src-ro:ro"', '-v "$WS:/src-ro"'),
 ])
 def test_the_nightly_check_rejects_a_broken_cell(tmp_path, name, old, new):
-    assert check_nightly(JENKINSFILE, _mutate(tmp_path, DEVLAYOUT_SCRIPT, name, old, new)), name
+    # the cell script is removed: it back, in any of its shapes, is rejected
+    assert old in CELL_SCRIPT, name
+    root = _planted_tree(tmp_path, {"ci/jenkins-devlayout.sh": CELL_SCRIPT.replace(old, new, 1)})
+    assert dev_layout_removal.removed_problems(root), name
 
 
 @pytest.mark.parametrize("name,old,new", [
@@ -627,6 +622,8 @@ def test_the_badge_check_rejects_a_broken_badge(tmp_path, name, old, new):
     ("no-library", "@Library('homelab') _", ""),
 ])
 def test_the_notify_check_rejects_a_misplaced_notification(tmp_path, name, old, new):
+    # the nightly build's description lost its cells (the parameters keep their ids)
+    old, new = (x.replace("nightly (dev-layout cells)", "nightly") for x in (old, new))
     jf = _mutate(tmp_path, JENKINSFILE, name, old, new)
     if name == "cleanup-not-last":
         # failure {} before cleanup {} is fine; moving cleanup first is not.

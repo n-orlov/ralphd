@@ -49,17 +49,22 @@ ROLES: dict[str, dict] = {
     "git": {"base": "alpine:3.21", "copy": []},
     # install variants of the worker (PRD E.1), each built from the tree's wheel. Not part of the
     # stack's roles: Stack.variant_worker ensures one when a test asks for it.
-    "worker-pipx": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control", "wheels"]},
-    "worker-pipuser": {"base": "python:3.11-slim",
-                       "copy": ["requirements-proto.txt", "l2control", "wheels"]},
 }
-VARIANTS = ("pipx", "pipuser")
+# variant -> the base image its worker is built on. Together they cover Python 3.11 (the floor,
+# ``pipuser``) up to 3.14 (the newest supported, ``uvtool``).
+VARIANT_BASES = {"pipx": PY_BASE, "pipuser": "python:3.11-slim", "uvtool": "python:3.14-slim",
+                 "venv": "python:3.13-slim", "jobimage": "python:3.12-slim-bookworm",
+                 "selfdev": "debian:trixie-slim"}
+VARIANTS = tuple(VARIANT_BASES)
+for _v, _base in VARIANT_BASES.items():
+    ROLES[f"worker-{_v}"] = {"base": _base,
+                             "copy": ["requirements-proto.txt", "l2control", "wheels"]}
 # the roles of the stack itself: planned and ensured with it. A variant is planned when asked for.
 STACK_ROLES = tuple(r for r in ROLES if not r.startswith("worker-"))
 # the image each placement role runs
 ROLE_IMAGE = {"controller": "controller", "cli": "cli", "git": "git",
-              "worker-1": "worker", "worker-2": "worker", "worker-pipx": "worker-pipx",
-              "worker-pipuser": "worker-pipuser"}
+              "worker-1": "worker", "worker-2": "worker",
+              **{f"worker-{v}": f"worker-{v}" for v in VARIANTS}}
 ARCH = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64", "amd64": "amd64"}
 
 

@@ -4834,11 +4834,12 @@ environment-only shape cannot reach:
   re-reads that skill's `SKILL.md` and reports on stdout whether it
   survived — the #83 class is exactly a suite run silently deleting it.
 
-`tests/component/docs/test_host_like_dev_layout_script.py` proves the mechanism the same
-way `tests/component/docs/test_host_like_pytest_script.py` does for the environment-only
-script: a probe module executed through the script, its assertions read
-back from inside that subprocess, plus a check that the post-run survival
-report actually appears.
+`tests/component/docs/test_host_like_dev_layout_mechanics.py` proves the script's own mechanics the
+same way `tests/component/docs/test_host_like_pytest_script.py` does for the environment-only
+script, with the install recorded by a stub interpreter. What the layout guarantees about an
+installed ralphd (the import path follows `$HOME`, the console scripts resolve into the user base, an
+ambient `models.json` is left alone) is checked by the L2 install-variant workers (`docs/testing.md`):
+the nightly dev-layout cells that once ran this script are removed.
 
 The script's own pytest invocation defaults to the `fast` tier (task 076),
 since the `docker`/`browser` tiers it drops that way are already
@@ -4846,7 +4847,7 @@ gate-blocking in the Jenkinsfile's Docker and Browser lanes. Task cure-01-01-2 (
 criterion 3) closes the remaining gap that default left: the `nightly`-
 marked nodes and this script's own test module, neither `fast` nor `docker`
 nor `browser`, went uncovered by every CI lane. For the exact shape
-the nightly dev-layout cell calls this script with -- no
+a nightly dev-layout cell called this script with -- no
 `HOST_LIKE_DEV_LAYOUT_TIER` override, no pytest argument of its own -- the
 script now also runs a second pytest pass, in the same already-built
 `$HOME`/user base, selecting `-m "not fast and not smoke and not docker and

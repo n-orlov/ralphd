@@ -384,3 +384,32 @@ def test_the_variants_are_built_from_the_wheel_and_not_planned_with_the_stack(tm
     base = {r: stack.images.planned[r].base for r in ("worker-pipx", "worker-pipuser")}
     assert base["worker-pipx"].startswith("python:3.12-slim@")
     assert base["worker-pipuser"].startswith("python:3.11-slim@"), "the Python floor"
+
+
+def test_each_of_the_six_variants_has_an_image_from_the_wheel_and_one_e2e_node(tmp_path):
+    import re
+    from pathlib import Path
+
+    from ralphd.testing.l2 import stack as stack_mod
+    from ralphd.testing.l2.images import ROLE_IMAGE, ROLES, VARIANT_BASES, VARIANTS
+
+    assert set(VARIANTS) == {"pipx", "pipuser", "uvtool", "venv", "jobimage", "selfdev"}
+    daemon, stack = make_stack(tmp_path)
+    for i, base in enumerate(sorted(set(VARIANT_BASES.values()) - set(daemon.bases))):
+        daemon.bases[base] = "sha256:" + f"{i + 1:x}" * 64
+    e2e = Path(__file__).resolve().parents[2] / "e2e"
+    nodes = "".join(p.read_text() for p in e2e.glob("test_l2_install_variants*_docker.py"))
+    pythons = set()
+    for variant in VARIANTS:
+        role = f"worker-{variant}"
+        assert ROLE_IMAGE[role] == role and ROLES[role]["base"] == VARIANT_BASES[variant]
+        assert role in stack_mod.MEM and role in stack_mod.VOLUMES
+        planned = stack.images.plan_role(role)
+        assert list((planned.ctx / "wheels").glob("ralphd-*.whl")), variant
+        text = (planned.ctx / "Dockerfile").read_text()
+        assert "/tmp/wheels/ralphd-" in text and f"L2_VARIANT={variant}" in text, variant
+        assert len(re.findall(rf'variant_worker\("{variant}"\)', nodes)) == 1, variant
+        m = re.match(r"python:(\d+\.\d+)", VARIANT_BASES[variant])
+        pythons.add(m.group(1) if m else "distribution")
+    # the floor and the newest supported Python, and the self-dev host's own interpreter
+    assert {"3.11", "3.14"} <= pythons and "distribution" in pythons, pythons

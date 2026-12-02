@@ -53,6 +53,13 @@ def test_a_pip_user_worker_under_a_hostile_home_signs_up_and_finishes_a_stub_job
             "import sys, ralphd; print(sys.version_info[:2], ralphd.__file__)").stdout.strip()
         assert probe.startswith("(3, 11)"), probe
         assert "/home/l2/.local/lib/python3.11/site-packages/ralphd/" in probe, probe
+        # the console script on PATH is the user-base one, and the interpreter is not PEP 668
+        # marked, so the install needed no --break-system-packages
+        which = l2_stack.exec(worker, "sh", "-c", "command -v ralphctl").stdout.strip()
+        assert which == "/home/l2/.local/bin/ralphctl", which
+        stdlib = l2_stack.exec(worker, "python", "-c",
+                               "import sysconfig; print(sysconfig.get_path('stdlib'))").stdout.strip()
+        assert l2_stack.exec(worker, "sh", "-c", f"test ! -e {stdlib}/EXTERNALLY-MANAGED").returncode == 0
         # the ambient file the engine ran beside is as it was
         assert l2_stack.exec(worker, "cat", MODELS).stdout == before
         assert "l2-pipuser-decoy-provider" in before

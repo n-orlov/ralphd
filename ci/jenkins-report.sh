@@ -28,7 +28,7 @@ rm -rf allure-results allure-report allure-history junit ci-summary
 mkdir -p allure-results junit ci-summary
 
 shopt -s nullglob
-sources=(.lanes/*/src/allure-results-* .lanes/devlayout/results/*)
+sources=(.lanes/*/src/allure-results-*)
 for d in "${sources[@]}"; do
   [ -d "$d" ] && cp -r "$d"/. allure-results/
 done

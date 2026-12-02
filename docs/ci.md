@@ -25,9 +25,9 @@ build's counts: look at the Jenkins build itself.
   never cancelled by a newer push, it finishes and the next one starts.
 - Builds of different branches never overlap either: the whole pipeline holds
   the lockable resource `ralphd-ci` (plugin `lockable-resources` on the
-  controller), and a waiting build queues on it. The lanes and cells are sized
-  for the whole agent; on 21 Oct 2026 a nightly whose lanes ran beside another
-  branch's dev-layout cells took the fast tier past its 1800 s bound.
+  controller), and a waiting build queues on it. The lanes are sized for the
+  whole agent; on 21 Oct 2026 a nightly whose lanes ran beside another
+  branch's cells took the fast tier past its 1800 s bound.
 - The workspace persists between builds, so the Prepare stage first hands back
   whatever the previous build's containers wrote (`ci/jenkins-reap.sh`) and
   then cleans to the checkout (`git clean -ffdx`).
@@ -38,7 +38,6 @@ build's counts: look at the Jenkins build itself.
 |---|---|
 | Prepare | Decides whether this is a nightly build, reaps leftovers, builds the two lane images if their tag is missing: `ci/jenkins-image.sh browser` (from `ci/browser/Dockerfile`) and `ci/jenkins-image.sh docker-tier` (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI). Each is tagged `ralphd-<name>-ci:<hash>`, the hash of the files under `ci/<name>/`, so an unchanged directory is never rebuilt and nothing is pulled from or pushed to a registry. |
 | Tiers | Four lanes in parallel, below. A failed lane marks the build red; the other lanes still finish. |
-| Dev-layout cells | Nightly only, below. |
 | Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set, below. |
 
 Each lane is `ci/jenkins-lane.sh <lane> <minutes> <image> <docker options> --
@@ -77,13 +76,12 @@ build) and removes them when it exits.
 
 **Nightly lane:** `main` is built every day at 02:23 (`cron`, on `main` only),
 and any build started with the `EXTENDED` parameter (off by default) runs the
-same way: after the tiers, the Dev-layout cells stage runs the six
-`scripts/host_like_dev_layout.sh` cells (`ubuntu:24.04`, `python:3.11-slim`,
-`python:3.14-slim`, each with `PYTHONUSERBASE` exported and unset) through
-`ci/jenkins-devlayout.sh`, in two waves of three (one per mode), 2 CPUs and
-120 minutes each. Every cell gets `PIP_DEFAULT_TIMEOUT=60` and
-`PIP_RETRIES=10`, and the `ci-pip-cache` docker volume as its pip cache. The
-build description says "nightly".
+same way, plus the Arm64 image stage below. The build description says
+"nightly". The six dev-layout cells that once ran here are gone
+(`ci/jenkins-devlayout.sh`, its stage and its test module): the install-variant
+workers in the Docker lane check what they did (`docs/testing.md`), and a guard
+(`tests/unit/test_dev_layout_removal_guard.py`) fails when one of those files
+comes back or a lane references it.
 
 **Arm64 image:** the full matrix (a nightly or `EXTENDED` build) also builds
 `container/Dockerfile` for `linux/arm64` on an arm64 agent
@@ -123,7 +121,7 @@ build has them too (`ci/jenkins-report.sh`):
 
 - **Test Result**: the lanes' JUnit files. It never marks a build unstable on
   its own: the lanes decide.
-- **Allure**: every lane's (and every cell's) Allure results merged into one
+- **Allure**: every lane's Allure results merged into one
   report by `scripts/allure_report.sh`. Its `history/` is archived as
   `allure-history/` and copied into the next build of the same branch, so
   trends carry over per branch. `scripts/allure_env.sh` writes the commit,
@@ -147,8 +145,8 @@ build has them too (`ci/jenkins-report.sh`):
 
 ## Bounds, timeouts and aborts
 
-Every step that can consume real wall clock (each venv build, each tier, each
-cell) runs under **`scripts/run_bounded.sh <seconds> <label> -- <command...>`**,
+Every step that can consume real wall clock (each venv build, each tier)
+runs under **`scripts/run_bounded.sh <seconds> <label> -- <command...>`**,
 whose bound is set below the lane's stage timeout and clamped further to what
 is left of it (`RALPHD_JOB_STARTED_AT`, `RALPHD_JOB_BOUND_MINUTES`, less a
 120 s tail). If the bound wins, it records the expiry first -- a
@@ -157,8 +155,7 @@ in the lane's `RALPHD_TIMEOUT_EVIDENCE_DIR` -- then sends TERM, KILL after a
 grace period, and exits 1: an ordinary failure, with the reason in the log.
 
 The inner bounds per lane (seconds) are pinned and never raised: lint 300 +
-300, fast 300 + 1800, docker 600 + 6000, browser 600 + 2400, a dev-layout cell
-6300 (plus 300 for the image pull). Each lane's sum stays under its stage
+300, fast 300 + 1800, docker 600 + 6000, browser 600 + 2400. Each lane's sum stays under its stage
 timeout less a 300 s reserve.
 
 So a red lane is one of three things, and the build tells which:
@@ -177,7 +174,7 @@ So a red lane is one of three things, and the build tells which:
 against a mutated fixture: the stage order and parallel lanes, each lane's
 command, image, limits and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,
-`EXTENDED` and cells, the reports, the badges, `notifyTelegram` last in
+`EXTENDED`, the reports, the badges, `notifyTelegram` last in
 cleanup, the README badge block, and that the lane images are built locally
 by content hash. `tests/component/engine/test_run_bounded_timeout_marker.py` holds
 `scripts/run_bounded.sh` to the behaviour above.

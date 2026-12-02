@@ -34,7 +34,7 @@ from .docker import (
     label_args,
     lines,
 )
-from .images import ROLE_IMAGE, ImageSet
+from .images import ROLE_IMAGE, VARIANTS, ImageSet
 from .placement import ROLES, WORKERS, Placement
 from .records import Records
 from .scenario import DEFAULT_DEADLINE, Scenario, last_json
@@ -46,10 +46,10 @@ PROXY_CONTROL_PORT = 8099
 MAX_AGE_S = 3 * 3600
 PORTS = {"controller": 8000, "git": 9418}
 MEM = {"controller": "1g", "cli": "512m", "git": "512m", "worker-1": "3g", "worker-2": "3g",
-       "worker-pipx": "3g", "worker-pipuser": "3g"}
+       **{f"worker-{v}": "3g" for v in VARIANTS}}
 # role -> (volume purpose, mount point): state that outlives a container restart
 VOLUMES = {"controller": "/state", "git": "/srv/repos", "worker-1": "/state",
-           "worker-2": "/state", "worker-pipx": "/state", "worker-pipuser": "/state"}
+           "worker-2": "/state", **{f"worker-{v}": "/state" for v in VARIANTS}}
 # Image Dockerfiles run as uid 1000 and create the mount points, so a fresh volume is theirs.
 KINDS = ("containers", "networks", "volumes")
 
@@ -351,7 +351,7 @@ class Stack:
 
     @contextlib.contextmanager
     def variant_worker(self, variant: str) -> Iterator[str]:
-        """Start one install-variant worker (``pipx`` or ``pipuser``) next to the stack's own,
+        """Start one install-variant worker (one of ``VARIANTS``) next to the stack's own,
         wait until it has signed up with the controller, hand over its worker id, and remove it by
         its recorded id on exit."""
         role = f"worker-{variant}"

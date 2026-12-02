@@ -1,12 +1,13 @@
-"""Task 008 (v0.12 requirement D, #84): `scripts/host_like_dev_layout.sh` is
-the third host-shape layout -- a user-base editable install plus a
-populated, hostile `$HOME` -- sibling to `scripts/host_like_pytest.sh` (see
-that script's header for why sibling, not mode). This test proves the
-mechanism the same way `tests/component/docs/test_host_like_pytest_script.py` proves
-`host_like_pytest.sh`'s: by writing a throwaway probe module the script
-actually execs and asserting the environment properties from *inside* that
-subprocess, plus asserting the script's own post-run skill-survival report.
-"""
+"""The mechanics of `scripts/host_like_dev_layout.sh` itself (a developer's hostile-`$HOME`
+user-base layout), the guarantees no install variant can observe because they are about the script:
+its refusal of a venv interpreter, the order and wiring of its install, the PEP 668 flag decision,
+the tier selection and its shape check, the exit status, and the header's claims about them.
+
+What the layout guarantees about an installed ralphd (the import path follows `$HOME`, the console
+scripts resolve into the user base, an ambient `models.json` is left alone) is checked by the L2
+install-variant nodes (`tests/e2e/test_l2_install_variants_docker.py`), and the script's installs
+here are recorded by a stub interpreter instead of performed, so no node needs a network or a
+pip cache. This module replaced the nightly dev-layout cells' own test module."""
 
 from __future__ import annotations
 
@@ -121,47 +122,6 @@ def test_provider_name_the_script_declares_is_used_by_no_test_fixture():
     )
 
 
-def test_script_installs_ralphd_so_it_imports_from_this_checkout_via_userbase(tmp_path):
-    """The whole point of (a): with a fresh, populated $HOME and no system
-    install to fall back on for THIS check, `ralphd` must import from this
-    checkout's own src/ tree (the editable install target), proving the
-    import path really did move with $HOME through PYTHONUSERBASE."""
-    probe_dir = tmp_path / "probe"
-    probe_dir.mkdir()
-    probe = probe_dir / "test_import_path_probe.py"
-    probe.write_text(
-        "import pytest\n"
-        "import ralphd\n"
-        "\n"
-        "\n"
-        # Task 076: the script's own default pytest selection is now `-m
-        # fast` (see scripts/host_like_dev_layout.sh's header) -- this probe
-        # lives outside the repo's own tests/ tree, so tests/conftest.py's
-        # derivation never marks it; it must mark itself `fast` to stay
-        # selected under that default, the same way a real host-repo test
-        # would arrive already marked by that derivation.
-        "@pytest.mark.fast\n"
-        "def test_ralphd_imports_from_this_checkout():\n"
-        f"    assert ralphd.__file__.startswith({str(REPO)!r}), ralphd.__file__\n"
-    )
-    result = _run([str(probe)])
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "1 passed" in result.stdout, result.stdout
-
-
-def test_script_reports_the_placed_skills_survival_after_the_run():
-    """(c): after the pytest run, the script re-checks
-    ~/.pi/agent/skills/<name>/SKILL.md and reports the outcome on stdout --
-    a fast, no-op test target must still get the SURVIVED report, since
-    nothing in this invocation ever touches that $HOME's skills dir."""
-    result = _run(
-        ["tests/component/docs/test_host_like_pytest_script.py::test_script_exists_and_is_executable"]
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "SURVIVED the run" in result.stdout, result.stdout
-    assert "DID NOT SURVIVE" not in result.stdout
-
-
 def test_script_exits_with_pytests_own_status_on_a_failing_subset(tmp_path):
     """Exit code is pytest's own, not swallowed by the post-run skill
     report."""
@@ -178,7 +138,7 @@ def test_script_exits_with_pytests_own_status_on_a_failing_subset(tmp_path):
         "def test_fails():\n"
         "    assert False\n"
     )
-    result = _run([str(probe)])
+    result, _ = _run_stubbed(tmp_path, [str(probe)], real_pytest=True, timeout=120)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "SURVIVED the run" in result.stdout, result.stdout
 
@@ -228,58 +188,6 @@ def test_script_puts_the_userbase_bin_directory_first_on_path_for_both_pytest_mo
     )
 
 
-@pytest.mark.parametrize(
-    "mode_env",
-    [
-        pytest.param(None, id="exported-default-mode"),
-        pytest.param(
-            {"HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE": "unset"}, id="unset-mode"
-        ),
-    ],
-)
-def test_ralphctl_console_script_resolves_into_the_userbase_bin_directory(
-    tmp_path, mode_env
-):
-    """Task 068 (steer 005 defect 1), driven end to end: in EACH
-    PYTHONUSERBASE_MODE, the pytest subprocess's own PATH must resolve
-    `ralphctl` (a console script `pip install --user` wrote into
-    $DEV_USERBASE/bin) to a path under this invocation's own $HOME/userbase --
-    never to this container's system-wide copy at /usr/local/bin/ralphctl
-    (container/Dockerfile:42), which is exactly the copy that has silently
-    masked this defect on every prior green run of this script (steer 005)."""
-    probe_dir = tmp_path / "probe"
-    probe_dir.mkdir()
-    probe = probe_dir / "test_ralphctl_on_path_probe.py"
-    # Marked `fast` for the same reason as the other probes in this module --
-    # this probe must survive the script's default `-m fast` selection
-    # (task 076).
-    probe.write_text(
-        "import os\n"
-        "import shutil\n"
-        "\n"
-        "import pytest\n"
-        "\n"
-        "\n"
-        "@pytest.mark.fast\n"
-        "def test_ralphctl_resolves_under_the_dev_userbase_not_the_system_copy():\n"
-        "    home = os.environ.get('HOME')\n"
-        "    assert home, 'HOME was not exported to the pytest subprocess'\n"
-        "    resolved = shutil.which('ralphctl')\n"
-        "    assert resolved is not None, (\n"
-        "        'ralphctl is not on PATH inside the pytest subprocess -- '\n"
-        "        f'PATH={os.environ.get(\"PATH\")!r}'\n"
-        "    )\n"
-        "    assert resolved.startswith(home), (\n"
-        "        f'ralphctl resolved to {resolved!r}, not under $HOME '\n"
-        "        f'({home!r}) -- PATH did not put $DEV_USERBASE/bin first, '\n"
-        "        'so this resolved the system-wide copy instead'\n"
-        "    )\n"
-    )
-    result = _run([str(probe)], extra_env=mode_env)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "1 passed" in result.stdout, result.stdout
-
-
 # --- (a) the PEP 668 / EXTERNALLY-MANAGED branch (task 066) ------------------
 # Task 076 (steer 008) re-pins task 066's behaviour with NAMED nodes: the
 # container matrix's `ubuntu:24.04` cell is externally managed, so this branch
@@ -312,6 +220,7 @@ case "$*" in
   *EXTERNALLY-MANAGED*) printf '%s\n' '__MARKER__'; exit 0 ;;
   *getuserbase*)        printf '%s\n' "${HOME:-}/.local"; exit 0 ;;
   *"import ralphd"*)    printf '%s\n' '__REPO__/src/ralphd/__init__.py'; exit 0 ;;
+  *"-m pytest"*)        [ -n "${PYTEST_REAL_PYTHON:-}" ] && exec "$PYTEST_REAL_PYTHON" "$@"; exit 0 ;;
   *) exit 0 ;;
 esac
 """
@@ -328,6 +237,43 @@ def _stub_interpreter(tmp_path, marker_path):
     )
     stub.chmod(0o755)
     return stub, log
+
+
+def _tier_of(argv):
+    """The marker expression the script's pytest run was given (None when it carries no ``-m``)."""
+    # the stub logs ``$*``, so an expression's own spaces are not told from the argv's: read the
+    # words from ``-m`` to the next flag
+    args = argv[argv.index("pytest") + 1:]
+    if "-m" not in args:
+        return None
+    words = []
+    for word in args[args.index("-m") + 1:]:
+        if word.startswith("-"):
+            break
+        words.append(word)
+    return " ".join(words)
+
+
+def _run_stubbed(tmp_path, args, extra_env=None, real_pytest=False, timeout=60):
+    """Run the script with the stub interpreter (no marker, so no PEP 668 flag): its install step
+    is recorded and not performed, so no network or pip cache is involved. With ``real_pytest``
+    the script's own pytest invocations run on the test process's interpreter, so pytest's own
+    status and usage errors are the real ones."""
+    stub, log = _stub_interpreter(tmp_path, _synthetic_stdlib_marker(tmp_path, False))
+    env = {"PYTHON": str(stub)}
+    if real_pytest:
+        env["PYTEST_REAL_PYTHON"] = sys.executable
+    env.update(extra_env or {})
+    return _run(args, extra_env=env, timeout=timeout), log
+
+
+def _recorded_pytest_invocation(log):
+    """The argv of the one recorded invocation that is the script's pytest run."""
+    for line in log.read_text().splitlines():
+        fields = dict(field.split("=", 1) for field in line.split("\t"))
+        if fields.get("ARGS", "").startswith("-m pytest"):
+            return fields["ARGS"].split()
+    raise AssertionError(f"no `-m pytest` invocation recorded in {log}")
 
 
 def _recorded_pip_invocation(log):
@@ -503,23 +449,28 @@ def test_the_header_states_both_reasons_the_fast_tier_is_the_default():
     assert "continue" in stamp, stamp
 
 
-def test_with_no_tier_named_the_invocation_carries_the_fast_selection():
+def test_with_no_tier_named_the_invocation_carries_the_fast_selection(tmp_path):
     """Default: no HOST_LIKE_DEV_LAYOUT_TIER override at all."""
-    result = _run(["--collect-only", "-q"])
+    result, log = _run_stubbed(tmp_path, ["--collect-only", "-q"])
     assert result.returncode == 0, result.stdout + result.stderr
+    argv = _recorded_pytest_invocation(log)
+    assert _tier_of(argv) == "fast", argv
     assert (
         "host_like_dev_layout.sh: pytest tier selection: -m fast" in result.stdout
     ), result.stdout
     assert "unfiltered" not in result.stdout
 
 
-def test_an_explicit_tier_is_carried_instead_of_the_default():
+def test_an_explicit_tier_is_carried_instead_of_the_default(tmp_path):
     """A caller-named tier (here `smoke`) replaces the `fast` default."""
-    result = _run(
+    result, log = _run_stubbed(
+        tmp_path,
         ["--collect-only", "-q"],
         extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "smoke"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    argv = _recorded_pytest_invocation(log)
+    assert _tier_of(argv) == "smoke", argv
     assert (
         "host_like_dev_layout.sh: pytest tier selection: -m smoke" in result.stdout
     ), result.stdout
@@ -528,14 +479,17 @@ def test_an_explicit_tier_is_carried_instead_of_the_default():
     ), result.stdout
 
 
-def test_a_compound_tier_expression_is_carried_verbatim():
+def test_a_compound_tier_expression_is_carried_verbatim(tmp_path):
     """The header promises any marker expression pytest's own `-m` accepts is
     honoured verbatim, not just a single marker name."""
-    result = _run(
+    result, log = _run_stubbed(
+        tmp_path,
         ["--collect-only", "-q"],
         extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "fast and not docker"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    argv = _recorded_pytest_invocation(log)
+    assert _tier_of(argv) == "fast and not docker", argv
     assert (
         "host_like_dev_layout.sh: pytest tier selection: -m fast and not docker"
         in result.stdout
@@ -576,16 +530,18 @@ def test_a_tier_that_is_not_marker_expression_shaped_exits_2_before_the_install(
     assert "SURVIVED the run" not in result.stdout, result.stdout
 
 
-def test_a_shape_valid_tier_pytest_rejects_is_pytests_own_usage_error():
+def test_a_shape_valid_tier_pytest_rejects_is_pytests_own_usage_error(tmp_path):
     """The other half of the same claim, and the boundary the header states
     explicitly: this shell judges SHAPE only -- it cannot judge pytest's `-m`
     grammar, which lives in the interpreter being set up -- so an expression
     that is shaped like a marker expression but that pytest itself rejects
     reaches pytest and surfaces as pytest's own usage error (exit 4), with
     the script's tier echo already printed."""
-    result = _run(
+    result, _ = _run_stubbed(
+        tmp_path,
         ["--collect-only", "-q"],
         extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "fast and"},
+        real_pytest=True,
     )
     assert result.returncode == 4, (result.returncode, result.stdout, result.stderr)
     assert (
@@ -617,15 +573,17 @@ def test_the_header_documents_the_tier_shape_check_it_actually_performs():
     assert 'TIER_INVALID="its parentheses are unbalanced"' in body, body
 
 
-def test_the_explicit_no_filter_form_adds_no_marker_flag():
+def test_the_explicit_no_filter_form_adds_no_marker_flag(tmp_path):
     """`unfiltered` is the one documented "no filter" form -- the retired
     whole-suite invocation every version of this script ran before task 076,
     still reachable on request."""
-    result = _run(
+    result, log = _run_stubbed(
+        tmp_path,
         ["--collect-only", "-q"],
         extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "unfiltered"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert _tier_of(_recorded_pytest_invocation(log)) is None, "a marker filter was passed"
     assert (
         "host_like_dev_layout.sh: pytest tier selection: no marker filter"
         " (unfiltered)" in result.stdout

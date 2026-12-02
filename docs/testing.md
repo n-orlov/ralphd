@@ -9,7 +9,7 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 |---|---|---|---|
 | smoke | `smoke` | the per-task verify pass of a run on this repository (the run's Standing rules name this recipe; the verify prompt itself names no project tier), and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
 | fast | `fast` | the final sha of a wave, and any pull request | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
-| nightly | `docker`, `browser`, and the dev-layout module | a sweep, never a per-task check | the docker-sibling tier, the browser tier, and the Jenkinsfile's nightly six-cell dev-layout container matrix (`ubuntu:24.04`, `python:3.11-slim`, `python:3.14-slim` x `PYTHONUSERBASE` exported/unset, two waves of three cells, with `PIP_DEFAULT_TIMEOUT=60`, `PIP_RETRIES=10` and the `ci-pip-cache` volume as the pip cache) -- each cell's `pytest` invocation itself now runs the `fast` tier by default (task 076, `scripts/host_like_dev_layout.sh`'s `HOST_LIKE_DEV_LAYOUT_TIER`), not the whole suite unfiltered, PLUS (task cure-01-01-2) a supplemental pass over every node that default leaves outside `fast`/`smoke`/`docker`/`browser` -- the `nightly`-marked nodes and the dev-layout module's own nodes -- so nothing collected goes uncovered by every lane; see the dev-layout rows below |
+| nightly | `docker`, `browser` | a sweep, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
 
 ## Recipes
 
@@ -33,7 +33,7 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 `-n 8 --dist loadfile` is the parallel recipe: `loadfile` keeps a module's tests
 on one worker, which is what the module-scoped fixtures in this suite assume.
 The nightly lanes are run by `scripts/host_like_pytest.sh` and
-`scripts/host_like_dev_layout.sh`, not from here.
+`scripts/host_like_dev_layout.sh`, not from here (that script is a developer's own host-layout run: no lane runs it).
 
 ## How a test lands in a tier
 
@@ -43,8 +43,7 @@ omits modules, and a module written tomorrow would belong to no tier at all.
 `pytest_collection_modifyitems` in `tests/conftest.py` stamps every collected
 item:
 
-1. an item marked `docker` or `browser`, and every item of the dev-layout
-   module, is nightly: it gets neither tier marker; so is an item marked
+1. an item marked `docker` or `browser` is nightly: it gets neither tier marker; so is an item marked
    `nightly` directly -- applied to one node at a time (task 048, B.5
    follow-on), for a node that is inherently slow (a real backoff/outage
    schedule under test, or a real nested-pytest-subset run) rather than
@@ -621,10 +620,46 @@ others run in the full matrix. It is set by hand, together with the e2e layer, a
   `pipuser` is `pip install --user` on Python 3.11 into a home populated before the install (an
   ambient `~/.pi/agent/models.json` naming a provider nothing in the run names), with no
   `PYTHONUSERBASE`, and the engine runs with that `$HOME` (`L2_ENGINE_HOME`). The node asserts the
-  floor interpreter, ralphd imported from the home's user site and the ambient file left as it was.
-  The engine rebuilds `~/.pi/agent/skills` at startup by design, so no skill is placed there.
+  floor interpreter, ralphd imported from the home's user site, `ralphctl` resolved into the user
+  base, no PEP 668 marker and the ambient file left as it was. The engine rebuilds
+  `~/.pi/agent/skills` at startup by design, so no skill is placed there.
   `stack.variant_worker("pipx")` starts one such worker next to the stack's own and removes it by
   its recorded id on exit.
+
+The other four variants run in the full matrix, in `tests/e2e/test_l2_install_variants_matrix_docker.py`
+(docker, not `gate`). The six variants together run Python 3.11 through 3.14:
+
+| variant | image | Python | install |
+|---|---|---|---|
+| `pipx` | `worker-pipx` | 3.12 | `pipx install` of the wheel |
+| `pipuser` | `worker-pipuser` | 3.11 (the floor) | `pip install --user` under the hostile `$HOME` |
+| `uvtool` | `worker-uvtool` | 3.14 (the newest supported) | `uv tool install` of the wheel from the image's own interpreter |
+| `venv` | `worker-venv` | 3.13 | `python -m venv` and `pip install` of the wheel |
+| `jobimage` | `worker-jobimage` | 3.12 | the job image's shape: system-wide `pip install` as root, the uid-1000 `agent` account, `HOME=/home/agent` |
+| `selfdev` | `worker-selfdev` | 3.13 | the self-dev host: `pip install --user --break-system-packages` on the PEP 668 `/usr/bin/python3` with `PYTHONUSERBASE` exported, so `~/.local/bin/ralphctl` starts `#!/usr/bin/python3` |
+
+What the dev-layout cells checked, and where each guarantee is checked now (the cells, their
+Jenkinsfile stage and their test module are removed, and
+`tests/unit/test_dev_layout_removal_guard.py` fails when one of the three files reappears or a
+lane references one):
+
+- ralphd imports from the user base that `$HOME` decides, with `PYTHONUSERBASE` unset: the
+  `pipuser` node. With it exported: the `selfdev` node.
+- the console scripts resolve into the user base's `bin`, never a system copy: the `selfdev` node
+  (`command -v ralphctl`) and the `pipuser` node.
+- a PEP 668 interpreter takes the install only with `--break-system-packages` and only into the
+  user base: the `selfdev` node (the marker is present, ralphd is in the user site and nowhere
+  else). An interpreter without the marker installs without the flag: the `pipuser` node.
+- an ambient `~/.pi/agent/models.json` is left alone, and its provider is one no fixture names:
+  the `pipuser` node, and `tests/component/distributed/test_l2_images.py`'s decoy-name node.
+- a suite run does not delete a skill a developer placed (the #83 class): L1, because only the
+  test suite's own `$HOME` can observe it, in `tests/component/docs/test_hermetic_environment.py`
+  (`test_sentinel_files_in_a_fake_real_home_are_hidden_from_a_component_test`).
+- what is about `scripts/host_like_dev_layout.sh` itself (it refuses a venv interpreter, the order
+  of its population and install, the PEP 668 flag decision, the tier selection and its shape
+  check, its exit status, its header's claims) stays L1 in
+  `tests/component/docs/test_host_like_dev_layout_mechanics.py`, with the script's install
+  recorded by a stub interpreter instead of performed.
 
 `tests/e2e/test_l2_concurrency_docker.py` (full matrix) runs two scenarios at once, on two workers
 and on one, and checks `crosstalk` and each scenario's own events and repo, and it sets a fault on
@@ -637,6 +672,7 @@ Recipes. Run one node alone (each needs the daemon, and the first run builds the
 
     python -m pytest -q tests/e2e/test_l2_scenarios_docker.py -k happy
     python -m pytest -q tests/e2e/test_l2_install_variants_docker.py -k pipx
+    python -m pytest -q tests/e2e/test_l2_install_variants_matrix_docker.py -k uv_tool
     python -m pytest -q tests/e2e/test_l2_concurrency_docker.py
 
 The gate set is `python -m pytest -q -m "e2e and gate"`. Fewer scenarios at once:
@@ -786,7 +822,9 @@ Two different things are checked under this name, by `tests/component/docs/test_
 | dev-layout, `PYTHONUSERBASE` unset (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE=unset scripts/host_like_dev_layout.sh` | 2047.32 s | 3600 s | < 900 s (15 min) | MISSED -- 2047.32 s measured against the 900 s target |
 | dev-layout, `PYTHONUSERBASE` exported (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `scripts/host_like_dev_layout.sh` (default mode, no `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE` override) | 2146.54 s | 3600 s | < 900 s (15 min) | MISSED -- 2146.54 s measured against the 900 s target |
 
-**The two dev-layout rows above are retired measurements (task 076, steer
+**The nightly container matrix the next paragraphs describe is removed (the install variants and
+`tests/component/docs/test_host_like_dev_layout_mechanics.py` replace it, above); they stay as the
+history of the script's own default.** **The two dev-layout rows above are retired measurements (task 076, steer
 008).** `scripts/host_like_dev_layout.sh` no longer runs the whole suite
 unfiltered by default: its own `pytest` invocation now adds `-m fast` unless
 a caller names a different tier through `HOST_LIKE_DEV_LAYOUT_TIER` (see the
@@ -822,7 +860,7 @@ runs.
 **Task cure-01-01-2 (task 018 criterion 3) adds one more pass on top of that
 `-m fast` default, for the exact no-override, no-extra-argument shape
 the nightly cell calls the script with.** `-m fast` alone left the
-`nightly`-marked nodes and `tests/component/docs/test_host_like_dev_layout_script.py`'s own
+`nightly`-marked nodes and `tests/component/docs/test_host_like_dev_layout_mechanics.py`'s own
 nodes -- neither `fast` nor `smoke` nor `docker` nor `browser` -- uncovered
 by any CI lane: not this cell (it never selected them), not
 the Jenkinsfile's tier lanes (its Docker and Browser lanes do not select

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci/jenkins-reap.sh -- hand the whole Jenkins workspace back to the agent's
-# account. The docker tier's sibling containers and the nightly dev-layout
-# cells write as root or as uid 1000 into it; without this, `git clean` and
+# account. The docker tier's sibling containers and the lane containers
+# write as root or as uid 1000 into it; without this, `git clean` and
 # Jenkins' own workspace cleanup cannot remove what they left. Root inside a
 # throwaway container is the only identity that can, so this runs one, from
 # the same pinned image the fast lane uses. Also removes any container this

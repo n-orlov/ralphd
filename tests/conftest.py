@@ -379,8 +379,6 @@ def pytest_configure(config):
 # The rules, in order:
 #   - an item carrying `docker` or `browser` is nightly: neither `smoke` nor
 #     `fast` (the two markers this suite already had, unchanged);
-#   - a `tests/test_host_like_dev_layout_script.py` item is nightly too --
-#     that is the dev-layout mode the tier table puts in the nightly lane;
 #   - everything else is `fast`;
 #   - a `fast` item is ALSO `smoke` unless its module spawns a real engine
 #     or a real `ralphctl`/console-script process, i.e. unless its own
@@ -404,8 +402,6 @@ _PROCESS_BOUNDARY_RE = re.compile(
     """,
     re.VERBOSE,
 )
-
-_NIGHTLY_MODULES = ("test_host_like_dev_layout_script.py",)
 
 # The nightly-lane per-node bound, in seconds (#203 follow-up).
 #
@@ -614,7 +610,6 @@ def pytest_collection_modifyitems(config, items):
         path = str(getattr(item, "fspath", "") or "")
         in_nightly_lane = (
             "docker" in keywords or "browser" in keywords or "nightly" in keywords
-            or any(path.endswith(name) for name in _NIGHTLY_MODULES)
         )
         if membership.knows(item.nodeid):
             # The shim: a node that existed before the move keeps the tier the

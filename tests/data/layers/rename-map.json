@@ -261,7 +261,7 @@
  "tests/test_hat_model_routes.py": "tests/component/engine/test_hat_model_routes.py",
  "tests/test_hat_thinking_bundle.py": "tests/component/engine/test_hat_thinking_bundle.py",
  "tests/test_home_isolation_default.py": "tests/component/docs/test_home_isolation_default.py",
- "tests/test_host_like_dev_layout_script.py": "tests/component/docs/test_host_like_dev_layout_script.py",
+ "tests/test_host_like_dev_layout_script.py": "tests/component/docs/test_host_like_dev_layout_mechanics.py",
  "tests/test_host_like_dev_layout_supplemental_run.py": "tests/component/docs/test_host_like_dev_layout_supplemental_run.py",
  "tests/test_host_like_pytest_script.py": "tests/component/docs/test_host_like_pytest_script.py",
  "tests/test_hub_approaches.py": "tests/component/hub/test_hub_approaches.py",

@@ -5,14 +5,11 @@ fast/smoke sweep (task 018) nor the Jenkinsfile's `docker`/
 `scripts/host_like_dev_layout.sh` with no override at all, and that script's
 own default (`fast`) selection never touched them.
 
-This module is deliberately a SIBLING of `tests/test_host_like_dev_layout_
-script.py`, not an addition to it: that module's own path is one of
-`tests/conftest.py`'s `_NIGHTLY_MODULES`, so anything added there is
-nightly-lane no matter how it is marked, and these checks are meant to run
-in `fast` (they are cheap: a stub interpreter intercepts every subprocess
-this script would otherwise spawn, so no real pytest run, pip install or
-network fetch ever happens here -- the same technique
-`test_host_like_dev_layout_script.py`'s own PEP-668 tests already use).
+These checks are cheap: a stub interpreter intercepts every subprocess this script would
+otherwise spawn, so no real pytest run, pip install or network fetch ever happens here. (The
+nightly cells are gone: `tests/component/docs/test_host_like_dev_layout_mechanics.py` holds the
+script's other mechanics, and the install variants of the L2 harness check what the layout
+guarantees about an installed ralphd.)
 """
 
 from __future__ import annotations

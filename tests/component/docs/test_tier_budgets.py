@@ -1186,8 +1186,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # (tests/component/distributed/test_l2_scenario.py) and +2 unit nodes (the source-file
     # parametrization over the new src/ralphd/testing/l2/scenario.py and faultproxy.py), measured
     # `.venv/bin/python -m pytest -q -m fast --collect-only` -> 9913/613, `-m smoke` -> 8050/484.
-    "fast": {"tests": 9921, "modules": 614},
-    "smoke": {"tests": 8058, "modules": 485},
+    # Task 013: the dev-layout script's mechanics module leaves the nightly lane for `fast` (27
+    # nodes, 3 removed with the cells, 1 module), +10 unit guard nodes / +1 module
+    # (tests/unit/test_dev_layout_removal_guard.py), +2 component nodes, measured `-m fast
+    # --collect-only` -> 9956/616, `-m smoke` -> 8060/485.
+    "fast": {"tests": 9956, "modules": 616},
+    "smoke": {"tests": 8060, "modules": 485},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1209,7 +1213,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> 1491/81.
     # Task 012: +2 source-file nodes for l2/scenario.py and l2/faultproxy.py, measured `-m unit
     # --collect-only` -> 1493/81.
-    "unit": {"tests": 1493, "modules": 81},
+    # Task 013: +10 nodes / +1 module (tests/unit/test_dev_layout_removal_guard.py), measured `-m unit
+    # --collect-only` -> 1503/82.
+    "unit": {"tests": 1503, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1261,7 +1267,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8426/532.
     # Task 012: +25 tests / +1 module (tests/component/distributed/test_l2_scenario.py), measured
     # `-m component --collect-only` -> 8451/533.
-    "component": {"tests": 8459, "modules": 534},
+    # Task 013: the dev-layout script's mechanics module (23 nodes) joins `component` from the
+    # nightly lane, +2 L2 nodes, measured `-m component --collect-only` -> 8457/534.
+    "component": {"tests": 8457, "modules": 534},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
@@ -1270,7 +1278,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 012: +8 docker nodes / +3 modules (tests/e2e/test_l2_scenarios_docker.py,
     # test_l2_install_variants_docker.py, test_l2_concurrency_docker.py), measured `-m e2e
     # --collect-only` -> 155/39.
-    "e2e": {"tests": 155, "modules": 39},
+    # Task 013: +4 docker nodes / +1 module (tests/e2e/test_l2_install_variants_matrix_docker.py),
+    # measured `-m e2e --collect-only` -> 159/40.
+    "e2e": {"tests": 159, "modules": 40},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).
