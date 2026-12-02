@@ -10,9 +10,7 @@ tests/test_cli_auto_resume_guard.py
 tests/test_cli_fault_explanation.py
 tests/test_cli_iteration_detail.py
 tests/test_cli_logs_follow_liveness.py
-tests/test_cli_logs_pty_termios.py
 tests/test_cli_logs_resumed_run.py
-tests/test_cli_logs_signal.py
 tests/test_cli_logs_tail_syntax.py
 tests/test_cli_resume.py
 tests/test_cli_status_dead_run.py

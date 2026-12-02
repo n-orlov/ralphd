@@ -126,8 +126,7 @@ def test_a_layer_marker_that_agrees_with_its_directory_passes(tmp_path):
 def test_collection_applies_the_layer_marker_from_the_directory_alone(pytester):
     pytester.makeini(
         "[pytest]\nmarkers =\n    unit: layer\n    component: layer\n    e2e: layer\n"
-        "    smoke: tier\n    fast: tier\n    docker: tier\n    browser: tier\n"
-        "    flaky_infra: host-only flake\n")
+        "    smoke: tier\n    fast: tier\n    docker: tier\n    browser: tier\n")
     pytester.makeconftest(
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"

@@ -74,7 +74,7 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "is routed through wait_engine_exit and no longer matches this "
          "grep at all)"),
     ],
-    "component/cli/test_cli_logs_pty_termios.py": [
+    "e2e/test_cli_logs_pty_termios.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the PTY-driven `ralphctl logs` CLI subprocess "
          "under test, never the engine"),
@@ -99,7 +99,7 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "_Relay.proc is the stdio MCP relay subprocess, never the "
          "engine"),
     ],
-    "component/cli/test_cli_logs_signal.py": [
+    "e2e/test_cli_logs_signal.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the CLI subprocess under a signal-delivery test, "
          "never the engine"),

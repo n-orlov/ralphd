@@ -103,10 +103,8 @@ sets `RALPHD_TEST_WAIT_SCALE` (the scale of the tests' event-wait bound,
 `docs/testing.md`) once per agent class, and the lane script passes it into
 the container.
 
-**Reruns.** No lane reruns failures globally: there is no `--reruns` in
-`pyproject.toml` or in the `Jenkinsfile`. A test marked `flaky_infra` (a
-host-only pty or signal race, see `docs/testing.md`) gets exactly one rerun
-through `pytest-rerunfailures`; a node that fails twice fails the lane.
+**Reruns.** No lane reruns a failure: there is no `--reruns` in `pyproject.toml` or in the
+`Jenkinsfile`, and a node that fails once fails the lane.
 
 **Telegram:** every build posts one message to the homelab notifier through
 `notifyTelegram` from the homelab shared library (`@Library('homelab')`), last

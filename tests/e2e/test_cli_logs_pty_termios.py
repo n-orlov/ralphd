@@ -88,7 +88,6 @@ def _spawn_under_pty(run, extra_args: list[str]):
     return proc, master_fd, pre_attrs
 
 
-@pytest.mark.flaky_infra
 def test_sigint_restores_termios_mode(live, tmp_path):
     # task 009 (B.3): STUB_HOLD_FILE/STUB_HOLD_PHASE="worker" keeps the job
     # genuinely non-terminal for as long as this test needs (bounded, never

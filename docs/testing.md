@@ -247,39 +247,19 @@ move never adds one. Draining the lists, onto a fake clock and out of nested col
 work. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned.
 
-## The `flaky_infra` marker: one rerun, for named nodes only
+## A failing test fails once
 
-`flaky_infra` marks a node whose only known failure is the host it runs on (a
-pty, a signal race), not the product. `pytest-rerunfailures` is in the `dev`
-extra, and `pytest_collection_modifyitems` in `tests/conftest.py` gives a marked
-node exactly one rerun through the plugin's own marker arguments
-(`flaky(reruns=1)`). The policy is enforced, not a default: the hook puts that
-marker first among the node's own markers, so it is the one the plugin reads, and a
-direct, class or module `flaky` marker (a higher count, `reruns=0`, a `condition`,
-an `only_rerun` filter, a delay) cannot raise, remove or filter the single rerun.
-A `flaky` marker on a node that does not carry `flaky_infra` is untouched.
-A node that fails twice fails; an unmarked node is never rerun. There is no
-global `--reruns` in `pyproject.toml` or in the `Jenkinsfile`, and a guard in
-`tests/component/docs/test_flaky_infra_marker.py` pins that. Two nodes carry it:
-`test_cli_logs_pty_termios.py::test_sigint_restores_termios_mode` and
+Nothing reruns a failing test. There is no `--reruns` in `pyproject.toml` or in the `Jenkinsfile`,
+the `dev` extra does not carry a rerun plugin, and `tests/conftest.py` adds no marker that changes
+how often a node runs. A node that cannot pass on a host is fixed, moved or given a fake terminal,
+never retried. The two nodes that once needed a host (a real pty and a real signal) live in
+`tests/e2e/`: `test_cli_logs_pty_termios.py::test_sigint_restores_termios_mode` and
 `test_cli_logs_signal.py::test_sigint_during_follow_exits_clean_no_traceback`.
-Do not apply it to a node that can fail for a product reason: a rerun would hide
-the regression. `tests/component/docs/test_flaky_infra_marker.py` shows, through pytester, that
-a fail-once marked node passes on its second attempt and is reported as rerun,
-the same node unmarked fails, a fail-twice marked node fails, and a marked node
-that also carries a conflicting `flaky` marker (direct, class or module) still gets
-exactly one rerun while an ordinary `flaky` node keeps its own count.
-
-A rerun that passes is also flaky in Allure. allure-pytest writes one result per attempt
-(same `historyId`) but never sets `statusDetails.flaky`, the field the pinned report generator
-reads to call a test case flaky. `tests/conftest.py` therefore registers a small plugin from the
-collection hook (only while allure-pytest is loaded) that sets `statusDetails.flaky` on an attempt
-that passed with `item.execution_count` above one, before the result is written; first-attempt
-passes and final failures are left alone, so the step summary, the results and the report agree.
-`tests/component/docs/test_flaky_allure_pipeline.py` drives the real hook, pytest-rerunfailures, allure-pytest and
-`scripts/allure_summary.py` over a mixed child run (fail-once and fail-twice `flaky_infra` nodes, a
-plain `flaky(reruns=2)` node, ordinary passes and failures); its `docker` node
-(`tests/e2e/test_flaky_allure_pipeline_docker.py`) runs the pinned report generator over the same results and asserts the rerun node's case is `flaky` with a retry.
+`tests/component/docs/test_no_rerun_policy.py` pins that through pytester: a planted failing node
+runs once and carries no `flaky` marker, whatever other markers it has, and the config and the
+shared conftest hold no rerun setting. In Allure a node therefore has one result and none is
+flaky (`tests/component/docs/test_no_rerun_allure_results.py`, and its `docker` sibling
+`tests/e2e/test_no_rerun_allure_report_docker.py` over the pinned report generator).
 
 ## Allure results: `--alluredir`, one directory per tier
 

@@ -1269,7 +1269,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8451/533.
     # Task 013: the dev-layout script's mechanics module (23 nodes) joins `component` from the
     # nightly lane, +2 L2 nodes, measured `-m component --collect-only` -> 8457/534.
-    "component": {"tests": 8457, "modules": 534},
+    # Task 014: the pty and signal modules (5 nodes) move to tests/e2e/, measured
+    # `-m component --collect-only` -> 8452/532.
+    "component": {"tests": 8452, "modules": 532},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
@@ -1280,7 +1282,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 155/39.
     # Task 013: +4 docker nodes / +1 module (tests/e2e/test_l2_install_variants_matrix_docker.py),
     # measured `-m e2e --collect-only` -> 159/40.
-    "e2e": {"tests": 159, "modules": 40},
+    # Task 014: +5 nodes / +2 modules (tests/e2e/test_cli_logs_pty_termios.py and
+    # test_cli_logs_signal.py, moved from component/cli), measured `-m e2e --collect-only` -> 164/42.
+    "e2e": {"tests": 164, "modules": 42},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

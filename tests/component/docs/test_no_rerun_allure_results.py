@@ -1,22 +1,19 @@
-"""v0.35 (#303) C.2 / E.3: a real flaky node is flaky for BOTH consumers.
+"""With no rerun policy, no node is flaky in the Allure results or the step summary.
 
-Every node drives a child pytest (pytester) whose conftest reuses the REAL
-collection hook from `tests/conftest.py`, with pytest-rerunfailures and
-allure-pytest both loaded. What it writes is read two ways:
+Every node drives a child pytest (pytester) whose conftest reuses the REAL collection hook from
+`tests/conftest.py`, with allure-pytest loaded and the rerun plugin off. A failing node, even
+one that carried the retired `flaky_infra` marker, produces exactly one result, so nothing is
+called flaky. What the child writes is read two ways:
 
 * the step summary (`scripts/allure_summary.py`) over the results directory;
-* the results themselves: the passing rerun attempt carries
-  `statusDetails.flaky`, the field the pinned report generator reads.
+* the results themselves: one attempt per node and no `statusDetails.flaky`.
 
-The fast nodes check those two consumers and that ordinary passes, final
-failures and first-attempt passes are never called flaky. The `docker`-marked
-node adds the third consumer, the real pinned report generator
-(`scripts/allure_report.sh`), and asserts its test case is `flaky` with a rerun.
+The `docker`-marked sibling (tests/e2e/test_no_rerun_allure_report_docker.py) adds the real
+pinned report generator (`scripts/allure_report.sh`).
 """
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -51,11 +48,6 @@ def test_infra_fails_twice():
     assert _attempt("infra_twice") >= 2
 
 
-@pytest.mark.flaky(reruns=2)
-def test_plain_flaky_passes_on_third_attempt():
-    assert _attempt("plain_flaky") >= 2
-
-
 def test_ordinary_pass():
     assert True
 
@@ -71,7 +63,7 @@ def test_infra_passes_first_time():
 
 
 def _run_child(pytester, module: str = _MODULE) -> Path:
-    pytester.makeini("[pytest]\nmarkers =\n    flaky_infra: infra\n    fast: tier\n    smoke: tier\n")
+    pytester.makeini("[pytest]\nmarkers =\n    fast: tier\n    smoke: tier\n")
     pytester.makeconftest(
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"
@@ -79,7 +71,8 @@ def _run_child(pytester, module: str = _MODULE) -> Path:
     pytester.makepyfile(test_child=module)
     results = pytester.path / "results"
     pytester.runpytest_subprocess(f"--alluredir={results}", "-p", "no:cacheprovider",
-                                  "-p", "no:xdist", "-q", "-rR")
+                                  "-p", "no:xdist", "-p", "no:rerunfailures",
+                                  "-W", "ignore::pytest.PytestUnknownMarkWarning", "-q", "-rR")
     return results
 
 
@@ -97,16 +90,14 @@ def _flag(result: dict) -> bool:
     return bool((result.get("statusDetails") or {}).get("flaky"))
 
 
-def test_the_passing_rerun_attempt_is_flagged_flaky_in_the_allure_results(pytester):
+def test_no_attempt_is_flagged_flaky_in_the_allure_results(pytester):
     attempts = _attempts(_run_child(pytester))
     once = attempts["test_infra_fails_once"]
-    assert [a["status"] for a in once] == ["failed", "passed"]
-    assert len({a["historyId"] for a in once}) == 1
-    assert [_flag(a) for a in once] == [False, True]
-    # a plain flaky(reruns=2) node that needed a third attempt is flaky too
-    third = attempts["test_plain_flaky_passes_on_third_attempt"]
-    assert [a["status"] for a in third] == ["failed", "failed", "passed"]
-    assert [_flag(a) for a in third] == [False, False, True]
+    assert [a["status"] for a in once] == ["failed"]
+    assert [_flag(a) for a in once] == [False]
+    twice = attempts["test_infra_fails_twice"]
+    assert [a["status"] for a in twice] == ["failed"]
+    assert not any(_flag(a) for a in twice)
 
 
 def test_ordinary_passes_and_final_failures_are_never_flagged_flaky(pytester):
@@ -114,23 +105,20 @@ def test_ordinary_passes_and_final_failures_are_never_flagged_flaky(pytester):
     for name in ("test_ordinary_pass", "test_ordinary_failure", "test_infra_passes_first_time"):
         assert len(attempts[name]) == 1, name
         assert not _flag(attempts[name][0]), name
-    twice = attempts["test_infra_fails_twice"]
-    assert [a["status"] for a in twice] == ["failed", "failed"]
-    assert not any(_flag(a) for a in twice)
+    assert sorted(attempts) == [
+        "test_infra_fails_once", "test_infra_fails_twice", "test_infra_passes_first_time",
+        "test_ordinary_failure", "test_ordinary_pass"]
 
 
-def test_the_step_summary_and_the_results_agree_on_which_nodes_are_flaky(pytester):
+def test_the_step_summary_and_the_results_agree_that_no_node_is_flaky(pytester):
     results = _run_child(pytester)
     summary = subprocess.run([sys.executable, str(SUMMARY), str(results)],
                              capture_output=True, text=True, check=True).stdout
-    # smoke tier: 6 tests; passed = infra_once, plain_flaky, ordinary, first_time;
-    # failed = infra_twice, ordinary_failure; flaky = 2
-    assert "| smoke | 4 | 2 | 0 | 2 |" in summary, summary
-    assert "`test_child#test_infra_fails_once` (smoke): 2 attempts, flaky (passed on a rerun)" in summary
-    assert "`test_child#test_plain_flaky_passes_on_third_attempt` (smoke): 3 attempts, flaky" in summary
-    assert "`test_child#test_infra_fails_twice` (smoke): 2 attempts, failed" in summary
+    # smoke tier: 5 tests; passed = ordinary, first_time; failed = infra_once, infra_twice,
+    # ordinary_failure; flaky = 0, and no node is listed with more than one attempt
+    assert "| smoke | 2 | 3 | 0 | 0 |" in summary, summary
+    assert "flaky" not in summary.replace("| flaky |", ""), summary
+    assert "attempts" not in summary, summary
     flaky_in_results = sorted(name for name, group in _attempts(results).items()
                               if any(_flag(a) for a in group))
-    assert flaky_in_results == ["test_infra_fails_once", "test_plain_flaky_passes_on_third_attempt"]
-
-
+    assert flaky_in_results == []

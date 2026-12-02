@@ -106,7 +106,7 @@ def test_an_empty_rename_map_is_the_identity():
 _INI = (
     "[pytest]\nmarkers =\n    unit: layer\n    component: layer\n    e2e: layer\n"
     "    smoke: tier\n    fast: tier\n    docker: tier\n    browser: tier\n"
-    "    flaky_infra: host-only flake\n    nightly: nightly lane\n")
+    "    nightly: nightly lane\n")
 
 _CONFTEST = (
     "import sys\n"

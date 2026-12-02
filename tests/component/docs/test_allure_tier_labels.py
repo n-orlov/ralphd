@@ -34,7 +34,7 @@ _CHILD_MODULES = {
 def _run_child(pytester) -> list[dict]:
     pytester.makeini(
         "[pytest]\nmarkers =\n    fast: tier\n    smoke: tier\n    docker: tier\n"
-        "    browser: tier\n    flaky_infra: host-only flake\n")
+        "    browser: tier\n")
     pytester.makeconftest(
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"
