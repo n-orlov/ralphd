@@ -250,6 +250,39 @@ move never adds one. Draining the lists, onto a fake clock and out of nested col
 work. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned.
 
+## Where a new test goes, and the per-task recipe
+
+Place a new test by what it needs, from the cheapest layer up, and take the first that fits:
+
+1. **`tests/unit/`** when it drives one function or class with no I/O beyond `tmp_path`: no
+   subprocess, no socket, no real clock, no docker. The unit boundary guard
+   (`tests/unit_boundary.py`) refuses a module that reaches past that, so a unit module stays
+   fast enough to run on every task.
+2. **`tests/component/<area>/`** when it drives engine behaviour in one process with the
+   boundary faked: `mockagent` for the agent, `mockmodel` for the model endpoint, a fake clock, injected
+   costs and a fake docker client. Pick the [area](#the-area-table) the module mostly drives.
+3. **`tests/e2e/`** only when the claim is about a real process boundary: a real engine and CLI, real
+   docker, the L2 harness or a browser. An e2e node is never the first place a behaviour is tested.
+
+Why this order: the gate's speed comes from shards of unit and component modules, and e2e is the
+slow, scarce layer. A behaviour proven below e2e stays proven on every task, and the layer is
+declared by the directory alone, so there is no marker to forget. A test never sleeps out a real timeout
+and never sets a `STUB_*` variable ([ratchets](#the-fake-clock-and-nested-pytest-ratchets)).
+
+The per-task recipe:
+
+1. Write the test in its layer's directory, then run it alone: `pytest -q <module>`.
+2. Run `ci/verify-task` ([below](#verifying-a-task-civerify-task)): `unit` plus the component modules
+   of the areas the diff touches, with the gate's flags.
+3. A new, moved or removed test module needs the shard plan regenerated (`ci/shard_plan.py`, see
+   [CI](ci.md#the-shard-plan)), or the Jenkinsfile guard fails on a node in no shard.
+4. Push. The plain build runs the gate, and the last stage says whether the diff needs the full matrix
+   ([`ci/risky-paths`](ci.md#the-risky-path-rule)).
+
+The product is unchanged by test work: `tests/component/docs/test_product_unchanged.py` lists the non-test
+`src/` files the branch changes against `origin/main` outside `src/ralphd/testing/` and fails on one that
+its allowlist does not name.
+
 ## Verifying a task: `ci/verify-task`
 
 A task is verified on `unit` plus the component shards of the areas its diff touches, never on a

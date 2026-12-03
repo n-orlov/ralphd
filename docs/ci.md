@@ -415,6 +415,7 @@ gate), a shard pytest without `--max-worker-restart` or `--timeout`, a shard clo
 and clean (or one that does not stash in `finally`), a coverage file name shared between shards, and
 nine planted collected nodes that no gate or full-matrix selection picks (the union of the plan's
 markers and the lanes' `-m` expressions must equal the node set of `pytest --collect-only`).
+`tests/component/docs/test_product_unchanged.py` holds the product to its allowlist of changed `src/` files against main.
 `tests/component/docs/test_merge_junit.py` holds the merge. `tests/component/engine/test_run_bounded_timeout_marker.py` holds
 `scripts/run_bounded.sh` to the behaviour above.
 
