@@ -358,6 +358,22 @@ _SELECTION = [
     ("[0, 0.5]", "True", 0.5), ("[0.5, 0]", "True", 0), ("[0, 0.5]", "False", 0), ("[0.5, 0]", "False", 0.5),
     ("(0.5, 0, 0.5)", "-True", 0.5), ("(0, 0.5, 0)", "-True", 0), ("[0.5, 0, 0.5]", "True + 0", 0),
     ("[0, 0.5, 0]", "True + True", 0), ("(0, 0.5)", "-True", 0.5), ("[0.5, 0]", "-False", 0.5),
+    # A `*` over a literal display is unpacked in place before the index applies: the finding's
+    # own two, each with its other index (a selected zero beside an unpacked non-zero).
+    ("(0, *(0.625,))", "True", 0.625), ("(0, *(0.625,))", "False", 0),
+    ("[*(0.25,), 0]", "False", 0.25), ("[*(0.25,), 0]", "True", 0),
+    # The same rule, cases the finding did not list: a list unpacked into a tuple, a tuple
+    # unpacked into a list, two and nested unpackings, an empty one, a one-element set, a
+    # bytes constant (its items are ints), and a `*` over a name with the index before it or
+    # counted from the end after it.
+    ("(*[0.5], 0)", "True", 0), ("(*[0.5], 0)", "False", 0.5),
+    ("[0, *(0.5, 0)]", "True", 0.5), ("[0, *(0, 0.5)]", "True", 0),
+    ("(*(0,), *(0.5,))", "True", 0.5), ("[*[0.5], *[0]]", "True", 0),
+    ("(0, *(*(0.5,),))", "True", 0.5), ("[*(), 0.5, 0]", "False", 0.5), ("(*(), 0, 0.5)", "False", 0),
+    ("(0, *{0.5})", "True", 0.5), ("[0, *{0.5}]", "False", 0),
+    ('(0, *b"\\x01")', "True", 1), ('[*b"\\x01", 0]', "True", 0),
+    ("(0.5, *rest)", "False", 0.5), ("[0, *rest]", "False", 0),
+    ("(*rest, 0.5)", "-True", 0.5), ("[*rest, 0]", "-True", 0),
 ]
 _DELAY = {
     "positional": "await asyncio.sleep({})",
@@ -376,6 +392,7 @@ def _selection_cases():
 
 @pytest.mark.parametrize("display, index, chosen, source", list(_selection_cases()))
 def test_a_bool_index_into_a_display_selects_the_element_python_selects(display, index, chosen, source):
-    assert eval(f"{display}[{index}]") == chosen  # the table states what Python does
+    # The table states what Python does (`rest` stands for a `*` the scan cannot see into).
+    assert eval(f"{display}[{index}]", {"rest": (0, 0)}) == chosen
     offences = [w for _, w in ratchets.fake_clock_offences(source)]
     assert offences == (["asyncio.sleep with a non-zero literal"] if chosen else [])

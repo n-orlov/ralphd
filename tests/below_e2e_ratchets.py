@@ -183,20 +183,50 @@ def _values(node: ast.AST | None) -> frozenset:
     return frozenset({UNKNOWN})
 
 
+_GAP = object()  # a run of elements of unknown length (a `*` over a name or a call)
+
+
+def _display_slots(elts: Iterable[ast.AST]) -> list:
+    """The elements a tuple or list display holds, in order, with a `*` over a literal tuple or
+    list display, a one-element set display, or a str or bytes constant unpacked in place the way
+    Python unpacks it (`(0, *(0.5,))` holds 0 then 0.5, `(0, *b"\\x01")` holds 0 then 1). Each slot
+    is the set of values that element can take. A `*` over anything else is a _GAP: it may hold
+    any number of elements, so a position past it is not known from the front."""
+    slots: list = []
+    for element in elts:
+        if not isinstance(element, ast.Starred):
+            slots.append(_values(element))
+            continue
+        inner = element.value
+        if isinstance(inner, (ast.Tuple, ast.List)):
+            slots.extend(_display_slots(inner.elts))
+        elif isinstance(inner, ast.Set) and len(inner.elts) == 1 \
+                and not isinstance(inner.elts[0], ast.Starred):
+            slots.append(_values(inner.elts[0]))
+        elif isinstance(inner, ast.Constant) and isinstance(inner.value, (str, bytes)):
+            slots.extend(frozenset({item}) for item in inner.value)
+        else:
+            slots.append(_GAP)
+    return slots
+
+
 def _subscript_values(node: ast.Subscript) -> frozenset:
-    """`(0, 0.5)[1]`, `[0.5][-1]`, `(0, 0.5)[True]` and `{'a': 0.5}['a']`: a constant index into a
-    display (a bool index is the int it is, so `False` is 0 and `True` is 1)."""
+    """`(0, 0.5)[1]`, `[0.5][-1]`, `(0, 0.5)[True]`, `(0, *(0.5,))[True]` and `{'a': 0.5}['a']`:
+    a constant index into a display (a bool index is the int it is, so `False` is 0 and `True`
+    is 1, and a `*` over a literal display is unpacked first, see `_display_slots`)."""
     keys = _values(node.slice)
-    if isinstance(node.value, (ast.Tuple, ast.List)) and not any(
-            isinstance(e, ast.Starred) for e in node.value.elts):
+    if isinstance(node.value, (ast.Tuple, ast.List)):
+        slots = _display_slots(node.value.elts)
+        gaps = [i for i, slot in enumerate(slots) if slot is _GAP]
         found: set = set()
         for key in keys:
             # `True` and `False` are ints to Python: `(0, 0.5)[True]` is the element at 1.
-            if isinstance(key, int) \
-                    and -len(node.value.elts) <= key < len(node.value.elts):
-                found |= _values(node.value.elts[key])
-            else:
+            if not isinstance(key, int) or not -len(slots) <= key < len(slots):
                 found.add(UNKNOWN)
+            elif gaps and (key >= gaps[0] if key >= 0 else len(slots) + key <= gaps[-1]):
+                found.add(UNKNOWN)  # the element sits past a run of unknown length
+            else:
+                found |= slots[key]
         return _capped(found)
     mapping = _mapping(node.value)
     if mapping is None:
