@@ -13,7 +13,7 @@
 // node block); a test failure is never retried. Shards that need a docker host take
 // the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main)
 // adds E2E full (-m "e2e and not browser", the six install variants among it),
-// Browser full (-m browser) and the arm64 image. The last stage, Risky paths, reports whether
+// Browser full (-m browser) and the arm64 image and worker. The last stage, Risky paths, reports whether
 // the diff against main needs that matrix (ci/risky-paths). The controller (post { always })
 // unstashes every shard's results, merges the JUnit XML, combines the per-shard
 // coverage files and prints "N/M shards passed". Reports are Jenkins HTML reports on
@@ -275,9 +275,9 @@ pipeline {
 
   parameters {
     booleanParam(name: 'EXTENDED', defaultValue: false,
-                 description: 'Full matrix: also run E2E full and Browser full, and build the arm64 image when ARM64_AGENT_LABEL names an agent')
+                 description: 'Full matrix: also run E2E full and Browser full, and build the arm64 image and run an arm64 worker when ARM64_AGENT_LABEL names an agent')
     string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
-           description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there. Empty: no arm64 build')
+           description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there and runs a worker through registration and a stub job. Empty: no arm64 checks')
     string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated',
            description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the default dedicated label')
     string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
@@ -374,8 +374,9 @@ pipeline {
       }
     }
 
-    // The full matrix's arm64 build of container/Dockerfile: only when a
-    // parameter names an arm64 agent (ci/jenkins-arm64-image.sh).
+    // The full matrix's arm64 build of container/Dockerfile and arm64 worker (a worker that
+    // registers and finishes a stub job), ci/jenkins-arm64-image.sh and ci/jenkins-arm64-worker.sh:
+    // only when a parameter names an arm64 agent. With it empty the stage does not run.
     stage('Arm64 image') {
       when {
         beforeAgent true
@@ -386,9 +387,16 @@ pipeline {
       }
       agent { label "${params.ARM64_AGENT_LABEL}" }
       steps {
+        sh 'ci/jenkins-reap.sh'
+        sh 'git clean -ffdxq'
         timeout(time: 30, unit: 'MINUTES') {
           catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
             sh 'ci/jenkins-arm64-image.sh'
+          }
+        }
+        timeout(time: 60, unit: 'MINUTES') {
+          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+            sh 'ci/jenkins-arm64-worker.sh'
           }
         }
       }

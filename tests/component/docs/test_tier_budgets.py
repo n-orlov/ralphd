@@ -1223,7 +1223,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-03 retry: +13 layout-guard nodes (git decides what is first-party: a tracked
     # environment fixture never exempts a tracked test module), measured `-m fast --collect-only`
     # -> 10253/623, `-m smoke` -> 8348/492.
-    "fast": {"tests": 10253, "modules": 623},
+    # Cure 01-01: +15 arm64-worker guard nodes in tests/unit/test_jenkinsfile_guard.py, measured
+    # `-m fast --collect-only` -> 10268/623.
+    "fast": {"tests": 10268, "modules": 623},
     "smoke": {"tests": 8348, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1251,7 +1253,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 020: the Jenkinsfile guard's nodes for the shard-stage shape, measured `-m unit
     # --collect-only` -> 1510/82.
     # Task 016: the Jenkinsfile guard's image-step nodes, measured `-m unit --collect-only` -> 1511/82.
-    "unit": {"tests": 1511, "modules": 82},
+    # Cure 01-01: +15 arm64-worker guard nodes, measured `-m unit --collect-only` -> 1526/82.
+    "unit": {"tests": 1526, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1339,7 +1342,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # measured `-m e2e --collect-only` -> 159/40.
     # Task 014: +5 nodes / +2 modules (tests/e2e/test_cli_logs_pty_termios.py and
     # test_cli_logs_signal.py, moved from component/cli), measured `-m e2e --collect-only` -> 164/42.
-    "e2e": {"tests": 164, "modules": 42},
+    # Cure 01-01: +2 nodes / +1 module (tests/e2e/test_l2_arm64_worker_docker.py), measured
+    # `-m e2e --collect-only` -> 166/43.
+    "e2e": {"tests": 166, "modules": 43},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

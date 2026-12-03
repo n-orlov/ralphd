@@ -41,7 +41,7 @@ the pipeline itself holds. Each stage that needs a node asks for one.
 |---|---|
 | Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
 | Gate | One `parallel` map of self-contained stages, below. A failed shard or lane marks the build red; the others still finish. |
-| Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set, below. |
+| Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set: the arm64 image build and an arm64 worker, below. |
 | Risky paths | The last stage: reports whether the full matrix is required for this branch's diff against main, [below](#the-risky-path-rule). |
 
 The controller is `post { always }`: a node of its own that checks out, unstashes every
@@ -110,7 +110,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 |---|---|---|
 | `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate and Browser full when `IMAGE_REGISTRY` is set; empty means the default |
 | `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards and E2E full (they drive a docker host), the one node Prepare builds the images on, and Browser gate and Browser full while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
-| `ARM64_AGENT_LABEL` | empty | the arm64 image build; empty means no arm64 build |
+| `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
 | `IMAGE_REGISTRY` | empty | a registry Prepare pushes its images to and other agents pull them from; empty means nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
@@ -151,7 +151,7 @@ workers in the Docker lane check what they did (`docs/testing.md`), and a guard
 (`tests/unit/test_dev_layout_removal_guard.py`) fails when one of those files
 comes back or a lane references it.
 
-**Arm64 image:** the full matrix (a nightly or `EXTENDED` build) also builds
+**Arm64 image and worker:** the full matrix (a nightly or `EXTENDED` build) also builds
 `container/Dockerfile` for `linux/arm64` on an arm64 agent
 (`ci/jenkins-arm64-image.sh`), but only when the `ARM64_AGENT_LABEL` parameter
 (empty by default) names that agent's label; with it empty the stage does not
@@ -160,6 +160,17 @@ archive's arch (`x86_64`, `aarch64`) and `ci/browser/Dockerfile` installs Google
 Chrome on amd64 and Playwright's Chromium (linked at Chrome's paths) on arm64,
 because Google ships no Linux arm64 Chrome; `container/Dockerfile` does the
 same for its own browser.
+
+On the same agent the stage then runs a worker (`ci/jenkins-arm64-worker.sh`): it builds the
+wheelhouse and every L2 image natively on that agent's daemon (`ci/jenkins-images.sh`, through
+`ImageSet`), then runs `tests/e2e/test_l2_arm64_worker_docker.py` in the docker-tier lane image
+(`ci/jenkins-tier.sh arm64-worker`) with `RALPHD_EXPECT_ARCH=arm64`. The L2 stack's worker registers
+with the controller and finishes a stub job (`happy`), and the test checks the worker container's
+architecture is the daemon's and, here, arm64. The module also runs, with no expectation set, in E2E
+full on the other agents, so no node of it is ever skipped. With the label empty the stage is
+omitted whole and nothing else changes: only the optional arm64 checks are left out.
+`tests/unit/test_jenkinsfile_guard.py` evaluates the stage's `when` block for a label set and unset
+and fails when the worker step, its script, the tier or the stub-job test is removed.
 
 The full matrix runs every `e2e` and `browser` test in full: E2E full is `-m "e2e and not browser"`, which
 holds the two gate install variants and the four others (`tests/e2e/test_l2_install_variants_docker.py` and

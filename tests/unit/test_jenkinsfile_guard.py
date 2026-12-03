@@ -292,6 +292,28 @@ def check_nightly(jenkinsfile: Path) -> list[str]:
     return problems
 
 
+ARM64_STEP_RE = re.compile(r"sh '(ci/jenkins-arm64-[a-z]+\.sh)'")
+
+
+def arm64_stage_scripts(jenkinsfile: Path, *, nightly: bool, label: str) -> list[str]:
+    """What the Arm64 stage of this Jenkinsfile runs for a build that is (or is not) a full-matrix
+    build, with ARM64_AGENT_LABEL set to ``label``: the scripts its steps call, in order, or [] when
+    its `when` block leaves the stage out. Only the two conditions the stage may use are modelled,
+    and a stage with any other condition is read as never running."""
+    stage = _stage(jenkinsfile.read_text(), "Arm64 image")
+    when = _block(stage, stage.index("when {")) if "when {" in stage else ""
+    conditions = {
+        "environment name: 'CI_NIGHTLY', value: 'true'": nightly,
+        "expression { params.ARM64_AGENT_LABEL?.trim() }": bool(label.strip()),
+    }
+    if "allOf {" not in when:
+        return []
+    stated = [c for c in conditions if c in when]
+    if len(stated) != len(conditions) or not all(conditions[c] for c in stated):
+        return []
+    return ARM64_STEP_RE.findall(stage)
+
+
 def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
     """The full matrix builds container/Dockerfile on an arm64 agent, and only
     when the ARM64_AGENT_LABEL parameter names one."""
@@ -311,6 +333,46 @@ def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
     for want in ("--platform linux/arm64", "-f container/Dockerfile"):
         if want not in script:
             problems.append(f"ci/jenkins-arm64-image.sh lacks {want!r}")
+    return problems
+
+
+def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path,
+                       test_module: Path) -> list[str]:
+    """The full matrix runs a worker on the arm64 agent through registration and a completed stub
+    job, and an omitted label drops only the arm64 checks: the label is read by no stage but
+    the Arm64 one."""
+    jf = jenkinsfile.read_text()
+    problems = []
+    on = arm64_stage_scripts(jenkinsfile, nightly=True, label="arm64")
+    if "ci/jenkins-arm64-worker.sh" not in on:
+        problems.append("the Arm64 stage does not run ci/jenkins-arm64-worker.sh when the label is set")
+    if "ci/jenkins-arm64-image.sh" not in on:
+        problems.append("the Arm64 stage does not build the image when the label is set")
+    for nightly, label in ((True, ""), (True, "  "), (False, "arm64"), (False, "")):
+        if arm64_stage_scripts(jenkinsfile, nightly=nightly, label=label):
+            problems.append(f"the Arm64 stage runs with nightly={nightly} and label={label!r}")
+    code = _code(jf)
+    outside = code.replace(_stage(code, "Arm64 image"), "")
+    if "params.ARM64_AGENT_LABEL" in outside:
+        problems.append("params.ARM64_AGENT_LABEL is read outside the Arm64 stage")
+    script = worker_script.read_text()
+    for want in ("aarch64|arm64", "export RALPHD_EXPECT_ARCH=arm64",
+                 "refs=$(ci/jenkins-images.sh)", "ci/jenkins-lane.sh arm64-worker", "ci/jenkins-tier.sh arm64-worker"):
+        if want not in script:
+            problems.append(f"ci/jenkins-arm64-worker.sh lacks {want!r}")
+    tier = tier_script.read_text()
+    if "  arm64-worker)" not in tier or "tests/e2e/test_l2_arm64_worker_docker.py" not in tier:
+        problems.append("ci/jenkins-tier.sh has no arm64-worker tier running the worker module")
+    if not test_module.is_file():
+        problems.append("the arm64 worker test module is missing")
+    else:
+        mod = test_module.read_text()
+        for want in ('sc.submit("happy")', 'expect(state="succeeded")', "expect_all_done()",
+                     "RALPHD_EXPECT_ARCH", 'uname", "-m"'):
+            if want not in mod:
+                problems.append(f"the arm64 worker test lacks {want!r}")
+        if "pytest.mark.skip" in mod or "pytest.skip" in mod:
+            problems.append("the arm64 worker test skips")
     return problems
 
 
@@ -634,6 +696,61 @@ def test_the_full_matrix_builds_the_product_image_on_arm64_only_when_a_label_is_
 ])
 def test_the_arm64_check_rejects_a_broken_stage(tmp_path, name, old, new):
     assert check_arm64_image(_mutate(tmp_path, JENKINSFILE, name, old, new), ARM64_SCRIPT), name
+
+
+WORKER_SCRIPT = REPO / "ci" / "jenkins-arm64-worker.sh"
+TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
+WORKER_TEST = REPO / "tests" / "e2e" / "test_l2_arm64_worker_docker.py"
+
+
+def test_the_arm64_stage_runs_the_image_and_the_worker_with_a_label_and_nothing_without_one():
+    on = arm64_stage_scripts(JENKINSFILE, nightly=True, label="arm64")
+    assert on == ["ci/jenkins-arm64-image.sh", "ci/jenkins-arm64-worker.sh"]
+    assert arm64_stage_scripts(JENKINSFILE, nightly=True, label="") == []
+    assert arm64_stage_scripts(JENKINSFILE, nightly=True, label=" \t") == []
+    assert arm64_stage_scripts(JENKINSFILE, nightly=False, label="arm64") == []
+
+
+def test_the_full_matrix_runs_a_worker_on_arm64_through_registration_and_a_stub_job():
+    assert check_arm64_worker(JENKINSFILE, WORKER_SCRIPT, TIER_SCRIPT, WORKER_TEST) == []
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("worker-step-removed", "sh 'ci/jenkins-arm64-worker.sh'", "echo skipped"),
+    ("worker-step-renamed", "sh 'ci/jenkins-arm64-worker.sh'", "sh 'ci/jenkins-arm64-image.sh'"),
+    ("worker-runs-without-a-label", "          expression { params.ARM64_AGENT_LABEL?.trim() }\n", ""),
+    ("label-read-by-a-gate-stage", "agent { label agentLabel() }\n      steps {\n        timeout(time: 10",
+     "agent { label params.ARM64_AGENT_LABEL }\n      steps {\n        timeout(time: 10"),
+])
+def test_the_arm64_worker_check_rejects_a_broken_jenkinsfile(tmp_path, name, old, new):
+    mutated = _mutate(tmp_path, JENKINSFILE, name, old, new)
+    assert check_arm64_worker(mutated, WORKER_SCRIPT, TIER_SCRIPT, WORKER_TEST), name
+
+
+@pytest.mark.parametrize("source,name,old,new", [
+    (WORKER_SCRIPT, "no-arch-assertion", "export RALPHD_EXPECT_ARCH=arm64",
+     "export RALPHD_EXPECT_ARCH=any"),
+    (WORKER_SCRIPT, "no-lane", "ci/jenkins-lane.sh arm64-worker", "echo arm64-worker"),
+    (WORKER_SCRIPT, "no-images", "refs=$(ci/jenkins-images.sh)", "refs="),
+    (TIER_SCRIPT, "tier-removed", "  arm64-worker)", "  arm64-worker-gone)"),
+    (TIER_SCRIPT, "tier-runs-nothing", "tests/e2e/test_l2_arm64_worker_docker.py", "tests/e2e"),
+    (WORKER_TEST, "no-stub-job", 'sc.submit("happy")', 'sc.submit("nothing")'),
+    (WORKER_TEST, "no-arch-check", 'uname", "-m"', 'uname", "-r"'),
+    (WORKER_TEST, "job-not-awaited", 'expect(state="succeeded")', "expect()"),
+])
+def test_the_arm64_worker_check_fails_when_worker_execution_is_removed(tmp_path, source, name, old, new):
+    mutated = _mutate(tmp_path, source, name, old, new)
+    paths = {WORKER_SCRIPT: WORKER_SCRIPT, TIER_SCRIPT: TIER_SCRIPT, WORKER_TEST: WORKER_TEST}
+    paths[source] = mutated
+    assert check_arm64_worker(JENKINSFILE, paths[WORKER_SCRIPT], paths[TIER_SCRIPT],
+                              paths[WORKER_TEST]), name
+
+
+def test_the_arm64_worker_check_fails_for_a_missing_module_or_a_skipping_one(tmp_path):
+    assert check_arm64_worker(JENKINSFILE, WORKER_SCRIPT, TIER_SCRIPT, tmp_path / "gone.py")
+    skipping = tmp_path / "skipping.py"
+    skipping.write_text(WORKER_TEST.read_text() + "\npytest.skip('no arm64')\n")
+    assert check_arm64_worker(JENKINSFILE, WORKER_SCRIPT, TIER_SCRIPT, skipping)
 
 
 @pytest.mark.parametrize("name,old,new", [

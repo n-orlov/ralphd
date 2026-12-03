@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# ci/jenkins-arm64-worker.sh -- the full matrix's arm64 worker check.
+#
+# Runs on an arm64 agent (the Jenkinsfile's `Arm64 image` stage, only when the ARM64_AGENT_LABEL
+# parameter names one), after ci/jenkins-arm64-image.sh built the product image. It builds the
+# dependency wheelhouse and every L2 image natively on this agent's daemon (ci/jenkins-images.sh,
+# through ImageSet), then runs tests/e2e/test_l2_arm64_worker_docker.py in the docker-tier lane
+# image: the stack's worker registers with the controller and finishes a stub job, with
+# RALPHD_EXPECT_ARCH=arm64 making the test fail when this agent is not arm64.
+set -euo pipefail
+
+arch=$(uname -m)
+case "$arch" in
+  aarch64|arm64) ;;
+  *) echo "ci/jenkins-arm64-worker.sh: this agent is $arch, not arm64" >&2; exit 2 ;;
+esac
+
+: "${PY_IMAGE:?PY_IMAGE is the python image the wheelhouse and the images are built in}"
+: "${WHEELHOUSE_LOCK:?WHEELHOUSE_LOCK is the dependency-lock hash Prepare computed}"
+export RALPHD_RUN_ID=${RALPHD_RUN_ID:-ci-arm64-worker}-arm64-worker
+export RALPHD_EXPECT_ARCH=arm64
+
+ci/jenkins-wheelhouse.sh build >/dev/null
+refs=$(ci/jenkins-images.sh)
+image=$(printf '%s\n' "$refs" | sed -n 's/^lane-docker-tier=//p' | head -n 1)
+[ -n "$image" ] || { echo "ci/jenkins-arm64-worker.sh: ci/jenkins-images.sh printed no lane-docker-tier image" >&2; exit 3; }
+
+WHEELHOUSE=$(ci/jenkins-wheelhouse.sh locate) \
+  ci/jenkins-lane.sh arm64-worker 40 "$image" \
+  --cpus=4 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock \
+  -- ci/jenkins-tier.sh arm64-worker

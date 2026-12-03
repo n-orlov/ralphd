@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full> -- one test tier, exactly as
+# ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full|arm64-worker> -- one test tier, exactly as
 # the Jenkinsfile's lane runs it: inside the lane's container, as the agent's
 # uid, in the lane's own checkout (ci/jenkins-lane.sh). Every step that can
 # take real time is wrapped in scripts/run_bounded.sh with the bound the tier
@@ -9,7 +9,7 @@
 # offline from the wheelhouse (ci/jenkins-venv.sh): no tier installs from an index.
 set -euo pipefail
 
-tier=${1:?"usage: ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full>"}
+tier=${1:?"usage: ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full|arm64-worker>"}
 result_name=$tier
 
 describe() {
@@ -100,6 +100,19 @@ case "$tier" in
     echo "mem: $(free -m | awk '/^Mem/{print $2}') MB"
     docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
     scripts/run_bounded.sh 6000 "e2e full" -- .venv/bin/python -m pytest -q -m "e2e and not browser" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-e2e-full --junitxml=junit-e2e-full.xml
+    ;;
+
+  arm64-worker)
+    # The full matrix's arm64 worker (ci/jenkins-arm64-worker.sh): the L2 stack's worker registers
+    # with the controller and finishes a stub job on this agent's daemon, which must be arm64.
+    result_name=arm64-worker
+    trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
+    : "${RALPHD_RUN_ID:?the arm64 worker lane tags its images with RALPHD_RUN_ID}"
+    : "${RALPHD_EXPECT_ARCH:?the arm64 worker lane names the architecture it expects}"
+    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh
+    report_cpu
+    docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
+    scripts/run_bounded.sh 1800 "arm64 worker" -- .venv/bin/python -m pytest -q tests/e2e/test_l2_arm64_worker_docker.py --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-arm64-worker --junitxml=junit-arm64-worker.xml
     ;;
 
   browser-full)
