@@ -15,10 +15,14 @@ it:
   `date.today`), and
 * a write outside the temp dir (an `open` for writing, `os.open` with a write flag, `mkdir`,
   `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`,
-  `chown`, `utime`, `mkfifo`, `mknod` on a path outside the session's pytest temp dir;
-  `tempfile` is pointed at that dir while the body runs). The path checked is the effective
-  one: a relative path given with a `dir_fd` is resolved against that descriptor's directory,
-  and `dir_fd=None` changes nothing.
+  `chown`, `utime`, `setxattr`, `removexattr`, `mkfifo`, `mknod`, `lchown`, `ftruncate`,
+  `fchmod`, `fchown` on a path outside the session's pytest temp dir; `tempfile` is pointed
+  at that dir while the body runs). The path checked is the effective one: a relative path
+  given with a `dir_fd` is resolved against that descriptor's directory, and `dir_fd=None`
+  changes nothing. A call that acts on a directory entry (`unlink`, `rename`, `mkdir`, any
+  call given `follow_symlinks=False`, ...) is judged by the entry, not by a symlink's target,
+  and a descriptor given in place of a path (`os.utime(fd)`, `os.fchmod(fd)`, ...) is judged
+  by the file it names.
 
 Sleeps and clock reads are caught by a per-thread profile hook on the C call, so a name
 imported before the test started (`from time import sleep`) is caught too, and only a call
@@ -153,8 +157,12 @@ class _Guard:
         self._patch(owner, name, refused)
 
     def _path_of(self, args, kwargs):
-        value = args[0] if args else kwargs.get("path", kwargs.get("file", kwargs.get("src")))
-        return value
+        if args:
+            return args[0]
+        for key in ("path", "file", "fd", "src"):
+            if key in kwargs:
+                return kwargs[key]
+        return None
 
     @staticmethod
     def _fd_directory(fd) -> str | None:
@@ -164,44 +172,91 @@ class _Guard:
         except (OSError, ValueError, TypeError):
             return None
 
-    def _outside(self, target, dir_fd=None) -> bool:
-        """True when the effective path of `target` (resolved against `dir_fd` for a relative
-        path, the working directory otherwise) is not under the session's temp dir."""
-        if self.allowed_root is None or isinstance(target, int) or target is None:
-            return False
+    @staticmethod
+    def _fd_file(fd) -> str | None:
+        """The path of the file an open descriptor names, or None when it names no file in a
+        directory tree: a pipe, a socket or an anonymous inode (`/proc` shows no absolute
+        path), a file already unlinked (no tree holds it), or a descriptor that is not open (the
+        call fails on its own)."""
+        try:
+            link = os.readlink(f"/proc/self/fd/{int(fd)}")
+            info = os.fstat(int(fd))
+        except (OSError, ValueError, TypeError):
+            return None
+        if not link.startswith("/") or info.st_nlink == 0:
+            return None
+        return link
+
+    @staticmethod
+    def _resolve(raw: str, follow: bool) -> str:
+        """The real path a call acts on. A call that follows a final symlink (`open`,
+        `truncate`, `chmod`, ...) acts on the link's target. A call that acts on the
+        directory entry itself (`unlink`, `rmdir`, `rename`, `mkdir`, the new name of a
+        `symlink`, or any call made with `follow_symlinks=False`) acts on the entry: its
+        parent directory resolved, then the final name, never the target a symlink names."""
+        if follow:
+            return os.path.realpath(raw)
+        head, tail = os.path.split(raw.rstrip("/") or raw)
+        if tail in ("", ".", ".."):
+            return os.path.realpath(raw)
+        return os.path.join(os.path.realpath(head or "."), tail)
+
+    def _effective(self, target, dir_fd=None, follow=True, fds=False) -> str | None:
+        """The effective real path a write touches, or None when there is nothing to check."""
+        if self.allowed_root is None or target is None or isinstance(target, bool):
+            return None
+        if isinstance(target, int):
+            if not fds:
+                return None
+            found = self._fd_file(target)
+            return None if found is None else os.path.realpath(found)
         try:
             raw = os.fspath(target)
         except TypeError:
-            return False
+            return None
         if isinstance(raw, bytes):
             raw = os.fsdecode(raw)
         if dir_fd is not None and not os.path.isabs(raw):
             base = self._fd_directory(dir_fd)
             if base is None:
-                return True  # a directory descriptor that cannot be resolved cannot be shown to be inside
+                return "<unresolvable dir_fd>"  # a descriptor that cannot be resolved cannot be shown to be inside
             raw = os.path.join(base, raw)
-        real = os.path.realpath(raw)
-        if real == os.devnull:
-            return False
-        return not (real == self.allowed_root or real.startswith(self.allowed_root + os.sep))
+        return self._resolve(raw, follow)
 
-    def _guard_write(self, owner, name: str, label: str, writes=lambda a, k: True, targets=None) -> None:
+    def _inside(self, real: str) -> bool:
+        return real == os.devnull or real == self.allowed_root or real.startswith(self.allowed_root + os.sep)
+
+    def _outside(self, target, dir_fd=None, follow=True, fds=False) -> bool:
+        """True when the effective path of `target` (a relative path resolved against
+        `dir_fd`, or the working directory without one, a descriptor resolved to the file it
+        names) is not under the session's temp dir."""
+        real = self._effective(target, dir_fd, follow, fds)
+        return real is not None and not self._inside(real)
+
+    def _guard_write(self, owner, name: str, label: str, writes=lambda a, k: True, targets=None,
+                     follows=False, fds=False) -> None:
         """Refuse a write whose effective target is outside the temp dir. `targets` returns
-        (path, dir_fd) pairs, the default being the first argument and `dir_fd=`."""
+        (path, dir_fd) pairs, the default being the first argument and `dir_fd=`. `follows`
+        says the call follows a final symlink unless given `follow_symlinks=False`; `fds`
+        says it accepts an open descriptor in place of the path."""
         original = getattr(owner, name)
         guard = self
 
         def checked(*args, **kwargs):
             if guard.mine() and writes(args, kwargs):
+                follow = follows and kwargs.get("follow_symlinks", True)
                 pairs = targets(args, kwargs) if targets else [(guard._path_of(args, kwargs), kwargs.get("dir_fd"))]
                 for target, dir_fd in pairs:
-                    if guard._outside(target, dir_fd):
-                        shown = target if isinstance(target, (str, bytes, os.PathLike)) else repr(target)
+                    real = guard._effective(target, dir_fd, follow, fds)
+                    if real is None or guard._inside(real):
+                        continue
+                    if isinstance(target, int):
+                        what = f"the test wrote through descriptor {target} ({real!r}) with {label}"
+                    else:
                         via = f" (relative to dir_fd={dir_fd!r})" if dir_fd is not None else ""
-                        raise guard.breach(
-                            "write outside the temp dir",
-                            f"the test wrote {os.fspath(shown)!r}{via} through {label}",
-                            "write under the tmp_path fixture")
+                        entry = "" if follow else " (the directory entry itself)"
+                        what = f"the test wrote {os.fsdecode(os.fspath(target))!r}{via}{entry} through {label}"
+                    raise guard.breach("write outside the temp dir", what, "write under the tmp_path fixture")
             return original(*args, **kwargs)
 
         self._patch(owner, name, checked)
@@ -216,12 +271,23 @@ class _Guard:
                              lambda a, k: a[0] if a else "")
         self._install_socket()
         for target, name in ((builtins, "open"), (io, "open")):
-            self._guard_write(target, name, name, writes=_open_writes)
-        self._guard_write(os, "open", "os.open", writes=_os_open_writes)
-        for name in ("mkdir", "remove", "unlink", "rmdir", "truncate", "chmod", "chown", "utime",
-                     "mkfifo", "mknod"):
+            # `open(fd, "w")` wraps a descriptor already open: it creates and changes nothing,
+            # and a write needs a descriptor opened for writing, whose own open was checked.
+            self._guard_write(target, name, name, writes=_open_writes, follows=True)
+        self._guard_write(os, "open", "os.open", writes=_os_open_writes, follows=True)
+        # Calls that act on the directory entry they name, never on a symlink's target.
+        for name in ("mkdir", "remove", "unlink", "rmdir", "mkfifo", "mknod", "lchown", "lchmod",
+                     "lchflags"):
             if hasattr(os, name):
                 self._guard_write(os, name, f"os.{name}")
+        # Calls that follow a final symlink (unless follow_symlinks=False) and accept a descriptor.
+        for name in ("truncate", "chmod", "chown", "utime", "chflags", "setxattr", "removexattr"):
+            if hasattr(os, name):
+                self._guard_write(os, name, f"os.{name}", follows=True, fds=True)
+        # Calls that take only a descriptor.
+        for name in ("ftruncate", "fchmod", "fchown"):
+            if hasattr(os, name):
+                self._guard_write(os, name, f"os.{name}", follows=True, fds=True)
         for name in ("rename", "replace"):
             self._guard_write(os, name, f"os.{name}", targets=_two_paths("src_dir_fd", "dst_dir_fd"))
         self._guard_write(os, "symlink", "os.symlink", targets=_destination("dir_fd"))

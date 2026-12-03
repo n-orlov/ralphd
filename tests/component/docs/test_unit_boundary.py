@@ -1,6 +1,7 @@
 """The unit boundary (PRD A.3), proven by `pytester`: a test under tests/unit/ that starts a
 subprocess, opens a socket, sleeps (`time.sleep` or a nonzero `asyncio.sleep`), reads the wall
-clock or writes outside its temp dir (also through a `dir_fd`) fails with a message naming
+clock or writes outside its temp dir (also through a `dir_fd`, on an outside directory
+entry a symlink names, or through a descriptor given in place of a path) fails with a message naming
 the breach. One node per breach kind, each plants the breach in a
 temp module under tests/unit/ and runs it through the real plugin (tests/unit_boundary.py).
 
@@ -277,6 +278,113 @@ def test_the_other_filesystem_writes_outside_the_temp_dir_are_caught(pytester, s
     assert target.read_text() == "kept"
     assert (target.stat().st_mode, target.stat().st_mtime) == (before.st_mode, before.st_mtime)
     assert not (pytester.path / "outside.txt.fifo").exists()
+
+
+# An outside symlink pointing at a file inside the temp dir: the call acts on the outside
+# directory entry, so it is judged by that entry and not by the target the link names.
+_ENTRY_FIXTURE = (
+    "import os, pytest\n\n"
+    "@pytest.fixture\n"
+    "def link(tmp_path):\n"
+    "    (tmp_path / 'inside').write_text('kept')\n"
+    "    os.symlink(tmp_path / 'inside', {outside!r} + '/outside-link')\n"
+    "    fd = os.open({outside!r}, os.O_RDONLY)\n"
+    "    yield fd, tmp_path\n"
+    "    os.close(fd)\n\n")
+
+
+@pytest.mark.parametrize("statement", [
+    "os.unlink('outside-link', dir_fd=fd)",
+    "os.remove('outside-link', dir_fd=fd)",
+    "os.unlink({outside!r} + '/outside-link')",
+    "os.rename('outside-link', str(tmp_path / 'moved'), src_dir_fd=fd)",
+    "os.replace({outside!r} + '/outside-link', tmp_path / 'moved')",
+    "os.chown('outside-link', os.getuid(), os.getgid(), dir_fd=fd, follow_symlinks=False)",
+    "os.lchown({outside!r} + '/outside-link', os.getuid(), os.getgid())",
+    "os.utime('outside-link', ns=(1, 1), dir_fd=fd, follow_symlinks=False)"])
+def test_a_call_on_an_outside_directory_entry_is_judged_by_the_entry_not_the_symlink_target(
+        pytester, statement):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    result = _run(pytester, _ENTRY_FIXTURE.format(outside=str(outside)) + (
+        "def test_x(link):\n"
+        "    fd, tmp_path = link\n"
+        f"    {statement.format(outside=str(outside))}\n"))
+    _breach(result, "write outside the temp dir", "outside-link", "the directory entry itself")
+    entry = outside / "outside-link"
+    assert entry.is_symlink() and entry.read_text() == "kept"
+    assert entry.lstat().st_mtime > 1
+
+
+@pytest.mark.parametrize("statement", [
+    "os.utime(fd, ns=(1, 1))",
+    "os.utime(fd, (1, 1))",
+    "os.chmod(fd, 0o600)",
+    "os.fchmod(fd, 0o600)",
+    "os.chown(fd, os.getuid(), os.getgid())",
+    "os.fchown(fd, os.getuid(), os.getgid())",
+    "os.truncate(fd, 0)",
+    "os.ftruncate(fd, 0)",
+    "os.setxattr(fd, 'user.planted', b'x')"])
+def test_a_descriptor_in_place_of_a_path_is_judged_by_the_file_it_names(pytester, statement):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    target.chmod(0o644)
+    before = target.stat()
+    result = _run(pytester, (
+        "import os\n\n"
+        "def test_x():\n"
+        f"    fd = os.open({str(target)!r}, os.O_RDONLY)\n"
+        "    try:\n"
+        f"        {statement}\n"
+        "    finally:\n"
+        "        os.close(fd)\n"))
+    _breach(result, "write outside the temp dir", "through descriptor", str(target))
+    after = target.stat()
+    assert target.read_text() == "kept"
+    assert (after.st_mode, after.st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
+
+
+def test_entries_and_descriptors_inside_the_temp_dir_stay_legal(pytester):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    (outside / "o").write_text("kept")
+    result = _run(pytester, (
+        "import os\n\n"
+        "def test_an_inside_symlink_to_an_outside_file_may_be_removed(tmp_path):\n"
+        f"    os.symlink({str(outside / 'o')!r}, tmp_path / 'in-link')\n"
+        "    fd = os.open(tmp_path, os.O_RDONLY)\n"
+        "    try:\n"
+        "        os.symlink('in-link', 'second', dir_fd=fd)\n"
+        "        os.unlink('in-link', dir_fd=fd)\n"
+        "        os.rename('second', 'third', src_dir_fd=fd, dst_dir_fd=fd)\n"
+        "        os.lchown(tmp_path / 'third', os.getuid(), os.getgid())\n"
+        "        os.unlink(tmp_path / 'third')\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "    assert list(tmp_path.iterdir()) == []\n\n"
+        "def test_a_descriptor_of_a_file_inside_tmp_path_may_be_changed(tmp_path):\n"
+        "    (tmp_path / 'f').write_text('x')\n"
+        "    fd = os.open(tmp_path / 'f', os.O_RDWR)\n"
+        "    try:\n"
+        "        os.fchmod(fd, 0o600)\n"
+        "        os.chmod(fd, 0o640)\n"
+        "        os.fchown(fd, os.getuid(), os.getgid())\n"
+        "        os.ftruncate(fd, 0)\n"
+        "        os.truncate(fd, 0)\n"
+        "        os.utime(fd, ns=(1, 1))\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "    assert (tmp_path / 'f').stat().st_mtime_ns == 1\n\n"
+        "def test_a_pipe_and_a_wrapped_descriptor_are_in_no_tree():\n"
+        "    r, w = os.pipe()\n"
+        "    os.fchmod(w, 0o600)\n"
+        "    with open(w, 'w') as writer:\n"
+        "        writer.write('x')\n"
+        "    with open(r) as reader:\n"
+        "        assert reader.read() == 'x'\n"))
+    result.assert_outcomes(passed=3)
+    assert sorted(path.name for path in outside.iterdir()) == ["o"]
 
 
 def test_a_dir_fd_under_the_temp_dir_and_a_tree_removal_stay_legal(pytester):
