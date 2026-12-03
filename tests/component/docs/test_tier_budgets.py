@@ -1357,7 +1357,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8781/539.
     # Cure 01-03: +1 packaging-ignore node, measured `-m component --collect-only` -> 8782/539.
     # Cure 01-04: +9 lint-lane layout-guard nodes, measured `-m component --collect-only` -> 8791/539.
-    "component": {"tests": 8791, "modules": 539},
+    # Cure 01-05: +11 shim-guard nodes for the nightly-only reference (test_tier_shim_guard.py), measured
+    # `-m component --collect-only` -> 8802/539.
+    "component": {"tests": 8802, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

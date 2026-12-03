@@ -518,7 +518,9 @@ def pytest_collection_modifyitems(config, items):
     `browser` marker added later changes nothing about its tier, and a
     `smoke`/`fast` marker its source sets is dropped (only the lists grant
     one). The shim guard names a reference node that gains a
-    `docker`/`browser` marker.
+    `docker`/`browser` marker. A pre-move node in none of the four lists (the
+    nightly-only list, `reference-nightly.txt`) is known to the shim too: it gets
+    no tier, whatever its module became.
     """
     membership = _tier_layers.tier_membership(str(config.rootpath))
     _push_tier_marks_down_to_items(items)

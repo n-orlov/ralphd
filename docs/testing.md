@@ -122,7 +122,7 @@ tests go straight into a layer directory.
 
 The move changes where a module lives, never what `-m smoke`, `-m fast`,
 `-m docker` and `-m browser` select. A node that existed before the move reads
-its `smoke`/`fast` membership from four checked-in node-id lists,
+its `smoke`/`fast` membership from four checked-in node-id lists (and a fifth for its non-membership, below),
 `tests/data/layers/reference-<marker>.txt`, generated with
 `pytest -q --collect-only -m <marker>` before any module moved, and not from its
 module's path or source: the shim drops a `smoke` or `fast` marker that a
@@ -135,6 +135,15 @@ take it out of `smoke` or `fast` (and the guard below names the `docker` or
 `browser` one). A node the lists do not name is new and is stamped by the
 derivation described above, where `nightly`, `docker` and `browser` keep it out of
 both tiers.
+
+The four lists name only positives, so a fifth list, `tests/data/layers/reference-nightly.txt`,
+names the pre-move nodes that sat in none of them: the nodes only the nightly lane ran, either
+by a `nightly` marker or by the lane's module (the dev-layout cells' module, which now lives
+below e2e as an ordinary L1 module and is still collected and run by the `component` shards).
+Those nodes keep their non-membership in all four selections: the shim drops a `smoke` or
+`fast` marker their source sets and derives no tier for them, so `-m fast` does not pick up
+the 23 dev-layout mechanics nodes. A pre-move node the move retired (the dev-layout nodes now
+checked by the L2 install variants) is in no list at all, and a new node is free.
 
 A moved module's ids reach the lists through the **rename map**,
 `tests/data/layers/rename-map.json`: old node-id prefix to new node-id prefix.
@@ -149,8 +158,11 @@ The **shim guard** (`tests/component/docs/test_tier_shim_guard.py`) collects the
 repository in a child session and fails on a reference node that is not collected
 (missing, or mapped to a path that does not exist), on a reference node collected
 without its marker (reclassified out of its set), and on a node that carries a
-marker the reference does not put it under (reclassified into another set). It
-also pins the lists' sizes and SHA-256 digests, because the lists are frozen.
+marker the reference does not put it under (reclassified into another set). A
+node of the nightly-only list is held to the same rule against all four markers: it
+must be collected, and gaining `smoke`, `fast`, `docker` or `browser` (from its source, a
+later hook or a new marker) names it. It also pins the lists' sizes and SHA-256 digests,
+the nightly-only list's included, because the lists are frozen.
 Planted mismatches run the same guard body over temp trees through `pytester` and
 see it name the node.
 

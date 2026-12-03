@@ -43,6 +43,10 @@ DUMPED_MARKERS = REFERENCE_MARKERS + LAYER_MARKERS
 
 DATA_DIR = Path("tests") / "data" / "layers"
 RENAME_MAP_FILE = "rename-map.json"
+# The pre-move nodes no `smoke`/`fast`/`docker`/`browser` list names (what the nightly lane alone ran at
+# the launch sha), minus the nodes the move retired. They are references too: they keep their
+# NON-membership in all four selections.
+NIGHTLY_ONLY_FILE = "reference-nightly.txt"
 AREA_TABLE_FILE = "area-table.json"
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -139,6 +143,7 @@ class TierMembership:
 
     by_marker: Mapping[str, frozenset[str]]
     universe: frozenset[str]
+    nightly_only: frozenset[str] = frozenset()
 
     def knows(self, node_id: str) -> bool:
         return node_id in self.universe
@@ -152,6 +157,11 @@ def reference_ids(root: Path) -> dict[str, list[str]]:
     return {m: read_lines(_data_dir(root) / f"reference-{m}.txt") for m in REFERENCE_MARKERS}
 
 
+def nightly_only_ids(root: Path) -> list[str]:
+    """The pre-move node ids that sat in none of the four reference lists, as checked in."""
+    return read_lines(_data_dir(root) / NIGHTLY_ONLY_FILE)
+
+
 @functools.cache
 def tier_membership(root: str) -> TierMembership:
     """Membership for the tree at `root`; empty when it carries no reference
@@ -161,8 +171,9 @@ def tier_membership(root: str) -> TierMembership:
         marker: frozenset(map_id(i, rename_map) for i in ids)
         for marker, ids in reference_ids(Path(root)).items()
     }
-    universe = frozenset().union(*by_marker.values()) if by_marker else frozenset()
-    return TierMembership(by_marker, universe)
+    nightly_only = frozenset(map_id(i, rename_map) for i in nightly_only_ids(Path(root)))
+    universe = (frozenset().union(*by_marker.values()) if by_marker else frozenset()) | nightly_only
+    return TierMembership(by_marker, universe, nightly_only)
 
 
 # --- the shim guard --------------------------------------------------------
@@ -174,7 +185,9 @@ def shim_problems(root: Path, observed: Mapping[str, Iterable[str]]) -> list[str
     reference node must be collected with its marker (missing, or reclassified
     out), a node the reference places in one set must not carry another set's
     marker (reclassified in), and the rename map must be well formed. Nodes the
-    reference has never heard of are new, and are free.
+    reference has never heard of are new, and are free. A node of the nightly-only list (a
+    pre-move node in none of the four lists) must be collected and must carry none of the four
+    markers: gaining one is a reclassification into a set it was never in.
     """
     root = Path(root)
     problems: list[str] = []
@@ -205,8 +218,27 @@ def shim_problems(root: Path, observed: Mapping[str, Iterable[str]]) -> list[str
                     f"reference {marker} node {where} is collected without the {marker} marker "
                     "(reclassified out of its set)")
 
+    nightly_only = nightly_only_ids(root)
+    new_nightly = [map_id(i, rename_map) for i in nightly_only]
+    if len(set(new_nightly)) != len(new_nightly):
+        problems.append("reference nightly: two old ids map to one new id")
+    listed = {i for ids in references.values() for i in ids}
+    for old, new in zip(nightly_only, new_nightly, strict=True):
+        where = old if old == new else f"{old} (now {new})"
+        if old in listed:
+            problems.append(f"reference nightly node {old} is also in a smoke/fast/docker/browser list")
+        if new not in seen:
+            problems.append(f"reference nightly node {where} is not collected")
+
     for node_id, markers in sorted(seen.items()):
         if not membership.knows(node_id):
+            continue
+        if node_id in membership.nightly_only:
+            for marker in REFERENCE_MARKERS:
+                if marker in markers:
+                    problems.append(
+                        f"node {node_id} carries {marker} but the reference puts it in none of the "
+                        "smoke, fast, docker and browser sets (reclassified into a legacy selection)")
             continue
         for marker in REFERENCE_MARKERS:
             if marker in markers and not membership.has(marker, node_id):
