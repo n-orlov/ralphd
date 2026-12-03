@@ -281,11 +281,17 @@ Below e2e, a test should neither wait on the real clock nor start a second colle
 `tests/component/` (`tests/e2e/` is outside the scan) on the syntax tree, with imports
 resolved:
 
-* **fake clock**: `time.sleep`, `asyncio.sleep` (or a `functools.partial` of it) with a non-zero
-  numeric literal delay, or arithmetic over literals, however the delay is bound: positionally,
-  through `*` over a tuple, list or set display, as `delay=`, or through a `**{...}` or
-  `**dict(...)` mapping (a zero delay, a bare yield, passes), and a use of
-  `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along;
+* **fake clock**: `time.sleep`, `asyncio.sleep` (or a `functools.partial` of it) whose delay
+  can bind a non-zero literal value, however it is bound: positionally, through `*` over a
+  tuple, list or set display, as `delay=`, or through a `**` mapping. The scan works the value
+  out the way Python binds it: arithmetic and string concatenation over literals, both arms of a
+  conditional, the operand an `or`/`and` returns, a constant index into a display, a dict
+  display in which a later key replaces an earlier one, `dict(...)` of a mapping or of a display
+  of pairs with its keywords on top, `dict.fromkeys(...)`, `a | b`, and the keywords of a call of
+  a partial replacing the partial's own. A part it cannot see (a `**name`, a `*name`, a
+  non-literal key) never removes a literal that may still bind. A zero delay, a bare yield,
+  passes. Also a use of `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`,
+  called or passed along;
 * **nested pytest**: `pytest.main`, `pytester.runpytest_subprocess`, a subprocess call whose
   arguments name `pytest`, and a `"-m", "pytest"` command line. `pytester`'s in-process run is
   not nested pytest in this sense.
