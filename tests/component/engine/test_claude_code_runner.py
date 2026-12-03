@@ -231,6 +231,22 @@ def test_exactly_the_six_builtin_tools(observed):
     assert observed["obs"]["sdk_tools"] == []
 
 
+
+def test_a_text_only_call_has_no_tools_one_turn_and_the_given_cwd(tmp_path, monkeypatch):
+    """`no_tools` (the PRD brief's side call): `--tools ""`, one turn, no
+    skills, and the cwd is the scratch directory it is handed."""
+    observe = _stub_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PYTHONUSERBASE",
+                       os.environ.get("PYTHONUSERBASE") or site.getuserbase())
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = _run(_runner(tmp_path), tmp_path, cwd=scratch, no_tools=True)
+    assert result.exit_code == 0
+    obs = _obs(observe)
+    assert obs["tools"] == []
+    assert obs["max_turns"] == "1" and "--max-turns" in obs["argv"]
+    assert obs["cwd"] == str(scratch.resolve())
+
 def test_the_model_arrives_without_its_provider_prefix(observed):
     assert observed["obs"]["model"] == "claude-sonnet-5-5"
     assert observed["result"].model == MODEL_REF

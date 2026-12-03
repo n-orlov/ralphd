@@ -326,7 +326,7 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "`format_cost`'s CLI render", None,
         "not a template-fed artifact; no shipped template contains it either"),
     AbsenceAssertion(
-        "test_prd_brief_prompts.py", (85,), ("\n### Requirement map\n",),
+        "test_prd_brief_prompts.py", (114,), ("\n### Requirement map\n",),
         "the worker / verify / steer prompt with the PRD brief injected: "
         "the brief's own `###` headings are demoted one level under the "
         "injected section, so the undemoted heading must be absent", None,
@@ -334,7 +334,7 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "heading it asks the brief hat to write; the demotion happens on "
         "the brief's answer in code, never on a template"),
     AbsenceAssertion(
-        "test_prd_brief_prompts.py", (109, 112, 120),
+        "test_prd_brief_prompts.py", (138, 141, 149, 159, 198, 293),
         ("## The big picture: PRD brief",),
         "the rendered prompt of a phase that never carries the PRD brief "
         "(planning, review, plan_review, verdict_gate, reflect) and of a "

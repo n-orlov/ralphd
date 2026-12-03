@@ -12,8 +12,10 @@ the file `state.prd_path` names (the composite PRD after a replan, so a new
 approach gets a fresh brief). It is written by one side call on the `brief`
 hat (`LoopSupervisor._ask_brief`, through `_run_side_call`: spend caps
 enforced, usage accounted, no iteration slot). Generation is fail-open: an
-exception, an empty answer or an implausibly short one records a failure for
-that hash and the prompts simply go without the section. A spend-cap refusal
+exception, a call that did not end cleanly, an empty answer or an
+implausibly short one records a failure for that hash and the prompts simply
+go without the section; a call that failed for an infra-type reason is asked
+again at a later dispatch, a bounded number of times. A spend-cap refusal
 is not a generation failure and propagates (the caller names the exception
 types to let through).
 
@@ -49,6 +51,23 @@ BRIEF_PHASES = frozenset({"worker", "verify", "steer"})
 
 STATUS_OK = "ok"
 STATUS_FAILED = "failed"
+# How many times one PRD content is asked in one engine process when the call
+# itself keeps failing for a reason the next dispatch may not see (an infra
+# fault, a startup hang, an interrupt). A content failure (empty or short
+# answer, a call that ran and ended badly) is asked once.
+MAX_RETRYABLE_ATTEMPTS = 3
+
+
+class BriefCallFailed(Exception):
+    """The brief hat's side call did not complete cleanly (killed, timed
+    out, a nonzero or missing exit code, an in-band error). `retryable` is
+    the caller's classification: True for a fault the next brief-phase
+    dispatch may not meet again (infra, startup, an operator interrupt)."""
+
+    def __init__(self, reason: str, *, retryable: bool = False):
+        super().__init__(reason)
+        self.reason = reason
+        self.retryable = retryable
 
 SECTION_HEADING = "## The big picture: PRD brief"
 BRIEF_SUBHEADING = "### PRD brief"
@@ -193,19 +212,22 @@ Emit = Callable[..., None]
 
 async def ensure_brief(run_root: Path, prd: Path | None, *, template: str,
                        ask: Ask, model: str | None, emit: Emit,
-                       attempted: set, reraise: tuple = (),
+                       attempts: dict, reraise: tuple = (),
                        now: Callable[[], str] = utcnow) -> str | None:
     """The brief for the PRD at `prd`, generating it when the cache is
     missing or stale. Returns None (and the prompts skip the section) when
     there is no PRD, or when generation failed.
 
-    `attempted` is the caller's per-process set of hashes already tried: a
-    hash is asked at most once per engine process, whatever the outcome, so a
-    failing summariser costs one call per PRD content, not one per prompt.
-    An exception whose type is in `reraise` is not a generation failure and
-    is raised as is (the spend-cap refusal); every other exception, an empty
-    answer or one under `MIN_WORDS` words records `status: failed` for the
-    hash and emits `prd_brief.failed`. `now` stamps the meta's `ts`.
+    `attempts` is the caller's per-process map of hash -> spent attempts. A
+    content failure (any exception, a `BriefCallFailed` that is not
+    retryable, an empty answer or one under `MIN_WORDS` words) spends them
+    all at once, so a failing summariser costs one call per PRD content, not
+    one per prompt. A retryable `BriefCallFailed` spends one, and the next
+    call of this function asks again, up to `MAX_RETRYABLE_ATTEMPTS`. Every
+    failure records `status: failed` for the hash and emits
+    `prd_brief.failed` (with `retryable`). An exception whose type is in
+    `reraise` is not a generation failure and is raised as is (the
+    spend-cap refusal). `now` stamps the meta's `ts`.
     """
     if prd is None or not Path(prd).is_file():
         return None
@@ -215,31 +237,38 @@ async def ensure_brief(run_root: Path, prd: Path | None, *, template: str,
     cached = cached_brief(run_root, sha)
     if cached is not None:
         return cached
-    if sha in attempted:
+    if attempts.get(sha, 0) >= MAX_RETRYABLE_ATTEMPTS:
         return None
-    attempted.add(sha)
+
+    def fail(reason: str, retryable: bool = False) -> None:
+        attempts[sha] = (attempts.get(sha, 0) + 1 if retryable
+                         else MAX_RETRYABLE_ATTEMPTS)
+        retry = retryable and attempts[sha] < MAX_RETRYABLE_ATTEMPTS
+        _record_failure(run_root, sha, model, emit, now, reason, retry)
+
     try:
         prd_text = Path(prd).read_text()
     except OSError as exc:
-        _record_failure(run_root, sha, model, emit, now, f"PRD unreadable: {exc}")
+        fail(f"PRD unreadable: {exc}")
         return None
     try:
         answer, _usage = await ask(build_request(template, prd_text))
     except reraise:
         raise
+    except BriefCallFailed as exc:
+        fail(exc.reason, exc.retryable)
+        return None
     except Exception as exc:  # noqa: BLE001 -- fail-open by design
-        _record_failure(run_root, sha, model, emit, now,
-                        f"{type(exc).__name__}: {exc}")
+        fail(f"{type(exc).__name__}: {exc}")
         return None
     brief = clean_answer(answer)
     words = word_count(brief)
     if not brief:
-        _record_failure(run_root, sha, model, emit, now, "empty answer")
+        fail("empty answer")
         return None
     if words < MIN_WORDS:
-        _record_failure(run_root, sha, model, emit, now,
-                        f"answer too short ({words} words, at least "
-                        f"{MIN_WORDS} expected)")
+        fail(f"answer too short ({words} words, at least "
+             f"{MIN_WORDS} expected)")
         return None
     root = Path(run_root)
     atomic_write(root / BRIEF_FILE, brief + "\n")
@@ -254,9 +283,13 @@ async def ensure_brief(run_root: Path, prd: Path | None, *, template: str,
 
 
 def _record_failure(run_root: Path, sha: str, model: str | None, emit: Emit,
-                    now: Callable[[], str], reason: str) -> None:
+                    now: Callable[[], str], reason: str,
+                    retryable: bool = False) -> None:
+    """`retryable` is True when this process will ask for the hash again at
+    the next brief-phase dispatch."""
     atomic_write_json(Path(run_root) / META_FILE, {
         "sha256": sha, "model": model, "ts": now(),
-        "status": STATUS_FAILED, "reason": reason})
-    emit("prd_brief.failed", model=model, sha256=sha, reason=reason)
+        "status": STATUS_FAILED, "reason": reason, "retryable": retryable})
+    emit("prd_brief.failed", model=model, sha256=sha, reason=reason,
+         retryable=retryable)
     log.warning("PRD brief not generated (%s); prompts go without it", reason)

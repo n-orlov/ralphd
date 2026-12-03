@@ -5,7 +5,8 @@ resolution (`JobConfig.model_for`/`harness_for`/`bundle_for`).
 sink, so every outcome is observable without an engine: a cache hit asks
 nothing, a changed PRD asks again, an exception / empty / short answer fails
 open (meta `status: failed`, a `prd_brief.failed` event, no brief) and is never
-asked twice for the same hash, and a re-raised exception type propagates.
+asked twice for the same hash, a retryable `BriefCallFailed` is asked again up
+to `MAX_RETRYABLE_ATTEMPTS` times, and a re-raised exception type propagates.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ class _Asker:
 def _ensure(root, prd, ask, events, attempted, **kw):
     return asyncio.run(prd_brief.ensure_brief(
         root, prd, template="TEMPLATE\n---\n", ask=ask, model="m/brief",
-        emit=lambda t, **d: events.append((t, d)), attempted=attempted,
+        emit=lambda t, **d: events.append((t, d)), attempts=attempted,
         now=lambda: NOW, **kw))
 
 
@@ -55,7 +56,7 @@ def run(tmp_path):
 
 def test_a_good_answer_is_cached_and_a_second_call_asks_nothing(run):
     root, prd = run
-    ask, events, attempted = _Asker(GOOD), [], set()
+    ask, events, attempted = _Asker(GOOD), [], {}
     assert _ensure(root, prd, ask, events, attempted) == GOOD.strip()
     assert ask.prompts == ["TEMPLATE\n---\n# PRD\nR1: it works.\n"]
     meta = json.loads((root / prd_brief.META_FILE).read_text())
@@ -64,14 +65,14 @@ def test_a_good_answer_is_cached_and_a_second_call_asks_nothing(run):
     assert (root / prd_brief.BRIEF_FILE).read_text() == GOOD.strip() + "\n"
     assert [t for t, _ in events] == ["prd_brief.generated"]
     assert events[0][1]["words"] == prd_brief.word_count(GOOD)
-    # a cache hit -- even in a fresh process (empty attempted set) -- asks nothing
-    assert _ensure(root, prd, ask, events, set()) == GOOD.strip()
+    # a cache hit -- even in a fresh process (no attempts spent) -- asks nothing
+    assert _ensure(root, prd, ask, events, {}) == GOOD.strip()
     assert len(ask.prompts) == 1 and len(events) == 1
 
 
 def test_a_changed_prd_regenerates(run):
     root, prd = run
-    ask, events, attempted = _Asker(GOOD, GOOD + " more"), [], set()
+    ask, events, attempted = _Asker(GOOD, GOOD + " more"), [], {}
     _ensure(root, prd, ask, events, attempted)
     prd.write_text("# PRD\nR1: it works.\n\n# Previous attempt history\nA1 failed.\n")
     assert _ensure(root, prd, ask, events, attempted) == (GOOD + " more").strip()
@@ -88,7 +89,7 @@ def test_a_changed_prd_regenerates(run):
 ], ids=["exception", "empty", "blank", "short"])
 def test_a_failed_generation_fails_open_and_is_not_retried(run, answer, reason):
     root, prd = run
-    ask, events, attempted = _Asker(answer), [], set()
+    ask, events, attempted = _Asker(answer), [], {}
     assert _ensure(root, prd, ask, events, attempted) is None
     meta = json.loads((root / prd_brief.META_FILE).read_text())
     assert meta["status"] == "failed" and meta["reason"].startswith(reason)
@@ -99,7 +100,42 @@ def test_a_failed_generation_fails_open_and_is_not_retried(run, answer, reason):
     assert len(ask.prompts) == 1 and len(events) == 1
     # a failed record is not a cache hit: a new process tries once more
     ask.answers.append(GOOD)
-    assert _ensure(root, prd, ask, events, set()) == GOOD.strip()
+    assert _ensure(root, prd, ask, events, {}) == GOOD.strip()
+
+
+def test_a_non_retryable_call_failure_is_one_attempt(run):
+    root, prd = run
+    ask, events, attempts = _Asker(
+        prd_brief.BriefCallFailed("timed out", retryable=False)), [], {}
+    assert _ensure(root, prd, ask, events, attempts) is None
+    meta = json.loads((root / prd_brief.META_FILE).read_text())
+    assert meta["reason"] == "timed out" and meta["retryable"] is False
+    assert events[0][1]["retryable"] is False
+    assert _ensure(root, prd, ask, events, attempts) is None
+    assert len(ask.prompts) == 1
+
+
+def test_a_retryable_call_failure_is_asked_again_up_to_the_cap(run):
+    root, prd = run
+    fault = prd_brief.BriefCallFailed("no model traffic", retryable=True)
+    cap = prd_brief.MAX_RETRYABLE_ATTEMPTS
+    ask, events, attempts = _Asker(*([fault] * cap)), [], {}
+    for _ in range(cap + 2):
+        assert _ensure(root, prd, ask, events, attempts) is None
+    assert len(ask.prompts) == cap
+    # every failure but the last says this process will ask again
+    assert [d["retryable"] for _, d in events] == [True] * (cap - 1) + [False]
+    assert json.loads((root / prd_brief.META_FILE).read_text())["retryable"] is False
+
+
+def test_a_retry_after_a_transient_fault_can_succeed(run):
+    root, prd = run
+    ask, events, attempts = _Asker(
+        prd_brief.BriefCallFailed("connection refused", retryable=True),
+        GOOD), [], {}
+    assert _ensure(root, prd, ask, events, attempts) is None
+    assert _ensure(root, prd, ask, events, attempts) == GOOD.strip()
+    assert [t for t, _ in events] == ["prd_brief.failed", "prd_brief.generated"]
 
 
 def test_a_reraised_exception_type_propagates_and_writes_nothing(run):
@@ -109,14 +145,14 @@ def test_a_reraised_exception_type_propagates_and_writes_nothing(run):
         pass
 
     with pytest.raises(_Cap):
-        _ensure(root, prd, _Asker(_Cap()), [], set(), reraise=(_Cap,))
+        _ensure(root, prd, _Asker(_Cap()), [], {}, reraise=(_Cap,))
     assert not (root / prd_brief.META_FILE).exists()
 
 
 def test_no_prd_means_no_call(tmp_path):
     ask, events = _Asker(), []
-    assert _ensure(tmp_path, None, ask, events, set()) is None
-    assert _ensure(tmp_path, tmp_path / "absent.md", ask, events, set()) is None
+    assert _ensure(tmp_path, None, ask, events, {}) is None
+    assert _ensure(tmp_path, tmp_path / "absent.md", ask, events, {}) is None
     assert ask.prompts == [] and events == []
 
 

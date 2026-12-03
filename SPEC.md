@@ -2885,7 +2885,9 @@ enough (`engine/prd_brief.py`).
   entry, else the router's harness (`ralphctl start`, which writes every hat
   into `harnesses:`, gives `brief` the router's resolved entry unless the
   registry, the template or `--harness-for` names `brief`); `bundle_for("brief")` takes
-  `thinking_overrides["brief"]`, else the router's entry. The registry and
+  `thinking_overrides["brief"]`, else the router's entry, but like the router's
+  own call the brief's side call passes no thinking or effort setting to the
+  runner (the harness default applies). The registry and
   template `models:`/`harnesses:` keys, `--model-for`/`--harness-for`,
   `spend_caps` hat names, the route check (`check_hat_routes`) and the `ralphctl
   status` provisioning table all accept `brief` because they iterate
@@ -2893,25 +2895,47 @@ enough (`engine/prd_brief.py`).
 - **One side call per PRD content.** The cache key is the SHA-256 of the file
   `state.prd_path` names (`composite-prd.md` when written, else `prd.md`; so a
   replan's composite PRD gets a fresh brief). `LoopSupervisor._ensure_prd_brief`
-  runs in `run_iteration` for the three phases, after that phase's own spend-cap
-  check and before the prompt is built; when `prd-brief.json` does not record
-  `status: ok` for the current hash it asks the brief hat once through
-  `_run_side_call` (`_ask_brief`): no iteration slot, bounded by
+  is called by the step handlers, before the phase's own spend-cap check in
+  `run_iteration` (which never makes the brief itself): `_verify_task` before
+  its attempts and `_step_generic_hat` for `steer` call it BEFORE their own
+  budget, abort, deadline and pause checks; `_step_worker` calls it once a pass
+  is certain to dispatch (after every archive, replan, review or no-task exit)
+  and, when a side call ran, takes the pass's checks again (`_gate`, the budget,
+  pending steering) and gives the pass's `in-progress` claim back if it then
+  leaves. An abort, a stop, a pause, the deadline or a `steer --now` that lands
+  while the brief runs is seen before any hat is dispatched or charged,
+  steering that arrives meanwhile is in the steer pass's delivered set, and the
+  brief's own spend can trigger the phase's clean spend-cap refusal. When `prd-brief.json`
+  does not record `status: ok` for the current hash it asks the brief hat
+  through `_run_side_call(..., full=True)` (`_ask_brief`): no iteration slot, bounded by
   `brief_timeout_s` (`RALPHD_BRIEF_TIMEOUT_S`, default `300.0`, `GET /config`'s
-  `budgets.briefTimeoutS`), usage into `usage.byPhase["brief"]`, spend into the
-  `brief` hat's counter and `total` and held to their caps (§4.5), transcript at
-  `artifacts/brief/NNNN.jsonl`. The prompt is the builtin `prd_brief.md`
+  `budgets.briefTimeoutS`) and by the workers' startup window
+  (`infra_startup_timeout_s`), usage into `usage.byPhase["brief"]`, spend into
+  the `brief` hat's counter and `total` and held to their caps (§4.5),
+  transcript at `artifacts/brief/NNNN.jsonl`. The call is text-only: its cwd is
+  an empty scratch directory (`artifacts/brief/NNNN.cwd/`, removed afterwards),
+  never the workspace, and the runner is asked for no tools (pi `--no-tools`;
+  claude-code no tools and one turn; codex, which cannot drop its shell, its
+  read-only sandbox). The prompt is the builtin `prd_brief.md`
   template (replaceable by mount only, §6.4) followed by the PRD text. The answer
   is written to `<run-dir>/prd-brief.md`, and `prd-brief.json` records
   `{sha256, prd, model, ts, status: "ok", words}`; the event is
   `prd_brief.generated` (`model`, `words`, `sha256`, `prd`).
-- **Fail-open.** An exception from the call, an empty answer or one under 100
-  words writes `prd-brief.json` with `status: "failed"` and a `reason`, emits
-  `prd_brief.failed` (`model`, `sha256`, `reason`), and the prompts go without
-  the section. A hash is asked at most once per engine process whatever the
-  outcome; a later process (a resume) tries a failed hash again once. A spend-cap
-  refusal is not a generation failure: it propagates and the run takes the spent
-  cap's outcome exactly as for a router call.
+- **Fail-open.** Only a clean exit counts: a call that timed out, was
+  interrupted, exited nonzero or with no exit code, or reported an in-band error
+  is a failure whatever text it left behind. Such a call, an exception from it,
+  an empty answer or one under 100 words writes `prd-brief.json` with `status:
+  "failed"`, a `reason` and `retryable`, emits `prd_brief.failed` (`model`,
+  `sha256`, `reason`, `retryable`), and the prompts go without the section. A
+  content failure (an answer that is empty or short, a call that ran and ended
+  badly, an exception) spends the hash's attempts in this engine process at
+  once. A call fault the next dispatch may not meet again (the engine's fault
+  verdict is infra, rate limit or signal, or an operator interrupt cut it) is
+  asked again at the next brief-phase dispatch, at most three times per hash per
+  process; `retryable` is true while another attempt remains. A later process
+  (a resume) tries a failed hash again. A spend-cap refusal is not a generation
+  failure: it propagates and the run takes the spent cap's outcome exactly as
+  for a router call.
 - **Injection.** `build_prompt` adds `## The big picture: PRD brief` just before
   `## Job context` in worker, task-verify and steer prompts only (never planning,
   review, plan_review, verdict_gate, reflect, or the router's questions): a
@@ -2922,7 +2946,8 @@ enough (`engine/prd_brief.py`).
   A missing, failed or stale brief adds nothing.
 - **Opt-out.** `prd_brief: true` is the default; `job.yaml` `prd_brief: false`
   or `ralphctl start --no-prd-brief` turns the whole feature off (no side call,
-  no section). `resume` never rewrites the key.
+  no section). `resume` never rewrites the key, so resuming a run started before
+  v0.40.2 (no `prd_brief` key in its `job.yaml`) turns the brief on.
 
 ## 5. Data model
 

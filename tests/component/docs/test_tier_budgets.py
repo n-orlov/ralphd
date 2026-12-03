@@ -1220,9 +1220,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # tests/component/engine/test_prd_brief_prompts.py, tests/component/cli/
     # test_cli_prd_brief.py), the source-file nodes for engine/prd_brief.py and the
     # mockagent `brief` hat's nodes, measured `-m fast --collect-only` -> 10261/626,
-    # `-m smoke` -> 8353/495.
-    "fast": {"tests": 10261, "modules": 626},
-    "smoke": {"tests": 8353, "modules": 495},
+    # `-m smoke` -> 8353/495. Its review fixes (the brief before the step gates,
+    # a clean exit only, text-only in a scratch cwd, capped retries) add nodes to
+    # those modules and the two runner suites, measured -> 10276/626, 8368/495.
+    "fast": {"tests": 10276, "modules": 626},
+    "smoke": {"tests": 8368, "modules": 495},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1250,8 +1252,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 1510/82.
     # Task 016: the Jenkinsfile guard's image-step nodes, measured `-m unit --collect-only` -> 1511/82.
     # v0.40.2: +1 module (tests/unit/test_prd_brief.py) and the source-file nodes for
-    # engine/prd_brief.py, measured `-m unit --collect-only` -> 1547/83.
-    "unit": {"tests": 1547, "modules": 83},
+    # engine/prd_brief.py, measured `-m unit --collect-only` -> 1547/83; its review
+    # fixes' retry tests, measured -> 1550/83.
+    "unit": {"tests": 1550, "modules": 83},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1326,8 +1329,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # privsep.py change reverted), measured `-m component --collect-only` -> 8691/539.
     # v0.40.2: +2 modules (tests/component/engine/test_prd_brief_prompts.py,
     # tests/component/cli/test_cli_prd_brief.py) and the mockagent `brief` hat's
-    # nodes, measured `-m component --collect-only` -> 8713/541.
-    "component": {"tests": 8713, "modules": 541},
+    # nodes, measured `-m component --collect-only` -> 8713/541; its review fixes'
+    # loop, fault and runner tests, measured -> 8725/541.
+    "component": {"tests": 8725, "modules": 541},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

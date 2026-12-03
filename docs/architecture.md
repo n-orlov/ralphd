@@ -1574,8 +1574,9 @@ when a job.yaml configures one) -- ahead of the job default (task 003,
 four-rung order). `brief` (v0.40.2, SPEC §4.8, the PRD brief's summariser)
 has its own `brief_model` key ahead of `model_overrides["brief"]`, and with
 neither set it takes the router's whole resolution, not the job default; its
-harness (`harnesses:`) and thinking setting fall back to the router's the
-same way.
+harness (`harnesses:`) and `bundle_for` thinking entry fall back to the
+router's the same way, though like the router's own call the brief's side
+call passes no thinking or effort to the runner.
 Each hat's `(model, thinking)` PAIR — never just the model — is what
 `JobConfig.bundle_for(hat)` (task 007) actually returns: `thinking_overrides:`
 is the same per-hat table for `pi --thinking`/reasoning settings, kept as a

@@ -588,10 +588,10 @@ class LoopSupervisor:
         # `_ask_router`), so they get no `iterations/NNNN/` directory of
         # their own.
         self._router_calls = 0
-        # v0.40.2: the PRD hashes this process has already asked the brief
-        # hat about (`prd_brief.ensure_brief`): one attempt per PRD content
-        # per engine process, whatever its outcome.
-        self._brief_attempted: set[str] = set()
+        # v0.40.2: the attempts this process has spent per PRD hash on the
+        # brief hat (`prd_brief.ensure_brief`): one for a content failure,
+        # up to `prd_brief.MAX_RETRYABLE_ATTEMPTS` for retryable call faults.
+        self._brief_attempts: dict[str, int] = {}
         # ... and the sequence number of its transcripts
         # (`artifacts/brief/NNNN.jsonl`), continued past any already on disk.
         self._brief_calls = 0
@@ -2140,21 +2140,36 @@ class LoopSupervisor:
         return prd_brief.render_section(
             phase, prd_brief.cached_brief(self.run.root, sha))
 
-    async def _ensure_prd_brief(self, phase: str) -> None:
+    async def _ensure_prd_brief(self, phase: str) -> bool:
         """v0.40.2: make sure the brief for the PRD's current content
         exists before a worker, task-verify or steer prompt is built. One
         side call on the `brief` hat when the cache is missing or stale
         (a replan's composite PRD is new content); fail-open, except that a
         spend-cap refusal (`_SpendCapSpent`) propagates exactly as it does
-        from a router call."""
+        from a router call.
+
+        Called by the step handlers, never from `run_iteration`:
+        `_verify_task` and `_step_generic_hat` (steer) call it BEFORE their
+        own budget, abort, deadline and pause checks; `_step_worker` calls
+        it once a pass is certain to dispatch (so a pass that archives,
+        replans or routes elsewhere never pays for a brief) and takes those
+        checks again after a call that ran, giving the pass's claim back.
+        Either way an abort, a stop, a pause, the deadline or a `steer
+        --now` that lands while the brief runs is seen before any hat is
+        dispatched, and the phase's own spend-cap check sees its spend.
+
+        True when a side call was made (whatever its outcome), so a caller
+        can re-check what may have changed while it ran."""
         if phase not in prd_brief.BRIEF_PHASES or not self.cfg.prd_brief:
-            return
+            return False
+        calls = self._brief_calls
         await prd_brief.ensure_brief(
             self.run.root, prd_path(self.run.root) or self.run.prd_file,
             template=self.prompt_text(prd_brief.PROMPT_NAME),
             ask=self._ask_brief, model=self.cfg.model_for("brief"),
-            emit=self.run.emit, attempted=self._brief_attempted,
+            emit=self.run.emit, attempts=self._brief_attempts,
             reraise=(_SpendCapSpent,))
+        return self._brief_calls != calls
 
     def _operator_waivers_context(self) -> str:
         """v0.36 (#304): the `## Operator waivers (authoritative)` section
@@ -2761,9 +2776,6 @@ class LoopSupervisor:
         omitted `tier` degrades to the default). Pure pass-through here too.
         """
         self._enforce_spend_caps(phase, tier)
-        # v0.40.2: the PRD brief this phase's prompt carries is written (once
-        # per PRD content) before the dispatch, on its own side call.
-        await self._ensure_prd_brief(phase)
         if phase not in self.INFRA_RETRY_PHASES:
             return await self._run_iteration_once(phase, extra, prompt_name, tier,
                                                   task_id=task_id)
@@ -6881,6 +6893,26 @@ class LoopSupervisor:
                   }.get(phase)
         return tuple(sorted(broker.wired_tools())) if broker is not None else ()
 
+    def _give_back_claim(self, task_id, claimed_from: str | None,
+                         claimed_from_tier: str | None) -> None:
+        """Undo the `in-progress` claim `_step_worker` made THIS pass on a
+        task it then did not dispatch (v0.40.2: an abort, the deadline or
+        steering that landed while the PRD brief was made): the status and
+        any tier bump go back exactly as the infra-fault rollback after a
+        dispatch gives them back. `claimed_from` None (a task already
+        `in-progress` from an earlier pass) leaves it as found."""
+        if claimed_from is None:
+            return
+        tasks = self.run.read_tasks()
+        for t in tasks.get("tasks", []):
+            if t.get("id") == task_id and t.get("status") == "in-progress":
+                t["status"] = claimed_from
+                if claimed_from_tier is not None:
+                    t[state.TASK_EFFECTIVE_TIER_FIELD] = claimed_from_tier
+                self.run.write_tasks(tasks)
+                self._emit_task_status(task_id, "in-progress", claimed_from)
+                return
+
     async def _run_worker_iteration(self, extra: str, tier: str | None,
                                      task_id: str | None = None):
         """Task 022 (PRD requirement B.3, #140): wire the `notify` tool
@@ -6978,6 +7010,16 @@ class LoopSupervisor:
             raise AssertionError(
                 f"state {state!r} has no hat declared in transitions.STATE_HAT")
         approach = self._approach
+        # v0.40.2: the steer prompt's PRD brief, before the boundary checks
+        # and before this pass captures its delivered steering, so steering
+        # that arrives while the brief runs is in the ledger, and an abort or
+        # the deadline landing during it dispatches nothing.
+        if await self._ensure_prd_brief(state):
+            if self._abort_reason is not None:
+                return ("tail",)
+            if time.monotonic() >= self.deadline:
+                self._budget_exhausted_tail = True
+                return ("tail",)
         await self._gate()
         self.run.emit("phase", phase=state, approach=approach)
         while True:
@@ -9624,7 +9666,9 @@ class LoopSupervisor:
     async def _run_side_call(self, spend_phase: str, model_hat: str,
                              prompt: str, transcript, *,
                              usage_phase: str,
-                             timeout_s: float | None = None) -> tuple[str, dict]:
+                             timeout_s: float | None = None,
+                             runner_kw: dict | None = None,
+                             full: bool = False) -> tuple:
         """v0.39 (#321): the ONE model call an uncounted channel (the router,
         the contract re-ask) makes. It is a dispatch like any other, so it is
         held to the caps exactly like a hat's iteration: the check before the
@@ -9635,12 +9679,18 @@ class LoopSupervisor:
         `iterations_used` stays as it was. A call a cap interrupted has its
         answer discarded, and the run then takes the spent cap's outcome.
         `timeout_s` bounds the call (the router's `router_timeout_s` when
-        omitted; the brief passes its own `brief_timeout_s`)."""
+        omitted; the brief passes its own `brief_timeout_s`). `runner_kw`
+        is passed to the runner as is (the brief's scratch `cwd`,
+        `no_tools` and startup window). Returns `(text, usage)` -- the
+        router's and the contract re-ask's view: the text, whatever the
+        call's exit -- or with `full` `(IterationResult, text, usage)`, so a
+        caller that must tell a clean exit from a killed one (the brief)
+        can."""
         model = self.cfg.model_for(model_hat)
         self._enforce_spend_caps(spend_phase, model=model)
         harness = self.cfg.harness_for(model_hat)
         runner = self._runner_for(harness)
-        kw = {}
+        kw = dict(runner_kw or {})
         if watch := self._spend_watch_for(spend_phase, model=model):
             kw["spend_watch"] = watch
         result = await runner.run(
@@ -9657,8 +9707,11 @@ class LoopSupervisor:
         if getattr(result, "spend_interrupted", False):
             # The answer of a call a cap cut is not a claim anyone may use.
             self._enforce_spend_caps(spend_phase, model=model)
-            return "", (result.usage or {})
-        return (result.final_text or ""), (result.usage or {})
+            text = ""
+        else:
+            text = result.final_text or ""
+        usage = result.usage or {}
+        return (result, text, usage) if full else (text, usage)
 
     async def _ask_router(self, prompt: str) -> tuple[str, dict]:
         """The router's own model call (task 018, requirement E): one tiny,
@@ -9686,18 +9739,62 @@ class LoopSupervisor:
     async def _ask_brief(self, prompt: str) -> tuple[str, dict]:
         """v0.40.2: the brief hat's one side call (`prd_brief.ensure_brief`):
         no iteration slot, usage in `usage.byPhase["brief"]`, spend held to
-        the `brief` cap and the total, bounded by `brief_timeout_s`. The
-        transcript is `artifacts/brief/NNNN.jsonl`, numbered past the ones
-        already there so a resumed process never overwrites one."""
+        the `brief` cap and the total, bounded by `brief_timeout_s` and the
+        workers' startup window (`infra_startup_timeout_s`). The transcript
+        is `artifacts/brief/NNNN.jsonl`, numbered past the ones already
+        there so a resumed process never overwrites one.
+
+        The call is text-only: it runs in an empty scratch directory
+        (`artifacts/brief/NNNN.cwd/`, removed afterwards), never the
+        workspace, with no tools where the harness can switch them off.
+        Only a clean exit counts: a timed-out, interrupted, nonzero or
+        missing exit, or an in-band error raises `prd_brief.BriefCallFailed`
+        whatever text the call left behind, retryable when the engine's
+        fault verdict is not `work` (infra, rate limit, signal) or an
+        operator interrupt cut it."""
         brief_dir = self.run.artifacts_dir / "brief"
         brief_dir.mkdir(parents=True, exist_ok=True)
         self._brief_calls += 1
         while (brief_dir / f"{self._brief_calls:04d}.jsonl").exists():
             self._brief_calls += 1
         transcript = brief_dir / f"{self._brief_calls:04d}.jsonl"
-        return await self._run_side_call(
-            "brief", "brief", prompt, transcript, usage_phase="brief",
-            timeout_s=self.cfg.brief_timeout_s)
+        scratch = brief_dir / f"{self._brief_calls:04d}.cwd"
+        scratch.mkdir(parents=True, exist_ok=True)
+        timeout = self.cfg.brief_timeout_s
+        try:
+            result, text, usage = await self._run_side_call(
+                "brief", "brief", prompt, transcript, usage_phase="brief",
+                timeout_s=timeout, full=True,
+                runner_kw={"cwd": scratch, "no_tools": True,
+                           "startup_timeout_s": min(
+                               self.cfg.infra_startup_timeout_s, timeout)})
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        failure = self._brief_call_failure(result)
+        if failure is not None:
+            raise prd_brief.BriefCallFailed(
+                failure, retryable=bool(result.interrupted)
+                or self._classify_result(result) not in (None, "work",
+                                                         "refused",
+                                                         "output_truncated"))
+        return text, usage
+
+    @staticmethod
+    def _brief_call_failure(result: IterationResult) -> str | None:
+        """Why the brief's side call did not end cleanly, or None."""
+        if getattr(result, "spend_interrupted", False) is True:
+            return "a spend cap cut the call"
+        if result.interrupted:
+            return "interrupted"
+        if result.no_traffic_timeout:
+            return "no model traffic within the startup window"
+        if result.timed_out:
+            return "timed out"
+        if result.error_message:
+            return f"error: {result.error_message.strip()[:300]}"
+        if result.exit_code != 0:
+            return f"exit code {result.exit_code}"
+        return None
 
     @staticmethod
     def _extract_validated_fenced_payload(hat: str, final_text: str | None) -> dict | None:
@@ -12011,6 +12108,23 @@ class LoopSupervisor:
             # next worker prompt -- never a second time once consumed, and
             # never silently dropped if this iteration never dispatches
             # (nothing was cleared yet).
+            # v0.40.2: the PRD brief this worker's prompt carries, made only
+            # once the pass is certain to dispatch (every no-dispatch exit
+            # above has been taken or passed) and BEFORE `run_iteration`'s
+            # own spend-cap check. A side call that actually ran can take
+            # minutes, so the pass's boundary checks are taken again after
+            # it: a pause or stop blocks here in `_gate`, and an abort, the
+            # deadline or steering that landed meanwhile (a `steer --now`
+            # interrupts the brief itself) gives this pass's claim back and
+            # leaves without dispatching or charging anything.
+            if await self._ensure_prd_brief("worker"):
+                await self._gate()
+                if not self.budget_left() or self.run.pending_steering():
+                    self._give_back_claim(assigned_id, claimed_from,
+                                          claimed_from_tier)
+                    if self.budget_left():
+                        continue
+                    break
             refused_split = self.run.read_status().get(
                 self.REFUSED_WORKER_SPLIT_STATUS_KEY)
             if refused_split is not None:
@@ -21187,6 +21301,10 @@ class LoopSupervisor:
         payload: dict | None = None
         contract_errors: list[str] = []
         error_retries = 0
+        # v0.40.2: the verify prompt's PRD brief (a cache hit after the
+        # worker's), before the budget check below sees an abort or the
+        # deadline that landed during it.
+        await self._ensure_prd_brief("verify")
         while self.budget_left():
             # Task 016 (requirement H/J): per-task verify runs one rung
             # down from the task's CURRENT effective tier -- `state.

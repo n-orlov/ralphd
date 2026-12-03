@@ -1407,8 +1407,13 @@ sure `<run>/prd-brief.md` holds a brief of the current PRD (one side call per
 PRD content, accounted as `usage.byPhase.brief`, never an iteration) and puts
 it in those prompts under `## The big picture: PRD brief`. It emits
 `prd_brief.generated` (`model`, `words`, `sha256`, `prd`) or, when the call
-fails or answers with fewer than 100 words, `prd_brief.failed` (`model`,
-`sha256`, `reason`) and the prompts go without it.
+does not exit cleanly (timed out, interrupted, nonzero or missing exit code,
+an in-band error) or answers with fewer than 100 words, `prd_brief.failed`
+(`model`, `sha256`, `reason`, `retryable`) and the prompts go without it;
+`retryable: true` means an infra-type call fault that this process asks
+again at the next worker, task-verify or steer dispatch (at most three
+attempts per PRD content). A run started before v0.40.2 has no `prd_brief`
+key, so a resume turns the brief on.
 
 `flags.peerPlanReview`/`flags.peerVerdictGate` (`job.yaml` keys
 `peer_plan_review`/`peer_verdict_gate`, `ralphctl start --peer-plan-review`/
