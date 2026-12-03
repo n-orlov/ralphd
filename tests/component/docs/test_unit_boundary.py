@@ -1,9 +1,10 @@
 """The unit boundary (PRD A.3), proven by `pytester`: a test under tests/unit/ that starts a
 subprocess, opens a socket, sleeps (`time.sleep` or a nonzero `asyncio.sleep`), reads the wall
 clock or writes outside its temp dir (also through a `dir_fd`, on an outside directory
-entry a symlink names, or through a descriptor given in place of a path) fails with a message naming
-the breach. One node per breach kind, each plants the breach in a
-temp module under tests/unit/ and runs it through the real plugin (tests/unit_boundary.py).
+entry a symlink names, through a descriptor given in place of a path, through a function bound
+before the body ran, or below the os module) fails with a message naming the breach. One node
+per breach kind, each plants the breach in a temp module under tests/unit/ and runs it through
+the real plugin (tests/unit_boundary.py).
 
 The same module carries the nodes that keep the boundary honest: the clock adapter is
 allowlisted, what a unit test may do (an in-process socketpair, a write under its temp dir,
@@ -419,6 +420,214 @@ def test_a_dir_fd_under_the_temp_dir_and_a_tree_removal_stay_legal(pytester):
     result.assert_outcomes(passed=3)
 
 
+# --- a write reached around the module attribute, a descriptor object, a real-time loop clock ---
+
+@pytest.mark.parametrize("binding, statement", [
+    ("_open = os.open", "os.close(_open('made', os.O_WRONLY | os.O_CREAT, dir_fd=fd))"),
+    ("from os import open as os_open", "os.close(os_open('made', os.O_WRONLY | os.O_CREAT, dir_fd=fd))"),
+    ("from os import mkfifo", "mkfifo('made', dir_fd=fd)"),
+    ("from os import mkdir as make", "make('made', dir_fd=fd)"),
+    ("rename = os.rename", "rename('k', 'made', src_dir_fd=fd, dst_dir_fd=fd)"),
+    ("from os import utime", "utime('k', (1, 1), dir_fd=fd)")])
+def test_a_function_bound_at_collection_time_is_still_guarded_with_its_dir_fd(pytester, binding,
+                                                                                  statement):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    (outside / "k").write_text("kept")
+    before = (outside / "k").stat().st_mtime_ns
+    result = _run(pytester, (
+        "import os\n"
+        f"{binding}\n\n"
+        "def test_x():\n"
+        f"    fd = os.open({str(outside)!r}, os.O_RDONLY)\n"
+        "    try:\n"
+        f"        {statement}\n"
+        "    finally:\n"
+        "        os.close(fd)\n"))
+    _breach(result, "write outside the temp dir", "dir_fd=")
+    assert sorted(path.name for path in outside.iterdir()) == ["k"]
+    assert (outside / "k").stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("statement", [
+    "os.close(posix.open(OUT + '/made', os.O_WRONLY | os.O_CREAT))",
+    "io.FileIO(OUT + '/made', 'w').close()",
+    "_io.open(OUT + '/made', 'w').close()",
+    "posix.mkdir(OUT + '/made')",
+    "posix.unlink(OUT + '/k')",
+    "posix.replace(OUT + '/k', OUT + '/made')",
+    "posix.chmod(OUT + '/k', 0o600)",
+    "posix.truncate(OUT + '/k', 0)",
+    "posix.mkfifo(OUT + '/made')",
+    "sqlite3.connect(OUT + '/made').close()",
+    "sqlite3.connect('file:' + OUT + '/made?mode=rwc', uri=True).close()"])
+def test_a_write_that_never_touches_the_os_module_attribute_is_still_caught(pytester, statement):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    (outside / "k").write_text("kept")
+    (outside / "k").chmod(0o644)
+    result = _run(pytester, (
+        "import _io, io, os, posix, sqlite3\n"
+        f"OUT = {str(outside)!r}\n\n"
+        "def test_x():\n"
+        f"    {statement}\n"))
+    _breach(result, "write outside the temp dir", str(outside))
+    assert sorted(path.name for path in outside.iterdir()) == ["k"]
+    assert (outside / "k").read_text() == "kept"
+    assert (outside / "k").stat().st_mode & 0o777 == 0o644
+
+
+def test_a_relative_open_the_audit_hook_cannot_resolve_fails_even_from_inside_the_temp_dir(pytester):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    result = _run(pytester, (
+        "import os, posix\n\n"
+        "def test_x(tmp_path, monkeypatch):\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        f"    fd = os.open({str(outside)!r}, os.O_RDONLY)\n"
+        "    try:\n"
+        "        os.close(posix.open('made', os.O_WRONLY | os.O_CREAT, dir_fd=fd))\n"
+        "    finally:\n"
+        "        os.close(fd)\n"))
+    _breach(result, "write outside the temp dir", "'made'", "dir_fd the boundary cannot see")
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("statement", [
+    "os.fchmod(Fd(fd), 0o600)",
+    "os.chmod(Fd(fd), 0o600)",
+    "os.fchown(Fd(fd), os.getuid(), os.getgid())",
+    "os.ftruncate(Fd(fd), 0)",
+    "os.utime(Fd(fd), (1, 1))",
+    "os.truncate(Fd(fd), 0)"])
+def test_a_descriptor_given_as_an_index_object_is_judged_by_the_file_it_names(pytester, statement):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    target.chmod(0o644)
+    before = target.stat()
+    result = _run(pytester, (
+        "import os\n\n"
+        "class Fd:\n"
+        "    def __init__(self, fd):\n"
+        "        self.fd = fd\n"
+        "    def __index__(self):\n"
+        "        return self.fd\n\n"
+        "def test_x():\n"
+        f"    fd = os.open({str(target)!r}, os.O_RDONLY)\n"
+        "    try:\n"
+        f"        {statement}\n"
+        "    finally:\n"
+        "        os.close(fd)\n"))
+    _breach(result, "write outside the temp dir", "through descriptor", str(target))
+    after = target.stat()
+    assert target.read_text() == "kept"
+    assert (after.st_mode & 0o777, after.st_mtime_ns) == (0o644, before.st_mtime_ns)
+
+
+@pytest.mark.parametrize("clock", [
+    "time.monotonic() + 1000.0",
+    "time.monotonic() * 2.0",
+    "time.perf_counter() - 7.0"])
+def test_an_async_sleep_on_a_loop_whose_clock_follows_real_time_is_caught(pytester, clock):
+    result = _run(pytester, (
+        "import asyncio, time\n\n"
+        "class OffsetLoop(asyncio.SelectorEventLoop):\n"
+        "    def time(self):\n"
+        f"        return {clock}\n\n"
+        "def test_x():\n"
+        "    loop = OffsetLoop()\n"
+        "    try:\n"
+        "        loop.run_until_complete(asyncio.sleep(0.001))\n"
+        "    finally:\n"
+        "        loop.close()\n"))
+    _breach(result, "sleep", "asyncio.sleep(0.001)")
+
+
+def test_an_async_sleep_on_a_loop_whose_clock_is_replaced_on_the_instance_is_caught(pytester):
+    result = _run(pytester, (
+        "import asyncio, time\n\n"
+        "def test_x():\n"
+        "    loop = asyncio.new_event_loop()\n"
+        "    loop.time = lambda: time.monotonic() + 3.0\n"
+        "    try:\n"
+        "        loop.run_until_complete(asyncio.sleep(0.002))\n"
+        "    finally:\n"
+        "        loop.close()\n"))
+    _breach(result, "sleep", "asyncio.sleep(0.002)")
+
+
+def test_fake_clocks_that_stand_still_or_step_per_read_stay_legal(pytester):
+    result = _run(pytester, (
+        "import asyncio\n\n"
+        "class SteppingLoop(asyncio.SelectorEventLoop):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.now = 0.0\n"
+        "    def time(self):\n"
+        "        self.now += 0.25\n"
+        "        return self.now\n"
+        "    def _run_once(self):\n"
+        "        if not self._ready and self._scheduled:\n"
+        "            self.now = max(self.now, self._scheduled[0]._when)\n"
+        "        super()._run_once()\n\n"
+        "def test_a_clock_that_steps_on_each_read():\n"
+        "    loop = SteppingLoop()\n"
+        "    try:\n"
+        "        loop.run_until_complete(asyncio.sleep(30))\n"
+        "    finally:\n"
+        "        loop.close()\n\n"
+        "def test_a_stopped_clock_replaced_on_the_instance():\n"
+        "    loop = asyncio.new_event_loop()\n"
+        "    state = {'now': 0.0}\n"
+        "    loop.time = lambda: state['now']\n"
+        "    async def go():\n"
+        "        task = asyncio.ensure_future(asyncio.sleep(3600))\n"
+        "        await asyncio.sleep(0)\n"
+        "        state['now'] = 3601.0\n"
+        "        await task\n"
+        "        return state['now']\n"
+        "    try:\n"
+        "        assert loop.run_until_complete(go()) == 3601.0\n"
+        "    finally:\n"
+        "        loop.close()\n"))
+    result.assert_outcomes(passed=2)
+
+
+def test_bound_and_low_level_writes_inside_the_temp_dir_and_bytecode_caching_stay_legal(pytester):
+    (pytester.path / "tests" / "unit").mkdir(parents=True)
+    (pytester.path / "tests" / "unit" / "planted_helper.py").write_text("VALUE = 7\n")
+    result = _run(pytester, (
+        "import _io, importlib, os, posix, sqlite3, sys\n"
+        "from os import open as os_open\n\n"
+        "def test_an_alias_with_a_dir_fd_under_tmp_path(tmp_path):\n"
+        "    fd = os.open(tmp_path, os.O_RDONLY)\n"
+        "    try:\n"
+        "        os.close(os_open('made', os.O_WRONLY | os.O_CREAT, dir_fd=fd))\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "    assert (tmp_path / 'made').exists()\n\n"
+        "def test_posix_and_fileio_under_tmp_path(tmp_path, monkeypatch):\n"
+        "    os.close(posix.open(str(tmp_path / 'a'), os.O_WRONLY | os.O_CREAT))\n"
+        "    _io.FileIO(str(tmp_path / 'b'), 'w').close()\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    os.close(posix.open('c', os.O_WRONLY | os.O_CREAT))\n"
+        "    posix.chmod('c', 0o600)\n"
+        "    posix.unlink('c')\n"
+        "    sqlite3.connect(':memory:').close()\n"
+        "    sqlite3.connect(tmp_path / 'db').close()\n"
+        "    assert sorted(p.name for p in tmp_path.iterdir()) == ['a', 'b', 'db']\n\n"
+        "def test_importing_a_module_caches_its_bytecode(monkeypatch):\n"
+        "    monkeypatch.setattr(sys, 'dont_write_bytecode', False)\n"
+        "    sys.path.insert(0, os.path.dirname(__file__))\n"
+        "    try:\n"
+        "        assert importlib.import_module('planted_helper').VALUE == 7\n"
+        "    finally:\n"
+        "        sys.path.remove(os.path.dirname(__file__))\n"
+        "        sys.modules.pop('planted_helper', None)\n"))
+    result.assert_outcomes(passed=3)
+    assert list((pytester.path / "tests" / "unit" / "__pycache__").glob("planted_helper.*.pyc"))
+
+
 # --- what stays legal -------------------------------------------------------
 
 def test_in_process_work_under_the_temp_dir_passes(pytester):
@@ -487,3 +696,10 @@ def test_the_patches_are_gone_once_the_body_ends(pytester):
     _run(pytester, "import time\n\n\ndef test_x():\n    time.sleep(0)\n").assert_outcomes(failed=1)
     assert (subprocess.Popen.__init__, socket.socket.__init__, os.mkdir, os.open,
             sys.getprofile()) == before
+    # The write wrappers and the audit hook stay installed for the session, and act only
+    # while a guard is active: none is once the body ends, so a write here is not judged.
+    assert unit_boundary._ACTIVE is None
+    outside = pytester.path / "after-the-body"
+    os.mkdir(outside)
+    os.close(os.open(outside / "f", os.O_WRONLY | os.O_CREAT))
+    assert (outside / "f").exists()

@@ -10,19 +10,23 @@ it:
   `socket.socketpair()` and asyncio's own self-pipe stay legal),
 * a sleep (`time.sleep`, however the name was imported, and a nonzero `asyncio.sleep`, which
   is caught where it arms the event loop's timer; `asyncio.sleep(0)`, a bare yield to the
-  loop, and a loop with its own clock stay legal),
+  loop, and a loop whose clock does not move with real time, a fake clock, stay legal),
 * a read of the wall clock (`time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`,
   `date.today`), and
 * a write outside the temp dir (an `open` for writing, `os.open` with a write flag, `mkdir`,
   `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`,
   `chown`, `utime`, `setxattr`, `removexattr`, `mkfifo`, `mknod`, `lchown`, `ftruncate`,
-  `fchmod`, `fchown` on a path outside the session's pytest temp dir; `tempfile` is pointed
-  at that dir while the body runs). The path checked is the effective one: a relative path
-  given with a `dir_fd` is resolved against that descriptor's directory, and `dir_fd=None`
-  changes nothing. A call that acts on a directory entry (`unlink`, `rename`, `mkdir`, any
-  call given `follow_symlinks=False`, ...) is judged by the entry, not by a symlink's target,
-  and a descriptor given in place of a path (`os.utime(fd)`, `os.fchmod(fd)`, ...) is judged
-  by the file it names.
+  `fchmod`, `fchown`, `sqlite3.connect` on a path outside the session's pytest temp dir;
+  `tempfile` is pointed at that dir while the body runs). The path checked is the effective
+  one: a relative path given with a `dir_fd` is resolved against that descriptor's directory,
+  and `dir_fd=None` changes nothing. A call that acts on a directory entry (`unlink`,
+  `rename`, `mkdir`, any call given `follow_symlinks=False`, ...) is judged by the entry, not
+  by a symlink's target, and a descriptor given in place of a path (`os.utime(fd)`,
+  `os.fchmod(fd)`, an object with `__index__`, ...) is judged by the file it names. The write
+  guard does not depend on how the function was reached: wrappers installed when this module
+  is imported (before any test module is collected) are what a name bound at collection time
+  holds, and an audit hook judges a write that reaches the C layer any other way (`posix`,
+  `io.FileIO`, a name bound earlier). Both act only while a guard is active.
 
 Sleeps and clock reads are caught by a per-thread profile hook on the C call, so a name
 imported before the test started (`from time import sleep`) is caught too, and only a call
@@ -46,8 +50,12 @@ import asyncio.base_events
 import asyncio.tasks
 import builtins
 import datetime
+import dis
+import functools
 import io
+import operator
 import os
+import posix
 import socket
 import subprocess
 import sys
@@ -55,6 +63,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -125,6 +134,7 @@ class _Guard:
         self._undo: list = []
         self._previous_profile = None
         self._previous_tempdir = None
+        self._clocks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
     # -- reporting ---------------------------------------------------------
     def breach(self, kind: str, what: str, advice: str) -> UnitBoundaryBreach:
@@ -156,32 +166,24 @@ class _Guard:
 
         self._patch(owner, name, refused)
 
-    def _path_of(self, args, kwargs):
-        if args:
-            return args[0]
-        for key in ("path", "file", "fd", "src"):
-            if key in kwargs:
-                return kwargs[key]
-        return None
-
     @staticmethod
     def _fd_directory(fd) -> str | None:
         """The directory a `dir_fd` descriptor names, or None when it cannot be told."""
         try:
-            return os.path.realpath(os.readlink(f"/proc/self/fd/{int(fd)}"))
+            return os.path.realpath(os.readlink(f"/proc/self/fd/{operator.index(fd)}"))
         except (OSError, ValueError, TypeError):
             return None
 
     @staticmethod
-    def _fd_file(fd) -> str | None:
+    def _fd_file(fd: int) -> str | None:
         """The path of the file an open descriptor names, or None when it names no file in a
         directory tree: a pipe, a socket or an anonymous inode (`/proc` shows no absolute
         path), a file already unlinked (no tree holds it), or a descriptor that is not open (the
         call fails on its own)."""
         try:
-            link = os.readlink(f"/proc/self/fd/{int(fd)}")
-            info = os.fstat(int(fd))
-        except (OSError, ValueError, TypeError):
+            link = os.readlink(f"/proc/self/fd/{fd}")
+            info = os.fstat(fd)
+        except (OSError, ValueError, TypeError, OverflowError):
             return None
         if not link.startswith("/") or info.st_nlink == 0:
             return None
@@ -202,24 +204,28 @@ class _Guard:
         return os.path.join(os.path.realpath(head or "."), tail)
 
     def _effective(self, target, dir_fd=None, follow=True, fds=False) -> str | None:
-        """The effective real path a write touches, or None when there is nothing to check."""
-        if self.allowed_root is None or target is None or isinstance(target, bool):
+        """The effective real path a write touches, or None when there is nothing to check.
+
+        A descriptor is anything Python accepts as one: an int, a bool, or an object with
+        `__index__` (what `os.fchmod` and a path argument that allows a descriptor take)."""
+        if self.allowed_root is None or target is None:
             return None
-        if isinstance(target, int):
+        if not isinstance(target, (str, bytes, os.PathLike)):
             if not fds:
                 return None
-            found = self._fd_file(target)
+            try:
+                fd = operator.index(target)
+            except TypeError:
+                return None
+            found = self._fd_file(fd)
             return None if found is None else os.path.realpath(found)
-        try:
-            raw = os.fspath(target)
-        except TypeError:
-            return None
+        raw = os.fspath(target)
         if isinstance(raw, bytes):
             raw = os.fsdecode(raw)
-        if dir_fd is not None and not os.path.isabs(raw):
+        if dir_fd is not None and dir_fd != -1 and not os.path.isabs(raw):
             base = self._fd_directory(dir_fd)
             if base is None:
-                return "<unresolvable dir_fd>"  # a descriptor that cannot be resolved cannot be shown to be inside
+                return _UNRESOLVABLE  # a descriptor that cannot be resolved cannot be shown to be inside
             raw = os.path.join(base, raw)
         return self._resolve(raw, follow)
 
@@ -233,35 +239,25 @@ class _Guard:
         real = self._effective(target, dir_fd, follow, fds)
         return real is not None and not self._inside(real)
 
-    def _guard_write(self, owner, name: str, label: str, writes=lambda a, k: True, targets=None,
-                     follows=False, fds=False) -> None:
-        """Refuse a write whose effective target is outside the temp dir. `targets` returns
-        (path, dir_fd) pairs, the default being the first argument and `dir_fd=`. `follows`
-        says the call follows a final symlink unless given `follow_symlinks=False`; `fds`
-        says it accepts an open descriptor in place of the path."""
-        original = getattr(owner, name)
-        guard = self
-
-        def checked(*args, **kwargs):
-            if guard.mine() and writes(args, kwargs):
-                follow = follows and kwargs.get("follow_symlinks", True)
-                pairs = targets(args, kwargs) if targets else [(guard._path_of(args, kwargs), kwargs.get("dir_fd"))]
-                for target, dir_fd in pairs:
-                    real = guard._effective(target, dir_fd, follow, fds)
-                    if real is None or guard._inside(real):
-                        continue
-                    if isinstance(target, int):
-                        what = f"the test wrote through descriptor {target} ({real!r}) with {label}"
-                    else:
-                        via = f" (relative to dir_fd={dir_fd!r})" if dir_fd is not None else ""
-                        entry = "" if follow else " (the directory entry itself)"
-                        what = f"the test wrote {os.fsdecode(os.fspath(target))!r}{via}{entry} through {label}"
-                    raise guard.breach("write outside the temp dir", what, "write under the tmp_path fixture")
-            return original(*args, **kwargs)
-
-        self._patch(owner, name, checked)
+    def check_write(self, label: str, pairs, follows, fds: bool) -> None:
+        """Raise a breach for the first (target, dir_fd) pair whose effective path is outside
+        the temp dir. `follows` is True (the call follows a final symlink), False (it acts on
+        the entry), or None (not known: judged both ways, so neither may be outside)."""
+        for target, dir_fd in pairs:
+            for follow in ((True, False) if follows is None else (follows,)):
+                real = self._effective(target, dir_fd, follow, fds)
+                if real is None or self._inside(real):
+                    continue
+                if not isinstance(target, (str, bytes, os.PathLike)):
+                    what = f"the test wrote through descriptor {target!r} ({real!r}) with {label}"
+                else:
+                    via = f" (relative to dir_fd={dir_fd!r})" if dir_fd not in (None, -1) else ""
+                    entry = "" if follow else " (the directory entry itself)"
+                    what = f"the test wrote {os.fsdecode(os.fspath(target))!r}{via}{entry} through {label}"
+                raise self.breach("write outside the temp dir", what, "write under the tmp_path fixture")
 
     def install(self) -> None:
+        global _ACTIVE
         advice_sub = "call the function directly or fake the process"
         argv = lambda a, k: (a[1] if len(a) > 1 else k.get("args", ""))  # noqa: E731
         self._forbid(subprocess.Popen, "__init__", "subprocess", "subprocess.Popen", advice_sub, argv)
@@ -270,32 +266,13 @@ class _Guard:
                 self._forbid(os, name, "subprocess", f"os.{name}", advice_sub,
                              lambda a, k: a[0] if a else "")
         self._install_socket()
-        for target, name in ((builtins, "open"), (io, "open")):
-            # `open(fd, "w")` wraps a descriptor already open: it creates and changes nothing,
-            # and a write needs a descriptor opened for writing, whose own open was checked.
-            self._guard_write(target, name, name, writes=_open_writes, follows=True)
-        self._guard_write(os, "open", "os.open", writes=_os_open_writes, follows=True)
-        # Calls that act on the directory entry they name, never on a symlink's target.
-        for name in ("mkdir", "remove", "unlink", "rmdir", "mkfifo", "mknod", "lchown", "lchmod",
-                     "lchflags"):
-            if hasattr(os, name):
-                self._guard_write(os, name, f"os.{name}")
-        # Calls that follow a final symlink (unless follow_symlinks=False) and accept a descriptor.
-        for name in ("truncate", "chmod", "chown", "utime", "chflags", "setxattr", "removexattr"):
-            if hasattr(os, name):
-                self._guard_write(os, name, f"os.{name}", follows=True, fds=True)
-        # Calls that take only a descriptor.
-        for name in ("ftruncate", "fchmod", "fchown"):
-            if hasattr(os, name):
-                self._guard_write(os, name, f"os.{name}", follows=True, fds=True)
-        for name in ("rename", "replace"):
-            self._guard_write(os, name, f"os.{name}", targets=_two_paths("src_dir_fd", "dst_dir_fd"))
-        self._guard_write(os, "symlink", "os.symlink", targets=_destination("dir_fd"))
-        self._guard_write(os, "link", "os.link", targets=_destination("dst_dir_fd"))
         self._install_async_sleep()
         if self.allowed_root is not None:
             self._previous_tempdir = tempfile.tempdir
             tempfile.tempdir = self.allowed_root
+        # The filesystem writes are guarded by the wrappers installed once at import and the
+        # audit hook behind them (`_install_write_guards`): both act only while this is set.
+        _ACTIVE = self
         self._previous_profile = sys.getprofile()
         sys.setprofile(self._profile)
 
@@ -317,34 +294,51 @@ class _Guard:
 
         `asyncio.sleep(d)` arms the loop's timer with `loop.call_later(d, ...)` from the
         `sleep` coroutine, so that is where it is caught. `sleep(0)` never reaches the timer
-        (a bare yield to the loop), a loop with its own clock is a fake clock and is let
-        through, and a sleep awaited by the standard library (outside asyncio's own task
-        machinery), an installed package or the clock adapter is not the test's, as for
-        `time.sleep`.
+        (a bare yield to the loop), a loop whose clock does not move with real time is a fake
+        clock and is let through (`_clock_is_real`), and a sleep awaited by the standard
+        library (outside asyncio's own task machinery), an installed package or the clock
+        adapter is not the test's, as for `time.sleep`.
         """
         original = asyncio.base_events.BaseEventLoop.call_later
         sleep_code = asyncio.tasks.sleep.__code__
-        real_time = asyncio.base_events.BaseEventLoop.time
         guard = self
 
         def call_later(loop, delay, callback, *args, **kwargs):
-            if guard.mine() and type(loop).time is real_time and delay and delay > 0:
-                caller = sys._getframe(1)
-                if caller.f_code is sleep_code:
-                    origin = caller.f_back
-                    # A sleep wrapped in a task (`gather`, `wait_for`, `create_task`) has no
-                    # awaiting frame: the loop itself is its caller, and the test spawned it.
-                    if origin is None or _is_asyncio_internal(origin.f_code.co_filename) or (
-                            not _caller_is_exempt(origin.f_code.co_filename)):
-                        raise guard.breach(
-                            "sleep", f"the test slept on the real clock (asyncio.sleep({delay!r}))",
-                            "drive a fake clock or yield with asyncio.sleep(0)")
+            caller = sys._getframe(1)
+            if (guard.mine() and delay and delay > 0 and caller.f_code is sleep_code
+                    and guard._clock_is_real(loop)):
+                origin = caller.f_back
+                # A sleep wrapped in a task (`gather`, `wait_for`, `create_task`) has no
+                # awaiting frame: the loop itself is its caller, and the test spawned it.
+                if origin is None or _is_asyncio_internal(origin.f_code.co_filename) or (
+                        not _caller_is_exempt(origin.f_code.co_filename)):
+                    raise guard.breach(
+                        "sleep", f"the test slept on the real clock (asyncio.sleep({delay!r}))",
+                        "drive a fake clock or yield with asyncio.sleep(0)")
             return original(loop, delay, callback, *args, **kwargs)
 
         self._patch(asyncio.base_events.BaseEventLoop, "call_later", call_later)
 
+    def _clock_is_real(self, loop) -> bool:
+        """True when the loop's `time()` moves with real time, so a timer it arms waits for
+        real: the stock clock, or any override that tracks the monotonic clock (an offset, a
+        scale, a delegate). A fake clock stands still between its own advances, or moves by
+        its own steps, and does not follow two real intervals of different lengths; the
+        answer is measured once per loop by spinning (never sleeping) through those
+        intervals."""
+        clock = getattr(loop, "time", None)
+        if getattr(clock, "__func__", None) is _STOCK_LOOP_TIME:
+            return True
+        known = self._clocks.get(loop)
+        if known is None:
+            known = self._clocks[loop] = any(_follows_real_time(clock) for _ in range(3))
+        return known
+
     def remove(self) -> None:
+        global _ACTIVE
         sys.setprofile(self._previous_profile)
+        if _ACTIVE is self:
+            _ACTIVE = None
         for owner, name, original in reversed(self._undo):
             setattr(owner, name, original)
         self._undo.clear()
@@ -372,6 +366,281 @@ class _Guard:
         raise self.breach(kind, what, advice)
 
 
+_STOCK_LOOP_TIME = asyncio.base_events.BaseEventLoop.time
+_UNRESOLVABLE = "<unresolvable dir_fd>"
+
+
+def _spin(seconds: float) -> float:
+    """Busy-wait (never sleep) for `seconds` of monotonic time, returning the time spent."""
+    start = time.monotonic()
+    while (spent := time.monotonic() - start) < seconds:
+        pass
+    return spent
+
+
+def _follows_real_time(clock) -> bool:
+    """One measurement: does `clock()` advance in proportion to real time over two real
+    intervals of different lengths (0.5 ms, then 2 ms)? A stopped clock does not advance, and
+    a clock that steps by a fixed amount per read advances the same over both."""
+    try:
+        before = clock()
+        short = _spin(0.0005)
+        middle = clock()
+        long = _spin(0.002)
+        after = clock()
+        first, second = float(middle - before), float(after - middle)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+    if first <= 0 or second <= 0:
+        return False
+    ratio = (second / long) / (first / short)
+    return 0.6 <= ratio <= 1.67
+
+
+# --- the filesystem writes ---------------------------------------------------
+#
+# The write guard is installed once, when this module is imported (tests/conftest.py imports
+# it before any test module is collected), and acts only while a guard is active in the
+# calling thread. Two layers:
+#
+# * wrappers replace the os, builtins and io functions, so a name bound to one at collection
+#   time (`from os import open`, `_open = os.open`) is the wrapper and sees every argument
+#   (`dir_fd`, `follow_symlinks`, a descriptor given in place of a path);
+# * an audit hook (`sys.addaudithook`) sees each write the C layer makes, however the
+#   function was reached: a name bound before this module was imported, `posix.open`,
+#   `io.FileIO`, a C extension. A call a wrapper already judged is not judged twice. The
+#   audit event omits `open`'s `dir_fd` and every call's `follow_symlinks`: a relative path
+#   opened by a call that passes `dir_fd` (or passes arguments the hook cannot see) counts
+#   as unresolvable, and a call that may or may not follow a symlink is judged both ways.
+
+_ACTIVE: _Guard | None = None
+_TLS = threading.local()
+_WRAPPED = "__unit_boundary_original__"
+_FROZEN_IMPORTLIB = "<frozen importlib._bootstrap_external>"
+
+
+def _current() -> _Guard | None:
+    guard = _ACTIVE
+    return guard if guard is not None and guard.mine() else None
+
+
+def _first_and(dir_fd_key: str | None = "dir_fd"):
+    """The default target of a guarded call: the first argument (or `path=`/`fd=`), with
+    `dir_fd=`."""
+    def pairs(args, kwargs):
+        target = args[0] if args else next((kwargs[k] for k in ("path", "file", "fd") if k in kwargs), None)
+        return [(target, kwargs.get(dir_fd_key) if dir_fd_key else None)]
+    return pairs
+
+
+def _write_wrapper(original, label: str, event: str | None, writes, targets, follows: bool, fds: bool):
+    """A permanent wrapper of one write function. `follows` says the call follows a final
+    symlink unless given `follow_symlinks=False`; `fds` says it accepts a descriptor."""
+    @functools.wraps(original)
+    def checked(*args, **kwargs):
+        guard = _current()
+        if guard is None:
+            return original(*args, **kwargs)
+        if writes(args, kwargs):
+            follow = bool(follows and kwargs.get("follow_symlinks", True))
+            guard.check_write(label, targets(args, kwargs), follow, fds)
+        # The audit event the original raises was judged here, with every argument.
+        _TLS.pending = event
+        try:
+            return original(*args, **kwargs)
+        finally:
+            _TLS.pending = None
+
+    setattr(checked, _WRAPPED, original)
+    return checked
+
+
+def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, k: True,
+             targets=None, follows: bool = False, fds: bool = False) -> None:
+    """Put one wrapper of `name` on each of `owners` (a module or a tuple of modules that hold
+    the same function), so the name resolves to the same object wherever it is looked up and
+    a function pickled by reference still round-trips."""
+    owners = owners if isinstance(owners, tuple) else (owners,)
+    current = getattr(owners[0], name, None)
+    if current is None:
+        return
+    original = getattr(current, _WRAPPED, current)  # a re-import wraps the original, once
+    wrapper = _write_wrapper(original, label, event, writes, targets or _first_and(), follows, fds)
+    wrapper.__module__ = owners[0].__name__
+    for owner in owners:
+        setattr(owner, name, wrapper)
+    if os in owners:
+        # `os.open in os.supports_dir_fd` must stay true for code that asks after this.
+        for capability in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks,
+                           os.supports_effective_ids):
+            if original in capability:
+                capability.add(wrapper)
+
+
+def _install_write_guards() -> None:
+    # `open(fd, "w")` wraps a descriptor already open: it creates and changes nothing, and a
+    # write needs a descriptor opened for writing, whose own open was checked. An `opener`
+    # decides the real open itself, and its own call is judged.
+    _replace((builtins, io), "open", "open", "open", writes=_open_writes, targets=_open_target,
+             follows=True)
+    _replace(os, "open", "os.open", "open", writes=_os_open_writes, follows=True)
+    # Calls that act on the directory entry they name, never on a symlink's target.
+    for name, event in (("mkdir", "os.mkdir"), ("remove", "os.remove"), ("unlink", "os.remove"),
+                        ("rmdir", "os.rmdir"), ("lchown", "os.chown"), ("lchmod", "os.chmod"),
+                        ("lchflags", "os.chflags")):
+        _replace(os, name, f"os.{name}", event)
+    # The two that raise no audit event are guarded on the posix module too (the import system
+    # reaches `posix` for its own bytecode writes, so nothing else there is wrapped).
+    for name in ("mkfifo", "mknod"):
+        _replace((os, posix), name, f"os.{name}", None)
+    # Calls that follow a final symlink (unless follow_symlinks=False) and accept a descriptor,
+    # then the calls that take only a descriptor.
+    for name, event in (("truncate", "os.truncate"), ("chmod", "os.chmod"), ("chown", "os.chown"),
+                        ("utime", "os.utime"), ("chflags", "os.chflags"), ("setxattr", "os.setxattr"),
+                        ("removexattr", "os.removexattr"), ("ftruncate", "os.truncate"),
+                        ("fchmod", "os.chmod"), ("fchown", "os.chown")):
+        _replace(os, name, f"os.{name}", event, follows=True, fds=True)
+    for name in ("rename", "replace"):
+        _replace(os, name, f"os.{name}", "os.rename", targets=_two_paths("src_dir_fd", "dst_dir_fd"))
+    _replace(os, "symlink", "os.symlink", "os.symlink", targets=_destination("dir_fd"))
+    _replace(os, "link", "os.link", "os.link", targets=_destination("dst_dir_fd"))
+    if not getattr(sys, "_ralphd_unit_boundary_hooks", None):
+        sys._ralphd_unit_boundary_hooks = []
+    hooks = sys._ralphd_unit_boundary_hooks
+    if _audit not in hooks:
+        hooks.append(_audit)
+        sys.addaudithook(_audit)
+
+
+def _audit(event: str, args: tuple) -> None:
+    judge = _AUDITED_WRITES.get(event)
+    if judge is None:
+        return
+    guard = _current()
+    if guard is None:
+        return
+    if getattr(_TLS, "pending", None) == event:
+        _TLS.pending = None
+        return
+    caller = sys._getframe(1)
+    if caller.f_code.co_filename == _FROZEN_IMPORTLIB and _in_pycache(event, args):
+        return  # the import system caching bytecode for a module the test imported
+    judge(guard, event, args, caller)
+
+
+def _in_pycache(event: str, args: tuple) -> bool:
+    paths = args[:2] if event in ("os.rename",) else args[:1]
+    return all(isinstance(p, str) and os.path.basename(os.path.dirname(p)) == "__pycache__"
+               for p in paths) or (event == "os.mkdir" and isinstance(args[0], str)
+                                   and os.path.basename(args[0]) == "__pycache__")
+
+
+def _call_keywords(frame) -> tuple[str, ...] | None:
+    """The keyword names of the call `frame` is making, () for a positional call, or None
+    when they cannot be told (`f(*a, **k)`, or the frame is not at a call)."""
+    try:
+        instructions = _INSTRUCTIONS.get(frame.f_code)
+        if instructions is None:
+            instructions = _INSTRUCTIONS[frame.f_code] = list(dis.get_instructions(frame.f_code))
+    except Exception:  # code dis cannot read is "cannot be told"
+        return None
+    for index, instruction in enumerate(instructions):
+        if instruction.offset != frame.f_lasti:
+            continue
+        before = instructions[index - 1] if index else None
+        if instruction.opname == "CALL_KW":  # 3.13+: the names are the constant loaded last
+            names = before.argval if before is not None and before.opname == "LOAD_CONST" else None
+            return tuple(names) if isinstance(names, tuple) else None
+        if instruction.opname == "CALL":  # 3.12: KW_NAMES precedes a call with keywords
+            if before is not None and before.opname == "KW_NAMES":
+                return tuple(before.argval)
+            return ()
+        return None
+    return None
+
+
+_INSTRUCTIONS: dict = {}
+
+
+def _audit_open(guard: _Guard, event: str, args: tuple, caller) -> None:
+    path, mode, flags = args
+    if guard.allowed_root is None or not (isinstance(flags, int) and flags & _OPEN_WRITE_FLAGS):
+        return
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return  # `FileIO(fd)` wraps a descriptor already open, as for `open(fd, "w")`
+    raw = os.fsdecode(os.fspath(path))
+    label = "open" if mode is not None else "os.open"
+    dir_fd = None
+    if not os.path.isabs(raw):
+        names = _call_keywords(caller)
+        if mode is not None:
+            if names is not None and "opener" in names:
+                return  # the opener makes the real open, and its own call is judged
+        elif names is None or "dir_fd" in names:
+            dir_fd = _UNRESOLVABLE_FD
+    if dir_fd is _UNRESOLVABLE_FD:
+        raise guard.breach(
+            "write outside the temp dir",
+            f"the test wrote {raw!r} through {label} relative to a dir_fd the boundary cannot see "
+            "(the function was not reached through os.open)",
+            "call os.open by its module attribute, or write under the tmp_path fixture")
+    guard.check_write(label, [(path, None)], True, False)
+
+
+_UNRESOLVABLE_FD = object()
+
+
+def _audit_paths(pick, follows):
+    """A judge for an audit event: `pick` takes the event's arguments to (path or descriptor,
+    dir_fd) pairs, and `follows` is as for `_Guard.check_write` (None: the event does not
+    say whether the call follows a final symlink)."""
+    def judge(guard: _Guard, event: str, args: tuple, caller) -> None:
+        guard.check_write(event, pick(args), follows, follows is not False)
+    return judge
+
+
+def _at(*pairs):
+    """Pick (path index, dir_fd index or None) pairs out of an audit event's arguments."""
+    return lambda args: [(args[p], None if d is None else args[d]) for p, d in pairs]
+
+
+def _audit_sqlite(guard: _Guard, event: str, args: tuple, caller) -> None:
+    """`sqlite3.connect` creates its database file: judged like an open for writing. An
+    in-memory database touches no file, and a `file:` URI is judged by its path."""
+    database = args[0]
+    if not isinstance(database, (str, bytes, os.PathLike)):
+        return
+    raw = os.fsdecode(os.fspath(database))
+    if raw.startswith("file:"):
+        raw, _, query = raw[len("file:"):].partition("?")
+        if "mode=memory" in query or "mode=ro" in query:
+            return
+        raw = raw[len("//localhost"):] if raw.startswith("//localhost/") else raw
+        raw = raw[2:] if raw.startswith("///") else raw
+    if raw in ("", ":memory:"):
+        return
+    guard.check_write("sqlite3.connect", [(raw, None)], True, False)
+
+
+_AUDITED_WRITES = {
+    "open": _audit_open,
+    "sqlite3.connect": _audit_sqlite,
+    "os.mkdir": _audit_paths(_at((0, 2)), False),
+    "os.rmdir": _audit_paths(_at((0, 1)), False),
+    "os.remove": _audit_paths(_at((0, 1)), False),
+    "os.rename": _audit_paths(_at((0, 2), (1, 3)), False),
+    "os.symlink": _audit_paths(_at((1, 2)), False),
+    "os.link": _audit_paths(_at((1, 3)), False),
+    "os.chmod": _audit_paths(_at((0, 2)), None),
+    "os.chown": _audit_paths(_at((0, 3)), None),
+    "os.utime": _audit_paths(_at((0, 3)), None),
+    "os.chflags": _audit_paths(_at((0, None)), None),
+    "os.truncate": _audit_paths(_at((0, None)), True),
+    "os.setxattr": _audit_paths(_at((0, None)), None),
+    "os.removexattr": _audit_paths(_at((0, None)), None),
+}
+
+
 def _two_paths(src_fd: str, dst_fd: str):
     """Both paths of a rename: (src, dst), each with its own directory descriptor."""
     def pairs(args, kwargs):
@@ -390,7 +659,13 @@ def _destination(dir_fd: str):
 
 def _open_writes(args, kwargs) -> bool:
     mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
-    return isinstance(mode, str) and any(c in mode for c in "wax+")
+    opener = args[7] if len(args) > 7 else kwargs.get("opener")
+    return isinstance(mode, str) and any(c in mode for c in "wax+") and opener is None
+
+
+def _open_target(args, kwargs):
+    target = args[0] if args else kwargs.get("file")
+    return [(target, None)] if isinstance(target, (str, bytes, os.PathLike)) else []
 
 
 def _os_open_writes(args, kwargs) -> bool:
@@ -428,3 +703,6 @@ def pytest_runtest_call(item):
         outcome.force_exception(UnitBoundaryBreach(
             "a test under tests/unit/ crossed the unit boundary and swallowed the failure: "
             + guard.breaches[0]))
+
+
+_install_write_guards()
