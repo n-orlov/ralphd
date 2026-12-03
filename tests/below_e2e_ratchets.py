@@ -13,11 +13,26 @@ What counts, found on the syntax tree (a docstring or a string literal is prose,
 not code), with `import` aliases resolved:
 
 * fake clock: a call to `time.sleep`, a call to `asyncio.sleep` (or a `functools.partial` of
-  it) whose delay can bind a non-zero literal value, worked out the way Python binds it
-  (positionally, through `*` over a display, as `delay=`, or through a `**` mapping in which a
-  later key replaces an earlier one, see `_values` and `_mapping`), and a use of `time.time`,
-  `time.monotonic`, `datetime.now` or `datetime.utcnow` (called or passed along, never an
-  assignment target);
+  it, called straight away), and a use of `time.time`, `time.monotonic`, `datetime.now` or
+  `datetime.utcnow` (called or passed along, never an assignment target). A delay given to
+  `asyncio.sleep`, positionally or as `delay=`, is legal only when the scan PROVES it is zero
+  (or that none is given) from exactly three static forms, and anything else is flagged:
+
+  - form A: an int or float literal (a bool is not one), optionally behind one unary + or -;
+  - form B: a module-level name in the same module, bound once to a form A literal, and never
+    rebound in that module (no second binding in any scope, no `global` or `nonlocal`, no
+    `from x import *`);
+  - form C: a plain name whose only binding in its own scope is one assignment to a form A
+    literal or a form B name.
+
+  A nonzero form A, B or C delay is flagged as a non-zero literal. Every other delay is flagged
+  as one the scan cannot prove zero: a subscript, a call, an attribute read, `*` or `**`
+  unpacking at the call site, a conditional, boolean, binary or comparison expression, a
+  comprehension, a lambda, an f-string, a walrus, a function parameter, a name with more than
+  one binding. The scan never works a value out the way Python would, so a new spelling needs
+  no new case: it is outside forms A to C and is flagged. A use of `asyncio.sleep` that is not
+  a call (bound to another name, passed along, an uncalled partial) is flagged too, and there
+  is no per-line exemption: the only exemption is the shrink-only allowlist;
 * nested pytest: a call to `pytest.main`, a call to `pytester.runpytest_subprocess`, a
   subprocess-starting call whose arguments name `pytest` (a list element, or a shell
   string running it), and a list or tuple literal holding `"-m", "pytest"` side by side.
@@ -39,7 +54,7 @@ from __future__ import annotations
 import ast
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from tests import tier_layers
@@ -82,338 +97,156 @@ def _dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return ".".join([head, *reversed(parts)])
 
 
-class _Unknown:
-    """A value the scan cannot work out from the source (a name, a call, a comprehension)."""
-
-    def __repr__(self) -> str:
-        return "UNKNOWN"
-
-
-UNKNOWN = _Unknown()
-_MAX_VALUES = 32
-_FOLD = {
-    ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
-    ast.Div: lambda a, b: a / b, ast.FloorDiv: lambda a, b: a // b, ast.Mod: lambda a, b: a % b,
-    ast.Pow: lambda a, b: a ** b,
-}
+_ASYNC_SLEEP = {"asyncio.sleep", "asyncio.tasks.sleep"}
+_ZERO, _NONZERO, _UNPROVABLE = "zero", "nonzero", "unprovable"
+_SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_NONZERO_LABEL = "asyncio.sleep with a non-zero literal"
+_UNPROVABLE_LABEL = "asyncio.sleep with a delay the scan cannot prove zero"
+_NOT_A_CALL_LABEL = "asyncio.sleep used other than as a direct call"
 
 
-def _capped(values: set) -> frozenset:
-    return frozenset(values) if len(values) <= _MAX_VALUES else frozenset({UNKNOWN})
-
-
-def _may_be(values: frozenset, truthy: bool) -> bool:
-    return any(v is UNKNOWN or bool(v) is truthy for v in values)
-
-
-def _values(node: ast.AST | None) -> frozenset:
-    """Every value `node` can evaluate to, as far as literals in the source decide it:
-    constants, signed constants, arithmetic and string concatenation over them, both arms of
-    a conditional, the operand an `or`/`and` can return, `(name := ...)`, `float(...)` or
-    `int(...)` of a literal, an f-string of literals, and a constant index into a display.
-    Anything else contributes UNKNOWN."""
-    if node is None:
-        return frozenset({UNKNOWN})
-    if isinstance(node, ast.Constant):
-        return frozenset({node.value})
-    if isinstance(node, ast.NamedExpr):
-        return _values(node.value)
-    if isinstance(node, ast.IfExp):
-        return _capped(set(_values(node.body)) | set(_values(node.orelse)))
-    if isinstance(node, ast.BoolOp):
-        # `a or b`: a non-last operand is the result only when truthy (falsy when `and`),
-        # and the next operand is reached only when it may be falsy (truthy when `and`).
-        stops_on = isinstance(node.op, ast.Or)
-        found: set = set()
-        for index, operand in enumerate(node.values):
-            values = _values(operand)
-            if index == len(node.values) - 1:
-                found |= values
-                break
-            found |= {v for v in values if v is UNKNOWN or bool(v) is stops_on}
-            if not _may_be(values, not stops_on):
-                break
-        return _capped(found)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        found = set()
-        for v in _values(node.operand):
-            if isinstance(v, (int, float)):
-                found.add(-v if isinstance(node.op, ast.USub) else +v)
-            else:
-                found.add(UNKNOWN)
-        return _capped(found)
-    if isinstance(node, ast.BinOp) and type(node.op) in _FOLD:
-        left, right = _values(node.left), _values(node.right)
-        found = set()
-        for a in left:
-            for b in right:
-                if a is UNKNOWN or b is UNKNOWN:
-                    found.add(UNKNOWN)
-                    continue
-                try:
-                    found.add(_FOLD[type(node.op)](a, b))
-                except Exception:  # noqa: BLE001 - a TypeError or ZeroDivisionError binds nothing
-                    pass
-        return _capped(found)
-    if isinstance(node, ast.JoinedStr):
-        text = ""
-        for part in node.values:
-            if isinstance(part, ast.Constant):
-                text += str(part.value)
-                continue
-            inner = _values(part.value) if isinstance(part, ast.FormattedValue) else {UNKNOWN}
-            if part.conversion != -1 or part.format_spec is not None or len(inner) != 1 \
-                    or UNKNOWN in inner:
-                return frozenset({UNKNOWN})
-            text += str(next(iter(inner)))
-        return frozenset({text})
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id in ("float", "int") and len(node.args) == 1 and not node.keywords
-            and not isinstance(node.args[0], ast.Starred)):
-        convert = float if node.func.id == "float" else int
-        found = set()
-        for v in _values(node.args[0]):
-            try:
-                found.add(UNKNOWN if v is UNKNOWN else convert(v))
-            except (TypeError, ValueError, OverflowError):
-                pass
-        return _capped(found)
-    if isinstance(node, ast.Subscript):
-        return _subscript_values(node)
-    return frozenset({UNKNOWN})
-
-
-_GAP = object()  # a run of elements of unknown length (a `*` over a name or a call)
-
-
-def _display_slots(elts: Iterable[ast.AST]) -> list:
-    """The elements a tuple or list display holds, in order, with a `*` over a literal tuple or
-    list display, a one-element set display, or a str or bytes constant unpacked in place the way
-    Python unpacks it (`(0, *(0.5,))` holds 0 then 0.5, `(0, *b"\\x01")` holds 0 then 1). Each slot
-    is the set of values that element can take. A `*` over anything else is a _GAP: it may hold
-    any number of elements, so a position past it is not known from the front."""
-    slots: list = []
-    for element in elts:
-        if not isinstance(element, ast.Starred):
-            slots.append(_values(element))
-            continue
-        inner = element.value
-        if isinstance(inner, (ast.Tuple, ast.List)):
-            slots.extend(_display_slots(inner.elts))
-        elif isinstance(inner, ast.Set) and len(inner.elts) == 1 \
-                and not isinstance(inner.elts[0], ast.Starred):
-            slots.append(_values(inner.elts[0]))
-        elif isinstance(inner, ast.Constant) and isinstance(inner.value, (str, bytes)):
-            slots.extend(frozenset({item}) for item in inner.value)
-        else:
-            slots.append(_GAP)
-    return slots
-
-
-def _subscript_values(node: ast.Subscript) -> frozenset:
-    """`(0, 0.5)[1]`, `[0.5][-1]`, `(0, 0.5)[True]`, `(0, *(0.5,))[True]` and `{'a': 0.5}['a']`:
-    a constant index into a display (a bool index is the int it is, so `False` is 0 and `True`
-    is 1, and a `*` over a literal display is unpacked first, see `_display_slots`)."""
-    keys = _values(node.slice)
-    if isinstance(node.value, (ast.Tuple, ast.List)):
-        slots = _display_slots(node.value.elts)
-        gaps = [i for i, slot in enumerate(slots) if slot is _GAP]
-        found: set = set()
-        for key in keys:
-            # `True` and `False` are ints to Python: `(0, 0.5)[True]` is the element at 1.
-            if not isinstance(key, int) or not -len(slots) <= key < len(slots):
-                found.add(UNKNOWN)
-            elif gaps and (key >= gaps[0] if key >= 0 else len(slots) + key <= gaps[-1]):
-                found.add(UNKNOWN)  # the element sits past a run of unknown length
-            else:
-                found |= slots[key]
-        return _capped(found)
-    mapping = _mapping(node.value)
-    if mapping is None:
-        return frozenset({UNKNOWN})
-    found = set()
-    for key in keys:
-        if key is UNKNOWN or key not in mapping.entries:
-            found.add(UNKNOWN)
-        else:
-            found |= mapping.entries[key]
-            if mapping.open:
-                found.add(UNKNOWN)
-    return _capped(found)
-
-
-@dataclass
-class _Mapping:
-    """What a mapping expression holds: key -> every value it can carry there. A key in
-    `maybe` may be absent (it came from a key that only may be this one, or from one arm of a
-    conditional), so merging it in adds candidates and replaces nothing. `open` means a part is
-    unknown (a `**name`, a non-literal key): it may add a key or replace a value with one the
-    scan cannot see, so a known value stays a candidate but is never the only one."""
-
-    entries: dict = field(default_factory=dict)
-    maybe: set = field(default_factory=set)
-    open: bool = False
-
-    def _add(self, key: object, values: frozenset) -> None:
-        if key not in self.entries:
-            self.maybe.add(key)
-        self.entries[key] = _capped(set(self.entries.get(key, ())) | set(values))
-
-    def put(self, keys: frozenset, values: frozenset) -> None:
-        known = [k for k in keys if k is not UNKNOWN]
-        if len(keys) == 1 and known:
-            # One literal key: the later value replaces the earlier one, as in Python.
-            self.entries[known[0]] = values
-            self.maybe.discard(known[0])
-            return
-        if UNKNOWN in keys:
-            self.open = True
-        for key in known:
-            self._add(key, values)
-
-    def merge(self, other: _Mapping | None) -> None:
-        if other is None:
-            self.open = True
-            return
-        for key, values in other.entries.items():
-            if key in other.maybe:
-                self._add(key, values)
-            else:
-                self.entries[key] = values
-                self.maybe.discard(key)
-        self.open = self.open or other.open
-
-
-def _is_dict_call(node: ast.AST, attr: str | None = None) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    func = node.func
-    if attr is None:
-        return isinstance(func, ast.Name) and func.id == "dict"
-    return (isinstance(func, ast.Attribute) and func.attr == attr
-            and isinstance(func.value, ast.Name) and func.value.id == "dict")
-
-
-def _pairs(node: ast.AST) -> _Mapping | None:
-    """`[('delay', 0.5)]` given to `dict(...)`: a display of two-element displays."""
-    if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-        return None
-    found = _Mapping()
-    for element in node.elts:
-        if (isinstance(element, (ast.Tuple, ast.List)) and len(element.elts) == 2
-                and not any(isinstance(e, ast.Starred) for e in element.elts)):
-            found.put(_values(element.elts[0]), _values(element.elts[1]))
-        else:
-            found.open = True
-    return found
-
-
-def _keywords_mapping(keywords: Iterable[ast.keyword]) -> _Mapping:
-    """The keyword arguments of a call, in order: `name=...` and `**mapping` entries."""
-    found = _Mapping()
-    for kw in keywords:
-        if kw.arg is not None:
-            found.put(frozenset({kw.arg}), _values(kw.value))
-        else:
-            found.merge(_mapping(kw.value))
-    return found
-
-
-def _mapping(node: ast.AST) -> _Mapping | None:
-    """What a mapping expression holds, or None when the scan cannot tell: a dict display
-    (later keys replace earlier ones, `**` entries merged in place), `dict(...)` of a mapping
-    or of a display of pairs plus its keywords, `dict.fromkeys(display, value)`, `a | b`, and
-    a conditional or `(name := ...)` over those."""
-    if isinstance(node, ast.NamedExpr):
-        return _mapping(node.value)
-    if isinstance(node, ast.Dict):
-        found = _Mapping()
-        for key, value in zip(node.keys, node.values, strict=True):
-            if key is None:
-                found.merge(_mapping(value))
-            else:
-                found.put(_values(key), _values(value))
-        return found
-    if isinstance(node, ast.IfExp):
-        arms = [_mapping(node.body), _mapping(node.orelse)]
-        if arms[0] is None and arms[1] is None:
-            return None
-        found = _Mapping(open=any(a is None or a.open for a in arms))
-        known = [a for a in arms if a is not None]
-        for arm in known:
-            for key, values in arm.entries.items():
-                found.entries[key] = _capped(set(found.entries.get(key, ())) | set(values))
-        for key in found.entries:
-            if len(known) < 2 or any(key in a.maybe or key not in a.entries for a in known):
-                found.maybe.add(key)
-        return found
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left, right = _mapping(node.left), _mapping(node.right)
-        if left is None and right is None:
-            return None
-        found = _Mapping()
-        found.merge(left)
-        found.merge(right)
-        return found
-    if _is_dict_call(node):
-        found = _Mapping()
-        if len(node.args) > 1 or any(isinstance(a, ast.Starred) for a in node.args):
-            found.open = True
-        elif node.args:
-            source = _mapping(node.args[0])
-            found.merge(source if source is not None else _pairs(node.args[0]))
-        found.merge(_keywords_mapping(node.keywords))
-        return found
-    if _is_dict_call(node, "fromkeys") and node.args and not node.keywords and len(node.args) <= 2 \
-            and not any(isinstance(a, ast.Starred) for a in node.args):
-        keys = node.args[0]
-        value = _values(node.args[1]) if len(node.args) == 2 else frozenset({None})
-        if not isinstance(keys, (ast.Tuple, ast.List, ast.Set)):
-            return None
-        found = _Mapping()
-        for element in keys.elts:
-            if isinstance(element, ast.Starred):
-                found.open = True
-            else:
-                found.put(_values(element), value)
-        return found
+def _literal(node: ast.AST) -> str | None:
+    """Form A: an int or float literal (a bool is not one), optionally behind one unary + or -.
+    Returns _ZERO or _NONZERO, or None when `node` is not form A."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        node = node.operand
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return _ZERO if node.value == 0 else _NONZERO
     return None
 
 
-def _first_positional(args: Iterable[ast.AST]) -> frozenset:
-    """Every value a call's first positional parameter can bind to, with `*` over a tuple,
-    list or set display expanded in place (`*(), 0.5` and `*[0.5]` both bind 0.5). A `*`
-    over anything else may be empty, so the first element after it is still a candidate."""
-    found: set = set()
-    for arg in args:
-        if isinstance(arg, ast.Starred):
-            if isinstance(arg.value, (ast.Tuple, ast.List, ast.Set)):
-                inner = _first_positional(arg.value.elts)
-                if inner:
-                    return _capped(found | set(inner))
-                continue
-            found.add(UNKNOWN)
-            continue
-        return _capped(found | set(_values(arg)))
-    return frozenset(found)
+class _Bindings:
+    """Every way a name gets bound in the module, per scope, found without evaluating anything:
+    `scope node -> name -> [value of the one simple assignment, or None for any other binding]`,
+    the scope each node sits in, and the names a `global` or `nonlocal` statement touches (those
+    are never provable) plus whether a `from x import *` rebinds the module namespace."""
+
+    def __init__(self, tree: ast.AST) -> None:
+        self.table: dict[int, dict[str, list[ast.AST | None]]] = {}
+        self.scope_of: dict[int, ast.AST] = {}
+        self.declared: set[str] = set()
+        self.star_import = False
+        self.parents: dict[int, ast.AST] = {}
+        self._simple: dict[int, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                self.parents[id(child)] = node
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name):
+                self._simple[id(node.targets[0])] = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None \
+                    and isinstance(node.target, ast.Name):
+                self._simple[id(node.target)] = node.value
+        self._visit(tree, tree)
+
+    def _bind(self, scope: ast.AST, name: str, value: ast.AST | None = None) -> None:
+        self.table.setdefault(id(scope), {}).setdefault(name, []).append(value)
+
+    def _visit(self, node: ast.AST, scope: ast.AST) -> None:
+        self.scope_of[id(node)] = scope
+        inner = node if isinstance(node, _SCOPES) and node is not scope else scope
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            self._bind(scope, node.name)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+                if arg is not None:
+                    self._bind(inner, arg.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            target = scope
+            while isinstance(target, _COMPREHENSIONS) and self._walrus(node):
+                target = self.scope_of[id(target)]
+            self._bind(target, node.id, self._simple.get(id(node)))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    self.star_import = True
+                else:
+                    self._bind(scope, alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            self._bind(scope, node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            self._bind(scope, node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            self._bind(scope, node.rest)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            self.declared.update(node.names)
+        for child in ast.iter_child_nodes(node):
+            self._visit(child, inner)
+
+    def _walrus(self, node: ast.AST) -> bool:
+        return isinstance(self.parents.get(id(node)), ast.NamedExpr)
+
+    def _owner(self, name: str, scope: ast.AST) -> ast.AST | None:
+        """The nearest scope that binds `name` (class bodies are skipped unless the use is in
+        one), or None when no scope does."""
+        first = True
+        while True:
+            if (first or not isinstance(scope, ast.ClassDef)) and name in self.table.get(id(scope), {}):
+                return scope
+            first = False
+            parent = self.scope_of.get(id(scope), scope)
+            if parent is scope:
+                return None
+            scope = parent
+
+    def _form_b(self, name: str, tree: ast.AST) -> str:
+        """A module-level name bound once, to a form A literal, and bound nowhere else in the
+        module (no other scope, no `global`/`nonlocal`, no star import)."""
+        held = self.table.get(id(tree), {}).get(name, [])
+        if (name in self.declared or self.star_import or len(held) != 1 or held[0] is None
+                or any(name in names for key, names in self.table.items() if key != id(tree))):
+            return _UNPROVABLE
+        return _literal(held[0]) or _UNPROVABLE
+
+    def delay(self, node: ast.AST, tree: ast.AST) -> str:
+        """Form A, B or C gives _ZERO or _NONZERO. Everything else is _UNPROVABLE."""
+        literal = _literal(node)
+        if literal is not None:
+            return literal
+        if not isinstance(node, ast.Name) or node.id in self.declared:
+            return _UNPROVABLE
+        owner = self._owner(node.id, self.scope_of.get(id(node), tree))
+        if owner is None:
+            return _UNPROVABLE
+        if owner is tree:
+            return self._form_b(node.id, tree)
+        held = self.table[id(owner)][node.id]
+        if len(held) != 1 or held[0] is None:
+            return _UNPROVABLE
+        # Form C: the one assignment in its own scope is a form A literal or a form B name.
+        literal = _literal(held[0])
+        if literal is not None:
+            return literal
+        if isinstance(held[0], ast.Name):
+            return self._form_b(held[0].id, tree)
+        return _UNPROVABLE
 
 
-def _sleep_delays(args: list[ast.AST], keywords: _Mapping) -> frozenset:
-    """Every value `asyncio.sleep(delay, result=None)` can bind `delay` to from these
-    arguments, however it is spelled: positionally (starred displays expanded) or by
-    keyword (directly or through a `**` mapping, with later keys replacing earlier ones)."""
-    return _first_positional(args) | keywords.entries.get("delay", frozenset())
+def _worst(results: Iterable[str]) -> str:
+    results = list(results)
+    if _NONZERO in results:
+        return _NONZERO
+    return _UNPROVABLE if _UNPROVABLE in results else _ZERO
+
+
+def _call_delay(args: list[ast.AST], keywords: list[ast.keyword], bindings: _Bindings,
+                tree: ast.AST) -> str:
+    """Whether the delay `asyncio.sleep(delay, result=None)` gets from these arguments is
+    provably zero, or provably absent. Unpacking at the call site is unprovable."""
+    if any(isinstance(a, ast.Starred) for a in args) or any(k.arg is None for k in keywords):
+        return _UNPROVABLE
+    candidates = [*args[:1], *(k.value for k in keywords if k.arg == "delay")]
+    return _worst(bindings.delay(c, tree) for c in candidates)
 
 
 def _sleep_partial(node: ast.AST, aliases: dict[str, str]) -> bool:
     """`functools.partial(asyncio.sleep, ...)`."""
     return (isinstance(node, ast.Call) and _dotted(node.func, aliases) == "functools.partial"
             and bool(node.args) and not isinstance(node.args[0], ast.Starred)
-            and _dotted(node.args[0], aliases) == "asyncio.sleep")
-
-
-def _nonzero_number(value: object) -> bool:
-    return value is not UNKNOWN and isinstance(value, (int, float)) and value != 0
+            and _dotted(node.args[0], aliases) in _ASYNC_SLEEP)
 
 
 def _parse(source: str) -> tuple[ast.AST, dict[str, str]] | None:
@@ -430,46 +263,47 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
     if parsed is None:
         return []
     tree, aliases = parsed
+    bindings = _Bindings(tree)
     stored = {id(n) for n in ast.walk(tree)
               if isinstance(n, (ast.Attribute, ast.Name)) and isinstance(n.ctx, (ast.Store, ast.Del))}
     found: list[tuple[int, str]] = []
-    called: set[int] = set()
-    read: set[int] = set()
-    for node in ast.walk(tree):  # breadth first: `partial(...)(...)` before its inner call
-        if not isinstance(node, ast.Call) or id(node) in read:
+    handled: set[int] = set()  # nodes that name the sleep and are accounted for already
+    called_partials: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
         name = _dotted(node.func, aliases)
         if name == "time.sleep":
             found.append((node.lineno, "time.sleep"))
-            called.add(id(node.func))
-            continue
-        # `asyncio.sleep(delay, result=None)`: the delay binds however it is spelled,
-        # including through `functools.partial(asyncio.sleep, ...)`, where the keywords of a
-        # call of the partial replace the partial's own.
-        if name == "asyncio.sleep":
-            delays = _sleep_delays(node.args, _keywords_mapping(node.keywords))
+            handled.add(id(node.func))
+        elif name in _ASYNC_SLEEP:
+            handled.add(id(node.func))
+            verdict = _call_delay(node.args, node.keywords, bindings, tree)
         elif _sleep_partial(node.func, aliases):
+            # `functools.partial(asyncio.sleep, ...)(...)`: both calls bind the delay.
             inner = node.func
-            read.add(id(inner))
-            keywords = _keywords_mapping(inner.keywords)
-            keywords.merge(_keywords_mapping(node.keywords))
-            delays = _sleep_delays([*inner.args[1:], *node.args], keywords)
-        elif _sleep_partial(node, aliases):
-            delays = _sleep_delays(node.args[1:], _keywords_mapping(node.keywords))
+            called_partials.add(id(inner))
+            handled.add(id(inner.args[0]))
+            verdict = _call_delay([*inner.args[1:], *node.args], [*inner.keywords, *node.keywords],
+                                  bindings, tree)
         else:
             continue
-        if any(_nonzero_number(d) for d in delays):
-            found.append((node.lineno, "asyncio.sleep with a non-zero literal"))
-            called.add(id(node.func))
+        if name != "time.sleep" and verdict != _ZERO:
+            found.append((node.lineno, _NONZERO_LABEL if verdict == _NONZERO else _UNPROVABLE_LABEL))
     for node in ast.walk(tree):
-        if id(node) in stored or id(node) in called:
+        if id(node) in stored or id(node) in handled:
             continue
-        if isinstance(node, (ast.Attribute, ast.Name)):
+        if isinstance(node, ast.Call) and _sleep_partial(node, aliases) \
+                and id(node) not in called_partials:
+            found.append((node.lineno, _NOT_A_CALL_LABEL))
+        elif isinstance(node, (ast.Attribute, ast.Name)):
             name = _dotted(node, aliases)
             if name in _CLOCK_USES:
                 found.append((node.lineno, name.replace("datetime.datetime", "datetime")))
             elif name == "time.sleep":
                 found.append((node.lineno, "time.sleep"))
+            elif name in _ASYNC_SLEEP:
+                found.append((node.lineno, _NOT_A_CALL_LABEL))
     return sorted(set(found))
 
 

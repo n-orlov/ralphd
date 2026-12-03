@@ -281,19 +281,31 @@ Below e2e, a test should neither wait on the real clock nor start a second colle
 `tests/component/` (`tests/e2e/` is outside the scan) on the syntax tree, with imports
 resolved:
 
-* **fake clock**: `time.sleep`, `asyncio.sleep` (or a `functools.partial` of it) whose delay
-  can bind a non-zero literal value, however it is bound: positionally, through `*` over a
-  tuple, list or set display, as `delay=`, or through a `**` mapping. The scan works the value
-  out the way Python binds it: arithmetic and string concatenation over literals, both arms of a
-  conditional, the operand an `or`/`and` returns, a constant index into a display (`False` and `True` index as 0 and 1, as in Python, and a
-  `*` over a literal tuple, list, one-element set, str or bytes display inside it is unpacked
-  first, so `(0, *(0.5,))[True]` is 0.5; an element past a `*name` counts only from its own
-  end), a dict display in which a later key replaces an earlier one, `dict(...)` of a mapping or of a display
-  of pairs with its keywords on top, `dict.fromkeys(...)`, `a | b`, and the keywords of a call of
-  a partial replacing the partial's own. A part it cannot see (a `**name`, a `*name`, a
-  non-literal key) never removes a literal that may still bind. A zero delay, a bare yield,
-  passes. Also a use of `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`,
-  called or passed along;
+* **fake clock**: `time.sleep`, a call of `asyncio.sleep` (or of a `functools.partial` of it,
+  called straight away) whose delay the scan cannot prove zero, and a use of `time.time`,
+  `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along. The scan is
+  fail-closed: it does not evaluate the delay the way Python would, it accepts exactly three
+  static forms, positionally or as `delay=`, and flags everything else (a call that gives no
+  delay passes, since none is given):
+  * form A: an int or float literal (a bool is not one), optionally behind one unary `+` or `-`;
+  * form B: a module-level name in the same module, bound once to a form A literal and never
+    rebound in that module (no second binding in any scope, no `global` or `nonlocal`, no
+    `from x import *`);
+  * form C: a plain name whose only binding in its own scope is one assignment to a form A
+    literal or a form B name.
+
+  A nonzero delay in form A, B or C is flagged as a non-zero literal. An unprovable delay is
+  flagged as one the scan cannot prove zero: a subscript, a call, an attribute read, `*` or `**`
+  unpacking at the call site, a conditional, boolean, binary or comparison expression, a
+  comprehension, a lambda, an f-string, a walrus, a function parameter, or a name with more than
+  one binding. A use of `asyncio.sleep` that is not a call (bound to another name, passed along,
+  or an uncalled partial) is flagged as well. Assigning to `asyncio.sleep`, or replacing it with
+  `monkeypatch.setattr`, is not a use. A new spelling of an unprovable delay is handled by checking
+  that it falls outside forms A to C, never by teaching the scan to resolve it, and
+  `tests/component/docs/test_below_e2e_ratchets.py` holds a table with a row for every kind of
+  expression outside the forms, plus an assertion that fails when an `ast.expr` subclass of the
+  running Python is neither a form nor a row of that table. There is no per-line exemption
+  marker: the shrink-only allowlist below is the only one;
 * **nested pytest**: `pytest.main`, `pytester.runpytest_subprocess`, a subprocess call whose
   arguments name `pytest`, and a `"-m", "pytest"` command line. `pytester`'s in-process run is
   not nested pytest in this sense.

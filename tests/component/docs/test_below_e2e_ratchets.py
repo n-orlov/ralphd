@@ -12,6 +12,7 @@ offence. The planted sources are strings, so this module itself offends in neith
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import subprocess
@@ -119,36 +120,36 @@ def test_the_scan_covers_the_layers_below_e2e_and_leaves_e2e_out():
     ("import asyncio\n\nasync def f():\n    await asyncio.sleep(1, result='x')\n", "asyncio.sleep with a non-zero literal"),
     ("from asyncio import sleep as nap\n\nasync def f():\n    await nap(delay=-0.25)\n", "asyncio.sleep with a non-zero literal"),
     ("import asyncio as aio\n\nasync def f():\n    await aio.sleep(delay=+3)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*(), delay=0.125)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*args, delay=1)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**kw, delay=0.5)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*[0.5])\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*(), *(2,), result=None)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*args, 0.5)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*{0.25})\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0.5})\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{**{'delay': 1}})\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict(delay=2))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(0.1 * 3)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(delay=1 / 4)\n", "asyncio.sleep with a non-zero literal"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*(), delay=0.125)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*args, delay=1)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**kw, delay=0.5)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*[0.5])\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*(), *(2,), result=None)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*args, 0.5)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*{0.25})\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0.5})\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{**{'delay': 1}})\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict(delay=2))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(0.1 * 3)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(delay=1 / 4)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
     ("import asyncio\nimport functools\n\nasync def f():\n    await functools.partial(asyncio.sleep, 0.5)()\n", "asyncio.sleep with a non-zero literal"),
     ("import asyncio\nfrom functools import partial\n\nasync def f():\n    await partial(asyncio.sleep, delay=1)()\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict({'delay': 0.375}))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict([('delay', 0.5)]))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict({'delay': 0}, delay=0.5))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict(kw, delay=1))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0, 'delay': 2})\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0.5, **kw})\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict.fromkeys(['delay'], 0.25))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**({'delay': 0} | {'delay': 1}))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'del' + 'ay': 0.5})\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(0.5 if args else 0)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(args or 0.5)\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(float('0.5'))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep((0, 0.5)[1])\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0.5 if args else 0})\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**({'delay': 0.5} if args else {}))\n", "asyncio.sleep with a non-zero literal"),
-    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(True)\n", "asyncio.sleep with a non-zero literal"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict({'delay': 0.375}))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict([('delay', 0.5)]))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict({'delay': 0}, delay=0.5))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict(kw, delay=1))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0, 'delay': 2})\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0.5, **kw})\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict.fromkeys(['delay'], 0.25))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**({'delay': 0} | {'delay': 1}))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'del' + 'ay': 0.5})\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(0.5 if args else 0)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(args or 0.5)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(float('0.5'))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep((0, 0.5)[1])\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0.5 if args else 0})\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**({'delay': 0.5} if args else {}))\n", "asyncio.sleep with a delay the scan cannot prove zero"),
+    ("import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(True)\n", "asyncio.sleep with a delay the scan cannot prove zero"),
     ("import asyncio\nfrom functools import partial\n\nasync def f():\n    await partial(asyncio.sleep, delay=0)(delay=0.5)\n", "asyncio.sleep with a non-zero literal"),
     ("import time\nstart = time.time()\n", "time.time"),
     ("import time\nstart = time.monotonic()\n", "time.monotonic"),
@@ -164,11 +165,24 @@ def test_the_fake_clock_scan_finds(source, what):
 
 @pytest.mark.parametrize("source", [
     "import asyncio\n\nasync def f():\n    await asyncio.sleep(0)\n",
-    "import asyncio\n\nasync def f(d):\n    await asyncio.sleep(d)\n",
     "import asyncio\n\nasync def f():\n    await asyncio.sleep(delay=0)\n",
-    "import asyncio\n\nasync def f(d):\n    await asyncio.sleep(delay=d)\n",
     "import asyncio\n\nasync def f():\n    await asyncio.sleep(0, result=5)\n",
     "import asyncio\n\nasync def f():\n    await asyncio.sleep(result=5)\n",
+    "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(delay=0.0)\n",
+    "import asyncio\nfrom functools import partial\n\nasync def f():\n    await partial(asyncio.sleep, 0)()\n",
+    "import time\n\ndef f(fake):\n    time.monotonic = fake\n",
+    "import time\n\ndef f():\n    '''time.sleep(1) in prose'''\n    return 'time.time()'\n",
+    "import datetime\n\ndef f():\n    return datetime.datetime(2026, 1, 1)\n",
+    "import time\n\ndef f():\n    return time.perf_counter()\n",
+    "def f(time):\n    return time.sleep\n",
+])
+def test_the_fake_clock_scan_leaves_alone(source):
+    assert ratchets.fake_clock_offences(source) == []
+
+
+@pytest.mark.parametrize("source", [
+    "import asyncio\n\nasync def f(d):\n    await asyncio.sleep(d)\n",
+    "import asyncio\n\nasync def f(d):\n    await asyncio.sleep(delay=d)\n",
     "import asyncio\n\nasync def f(**kw):\n    await asyncio.sleep(**kw)\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*(), delay=0)\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(*[0])\n",
@@ -179,8 +193,6 @@ def test_the_fake_clock_scan_finds(source, what):
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0}, result=2)\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict(delay=0.0))\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(1 - 1)\n",
-    "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(delay=0.0)\n",
-    "import asyncio\nfrom functools import partial\n\nasync def f():\n    await partial(asyncio.sleep, 0)()\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 0.375, **{'delay': 0}, 'result': 42})\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict([('delay', 0.5)], delay=0))\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**{'delay': 2, 'delay': 0})\n",
@@ -194,14 +206,12 @@ def test_the_fake_clock_scan_finds(source, what):
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict(kw))\n",
     "import asyncio\n\nasync def f(args, kw):\n    await asyncio.sleep(**dict({'delay': 1}, **{'delay': 0}))\n",
     "import asyncio\nfrom functools import partial\n\nasync def f():\n    await partial(asyncio.sleep, delay=0.5)(delay=0)\n",
-    "import time\n\ndef f(fake):\n    time.monotonic = fake\n",
-    "import time\n\ndef f():\n    '''time.sleep(1) in prose'''\n    return 'time.time()'\n",
-    "import datetime\n\ndef f():\n    return datetime.datetime(2026, 1, 1)\n",
-    "import time\n\ndef f():\n    return time.perf_counter()\n",
-    "def f(time):\n    return time.sleep\n",
 ])
-def test_the_fake_clock_scan_leaves_alone(source):
-    assert ratchets.fake_clock_offences(source) == []
+def test_the_fake_clock_scan_flags_a_delay_it_cannot_prove_zero(source):
+    # Once spelled out as legal (a function parameter, unpacking, arithmetic over zeros, a display
+    # index, a nonzero keyword the call replaces): none of these is form A, B or C zero, so each is flagged.
+    assert {w for _, w in ratchets.fake_clock_offences(source)} <= {"asyncio.sleep with a delay the scan cannot prove zero", "asyncio.sleep with a non-zero literal"}
+    assert ratchets.fake_clock_offences(source)
 
 
 @pytest.mark.parametrize("source, what", [
@@ -255,27 +265,212 @@ SLEEP = "import asyncio\n\n\nasync def test_x(args, kw):\n    await asyncio.slee
 
 
 @pytest.mark.parametrize("call", [
-    "0.125", "1, result=None", "*[0.5]", "*args, 0.5",
-    "delay=0.125", "result=None, delay=2", "*(), delay=0.125", "*args, delay=1", "**kw, delay=0.5",
-    "**{'delay': 0.5}", "**dict(delay=3)", "**dict({'delay': 0.375})", "**dict([('delay', 0.5)])",
-    "**{'delay': 0, 'delay': 2}", "**{'delay': 0.5, **kw}", "**({'delay': 0} | {'delay': 1})",
+    "0.125", "1, result=None", "delay=0.125", "result=None, delay=2", "-0.25", "delay=+3",
+    "0.5, result='x'", "1e-3", "ONE", "delay=ONE",
 ])
 @pytest.mark.parametrize("where", ["tests/unit/test_nap.py", "tests/component/engine/test_nap.py"])
 def test_a_planted_nonzero_sleep_fails_whether_the_delay_is_positional_or_keyword(tmp_path, where, call):
-    _tree(tmp_path, {where: SLEEP.format(call)}, [], "fake-clock")
+    source = "ONE = 1\n" + SLEEP.format(call)
+    _tree(tmp_path, {where: source}, [], "fake-clock")
     problems = _problems(tmp_path, "fake-clock")
     assert len(problems) == 1, problems
-    assert problems[0].startswith(f"{where}:5: asyncio.sleep with a non-zero literal")
+    assert problems[0].startswith(f"{where}:6: asyncio.sleep with a non-zero literal")
 
 
 @pytest.mark.parametrize("call", [
-    "0", "0.0, result=None", "*[0]", "*args", "delay=0", "*(), delay=0", "**{'delay': 0}", "delay=0.0, result=1",
-    "**{'delay': 0.375, **{'delay': 0}, 'result': 42}", "**dict([('delay', 0.5)], delay=0)",
-    "**{'delay': 2, 'delay': 0}", "**({'delay': 1} | {'delay': 0})",
+    "0", "0.0, result=None", "delay=0", "delay=0.0, result=1", "-0.0", "+0", "delay=-0", "",
+    "result=5", "ZERO", "delay=ZERO", "ZERO, result=1", "0, result=ZERO",
 ])
 def test_a_planted_zero_delay_yield_passes_whether_positional_or_keyword(tmp_path, call):
-    _tree(tmp_path, {"tests/component/engine/test_yield.py": SLEEP.format(call)}, [], "fake-clock")
+    source = "ZERO = 0\n" + SLEEP.format(call)
+    _tree(tmp_path, {"tests/component/engine/test_yield.py": source}, [], "fake-clock")
     assert _problems(tmp_path, "fake-clock") == []
+
+
+def _sleeping(body: str, header: str = "async def f(a, kw):") -> str:
+    return "import asyncio\n\n\n" + header + "\n" + "".join(
+        f"    {line}\n" for line in body.strip("\n").split("\n"))
+
+
+@pytest.mark.parametrize("delay", ["0", "delay=0", "0.0", "-0", "ZERO", "delay=ZERO", "ALIAS"])
+@pytest.mark.parametrize("how, source", [
+    ("module name, form B", "ZERO = 0\nALIAS = 0.0\nasync def f():\n    await asyncio.sleep({})\n"),
+    ("local name bound to a literal, form C",
+     "async def f():\n    d = 0\n    await asyncio.sleep({})\n"),
+    ("local name bound to a module name, form C",
+     "ZERO = 0\nALIAS = 0.0\nasync def f():\n    d = ZERO\n    await asyncio.sleep({})\n"),
+    ("module name at module level", "ZERO = 0\nALIAS = 0.0\nasyncio.sleep({})\n"),
+    ("an annotated assignment", "ZERO: int = 0\nALIAS: float = 0.0\nasyncio.sleep({})\n"),
+])
+def test_forms_b_and_c_pass_when_the_name_is_zero(how, source, delay):
+    if "d = " in source and delay in ("ZERO", "delay=ZERO", "ALIAS"):
+        delay = delay.replace("ZERO", "d").replace("ALIAS", "d")
+    assert ratchets.fake_clock_offences(source.format(delay)) == [], how
+
+
+@pytest.mark.parametrize("source, what", [
+    # a form B or C name bound to a nonzero literal is provably nonzero
+    ("ONE = 1\nasync def f():\n    await asyncio.sleep(ONE)\n", "non-zero literal"),
+    ("async def f():\n    d = 0.5\n    await asyncio.sleep(delay=d)\n", "non-zero literal"),
+    ("ONE = 1\nasync def f():\n    d = ONE\n    await asyncio.sleep(d)\n", "non-zero literal"),
+    # a name outside forms B and C is not provable
+    ("async def f(a):\n    await asyncio.sleep(a)\n", "cannot prove"),
+    ("D = 0\nD = 0\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
+    ("D = 0\nD += 1\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
+    ("D = 0\nasync def f():\n    global D\n    D = 1\n    await asyncio.sleep(D)\n", "cannot prove"),
+    ("D = 0\nasync def g(D):\n    pass\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
+    ("D = 0\nimport D\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
+    ("D = 0\nfrom os import *\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
+    ("D = 0\nfor D in (1,):\n    pass\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
+    ("D = 0\nasync def f():\n    await asyncio.sleep(D := 1)\n", "cannot prove"),
+    ("async def f():\n    d = 0\n    d = 1\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    d = 0\n    d += 1\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    d = 0\n    del d\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    d = e = 0\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    d, e = 0, 0\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    d = len('x')\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f(x):\n    d = x\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    d = 0\n    async def g():\n        nonlocal d\n        d = 1\n"
+     "    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    with open('x') as d:\n        pass\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    try:\n        pass\n    except OSError as d:\n        await asyncio.sleep(d)\n",
+     "cannot prove"),
+    ("async def f():\n    d = 0\n    await asyncio.sleep(lambda d: d)\n", "cannot prove"),
+    ("async def f():\n    d = 0\n    return [await asyncio.sleep(d) for d in (1,)]\n", "cannot prove"),
+    ("class C:\n    D = 0\n    async def f(self):\n        await asyncio.sleep(D)\n", "cannot prove"),
+    ("async def f():\n    d = a_name_never_bound\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    await asyncio.sleep(never_bound)\n", "cannot prove"),
+])
+def test_a_name_is_legal_only_as_form_b_or_c(source, what):
+    labels = [w for _, w in ratchets.fake_clock_offences("import asyncio\n" + source)]
+    assert labels and all(what in w for w in labels), labels
+
+
+# --- an unprovable delay is flagged (steer 004) -----------------------------
+
+# One row per kind of expression that is neither form A, B nor C. `cls` is the `ast.expr`
+# class the row stands for, `header` the function it is planted in, `prelude` the lines before
+# it, and `expr` is planted as the delay, positionally and as `delay=`.
+_ROWS = [
+    # (cls, expr, header, prelude)
+    ("Constant", "True", None, ""), ("Constant", "1j", None, ""), ("Constant", "'0'", None, ""),
+    ("Constant", "None", None, ""), ("Constant", "...", None, ""), ("Constant", "b'0'", None, ""),
+    ("UnaryOp", "-True", None, ""), ("UnaryOp", "not 0", None, ""), ("UnaryOp", "~0", None, ""),
+    ("UnaryOp", "- -0", None, ""), ("UnaryOp", "-(0, 0.5)[False]", None, ""),
+    ("BoolOp", "0 or 0", None, ""), ("BoolOp", "0.5 and 0", None, ""), ("BoolOp", "a or 0", None, ""),
+    ("NamedExpr", "(x := 0)", None, ""),
+    ("BinOp", "1 - 1", None, ""), ("BinOp", "0 * 5", None, ""), ("BinOp", "0.5 * 0", None, ""),
+    ("Lambda", "(lambda: 0)", None, ""),
+    ("IfExp", "0 if a else 0", None, ""), ("IfExp", "0 if True else 1", None, ""),
+    ("Dict", "{}", None, ""), ("Dict", "{'delay': 0}", None, ""),
+    ("Set", "{0}", None, ""),
+    ("ListComp", "[0 for _ in a]", None, ""), ("SetComp", "{0 for _ in a}", None, ""),
+    ("DictComp", "{0: 0 for _ in a}", None, ""), ("GeneratorExp", "(0 for _ in a)", None, ""),
+    ("Await", "(await a)", "async def f(a, kw):", ""),
+    ("Yield", "(yield)", "def f(a, kw):", ""),
+    ("YieldFrom", "(yield from a)", "def f(a, kw):", ""),
+    ("Compare", "0 == 0", None, ""), ("Compare", "0 < 1", None, ""),
+    ("Call", "int(0)", None, ""), ("Call", "float('0')", None, ""), ("Call", "a()", None, ""),
+    ("JoinedStr", "f'{0}'", None, ""), ("FormattedValue", "f'{0}'", None, ""),
+    ("Attribute", "a.b", None, ""), ("Attribute", "asyncio.sleep.__defaults__", None, ""),
+    ("Subscript", "(0, 0.5)[True]", None, ""), ("Subscript", "(0, 0.5)[0]", None, ""),
+    ("Subscript", "(0, *(0.625,))[True]", None, ""), ("Subscript", "[*{0.375, 0.375}, 0][False]", None, ""),
+    ("Subscript", "a[0]", None, ""), ("Subscript", "{'delay': 0}['delay']", None, ""),
+    ("Slice", "(0,)[0:1]", None, ""),
+    ("List", "[0]", None, ""), ("Tuple", "(0,)", None, ""), ("Tuple", "(0, 0.5)", None, ""),
+    # a name that is neither form B nor form C
+    ("Name", "a", None, ""), ("Name", "kw", None, ""),
+    ("Name", "d", None, "d = 0\nd = 0"), ("Name", "d", None, "d = 0\nd += 0"),
+]
+if hasattr(ast, "TemplateStr"):  # Python 3.14: template strings
+    _ROWS += [("TemplateStr", "t'{0}'", None, ""), ("Interpolation", "t'{0}'", None, "")]
+
+# Unpacking at the call site is never provable, so these are whole argument lists.
+_ARGUMENT_LISTS = [
+    ("Starred", "*args"), ("Starred", "*[0]"), ("Starred", "*(), 0"), ("Starred", "0, *a"),
+    ("Starred", "*(), delay=0"), ("Starred", "*a, delay=0"),
+    (None, "**kw"), (None, "**{'delay': 0}"), (None, "delay=0, **kw"), (None, "**dict(delay=0)"),
+    (None, "**{'delay': 0}, **{'delay': 1}"), (None, "**{'delay': 0, 'delay': 0}"),
+    (None, "0, **kw"), (None, "**{'result': 3}"),
+]
+
+
+def _row_sources():
+    for cls, expr, header, prelude in _ROWS:
+        for how, call in (("positional", expr), ("keyword", f"delay={expr}")):
+            body = (prelude + "\n" if prelude else "") + f"asyncio.sleep({call})"
+            yield pytest.param(cls, expr, _sleeping(body, header or "async def f(a, kw):"),
+                               id=f"{cls}-{expr}-{how}")
+
+
+@pytest.mark.parametrize("cls, expr, source", list(_row_sources()))
+def test_an_unprovable_delay_is_flagged_in_an_unallowlisted_module(tmp_path, cls, expr, source):
+    delay = ast.parse(expr, mode="eval").body
+    assert cls in {type(n).__name__ for n in ast.walk(delay)}, f"the row names {cls}, {expr} has none"
+    _tree(tmp_path, {"tests/component/engine/test_unprovable.py": source}, [], "fake-clock")
+    problems = _problems(tmp_path, "fake-clock")
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("tests/component/engine/test_unprovable.py:")
+    assert "asyncio.sleep with a" in problems[0] and "and the module is not on the fake-clock allowlist" in problems[0]
+
+
+@pytest.mark.parametrize("cls, arguments", _ARGUMENT_LISTS)
+def test_unpacking_at_the_call_site_is_flagged_in_an_unallowlisted_module(tmp_path, cls, arguments):
+    source = _sleeping(f"asyncio.sleep({arguments})")
+    if cls is not None:
+        call = ast.parse(f"f({arguments})", mode="eval").body
+        assert cls in {type(n).__name__ for n in ast.walk(call)}
+    _tree(tmp_path, {"tests/unit/test_unpack.py": source}, [], "fake-clock")
+    problems = _problems(tmp_path, "fake-clock")
+    assert len(problems) == 1 and "asyncio.sleep with a" in problems[0], problems
+
+
+@pytest.mark.parametrize("source", [
+    "import asyncio\nnap = asyncio.sleep\n",
+    "import asyncio\n\n\ndef f(loop):\n    loop.call_soon(asyncio.sleep, 0)\n",
+    "from asyncio import sleep\n\n\ndef f(run):\n    run(sleep)\n",
+    "from asyncio import sleep as nap\n\nrunner = [nap]\n",
+    "import functools\nimport asyncio\n\nnap = functools.partial(asyncio.sleep, 0)\n",
+    "import functools\nimport asyncio\n\n\ndef f(run):\n    run(functools.partial(asyncio.sleep))\n",
+    "import asyncio.tasks\n\n\ndef f(run):\n    run(asyncio.tasks.sleep)\n",
+])
+def test_a_use_of_asyncio_sleep_that_is_not_a_call_is_flagged(tmp_path, source):
+    _tree(tmp_path, {"tests/component/engine/test_alias.py": source}, [], "fake-clock")
+    problems = _problems(tmp_path, "fake-clock")
+    assert problems and all("asyncio.sleep used other than as a direct call" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("source", [
+    "import asyncio\n\n\ndef f(fake):\n    asyncio.sleep = fake\n",
+    "import asyncio\n\n\ndef f(monkeypatch, fake):\n    monkeypatch.setattr(asyncio, 'sleep', fake)\n",
+])
+def test_replacing_asyncio_sleep_is_not_a_use_of_it(source):
+    assert ratchets.fake_clock_offences(source) == []
+
+
+def _expr_classes() -> set[str]:
+    """Every `ast.expr` subclass of the running Python (the deprecated Constant aliases left
+    out, they are Constant)."""
+    found: set[str] = set()
+    todo = list(ast.expr.__subclasses__())
+    while todo:
+        cls = todo.pop()
+        found.add(cls.__name__)
+        if cls is not ast.Constant:
+            todo.extend(cls.__subclasses__())
+    return found
+
+
+def test_every_expression_class_of_the_running_python_is_a_form_or_a_row_of_the_table():
+    """A new `ast.expr` subclass (a Python upgrade) is neither silently legal nor silently
+    uncovered: it must be one of forms A to C or get a row above."""
+    forms = {"Constant", "UnaryOp", "Name"}  # form A (with Constant, UnaryOp) and B or C (Name)
+    rows = {cls for cls, *_ in _ROWS} | {cls for cls, _ in _ARGUMENT_LISTS if cls}
+    uncovered = _expr_classes() - forms - rows
+    assert not uncovered, f"add a row to _ROWS for {sorted(uncovered)}"
+    # and the forms stay the only legal ones: each class named by a row is flagged above, so a
+    # row for a form class (Constant, UnaryOp, Name) only plants its unprovable spelling.
+    assert rows - _expr_classes() == set()
 
 
 @pytest.mark.parametrize("ratchet", NAMES)
@@ -346,53 +541,3 @@ def test_a_git_mv_of_an_allowlisted_offender_into_a_component_area_passes_throug
     (tmp_path / "tests/component/engine/test_new.py").write_text(OFFENCE[ratchet])
     problems = _problems(tmp_path, ratchet)
     assert len(problems) == 1 and problems[0].startswith("tests/component/engine/test_new.py:")
-
-
-# A literal `False` or `True` indexes a display as the int it is (`False` is 0, `True` is 1),
-# so the scan must pick the same element as Python for a tuple and a list, and for a delay
-# given positionally or by keyword. Plus indexes the finding did not list: a negated bool,
-# a bool inside arithmetic, and a bool against a three-element display.
-_SELECTION = [
-    # (display, index, element Python selects)
-    ("(0, 0.5)", "True", 0.5), ("(0.5, 0)", "True", 0), ("(0, 0.5)", "False", 0), ("(0.5, 0)", "False", 0.5),
-    ("[0, 0.5]", "True", 0.5), ("[0.5, 0]", "True", 0), ("[0, 0.5]", "False", 0), ("[0.5, 0]", "False", 0.5),
-    ("(0.5, 0, 0.5)", "-True", 0.5), ("(0, 0.5, 0)", "-True", 0), ("[0.5, 0, 0.5]", "True + 0", 0),
-    ("[0, 0.5, 0]", "True + True", 0), ("(0, 0.5)", "-True", 0.5), ("[0.5, 0]", "-False", 0.5),
-    # A `*` over a literal display is unpacked in place before the index applies: the finding's
-    # own two, each with its other index (a selected zero beside an unpacked non-zero).
-    ("(0, *(0.625,))", "True", 0.625), ("(0, *(0.625,))", "False", 0),
-    ("[*(0.25,), 0]", "False", 0.25), ("[*(0.25,), 0]", "True", 0),
-    # The same rule, cases the finding did not list: a list unpacked into a tuple, a tuple
-    # unpacked into a list, two and nested unpackings, an empty one, a one-element set, a
-    # bytes constant (its items are ints), and a `*` over a name with the index before it or
-    # counted from the end after it.
-    ("(*[0.5], 0)", "True", 0), ("(*[0.5], 0)", "False", 0.5),
-    ("[0, *(0.5, 0)]", "True", 0.5), ("[0, *(0, 0.5)]", "True", 0),
-    ("(*(0,), *(0.5,))", "True", 0.5), ("[*[0.5], *[0]]", "True", 0),
-    ("(0, *(*(0.5,),))", "True", 0.5), ("[*(), 0.5, 0]", "False", 0.5), ("(*(), 0, 0.5)", "False", 0),
-    ("(0, *{0.5})", "True", 0.5), ("[0, *{0.5}]", "False", 0),
-    ('(0, *b"\\x01")', "True", 1), ('[*b"\\x01", 0]', "True", 0),
-    ("(0.5, *rest)", "False", 0.5), ("[0, *rest]", "False", 0),
-    ("(*rest, 0.5)", "-True", 0.5), ("[*rest, 0]", "-True", 0),
-]
-_DELAY = {
-    "positional": "await asyncio.sleep({})",
-    "keyword": "await asyncio.sleep(delay={})",
-    "star-mapping": "await asyncio.sleep(**{{'delay': {}}})",
-}
-
-
-def _selection_cases():
-    for display, index, chosen in _SELECTION:
-        for how, call in _DELAY.items():
-            source = ("import asyncio\n\nasync def f():\n    "
-                      + call.format(f"{display}[{index}]") + "\n")
-            yield pytest.param(display, index, chosen, source, id=f"{display}[{index}]-{how}")
-
-
-@pytest.mark.parametrize("display, index, chosen, source", list(_selection_cases()))
-def test_a_bool_index_into_a_display_selects_the_element_python_selects(display, index, chosen, source):
-    # The table states what Python does (`rest` stands for a `*` the scan cannot see into).
-    assert eval(f"{display}[{index}]", {"rest": (0, 0)}) == chosen
-    offences = [w for _, w in ratchets.fake_clock_offences(source)]
-    assert offences == (["asyncio.sleep with a non-zero literal"] if chosen else [])
