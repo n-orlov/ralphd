@@ -12,8 +12,8 @@ tests/e2e/ is outside the scan, so an entry whose module moved there is stale.
 What counts, found on the syntax tree (a docstring or a string literal is prose, a comment is
 not code), with `import` aliases resolved:
 
-* fake clock: a call to `time.sleep`, a call to `asyncio.sleep` whose first argument is a
-  non-zero numeric literal, and a use of `time.time`, `time.monotonic`, `datetime.now` or
+* fake clock: a call to `time.sleep`, a call to `asyncio.sleep` whose delay (first positional
+  argument or `delay=` keyword) is a non-zero numeric literal, and a use of `time.time`, `time.monotonic`, `datetime.now` or
   `datetime.utcnow` (called or passed along, never an assignment target);
 * nested pytest: a call to `pytest.main`, a call to `pytester.runpytest_subprocess`, a
   subprocess-starting call whose arguments name `pytest` (a list element, or a shell
@@ -114,8 +114,12 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
         if name == "time.sleep":
             found.append((node.lineno, "time.sleep"))
             called.add(id(node.func))
-        elif name == "asyncio.sleep" and node.args:
-            seconds = _number(node.args[0])
+        elif name == "asyncio.sleep":
+            # `asyncio.sleep(delay, result=None)`: the delay is the first positional
+            # argument or the `delay` keyword.
+            delay = node.args[0] if node.args else next(
+                (k.value for k in node.keywords if k.arg == "delay"), None)
+            seconds = None if delay is None else _number(delay)
             if seconds:
                 found.append((node.lineno, "asyncio.sleep with a non-zero literal"))
                 called.add(id(node.func))
