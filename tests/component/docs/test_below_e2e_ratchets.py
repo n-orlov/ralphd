@@ -336,7 +336,8 @@ def test_forms_b_and_c_pass_when_the_name_is_zero(how, source, delay):
     ("async def f():\n    d = 0\n    d = 1\n    await asyncio.sleep(d)\n", "cannot prove"),
     ("async def f():\n    d = 0\n    d += 1\n    await asyncio.sleep(d)\n", "cannot prove"),
     ("async def f():\n    d = 0\n    del d\n    await asyncio.sleep(d)\n", "cannot prove"),
-    ("async def f():\n    d = e = 0\n    await asyncio.sleep(d)\n", "cannot prove"),
+    ("async def f():\n    d = e = 1\n    await asyncio.sleep(d)\n", "non-zero literal"),
+    ("async def f():\n    d = (a, b) = (0, 0)\n    await asyncio.sleep(d)\n", "cannot prove"),
     ("async def f():\n    d, e = 0, 0\n    await asyncio.sleep(d)\n", "cannot prove"),
     ("async def f():\n    d = len('x')\n    await asyncio.sleep(d)\n", "cannot prove"),
     ("async def f(x):\n    d = x\n    await asyncio.sleep(d)\n", "cannot prove"),
@@ -349,6 +350,14 @@ def test_forms_b_and_c_pass_when_the_name_is_zero(how, source, delay):
     ("async def f():\n    d = 0\n    return [await asyncio.sleep(d) for d in (1,)]\n", "cannot prove"),
     ("class C:\n    D = 0\n    async def f(self):\n        await asyncio.sleep(D)\n", "cannot prove"),
     ("async def f():\n    d = a_name_never_bound\n    await asyncio.sleep(d)\n", "cannot prove"),
+    # inside a class Python mangles `__d` to `_C__d`: a read there is not provable, and a
+    # binding there counts under both spellings
+    ("__d = 0\n_C__d = 1\nclass C:\n    async def f(self):\n        await asyncio.sleep(__d)\n",
+     "cannot prove"),
+    ("_C__d = 0\nclass C:\n    async def f(self):\n        d = __d\n        await asyncio.sleep(d)\n",
+     "cannot prove"),
+    ("_C__d = 0\nclass C:\n    def m(self):\n        global __d\n        __d = 1\n"
+     "async def f():\n    await asyncio.sleep(_C__d)\n", "cannot prove"),
     ("async def f():\n    await asyncio.sleep(never_bound)\n", "cannot prove"),
 ])
 def test_a_name_is_legal_only_as_form_b_or_c(source, what):
@@ -357,6 +366,38 @@ def test_a_name_is_legal_only_as_form_b_or_c(source, what):
 
 
 # --- a name is looked up in the scope Python evaluates it in -----------------
+
+@pytest.mark.parametrize("delay", ["d", "delay=d"])
+@pytest.mark.parametrize("how, source", [
+    ("one chained assignment in a function", "async def f():\n    d = other = 0\n    await asyncio.sleep({})\n"),
+    ("one chained assignment to a form B name",
+     "ZERO = 0\nasync def f():\n    other = d = ZERO\n    await asyncio.sleep({})\n"),
+    ("one chained assignment naming the name twice",
+     "async def f():\n    d = d = 0.0\n    await asyncio.sleep({})\n"),
+    ("a chained module-level form B name", "d = OTHER = 0\nasync def f():\n    await asyncio.sleep({})\n"),
+])
+def test_a_chained_assignment_is_one_binding_of_each_target(tmp_path, how, source, delay):
+    source = "import asyncio\n" + source.format(delay)
+    assert ratchets.fake_clock_offences(source) == [], how
+    _tree(tmp_path, {"tests/component/engine/test_chained.py": source}, [], "fake-clock")
+    assert _problems(tmp_path, "fake-clock") == [], how
+    one = source.replace("= 0", "= 1").replace("= ZERO", "= 1")
+    assert [w for _, w in ratchets.fake_clock_offences(one)] == [
+        "asyncio.sleep with a non-zero literal"], how
+
+
+@pytest.mark.parametrize("source, what", [
+    ("import asyncio\ndef g():\n    import json as asyncio\nasync def f():\n    await asyncio.sleep(1)\n",
+     "asyncio.sleep with a non-zero literal"),
+    ("import asyncio\ndef g():\n    import json as asyncio\nsnooze = asyncio.sleep\n",
+     "asyncio.sleep used other than as a direct call"),
+    ("from asyncio import sleep\ndef g():\n    from os import sleep\nasync def f():\n    await sleep(delay=2)\n",
+     "asyncio.sleep with a non-zero literal"),
+    ("import time\ndef g():\n    import json as time\ndef test_x():\n    time.sleep(1)\n", "time.sleep"),
+])
+def test_an_unrelated_import_of_the_same_name_does_not_hide_the_alias(source, what):
+    assert [w for _, w in ratchets.fake_clock_offences(source)] == [what]
+
 
 @pytest.mark.parametrize("delay", ["d", "delay=d"])
 @pytest.mark.parametrize("how, source", [

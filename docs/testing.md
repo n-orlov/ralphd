@@ -279,7 +279,8 @@ layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
 Below e2e, a test should neither wait on the real clock nor start a second collection.
 `tests/below_e2e_ratchets.py` scans the test modules under `tests/unit/` and
 `tests/component/` (`tests/e2e/` is outside the scan) on the syntax tree, with imports
-resolved:
+resolved (a name that two imports anywhere in the module bind stands for both, so an
+unrelated local import never hides an alias):
 
 * **fake clock**: `time.sleep`, a call of `asyncio.sleep` (or of a `functools.partial` of it,
   called straight away) whose delay the scan cannot prove zero, and a use of `time.time`,
@@ -294,11 +295,15 @@ resolved:
   * form C: a plain name whose only binding in its own scope (a function, a lambda, a
     comprehension or the module) is one assignment to a form A literal or a form B name.
 
-  A name is looked up in the scope Python evaluates it in: a function's defaults, decorators
+  A chained assignment (`d = e = 0`) is one assignment of the value to each plain-name target,
+  for forms B and C alike. A name is looked up in the scope Python evaluates it in: a function's defaults, decorators
   and annotations, a lambda's defaults, a class's decorators, bases and keywords, and a
   comprehension's first iterable belong to the enclosing scope, not to the node's own. A class
   body is never a form C scope, and no name read in a class body is provable, since the
   metaclass supplies that namespace. A type parameter counts as a binding on both sides.
+  Inside a class Python mangles a `__name` (not a `__dunder__`) to `_Class__name`, so a
+  `__name` read there is never provable, and a binding of one there counts under both
+  spellings.
 
   A nonzero delay in form A, B or C is flagged as a non-zero literal. An unprovable delay is
   flagged as one the scan cannot prove zero: a subscript, a call, an attribute read, `*` or `**`
