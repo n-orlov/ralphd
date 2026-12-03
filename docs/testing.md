@@ -253,7 +253,9 @@ table must keep.
 The boundary is fail closed. It accepts a small documented set of forms it can prove and
 treats everything else as a breach: an unprovable sleep or write argument is a breach. It never
 works out what Python would do with an unusual object (no descriptor, `__index__`, `__fspath__`
-or comparison protocol is run on an object of the test's own, and no clock is measured).
+or comparison protocol is run on an object of the test's own, and no clock is measured). A
+type is matched against a listed type by identity (`type(x) is int`), never by `==` or a hash
+lookup, so a metaclass that compares equal to a listed type does not make its instances listed.
 
 **An `asyncio.sleep` of the test's own is legal in two cases only.**
 
@@ -272,7 +274,11 @@ Any other `asyncio.sleep` raises `UnitBoundaryBreach` naming `asyncio.sleep`, in
 whose comparison raises. A sleep awaited by the standard library or an installed package is not
 the test's.
 
-**A guarded write takes its path and descriptor arguments only from this set.**
+**A guarded write takes its path and descriptor arguments only from this set.** That covers
+every path argument of the call: the source of a `symlink` (the text the link holds) and of a
+`link` (with its `src_dir_fd`) as well as the new name, though only the new name is judged by its
+effective path. `symlink` and `link` are wrapped on the `posix` module too, because their audit
+event carries a source Python has already converted.
 
 * an exact `str` or exact `bytes`,
 * a standard-library pathlib path object (exactly `PurePath`, `PurePosixPath`, `PureWindowsPath`,

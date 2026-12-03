@@ -21,7 +21,8 @@ it:
 
 The boundary is fail closed: it accepts a small documented set of forms it can prove and
 treats everything else as a breach. It never tries to work out what Python would do with an
-unusual object.
+unusual object. A type is matched against a listed type by identity, never by `==` or a hash
+lookup (a metaclass can make a type compare equal to `float` or `str`).
 
 **A test-owned `asyncio.sleep` is legal in two cases only.**
 
@@ -41,7 +42,8 @@ is not the test's and is let through.
 
 **A guarded write takes its arguments only from a small set.** A write-capable call (every one
 in the list above, and `open`/`io.FileIO` in a write mode) is judged only when each path or
-descriptor argument is one of:
+descriptor argument (the source of a `symlink` or `link` included, though only the new name is
+judged by its effective path) is one of:
 
 * an exact `str` or exact `bytes`,
 * a standard-library pathlib path object (exactly `PurePath`, `PurePosixPath`,
@@ -153,6 +155,14 @@ def _is_asyncio_internal(filename: str) -> bool:
 _CLOCK_BUILTINS = {time.time, time.time_ns}
 _SLEEP_BUILTINS = {time.sleep}
 _DATETIME_CLASSMETHODS = {"now", "utcnow", "today"}
+
+
+def _type_is(value, accepted) -> bool:
+    """True when the exact type of `value` IS one of `accepted`, compared by identity. A
+    membership test (`type(value) in accepted`) would ask the type's metaclass for `==` and
+    `__hash__`, which a test can define to match any listed type: never used here."""
+    kind = type(value)
+    return any(kind is listed for listed in accepted)
 
 
 def _describe(argument) -> str:
@@ -268,17 +278,17 @@ class _Guard:
         real = self._effective(target, dir_fd, follow, fds)
         return real is not None and not self._inside(real)
 
-    def require_provable(self, label: str, target, dir_fd, fds: bool) -> None:
+    def require_provable(self, label: str, target, dir_fd, fds: bool, role: str = "path") -> None:
         """Raise a breach unless `target` and `dir_fd` are in the accepted set (see the module
         docstring): nothing about an unusual object is ever worked out, and nothing of the
         object's own runs. Called before the target changes."""
         kind = "write outside the temp dir"
         advice = "write under the tmp_path fixture with a plain str, bytes, pathlib path or int descriptor"
         if target is None:
-            raise self.breach(kind, f"the test called {label} without a path or descriptor the boundary can prove", advice)
-        if not (type(target) in _ACCEPTED_PATHS or (fds and type(target) is int)):
+            raise self.breach(kind, f"the test called {label} without a {role} the boundary can prove", advice)
+        if not (_type_is(target, _ACCEPTED_PATHS) or (fds and type(target) is int)):
             raise self.breach(
-                kind, f"the test passed a {type(target).__qualname__} as the path of {label}, which the "
+                kind, f"the test passed a {type(target).__qualname__} as the {role} of {label}, which the "
                       "boundary cannot prove is inside the temp dir", advice)
         if dir_fd is not None and type(dir_fd) is not int:
             raise self.breach(
@@ -290,11 +300,15 @@ class _Guard:
             "write outside the temp dir", f"the test called {label} with {what} the boundary cannot prove",
             "write under the tmp_path fixture with plain arguments")
 
-    def check_write(self, label: str, pairs, follows, fds: bool) -> None:
+    def check_write(self, label: str, pairs, follows, fds: bool, sources=()) -> None:
         """Raise a breach for the first (target, dir_fd) pair that is not in the accepted set
         or whose effective path is outside the temp dir. `follows` is True (the call follows a
         final symlink), False (it acts on the entry), or None (not known: judged both ways,
-        so neither may be outside)."""
+        so neither may be outside). `sources` are the other path arguments of the call (the
+        source of a `symlink` or `link`): each must be in the accepted set too, but it is not
+        what the call writes, so its effective path is not judged."""
+        for source, dir_fd in sources:
+            self.require_provable(label, source, dir_fd, False, role="source")
         for target, dir_fd in pairs:
             self.require_provable(label, target, dir_fd, fds)
         for target, dir_fd in pairs:
@@ -355,7 +369,7 @@ class _Guard:
         awaited by the standard library (outside asyncio's own task machinery), an installed
         package or the clock adapter is not the test's, as for `time.sleep`."""
         delay = frame.f_locals.get("delay")
-        if type(delay) in (int, float) and delay == 0:
+        if _type_is(delay, (int, float)) and delay == 0:
             return None
         if _is_fake_clock_loop(asyncio.events._get_running_loop()):
             return None
@@ -407,7 +421,7 @@ class _Guard:
         raise self.breach(kind, what, advice)
 
 
-_ACCEPTED_PATHS = frozenset({str, bytes, PurePath, PurePosixPath, PureWindowsPath, Path, PosixPath, WindowsPath})
+_ACCEPTED_PATHS = (str, bytes, PurePath, PurePosixPath, PureWindowsPath, Path, PosixPath, WindowsPath)
 _SLEEP_CODE = asyncio.tasks.sleep.__code__
 _UNRESOLVABLE = "<unresolvable dir_fd>"
 
@@ -450,7 +464,7 @@ def register_fake_clock_loop(loop):
 def _is_fake_clock_loop(loop) -> bool:
     if loop is None:
         return False
-    if type(loop) in FAKE_CLOCK_LOOP_TYPES:
+    if _type_is(loop, FAKE_CLOCK_LOOP_TYPES):
         return True
     ref = _REGISTERED_LOOPS.get(id(loop))
     return ref is not None and ref() is loop
@@ -459,7 +473,7 @@ def _is_fake_clock_loop(loop) -> bool:
 def _describe_delay(delay) -> str:
     """A delay for the message, without calling anything of the test's own: the value of an
     exact `int` or `float`, the type name otherwise."""
-    return repr(delay) if type(delay) in (int, float) else f"<{type(delay).__qualname__}>"
+    return repr(delay) if _type_is(delay, (int, float)) else f"<{type(delay).__qualname__}>"
 
 
 # --- the filesystem writes ---------------------------------------------------
@@ -498,7 +512,8 @@ def _first_and(dir_fd_key: str | None = "dir_fd"):
     return pairs
 
 
-def _write_wrapper(original, label: str, event: str | None, writes, targets, follows: bool, fds: bool):
+def _write_wrapper(original, label: str, event: str | None, writes, targets, follows: bool, fds: bool,
+                   sources=None):
     """A permanent wrapper of one write function. `follows` says the call follows a final
     symlink unless given `follow_symlinks=False`; `fds` says it accepts a descriptor."""
     @functools.wraps(original)
@@ -510,7 +525,8 @@ def _write_wrapper(original, label: str, event: str | None, writes, targets, fol
             follow_symlinks = kwargs.get("follow_symlinks", True)
             if not _plain(follow_symlinks):
                 raise guard.refuse(label, f"a {type(follow_symlinks).__qualname__} follow_symlinks")
-            guard.check_write(label, targets(args, kwargs), bool(follows and follow_symlinks), fds)
+            guard.check_write(label, targets(args, kwargs), bool(follows and follow_symlinks), fds,
+                              sources(args, kwargs) if sources else ())
         # The audit event the original raises was judged here, with every argument.
         _TLS.pending = event
         try:
@@ -523,7 +539,7 @@ def _write_wrapper(original, label: str, event: str | None, writes, targets, fol
 
 
 def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, k: True,
-             targets=None, follows: bool = False, fds: bool = False) -> None:
+             targets=None, follows: bool = False, fds: bool = False, sources=None) -> None:
     """Put one wrapper of `name` on each of `owners` (a module or a tuple of modules that hold
     the same function), so the name resolves to the same object wherever it is looked up and
     a function pickled by reference still round-trips."""
@@ -532,7 +548,7 @@ def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, 
     if current is None:
         return
     original = getattr(current, _WRAPPED, current)  # a re-import wraps the original, once
-    wrapper = _write_wrapper(original, label, event, writes, targets or _first_and(), follows, fds)
+    wrapper = _write_wrapper(original, label, event, writes, targets or _first_and(), follows, fds, sources)
     wrapper.__module__ = owners[0].__name__
     for owner in owners:
         setattr(owner, name, wrapper)
@@ -570,8 +586,14 @@ def _install_write_guards() -> None:
         _replace(os, name, f"os.{name}", event, follows=True, fds=True)
     for name in ("rename", "replace"):
         _replace(os, name, f"os.{name}", "os.rename", targets=_two_paths("src_dir_fd", "dst_dir_fd"))
-    _replace(os, "symlink", "os.symlink", "os.symlink", targets=_destination("dir_fd"))
-    _replace(os, "link", "os.link", "os.link", targets=_destination("dst_dir_fd"))
+    # The source of a `symlink` (the text the link holds) and of a `link` (the file it names)
+    # must be in the accepted set too: only the new name is judged by its effective path. The
+    # audit event carries the source after Python converted it (an `__fspath__` already run), so
+    # both are wrapped on the posix module as well, where the import system never reaches.
+    _replace((os, posix), "symlink", "os.symlink", "os.symlink", targets=_destination("dir_fd"),
+             sources=_source(None))
+    _replace((os, posix), "link", "os.link", "os.link", targets=_destination("dst_dir_fd"),
+             sources=_source("src_dir_fd"))
     if not getattr(sys, "_ralphd_unit_boundary_hooks", None):
         sys._ralphd_unit_boundary_hooks = []
     hooks = sys._ralphd_unit_boundary_hooks
@@ -679,12 +701,14 @@ def _opener_possible(frame) -> bool:
 _UNRESOLVABLE_FD = object()
 
 
-def _audit_paths(pick, follows):
+def _audit_paths(pick, follows, sources=None):
     """A judge for an audit event: `pick` takes the event's arguments to (path or descriptor,
     dir_fd) pairs, and `follows` is as for `_Guard.check_write` (None: the event does not
-    say whether the call follows a final symlink)."""
+    say whether the call follows a final symlink). `sources` picks the arguments that must be
+    in the accepted set without being judged by their effective path."""
     def judge(guard: _Guard, event: str, args: tuple, caller) -> None:
-        guard.check_write(event, pick(args), follows, follows is not False)
+        guard.check_write(event, pick(args), follows, follows is not False,
+                          sources(args) if sources else ())
     return judge
 
 
@@ -717,8 +741,8 @@ _AUDITED_WRITES = {
     "os.rmdir": _audit_paths(_at((0, 1)), False),
     "os.remove": _audit_paths(_at((0, 1)), False),
     "os.rename": _audit_paths(_at((0, 2), (1, 3)), False),
-    "os.symlink": _audit_paths(_at((1, 2)), False),
-    "os.link": _audit_paths(_at((1, 3)), False),
+    "os.symlink": _audit_paths(_at((1, 2)), False, _at((0, None))),
+    "os.link": _audit_paths(_at((1, 3)), False, _at((0, 2))),
     "os.chmod": _audit_paths(_at((0, 2)), None),
     "os.chown": _audit_paths(_at((0, 3)), None),
     "os.utime": _audit_paths(_at((0, 3)), None),
@@ -745,10 +769,18 @@ def _destination(dir_fd: str):
     return pairs
 
 
+def _source(dir_fd: str | None):
+    """The source of a `symlink` or `link` (first argument), with its descriptor (a `symlink`'s
+    source is the text the link holds, so it has none)."""
+    def pairs(args, kwargs):
+        return [(args[0] if args else kwargs.get("src"), kwargs.get(dir_fd) if dir_fd else None)]
+    return pairs
+
+
 def _plain(value) -> bool:
     """True for an exact `str`, `int` or `bool`: a flags or `follow_symlinks` value the
     boundary can read without running anything of the test's own (a mode must be an exact `str`)."""
-    return type(value) in (str, int, bool)
+    return _type_is(value, (str, int, bool))
 
 
 def _open_writes(args, kwargs) -> bool:

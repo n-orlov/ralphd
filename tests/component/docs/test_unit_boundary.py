@@ -122,6 +122,17 @@ _SLEEP_PRELUDE = (
     "    def __eq__(self, other):\n"
     "        raise RuntimeError('no comparison')\n"
     "    __hash__ = None\n\n"
+    "class LikeFloat(type):\n"
+    "    def __eq__(cls, other):\n"
+    "        return other is float or type.__eq__(cls, other)\n"
+    "    def __hash__(cls):\n"
+    "        return hash(float)\n\n"
+    "class MetaFloat(float, metaclass=LikeFloat):\n"
+    "    pass\n\n"
+    "class MetaRaising(float, metaclass=LikeFloat):\n"
+    "    def __eq__(self, other):\n"
+    "        raise RuntimeError('no comparison')\n"
+    "    __hash__ = float.__hash__\n\n"
     "class TickLoop(asyncio.SelectorEventLoop):\n"
     "    def __init__(self):\n"
     "        super().__init__()\n"
@@ -151,6 +162,10 @@ SLEEP_ROWS = {
     "a Fraction": ("asyncio.run(asyncio.sleep(Fraction(0)))", "asyncio.sleep(<Fraction>)"),
     "a custom number": ("asyncio.run(asyncio.sleep(Number()))", "asyncio.sleep(<Number>)"),
     "a delay whose comparison raises": ("asyncio.run(asyncio.sleep(Raising()))", "asyncio.sleep(<Raising>)"),
+    "a float subclass whose metaclass compares equal to float": (
+        "asyncio.run(asyncio.sleep(MetaFloat(0.0)))", "asyncio.sleep(<MetaFloat>)"),
+    "a metaclass-equal float subclass whose comparison raises": (
+        "asyncio.run(asyncio.sleep(MetaRaising(0.0)))", "asyncio.sleep(<MetaRaising>)"),
     "an unregistered 25 ms tick loop clock": ("on(TickLoop)", "asyncio.sleep(0.001)"),
     "an offset loop clock": ("on(OffsetLoop)", "asyncio.sleep(0.001)"),
     "a delegating loop clock": ("on(DelegatingLoop)", "asyncio.sleep(0.001)"),
@@ -183,6 +198,13 @@ _WRITE_PRELUDE = (
     "        return OUTSIDE\n\n"
     "class Both(Index, Fspath):\n"
     "    pass\n\n"
+    "class LikeStr(type):\n"
+    "    def __eq__(cls, other):\n"
+    "        return other is str or type.__eq__(cls, other)\n"
+    "    def __hash__(cls):\n"
+    "        return hash(str)\n\n"
+    "class MetaStr(str, metaclass=LikeStr):\n"
+    "    pass\n\n"
     "def opener(path, flags):\n"
     "    return os.open(path, flags)\n\n")
 
@@ -198,6 +220,12 @@ WRITE_ROWS = {
     "an io.FileIO with an opener": ("io.FileIO(OUTSIDE, 'w', opener=opener)", "called open with an opener"),
     "a non-int dir_fd": (
         "os.open('kept.txt', os.O_WRONLY | os.O_TRUNC, dir_fd=DirIndex())", "DirIndex as the dir_fd of os.open"),
+    "a str subclass whose metaclass compares equal to str": (
+        "os.truncate(MetaStr(OUTSIDE), 0)", "MetaStr as the path of os.truncate"),
+    "an __fspath__ symlink source": (
+        "os.symlink(Fspath(), os.path.join(DIRECTORY, 'ln'))", "Fspath as the source of os.symlink"),
+    "an __fspath__ link source": (
+        "os.link(Fspath(), os.path.join(DIRECTORY, 'hl'))", "Fspath as the source of os.link"),
 }
 
 
@@ -229,7 +257,54 @@ def test_the_fail_closed_table_has_a_row_for_every_form_the_criteria_name():
     assert set(WRITE_ROWS) >= {
         "a str subclass with __index__", "an int subclass", "an __index__ object", "an __fspath__ object",
         "an object with __index__ and __fspath__", "a bytes subclass", "a write-mode open with an opener",
-        "an io.FileIO with an opener", "a non-int dir_fd"}
+        "an io.FileIO with an opener", "a non-int dir_fd",
+        "a str subclass whose metaclass compares equal to str", "an __fspath__ symlink source",
+        "an __fspath__ link source"}
+    assert set(SLEEP_ROWS) >= {
+        "a float subclass whose metaclass compares equal to float",
+        "a metaclass-equal float subclass whose comparison raises"}
+
+
+@pytest.mark.parametrize("statement, label", [
+    ("os.symlink(Fspath(), tmp_path / 'ln')", "Fspath as the source of os.symlink"),
+    ("posix.symlink(Fspath(), str(tmp_path / 'ln'))", "Fspath as the source of os.symlink"),
+    ("os.symlink(StrLike(OUTSIDE), str(tmp_path / 'ln'))", "StrLike as the source of os.symlink"),
+    ("os.link(Fspath(), tmp_path / 'ln')", "Fspath as the source of os.link"),
+    ("posix.link(Fspath(), str(tmp_path / 'ln'))", "Fspath as the source of os.link"),
+    ("os.link('kept.txt', tmp_path / 'ln', src_dir_fd=DirIndex())", "DirIndex as the dir_fd of os.link"),
+])
+def test_a_link_source_outside_the_accepted_set_is_refused_before_an_inside_link_is_made(
+        pytester, statement, label):
+    directory = pytester.path / "outside"
+    directory.mkdir()
+    target = directory / "kept.txt"
+    target.write_text("kept")
+    result = _run(pytester, "import posix\n" + _WRITE_PRELUDE.format(
+        directory=str(directory), outside=str(target)) + (
+        "def test_x(tmp_path):\n"
+        "    try:\n"
+        f"        {statement}\n"
+        "    finally:\n"
+        "        assert not os.path.lexists(tmp_path / 'ln')\n"))
+    _breach(result, "write outside the temp dir", label)
+    assert "AssertionError: assert not" not in result.stdout.str()
+    assert target.read_text() == "kept"
+
+
+def test_a_plain_link_source_into_the_temp_dir_stays_legal(pytester):
+    outside = pytester.path / "outside.txt"
+    outside.write_text("kept")
+    result = _run(pytester, (
+        "import os\n"
+        "from pathlib import Path\n\n"
+        "def test_x(tmp_path):\n"
+        f"    os.symlink({str(outside)!r}, tmp_path / 'a')\n"
+        f"    os.symlink(Path({str(outside)!r}), str(tmp_path / 'b'))\n"
+        f"    os.symlink({str(outside)!r}.encode(), os.fsencode(tmp_path / 'c'))\n"
+        "    (tmp_path / 'f').write_text('f')\n"
+        "    os.link(tmp_path / 'f', tmp_path / 'g')\n"
+        "    assert (tmp_path / 'a').read_text() == 'kept'\n"))
+    result.assert_outcomes(passed=1)
 
 
 def test_the_accepted_forms_stay_legal(pytester):
