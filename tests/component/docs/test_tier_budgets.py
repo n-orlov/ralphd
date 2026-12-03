@@ -1285,8 +1285,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> 10867/624, `-m smoke` -> 8870/492.
     # Cure 01-09 retry (sleep ratchet, `*` inside an indexed display): +63 nodes in test_below_e2e_ratchets.py,
     # `-m fast --collect-only` -> 10930/624, `-m smoke` -> 8933/492.
-    "fast": {"tests": 10930, "modules": 624},
-    "smoke": {"tests": 8933, "modules": 492},
+    # Cure 01-10 (ambient guard, final markers): +3 nodes in test_hermetic_environment.py, `-m fast --collect-only`
+    # -> 10933/624, `-m smoke` -> 8936/492.
+    "fast": {"tests": 10933, "modules": 624},
+    "smoke": {"tests": 8936, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1429,7 +1431,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-08: +39 nodes in test_unit_boundary.py, `-m component --collect-only` -> 9259/540.
     # Cure 01-09: +42 nodes in test_below_e2e_ratchets.py, `-m component --collect-only` -> 9301/540.
     # Cure 01-09 retry: +63 nodes in test_below_e2e_ratchets.py, `-m component --collect-only` -> 9364/540.
-    "component": {"tests": 9364, "modules": 540},
+    # Cure 01-10: +3 nodes in test_hermetic_environment.py, `-m component --collect-only` -> 9367/540.
+    "component": {"tests": 9367, "modules": 540},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

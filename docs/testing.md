@@ -465,6 +465,10 @@ source analysis is not the authority. The guard then runs a real `--collect-only
 over the same modules and asks pytest which collected items carry the marker
 (`tier_layers.collected_ambient_carriers`). So a name the analysis cannot work out (looked up in a
 dict, returned by a function, held in a helper module) still fails the guard, naming the module.
+The child session writes its list of carriers at session finish, after every collection hook has
+run, so a marker that a conftest or plugin adds in `pytest_collection_finish`, or in a hook
+wrapper around `pytest_collection_modifyitems`, is read too. The session only collects, so no
+test body runs.
 A marker applied only at run time (from a fixture or the body) is caught by the backstop: when a
 test outside `tests/e2e/` ends its run carrying the marker, however it got there, its teardown
 report fails, naming the module (`pytest_runtest_makereport` in `tests/conftest.py`, through

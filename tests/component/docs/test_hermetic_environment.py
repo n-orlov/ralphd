@@ -440,6 +440,61 @@ def test_collected_ambient_carriers_reads_markers_from_pytest_itself(tmp_path):
     assert tier_layers.collected_ambient_carriers(tmp_path, []) == []
 
 
+# Hooks that put the marker on an item only after pytest_collection_modifyitems has handed its
+# items to every plugin: the first is the review finding's own probe (an imported marker in
+# pytest_collection_finish), the others are two more ways to run late. The guard's dump is read at
+# session finish, so it sees the markers the run would start with, whichever hook set them.
+LATE_MARKER_HOOKS = {
+    "collection_finish_add_marker": (
+        "def pytest_collection_finish(session):\n"
+        "    for item in session.items:\n"
+        "        if item.nodeid.endswith('::test_late'):\n"
+        "            item.add_marker(LANE)\n"),
+    "collection_finish_own_markers": (
+        "def pytest_collection_finish(session):\n"
+        "    for item in session.items:\n"
+        "        if item.nodeid.endswith('::test_late'):\n"
+        "            item.own_markers.append(LANE.mark)\n"),
+    "modifyitems_wrapper_after_every_plugin": (
+        "@pytest.hookimpl(hookwrapper=True)\n"
+        "def pytest_collection_modifyitems(items):\n"
+        "    yield\n"
+        "    for item in items:\n"
+        "        if item.nodeid.endswith('::test_late'):\n"
+        "            item.add_marker(LANE)\n"),
+}
+
+LATE_TEST_BODY = (
+    "from pathlib import Path\n\n\n"
+    "def test_late():\n"
+    "    Path(__file__).with_name('body-ran-{tag}.txt').write_text('ran', encoding='utf-8')\n")
+
+
+@pytest.mark.parametrize("hook", sorted(LATE_MARKER_HOOKS))
+def test_an_imported_marker_applied_after_modifyitems_is_named_below_e2e_and_permitted_at_e2e(
+        tmp_path, hook):
+    tests = tmp_path / "tests"
+    (tests / "component" / "engine").mkdir(parents=True)
+    (tests / "e2e").mkdir(parents=True)
+    (tests / "planted_marks.py").write_text(
+        "import pytest\n\nLANE = pytest.mark.ambient\n", encoding="utf-8")
+    (tests / "conftest.py").write_text(
+        "import pytest\n\nfrom planted_marks import LANE\n\n\n" + LATE_MARKER_HOOKS[hook],
+        encoding="utf-8")
+    component = "tests/component/engine/test_planted_late.py"
+    e2e = "tests/e2e/test_planted_late_e2e.py"
+    for rel, tag in ((component, "component"), (e2e, "e2e")):
+        (tmp_path / rel).write_text(LATE_TEST_BODY.format(tag=tag), encoding="utf-8")
+    assert tier_layers.collected_ambient_carriers(tmp_path, [component, e2e]) == [
+        component + "::test_late", e2e + "::test_late"]
+    problems = tier_layers.ambient_marker_problems(tmp_path)
+    assert [p.split(": ", 1)[0] for p in problems] == [component], problems
+    assert "carries the `ambient` marker at collection" in problems[0]
+    assert not any(p.startswith(e2e) for p in problems)
+    # A collect-only guard never starts a test body.
+    assert sorted(path.name for path in tmp_path.rglob("body-ran-*.txt")) == []
+
+
 def test_no_test_module_below_e2e_carries_the_ambient_marker():
     assert tier_layers.ambient_marker_problems(REPO) == []
 
