@@ -1,6 +1,7 @@
 """The unit boundary (PRD A.3), proven by `pytester`: a test under tests/unit/ that starts a
-subprocess, opens a socket, sleeps, reads the wall clock or writes outside its temp dir
-fails with a message naming the breach. One node per breach kind, each plants the breach in a
+subprocess, opens a socket, sleeps (`time.sleep` or a nonzero `asyncio.sleep`), reads the wall
+clock or writes outside its temp dir (also through a `dir_fd`) fails with a message naming
+the breach. One node per breach kind, each plants the breach in a
 temp module under tests/unit/ and runs it through the real plugin (tests/unit_boundary.py).
 
 The same module carries the nodes that keep the boundary honest: the clock adapter is
@@ -125,6 +126,189 @@ def test_an_open_for_writing_and_an_os_level_write_outside_the_temp_dir_are_caug
         _breach(result, "write outside the temp dir")
     assert (outside / "a").read_text() == "kept"
     assert not (outside / "b").exists()
+
+
+# --- the asynchronous sleep and the descriptor-relative writes -----------------
+
+def test_a_real_async_sleep_in_a_unit_test_fails_naming_the_sleep(pytester):
+    result = _run(pytester, (
+        "import asyncio\n"
+        "import pytest\n\n"
+        "@pytest.mark.asyncio\n"
+        "async def test_x():\n"
+        "    await asyncio.sleep(0.001)\n"))
+    _breach(result, "sleep", "asyncio.sleep(0.001)")
+
+
+@pytest.mark.parametrize("statement", [
+    "await sleep(0.01)", "await sleep(delay=0.01)",
+    "await asyncio.gather(sleep(0.01), asyncio.sleep(0.02))",
+    "await asyncio.wait_for(sleep(0.01), timeout=5)"])
+def test_an_async_sleep_is_caught_however_it_is_spelled(pytester, statement):
+    result = _run(pytester, (
+        "import asyncio\n"
+        "from asyncio import sleep\n\n"
+        "def test_x():\n"
+        "    async def go():\n"
+        f"        {statement}\n"
+        "    asyncio.run(go())\n"))
+    _breach(result, "sleep", "asyncio.sleep(")
+
+
+def test_a_swallowed_async_sleep_breach_still_fails_the_test(pytester):
+    result = _run(pytester, (
+        "import asyncio\n\n"
+        "def test_x():\n"
+        "    async def go():\n"
+        "        try:\n"
+        "            await asyncio.sleep(0.01)\n"
+        "        except BaseException:\n"
+        "            pass\n"
+        "    asyncio.run(go())\n"))
+    result.assert_outcomes(failed=1)
+    assert "swallowed" in result.stdout.str()
+    assert "unit boundary breach (sleep)" in result.stdout.str()
+
+
+def test_a_zero_delay_yield_and_a_loop_with_its_own_clock_stay_legal(pytester):
+    result = _run(pytester, (
+        "import asyncio\n\n"
+        "def test_zero_delay_yields():\n"
+        "    async def go():\n"
+        "        for _ in range(3):\n"
+        "            await asyncio.sleep(0)\n"
+        "        await asyncio.sleep(0.0)\n"
+        "        return 1\n"
+        "    assert asyncio.run(go()) == 1\n\n"
+        "class VirtualLoop(asyncio.SelectorEventLoop):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.now = 0.0\n"
+        "    def time(self):\n"
+        "        return self.now\n"
+        "    def _run_once(self):\n"
+        "        if not self._ready and self._scheduled:\n"
+        "            self.now = max(self.now, self._scheduled[0]._when)\n"
+        "        super()._run_once()\n\n"
+        "def test_a_fake_clock_loop_runs_a_long_sleep_instantly():\n"
+        "    loop = VirtualLoop()\n"
+        "    async def go():\n"
+        "        await asyncio.sleep(3600)\n"
+        "        return loop.now\n"
+        "    try:\n"
+        "        assert loop.run_until_complete(go()) >= 3600\n"
+        "    finally:\n"
+        "        loop.close()\n\n"
+        "def test_a_faked_sleep_function_is_not_a_real_sleep(monkeypatch):\n"
+        "    slept = []\n"
+        "    async def fake(delay, result=None):\n"
+        "        slept.append(delay)\n"
+        "    monkeypatch.setattr(asyncio, 'sleep', fake)\n"
+        "    asyncio.run(asyncio.sleep(30))\n"
+        "    assert slept == [30]\n"))
+    result.assert_outcomes(passed=3)
+
+
+def test_a_dir_fd_that_is_none_does_not_exempt_a_write_outside_the_temp_dir(pytester):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    for index, statement in enumerate((
+            f"os.close(os.open({str(outside / 'a')!r}, os.O_WRONLY | os.O_CREAT, dir_fd=None))",
+            f"os.mkdir({str(outside / 'd')!r}, dir_fd=None)",
+            f"os.unlink({str(outside / 'k')!r}, dir_fd=None)",
+            f"os.rename({str(outside / 'k')!r}, {str(outside / 'm')!r}, src_dir_fd=None, dst_dir_fd=None)")):
+        (outside / "k").write_text("kept")
+        result = _run(pytester, f"import os\n\n\ndef test_x():\n    {statement}\n",
+                      f"tests/unit/test_planted_{index}.py")
+        _breach(result, "write outside the temp dir", str(outside))
+    assert (outside / "k").read_text() == "kept"
+    assert not (outside / "a").exists() and not (outside / "d").exists() and not (outside / "m").exists()
+
+
+@pytest.mark.parametrize("statement", [
+    "os.close(os.open('a', os.O_WRONLY | os.O_CREAT, dir_fd=fd))",
+    "os.mkdir('d', dir_fd=fd)",
+    "os.unlink('k', dir_fd=fd)",
+    "os.rename('k', 'm', src_dir_fd=fd, dst_dir_fd=fd)",
+    "os.symlink('k', 'ln', dir_fd=fd)",
+    "os.link('k', 'hl', src_dir_fd=fd, dst_dir_fd=fd)"])
+def test_a_relative_path_is_resolved_against_a_dir_fd_outside_the_temp_dir(pytester, statement):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    (outside / "k").write_text("kept")
+    result = _run(pytester, (
+        "import os\n\n"
+        "def test_x():\n"
+        f"    fd = os.open({str(outside)!r}, os.O_RDONLY)\n"
+        "    try:\n"
+        f"        {statement}\n"
+        "    finally:\n"
+        "        os.close(fd)\n"))
+    _breach(result, "write outside the temp dir", "dir_fd=")
+    assert sorted(path.name for path in outside.iterdir()) == ["k"]
+    assert (outside / "k").read_text() == "kept"
+
+
+def test_a_destination_given_with_a_dir_fd_outside_the_temp_dir_is_caught_with_keywords(pytester):
+    outside = pytester.path / "outside"
+    outside.mkdir()
+    result = _run(pytester, (
+        "import os\n\n"
+        "def test_x(tmp_path):\n"
+        "    (tmp_path / 'k').write_text('x')\n"
+        f"    fd = os.open({str(outside)!r}, os.O_RDONLY)\n"
+        "    try:\n"
+        "        os.rename(src=str(tmp_path / 'k'), dst='moved', dst_dir_fd=fd)\n"
+        "    finally:\n"
+        "        os.close(fd)\n"))
+    _breach(result, "write outside the temp dir", "moved")
+    assert not (outside / "moved").exists()
+
+
+@pytest.mark.parametrize("statement", [
+    "os.truncate({t!r}, 0)", "os.chmod({t!r}, 0o600)", "os.utime({t!r}, (1, 1))",
+    "os.mkfifo({t!r} + '.fifo')"])
+def test_the_other_filesystem_writes_outside_the_temp_dir_are_caught(pytester, statement):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    before = target.stat()
+    result = _run(pytester, "import os\n\n\ndef test_x():\n    " + statement.format(t=str(target)) + "\n")
+    _breach(result, "write outside the temp dir", "os.")
+    assert target.read_text() == "kept"
+    assert (target.stat().st_mode, target.stat().st_mtime) == (before.st_mode, before.st_mtime)
+    assert not (pytester.path / "outside.txt.fifo").exists()
+
+
+def test_a_dir_fd_under_the_temp_dir_and_a_tree_removal_stay_legal(pytester):
+    result = _run(pytester, (
+        "import os, shutil\n\n"
+        "def test_descriptor_relative_work_inside_tmp_path(tmp_path):\n"
+        "    fd = os.open(tmp_path, os.O_RDONLY)\n"
+        "    try:\n"
+        "        os.mkdir('d', dir_fd=fd)\n"
+        "        os.close(os.open('d/f', os.O_WRONLY | os.O_CREAT, dir_fd=fd))\n"
+        "        os.rename('d/f', 'g', src_dir_fd=fd, dst_dir_fd=fd)\n"
+        "        os.symlink('g', 'ln', dir_fd=fd)\n"
+        "        os.unlink('ln', dir_fd=fd)\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "    assert (tmp_path / 'g').exists()\n\n"
+        "def test_rmtree_and_chmod_and_utime_under_tmp_path(tmp_path):\n"
+        "    (tmp_path / 'tree' / 'sub').mkdir(parents=True)\n"
+        "    (tmp_path / 'tree' / 'sub' / 'f').write_text('x')\n"
+        "    os.chmod(tmp_path / 'tree' / 'sub' / 'f', 0o600)\n"
+        "    os.utime(tmp_path / 'tree' / 'sub' / 'f', (1, 1))\n"
+        "    os.truncate(tmp_path / 'tree' / 'sub' / 'f', 0)\n"
+        "    shutil.rmtree(tmp_path / 'tree')\n"
+        "    assert not (tmp_path / 'tree').exists()\n\n"
+        "def test_an_absolute_path_with_a_dir_fd_is_judged_as_given(tmp_path):\n"
+        "    fd = os.open('/', os.O_RDONLY)\n"
+        "    try:\n"
+        "        os.close(os.open(tmp_path / 'abs', os.O_WRONLY | os.O_CREAT, dir_fd=fd))\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "    assert (tmp_path / 'abs').exists()\n"))
+    result.assert_outcomes(passed=3)
 
 
 # --- what stays legal -------------------------------------------------------

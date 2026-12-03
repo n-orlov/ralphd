@@ -8,12 +8,17 @@ it:
   `os.fork`),
 * a socket (a `socket.socket` that is not the wrapper of an existing descriptor, so
   `socket.socketpair()` and asyncio's own self-pipe stay legal),
-* a sleep (`time.sleep`, however the name was imported),
+* a sleep (`time.sleep`, however the name was imported, and a nonzero `asyncio.sleep`, which
+  is caught where it arms the event loop's timer; `asyncio.sleep(0)`, a bare yield to the
+  loop, and a loop with its own clock stay legal),
 * a read of the wall clock (`time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`,
   `date.today`), and
 * a write outside the temp dir (an `open` for writing, `os.open` with a write flag, `mkdir`,
-  `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link` on a path outside the
-  session's pytest temp dir; `tempfile` is pointed at that dir while the body runs).
+  `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`,
+  `chown`, `utime`, `mkfifo`, `mknod` on a path outside the session's pytest temp dir;
+  `tempfile` is pointed at that dir while the body runs). The path checked is the effective
+  one: a relative path given with a `dir_fd` is resolved against that descriptor's directory,
+  and `dir_fd=None` changes nothing.
 
 Sleeps and clock reads are caught by a per-thread profile hook on the C call, so a name
 imported before the test started (`from time import sleep`) is caught too, and only a call
@@ -32,6 +37,9 @@ is described in docs/testing.md ("The unit boundary").
 
 from __future__ import annotations
 
+import asyncio
+import asyncio.base_events
+import asyncio.tasks
 import builtins
 import datetime
 import io
@@ -83,6 +91,13 @@ def _caller_is_exempt(filename: str) -> bool:
             cached = real in _ADAPTERS or real.startswith(_SYSTEM_PREFIXES)
         _caller_ok_cache[filename] = cached
     return cached
+
+
+_ASYNCIO_DIR = os.path.dirname(os.path.realpath(asyncio.__file__)) + os.sep
+
+
+def _is_asyncio_internal(filename: str) -> bool:
+    return os.path.realpath(filename).startswith(_ASYNCIO_DIR)
 
 
 _CLOCK_BUILTINS = {time.time, time.time_ns}
@@ -141,7 +156,17 @@ class _Guard:
         value = args[0] if args else kwargs.get("path", kwargs.get("file", kwargs.get("src")))
         return value
 
-    def _outside(self, target) -> bool:
+    @staticmethod
+    def _fd_directory(fd) -> str | None:
+        """The directory a `dir_fd` descriptor names, or None when it cannot be told."""
+        try:
+            return os.path.realpath(os.readlink(f"/proc/self/fd/{int(fd)}"))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _outside(self, target, dir_fd=None) -> bool:
+        """True when the effective path of `target` (resolved against `dir_fd` for a relative
+        path, the working directory otherwise) is not under the session's temp dir."""
         if self.allowed_root is None or isinstance(target, int) or target is None:
             return False
         try:
@@ -150,22 +175,32 @@ class _Guard:
             return False
         if isinstance(raw, bytes):
             raw = os.fsdecode(raw)
+        if dir_fd is not None and not os.path.isabs(raw):
+            base = self._fd_directory(dir_fd)
+            if base is None:
+                return True  # a directory descriptor that cannot be resolved cannot be shown to be inside
+            raw = os.path.join(base, raw)
         real = os.path.realpath(raw)
         if real == os.devnull:
             return False
         return not (real == self.allowed_root or real.startswith(self.allowed_root + os.sep))
 
     def _guard_write(self, owner, name: str, label: str, writes=lambda a, k: True, targets=None) -> None:
+        """Refuse a write whose effective target is outside the temp dir. `targets` returns
+        (path, dir_fd) pairs, the default being the first argument and `dir_fd=`."""
         original = getattr(owner, name)
         guard = self
 
         def checked(*args, **kwargs):
-            if guard.mine() and writes(args, kwargs) and "dir_fd" not in kwargs:
-                for target in (targets(args, kwargs) if targets else [guard._path_of(args, kwargs)]):
-                    if guard._outside(target):
+            if guard.mine() and writes(args, kwargs):
+                pairs = targets(args, kwargs) if targets else [(guard._path_of(args, kwargs), kwargs.get("dir_fd"))]
+                for target, dir_fd in pairs:
+                    if guard._outside(target, dir_fd):
+                        shown = target if isinstance(target, (str, bytes, os.PathLike)) else repr(target)
+                        via = f" (relative to dir_fd={dir_fd!r})" if dir_fd is not None else ""
                         raise guard.breach(
                             "write outside the temp dir",
-                            f"the test wrote {os.fspath(target)!r} through {label}",
+                            f"the test wrote {os.fspath(shown)!r}{via} through {label}",
                             "write under the tmp_path fixture")
             return original(*args, **kwargs)
 
@@ -183,12 +218,15 @@ class _Guard:
         for target, name in ((builtins, "open"), (io, "open")):
             self._guard_write(target, name, name, writes=_open_writes)
         self._guard_write(os, "open", "os.open", writes=_os_open_writes)
-        for name in ("mkdir", "remove", "unlink", "rmdir"):
-            self._guard_write(os, name, f"os.{name}")
+        for name in ("mkdir", "remove", "unlink", "rmdir", "truncate", "chmod", "chown", "utime",
+                     "mkfifo", "mknod"):
+            if hasattr(os, name):
+                self._guard_write(os, name, f"os.{name}")
         for name in ("rename", "replace"):
-            self._guard_write(os, name, f"os.{name}", targets=lambda a, k: [*a[:2]] or [k.get("src"), k.get("dst")])
-        for name in ("symlink", "link"):
-            self._guard_write(os, name, f"os.{name}", targets=lambda a, k: [a[1] if len(a) > 1 else k.get("dst")])
+            self._guard_write(os, name, f"os.{name}", targets=_two_paths("src_dir_fd", "dst_dir_fd"))
+        self._guard_write(os, "symlink", "os.symlink", targets=_destination("dir_fd"))
+        self._guard_write(os, "link", "os.link", targets=_destination("dst_dir_fd"))
+        self._install_async_sleep()
         if self.allowed_root is not None:
             self._previous_tempdir = tempfile.tempdir
             tempfile.tempdir = self.allowed_root
@@ -207,6 +245,37 @@ class _Guard:
             return original(sock, family, type, proto, fileno)
 
         self._patch(socket.socket, "__init__", refused)
+
+    def _install_async_sleep(self) -> None:
+        """Refuse a real, nonzero `asyncio.sleep`, however the name was imported.
+
+        `asyncio.sleep(d)` arms the loop's timer with `loop.call_later(d, ...)` from the
+        `sleep` coroutine, so that is where it is caught. `sleep(0)` never reaches the timer
+        (a bare yield to the loop), a loop with its own clock is a fake clock and is let
+        through, and a sleep awaited by the standard library (outside asyncio's own task
+        machinery), an installed package or the clock adapter is not the test's, as for
+        `time.sleep`.
+        """
+        original = asyncio.base_events.BaseEventLoop.call_later
+        sleep_code = asyncio.tasks.sleep.__code__
+        real_time = asyncio.base_events.BaseEventLoop.time
+        guard = self
+
+        def call_later(loop, delay, callback, *args, **kwargs):
+            if guard.mine() and type(loop).time is real_time and delay and delay > 0:
+                caller = sys._getframe(1)
+                if caller.f_code is sleep_code:
+                    origin = caller.f_back
+                    # A sleep wrapped in a task (`gather`, `wait_for`, `create_task`) has no
+                    # awaiting frame: the loop itself is its caller, and the test spawned it.
+                    if origin is None or _is_asyncio_internal(origin.f_code.co_filename) or (
+                            not _caller_is_exempt(origin.f_code.co_filename)):
+                        raise guard.breach(
+                            "sleep", f"the test slept on the real clock (asyncio.sleep({delay!r}))",
+                            "drive a fake clock or yield with asyncio.sleep(0)")
+            return original(loop, delay, callback, *args, **kwargs)
+
+        self._patch(asyncio.base_events.BaseEventLoop, "call_later", call_later)
 
     def remove(self) -> None:
         sys.setprofile(self._previous_profile)
@@ -235,6 +304,22 @@ class _Guard:
         if _caller_is_exempt(frame.f_code.co_filename):
             return
         raise self.breach(kind, what, advice)
+
+
+def _two_paths(src_fd: str, dst_fd: str):
+    """Both paths of a rename: (src, dst), each with its own directory descriptor."""
+    def pairs(args, kwargs):
+        src = args[0] if args else kwargs.get("src")
+        dst = args[1] if len(args) > 1 else kwargs.get("dst")
+        return [(src, kwargs.get(src_fd)), (dst, kwargs.get(dst_fd))]
+    return pairs
+
+
+def _destination(dir_fd: str):
+    """The new name of a `symlink` or `link` (second argument), with its descriptor."""
+    def pairs(args, kwargs):
+        return [(args[1] if len(args) > 1 else kwargs.get("dst"), kwargs.get(dir_fd))]
+    return pairs
 
 
 def _open_writes(args, kwargs) -> bool:

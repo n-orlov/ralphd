@@ -69,7 +69,6 @@ tests/test_review_early_verdict_survives_sigkill.py
 tests/test_review_state_key.py
 tests/test_review_state_key_edges.py
 tests/test_review_truncation_retry.py
-tests/test_router.py
 tests/test_router_engine.py
 tests/test_run_bounded_timeout_marker.py
 tests/test_secret_redaction.py

@@ -229,13 +229,13 @@ it (`unit boundary breach (<kind>): ...`):
 |---|---|
 | `subprocess` | `subprocess.Popen` (so `run`, `check_output`, asyncio subprocesses), `os.system`, `os.posix_spawn`, `os.fork` |
 | `socket` | a `socket.socket` that is not the wrapper of an existing descriptor (`socket.socketpair()` and asyncio's self-pipe stay legal) |
-| `sleep` | `time.sleep`, however the name was imported |
+| `sleep` | `time.sleep`, however the name was imported, and a nonzero `asyncio.sleep` (including one wrapped in a task by `gather` or `wait_for`). `asyncio.sleep(0)`, a bare yield to the loop, a loop with its own `time()` (a fake clock) and a replaced `asyncio.sleep` stay legal |
 | `wall clock` | `time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`, `date.today` |
-| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link` on a path outside the session's pytest temp dir |
+| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`, `chown`, `utime`, `mkfifo`, `mknod` on a path outside the session's pytest temp dir. The path checked is the effective one: a relative path given with a `dir_fd` is resolved against that descriptor's directory (an unresolvable descriptor counts as outside), an absolute path is judged as given, and `dir_fd=None` exempts nothing |
 
 The guarded call raises `UnitBoundaryBreach` at the call site; a test that swallows it still
 fails when the body ends. `tempfile` is pointed at the pytest temp dir for the body, so
-`tempfile.TemporaryDirectory()` stays legal. Sleeps and clock reads are caught by a per-thread
+`tempfile.TemporaryDirectory()` stays legal. A nonzero `asyncio.sleep` is caught where it arms the loop's timer. Other sleeps and clock reads are caught by a per-thread
 profile hook on the C call, which sees a name imported before the test began. Only a call made
 from Python source outside the standard library and installed packages counts, so asyncio's
 monotonic clock and a logging record's timestamp are not the test's. The **clock adapter**,
