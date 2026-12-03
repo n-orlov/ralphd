@@ -164,10 +164,13 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
 * a layer marker that contradicts its directory, set by a decorator,
   `pytestmark` or a parametrize `marks=` in any file of a layer directory;
 
-The guard's own scan of `tests/` (`tests.tier_layers.list_test_modules`) defines the module set
-and nothing is exempt: a flat module, or a module under a directory such as `tests/flows/`,
-is named as outside the layer directories. The guard is shown on planted temp trees: a stray
-module (flat and under `tests/flows/`), a `tests/component/` module outside the nine areas and a
+The guard's own scan of the whole checkout (`tests.tier_layers.list_test_modules`) defines the
+module set and nothing first-party is exempt: a flat module, a module under a directory such as
+`tests/flows/`, or a module in `src/`, `scripts/`, `tools/` or any other first-party directory
+is named, by path, as outside the layer directories. The scan skips only generated and
+third-party trees (hidden directories, `__pycache__`, virtualenvs, `node_modules`, `build`,
+`dist`, `*.egg-info`, `artifacts`, the Jenkins lane checkouts and Allure output). The guard is shown on planted temp trees: a stray
+module (flat, under `tests/flows/` and in first-party directories outside `tests/`), a `tests/component/` module outside the nine areas and a
 layer marker that contradicts its directory.
 
 ### The unit boundary
