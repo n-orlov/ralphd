@@ -22,8 +22,8 @@ it:
   and `dir_fd=None` changes nothing. A call that acts on a directory entry (`unlink`,
   `rename`, `mkdir`, any call given `follow_symlinks=False`, ...) is judged by the entry, not
   by a symlink's target, and a descriptor given in place of a path (`os.utime(fd)`,
-  `os.fchmod(fd)`, `open(fd, "w")`, an object with `__index__`, ...) is judged by the file it names,
-  with or without an `opener` (Python ignores one given with a descriptor). A write-mode
+  `os.fchmod(fd)`, `open(fd, "w")`, an object with `__index__`, even one that also has `__fspath__`, ...) is
+  judged by the file it names, with or without an `opener` (Python ignores one given with a descriptor). A write-mode
   `open` of a path with an `opener` is judged by the descriptor the opener returns. The write
   guard does not depend on how the function was reached: wrappers installed when this module
   is imported (before any test module is collected) are what a name bound at collection time
@@ -209,18 +209,16 @@ class _Guard:
         """The effective real path a write touches, or None when there is nothing to check.
 
         A descriptor is anything Python accepts as one: an int, a bool, or an object with
-        `__index__` (what `os.fchmod` and a path argument that allows a descriptor take)."""
+        `__index__` (what `os.fchmod` and a path argument that allows a descriptor take), judged
+        as a descriptor even when it also has `__fspath__`, because that is what Python opens."""
         if self.allowed_root is None or target is None:
             return None
-        if not isinstance(target, (str, bytes, os.PathLike)):
-            if not fds:
-                return None
-            try:
-                fd = operator.index(target)
-            except TypeError:
-                return None
+        fd = _descriptor(target) if fds else None
+        if fd is not None:
             found = self._fd_file(fd)
             return None if found is None else os.path.realpath(found)
+        if not isinstance(target, (str, bytes, os.PathLike)):
+            return None
         raw = os.fspath(target)
         if isinstance(raw, bytes):
             raw = os.fsdecode(raw)
@@ -250,7 +248,7 @@ class _Guard:
                 real = self._effective(target, dir_fd, follow, fds)
                 if real is None or self._inside(real):
                     continue
-                if not isinstance(target, (str, bytes, os.PathLike)):
+                if fds and _descriptor(target) is not None:
                     what = f"the test wrote through descriptor {target!r} ({real!r}) with {label}"
                 else:
                     via = f" (relative to dir_fd={dir_fd!r})" if dir_fd not in (None, -1) else ""
@@ -583,9 +581,10 @@ def _audit_open(guard: _Guard, event: str, args: tuple, caller) -> None:
     path, mode, flags = args
     if guard.allowed_root is None or not (isinstance(flags, int) and flags & _OPEN_WRITE_FLAGS):
         return
-    if not isinstance(path, (str, bytes, os.PathLike)):
+    if not isinstance(path, (str, bytes, os.PathLike)) or (mode is not None and _descriptor(path) is not None):
         # `FileIO(fd, "w")` wraps a descriptor already open: the file it names is judged, as
-        # for `open(fd, "w")`, before a byte is written.
+        # for `open(fd, "w")`, before a byte is written (also for an object with both
+        # `__index__` and `__fspath__`, which FileIO takes as the descriptor).
         guard.check_write("open", [(path, None)], True, True)
         return
     raw = os.fsdecode(os.fspath(path))
@@ -690,7 +689,7 @@ def _open_writes(args, kwargs) -> bool:
     if not (isinstance(mode, str) and any(c in mode for c in "wax+")):
         return False
     target = args[0] if args else kwargs.get("file")
-    if target is not None and not isinstance(target, (str, bytes, os.PathLike)):
+    if target is not None and _taken_as_descriptor(target):
         return True  # a descriptor: the opener is never called
     opener = args[7] if len(args) > 7 else kwargs.get("opener")
     return opener is None
@@ -703,7 +702,7 @@ def _judge_opener(guard: _Guard, args, kwargs):
     mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
     opener = args[7] if len(args) > 7 else kwargs.get("opener")
     target = args[0] if args else kwargs.get("file")
-    if opener is None or not isinstance(target, (str, bytes, os.PathLike)) or not (
+    if opener is None or target is None or _taken_as_descriptor(target) or not (
             isinstance(mode, str) and any(c in mode for c in "wax+")):
         return args, kwargs
 
@@ -719,9 +718,34 @@ def _judge_opener(guard: _Guard, args, kwargs):
 
 def _open_target(args, kwargs):
     target = args[0] if args else kwargs.get("file")
-    if isinstance(target, (str, bytes, os.PathLike)):
-        return [(target, None)]
-    return [] if target is None else [(target, None)]  # a descriptor: an int or an `__index__` object
+    return [] if target is None else [(target, None)]  # a path, or a descriptor (`_descriptor`)
+
+
+_C_INT_MAX = 2**31 - 1
+
+
+def _descriptor(target) -> int | None:
+    """The descriptor number a call that accepts a descriptor takes `target` as, or None when
+    it takes `target` as a path (or as nothing it can use).
+
+    CPython asks `__index__` before `__fspath__`: `io.FileIO` (so `open`, `io.open`,
+    `os.fdopen`) and a path argument that allows a descriptor (`os.chmod`, `os.truncate`,
+    `os.fchmod`, ...) use the number `__index__` returns, so an object with both is the
+    descriptor, never the path `__fspath__` names. An `__index__` that raises, or returns a
+    number past a C int, sends `open` on to `__fspath__` (an `os` call fails instead), so it
+    counts as a path here. A negative number makes the call fail and names no open file."""
+    if isinstance(target, (str, bytes)) or not hasattr(type(target), "__index__"):
+        return None
+    try:
+        fd = operator.index(target)
+    except Exception:
+        return None
+    return fd if fd <= _C_INT_MAX else None
+
+
+def _taken_as_descriptor(target) -> bool:
+    """True when `open` takes `target` as a descriptor, so Python ignores any opener."""
+    return _descriptor(target) is not None or not isinstance(target, (str, bytes, os.PathLike))
 
 
 def _os_open_writes(args, kwargs) -> bool:

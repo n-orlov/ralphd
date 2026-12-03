@@ -780,6 +780,83 @@ def test_an_opener_stays_legal_for_a_read_or_a_file_inside_the_temp_dir(pytester
     assert outside.read_text() == "kept"
 
 
+_HYBRID_MODULE = (
+    "import io, os, posix\n\n"
+    "OUTSIDE = {path!r}\n"
+    "OUTSIDE_FD = os.open(OUTSIDE, os.O_RDWR)\n\n"
+    "class Hybrid:\n"
+    "    # both a descriptor and a path: Python takes __index__ first\n"
+    "    def __init__(self, path, fd=OUTSIDE_FD):\n"
+    "        self.path, self.fd = path, fd\n"
+    "    def __index__(self):\n"
+    "        if isinstance(self.fd, Exception):\n"
+    "            raise self.fd\n"
+    "        return self.fd\n"
+    "    def __fspath__(self):\n"
+    "        return str(self.path)\n\n"
+    "def unexpected_opener(path, flags):\n"
+    "    raise AssertionError('Python never calls an opener given with a descriptor')\n\n"
+    "def teardown_module():\n"
+    "    os.close(OUTSIDE_FD)\n\n")
+
+
+@pytest.mark.parametrize("statement, label", [
+    # the review finding's own cases: __index__ names the outside file, __fspath__ an inside one
+    ("open(Hybrid(tmp_path / 'in'), 'w', closefd=False).write('changed')", "with open"),
+    ("io.FileIO(Hybrid(tmp_path / 'in'), 'w', closefd=False).write(b'changed')", "with open"),
+    # the same rule, through calls the finding did not list
+    ("io.open(Hybrid(tmp_path / 'in'), 'r+', closefd=False).write('changed')", "with open"),
+    ("open(Hybrid(tmp_path / 'in'), 'ab', closefd=False, opener=unexpected_opener).write(b'changed')", "with open"),
+    ("os.truncate(Hybrid(tmp_path / 'in'), 0)", "with os.truncate"),
+    ("posix.truncate(Hybrid(tmp_path / 'in'), 0)", "with os.truncate"),
+    ("os.ftruncate(Hybrid(tmp_path / 'in'), 0)", "with os.ftruncate"),
+    ("os.fchmod(Hybrid(tmp_path / 'in'), 0o600)", "with os.fchmod")])
+def test_an_object_with_index_and_fspath_is_judged_by_the_descriptor_python_writes(pytester, statement, label):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    target.chmod(0o644)
+    before = target.stat()
+    result = _run(pytester, _HYBRID_MODULE.format(path=str(target)) + (
+        "def test_x(tmp_path):\n"
+        f"    {statement}\n"
+        "    assert not (tmp_path / 'in').exists()\n"))
+    _breach(result, "write outside the temp dir", "through descriptor", label, str(target))
+    assert target.read_text() == "kept"
+    after = target.stat()
+    assert (after.st_mtime_ns, after.st_mode) == (before.st_mtime_ns, before.st_mode)
+
+
+@pytest.mark.parametrize("fd", ["RuntimeError('no descriptor')", "2 ** 40"])
+def test_an_index_python_cannot_use_sends_open_to_fspath_and_that_path_is_judged(pytester, fd):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    result = _run(pytester, _HYBRID_MODULE.format(path=str(target)) + (
+        "def test_x():\n"
+        f"    open(Hybrid(OUTSIDE, fd={fd}), 'w').write('changed')\n"))
+    _breach(result, "write outside the temp dir", "through open", str(target))
+    assert target.read_text() == "kept"
+
+
+def test_an_object_with_index_and_fspath_stays_legal_when_python_writes_inside_or_only_reads(pytester):
+    outside = pytester.path / "outside.txt"
+    outside.write_text("kept")
+    result = _run(pytester, _HYBRID_MODULE.format(path=str(outside)) + (
+        "def test_an_inside_descriptor_with_an_outside_fspath(tmp_path):\n"
+        "    fd = os.open(str(tmp_path / 'g'), os.O_RDWR | os.O_CREAT)\n"
+        "    with open(Hybrid(OUTSIDE, fd=fd), 'w') as handle:\n"
+        "        handle.write('inside')\n"
+        "    assert (tmp_path / 'g').read_text() == 'inside'\n\n"
+        "def test_a_read_of_an_outside_descriptor_with_an_inside_fspath(tmp_path):\n"
+        "    with open(Hybrid(tmp_path / 'in'), 'r', closefd=False) as handle:\n"
+        "        assert handle.read() == 'kept'\n\n"
+        "def test_an_index_that_raises_falls_back_to_an_inside_fspath(tmp_path):\n"
+        "    with open(Hybrid(tmp_path / 'h', fd=RuntimeError('no')), 'w') as handle:\n"
+        "        handle.write('path')\n"
+        "    assert (tmp_path / 'h').read_text() == 'path'\n"))
+    result.assert_outcomes(passed=3)
+    assert outside.read_text() == "kept"
+
+
 def test_a_write_mode_open_of_a_descriptor_stays_legal_inside_the_temp_dir_or_without_writing(pytester):
     outside = pytester.path / "outside.txt"
     outside.write_text("kept")
