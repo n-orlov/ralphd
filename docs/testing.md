@@ -285,7 +285,7 @@ resolved:
   can bind a non-zero literal value, however it is bound: positionally, through `*` over a
   tuple, list or set display, as `delay=`, or through a `**` mapping. The scan works the value
   out the way Python binds it: arithmetic and string concatenation over literals, both arms of a
-  conditional, the operand an `or`/`and` returns, a constant index into a display, a dict
+  conditional, the operand an `or`/`and` returns, a constant index into a display (`False` and `True` index as 0 and 1, as in Python), a dict
   display in which a later key replaces an earlier one, `dict(...)` of a mapping or of a display
   of pairs with its keywords on top, `dict.fromkeys(...)`, `a | b`, and the keywords of a call of
   a partial replacing the partial's own. A part it cannot see (a `**name`, a `*name`, a

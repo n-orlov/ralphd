@@ -184,13 +184,15 @@ def _values(node: ast.AST | None) -> frozenset:
 
 
 def _subscript_values(node: ast.Subscript) -> frozenset:
-    """`(0, 0.5)[1]`, `[0.5][-1]` and `{'a': 0.5}['a']`: a constant index into a display."""
+    """`(0, 0.5)[1]`, `[0.5][-1]`, `(0, 0.5)[True]` and `{'a': 0.5}['a']`: a constant index into a
+    display (a bool index is the int it is, so `False` is 0 and `True` is 1)."""
     keys = _values(node.slice)
     if isinstance(node.value, (ast.Tuple, ast.List)) and not any(
             isinstance(e, ast.Starred) for e in node.value.elts):
         found: set = set()
         for key in keys:
-            if isinstance(key, int) and not isinstance(key, bool) \
+            # `True` and `False` are ints to Python: `(0, 0.5)[True]` is the element at 1.
+            if isinstance(key, int) \
                     and -len(node.value.elts) <= key < len(node.value.elts):
                 found |= _values(node.value.elts[key])
             else:

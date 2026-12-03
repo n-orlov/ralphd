@@ -346,3 +346,36 @@ def test_a_git_mv_of_an_allowlisted_offender_into_a_component_area_passes_throug
     (tmp_path / "tests/component/engine/test_new.py").write_text(OFFENCE[ratchet])
     problems = _problems(tmp_path, ratchet)
     assert len(problems) == 1 and problems[0].startswith("tests/component/engine/test_new.py:")
+
+
+# A literal `False` or `True` indexes a display as the int it is (`False` is 0, `True` is 1),
+# so the scan must pick the same element as Python for a tuple and a list, and for a delay
+# given positionally or by keyword. Plus indexes the finding did not list: a negated bool,
+# a bool inside arithmetic, and a bool against a three-element display.
+_SELECTION = [
+    # (display, index, element Python selects)
+    ("(0, 0.5)", "True", 0.5), ("(0.5, 0)", "True", 0), ("(0, 0.5)", "False", 0), ("(0.5, 0)", "False", 0.5),
+    ("[0, 0.5]", "True", 0.5), ("[0.5, 0]", "True", 0), ("[0, 0.5]", "False", 0), ("[0.5, 0]", "False", 0.5),
+    ("(0.5, 0, 0.5)", "-True", 0.5), ("(0, 0.5, 0)", "-True", 0), ("[0.5, 0, 0.5]", "True + 0", 0),
+    ("[0, 0.5, 0]", "True + True", 0), ("(0, 0.5)", "-True", 0.5), ("[0.5, 0]", "-False", 0.5),
+]
+_DELAY = {
+    "positional": "await asyncio.sleep({})",
+    "keyword": "await asyncio.sleep(delay={})",
+    "star-mapping": "await asyncio.sleep(**{{'delay': {}}})",
+}
+
+
+def _selection_cases():
+    for display, index, chosen in _SELECTION:
+        for how, call in _DELAY.items():
+            source = ("import asyncio\n\nasync def f():\n    "
+                      + call.format(f"{display}[{index}]") + "\n")
+            yield pytest.param(display, index, chosen, source, id=f"{display}[{index}]-{how}")
+
+
+@pytest.mark.parametrize("display, index, chosen, source", list(_selection_cases()))
+def test_a_bool_index_into_a_display_selects_the_element_python_selects(display, index, chosen, source):
+    assert eval(f"{display}[{index}]") == chosen  # the table states what Python does
+    offences = [w for _, w in ratchets.fake_clock_offences(source)]
+    assert offences == (["asyncio.sleep with a non-zero literal"] if chosen else [])
