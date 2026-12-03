@@ -452,7 +452,10 @@ A test that needs the ambient environment says so with the one marker, `ambient`
 test may carry it: an e2e test that reads the lane's own `RALPHD_RUN_ID` or `RALPHD_HOST_WORKSPACE`,
 the L2 placement or the real home. Below `tests/e2e/` the fixture ignores the marker, and the guard in
 `tests/component/docs/test_hermetic_environment.py` (`tier_layers.ambient_marker_problems`) fails
-the run naming the module and line. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
+the run naming the module and line. The guard follows pytest's marker generator through its
+bindings (`from pytest import mark as m`, `import pytest as pt`, `m = pytest.mark`,
+`getattr(pytest.mark, "ambient")`) and the dynamic `add_marker("ambient")`, so the import spelling
+does not hide the marker. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
 it asks `LiveRun` to give a spawned child the test process's own `$HOME` instead of a fresh one.
 
 `tests/component/docs/test_hermetic_environment.py` proves all of it from the outside with

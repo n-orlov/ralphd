@@ -486,9 +486,91 @@ def layout_problems(root: Path) -> list[str]:
 AMBIENT_MARKER = "ambient"
 
 
+def _mark_generators(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """The names a module binds to pytest itself and to pytest's marker generator
+    (`import pytest as pt`, `from pytest import mark as m`, `m = pt.mark`, and the
+    internal `MARK_GEN`), found by looping the bindings until no new name appears."""
+    modules: set[str] = set()
+    marks: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update((a.asname or a.name) for a in node.names if a.name == "pytest")
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for a in node.names:
+                if node.module == "pytest" and a.name == "mark":
+                    marks.add(a.asname or a.name)
+                elif node.module.startswith("_pytest.mark") and a.name == "MARK_GEN":
+                    marks.add(a.asname or a.name)
+                elif node.module == "_pytest" and a.name == "mark":
+                    modules.add(a.asname or a.name)
+
+    def is_mark(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in marks
+        if isinstance(expr, ast.Attribute):
+            return expr.attr in ("mark", "MARK_GEN")
+        return False
+
+    grew = True
+    while grew:
+        grew = False
+        for node in ast.walk(tree):
+            targets: list[ast.expr] = []
+            value = None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                targets, value = [node.target], node.value
+            if value is None:
+                continue
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if isinstance(value, ast.Name) and value.id in modules and target.id not in modules:
+                    modules.add(target.id)
+                    grew = True
+                if is_mark(value) and target.id not in marks:
+                    marks.add(target.id)
+                    grew = True
+    return modules, marks
+
+
+def _ambient_uses(tree: ast.AST) -> list[int]:
+    """Line numbers where a module applies the `ambient` marker by any spelling the
+    fixture's `get_closest_marker("ambient")` would see: `<mark>.ambient` where `<mark>`
+    is pytest's marker generator under any alias, `getattr(<mark>, "ambient")`, and the
+    dynamic `add_marker` / `applymarker` given the name, or a marker object built by hand."""
+    _modules, marks = _mark_generators(tree)
+
+    def is_mark(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in marks
+        return isinstance(expr, ast.Attribute) and expr.attr in ("mark", "MARK_GEN")
+
+    def names_ambient(expr: ast.AST) -> bool:
+        return isinstance(expr, ast.Constant) and expr.value == AMBIENT_MARKER
+
+    lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == AMBIENT_MARKER and is_mark(node.value):
+            lines.append(node.lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            callee = func.id if isinstance(func, ast.Name) else (
+                func.attr if isinstance(func, ast.Attribute) else "")
+            first = node.args[0] if node.args else None
+            if (callee == "getattr" and len(node.args) >= 2
+                    and is_mark(node.args[0]) and names_ambient(node.args[1])):
+                lines.append(node.lineno)
+            elif callee in ("add_marker", "applymarker", "Mark", "MarkDecorator") and first is not None \
+                    and names_ambient(first):
+                lines.append(node.lineno)
+    return sorted(set(lines))
+
+
 def ambient_marker_problems(root: Path) -> list[str]:
-    """One line per use of the `ambient` marker (`pytest.mark.ambient`, however
-    it is applied) in a test module outside tests/e2e/. The marker opts a test out of
+    """One line per use of the `ambient` marker, however pytest's marker generator is
+    imported or aliased, in a test module outside tests/e2e/. The marker opts a test out of
     the hermetic environment fixture and only an e2e test may do that."""
     problems = []
     for rel in list_test_modules(root):
@@ -498,10 +580,8 @@ def ambient_marker_problems(root: Path) -> list[str]:
             tree = ast.parse((Path(root) / rel).read_text(encoding="utf-8"), filename=rel)
         except SyntaxError:
             continue
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Attribute) and node.attr == AMBIENT_MARKER
-                    and isinstance(node.value, ast.Attribute) and node.value.attr == "mark"):
-                problems.append(
-                    f"{rel}:{node.lineno}: the `{AMBIENT_MARKER}` marker is for tests under "
-                    f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
+        for lineno in _ambient_uses(tree):
+            problems.append(
+                f"{rel}:{lineno}: the `{AMBIENT_MARKER}` marker is for tests under "
+                f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
     return problems

@@ -191,6 +191,67 @@ def test_the_ambient_marker_below_e2e_is_a_guard_failure_naming_the_module(tmp_p
     assert not any("test_planted_marked_e2e" in p for p in problems)
 
 
+AMBIENT_SPELLINGS = {
+    # the review finding's own case: a direct import of the marker generator
+    "direct_import": "from pytest import mark\n\n\n@mark.ambient\ndef test_x():\n    pass\n",
+    "aliased_import": "from pytest import mark as m\n\n\n@m.ambient\ndef test_x():\n    pass\n",
+    "aliased_module": "import pytest as pt\n\n\n@pt.mark.ambient\ndef test_x():\n    pass\n",
+    "alias_of_mark": "import pytest\n\nm = pytest.mark\npytestmark = m.ambient\n",
+    "alias_chain": "import pytest\n\na = pytest.mark\nb = a\npytestmark = [b.ambient]\n",
+    "module_alias_assigned": "import pytest\n\npt = pytest\npytestmark = pt.mark.ambient\n",
+    "getattr_spelling": "import pytest\n\npytestmark = getattr(pytest.mark, 'ambient')\n",
+    "parametrize_marks": (
+        "import pytest\nfrom pytest import mark\n\n\n@pytest.mark.parametrize('v', "
+        "[pytest.param(1, marks=mark.ambient)])\ndef test_x(v):\n    pass\n"),
+    "dynamic_add_marker": (
+        "def test_x(request):\n    request.node.add_marker('ambient')\n"),
+    "dynamic_applymarker": (
+        "def test_x(request):\n    request.applymarker('ambient')\n"),
+    "hand_built_marker": (
+        "from _pytest.mark import MarkDecorator, Mark\n\n"
+        "pytestmark = MarkDecorator(Mark('ambient', (), {}, _ispytest=True))\n"),
+    "internal_generator": (
+        "from _pytest.mark import MARK_GEN as g\n\npytestmark = g.ambient\n"),
+}
+
+
+@pytest.mark.parametrize("spelling", sorted(AMBIENT_SPELLINGS))
+@pytest.mark.parametrize("rel", [
+    "tests/component/engine/test_planted_spelling.py", "tests/unit/test_planted_spelling_unit.py"])
+def test_the_ambient_marker_guard_sees_every_spelling_below_e2e_and_names_the_module(
+        tmp_path, spelling, rel):
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(AMBIENT_SPELLINGS[spelling], encoding="utf-8")
+    problems = tier_layers.ambient_marker_problems(tmp_path)
+    assert len(problems) >= 1, spelling
+    assert all(p.startswith(rel + ":") for p in problems), problems
+
+
+@pytest.mark.parametrize("spelling", sorted(AMBIENT_SPELLINGS))
+def test_the_ambient_marker_stays_permitted_at_e2e_whatever_the_spelling(tmp_path, spelling):
+    path = tmp_path / "tests/e2e/test_planted_spelling_e2e.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(AMBIENT_SPELLINGS[spelling], encoding="utf-8")
+    assert tier_layers.ambient_marker_problems(tmp_path) == []
+
+
+@pytest.mark.parametrize("source", [
+    # a different marker, an unrelated object with an `ambient` attribute, a local
+    # `mark` that is not pytest's, and a comment or string that only mentions the name
+    "import pytest\n\npytestmark = pytest.mark.slow\n",
+    "class C:\n    ambient = 1\n\n\ndef test_x():\n    assert C.ambient == 1\n",
+    "mark = object()\n\n\ndef test_x():\n    assert not hasattr(mark, 'x')\n",
+    "# pytest.mark.ambient is for e2e only\nDOC = 'from pytest import mark; mark.ambient'\n",
+    "def test_x(request):\n    request.node.add_marker('slow')\n",
+])
+def test_the_ambient_marker_guard_leaves_unrelated_code_alone(tmp_path, source):
+    path = tmp_path / "tests/component/engine/test_planted_innocent.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(source, encoding="utf-8")
+    assert tier_layers.ambient_marker_problems(tmp_path) == []
+
+
 def test_no_test_module_below_e2e_carries_the_ambient_marker():
     assert tier_layers.ambient_marker_problems(REPO) == []
 
