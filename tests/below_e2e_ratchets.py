@@ -22,8 +22,14 @@ not code), with `import` aliases resolved:
   - form B: a module-level name in the same module, bound once to a form A literal, and never
     rebound in that module (no second binding in any scope, no `global` or `nonlocal`, no
     `from x import *`);
-  - form C: a plain name whose only binding in its own scope is one assignment to a form A
-    literal or a form B name.
+  - form C: a plain name whose only binding in its own scope (a function, a lambda, a
+    comprehension or the module) is one assignment to a form A literal or a form B name.
+
+  A name is looked up in the scope Python evaluates it in: a function's defaults, decorators
+  and annotations, a lambda's defaults, a class's decorators, bases and keywords, and a
+  comprehension's first iterable belong to the enclosing scope, not to the node's own. A class
+  body is never a form C scope, and no name read in a class body is provable, since the
+  metaclass supplies that namespace. A type parameter counts as a binding on both sides.
 
   A nonzero form A, B or C delay is flagged as a non-zero literal. Every other delay is flagged
   as one the scan cannot prove zero: a subscript, a call, an attribute read, `*` or `**`
@@ -117,6 +123,26 @@ def _literal(node: ast.AST) -> str | None:
     return None
 
 
+def _evaluated_outside(node: ast.AST) -> list[ast.AST]:
+    """The parts of a scope node that Python evaluates in the ENCLOSING scope, where the node
+    stands: a function's decorators, defaults and annotations, a lambda's defaults, a class's
+    decorators, bases and keywords, and a comprehension's first iterable. A name in one of
+    them is looked up there, never in the node's own scope."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        args = node.args
+        parts = [*args.defaults, *(d for d in args.kw_defaults if d is not None)]
+        if isinstance(node, ast.Lambda):
+            return parts
+        params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+        parts += [p.annotation for p in params if p is not None and p.annotation is not None]
+        return [*node.decorator_list, *parts, *([node.returns] if node.returns else [])]
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords]
+    if isinstance(node, _COMPREHENSIONS):
+        return [node.generators[0].iter]
+    return []
+
+
 class _Bindings:
     """Every way a name gets bound in the module, per scope, found without evaluating anything:
     `scope node -> name -> [value of the one simple assignment, or None for any other binding]`,
@@ -130,6 +156,7 @@ class _Bindings:
         self.star_import = False
         self.parents: dict[int, ast.AST] = {}
         self._simple: dict[int, ast.AST] = {}
+        self._outside: set[int] = set()
         for node in ast.walk(tree):
             for child in ast.iter_child_nodes(node):
                 self.parents[id(child)] = node
@@ -146,7 +173,17 @@ class _Bindings:
 
     def _visit(self, node: ast.AST, scope: ast.AST) -> None:
         self.scope_of[id(node)] = scope
-        inner = node if isinstance(node, _SCOPES) and node is not scope else scope
+        inner = scope
+        if isinstance(node, _SCOPES) and node is not scope:
+            inner = node
+            # what Python evaluates where the scope node stands belongs to the enclosing scope
+            for part in _evaluated_outside(node):
+                self._outside.add(id(part))
+                self._visit(part, scope)
+            for param in getattr(node, "type_params", None) or ():
+                # a type parameter: bound on both sides, so no name it shadows is provable
+                self._bind(scope, param.name)
+                self._bind(inner, param.name)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             self._bind(scope, node.name)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -174,7 +211,8 @@ class _Bindings:
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             self.declared.update(node.names)
         for child in ast.iter_child_nodes(node):
-            self._visit(child, inner)
+            if id(child) not in self._outside:
+                self._visit(child, inner)
 
     def _walrus(self, node: ast.AST) -> bool:
         return isinstance(self.parents.get(id(node)), ast.NamedExpr)
@@ -208,11 +246,16 @@ class _Bindings:
             return literal
         if not isinstance(node, ast.Name) or node.id in self.declared:
             return _UNPROVABLE
-        owner = self._owner(node.id, self.scope_of.get(id(node), tree))
-        if owner is None:
+        start = self.scope_of.get(id(node), tree)
+        owner = self._owner(node.id, start)
+        if owner is None or isinstance(owner, ast.ClassDef) or isinstance(start, ast.ClassDef):
+            # unbound, or bound in or read from a class body, whose namespace (looked up first
+            # for every name read there) the metaclass supplies
             return _UNPROVABLE
         if owner is tree:
-            return self._form_b(node.id, tree)
+            form_b = self._form_b(node.id, tree)
+            if form_b != _UNPROVABLE or self.star_import:
+                return form_b
         held = self.table[id(owner)][node.id]
         if len(held) != 1 or held[0] is None:
             return _UNPROVABLE

@@ -291,8 +291,14 @@ resolved:
   * form B: a module-level name in the same module, bound once to a form A literal and never
     rebound in that module (no second binding in any scope, no `global` or `nonlocal`, no
     `from x import *`);
-  * form C: a plain name whose only binding in its own scope is one assignment to a form A
-    literal or a form B name.
+  * form C: a plain name whose only binding in its own scope (a function, a lambda, a
+    comprehension or the module) is one assignment to a form A literal or a form B name.
+
+  A name is looked up in the scope Python evaluates it in: a function's defaults, decorators
+  and annotations, a lambda's defaults, a class's decorators, bases and keywords, and a
+  comprehension's first iterable belong to the enclosing scope, not to the node's own. A class
+  body is never a form C scope, and no name read in a class body is provable, since the
+  metaclass supplies that namespace. A type parameter counts as a binding on both sides.
 
   A nonzero delay in form A, B or C is flagged as a non-zero literal. An unprovable delay is
   flagged as one the scan cannot prove zero: a subscript, a call, an attribute read, `*` or `**`

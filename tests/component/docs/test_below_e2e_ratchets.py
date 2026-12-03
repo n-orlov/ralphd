@@ -16,6 +16,7 @@ import ast
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -318,7 +319,16 @@ def test_forms_b_and_c_pass_when_the_name_is_zero(how, source, delay):
     ("D = 0\nD = 0\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
     ("D = 0\nD += 1\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
     ("D = 0\nasync def f():\n    global D\n    D = 1\n    await asyncio.sleep(D)\n", "cannot prove"),
-    ("D = 0\nasync def g(D):\n    pass\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
+    # D is not form B (g binds it too), so a form C chain through it is not provable either
+    ("D = 0\nasync def g(D):\n    pass\nasync def f():\n    d = D\n    await asyncio.sleep(d)\n",
+     "cannot prove"),
+    # a class body's namespace comes from the metaclass, so no read there is provable
+    ("class C:\n    d = 0\n    x = asyncio.sleep(d)\n", "cannot prove"),
+    ("ZERO = 0\nclass C:\n    x = asyncio.sleep(ZERO)\n", "cannot prove"),
+    ("async def f():\n    d = 0\n    class C:\n        x = asyncio.sleep(delay=d)\n", "cannot prove"),
+    # a type parameter shadows the module name it repeats
+    *([("ZERO = 0\nasync def f[ZERO]():\n    await asyncio.sleep(ZERO)\n", "cannot prove")]
+      if sys.version_info >= (3, 12) else []),
     ("D = 0\nimport D\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
     ("D = 0\nfrom os import *\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
     ("D = 0\nfor D in (1,):\n    pass\nasync def f():\n    await asyncio.sleep(D)\n", "cannot prove"),
@@ -344,6 +354,70 @@ def test_forms_b_and_c_pass_when_the_name_is_zero(how, source, delay):
 def test_a_name_is_legal_only_as_form_b_or_c(source, what):
     labels = [w for _, w in ratchets.fake_clock_offences("import asyncio\n" + source)]
     assert labels and all(what in w for w in labels), labels
+
+
+# --- a name is looked up in the scope Python evaluates it in -----------------
+
+@pytest.mark.parametrize("delay", ["d", "delay=d"])
+@pytest.mark.parametrize("how, source", [
+    ("module name bound once to a form B name, read in a function",
+     "ZERO = 0\nd = ZERO\nasync def f():\n    await asyncio.sleep({})\n"),
+    ("module name bound once to a form B name, read at module level",
+     "ZERO = 0\nd = ZERO\nasyncio.sleep({})\n"),
+    ("module name bound once to a literal, another scope binding it locally",
+     "d = 0\ndef g(d):\n    pass\nasync def f():\n    await asyncio.sleep({})\n"),
+    ("a closure over a form C name", "def outer():\n    d = 0\n    async def f():\n"
+     "        await asyncio.sleep({})\n    return f\n"),
+])
+def test_form_c_holds_in_the_module_scope_and_in_an_enclosing_function(tmp_path, how, source, delay):
+    source = "import asyncio\n" + source.format(delay)
+    assert ratchets.fake_clock_offences(source) == [], how
+    _tree(tmp_path, {"tests/component/engine/test_form_c.py": source}, [], "fake-clock")
+    assert _problems(tmp_path, "fake-clock") == [], how
+
+
+# Each part of a scope node that Python evaluates where the node stands: a default, a
+# decorator, an annotation, a class base or keyword, a comprehension's first iterable. `{}`
+# is the sleep call. In the outer function `delay` is the parameter of `outer(delay)`, and
+# inside the scope node it is bound to 0, so a scan that looked the name up in the node's own
+# scope would call `outer(0.5)` zero.
+_OUTSIDE = [
+    ("default", "    def inner(x={}):\n        delay = 0\n"),
+    ("keyword-only default", "    def inner(*, x={}):\n        delay = 0\n"),
+    ("async function default", "    async def inner(x={}):\n        delay = 0\n"),
+    ("lambda default", "    return lambda x={}, delay=0: delay\n"),
+    ("decorator", "    @{}\n    def inner():\n        delay = 0\n"),
+    ("parameter annotation", "    def inner(x: {}):\n        delay = 0\n"),
+    ("return annotation", "    def inner() -> {}:\n        delay = 0\n"),
+    ("class decorator", "    @{}\n    class C:\n        delay = 0\n"),
+    ("class base", "    class C({}):\n        delay = 0\n"),
+    ("class keyword", "    class C(metaclass={}):\n        delay = 0\n"),
+    ("comprehension first iterable", "    return [delay for delay in {}]\n"),
+    ("generator first iterable", "    return (delay for delay in {})\n"),
+]
+
+
+@pytest.mark.parametrize("how, body", _OUTSIDE)
+@pytest.mark.parametrize("call", ["asyncio.sleep(delay)", "asyncio.sleep(delay=delay)"])
+def test_a_name_in_a_default_decorator_annotation_base_or_first_iterable_is_read_outside(
+        tmp_path, how, body, call):
+    source = "import asyncio\n\n\ndef outer(delay):\n" + body.format(call)
+    _tree(tmp_path, {"tests/component/engine/test_outside.py": source}, [], "fake-clock")
+    problems = _problems(tmp_path, "fake-clock")
+    assert len(problems) == 1, (how, problems)
+    assert "asyncio.sleep with a delay the scan cannot prove zero" in problems[0], how
+    # and with `delay` provably zero in the outer function the same spelling passes, so it is
+    # the enclosing scope the name was looked up in
+    zero = "import asyncio\n\n\ndef outer():\n    delay = 0\n" + body.format(call).replace(
+        "delay = 0", "delay = 1").replace("delay=0", "delay=1")
+    assert ratchets.fake_clock_offences(zero) == [], how
+
+
+def test_a_walrus_in_a_default_binds_in_the_enclosing_scope():
+    source = ("import asyncio\n\n\nasync def outer():\n    delay = 0\n"
+              "    def inner(x=(delay := 0.5)):\n        pass\n    await asyncio.sleep(delay)\n")
+    assert [w for _, w in ratchets.fake_clock_offences(source)] == [
+        "asyncio.sleep with a delay the scan cannot prove zero"]
 
 
 # --- an unprovable delay is flagged (steer 004) -----------------------------
