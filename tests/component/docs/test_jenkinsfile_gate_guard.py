@@ -992,8 +992,8 @@ def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source
      '    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
      '    python3 -m venv .venv\n    .venv/bin/python -m pip install -e ".[dev]"\n    export PATH'),
     ("lint-lane-installs-from-an-index", TIER_SCRIPT,
-     '    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project\n',
-     '    .venv/bin/python -m pip install "ruff>=0.4"\n'),
+     '    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh\n',
+     '    .venv/bin/python -m pip install "ruff>=0.4" -e .\n'),
     ("browser-lane-installs-from-an-index", TIER_SCRIPT,
      '    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh\n    # Chrome',
      '    pip install -e ".[dev]"\n    # Chrome'),
@@ -1690,9 +1690,10 @@ def test_collapsed_tier_arguments_are_reported_as_they_were_passed(tmp_path):
 # clean tree must pass.
 
 LAYOUT_SCRIPT = REPO / "ci" / "check_layout.py"
-LAYOUT_OK = {"tests/unit/test_fine.py": "import pytest\n\n\n@pytest.mark.unit\ndef test_a():\n    pass\n",
-             "tests/component/engine/test_fine.py": "def test_b():\n    pass\n",
-             "tests/e2e/test_fine.py": "import pytest\n\npytestmark = pytest.mark.e2e\n"}
+# Distinct basenames: the lint lane's collect-only session imports them in one rootdir.
+LAYOUT_OK = {"tests/unit/test_fine_unit.py": "import pytest\n\n\n@pytest.mark.unit\ndef test_a():\n    pass\n",
+             "tests/component/engine/test_fine_component.py": "def test_b():\n    pass\n",
+             "tests/e2e/test_fine_e2e.py": "import pytest\n\npytestmark = pytest.mark.e2e\n"}
 LAYOUT_BAD = {
     # The review finding's own cases.
     "flat-test-module": {"tests/test_flat.py": "def test_a():\n    pass\n"},
@@ -1718,6 +1719,40 @@ LAYOUT_BAD = {
     "contradictory-marker-built-from-the-mark-class": {
         "tests/unit/test_x.py": ("from _pytest.mark.structures import Mark, MarkDecorator\n\n"
                                  "pytestmark = MarkDecorator(Mark('e2e', (), {}))\n")},
+    # The third finding's case: a conftest applies the marker at collection through a bound
+    # method alias. The source analysis does not follow it; the collect-only session (lint's
+    # `ci/check_layout.py --collect`) reads the marker off the collected item. The test module
+    # is named first because the lane names the item that carries the marker.
+    "contradictory-marker-through-a-bound-add-marker-alias": {
+        "tests/unit/verification/test_aliased_runtime_marker.py": "def test_marked_during_collection():\n    pass\n",
+        "tests/unit/verification/conftest.py": (
+            "def pytest_collection_modifyitems(items):\n    for item in items:\n"
+            "        add_marker = item.add_marker\n        add_marker('e2e')\n")},
+    # Cases of the same rule (a marker applied at collection, however it is reached) that the
+    # finding did not list.
+    "contradictory-marker-through-operator-methodcaller": {
+        "tests/e2e/test_y.py": "def test_y():\n    pass\n",
+        "tests/e2e/conftest.py": (
+            "import operator\n\n\ndef pytest_itemcollected(item):\n"
+            "    operator.methodcaller('add_marker', 'component')(item)\n")},
+    "contradictory-marker-named-through-a-dict-lookup": {
+        "tests/component/hub/test_y.py": "def test_y():\n    pass\n",
+        "tests/component/hub/conftest.py": (
+            "NAMES = {'far': 'e2e'}\n\n\ndef pytest_collection_modifyitems(items):\n"
+            "    for item in items:\n        item.add_marker(NAMES['far'])\n")},
+    "contradictory-marker-from-a-conftest-outside-the-layers": {
+        "tests/component/hub/test_y.py": "def test_y():\n    pass\n",
+        "tests/conftest.py": (
+            "def pytest_collection_modifyitems(items):\n    for item in items:\n"
+            "        if '/component/' in item.nodeid:\n            item.add_marker('unit')\n")},
+}
+# The cases only the collect-only session sees: the lane must name the item (`<module>::...`) and
+# say it carries the marker at collection, not merely fail.
+LAYOUT_BAD_AT_COLLECTION = {
+    "contradictory-marker-through-a-bound-add-marker-alias",
+    "contradictory-marker-through-operator-methodcaller",
+    "contradictory-marker-named-through-a-dict-lookup",
+    "contradictory-marker-from-a-conftest-outside-the-layers",
 }
 FAKE_RUFF = "#!/usr/bin/env bash\necho \"ruff stub: ${FAKE_RUFF_STATUS:-0}\"\nexit \"${FAKE_RUFF_STATUS:-0}\"\n"
 FAKE_VENV = "#!/usr/bin/env bash\nexit 0\n"
@@ -1732,6 +1767,7 @@ def run_lint_tier(tier_script: Path, root: Path, tree: Mapping[str, str], ruff_s
     for rel, text in {"ci/jenkins-tier.sh": tier_script.read_text(),
                       "ci/check_layout.py": layout_script.read_text(),
                       "tests/tier_layers.py": (REPO / "tests" / "tier_layers.py").read_text(),
+                      "tests/tier_dump.py": (REPO / "tests" / "tier_dump.py").read_text(),
                       "ci/jenkins-venv.sh": FAKE_VENV,
                       "scripts/run_bounded.sh": FAKE_BOUNDED.replace(
                           'printf \'bounded %s\\n\' "$1" >> "$FAKE_CALL_LOG"\n', ""),
@@ -1751,17 +1787,30 @@ def run_lint_tier(tier_script: Path, root: Path, tree: Mapping[str, str], ruff_s
     return done.returncode, done.stdout + done.stderr + (report.read_text() if report.exists() else "")
 
 
-def check_lint_runs_the_layout_guard(tier_script: Path, root: Path, layout_script: Path = LAYOUT_SCRIPT) -> list[str]:
+def check_lint_runs_the_layout_guard(tier_script: Path, root: Path, layout_script: Path = LAYOUT_SCRIPT,
+                                     first_problem: bool = False) -> list[str]:
+    """What is wrong with the lint lane `tier_script` runs: empty when it passes a clean tree and
+    fails every LAYOUT_BAD tree (and ruff failing). With `first_problem` it returns at the first
+    problem found (a planted lane needs only one), trying the collect-only cases first."""
     problems = []
     status, out = run_lint_tier(tier_script, root / "clean", LAYOUT_OK, layout_script=layout_script)
     if status != 0:
         problems.append(f"lint fails ({status}) on a tree whose tests are all placed correctly: {out[-400:]}")
-    for name, tree in LAYOUT_BAD.items():
+    order = sorted(LAYOUT_BAD, key=lambda n: n not in LAYOUT_BAD_AT_COLLECTION)
+    for name, tree in ((n, LAYOUT_BAD[n]) for n in order):
+        if first_problem and problems:
+            return problems
         status, out = run_lint_tier(tier_script, root / name, {**LAYOUT_OK, **tree}, layout_script=layout_script)
         if status == 0:
             problems.append(f"lint passes (ruff passing) on a tree with a layout problem: {name}")
         elif next(iter(tree)) not in out:
             problems.append(f"lint fails on {name} but does not name {next(iter(tree))}: {out[-400:]}")
+        elif name in LAYOUT_BAD_AT_COLLECTION and not any(
+                line.strip().startswith(f"{next(iter(tree))}::") and "marker at collection" in line
+                for line in out.splitlines()):
+            problems.append(f"lint fails on {name} but not because the item carries the marker: {out[-400:]}")
+    if first_problem and problems:
+        return problems
     status, out = run_lint_tier(tier_script, root / "ruff-fails", LAYOUT_OK, ruff_status=1, layout_script=layout_script)
     if status == 0:
         problems.append("lint passes although ruff failed")
@@ -1777,19 +1826,27 @@ def test_the_lint_lane_runs_the_layout_guard_and_fails_on_a_layout_problem_when_
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("layout-guard-removed", '    scripts/run_bounded.sh 120 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1\n', ""),
+    ("layout-guard-removed", '    scripts/run_bounded.sh 60 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1\n', ""),
     ("layout-guard-failure-swallowed", "ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1", "ci/check_layout.py 2>&1 | tee -a ruff-report.txt || true"),
     ("layout-guard-replaced-by-an-echo", ".venv/bin/python ci/check_layout.py", "echo ci/check_layout.py"),
     ("layout-guard-points-at-nothing", "ci/check_layout.py 2>&1", "ci/no_such_layout.py 2>&1 || true; true 2>&1"),
+    ("collected-layout-guard-removed", '    scripts/run_bounded.sh 180 "layout guard, collected markers" -- .venv/bin/python ci/check_layout.py --collect 2>&1 | tee -a ruff-report.txt || status=1\n', ""),
+    ("collected-layout-guard-failure-swallowed", "ci/check_layout.py --collect 2>&1 | tee -a ruff-report.txt || status=1", "ci/check_layout.py --collect 2>&1 | tee -a ruff-report.txt || true"),
     ("exit-status-dropped", '    exit "$status"\n', "    exit 0\n"),
     ("exit-before-the-layout-guard", '    status=0\n', '    status=0\n    exit 0\n'),
     ("lint-arm-shadowed-by-an-empty-arm", "  lint)\n", "  lint|lint-layout)\n    ;;\n\n  lint)\n"),
 ])
 def test_a_planted_lint_lane_that_stops_invoking_the_layout_guard_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, TIER_SCRIPT, old, new, name=name)
-    assert check_lint_runs_the_layout_guard(planted, tmp_path / "run"), name
+    assert check_lint_runs_the_layout_guard(planted, tmp_path / "run", first_problem=True), name
 
 
-def test_a_layout_script_that_always_passes_fails_the_lint_check(tmp_path):
-    planted = _plant(tmp_path, LAYOUT_SCRIPT, "problems = layout_problems(root)", "problems = []", name="blind")
-    assert check_lint_runs_the_layout_guard(TIER_SCRIPT, tmp_path / "run", planted)
+@pytest.mark.parametrize("name,old,new", [
+    ("blind", "problems = collected_layer_contradictions(root) if collect else layout_problems(root)",
+     "problems = []"),
+    ("blind-to-collected-markers", "problems = collected_layer_contradictions(root) if collect",
+     "problems = [] if collect"),
+])
+def test_a_layout_script_that_always_passes_fails_the_lint_check(tmp_path, name, old, new):
+    planted = _plant(tmp_path, LAYOUT_SCRIPT, old, new, name=name)
+    assert check_lint_runs_the_layout_guard(TIER_SCRIPT, tmp_path / "run", planted, first_problem=True)

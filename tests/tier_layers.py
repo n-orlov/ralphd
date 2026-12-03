@@ -468,7 +468,17 @@ def _layer_marker_uses(source: str, markers: Iterable[str] = LAYER_MARKERS) -> d
 def layout_problems(root: Path) -> list[str]:
     """Every way the tree at `root` breaks the layout rule: a test module found by the scan
     of the checkout outside tests/unit/, tests/component/<area>/ and tests/e2e/, a component
-    module outside the nine areas, and a layer marker that contradicts the directory."""
+    module outside the nine areas, and a layer marker that contradicts the directory.
+
+    The layer-marker question has two layers, like the ambient guard's, and the second is the
+    authority. This one, the source analysis (`_layer_marker_uses`), names the line in a test
+    module or a conftest.py, standard library only. Then a real `--collect-only` child session
+    of the layer directories (`ci/check_layout.py --collect`, run by the lint lane too) asks
+    pytest itself which collected items carry a layer marker other than
+    their directory's (`collected_layer_contradictions`): it does not read spellings at all, so
+    a marker applied at collection through an alias, a bound method, a computed name or another
+    module is named even when the source analysis saw nothing. A collection that fails is a
+    problem too, since its items cannot be judged (the guard fails closed)."""
     root = Path(root)
     problems: list[str] = []
     for module in list_test_modules(root):
@@ -489,6 +499,56 @@ def layout_problems(root: Path) -> list[str]:
         for used, lineno in sorted(uses.items()):
             problems.append(f"{rel}:{lineno}: applies the {used} marker but lives under the {layer} layer")
     return problems
+
+
+def collected_layer_contradictions(root: Path) -> list[str]:
+    """One line per collected item, in a real `--collect-only` child session of the layer
+    directories under `root`, that carries a layer marker other than its directory's by the
+    end of collection -- read from pytest's own `iter_markers()` (tests/tier_dump.py), the same
+    markers `-m` selects on. A collection that exits with errors is one problem naming them."""
+    root = Path(root)
+    modules = [rel for rel in list_test_modules(root) if layer_of(rel) is not None]
+    if not modules:
+        return []
+    returncode, dump, output = _collect_dump(root, modules, "RALPHD_LAYER_DUMP")
+    problems = []
+    if returncode not in (0, 5) or dump is None:
+        problems.append(
+            f"tests/: the layout guard's collect-only session failed ({returncode}), so the "
+            f"markers of its items cannot be judged:\n{output}")
+    for nodeid, layers in sorted((dump or {}).items()):
+        layer = layer_of(nodeid)
+        for used in layers:
+            if layer is not None and used != layer:
+                problems.append(f"{nodeid}: carries the {used} marker at collection but lives "
+                                f"under the {layer} layer")
+    return problems
+
+
+def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[int, object, str]:
+    """Run a `--collect-only` child session in `root` over `modules` with the tests/tier_dump.py
+    plugin writing the dump `variable` names; its exit status, the parsed dump (None when it
+    wrote none) and the tail of its output."""
+    fd, dump_name = tempfile.mkstemp(prefix="marker-dump-", suffix=".json")
+    os.close(fd)
+    out = Path(dump_name)
+    out.unlink()
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("RALPHD_NOTIFIER_URL", "RALPHD_TIER_DUMP", "RALPHD_AMBIENT_DUMP",
+                        "RALPHD_LAYER_DUMP")}
+    env[variable] = str(out)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(TESTS_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
+             "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist",
+             f"--rootdir={root}", *sorted(modules)],
+            cwd=str(root), capture_output=True, text=True, env=env, timeout=600)
+        dump = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        return proc.returncode, dump, f"{proc.stdout[-3000:]}\n{proc.stderr[-2000:]}"
+    finally:
+        out.unlink(missing_ok=True)
 
 
 # --- the ambient marker's guard --------------------------------------------
@@ -859,28 +919,10 @@ def collected_ambient_carriers(root: Path, modules: Iterable[str]) -> list[str]:
     modules = sorted(modules)
     if not modules:
         return []
-    fd, dump_name = tempfile.mkstemp(prefix="ambient-dump-", suffix=".json")
-    os.close(fd)
-    out = Path(dump_name)
-    out.unlink()
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("RALPHD_NOTIFIER_URL", "RALPHD_TIER_DUMP")}
-    env["RALPHD_AMBIENT_DUMP"] = str(out)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(TESTS_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
-             "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist",
-             f"--rootdir={root}", *modules],
-            cwd=str(root), capture_output=True, text=True, env=env, timeout=600)
-        if not out.exists():
-            raise AssertionError(
-                f"collect-only in {root} wrote no ambient dump ({proc.returncode}):\n"
-                f"{proc.stdout[-3000:]}\n{proc.stderr[-2000:]}")
-        return list(json.loads(out.read_text(encoding="utf-8")))
-    finally:
-        out.unlink(missing_ok=True)
+    returncode, dump, output = _collect_dump(root, modules, "RALPHD_AMBIENT_DUMP")
+    if dump is None:
+        raise AssertionError(f"collect-only in {root} wrote no ambient dump ({returncode}):\n{output}")
+    return list(dump)
 
 
 def ambient_marker_runtime_problem(nodeid: str, has_marker: bool) -> str | None:

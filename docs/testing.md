@@ -179,8 +179,17 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   same analysis the ambient marker's guard uses: `pytest.mark.e2e`, `from pytest import mark`
   then `mark.e2e`, an aliased module, `MARK_GEN.e2e`, `getattr(pytest.mark, "e2e")` and a name
   bound to any of them are the same marker. Reading a marker (`get_closest_marker`) is not
-  applying it. The lint lane runs this check (`ci/check_layout.py`), so a contradiction fails
-  lint even when Ruff passes;
+  applying it. This source check names the line;
+* an item that carries, at the end of collection, a layer marker other than its directory's,
+  however it got there. A real `pytest --collect-only` session of the layer directories
+  (`tests.tier_layers.collected_layer_contradictions`, with the `tests/tier_dump.py` plugin)
+  reads each item's markers with pytest's own `iter_markers()`, the markers `-m` selects on, so
+  no spelling is involved: a conftest hook that applies the marker through a bound
+  `add_marker` alias, `operator.methodcaller`, a name looked up in a dict, or a conftest
+  outside the layer directories is named by node id. A collect-only session that fails is a
+  problem too, because its items cannot be judged.
+
+The lint lane runs both checks, so a contradiction fails lint even when Ruff passes;
 
 The guard's own scan of the whole checkout (`tests.tier_layers.list_test_modules`) defines the
 module set and nothing first-party is exempt: a flat module, a module under a directory such as
@@ -215,13 +224,17 @@ directory, virtualenvs, other checkouts and root-level outputs skipped by identi
 git repositories where a tracked environment fixture never exempts a test module.
 
 The lint lane runs the guard too, so a misplaced test module or a contradictory layer marker fails the
-gate's lint even when ruff passes: `ci/jenkins-tier.sh lint` runs `ruff check` and then
-`ci/check_layout.py` (standard library only, no project install), runs both even when one fails, and
-fails if either does. Its output is appended to the lane's `ruff-report.txt`, which the CI summary shows.
+gate's lint even when ruff passes: `ci/jenkins-tier.sh lint` builds the lane's venv offline from the
+wheelhouse (the project and its test dependencies, as a shard's), then runs `ruff check`,
+`ci/check_layout.py` (the source check, standard library only) and `ci/check_layout.py --collect` (the
+collect-only check). It runs all three even when one fails, and fails if any does. Their output is
+appended to the lane's `ruff-report.txt`, which the CI summary shows.
 `tests/component/docs/test_jenkinsfile_gate_guard.py` runs the real lint tier over planted trees with a
-passing ruff and rejects a flat module, a module under an unknown area or an unlisted directory, and a
-decorator, `pytestmark` or parametrize `marks=` that contradicts the directory, and it fails when the
-lint tier stops invoking the guard.
+passing ruff and rejects a flat module, a module under an unknown area or an unlisted directory, a
+decorator, `pytestmark` or parametrize `marks=` that contradicts the directory, and a conftest that
+applies a contradictory marker at collection (through a bound `add_marker` alias,
+`operator.methodcaller`, a dict lookup, or from `tests/conftest.py`). It fails when the lint tier stops
+invoking either check or swallows its failure.
 
 ### The unit boundary
 

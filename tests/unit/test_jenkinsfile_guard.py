@@ -62,9 +62,10 @@ LANES = {"Lint": ("lint", 15), "Browser gate": ("browser-gate", 30),
 # tier -> the commands its case arm must run, verbatim
 TIER_COMMANDS = {
     "lint": [
-        'scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project',
-        'scripts/run_bounded.sh 180 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821',
-        'scripts/run_bounded.sh 120 "layout guard" -- .venv/bin/python ci/check_layout.py',
+        'scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh',
+        'scripts/run_bounded.sh 60 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821',
+        'scripts/run_bounded.sh 60 "layout guard" -- .venv/bin/python ci/check_layout.py',
+        'scripts/run_bounded.sh 180 "layout guard, collected markers" -- .venv/bin/python ci/check_layout.py --collect',
     ],
     "shard": [
         'scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh',
@@ -104,7 +105,7 @@ TIER_COMMANDS = {
 }
 # The inner bounds each tier has always had (a shard's and the browser gate's are the new
 # lanes' own); a tier may never raise them.
-TIER_BOUNDS = {"lint": [300, 180, 120], "shard": [300, 1200], "browser-gate": [300, 600, 600],
+TIER_BOUNDS = {"lint": [300, 60, 60, 180], "shard": [300, 1200], "browser-gate": [300, 600, 600],
                "e2e-full": [600, 6000], "browser-full": [600, 2400]}
 # The stage timeout of a shard, in minutes (the Jenkinsfile's SHARD_MINUTES).
 SHARD_MINUTES = 30

@@ -29,14 +29,19 @@ report_cpu() {
 
 case "$tier" in
   lint)
-    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project
+    # The full venv (offline, like a shard's): the layout guard's collect-only session imports
+    # the test tree's conftests, so it needs pytest and the project, not only ruff.
+    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh
     # The CI summary shows ruff's own output (ci/jenkins-report.sh).
     # Both checks always run, so one failing never hides the other; the lane fails if either does.
     status=0
-    scripts/run_bounded.sh 180 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821 2>&1 | tee ruff-report.txt || status=1
-    # The layout guard (tests.tier_layers.layout_problems, standard library only): a misplaced
-    # test module or a layer marker that contradicts its directory fails lint even when ruff passes.
-    scripts/run_bounded.sh 120 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1
+    scripts/run_bounded.sh 60 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821 2>&1 | tee ruff-report.txt || status=1
+    # The layout guard (tests.tier_layers.layout_problems): a misplaced test module or a layer
+    # marker that contradicts its directory fails lint even when ruff passes. The first run reads
+    # the source (standard library only). The second asks a real collect-only session which items
+    # carry a layer marker other than their directory's, whatever spelling applied it.
+    scripts/run_bounded.sh 60 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1
+    scripts/run_bounded.sh 180 "layout guard, collected markers" -- .venv/bin/python ci/check_layout.py --collect 2>&1 | tee -a ruff-report.txt || status=1
     exit "$status"
     ;;
 
