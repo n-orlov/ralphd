@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import RALPHCTL, call_ralphctl_in_process
+from tests.conftest import RALPHCTL, call_ralphctl_in_process, wait_hold_entered
 
 
 class UiServer:
@@ -628,6 +628,10 @@ def test_steering_post_proxies_and_creates_steering_file(tmp_path, live, ui):
                stub_env={"STUB_TASKS": "1", "STUB_HOLD_FILE": str(hold_file),
                         "STUB_HOLD_PHASE": "worker", "STUB_HOLD_TIMEOUT_S": "30"})
     run.wait_api()
+    # The API answers from planning onward, so a POST right after wait_api() can land before the
+    # worker iteration exists (component-14 of build 5 of t1-test-pyramid-2: the run then ended
+    # `succeeded`). Post only once the held worker child has provably entered its hold.
+    assert wait_hold_entered(hold_file) == "worker"
 
     server = ui(run.registry)
     code, resp = server.post(f"/api/runs/{run.run_id}/steer",
