@@ -20,7 +20,8 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from .docker import (
@@ -37,7 +38,7 @@ from .docker import (
 from .images import ROLE_IMAGE, VARIANTS, ImageSet
 from .placement import ROLES, WORKERS, Placement
 from .records import Records
-from .scenario import DEFAULT_DEADLINE, Scenario, last_json
+from .scenario import DEFAULT_DEADLINE, Run, Scenario, last_json
 
 CPUSET_ENV = "RALPHD_L2_CPUSET"
 CONCURRENCY_ENV = "RALPHD_L2_CONCURRENCY"
@@ -56,6 +57,15 @@ KINDS = ("containers", "networks", "volumes")
 
 class CleanupError(RuntimeError):
     pass
+
+
+@dataclass
+class Overlap:
+    """What ``Stack.overlapping`` hands over: the scenarios (still open), one finished run each,
+    in the order of the names, and the most submits that were in flight at the same moment."""
+    scenarios: list[Scenario]
+    runs: list[Run]
+    in_flight_peak: int
 
 
 class StackTimeout(RuntimeError):
@@ -348,6 +358,42 @@ class Stack:
                 finally:
                     with self._lock:
                         self._open -= 1
+
+    @contextlib.contextmanager
+    def overlapping(self, names: Sequence[str], *, workers: Sequence[str | None] | None = None,
+                    deadline: float = DEFAULT_DEADLINE) -> Iterator[Overlap]:
+        """One scenario per entry of ``names`` (a mockagent scenario each), all open on THIS
+        stack together, all submitted at once and waited for. They are opened first and no job is
+        submitted until every one is open, so the jobs overlap on the one controller and its
+        workers. More names than ``concurrency`` is refused (a single caller holding every slot
+        and waiting for one more would never return). The scenarios are still open when the
+        ``Overlap`` is handed over, so ``crosstalk(overlap.scenarios)`` can read them, and are
+        released on exit."""
+        if not 1 <= len(names) <= self.concurrency:
+            raise ValueError(f"{len(names)} overlapping scenarios against a bound of "
+                             f"{self.concurrency} ({CONCURRENCY_ENV})")
+        if workers is not None and len(workers) != len(names):
+            raise ValueError("one worker (or None) per scenario name")
+        with contextlib.ExitStack() as held:
+            scenarios = [held.enter_context(self.scenario(deadline=deadline, worker=w))
+                         for w in (workers or [None] * len(names))]
+            start = threading.Barrier(len(scenarios))
+            live = {"now": 0, "peak": 0}
+
+            def drive(sc: Scenario, name: str):
+                start.wait(timeout=deadline)
+                with self._lock:
+                    live["now"] += 1
+                    live["peak"] = max(live["peak"], live["now"])
+                try:
+                    return sc.submit(name)
+                finally:
+                    with self._lock:
+                        live["now"] -= 1
+
+            with ThreadPoolExecutor(len(scenarios)) as ex:
+                runs = list(ex.map(drive, scenarios, names))
+            yield Overlap(scenarios, runs, live["peak"])
 
     @contextlib.contextmanager
     def variant_worker(self, variant: str) -> Iterator[str]:

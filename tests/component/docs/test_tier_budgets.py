@@ -1359,7 +1359,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-04: +9 lint-lane layout-guard nodes, measured `-m component --collect-only` -> 8791/539.
     # Cure 01-05: +11 shim-guard nodes for the nightly-only reference (test_tier_shim_guard.py), measured
     # `-m component --collect-only` -> 8802/539.
-    "component": {"tests": 8802, "modules": 539},
+    # Cure 01-06: +9 overlapping-scenario nodes in test_l2_scenario.py, measured
+    # `-m component --collect-only` -> 8811/539.
+    "component": {"tests": 8811, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
@@ -1374,7 +1376,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_cli_logs_signal.py, moved from component/cli), measured `-m e2e --collect-only` -> 164/42.
     # Cure 01-01: +2 nodes / +1 module (tests/e2e/test_l2_arm64_worker_docker.py), measured
     # `-m e2e --collect-only` -> 166/43.
-    "e2e": {"tests": 166, "modules": 43},
+    # Cure 01-06: +3 gate nodes in test_l2_scenarios_docker.py (scenarios at once on one stack),
+    # measured `-m e2e --collect-only` -> 169/43.
+    "e2e": {"tests": 169, "modules": 43},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

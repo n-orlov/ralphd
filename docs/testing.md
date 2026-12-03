@@ -712,7 +712,16 @@ others run in the full matrix. It is set by hand, together with the e2e layer, a
 
 - `tests/e2e/test_l2_scenarios_docker.py`: a happy path ending `succeeded` and read back through
   the controller, an agent that exits nonzero ending `failed`, and an agent that hangs ending at the
-  scenario's deadline (`timeout`, the job `aborted`);
+  scenario's deadline (`timeout`, the job `aborted`), and three nodes that run scenarios at the
+  same moment on the session's one stack, through `stack.overlapping(names, workers=...)`: a
+  happy, an agent-fail and a second happy scenario submitted together (the call opens every
+  scenario first and releases the submits through a barrier, so `in_flight_peak` and
+  `stack.peak` both read the number of scenarios), each ending in the state its scenario file
+  names with `crosstalk` empty and only its own repo commits and, for a happy run, only its own
+  run id in its events; two happy scenarios on `worker-1` that each hold their own `ns` label; and
+  a scenario over `RALPHD_L2_CONCURRENCY` that waits on the same stack until a slot frees, with
+  `stack.peak` never above the bound. `overlapping` refuses more names than the bound and never
+  starts a stack of its own;
 - `tests/e2e/test_l2_install_variants_docker.py`: one worker per install variant, built from the
   tree's wheel, that signs up and finishes a stub job. `pipx` installs the wheel with pipx
   (`~/.local/pipx/venvs/ralphd`) and the engine and the mockagent launchers run from that venv.
@@ -765,7 +774,9 @@ and on one, and checks `crosstalk` and each scenario's own events and repo, and 
 scenario A's route while B's job runs and finds A faulted and B finished `succeeded`.
 `tests/component/distributed/test_l2_scenario.py` covers the same objects against the fake daemon
 and real loopback sockets: two routes of the proxy in each mode, the scenario's own id, label,
-repo and deadline, the bound, and `crosstalk` over planted foreign data.
+repo and deadline, the bound, `crosstalk` over planted foreign data, and `overlapping` (every submit
+in flight together behind a barrier, the bound and the refusal past it, every label released after a
+failed submit, and the gate-selected nodes above named in the plan's e2e-gate module).
 
 Recipes. Run one node alone (each needs the daemon, and the first run builds the images):
 
