@@ -32,6 +32,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,7 +86,19 @@ def name(root: Path, *, python: str | None = None, machine: str | None = None) -
 
 
 def is_complete(path: Path) -> bool:
-    return (Path(path) / COMPLETE).is_file()
+    """Whether ``path`` holds the `.complete` marker. A marker this user may not read is not
+    "missing": it exits with one message naming the marker and the uid (never a traceback, and
+    never the misleading "not a complete wheelhouse"), because the cure is the tree's modes."""
+    marker = Path(path) / COMPLETE
+    try:
+        return stat.S_ISREG(os.stat(marker).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except PermissionError:
+        raise SystemExit(
+            f"ci/wheelhouse.py: cannot read the wheelhouse marker {marker}: permission denied "
+            f"for uid {os.getuid()} (a wheelhouse tree must be readable by every user, "
+            "docs/ci.md 'The wheelhouse')") from None
 
 
 def _run(argv: list[str], **kw) -> None:

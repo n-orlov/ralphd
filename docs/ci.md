@@ -324,10 +324,16 @@ build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `edita
 16 hex digits of that set and the interpreter's major.minor. A version bump or any other edit
 leaves it alone, a changed requirement gives a new one. The directory is
 `<lock hash>-<architecture>` under `WHEELHOUSE_DIR`, written to a temporary directory and renamed,
-with a `.complete` marker last. It is readable by every user (its directories enterable): the lane
-installs from it as uid 1000, which on some agents is not the agent's user that built it. `locate`
-makes a complete wheelhouse that is not yet readable by everyone (a cached or unstashed one written
-before) readable before it prints its path.
+with a `.complete` marker last. Mode rule: the wheelhouse directory and its subdirectories carry the
+`0o555` bits and its files the `0o444` bits (read for everyone, directories enterable), because the
+lane installs from it as uid 1000 (`ci/jenkins-lane-entry.sh`), which on some agents is not the agent's
+user that built it, and `mkdtemp` and a restrictive umask write owner-only. `build` applies the rule
+before the rename and `locate` applies it to a complete wheelhouse that is not yet readable by everyone
+(a cached or unstashed one written before) before it prints its path. Only the wheelhouse tree changes
+mode: its sibling wheelhouses, the directory they live under and that directory's parent keep theirs.
+A lane that still cannot read the `.complete` marker (a tree delivered some other way) makes
+`ci/wheelhouse.py install` exit with one line naming the marker path and the uid it runs as, not a
+traceback.
 
 Prepare builds it (`ci/jenkins-wheelhouse.sh build`, in a container of the pinned python image,
 the one step that reaches an index; a complete directory is reused) and copies it into
@@ -358,7 +364,9 @@ cold agent of each locating its own wheelhouse after its own stash is unstashed)
 whose wheelhouse build fails (the worker must run from the delivered wheelhouse, and fail before any
 docker call when it has none or the wrong one), and build a
 wheelhouse and install from it with the index set to an address that
-cannot answer. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
+cannot answer. They also assert the mode rule after `build` and after `locate` of a cached and of an
+unstashed owner-only tree (each assertion goes red against a scratch copy without its chmod step),
+that nothing above the tree changes mode, and the one-line message for an unreadable marker. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
 script that does not install from `$WHEELHOUSE`, and a `pip install` of the wheelhouse module without
 `--no-index`, and one that stashes or unstashes a wheelhouse without the architecture in its name
 or leaves out a stage label (`ARM64_AGENT_LABEL` and `FALLBACK_AGENT_LABEL` among them), and a visit to

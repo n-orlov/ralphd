@@ -214,8 +214,10 @@ class Agent:
     for Jenkins' stash and unstash by copying (dotfiles included, as Ant patterns do) the files the script's own `stash-includes`
     pattern names between workspaces."""
 
-    def __init__(self, root: Path, name: str, machine: str, *, cached: tuple[str, ...] = ()):
+    def __init__(self, root: Path, name: str, machine: str, *, cached: tuple[str, ...] = (),
+                 script: Path = DELIVERY):
         self.machine = machine
+        self.script = script
         self.cache = root / f"{name}-cache"
         self.workspace = root / f"{name}-workspace"
         self.workspace.mkdir()
@@ -236,7 +238,7 @@ class Agent:
     def run(self, *args: str) -> subprocess.CompletedProcess:
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", WHEELHOUSE_LOCK=LOCK,
                    WHEELHOUSE_DIR=str(self.cache), WORKSPACE=str(self.workspace))
-        return subprocess.run([str(DELIVERY), *args], env=env, capture_output=True, text=True)
+        return subprocess.run([str(self.script), *args], env=env, capture_output=True, text=True)
 
     def out(self, *args: str) -> str:
         done = self.run(*args)
@@ -344,6 +346,158 @@ def test_locate_hands_out_a_wheelhouse_every_user_can_read(tmp_path, where):
     assert _others_can_read(directory)
     assert agent.out("locate") == str(directory)
     assert _others_can_read(directory) == []
+
+
+# --- the mode rule: 0o555 directories and 0o444 files in the wheelhouse tree, nothing above it ----
+
+def _mode_gaps(directory: Path) -> list[str]:
+    """What under ``directory`` lacks the delivered modes: 0o555 bits on it and its directories,
+    0o444 bits on its files."""
+    bad = []
+    for path in [directory, *directory.rglob("*")]:
+        want = 0o555 if path.is_dir() else 0o444
+        if path.stat().st_mode & want != want:
+            bad.append(f"{path.relative_to(directory)}: {oct(path.stat().st_mode & 0o777)}")
+    return bad
+
+
+def _modes(*paths: Path) -> dict[str, int]:
+    return {str(p): p.stat().st_mode & 0o7777 for p in paths}
+
+
+def _scratch_wheelhouse_module(tmp_path: Path, drop: str):
+    """A copy of ci/wheelhouse.py with the one chmod step ``drop`` removed, loaded as a module."""
+    text = (REPO / "ci" / "wheelhouse.py").read_text()
+    assert drop in text, f"{drop!r} is not in ci/wheelhouse.py"
+    path = tmp_path / "scratch" / "ci" / "wheelhouse.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(text.replace(drop, "pass"))
+    scratch = importlib.util.spec_from_file_location("wheelhouse_scratch", path)
+    module = importlib.util.module_from_spec(scratch)
+    scratch.loader.exec_module(module)
+    return module
+
+
+def _build_owner_only(module, tmp_path: Path, source: Path) -> tuple[Path, list[Path], dict[str, int]]:
+    """Build with a 0o077 umask under a root with an owner-only sibling. Returns the wheelhouse,
+    the paths that must keep their modes and those modes from before the build."""
+    out_root = tmp_path / "wheelhouses"
+    sibling = out_root / "other-lock-arm64"
+    sibling.mkdir(parents=True)
+    (sibling / "wheel.whl").write_text("x")
+    (sibling / "wheel.whl").chmod(0o600)
+    sibling.chmod(0o700)
+    out_root.chmod(0o700)
+    guarded = [sibling, sibling / "wheel.whl", out_root, out_root.parent]
+    before = _modes(*guarded)
+    old = os.umask(0o077)
+    try:
+        wh = module.build(tmp_path / "root", out_root, reqs=["pkg_a"],
+                          pip_args=["--no-index", "--find-links", str(source)], target="t-amd64")
+    finally:
+        os.umask(old)
+    return wh, guarded, before
+
+
+def test_a_built_wheelhouse_has_555_directories_and_444_files_and_nothing_above_it_changes(
+        tmp_path, source):
+    wh, guarded, before = _build_owner_only(wheelhouse, tmp_path, source)
+    assert _mode_gaps(wh) == []
+    assert _modes(*guarded) == before
+
+
+def test_the_build_mode_assertion_is_red_without_the_build_chmod_step(tmp_path, source):
+    module = _scratch_wheelhouse_module(tmp_path, "readable(tmp)")
+    wh, _, _ = _build_owner_only(module, tmp_path, source)
+    assert _mode_gaps(wh), "dropping the chmod step left the build's modes unchanged: the test is blind"
+
+
+@pytest.fixture(scope="module")
+def locate_script_without_chmod(tmp_path_factory) -> Path:
+    text = DELIVERY.read_text()
+    marker = 'chmod -R a+rX "$dir"'
+    assert marker in text, "ci/jenkins-wheelhouse.sh no longer has the locate chmod step"
+    scratch = tmp_path_factory.mktemp("scratch") / "jenkins-wheelhouse.sh"
+    scratch.write_text("".join(
+        ("        :\n" if marker in line else line) for line in text.splitlines(keepends=True)))
+    scratch.chmod(0o755)
+    return scratch
+
+
+def _locate_owner_only(agent: Agent, where: str) -> tuple[Path, list[Path], dict[str, int]]:
+    """An owner-only wheelhouse (cached, or unstashed under the workspace) beside an owner-only
+    sibling, then `locate`. Returns what locate printed, the paths that must keep their modes and
+    their modes from before."""
+    base = agent.cache if where == "cached" else agent.workspace / ".wheelhouse-stash"
+    directory = base / f"{LOCK}-arm64"
+    Agent.make(directory)
+    (directory / "sub").mkdir()
+    (directory / "sub" / "x.whl").write_text("x")
+    sibling = base / "other-lock-arm64"
+    Agent.make(sibling)
+    for tree in (directory, sibling):
+        for path in [*tree.rglob("*"), tree]:
+            path.chmod(0o700 if path.is_dir() else 0o600)
+    base.chmod(0o700)
+    guarded = [sibling, sibling / ".complete", sibling / "wheel.whl", base, base.parent]
+    before = _modes(*guarded)
+    return Path(agent.out("locate")), guarded, before
+
+
+@pytest.mark.parametrize("where", ["cached", "unstashed"])
+def test_locate_gives_555_directories_and_444_files_and_changes_nothing_above_the_wheelhouse(
+        tmp_path, where):
+    agent = Agent(tmp_path, "pool-arm64", "aarch64")
+    found, guarded, before = _locate_owner_only(agent, where)
+    assert found.name == f"{LOCK}-arm64"
+    assert _mode_gaps(found) == []
+    assert _modes(*guarded) == before
+
+
+@pytest.mark.parametrize("where", ["cached", "unstashed"])
+def test_the_locate_mode_assertion_is_red_without_the_locate_chmod_step(
+        tmp_path, where, locate_script_without_chmod):
+    agent = Agent(tmp_path, "pool-arm64", "aarch64", script=locate_script_without_chmod)
+    found, _, _ = _locate_owner_only(agent, where)
+    assert _mode_gaps(found), "dropping the chmod step left locate's modes unchanged: the test is blind"
+
+
+# --- a marker this user cannot read ------------------------------------------------------------
+
+_DENY_MARKER = """\
+import os, runpy, sys
+real = os.stat
+def stat(path, *args, **kwargs):
+    if str(path).endswith("/.complete"):
+        raise PermissionError(13, "Permission denied", str(path))
+    return real(path, *args, **kwargs)
+os.stat = stat
+wheelhouse, venv, script = sys.argv[1:4]
+sys.argv = ["ci/wheelhouse.py", "install", "--wheelhouse", wheelhouse, "--venv", venv, "--no-project"]
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+def test_an_unreadable_marker_exits_with_one_message_naming_the_marker_and_the_uid(tmp_path):
+    """The lane that cannot read `.complete` (a wheelhouse written owner-only by an agent of another
+    user) used to die in a traceback from is_complete(). The PermissionError is injected so the
+    test means the same as root and as an ordinary user."""
+    wh = tmp_path / "wh"
+    wh.mkdir()
+    (wh / ".complete").write_text("x\n")
+    code = tmp_path / "deny.py"
+    code.write_text(_DENY_MARKER)
+    done = subprocess.run([sys.executable, str(code), str(wh), str(tmp_path / "venv"),
+                           str(REPO / "ci" / "wheelhouse.py")], capture_output=True, text=True)
+    assert done.returncode != 0
+    output = done.stdout + done.stderr
+    assert "Traceback" not in output
+    assert "not a complete wheelhouse" not in output
+    lines = [line for line in done.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1, done.stderr
+    assert str(wh / ".complete") in lines[0]
+    assert f"uid {os.getuid()}" in lines[0]
+    assert not (tmp_path / "venv").exists()
 
 
 def test_an_agent_with_the_cache_needs_no_stash_and_a_missing_architecture_is_not_built(tmp_path):
