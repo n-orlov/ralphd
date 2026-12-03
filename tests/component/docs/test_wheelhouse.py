@@ -130,6 +130,29 @@ def test_a_built_wheelhouse_is_complete_and_holds_the_dependency_closure(tmp_pat
                                                          "pkg_b-1.0-py3-none-any.whl"]
 
 
+def _others_can_read(directory: Path) -> list[str]:
+    """What under ``directory`` a user who is neither its owner nor in its group cannot read (or,
+    for a directory, enter): the lane installs from a wheelhouse as uid 1000, which on an agent of
+    another user is exactly that."""
+    bad = []
+    for path in [directory, *directory.rglob("*")]:
+        want = 0o005 if path.is_dir() else 0o004
+        if path.stat().st_mode & want != want:
+            bad.append(f"{path.relative_to(directory)}: {oct(path.stat().st_mode & 0o777)}")
+    return bad
+
+
+def test_a_built_wheelhouse_is_readable_by_every_user(tmp_path, source):
+    """Same delivery rule, a case the review finding did not list: on an agent whose user is not
+    uid 1000 the lane container could not read the wheelhouse that agent built (mkdtemp's 0700)."""
+    old = os.umask(0o077)
+    try:
+        wh = built(tmp_path, source)
+    finally:
+        os.umask(old)
+    assert _others_can_read(wh) == []
+
+
 def test_a_complete_wheelhouse_is_not_built_again(tmp_path, source, monkeypatch):
     wh = built(tmp_path, source)
     monkeypatch.setattr(wheelhouse, "_run", lambda *a, **k: pytest.fail("rebuilt"))
@@ -303,6 +326,24 @@ def test_staging_from_an_unstashed_wheelhouse_keeps_it(tmp_path):
     cold.unstash(stashes)
     cold.out("stage")
     assert cold.run("locate").returncode == 0
+
+
+@pytest.mark.parametrize("where", ["cached", "unstashed"])
+def test_locate_hands_out_a_wheelhouse_every_user_can_read(tmp_path, where):
+    """Same delivery rule, a case the review finding did not list: a complete wheelhouse that an
+    earlier build cached (or a stash unstashed) with modes only its owner can read is made readable
+    by every user before locate prints it, so the lane's uid 1000 can install from it on an agent
+    whose own user is someone else."""
+    agent = Agent(tmp_path, "pool-arm64", "aarch64")
+    directory = (agent.cache if where == "cached" else agent.workspace / ".wheelhouse-stash") / f"{LOCK}-arm64"
+    Agent.make(directory)
+    (directory / "sub").mkdir()
+    (directory / "sub" / "x.whl").write_text("x")
+    for path in [*directory.rglob("*"), directory]:
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    assert _others_can_read(directory)
+    assert agent.out("locate") == str(directory)
+    assert _others_can_read(directory) == []
 
 
 def test_an_agent_with_the_cache_needs_no_stash_and_a_missing_architecture_is_not_built(tmp_path):

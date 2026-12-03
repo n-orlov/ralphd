@@ -113,6 +113,7 @@ def build(root: Path, out_root: Path, *, pip_args: Sequence[str] = (),
         _run([sys.executable, "-m", "pip", "wheel", "--quiet", "--wheel-dir", str(tmp),
               "--requirement", str(listing), *pip_args])
         (tmp / COMPLETE).write_text(target + "\n")
+        readable(tmp)
         if final.exists():
             shutil.rmtree(final)
         os.replace(tmp, final)
@@ -120,6 +121,18 @@ def build(root: Path, out_root: Path, *, pip_args: Sequence[str] = (),
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
     return final
+
+
+def readable(directory: Path) -> None:
+    """Let every user read ``directory`` and its files and enter its directories (mkdtemp makes it
+    0700). The lane that installs from a wheelhouse runs as uid 1000 (ci/jenkins-lane-entry.sh),
+    which on some agents is not the agent's user that built it."""
+    directory = Path(directory)
+    for path in [directory, *directory.rglob("*")]:
+        if path.is_symlink():
+            continue
+        extra = 0o555 if path.is_dir() else 0o444
+        path.chmod(path.stat().st_mode | extra)
 
 
 def _req_name(req: str) -> str:

@@ -16,7 +16,9 @@
 #   stash-includes  The stash's includes pattern: only this architecture's directory.
 #   locate  A shard stage or lane: print the wheelhouse's path, the cached one when it is
 #           complete there, else the unstashed one under .wheelhouse-stash/. Exit 1 when neither
-#           is complete (the Jenkinsfile then unstashes and asks again). Never builds.
+#           is complete (the Jenkinsfile then unstashes and asks again). Never builds. The one it
+#           prints is made readable by every user first: the lane installs from it as uid 1000
+#           (ci/jenkins-lane-entry.sh), which need not be the agent's user that built or unstashed it.
 #
 # $WHEELHOUSE_DIR is the directory wheelhouses live under (a build parameter). Empty: a
 # .ralphd-wheelhouse directory beside the agent's job workspaces, shared by every job and
@@ -71,6 +73,7 @@ case "$cmd" in
     name="$lock-$arch"
     for dir in "$base/$name" "$ws/.wheelhouse-stash/$name"; do
       if [ -f "$dir/.complete" ]; then
+        chmod -R a+rX "$dir" 2>/dev/null || echo "ci/jenkins-wheelhouse.sh: could not make $dir readable by every user" >&2
         echo "$dir"
         exit 0
       fi

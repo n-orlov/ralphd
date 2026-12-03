@@ -324,7 +324,10 @@ build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `edita
 16 hex digits of that set and the interpreter's major.minor. A version bump or any other edit
 leaves it alone, a changed requirement gives a new one. The directory is
 `<lock hash>-<architecture>` under `WHEELHOUSE_DIR`, written to a temporary directory and renamed,
-with a `.complete` marker last.
+with a `.complete` marker last. It is readable by every user (its directories enterable): the lane
+installs from it as uid 1000, which on some agents is not the agent's user that built it. `locate`
+makes a complete wheelhouse that is not yet readable by everyone (a cached or unstashed one written
+before) readable before it prints its path.
 
 Prepare builds it (`ci/jenkins-wheelhouse.sh build`, in a container of the pinned python image,
 the one step that reaches an index; a complete directory is reused) and copies it into
