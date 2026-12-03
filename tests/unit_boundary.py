@@ -22,7 +22,9 @@ it:
   and `dir_fd=None` changes nothing. A call that acts on a directory entry (`unlink`,
   `rename`, `mkdir`, any call given `follow_symlinks=False`, ...) is judged by the entry, not
   by a symlink's target, and a descriptor given in place of a path (`os.utime(fd)`,
-  `os.fchmod(fd)`, `open(fd, "w")`, an object with `__index__`, ...) is judged by the file it names. The write
+  `os.fchmod(fd)`, `open(fd, "w")`, an object with `__index__`, ...) is judged by the file it names,
+  with or without an `opener` (Python ignores one given with a descriptor). A write-mode
+  `open` of a path with an `opener` is judged by the descriptor the opener returns. The write
   guard does not depend on how the function was reached: wrappers installed when this module
   is imported (before any test module is collected) are what a name bound at collection time
   holds, and an audit hook judges a write that reaches the C layer any other way (`posix`,
@@ -439,9 +441,11 @@ def _first_and(dir_fd_key: str | None = "dir_fd"):
     return pairs
 
 
-def _write_wrapper(original, label: str, event: str | None, writes, targets, follows: bool, fds: bool):
+def _write_wrapper(original, label: str, event: str | None, writes, targets, follows: bool, fds: bool,
+                   rewrite=None):
     """A permanent wrapper of one write function. `follows` says the call follows a final
-    symlink unless given `follow_symlinks=False`; `fds` says it accepts a descriptor."""
+    symlink unless given `follow_symlinks=False`; `fds` says it accepts a descriptor.
+    `rewrite(guard, args, kwargs)` may return the arguments the original is called with."""
     @functools.wraps(original)
     def checked(*args, **kwargs):
         guard = _current()
@@ -450,6 +454,8 @@ def _write_wrapper(original, label: str, event: str | None, writes, targets, fol
         if writes(args, kwargs):
             follow = bool(follows and kwargs.get("follow_symlinks", True))
             guard.check_write(label, targets(args, kwargs), follow, fds)
+        if rewrite is not None:
+            args, kwargs = rewrite(guard, args, kwargs)
         # The audit event the original raises was judged here, with every argument.
         _TLS.pending = event
         try:
@@ -462,7 +468,7 @@ def _write_wrapper(original, label: str, event: str | None, writes, targets, fol
 
 
 def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, k: True,
-             targets=None, follows: bool = False, fds: bool = False) -> None:
+             targets=None, follows: bool = False, fds: bool = False, rewrite=None) -> None:
     """Put one wrapper of `name` on each of `owners` (a module or a tuple of modules that hold
     the same function), so the name resolves to the same object wherever it is looked up and
     a function pickled by reference still round-trips."""
@@ -471,7 +477,7 @@ def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, 
     if current is None:
         return
     original = getattr(current, _WRAPPED, current)  # a re-import wraps the original, once
-    wrapper = _write_wrapper(original, label, event, writes, targets or _first_and(), follows, fds)
+    wrapper = _write_wrapper(original, label, event, writes, targets or _first_and(), follows, fds, rewrite)
     wrapper.__module__ = owners[0].__name__
     for owner in owners:
         setattr(owner, name, wrapper)
@@ -486,10 +492,12 @@ def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, 
 def _install_write_guards() -> None:
     # `open(fd, "w")` wraps a descriptor already open, one that may have been opened for
     # writing before the body ran (a fixture, a module-level handle, `os.dup`): the file the
-    # descriptor names is judged before any byte is written. An `opener` decides the real
-    # open itself, and its own call is judged.
+    # descriptor names is judged before any byte is written, with or without an `opener`
+    # (Python ignores an opener given with a descriptor). For a path, an `opener` decides
+    # the real open itself: its own calls are judged, and so is the descriptor it returns
+    # (one opened earlier, a `dup`), before the file object takes it.
     _replace((builtins, io), "open", "open", "open", writes=_open_writes, targets=_open_target,
-             follows=True, fds=True)
+             follows=True, fds=True, rewrite=_judge_opener)
     _replace(os, "open", "os.open", "open", writes=_os_open_writes, follows=True)
     # Calls that act on the directory entry they name, never on a symlink's target.
     for name, event in (("mkdir", "os.mkdir"), ("remove", "os.remove"), ("unlink", "os.remove"),
@@ -583,13 +591,17 @@ def _audit_open(guard: _Guard, event: str, args: tuple, caller) -> None:
     raw = os.fsdecode(os.fspath(path))
     label = "open" if mode is not None else "os.open"
     dir_fd = None
-    if not os.path.isabs(raw):
-        names = _call_keywords(caller)
-        if mode is not None:
-            if names is not None and "opener" in names:
-                return  # the opener makes the real open, and its own call is judged
-        elif names is None or "dir_fd" in names:
-            dir_fd = _UNRESOLVABLE_FD
+    names = _call_keywords(caller)
+    if mode is not None and names is not None and "opener" in names:
+        # An opener the wrapper never saw (`io.FileIO`, a name bound before this module was
+        # imported) decides the real open, and the descriptor it returns cannot be seen here.
+        raise guard.breach(
+            "write outside the temp dir",
+            f"the test opened {raw!r} for writing through open with an opener the boundary cannot "
+            "see (the function was not reached through builtins.open)",
+            "call builtins.open with the opener, or write under the tmp_path fixture")
+    if not os.path.isabs(raw) and mode is None and (names is None or "dir_fd" in names):
+        dir_fd = _UNRESOLVABLE_FD
     if dir_fd is _UNRESOLVABLE_FD:
         raise guard.breach(
             "write outside the temp dir",
@@ -670,9 +682,39 @@ def _destination(dir_fd: str):
 
 
 def _open_writes(args, kwargs) -> bool:
+    """True when an `open` call is judged here: a write mode, and no `opener` that makes the
+    real open. Python calls an opener only for a path. Given a descriptor it ignores the
+    opener and wraps the descriptor it was handed, so the descriptor is judged whatever
+    `opener` says."""
+    mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
+    if not (isinstance(mode, str) and any(c in mode for c in "wax+")):
+        return False
+    target = args[0] if args else kwargs.get("file")
+    if target is not None and not isinstance(target, (str, bytes, os.PathLike)):
+        return True  # a descriptor: the opener is never called
+    opener = args[7] if len(args) > 7 else kwargs.get("opener")
+    return opener is None
+
+
+def _judge_opener(guard: _Guard, args, kwargs):
+    """The arguments of a write-mode `open` of a path with an `opener`, the opener replaced
+    by one that judges the descriptor it returns before the file object wraps it. An outside
+    descriptor is refused and left open: the file object never owned it."""
     mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
     opener = args[7] if len(args) > 7 else kwargs.get("opener")
-    return isinstance(mode, str) and any(c in mode for c in "wax+") and opener is None
+    target = args[0] if args else kwargs.get("file")
+    if opener is None or not isinstance(target, (str, bytes, os.PathLike)) or not (
+            isinstance(mode, str) and any(c in mode for c in "wax+")):
+        return args, kwargs
+
+    def judged(path, flags):
+        fd = opener(path, flags)
+        guard.check_write("open", [(fd, None)], True, True)
+        return fd
+
+    if len(args) > 7:
+        return args[:7] + (judged,) + args[8:], kwargs
+    return args, {**kwargs, "opener": judged}
 
 
 def _open_target(args, kwargs):

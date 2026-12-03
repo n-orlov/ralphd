@@ -698,6 +698,88 @@ def test_a_write_mode_open_of_an_existing_descriptor_is_judged_by_the_file_it_na
     assert target.stat().st_mtime_ns == before.st_mtime_ns
 
 
+_OUTSIDE_RDWR_MODULE = (
+    "import io, os\n\n"
+    "OUTSIDE_FD = os.open({path!r}, os.O_RDWR)\n\n"
+    "class Index:\n"
+    "    def __index__(self):\n"
+    "        return OUTSIDE_FD\n\n"
+    "def unexpected_opener(path, flags):\n"
+    "    raise AssertionError('Python never calls an opener given with a descriptor')\n\n"
+    "def teardown_module():\n"
+    "    os.close(OUTSIDE_FD)\n\n")
+
+
+@pytest.mark.parametrize("statement", [
+    # the review finding's own case
+    "open(file=OUTSIDE_FD, mode='wb', closefd=False, opener=unexpected_opener).write(b'changed')",
+    # the same rule, spelled in ways the finding did not list
+    "open(OUTSIDE_FD, 'w', -1, None, None, None, False, unexpected_opener).write('changed')",
+    "io.open(OUTSIDE_FD, 'r+', closefd=False, opener=unexpected_opener).write('changed')",
+    "os.fdopen(OUTSIDE_FD, 'a', closefd=False, opener=unexpected_opener).write('changed')",
+    "open(Index(), 'wb', closefd=False, opener=unexpected_opener).write(b'changed')",
+    "open(os.dup(OUTSIDE_FD), 'w', opener=unexpected_opener).write('changed')"])
+def test_a_write_mode_open_of_a_descriptor_is_judged_even_when_an_opener_is_given(pytester, statement):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    before = target.stat()
+    result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(target)) + (
+        "def test_x():\n"
+        f"    {statement}\n"))
+    _breach(result, "write outside the temp dir", "through descriptor", "with open", str(target))
+    assert target.read_text() == "kept"
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+
+
+@pytest.mark.parametrize("statement", [
+    "open(str(tmp_path / 'f'), 'w', opener=lambda path, flags: OUTSIDE_FD).write('changed')",
+    "open(str(tmp_path / 'f'), 'a', opener=lambda path, flags: os.dup(OUTSIDE_FD)).write('changed')",
+    ("open(tmp_path / 'f', 'r+b', -1, None, None, None, True, lambda path, flags: os.dup(OUTSIDE_FD))"
+     ".write(b'changed')")])
+def test_a_path_open_whose_opener_returns_an_outside_descriptor_is_judged_by_that_file(pytester, statement):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(target)) + (
+        "def test_x(tmp_path):\n"
+        f"    {statement}\n"))
+    _breach(result, "write outside the temp dir", "through descriptor", "with open", str(target))
+    assert target.read_text() == "kept"
+
+
+def test_an_opener_the_wrapper_never_sees_fails_naming_the_open(pytester):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(target)) + (
+        "def test_x(tmp_path):\n"
+        "    io.FileIO(str(tmp_path / 'f'), 'w', opener=lambda path, flags: os.dup(OUTSIDE_FD)).write(b'changed')\n"))
+    _breach(result, "write outside the temp dir", "through open with an opener the boundary cannot see",
+            "/f'")
+    assert target.read_text() == "kept"
+
+
+def test_an_opener_stays_legal_for_a_read_or_a_file_inside_the_temp_dir(pytester):
+    outside = pytester.path / "outside.txt"
+    outside.write_text("kept")
+    result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(outside)) + (
+        "def test_an_opener_that_opens_inside_tmp_path(tmp_path):\n"
+        "    with open(tmp_path / 'f', 'w', opener=lambda p, f: os.open(p, f, 0o600)) as handle:\n"
+        "        handle.write('inside')\n"
+        "    assert (tmp_path / 'f').read_text() == 'inside'\n\n"
+        "def test_a_descriptor_inside_tmp_path_with_an_ignored_opener(tmp_path):\n"
+        "    fd = os.open(str(tmp_path / 'g'), os.O_RDWR | os.O_CREAT)\n"
+        "    with open(fd, 'w', opener=unexpected_opener) as handle:\n"
+        "        handle.write('again')\n"
+        "    assert (tmp_path / 'g').read_text() == 'again'\n\n"
+        "def test_a_read_of_an_outside_descriptor_with_an_opener():\n"
+        "    with open(OUTSIDE_FD, 'r', closefd=False, opener=unexpected_opener) as handle:\n"
+        "        assert handle.read() == 'kept'\n"
+        "    with open(" + repr(str(outside)) + ", 'r', opener=lambda p, f: os.dup(OUTSIDE_FD)) as handle:\n"
+        "        handle.seek(0)\n"
+        "        assert handle.read() == 'kept'\n"))
+    result.assert_outcomes(passed=3)
+    assert outside.read_text() == "kept"
+
+
 def test_a_write_mode_open_of_a_descriptor_stays_legal_inside_the_temp_dir_or_without_writing(pytester):
     outside = pytester.path / "outside.txt"
     outside.write_text("kept")
