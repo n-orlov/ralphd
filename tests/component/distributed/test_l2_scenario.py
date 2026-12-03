@@ -209,6 +209,55 @@ def test_the_shipped_scenario_files_name_their_expected_state():
         assert dsl.load(str(SCENARIOS / f"{name}.yaml")).name == name
 
 
+# ---- one packaged scenario namespace (PRD B.1, DoD 2) ------------------------------------------
+SHIPPED_L2_NAMES = ("happy", "agent-fail", "agent-hang")
+
+
+def _l1_text(name):
+    """What L1 mockagent reads for ``MOCKAGENT_SCENARIO=<name>``."""
+    from ralphd.testing.mockagent import dsl
+    return dsl.resolve(name).read_text()
+
+
+def test_one_packaged_name_resolves_to_the_same_definition_through_both_entry_points():
+    from ralphd.testing.mockagent import dsl
+    for name in SHIPPED_L2_NAMES:
+        assert scenario_text(name) == _l1_text(name)
+        assert dsl.resolve(name) == SCENARIOS / f"{name}.yaml"
+        assert name in dsl.list_scenarios()
+        assert dsl.load(name).name == name
+
+
+def test_the_l2_adapter_reads_the_directory_mockagent_lists_and_no_other():
+    import subprocess
+    import sys
+    from ralphd.testing.mockagent import dsl
+    from ralphd.testing.l2 import scenario as l2_scenario
+    assert SCENARIOS == dsl.SCENARIO_DIR
+    assert l2_scenario.SCENARIOS is dsl.SCENARIO_DIR
+    assert not list(l2_scenario.Path(l2_scenario.__file__).parent.rglob("*.yaml"))
+    listed = subprocess.run([sys.executable, "-m", "ralphd.testing.mockagent", "list"],
+                            capture_output=True, text=True, timeout=60, check=True).stdout.split()
+    assert set(SHIPPED_L2_NAMES) <= set(listed)
+
+
+def test_an_l1_hat_scenario_resolves_through_the_l2_adapter_and_a_yaml_suffix_works_in_both():
+    for name in ("hat-worker", "hat-review"):
+        assert scenario_text(name) == _l1_text(name)
+    assert scenario_text("happy.yaml") == scenario_text("happy") == _l1_text("happy.yaml")
+
+
+def test_a_path_is_read_the_same_way_by_both_entry_points_and_an_unknown_name_fails_in_both(tmp_path):
+    from ralphd.testing.mockagent import dsl
+    mine = tmp_path / "mine.yaml"
+    mine.write_text("name: mine\nexpect: {state: succeeded}\nphases: {}\n")
+    assert scenario_text(mine) == _l1_text(str(mine)) == mine.read_text()
+    with pytest.raises(dsl.ScenarioError):
+        dsl.resolve("no-such-scenario")
+    with pytest.raises(dsl.ScenarioError):
+        scenario_text("no-such-scenario")
+
+
 # ---- a scenario's route and its faults ---------------------------------------------------------
 def test_a_scenario_without_a_fault_goes_straight_to_the_controller(rig):
     daemon, stack = rig
