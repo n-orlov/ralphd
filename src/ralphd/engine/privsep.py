@@ -65,7 +65,6 @@ import os
 import pwd
 import shutil
 import stat
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -305,19 +304,6 @@ def provision_control_credentials() -> None:
 
 _write_root_owned_json_warned = False
 
-# The effective uid is per PROCESS, not per thread: glibc applies
-# `setresuid` to every thread. Without this lock a second thread's elevated
-# window could drop the uid back to the agent's while the first thread was
-# still inside its own window, and that thread's root-only read or write
-# would then fail (or a protected-record `exists()` probe would silently
-# answer False). The case seen was the worker verdict's task-record write
-# in an `asyncio.to_thread` worker, with the API thread reading the record
-# for `GET /status` at the same moment. The lock makes the windows exclusive
-# across threads. The depth count makes a nested window on the same thread
-# keep the outer raise until the outermost exit.
-_elevation_lock = threading.RLock()
-_elevation_depth = 0
-
 
 @contextlib.contextmanager
 def root_for_write() -> Iterator[bool]:
@@ -344,17 +330,11 @@ def root_for_write() -> Iterator[bool]:
         return
     agent = agent_identity()
     assert agent is not None  # separated() is False without one
-    global _elevation_depth
-    with _elevation_lock:
-        if _elevation_depth == 0:
-            os.setresuid(0, 0, 0)
-        _elevation_depth += 1
-        try:
-            yield True
-        finally:
-            _elevation_depth -= 1
-            if _elevation_depth == 0:
-                os.setresuid(0, agent.uid, 0)
+    os.setresuid(0, 0, 0)
+    try:
+        yield True
+    finally:
+        os.setresuid(0, agent.uid, 0)
 
 
 def write_root_owned_json(path: Path, obj: Any) -> None:
@@ -576,9 +556,10 @@ def migrate_task_record(run) -> None:
                     doc = parsed
                     break
     if doc is not None:
-        # Outside the borrow above: `write_protected_tasks_json` takes its
-        # own, and keeping the windows short keeps other threads' elevated
-        # reads from queueing behind this one. This write already protects `record_dir`
+        # Outside the borrow above on purpose: `write_protected_tasks_json`
+        # takes its own (`root_for_write` is not re-entrant -- the inner
+        # exit would restore the effective uid to the agent's and leave the
+        # outer body unelevated). This write already protects `record_dir`
         # itself (`_ensure_protected_tasks_dir`), so the `else` below is
         # deliberately skipped on this branch.
         write_protected_tasks_json(target, Path(run.root) / TASK_RECORD_FILENAME,

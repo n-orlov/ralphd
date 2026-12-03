@@ -1,7 +1,8 @@
 """The product is unchanged (PRD K.2): outside `src/ralphd/testing/`, the only non-test `src/` files the
 branch changes against `origin/main` are the ones this module's ALLOWLIST names, each with the reason
 it may change. The check is proven over planted path lists and a planted git history, and runs over
-this checkout's own branch whenever the checkout has `origin/main` to compare against."""
+this checkout's own branch against its `origin/main`. It never skips: a checkout without `origin/main`
+fails the live check, and every CI lane's clone carries that ref (`ci/jenkins-lane.sh` fetches it)."""
 
 from __future__ import annotations
 
@@ -20,9 +21,6 @@ ALLOWLIST: dict[str, str] = {
     "src/ralphd/__init__.py": "the version file (G)",
     "src/ralphd/engine/runner.py": "F.1: the cleanup never signals the caller's own process group",
     "src/ralphd/engine/main.py": "F.2: the API binds port 0 on request and writes `api.port`",
-    "src/ralphd/engine/privsep.py": ("the momentary root raise is exclusive across threads, "
-                                     "the cure of a docker-tier red the port reporting's "
-                                     "concurrent status reads exposed"),
     "src/ralphd/ambient_home_allowlist.py": ("two reasoned entries for the scripted pi body that "
                                              "moved under src/ralphd/testing/: a table a guard "
                                              "reads, not behaviour"),
@@ -43,6 +41,24 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env,
                           check=check)
+
+
+BASE_REF = "origin/main"
+
+
+class MissingBase(AssertionError):
+    """The checkout has no ref to compare the branch against, so the live check cannot run."""
+
+
+def require_base(root: Path, base: str = BASE_REF) -> str:
+    """`base` if `root` is a git checkout that has it, else MissingBase (never a skip)."""
+    found = _git(root, "rev-parse", "--verify", "-q", f"{base}^{{commit}}", check=False)
+    if found.returncode != 0:
+        raise MissingBase(
+            f"{root} has no {base} to compare the branch against, so the product-unchanged guard "
+            f"(PRD K.2) cannot run: fetch it with `git fetch origin +refs/heads/main:refs/remotes/"
+            f"origin/main` (ci/jenkins-lane.sh does this for every CI lane)")
+    return base
 
 
 def branch_changes(root: Path, base: str) -> list[str]:
@@ -114,11 +130,23 @@ def test_a_planted_unstaged_or_untracked_extra_file_is_flagged_too(tmp_path):
     assert unexpected(branch_changes(repo, "main")) == ["src/ralphd/judge.py"]
 
 
+def test_a_checkout_without_origin_main_fails_instead_of_skipping(tmp_path):
+    repo = _repo(tmp_path, {"src/ralphd/engine/loop.py": "a\n"})
+    with pytest.raises(MissingBase, match="origin/main"):
+        require_base(repo)
+
+
+def test_a_planted_origin_main_ref_flags_the_extra_product_file(tmp_path):
+    repo = _repo(tmp_path, {"src/ralphd/engine/runner.py": "a\n",
+                            "src/ralphd/engine/privsep.py": "a\n"})
+    _git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    base = require_base(repo)
+    assert unexpected(branch_changes(repo, base)) == ["src/ralphd/engine/privsep.py"]
+
+
 def test_this_branch_changes_no_product_file_outside_the_allowlist():
-    base = _git(REPO, "rev-parse", "--verify", "-q", "origin/main^{commit}", check=False)
-    if base.returncode != 0:
-        pytest.skip("this checkout has no origin/main to compare the branch against")
-    offenders = unexpected(branch_changes(REPO, "origin/main"))
+    base = require_base(REPO)
+    offenders = unexpected(branch_changes(REPO, base))
     assert offenders == [], (
         "the product is unchanged apart from F (PRD K.2): these non-test src/ files differ from "
         f"origin/main and are not in the guard's ALLOWLIST: {offenders}")

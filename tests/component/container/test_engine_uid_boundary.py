@@ -443,65 +443,6 @@ def test_root_for_write_restores_even_if_the_write_raises(monkeypatch):
     assert calls == [(0, 0, 0), (0, 1000, 0)]
 
 
-def test_root_for_write_keeps_root_while_another_thread_leaves_its_own_window(
-        monkeypatch):
-    """The effective uid is process-wide, so one thread's window ending must
-    never drop it under another thread still inside its own window. That
-    happened in a docker-tier run: the worker verdict's task-record write
-    (an `asyncio.to_thread` worker) lost root to the API thread's `GET
-    /status` read of the same record, and the run ended `failed`. A nested
-    window on the same thread likewise keeps the outer raise."""
-    import threading
-
-    monkeypatch.setattr(privsep, "separated", lambda: True)
-    monkeypatch.setattr(privsep, "agent_identity",
-                        lambda: privsep.AgentIdentity("agent", 1000, 1000))
-    euid = {"value": 1000}
-
-    def fake_setresuid(r, e, s):
-        euid["value"] = e
-
-    monkeypatch.setattr(privsep.os, "setresuid", fake_setresuid)
-
-    a_inside = threading.Event()
-    a_may_leave = threading.Event()
-    b_done = threading.Event()
-    seen_by_b: list[int] = []
-    seen_by_a: list[int] = []
-
-    def thread_a():
-        with privsep.root_for_write():
-            a_inside.set()
-            a_may_leave.wait(5)
-            seen_by_a.append(euid["value"])
-
-    def thread_b():
-        a_inside.wait(5)
-        with privsep.root_for_write():
-            seen_by_b.append(euid["value"])
-        b_done.set()
-
-    ta = threading.Thread(target=thread_a)
-    tb = threading.Thread(target=thread_b)
-    ta.start()
-    tb.start()
-    a_inside.wait(5)
-    # B may not finish its window while A is still inside A's.
-    assert not b_done.wait(0.2)
-    a_may_leave.set()
-    ta.join(5)
-    tb.join(5)
-    assert seen_by_a == [0], "A lost root while B was elevating"
-    assert seen_by_b == [0], "B ran its root-only body without root"
-    assert euid["value"] == 1000, "the last exit must drop back to the agent"
-
-    with privsep.root_for_write():
-        with privsep.root_for_write():
-            assert euid["value"] == 0
-        assert euid["value"] == 0, "an inner exit dropped the outer window"
-    assert euid["value"] == 1000
-
-
 def test_write_root_owned_json_writes_the_real_content_either_way(tmp_path, monkeypatch):
     monkeypatch.setattr(privsep, "separated", lambda: False)
     target = tmp_path / "tasks.json"

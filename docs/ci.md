@@ -89,7 +89,10 @@ Each `ci/jenkins-lane.sh` run makes a fresh `git clone --local
 --no-hardlinks` of the build's commit under `.lanes/<lane>/src` (full history,
 which several tests read; copied, not hardlinked, because the lane hands its
 tree to uid 1000 and a shared pack would then belong to it in the workspace
-too, which `fs.protected_hardlinks` stops the next lane from linking), mounts it at the same path inside the container, and runs the
+too, which `fs.protected_hardlinks` stops the next lane from linking), gives that clone
+`origin/main` (fetched afresh from `origin` into the workspace, since a branch build's checkout
+fetches only its own branch and a local clone carries no remote-tracking ref; the product-unchanged
+guard below fails without it), mounts it at the same path inside the container, and runs the
 tier as uid 1000 (`ci/jenkins-lane-entry.sh`, `setpriv`; several tests
 expect a uid-1000 account, as a ralphd job image has), with the host's docker
 group added when the socket is mounted; `ci/jenkins-reap.sh` hands the files
@@ -415,7 +418,8 @@ gate), a shard pytest without `--max-worker-restart` or `--timeout`, a shard clo
 and clean (or one that does not stash in `finally`), a coverage file name shared between shards, and
 nine planted collected nodes that no gate or full-matrix selection picks (the union of the plan's
 markers and the lanes' `-m` expressions must equal the node set of `pytest --collect-only`).
-`tests/component/docs/test_product_unchanged.py` holds the product to its allowlist of changed `src/` files against main.
+`tests/component/docs/test_product_unchanged.py` holds the product to its allowlist of changed `src/` files against
+`origin/main`, and fails rather than skips in a checkout without that ref.
 `tests/component/docs/test_merge_junit.py` holds the merge. `tests/component/engine/test_run_bounded_timeout_marker.py` holds
 `scripts/run_bounded.sh` to the behaviour above.
 

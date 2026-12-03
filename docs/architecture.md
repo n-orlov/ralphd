@@ -2986,11 +2986,7 @@ than calling `atomic_write_json` itself. Under the uid boundary above
 `privsep.root_for_write()` raises the *effective* uid back to `0` for exactly
 the duration of that one write (`setresuid(0, 0, 0)` ... write ... `setresuid(0,
 agent_uid, 0)`, the restore in a `finally` so a write that raises cannot leave
-the engine's effective uid at root), then `chmod`s the file `0644`. The
-effective uid belongs to the whole process, so the windows are exclusive
-across threads: a second thread waits for the first window to close, so
-neither can drop root under the other. A nested window on the same thread
-keeps the outer raise until the outermost exit. The result:
+the engine's effective uid at root), then `chmod`s the file `0644`. The result:
 `tasks.json` is owned by root, mode `0644` -- readable by the agent uid (so
 `GET /tasks`/`ralphctl tasks` and every iteration's own read of the plan are
 unaffected) but not writable by it. **Hand-editing a live run's task record

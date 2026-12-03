@@ -281,7 +281,8 @@ The per-task recipe:
 
 The product is unchanged by test work: `tests/component/docs/test_product_unchanged.py` lists the non-test
 `src/` files the branch changes against `origin/main` outside `src/ralphd/testing/` and fails on one that
-its allowlist does not name.
+its allowlist does not name. It never skips: a checkout without `origin/main` fails it, so fetch main
+first (`git fetch origin +refs/heads/main:refs/remotes/origin/main`); every CI lane's clone has it.
 
 ## Verifying a task: `ci/verify-task`
 

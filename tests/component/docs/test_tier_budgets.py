@@ -1212,8 +1212,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m smoke` -> 8286/491.
     # Task 018: +10 nodes / +1 module (tests/component/docs/test_product_unchanged.py), measured
     # `-m fast --collect-only` -> 10202/623, `-m smoke` -> 8296/492.
-    "fast": {"tests": 10202, "modules": 623},
-    "smoke": {"tests": 8296, "modules": 492},
+    # Task 018 retry: +2 product-unchanged nodes (a checkout without origin/main fails, a planted
+    # origin/main ref), and test_engine_uid_boundary.py's cross-thread root-window node goes with
+    # the privsep.py change it covered (reverted: outside F), measured `-m fast --collect-only`
+    # -> 10203/623, `-m smoke` -> 8298/492.
+    "fast": {"tests": 10203, "modules": 623},
+    "smoke": {"tests": 8298, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1311,7 +1315,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 017 retry: +3 verify-task nodes, measured `-m component --collect-only` -> 8680/538.
     # Task 018: +10 nodes / +1 module (test_product_unchanged.py), measured
     # `-m component --collect-only` -> 8690/539.
-    "component": {"tests": 8690, "modules": 539},
+    # Task 018 retry: +2 product-unchanged nodes, -1 test_engine_uid_boundary.py node (its
+    # privsep.py change reverted), measured `-m component --collect-only` -> 8691/539.
+    "component": {"tests": 8691, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
