@@ -7,26 +7,27 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 
 | tier | marker | who runs it | what it covers |
 |---|---|---|---|
-| smoke | `smoke` | the per-task verify pass of a run on this repository (the run's Standing rules name this recipe; the verify prompt itself names no project tier), and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
-| fast | `fast` | the final sha of a wave, and any pull request | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
-| nightly | `docker`, `browser` | a sweep, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
+| smoke | `smoke` | a developer who wants every in-process test in one run, and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers. A task is not verified on it: the per-task check is [`ci/verify-task`](#verifying-a-task-civerify-task) | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
+| fast | `fast` | a developer, locally. CI does not select it by marker: the plain build's gate runs the unit, component and e2e-gate shards of [the shard plan](ci.md#the-shard-plan) | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
+| nightly | `docker`, `browser` | the full matrix only (an `EXTENDED=true` build, and the sweep): its E2E full lane (`-m "e2e and not browser"`) and Browser full lane (`-m browser`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
 
 ## Recipes
 
-    # the per-task tier, in parallel (the one to reach for while working)
+    # verify one task: `unit` plus the component shards of the areas the diff
+    # touches (the one to reach for while working; never a whole tier)
+    ci/verify-task
+
+    # a single module or node id, while working on it -- seconds
+    .venv/bin/python -m pytest -q tests/component/docs/test_tier_budgets.py
+
+    # the smoke tier, in parallel (every in-process test; not a per-task check)
     .venv/bin/python -m pytest -q -m smoke -n 8 --dist loadfile
 
     # the same tier, serial (what the PRD's smoke target is stated against)
     .venv/bin/python -m pytest -q -m smoke
 
-    # the final-sha tier, in parallel
+    # the fast tier, in parallel (everything outside the nightly lanes)
     .venv/bin/python -m pytest -q -m fast -n 8 --dist loadfile
-
-    # a single module or node id, while working on it -- seconds
-    .venv/bin/python -m pytest -q tests/component/docs/test_tier_budgets.py
-
-    # verify one task: `unit` plus the component shards of the areas the diff touches
-    ci/verify-task
 
     # the subset a docs-only commit can break: the script discovers every
     # test module that reads docs/, README or SPEC.md, then selects the
@@ -35,8 +36,9 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 
 `-n 8 --dist loadfile` is the parallel recipe: `loadfile` keeps a module's tests
 on one worker, which is what the module-scoped fixtures in this suite assume.
-The nightly lanes are run by `scripts/host_like_pytest.sh` and
-`scripts/host_like_dev_layout.sh`, not from here (that script is a developer's own host-layout run: no lane runs it).
+The nightly tiers are run by the full matrix's two lanes, E2E full and Browser full, which
+`ci/jenkins-tier.sh` runs through pytest directly ([CI](ci.md#stages)). `scripts/host_like_pytest.sh` and
+`scripts/host_like_dev_layout.sh` are a developer's own host-layout runs: no lane runs either.
 
 ## How a test lands in a tier
 
@@ -61,7 +63,8 @@ item:
 Rule 3 is where the two tiers differ, and it is chosen from measurement rather
 than taste: a real engine, real sleep or subprocess spawn accounts for most of
 the serial wall clock, so excluding the spawning modules is what makes a
-per-task tier affordable at all.
+whole in-process tier cheap enough to run in one sitting (a task itself is
+verified by `ci/verify-task`, not by this tier).
 Nested `pytest --collect-only` children are deliberately *not* in that list, so
 a module that only collects (never runs) a nested suite stays in smoke.
 

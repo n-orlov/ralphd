@@ -178,8 +178,9 @@ not done: **publishing** — no Docker image is pushed to a registry and the
 
 ```bash
 pip install -e '.[dev]'
-python -m pytest -q -m smoke -n 8 --dist loadfile   # per-task tier, in-process
-python -m pytest -q -m fast -n 8 --dist loadfile    # final-sha tier, adds stub-pi flows and CLI subprocess tests
+ci/verify-task                                      # verify one change: unit plus the touched areas' component modules
+python -m pytest -q -m smoke -n 8 --dist loadfile   # every in-process test
+python -m pytest -q -m fast -n 8 --dist loadfile    # adds stub-pi flows and CLI subprocess tests
 python -m pytest -q -m "docker or browser"          # docker-sibling and real-browser tiers (skip if unavailable)
 ```
 

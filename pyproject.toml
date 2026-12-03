@@ -2,7 +2,7 @@
 name = "ralphd"
 # First release of the line the roadmap records as shipped (v0.1-v0.6). The same
 # string is spelled in src/ralphd/__init__.py (__version__, served by
-# `GET /version` and both --version flags); tests/test_packaging_metadata.py
+# `GET /version` and both --version flags); tests/component/install/test_packaging_metadata.py
 # holds the two in agreement and checks the docs' claims against them.
 version = "0.40.1"
 description = "Locally runnable, dockerized autonomous coding loop (Ralph technique) driven by pi"
@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 # One extra, and every requirement in it is used by something in this repo --
-# tests/test_packaging_metadata.py names where, so a dependency that stops being
+# tests/component/install/test_packaging_metadata.py names where, so a dependency that stops being
 # used (as `httpx`/`rich` never were in the dropped `cli` extra) fails the suite
 # instead of shipping forever in the metadata.
 [project.optional-dependencies]
