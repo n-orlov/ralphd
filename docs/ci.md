@@ -434,6 +434,9 @@ Everything is on the Jenkins build page, built in `post { always }` so a red
 build has them too (`ci/jenkins-report.sh`):
 
 - **Test Result**: the shards' and lanes' JUnit files, merged into one by `ci/merge_junit.py`.
+  A node that one file records as skipped and another as passed is listed once, as passed (a node
+  that needs a client only one lane's image carries, like the codex CLI behind the Responses
+  proof, skips elsewhere by design); a skip with no passing copy, or beside a failure, stays.
   It never marks a build unstable on its own: the stages decide.
 - **Shards line and coverage**: the controller prints `N/M shards passed` (M the plan's shards, N the
   ones whose tests passed), and `ci/jenkins-coverage.sh` combines the per-shard coverage data files

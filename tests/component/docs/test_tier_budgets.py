@@ -1300,8 +1300,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 11116/624, `-m smoke` -> 9119/492.
     # Cure 01-04 retry (the lint lane's collect-only layout check): +3 nodes in
     # test_jenkinsfile_gate_guard.py, `-m fast --collect-only` -> 11119/624, `-m smoke` -> 9122/492.
-    "fast": {"tests": 11119, "modules": 624},
-    "smoke": {"tests": 9122, "modules": 492},
+    "fast": {"tests": 11123, "modules": 624},
+    "smoke": {"tests": 9126, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1451,7 +1451,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 026 retry: +12 nodes in test_unit_boundary.py, `-m component --collect-only` -> 9534/540.
     # Task 027: the same +7 nodes in test_wheelhouse.py, `-m component --collect-only` -> 9550/540.
     # Cure 01-04 retry: the same +3 nodes, `-m component --collect-only` -> 9553/540.
-    "component": {"tests": 9553, "modules": 540},
+    # Cure 01-07 retry: +4 nodes in test_merge_junit.py (a skip a pass supersedes), `-m component --collect-only` -> 9557/540.
+    "component": {"tests": 9557, "modules": 540},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
