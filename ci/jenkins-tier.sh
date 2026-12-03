@@ -59,7 +59,7 @@ case "$tier" in
       trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
       workers=()
     else
-      workers=(-n 4 --dist loadfile)
+      workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)
     fi
     scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh
     export PATH="$PWD/.venv/bin:$PATH"

@@ -231,7 +231,7 @@ def prepareOtherWheelhouses(Map prepared) {
 
 // What a shard stage runs: ci/jenkins-lane.sh around ci/jenkins-tier.sh shard <id>.
 def shardCommand(Map shard) {
-  def opts = '--cpus=4 --memory=12g --pids-limit=4096'
+  def opts = '--shard-sizing --pids-limit=4096'
   def image = imageExpr('py')
   if (shard.docker) {
     opts += ' -v /var/run/docker.sock:/var/run/docker.sock'
@@ -271,7 +271,10 @@ def shardBranch(Map shard) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id,
-                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(shardLabel(shard))]) {
+                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(shardLabel(shard)),
+                     'SHARD_CPUS=' + (params.SHARD_CPUS ?: ''),
+                     'SHARD_MEMORY=' + (params.SHARD_MEMORY ?: ''),
+                     'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')]) {
               def run = {
                 try {
                   timeout(time: SHARD_MINUTES, unit: 'MINUTES') {
@@ -380,6 +383,12 @@ pipeline {
            description: 'Recorded test seconds per shard (the plan script derives the shard count from it). Empty: the plan default of about four minutes')
     string(name: 'SHARD_COUNT', defaultValue: '',
            description: 'An explicit shard count per selection; beats SHARD_TARGET_SECONDS. Empty: derived from the target')
+    string(name: 'SHARD_CPUS', defaultValue: '',
+           description: 'CPUs (docker --cpus) of a shard container, a positive integer. Empty: 4, the dedicated agent size. A small node sets fewer')
+    string(name: 'SHARD_MEMORY', defaultValue: '',
+           description: 'Memory (docker --memory, such as 12g or 2800m) of a shard container. Empty: 12g. Leave about 1.4 GB per xdist worker on a small node')
+    string(name: 'SHARD_WORKERS', defaultValue: '',
+           description: 'pytest-xdist workers (-n) of a unit or component shard. Empty: 4. Keep it at or below SHARD_CPUS')
     string(name: 'IMAGE_REGISTRY', defaultValue: '',
            description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',

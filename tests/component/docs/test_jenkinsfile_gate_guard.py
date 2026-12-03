@@ -351,6 +351,70 @@ def check_f6_flags(tier_script: Path) -> list[str]:
     return problems
 
 
+def _resolve_lane_sizing(lane_script: Path, env: Mapping[str, str]) -> dict[str, str] | str:
+    """Run the lane script the way a shard stage does, in its dry-run mode (no git, no docker), and
+    return what it resolved: the `docker run` options and the pytest-xdist worker count. A script that
+    refuses the input returns its stderr."""
+    run = subprocess.run(
+        ["bash", str(lane_script), "unit-01", "30", "image:tag", "--shard-sizing", "--pids-limit=4096", "--",
+         "ci/jenkins-tier.sh", "shard", "unit-01"],
+        env={"PATH": os.environ["PATH"], "RALPHD_LANE_DRY_RUN": "1", **env},
+        capture_output=True, text=True, timeout=30, check=False)
+    if run.returncode != 0:
+        return run.stderr
+    out = dict(line.split(": ", 1) for line in run.stdout.splitlines() if ": " in line)
+    return {"options": out.get("docker-options", ""), "workers": out.get("workers", "").strip()}
+
+
+SMALL_NODE = {"SHARD_CPUS": "2", "SHARD_MEMORY": "2800m", "SHARD_WORKERS": "2"}  # 1.4 GB per worker
+
+
+def check_shard_sizing_comes_from_per_shard_inputs(jenkinsfile: Path, lane_script: Path,
+                                                   tier_script: Path) -> list[str]:
+    """Steer 002 item 2: a shard's docker CPUs and memory and its xdist -n come from per-shard inputs
+    (SHARD_CPUS, SHARD_MEMORY, SHARD_WORKERS), resolved by ci/jenkins-lane.sh. No literal CPU or memory
+    number is on the Jenkinsfile's shard path, and with no input set the default dedicated agent gets
+    4 CPUs, 12g and 4 workers. A small-node input (about 1.4 GB per worker) gives its own arguments."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    shard_path = _method(code, "shardCommand") + _method(code, "shardBranch")
+    if re.search(r"--cpus=|--memory=", shard_path):
+        problems.append("the Jenkinsfile's shard path writes a literal --cpus or --memory")
+    if "--shard-sizing" not in _method(code, "shardCommand"):
+        problems.append("the shard command does not ask the lane script for its sizing")
+    for name in ("SHARD_CPUS", "SHARD_MEMORY", "SHARD_WORKERS"):
+        if f"name: '{name}'" not in code:
+            problems.append(f"the Jenkinsfile declares no {name} parameter")
+        if f"'{name}=' + (params.{name} ?: '')" not in _method(code, "shardBranch"):
+            problems.append(f"a shard stage does not hand {name} to its lane")
+    if "-e SHARD_WORKERS" not in lane_script.read_text():
+        problems.append("ci/jenkins-lane.sh does not pass SHARD_WORKERS into the container")
+    arm = _tier_arm(tier_script.read_text(), "shard")
+    if re.search(r"-n\s+\"?\d+", arm) or "SHARD_WORKERS" not in arm:
+        problems.append("the shard's pytest -n is not read from SHARD_WORKERS")
+    default = _resolve_lane_sizing(lane_script, {})
+    if not isinstance(default, dict):
+        problems.append(f"the default sizing is refused: {default.strip()}")
+    else:
+        if "--cpus=4 " not in default["options"] + " " or "--memory=12g" not in default["options"].split():
+            problems.append(f"the default options are not --cpus=4 --memory=12g: {default['options']!r}")
+        if default["workers"] != "4":
+            problems.append(f"the default worker count is {default['workers']!r}, want 4")
+    small = _resolve_lane_sizing(lane_script, SMALL_NODE)
+    if not isinstance(small, dict):
+        problems.append(f"the small-node sizing is refused: {small.strip()}")
+    else:
+        got = small["options"].split()
+        if "--cpus=2" not in got or "--memory=2800m" not in got or "--pids-limit=4096" not in got:
+            problems.append(f"the small-node options are not --cpus=2 --memory=2800m --pids-limit=4096: {small['options']!r}")
+        if small["workers"] != "2":
+            problems.append(f"the small-node worker count is {small['workers']!r}, want 2")
+    for bad in ({"SHARD_CPUS": "0"}, {"SHARD_MEMORY": "12g --privileged"}, {"SHARD_WORKERS": "four"}):
+        if isinstance(_resolve_lane_sizing(lane_script, bad), dict):
+            problems.append(f"the lane script accepts {bad}")
+    return problems
+
+
 # Every way a stage could build an image (outside ImageSet) or reach an index.
 IMAGE_BUILD = re.compile(r"docker\s+(buildx\s+|image\s+|builder\s+)?build\b|docker-compose\s+build|"
                          r"docker\s+compose\s+build|ralphctl\s+image\s+build|jenkins-image\.sh")
@@ -635,6 +699,18 @@ def test_the_shard_pytest_carries_the_f6_flags():
     assert check_f6_flags(TIER_SCRIPT) == []
 
 
+def test_a_shard_is_sized_from_per_shard_inputs_and_the_defaults_keep_the_dedicated_agent_size():
+    assert check_shard_sizing_comes_from_per_shard_inputs(JENKINSFILE, LANE_SCRIPT, TIER_SCRIPT) == []
+
+
+def test_a_small_node_input_of_1400_mb_per_worker_resolves_to_its_own_docker_arguments_and_workers():
+    got = _resolve_lane_sizing(LANE_SCRIPT, SMALL_NODE)
+    assert isinstance(got, dict), got
+    assert got["options"].split() == ["--cpus=2", "--memory=2800m", "--pids-limit=4096"]
+    assert got["workers"] == "2"
+    assert 2800 / int(got["workers"]) == 1400
+
+
 def test_the_gate_and_the_full_matrix_select_every_collected_node(plan, membership):
     assert check_union_is_every_collected_node(JENKINSFILE, TIER_SCRIPT, plan, membership) == []
 
@@ -782,6 +858,33 @@ def test_a_retry_around_the_whole_gate_fails(tmp_path):
 def test_missing_f6_flags_fail(tmp_path, name, old, new):
     planted = _plant(tmp_path, TIER_SCRIPT, old, new, name=name)
     assert check_f6_flags(planted), name
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("jenkinsfile-hard-codes-cpus-and-memory", JENKINSFILE, "def opts = '--shard-sizing --pids-limit=4096'",
+     "def opts = '--cpus=4 --memory=12g --pids-limit=4096'"),
+    ("jenkinsfile-drops-the-cpus-parameter", JENKINSFILE, "string(name: 'SHARD_CPUS'", "string(name: 'SHARD_CPUZ'"),
+    ("jenkinsfile-does-not-hand-the-workers-on", JENKINSFILE, "'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')",
+     "'SHARD_WORKERS='"),
+    ("lane-script-hard-codes-the-docker-options", LANE_SCRIPT,
+     'opts=("--cpus=$shard_cpus" "--memory=$shard_memory" "${opts[@]}")',
+     'opts=("--cpus=4" "--memory=12g" "${opts[@]}")'),
+    ("lane-script-ignores-the-cpus-input", LANE_SCRIPT, "shard_cpus=${SHARD_CPUS:-4}", "shard_cpus=4"),
+    ("lane-script-default-memory-changes", LANE_SCRIPT, "shard_memory=${SHARD_MEMORY:-12g}",
+     "shard_memory=${SHARD_MEMORY:-16g}"),
+    ("lane-script-hard-codes-the-workers", LANE_SCRIPT, "shard_workers=${SHARD_WORKERS:-4}", "shard_workers=4"),
+    ("lane-script-accepts-any-memory-string", LANE_SCRIPT, '[[ "$shard_memory" =~ ^[1-9][0-9]*[bkmg]$ ]]',
+     '[[ -n "$shard_memory" ]]'),
+    ("lane-script-does-not-pass-the-workers-in", LANE_SCRIPT, "-e SHARD_COUNT -e SHARD_WORKERS", "-e SHARD_COUNT"),
+    ("tier-script-hard-codes-n", TIER_SCRIPT, 'workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)',
+     "workers=(-n 4 --dist loadfile)"),
+])
+def test_a_shard_sized_by_a_hard_coded_value_fails(tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, source, old, new, name=name)
+    jenkinsfile = planted if source == JENKINSFILE else JENKINSFILE
+    lane = planted if source == LANE_SCRIPT else LANE_SCRIPT
+    tier = planted if source == TIER_SCRIPT else TIER_SCRIPT
+    assert check_shard_sizing_comes_from_per_shard_inputs(jenkinsfile, lane, tier), name
 
 
 @pytest.mark.parametrize("name,old,new", [

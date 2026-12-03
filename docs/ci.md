@@ -79,9 +79,18 @@ the shard's.
 | E2E full (full matrix) | 120 min | docker-tier | 4 CPUs, 12 GB, 4096 pids, host docker socket | `pytest -m "e2e and not browser"` |
 | Browser full (full matrix) | 60 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m browser` |
 
-A shard's limits are `--cpus=4 --memory=12g --pids-limit=4096` on the pinned python image
+A shard's limits are `--cpus=4 --memory=12g --pids-limit=4096` by default, on the pinned python image
 (`python:3.12.3`), with the host docker socket added for an e2e-gate shard (docker-tier
-image). No node carries `e2e`, `browser` and `gate` today: the browser gate then collects nothing,
+image). The CPUs, the memory and the pytest-xdist worker count (`-n`, 4 by default) are per-shard
+inputs: the job parameters `SHARD_CPUS`, `SHARD_MEMORY` and `SHARD_WORKERS`, empty by default, which
+the Jenkinsfile hands to the shard stage as environment values. The Jenkinsfile writes no CPU or
+memory number on the shard path: it passes `--shard-sizing` and `ci/jenkins-lane.sh` resolves the
+values (rejecting anything but a positive integer for CPUs and workers and digits with one of b, k, m,
+g for memory), passes `--cpus` and `--memory` to `docker run`, and hands `SHARD_WORKERS` to
+`ci/jenkins-tier.sh`, which uses it as `-n`. A small node gives each worker about 1.4 GB, for example
+`SHARD_CPUS=2`, `SHARD_WORKERS=2` and `SHARD_MEMORY=2800m`. Keep the worker count at or below the CPU count.
+`RALPHD_LANE_DRY_RUN=1` prints the resolved options and the worker count without starting anything
+(the lane script's test uses it). No node carries `e2e`, `browser` and `gate` today: the browser gate then collects nothing,
 pytest exits 5 and `ci/jenkins-tier.sh browser-gate` says so and passes. Any other
 non-zero status, a failure included, fails the lane.
 

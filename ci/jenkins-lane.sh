@@ -28,15 +28,43 @@
 # tests' own ImageSet refuse a build too (RALPHD_L2_REGISTRY: the registry to pull from).
 #
 # Extra options before `--` go to `docker run` as they are (CPU, memory and
-# pid limits, the docker socket).
+# pid limits, the docker socket). The one exception is the token --shard-sizing: a shard stage
+# asks for its sizing by it and this script resolves it from the shard's own inputs, so a small
+# node is not given the dedicated agent's numbers:
+#   SHARD_CPUS     docker --cpus (a positive integer; default 4)
+#   SHARD_MEMORY   docker --memory (digits and one of b, k, m, g; default 12g)
+#   SHARD_WORKERS  pytest-xdist -n of the unit, component and browser-free shards (default 4)
+# The resolved workers value is passed into the container as SHARD_WORKERS (ci/jenkins-tier.sh).
+# RALPHD_LANE_DRY_RUN=1 prints the resolved `docker run` options and the workers value and exits
+# before the lane touches git or docker (the lane script's own test drives it).
 set -euo pipefail
 
 lane=${1:?usage}; minutes=${2:?usage}; image=${3:?usage}; shift 3
 opts=()
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do opts+=("$1"); shift; done
+shard_sizing=0
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+  if [ "$1" = "--shard-sizing" ]; then shard_sizing=1; else opts+=("$1"); fi
+  shift
+done
 [ "${1:-}" = "--" ] || { echo "ci/jenkins-lane.sh: missing -- before the command" >&2; exit 2; }
 shift
 [ "$#" -gt 0 ] || { echo "ci/jenkins-lane.sh: no command" >&2; exit 2; }
+
+if [ "$shard_sizing" = 1 ]; then
+  shard_cpus=${SHARD_CPUS:-4}
+  shard_memory=${SHARD_MEMORY:-12g}
+  shard_workers=${SHARD_WORKERS:-4}
+  [[ "$shard_cpus" =~ ^[1-9][0-9]*$ ]] || { echo "ci/jenkins-lane.sh: SHARD_CPUS must be a positive integer, got '$shard_cpus'" >&2; exit 2; }
+  [[ "$shard_memory" =~ ^[1-9][0-9]*[bkmg]$ ]] || { echo "ci/jenkins-lane.sh: SHARD_MEMORY must be digits and one of b, k, m, g, got '$shard_memory'" >&2; exit 2; }
+  [[ "$shard_workers" =~ ^[1-9][0-9]*$ ]] || { echo "ci/jenkins-lane.sh: SHARD_WORKERS must be a positive integer, got '$shard_workers'" >&2; exit 2; }
+  opts=("--cpus=$shard_cpus" "--memory=$shard_memory" "${opts[@]}")
+  export SHARD_WORKERS="$shard_workers"
+fi
+if [ "${RALPHD_LANE_DRY_RUN:-}" = 1 ]; then
+  echo "docker-options: ${opts[*]:-}"
+  echo "workers: ${SHARD_WORKERS:-}"
+  exit 0
+fi
 
 ws=${WORKSPACE:-$PWD}
 commit=${GIT_COMMIT:-$(git -C "$ws" rev-parse HEAD)}
@@ -91,7 +119,7 @@ docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   -e RALPHD_TIMEOUT_EVIDENCE_DIR="$root/evidence" \
   -e ALLURE_RUNNER_IMAGE="$image" \
   -e GIT_COMMIT="$commit" -e BRANCH_NAME -e JOB_NAME -e BUILD_NUMBER -e BUILD_URL \
-  -e RALPHD_RUN_ID -e RALPHD_EXPECT_ARCH -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT \
+  -e RALPHD_RUN_ID -e RALPHD_EXPECT_ARCH -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT -e SHARD_WORKERS \
   -e RALPHD_L2_NO_BUILD=1 -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" \
   "${wheelhouse_opts[@]}" "${opts[@]}" \
   "$image" bash "$root/src/ci/jenkins-lane-entry.sh" "$@" &
