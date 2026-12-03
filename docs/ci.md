@@ -39,7 +39,7 @@ the pipeline itself holds. Each stage that needs a node asks for one.
 
 | stage | what it does |
 |---|---|
-| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
+| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, builds and stashes one for each other architecture the stage labels run on, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
 | Gate | One `parallel` map of self-contained stages, below. A failed shard or lane marks the build red; the others still finish. |
 | Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set: the arm64 image build and an arm64 worker, below. |
 | Risky paths | The last stage: reports whether the full matrix is required for this branch's diff against main, [below](#the-risky-path-rule). |
@@ -274,19 +274,31 @@ with a `.complete` marker last.
 
 Prepare builds it (`ci/jenkins-wheelhouse.sh build`, in a container of the pinned python image,
 the one step that reaches an index; a complete directory is reused) and copies it into
-`.wheelhouse-stash/` for a Jenkins stash (`wheelhouse`). A shard stage or a lane then reaches it one of two ways:
+`.wheelhouse-stash/` for a Jenkins stash. The wheels are built for the machine that ran the build,
+so there is one wheelhouse and one stash per architecture: the stash is named `wheelhouse-<arch>`
+(`ci/jenkins-wheelhouse.sh stash-name`) and holds only that architecture's directory
+(`stash-includes`). Prepare builds on its own node, then `prepareOtherWheelhouses` visits one node of
+each other label in `stageLabels()` (the shard label parameters, the image node, the lanes' labels,
+the full matrix's only when it runs) and builds and stashes there when that node's architecture has
+none yet. Each architecture is therefore built once, natively, and a label has to name agents of one
+architecture. A shard stage or a lane then reaches its wheelhouse one of two ways:
 `ci/jenkins-wheelhouse.sh locate` finds it at the cached path on an agent that has built or
-unstashed it, otherwise the stage unstashes Prepare's copy. It is mounted read-only into the lane's
+unstashed it, otherwise the stage unstashes the stash of its own architecture and asks again. A cold
+agent of any prepared architecture gets its own wheels, never another's, and a node of an
+unprepared architecture fails saying so. It is mounted read-only into the lane's
 container and `ci/jenkins-venv.sh` makes `.venv` from it: `ci/wheelhouse.py install` runs
 `pip install --no-index --find-links <wheelhouse>` and then installs the project itself
 editable with `--no-deps --no-build-isolation`. With no wheelhouse the install fails, it never falls
 back to an index. The controller installs `coverage` from it the same way.
 
 The component tests (`tests/component/docs/test_wheelhouse.py`) prove the hash is stable and moves
-with the lock, and build a wheelhouse and install from it with the index set to an address that
+with the lock, run the real delivery script as agents of both architectures (Prepare on each, then a
+cold agent of each locating its own wheelhouse after its own stash is unstashed), and build a
+wheelhouse and install from it with the index set to an address that
 cannot answer. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
 script that does not install from `$WHEELHOUSE`, and a `pip install` of the wheelhouse module without
-`--no-index`.
+`--no-index`, and one that stashes or unstashes a wheelhouse without the architecture in its name
+or leaves out a stage label.
 
 ## The shard plan
 

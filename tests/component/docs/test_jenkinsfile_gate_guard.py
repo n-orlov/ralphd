@@ -33,6 +33,7 @@ PLAN = REPO / "ci" / "shard-plan.json"
 LANE_SCRIPT = REPO / "ci" / "jenkins-lane.sh"
 VENV_SCRIPT = REPO / "ci" / "jenkins-venv.sh"
 WHEELHOUSE_PY = REPO / "ci" / "wheelhouse.py"
+WHEELHOUSE_SH = REPO / "ci" / "jenkins-wheelhouse.sh"
 
 MAX_STAGE_MINUTES = 30
 RETRY = "retry(count: 2, conditions: [agent(), nonresumable()])"
@@ -318,6 +319,50 @@ def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script:
     return problems
 
 
+def check_wheelhouse_is_delivered_per_architecture(jenkinsfile: Path, wheelhouse_sh: Path) -> list[str]:
+    """Prepare makes one wheelhouse per architecture the configured stage labels run on and
+    stashes each under that architecture's own name. A stage that does not find it cached takes
+    the stash of its own architecture, and a node of an unprepared architecture fails: nothing
+    in it builds, installs from an index, or unstashes a fixed name."""
+    code = _code(jenkinsfile.read_text())
+    script = wheelhouse_sh.read_text()
+    problems = []
+    prepare = _stage_body(code, "Prepare")
+    if "prepareOtherWheelhouses(prepared)" not in prepare:
+        problems.append("Prepare does not prepare the wheelhouses of the other stage labels")
+    if "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name')" not in prepare:
+        problems.append("Prepare stashes its wheelhouse under a name other than the architecture's")
+    others = _method(code, "prepareOtherWheelhouses")
+    for want in ("stageLabels()", "node(labels[i])", "ci/jenkins-wheelhouse.sh arch", "if (!prepared[arch])",
+                 "ci/jenkins-wheelhouse.sh build", "ci/jenkins-wheelhouse.sh stage",
+                 "ci/jenkins-wheelhouse.sh stash-name", "ci/jenkins-wheelhouse.sh stash-includes"):
+        if want not in others:
+            problems.append(f"prepareOtherWheelhouses lacks {want!r}")
+    labels = _method(code, "stageLabels")
+    for want in ("agentLabel()", "dockerAgentLabel()", "imageAgentLabel()", "laneLabel(lanes[i])",
+                 "GATE_LANES", "FULL_LANES"):
+        if want not in labels:
+            problems.append(f"stageLabels leaves out {want!r}")
+    path = _method(code, "wheelhousePath")
+    if "unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name')" not in path:
+        problems.append("wheelhousePath unstashes a name other than its own architecture's")
+    if "unstash 'wheelhouse'" in code:
+        problems.append("a stage unstashes the architecture-less 'wheelhouse'")
+    if "error(" not in path:
+        problems.append("wheelhousePath does not fail on a node whose architecture was not prepared")
+    for body, where in ((path, "wheelhousePath"), (others, "prepareOtherWheelhouses")):
+        if re.search(r"pip |--index|--extra-index", body):
+            problems.append(f"{where} reaches for an index")
+    for command in ("arch", "stash-name", "stash-includes"):
+        if f"\n  {command})" not in script:
+            problems.append(f"ci/jenkins-wheelhouse.sh has no {command} command")
+    if "rm -rf \"$ws/.wheelhouse-stash\"\n" in script:
+        problems.append("stage wipes the other architectures' stash")
+    if "$arch" not in script.split("  stash-name)", 1)[-1].split(";;", 1)[0]:
+        problems.append("stash-name does not name the architecture")
+    return problems
+
+
 def check_installs_come_from_the_offline_wheelhouse(jenkinsfile: Path, tier_script: Path,
                                                     lane_script: Path, venv_script: Path,
                                                     wheelhouse_py: Path) -> list[str]:
@@ -338,7 +383,7 @@ def check_installs_come_from_the_offline_wheelhouse(jenkinsfile: Path, tier_scri
                                          else "sh laneCommand(lane)"):
             problems.append(f"{method} runs before it has a wheelhouse")
     path = _method(code, "wheelhousePath")
-    if "unstash 'wheelhouse'" not in path or "ci/jenkins-wheelhouse.sh locate" not in path:
+    if "unstash" not in path or "ci/jenkins-wheelhouse.sh locate" not in path:
         problems.append("wheelhousePath does not take the cached path or the stash")
     script = tier_script.read_text()
     for arm in TIER_ARMS:
@@ -692,6 +737,34 @@ def test_a_planted_shard_stage_or_lane_that_installs_without_the_offline_wheelho
             paths[key] = planted
     assert check_installs_come_from_the_offline_wheelhouse(
         paths["jenkinsfile"], paths["tier"], paths["lane"], paths["venv"], paths["py"]), name
+
+
+def test_the_wheelhouse_is_delivered_per_architecture():
+    assert check_wheelhouse_is_delivered_per_architecture(JENKINSFILE, WHEELHOUSE_SH) == []
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("prepare-skips-the-other-labels", JENKINSFILE, "          prepareOtherWheelhouses(prepared)\n", ""),
+    ("one-stash-for-every-architecture", JENKINSFILE,
+     "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                includes",
+     "stash name: 'wheelhouse',\n                includes"),
+    ("other-labels-never-visited", JENKINSFILE, "    node(labels[i]) {\n      checkout scm", "    node(agentLabel()) {\n      checkout scm"),
+    ("every-arch-assumed-prepared", JENKINSFILE, "      if (!prepared[arch]) {", "      if (true) {"),
+    ("docker-label-not-a-stage-label", JENKINSFILE, "[agentLabel(), dockerAgentLabel(), imageAgentLabel()]", "[agentLabel()]"),
+    ("lane-labels-not-stage-labels", JENKINSFILE, "    labels << laneLabel(lanes[i])\n", ""),
+    ("shard-unstashes-a-fixed-name", JENKINSFILE,
+     "unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim()", "unstash 'wheelhouse-amd64'"),
+    ("unprepared-arch-passes-silently", JENKINSFILE, "      error('no ' + arch", "      echo('no ' + arch"),
+    ("stage-wipes-the-other-stash", WHEELHOUSE_SH, "    mkdir -p \"$ws/.wheelhouse-stash\"\n    if",
+     "    rm -rf \"$ws/.wheelhouse-stash\"\n    mkdir -p \"$ws/.wheelhouse-stash\"\n    if"),
+    ("stash-name-ignores-the-arch", WHEELHOUSE_SH, 'echo "wheelhouse-$arch"', 'echo "wheelhouse"'),
+    ("no-arch-command", WHEELHOUSE_SH, "\n  arch)\n", "\n  architecture)\n"),
+])
+def test_a_planted_wheelhouse_that_is_not_delivered_per_architecture_fails(tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, source, old, new, name=name)
+    jenkinsfile = planted if source == JENKINSFILE else JENKINSFILE
+    script = planted if source == WHEELHOUSE_SH else WHEELHOUSE_SH
+    assert check_wheelhouse_is_delivered_per_architecture(jenkinsfile, script), name
 
 
 # The nine planted nodes: collected nodes whose markers no gate or full-matrix selection picks.

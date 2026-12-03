@@ -114,9 +114,7 @@ def imageExpr(String image) {
 // Prepare's image step on the current node: every L2 role, install variant and lane image, once,
 // through ImageSet. Sets the lane image tags the stages read.
 def prepareImages() {
-  if (sh(returnStatus: true, script: 'ci/jenkins-wheelhouse.sh locate >/dev/null') != 0) {
-    unstash 'wheelhouse'
-  }
+  wheelhousePath()
   def refs = [:]
   def lines = sh(returnStdout: true, script: 'ci/jenkins-images.sh').trim().split('\n')
   for (int i = 0; i < lines.size(); i++) {
@@ -133,15 +131,65 @@ def prepareImages() {
 }
 
 // The wheelhouse a stage installs its venv from: the cached path when it is complete on this
-// node, else the stash Prepare made. Never built here.
+// node, else the stash Prepare made for this node's architecture (wheelhouse-<arch>). Never
+// built here: a node whose architecture Prepare did not build for fails with that said, it
+// never reaches an index.
 def wheelhousePath() {
   def locate = 'ci/jenkins-wheelhouse.sh locate'
   def path = sh(returnStdout: true, script: locate + ' || true').trim()
   if (!path) {
-    unstash 'wheelhouse'
+    def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+    try {
+      unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim()
+    } catch (err) {
+      error('no ' + arch + ' wheelhouse was prepared for this node (' + env.NODE_NAME + '): a stage label must name agents of one architecture')
+    }
     path = sh(returnStdout: true, script: locate).trim()
   }
   return path
+}
+
+// Every distinct label a configured stage of this build runs on: the shards' two label
+// parameters, the image node, and the lanes' labels (the full matrix's only when it runs).
+def stageLabels() {
+  def labels = [agentLabel(), dockerAgentLabel(), imageAgentLabel()]
+  def lanes = GATE_LANES + (env.CI_NIGHTLY == 'true' ? FULL_LANES : [])
+  for (int i = 0; i < lanes.size(); i++) {
+    labels << laneLabel(lanes[i])
+  }
+  def distinct = []
+  for (int i = 0; i < labels.size(); i++) {
+    if (!distinct.contains(labels[i])) {
+      distinct << labels[i]
+    }
+  }
+  return distinct
+}
+
+// The wheelhouse of each architecture the other stage labels run on, one node of each label
+// (Prepare's own node did its own). A wheelhouse is built where it runs, in a container of
+// PY_IMAGE for that architecture, so each architecture is prepared once, on a node of it, and
+// stashed under its own name: a cold agent of any prepared architecture unstashes its own.
+def prepareOtherWheelhouses(Map prepared) {
+  def labels = stageLabels()
+  for (int i = 0; i < labels.size(); i++) {
+    if (labels[i] == agentLabel()) {
+      continue
+    }
+    node(labels[i]) {
+      checkout scm
+      def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+      if (!prepared[arch]) {
+        sh 'ci/jenkins-reap.sh'
+        sh 'git clean -ffdxq'
+        sh 'ci/jenkins-wheelhouse.sh build'
+        sh 'ci/jenkins-wheelhouse.sh stage'
+        stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+              includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+        prepared[arch] = true
+      }
+    }
+  }
 }
 
 // What a shard stage runs: ci/jenkins-lane.sh around ci/jenkins-tier.sh shard <id>.
@@ -323,11 +371,17 @@ pipeline {
         sh 'git clean -ffdxq'
         script {
           // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
-          // at WHEELHOUSE_DIR and stashed for stages on agents without that path.
+          // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
           env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
           sh 'ci/jenkins-wheelhouse.sh build'
           sh 'ci/jenkins-wheelhouse.sh stage'
-          stash name: 'wheelhouse', includes: '.wheelhouse-stash/**'
+          stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+          // The same, on one node of each other stage label, so an agent of another architecture
+          // has a wheelhouse built for it.
+          def prepared = [:]
+          prepared[sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()] = true
+          prepareOtherWheelhouses(prepared)
           // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on one node of the
           // image label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
           onImageAgent {

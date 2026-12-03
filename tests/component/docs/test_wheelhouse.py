@@ -4,7 +4,9 @@ written by hand and `pip wheel` runs against a local directory."""
 
 from __future__ import annotations
 
+import glob
 import importlib.util
+import os
 import subprocess
 import sys
 import zipfile
@@ -175,3 +177,138 @@ def test_only_keeps_the_named_requirements(tmp_path, source):
     gone = subprocess.run([str(venv / "bin" / "python"), "-c", "import pkg_a"],
                           capture_output=True, text=True)
     assert gone.returncode != 0
+
+
+# --- one wheelhouse per architecture, delivered to a cold agent of any prepared architecture ------
+
+DELIVERY = REPO / "ci" / "jenkins-wheelhouse.sh"
+LOCK = "example-lock"
+
+
+class Agent:
+    """One agent: its own wheelhouse cache directory and job workspace, and the machine
+    architecture `uname -m` reports. It runs the real ci/jenkins-wheelhouse.sh, and stands in
+    for Jenkins' stash and unstash by copying (dotfiles included, as Ant patterns do) the files the script's own `stash-includes`
+    pattern names between workspaces."""
+
+    def __init__(self, root: Path, name: str, machine: str, *, cached: tuple[str, ...] = ()):
+        self.machine = machine
+        self.cache = root / f"{name}-cache"
+        self.workspace = root / f"{name}-workspace"
+        self.workspace.mkdir()
+        self.bin = root / f"{name}-bin"
+        self.bin.mkdir()
+        uname = self.bin / "uname"
+        uname.write_text(f'#!/bin/sh\necho "{machine}"\n')
+        uname.chmod(0o755)
+        for arch in cached:
+            self.make(self.cache / f"{LOCK}-{arch}")
+
+    @staticmethod
+    def make(directory: Path) -> None:
+        directory.mkdir(parents=True)
+        (directory / ".complete").touch()
+        (directory / "wheel.whl").write_text(directory.name)
+
+    def run(self, *args: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", WHEELHOUSE_LOCK=LOCK,
+                   WHEELHOUSE_DIR=str(self.cache), WORKSPACE=str(self.workspace))
+        return subprocess.run([str(DELIVERY), *args], env=env, capture_output=True, text=True)
+
+    def out(self, *args: str) -> str:
+        done = self.run(*args)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    def stash(self) -> tuple[str, dict[str, bytes]]:
+        pattern = self.out("stash-includes")
+        files = {}
+        for hit in glob.glob(str(self.workspace / pattern), recursive=True, include_hidden=True):
+            path = Path(hit)
+            if path.is_file():
+                files[str(path.relative_to(self.workspace))] = path.read_bytes()
+        return self.out("stash-name"), files
+
+    def unstash(self, stashes: dict[str, dict[str, bytes]], name: str | None = None) -> None:
+        for rel, data in stashes[name or self.out("stash-name")].items():
+            target = self.workspace / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+
+def prepare(agent: Agent, stashes: dict[str, dict[str, bytes]]) -> None:
+    """What Prepare runs on a node: stage the cached wheelhouse and stash it by architecture."""
+    agent.out("stage")
+    name, files = agent.stash()
+    stashes[name] = files
+
+
+def test_each_architecture_gets_its_own_stash_name_and_pattern(tmp_path):
+    amd, arm = Agent(tmp_path, "a", "x86_64"), Agent(tmp_path, "b", "aarch64")
+    assert (amd.out("arch"), arm.out("arch")) == ("amd64", "arm64")
+    assert (amd.out("stash-name"), arm.out("stash-name")) == ("wheelhouse-amd64", "wheelhouse-arm64")
+    assert amd.out("stash-includes") != arm.out("stash-includes")
+    assert amd.out("stash-includes").endswith("-amd64/**") and arm.out("stash-includes").endswith("-arm64/**")
+
+
+def test_a_cold_agent_of_another_architecture_gets_its_own_wheelhouse_from_prepare(tmp_path):
+    """The mixed-architecture cold-cache probe: Prepare runs on an amd64 node and, for the
+    arm64 label, on an arm64 node. A shard on a cold arm64 agent, and one on a cold amd64
+    agent, each locate nothing at their cache, unstash their architecture's stash and then
+    locate a complete wheelhouse of their own architecture. Nothing is built there."""
+    stashes: dict[str, dict[str, bytes]] = {}
+    prepare(Agent(tmp_path, "prep-amd", "x86_64", cached=("amd64",)), stashes)
+    prepare(Agent(tmp_path, "prep-arm", "aarch64", cached=("arm64",)), stashes)
+    assert sorted(stashes) == ["wheelhouse-amd64", "wheelhouse-arm64"]
+    for machine, arch in (("aarch64", "arm64"), ("x86_64", "amd64"), ("arm64", "arm64")):
+        shard = Agent(tmp_path, f"cold-{machine}", machine)
+        assert shard.run("locate").returncode == 1
+        shard.unstash(stashes)
+        located = shard.out("locate")
+        assert located.endswith(f"{LOCK}-{arch}"), located
+        assert (Path(located) / "wheel.whl").read_text() == f"{LOCK}-{arch}"
+        assert shard.run("locate").returncode == 0
+
+
+def test_the_other_architectures_stash_never_satisfies_a_cold_agent(tmp_path):
+    """The finding's probe: staging on amd64 alone leaves an arm64 agent with nothing to locate,
+    and the amd64 stash unstashed on it does not change that."""
+    stashes: dict[str, dict[str, bytes]] = {}
+    prepare(Agent(tmp_path, "prep", "x86_64", cached=("amd64", "arm64")), stashes)
+    assert list(stashes) == ["wheelhouse-amd64"]
+    assert all(f"{LOCK}-arm64" not in rel for rel in stashes["wheelhouse-amd64"])
+    arm = Agent(tmp_path, "cold-arm", "aarch64")
+    arm.unstash(stashes, "wheelhouse-amd64")
+    assert arm.run("locate").returncode == 1
+
+
+def test_staging_two_architectures_in_one_workspace_keeps_both(tmp_path):
+    """One node that serves two labels of different architectures cannot exist, but a workspace
+    that already holds another architecture's stash must keep it when this one is staged."""
+    amd = Agent(tmp_path, "mixed", "x86_64", cached=("amd64",))
+    amd.out("stage")
+    other = amd.workspace / ".wheelhouse-stash" / f"{LOCK}-arm64"
+    Agent.make(other)
+    amd.out("stage")
+    assert (other / ".complete").is_file()
+    assert (amd.workspace / ".wheelhouse-stash" / f"{LOCK}-amd64" / ".complete").is_file()
+
+
+def test_staging_from_an_unstashed_wheelhouse_keeps_it(tmp_path):
+    """A node that unstashed its wheelhouse and stages again (Prepare on an agent that had only the
+    stash) must not delete the one directory it would copy from."""
+    stashes: dict[str, dict[str, bytes]] = {}
+    prepare(Agent(tmp_path, "prep", "aarch64", cached=("arm64",)), stashes)
+    cold = Agent(tmp_path, "cold", "aarch64")
+    cold.unstash(stashes)
+    cold.out("stage")
+    assert cold.run("locate").returncode == 0
+
+
+def test_an_agent_with_the_cache_needs_no_stash_and_a_missing_architecture_is_not_built(tmp_path):
+    warm = Agent(tmp_path, "warm", "aarch64", cached=("arm64",))
+    assert warm.out("locate") == str(warm.cache / f"{LOCK}-arm64")
+    cold = Agent(tmp_path, "cold", "aarch64")
+    done = cold.run("locate")
+    assert done.returncode == 1 and done.stdout == ""
+    assert not (cold.cache).exists(), "locate must not build or create the cache"

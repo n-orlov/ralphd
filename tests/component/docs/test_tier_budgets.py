@@ -1230,8 +1230,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-01 second retry: +7 dispatch-shadow nodes in tests/unit/test_jenkinsfile_guard.py and
     # +7 arm64 tier-run nodes in tests/component/docs/test_jenkinsfile_gate_guard.py, measured
     # `-m fast --collect-only` -> 10325/623, `-m smoke` -> 8355/492.
-    "fast": {"tests": 10325, "modules": 623},
-    "smoke": {"tests": 8355, "modules": 492},
+    # Cure 01-02: +6 delivery nodes in tests/component/docs/test_wheelhouse.py and +12 per-architecture
+    # wheelhouse guard nodes in tests/component/docs/test_jenkinsfile_gate_guard.py, measured
+    # `-m fast --collect-only` -> 10343/623, `-m smoke` -> 8373/492.
+    "fast": {"tests": 10343, "modules": 623},
+    "smoke": {"tests": 8373, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1339,7 +1342,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-03 retry: +13 layout-guard nodes, measured `-m component --collect-only` -> 8741/539.
     # Cure 01-01 second retry: +7 arm64 tier-run nodes in test_jenkinsfile_gate_guard.py, measured
     # `-m component --collect-only` -> 8748/539.
-    "component": {"tests": 8748, "modules": 539},
+    # Cure 01-02: +18 per-architecture wheelhouse nodes, measured `-m component --collect-only`
+    # -> 8766/539.
+    "component": {"tests": 8766, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
