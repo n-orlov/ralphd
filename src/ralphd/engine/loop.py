@@ -42,6 +42,7 @@ from . import hat_tools
 from . import ladder
 from . import petitions
 from . import plan_ingestion
+from . import prd_brief
 from . import privsep
 from . import spend_caps as spend_caps_mod
 from . import redact
@@ -587,6 +588,13 @@ class LoopSupervisor:
         # `_ask_router`), so they get no `iterations/NNNN/` directory of
         # their own.
         self._router_calls = 0
+        # v0.40.2: the PRD hashes this process has already asked the brief
+        # hat about (`prd_brief.ensure_brief`): one attempt per PRD content
+        # per engine process, whatever its outcome.
+        self._brief_attempted: set[str] = set()
+        # ... and the sequence number of its transcripts
+        # (`artifacts/brief/NNNN.jsonl`), continued past any already on disk.
+        self._brief_calls = 0
         # Task 002 (#60 pillar 3): sequence number for this process's own
         # contract re-ask transcripts (`artifacts/contract/NNNN.jsonl`) --
         # the same shape `self._router_calls` establishes for `_ask_router`,
@@ -2071,6 +2079,11 @@ class LoopSupervisor:
         # `extra` carries `petitions.REMEDY_SHAPE_RULE`.
         parts = [petitions.render_adjudication_only_blocks(
             self.prompt_text(prompt_name or phase), extra)]
+        # v0.40.2: the PRD brief, for the worker, task-verify and steer hats
+        # only, just before the job context that names the full PRD's path.
+        # Read from the cache `_ensure_prd_brief` filled before the dispatch;
+        # a missing, failed or stale brief adds nothing.
+        parts.append(self._prd_brief_section(phase, prd))
         parts.append("\n\n## Job context\n")
         parts.append(f"- Run state directory: {self.run.root}\n")
         parts.append(self._workspace_note())
@@ -2114,6 +2127,34 @@ class LoopSupervisor:
         if extra:
             parts.append("\n" + extra)
         return "".join(parts)
+
+    def _prd_brief_section(self, phase: str, prd: Path) -> str:
+        """v0.40.2: the `## The big picture: PRD brief` section of a
+        worker, task-verify or steer prompt, or `''` (another phase, the
+        brief turned off, or no brief for the PRD's current content)."""
+        if phase not in prd_brief.BRIEF_PHASES or not self.cfg.prd_brief:
+            return ""
+        sha = prd_brief.file_sha256(prd)
+        if sha is None:
+            return ""
+        return prd_brief.render_section(
+            phase, prd_brief.cached_brief(self.run.root, sha))
+
+    async def _ensure_prd_brief(self, phase: str) -> None:
+        """v0.40.2: make sure the brief for the PRD's current content
+        exists before a worker, task-verify or steer prompt is built. One
+        side call on the `brief` hat when the cache is missing or stale
+        (a replan's composite PRD is new content); fail-open, except that a
+        spend-cap refusal (`_SpendCapSpent`) propagates exactly as it does
+        from a router call."""
+        if phase not in prd_brief.BRIEF_PHASES or not self.cfg.prd_brief:
+            return
+        await prd_brief.ensure_brief(
+            self.run.root, prd_path(self.run.root) or self.run.prd_file,
+            template=self.prompt_text(prd_brief.PROMPT_NAME),
+            ask=self._ask_brief, model=self.cfg.model_for("brief"),
+            emit=self.run.emit, attempted=self._brief_attempted,
+            reraise=(_SpendCapSpent,))
 
     def _operator_waivers_context(self) -> str:
         """v0.36 (#304): the `## Operator waivers (authoritative)` section
@@ -2720,6 +2761,9 @@ class LoopSupervisor:
         omitted `tier` degrades to the default). Pure pass-through here too.
         """
         self._enforce_spend_caps(phase, tier)
+        # v0.40.2: the PRD brief this phase's prompt carries is written (once
+        # per PRD content) before the dispatch, on its own side call.
+        await self._ensure_prd_brief(phase)
         if phase not in self.INFRA_RETRY_PHASES:
             return await self._run_iteration_once(phase, extra, prompt_name, tier,
                                                   task_id=task_id)
@@ -9579,7 +9623,8 @@ class LoopSupervisor:
 
     async def _run_side_call(self, spend_phase: str, model_hat: str,
                              prompt: str, transcript, *,
-                             usage_phase: str) -> tuple[str, dict]:
+                             usage_phase: str,
+                             timeout_s: float | None = None) -> tuple[str, dict]:
         """v0.39 (#321): the ONE model call an uncounted channel (the router,
         the contract re-ask) makes. It is a dispatch like any other, so it is
         held to the caps exactly like a hat's iteration: the check before the
@@ -9588,7 +9633,9 @@ class LoopSupervisor:
         counted into the hat's and the total's spend counters afterwards.
         None of that touches the iteration budget: no slot is charged and
         `iterations_used` stays as it was. A call a cap interrupted has its
-        answer discarded, and the run then takes the spent cap's outcome."""
+        answer discarded, and the run then takes the spent cap's outcome.
+        `timeout_s` bounds the call (the router's `router_timeout_s` when
+        omitted; the brief passes its own `brief_timeout_s`)."""
         model = self.cfg.model_for(model_hat)
         self._enforce_spend_caps(spend_phase, model=model)
         harness = self.cfg.harness_for(model_hat)
@@ -9598,7 +9645,9 @@ class LoopSupervisor:
             kw["spend_watch"] = watch
         result = await runner.run(
             prompt, transcript, model=model,
-            timeout_s=self.cfg.router_timeout_s, extra_env=current_env(), **kw)
+            timeout_s=(self.cfg.router_timeout_s if timeout_s is None
+                       else timeout_s),
+            extra_env=current_env(), **kw)
         if result.usage:
             self._stamp_billing(result.usage, harness)
             self._accumulate_usage(result.usage, phase=usage_phase, model=model)
@@ -9633,6 +9682,22 @@ class LoopSupervisor:
         return await self._run_side_call(
             "router", "router", prompt, transcript,
             usage_phase="router")
+
+    async def _ask_brief(self, prompt: str) -> tuple[str, dict]:
+        """v0.40.2: the brief hat's one side call (`prd_brief.ensure_brief`):
+        no iteration slot, usage in `usage.byPhase["brief"]`, spend held to
+        the `brief` cap and the total, bounded by `brief_timeout_s`. The
+        transcript is `artifacts/brief/NNNN.jsonl`, numbered past the ones
+        already there so a resumed process never overwrites one."""
+        brief_dir = self.run.artifacts_dir / "brief"
+        brief_dir.mkdir(parents=True, exist_ok=True)
+        self._brief_calls += 1
+        while (brief_dir / f"{self._brief_calls:04d}.jsonl").exists():
+            self._brief_calls += 1
+        transcript = brief_dir / f"{self._brief_calls:04d}.jsonl"
+        return await self._run_side_call(
+            "brief", "brief", prompt, transcript, usage_phase="brief",
+            timeout_s=self.cfg.brief_timeout_s)
 
     @staticmethod
     def _extract_validated_fenced_payload(hat: str, final_text: str | None) -> dict | None:

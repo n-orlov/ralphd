@@ -1374,10 +1374,10 @@ contents, no LLM env values):
               "infraStartupTimeoutS": 150.0, "infraRetryBackoffS": [2, 5, 15, 30, 60, 120, 300],
               "infraRetryBackoffMaxS": 300.0, "infraRetryMax": null, "infraOutageBudgetS": 14400.0,
               "rateLimitMaxWaitS": 86400, "rateLimitPreemptUtilization": 0.95,
-              "routerTimeoutS": 60.0},
-  "flags": {"vigilant": false, "onComplete": "idle", "onCompleteCmd": null, "reflect": false, "peerPlanReview": false, "peerVerdictGate": false, "operatorInputNeededPause": true, "inputTimeoutMin": 60, "midPlanReview": false, "routeTaskSelection": true},
+              "routerTimeoutS": 60.0, "briefTimeoutS": 300.0},
+  "flags": {"vigilant": false, "onComplete": "idle", "onCompleteCmd": null, "reflect": false, "peerPlanReview": false, "peerVerdictGate": false, "operatorInputNeededPause": true, "inputTimeoutMin": 60, "midPlanReview": false, "routeTaskSelection": true, "prdBrief": true},
   "contracts": {"retryMax": 2, "judgeRetryMax": 2},  // response-contract re-prompt policy, task 010; judgeRetryMax caps the judging-hat retry on a truncated or empty reply
-  "model": {"model": null, "routerModel": null, "overrides": {}, "thinking": null,
+  "model": {"model": null, "routerModel": null, "briefModel": null, "overrides": {}, "thinking": null,
              "thinkingOverrides": {}, "harnesses": {"planning": "pi", "worker": "pi"}},
   "pricing": null,                 // or the resolved host-side rate table, see below
   "priceStrategy": "none",         // "none" | "aws" — may a built-in rate table derive a cost?
@@ -1396,6 +1396,19 @@ after `model.overrides.router` and before falling back to `model` directly
 — see `routerTimeoutS` below for the router's latency budget and
 `usage.byPhase.router` for how its cost is accounted, folded in alongside the
 five hat phases without ever counting as a work iteration.
+
+`model.briefModel` (`job.yaml` key `brief_model`, env `RALPHD_BRIEF_MODEL`,
+v0.40.2, SPEC §4.8) is the `brief` hat's own model key, checked before
+`model.overrides.brief`; with neither set the brief hat takes the router's
+whole resolution. `flags.prdBrief` (`job.yaml` key `prd_brief`, default
+`true`; `ralphctl start --no-prd-brief` writes `false`) turns the PRD brief
+on: before a worker, task-verify or steer prompt is built, the engine makes
+sure `<run>/prd-brief.md` holds a brief of the current PRD (one side call per
+PRD content, accounted as `usage.byPhase.brief`, never an iteration) and puts
+it in those prompts under `## The big picture: PRD brief`. It emits
+`prd_brief.generated` (`model`, `words`, `sha256`, `prd`) or, when the call
+fails or answers with fewer than 100 words, `prd_brief.failed` (`model`,
+`sha256`, `reason`) and the prompts go without it.
 
 `flags.peerPlanReview`/`flags.peerVerdictGate` (`job.yaml` keys
 `peer_plan_review`/`peer_verdict_gate`, `ralphctl start --peer-plan-review`/
@@ -1455,6 +1468,7 @@ The infra-fault (LLM endpoint/network outage) budgets, all settable in
 | `rateLimitMaxWaitS` | `rate_limit_max_wait_s` | `86400` (1 day) | the ceiling on the run's total rate-limit waiting: a rate-limit wait that would pass it does not start, and the run ends `failed` with the rate-limit-ceiling `ending`; `ralphctl resume <run> --rate-limit-wait +N` raises it and resumes the run, whose new engine process starts the count from zero. Changeable in flight with `PATCH /config/budget` `rateLimitMaxWaitS` |
 | `rateLimitPreemptUtilization` | `rate_limit_preempt_utilization` | `0.95` | a `claude-code` iteration does not start while that harness's last rate-limit report is `allowed_warning` at or above this utilization (0–1); the loop waits for that window's reset first (a `rate_limit_wait_started` with `reason: "preempt"`). A run with no report, and a pi hat, never wait here |
 | `routerTimeoutS` | `router_timeout_s` / `RALPHD_ROUTER_TIMEOUT_S` | `60.0` | task 018 (requirement E): the wall-clock cap on a single router call (`engine.router.decide`, via `LoopSupervisor._ask_router`, model resolved from `model.routerModel`/`router_model` — see above) — a hung router call cannot stall the loop; a timeout counts as one failed attempt against `contracts.retryMax`, then the declared fallback edge is taken |
+| `briefTimeoutS` | `brief_timeout_s` / `RALPHD_BRIEF_TIMEOUT_S` | `300.0` | v0.40.2 (SPEC §4.8): the wall-clock cap on the `brief` hat's one side call that writes the PRD brief; a timeout is a failed brief (`prd_brief.failed`), and the prompts go without it |
 
 `contracts.retryMax` (`contract_retry_max` / `RALPHD_CONTRACT_RETRY_MAX`, default
 `2`) is how many re-prompts a hat gets after its first attempt before a
@@ -1744,7 +1758,7 @@ directly: there is no `ralphctl llm set` wrapper in v0.6 (docs/cli.md). `204`.
 
 ## Versioning
 
-`GET /version` → `{"ralphd": "0.40.1", "api": 1}` — the package version and the
+`GET /version` → `{"ralphd": "0.40.2", "api": 1}` — the package version and the
 API contract version (`ralphd.API_VERSION`), and nothing else: the engine does
 not report pi's version here (`GET /iterations` reports the model each iteration
 actually used, which is the version-shaped question operators ask). Breaking API

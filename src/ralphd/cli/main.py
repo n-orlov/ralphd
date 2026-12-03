@@ -1875,6 +1875,10 @@ _TEMPLATE_SCALAR_FIELDS = {
     # resolves to the same `True` the engine's own `JobConfig.
     # route_task_selection` default would apply anyway.
     "route_task_selection": True,
+    # v0.40.2: the PRD brief (worker/verify/steer prompts) is ON by default,
+    # the same shape as `route_task_selection` just above; `--no-prd-brief`
+    # turns it off.
+    "prd_brief": True,
     # Task 006 (#60 pillar 4 cleanup): `model_strategy`/`fast_model` are
     # RETIRED (see `cmd_config`'s rejection for the config-key half, and
     # `engine/config._migrate_legacy_model_config` for the job.yaml half) --
@@ -2068,10 +2072,13 @@ def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
     3. the `--template`'s `job.yaml` `harnesses:` map;
     4. repeatable `--harness-for HAT=NAME`, in argv order.
 
+    `brief` takes the router's resolved entry unless one of 2-4 names it.
+
     Unlike a model table, an unknown hat or harness name is an error
     (`die(2)`): a typo must not silently run a hat on the wrong harness.
     """
     table = {hat: profile_harness for hat in MODEL_HATS}
+    named: set[str] = set()
     for label, layer in (("registry config.yaml", reg_cfg.get("harnesses")),
                          ("template job.yaml", cfg.get("harnesses"))):
         if layer is None:
@@ -2081,6 +2088,7 @@ def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
         for hat, name in layer.items():
             _check_harness_entry(f"{label} harnesses:", hat, name)
             table[hat] = name
+            named.add(hat)
     for spec in getattr(args, "harness_for", None) or []:
         hat, sep, name = spec.partition("=")
         if not sep or not hat.strip() or not name.strip():
@@ -2089,6 +2097,12 @@ def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
                     f"harnesses: {', '.join(HARNESSES)})")
         _check_harness_entry("--harness-for", hat.strip(), name.strip())
         table[hat.strip()] = name.strip()
+        named.add(hat.strip())
+    # v0.40.2: the brief hat runs where the router runs unless a layer names
+    # it (the engine's own `JobConfig.harness_for` fallback, made explicit
+    # here because job.yaml carries every hat).
+    if "brief" not in named:
+        table["brief"] = table["router"]
     return table
 
 
@@ -2668,6 +2682,9 @@ def cmd_start(args):
         # this dict either -- job.yaml always carries an explicit value, and
         # `resume` (which never rewrites this key) replays it unchanged.
         "route_task_selection": args.route_task_selection,
+        # v0.40.2: resolved by the same loop (explicit `--no-prd-brief` >
+        # template key > hard default `True`), always explicit in job.yaml.
+        "prd_brief": args.prd_brief,
         "model": args.model or (llm_profile.get("model") if llm_profile else None),
         # Task 047 (#177): the display-redacted `--llm-header` map, right
         # beside `model` -- so `ralphctl docs`'s redacted `job.yaml` view
@@ -9540,6 +9557,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "this flag restores the fully deterministic pick "
                         "(engine.scheduler.select_next_task's own order) "
                         "unconditionally")
+    # v0.40.2: ON by default, the same disable-flag shape as
+    # `--no-route-tasks` just above (no `resume` equivalent either).
+    s.add_argument("--no-prd-brief", dest="prd_brief",
+                   action="store_false", default=None,
+                   help="disable the PRD brief: by default the 'brief' hat "
+                        "summarises the PRD once per PRD content and the "
+                        "worker, task-verify and steer prompts carry that "
+                        "summary; this flag leaves those prompts without it")
     s.add_argument("--model", help="pi model ref, e.g. provider/model-id")
     s.add_argument("--model-for", action="append", metavar="HAT=REF",
                    help="per-hat model override (repeatable), e.g. "

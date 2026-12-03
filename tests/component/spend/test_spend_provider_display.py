@@ -42,7 +42,8 @@ SPEND = {"overall": {"review": 38.1, "worker": 3.0, "total": 61.0},
              "overall": {AIGW: 21.4, "anthropic": 39.6},
              "byApproach": {"1": {AIGW: 5.0, "anthropic": 20.7},
                             "2": {AIGW: 16.4, "anthropic": 18.9}}}}
-PROVIDER_LINE = (f"{AIGW} (worker, verify, review, router, plan_review)"
+# `brief` has no entry of its own, so it runs on the router's model (v0.40.2)
+PROVIDER_LINE = (f"{AIGW} (worker, verify, review, router, plan_review, brief)"
                  "  $21.40 / $100 overall · $16.40 / $50 this approach")
 NOTIONAL = "(notional, list-equivalent)"
 
@@ -110,7 +111,8 @@ def test_status_json_gives_every_entry_a_kind_and_one_entry_per_capped_provider(
         ("review", "hat"), (AIGW, "provider"), ("anthropic", "provider"),
         ("total", "total")]
     aigw = doc["spendCaps"][1]
-    assert aigw["hats"] == ["worker", "verify", "review", "router", "plan_review"]
+    assert aigw["hats"] == ["worker", "verify", "review", "router", "plan_review",
+                            "brief"]
     assert aigw["inert"] is False
     assert aigw["overall"] == {"cap": 100.0, "spend": 21.4, "source": "flag"}
     assert aigw["perApproach"] == {"cap": 50.0, "spend": 16.4, "source": "flag"}

@@ -600,6 +600,27 @@ prompt = sys.stdin.read()
 run = os.environ["STUB_RUN_DIR"]
 tasks_file = os.path.join(run, "tasks.json")
 
+# v0.40.2: the brief hat's summariser request (a side call the engine makes
+# before a worker/verify/steer prompt when `prd_brief` is on) is answered
+# here, before any counter, marker or sleep below is touched, so turning the
+# brief on never shifts the scripted sequence of the phases this stub plays.
+# The answer is a canned brief over the engine's 100-word floor; it carries
+# no usage, so it adds nothing to a run's cost or token totals either.
+if "You compress a software requirements document" in prompt:
+    _brief = ("### Goal\nThe stub PRD is implemented task by task and verified. "
+              "This brief is canned by the stub agent.\n"
+              "### Scope and non-goals\n- In: the planned tasks.\n"
+              "- Out: anything the PRD does not name.\n"
+              "### Requirement map\n- R1: every planned task meets its criteria.\n"
+              "### Cross-cutting rules and invariants\n"
+              "- The full PRD wins over this brief wherever they disagree.\n"
+              "- Operator steering outranks both the PRD and this brief.\n"
+              "### How the pieces fit\n- Later tasks build on earlier ones. "
+              + "Each task must be done the way its requirement means it. " * 12)
+    print(json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "content": [{"type": "text", "text": _brief}]}}))
+    sys.exit(0)
+
 # Task 020: the vigilant mini-FSM's terminal (`validated`) is as "done" as
 # the non-vigilant terminal (`completed`) for every purpose the stub itself
 # decides on -- picking a dependency as satisfied, and deciding whether the

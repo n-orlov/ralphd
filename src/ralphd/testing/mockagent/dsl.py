@@ -10,9 +10,9 @@ from pathlib import Path
 # The one directory every layer reads scenarios from (L1 component tests, L2 workers).
 SCENARIO_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
-# The nine hats (`ralphd.engine.config.MODEL_HATS`).
+# The ten hats (`ralphd.engine.config.MODEL_HATS`).
 HATS = ("planning", "worker", "verify", "review", "plan_review", "verdict_gate", "steer",
-        "reflect", "router")
+        "reflect", "router", "brief")
 STEP_KINDS = ("think", "tool_call", "file_edit", "claim", "fail", "hang", "ignore_signal",
               "emit_usage")
 TOP_KEYS = ("name", "description", "expect", "model", "phases", "legacy")

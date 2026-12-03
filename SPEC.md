@@ -584,6 +584,7 @@ out of scope (#319 item 2).
 | `src/ralphd/prompts/task-verify.md` | Vigilant-mode per-task verification against `successCriteria`, reporting through the `verify` response contract (task 118) instead of a `<task-verified>id</task-verified>` sentinel. Rejects only on substance: an absent or wrong deliverable, a red named test, a spec that contradicts the live code, a named command never run, or an exposed secret; prose outside the spec is never a rejection ground. For a `review-cure`-origin task (`state.is_review_cure_origin`, task 003/A.3), `LoopSupervisor._verify_task_extra` folds a "## Checking the rule, not just the listed cases" section into the dispatched prompt (via `build_prompt`'s own `extra` parameter): the task's own `successCriteria` above is the finding's own `cured_when` verbatim, and before validating, the verifier must try at least one case of the same rule that is NOT taken from the finding's own evidence and NOT taken from any test the worker added, rejecting if that case still fails. Absent for a planner/steering-origin task. |
 | `src/ralphd/prompts/reflect.md` | Post-terminal self-reflection: analyse the run and write a report plus an optional prompt/skill diff to `artifacts/reflection/`, touching nothing else, reporting through the `reflect` response contract (task 121) instead of a bare `<promise>REFLECTED</promise>` sentinel. Builtin-only — not in `PROMPT_NAMES`, so not overridable via the prompts API. |
 | `src/ralphd/prompts/steer.md` | v0.14 requirement G (#98, task 009): the `steer` hat's prompt. Reshapes state (inserts/updates/deletes tasks, amends the standing rules) in response to unsettled operator steering; writes no code, holds absolute top priority over any pending/validation-failed task, and reports `{"settled": ..., "notes": ...}` -- never a claim about whether the tasks it touched will pass. Builtin-only, like `reflect.md`. |
+| `src/ralphd/prompts/prd_brief.md` | v0.40.2 (§4.8): the `brief` hat's summariser prompt. Compresses the run's PRD (the composite PRD after a replan, whose "Previous attempt history" earns a lessons section) into a 600-1200 word orientation brief with fixed sections; uses no tools and writes no file. Builtin-only (mount-overridable, not in `PROMPT_NAMES`), like `reflect.md`. |
 | `src/ralphd/prompts/plan_review.md` | v0.14 requirement K (#101, task 018): the opt-in (`peer_plan_review: false` by default) peer plan-review gate's prompt -- runs once after planning, before the worker touches a task, and either approves the fresh plan or objects with findings that route back into a bounded planning revision (`peer_plan_review_max_revisions`, default `2`). Its objection grounds include a paperwork task (a tracked report or record as the deliverable) and an implementation task with no behaviour-failing test. Builtin-only. |
 | `src/ralphd/prompts/verdict_gate.md` | v0.14 requirement L (#101, task 020): the opt-in (`peer_verdict_gate: false` by default), genuinely BLIND peer verdict gate's prompt -- runs once per approach after review's own `verified` verdict, handed only the finished work and the PRD, never the reviewer's reasoning or verdict, and either approves the run's exit or rejects it back into a new approach. Builtin-only. The blindness is an HONOR-SYSTEM limit, not a technical wall: nothing stops the agent subprocess from reading `iterations/`, `events.jsonl` or `output.jsonl` anyway, and nothing in the harness prevents that read before it happens -- so v0.17 requirement D.5 (#125 A) adds a post-hoc check instead (`state.detect_verdict_gate_peek`, called from `LoopSupervisor._record_verdict_gate_peek` at both call sites) that flags a tool call whose arguments mention any of those three paths as a `verdict_gate_peek` event plus a `verdictGatePeeks` entry on the run's status document: a peek is DETECTED after the fact, never PREVENTED, and the flag is a RECORDED OBSERVATION, never a verdict override; see `test_verdict_gate_peek_task020.py`. |
 | `src/ralphd/prompts/judge_retry.md` | The bounded-budget wording appended to a judging hat's retry prompt (`LoopSupervisor._dispatch_verdict_gate`): the previous attempt ran out of output budget, so the hat must emit its verdict payload within a bounded investigation. Never part of a first attempt's prompt. |
@@ -595,6 +596,7 @@ out of scope (#319 item 2).
 | `src/ralphd/engine/tiers.py` | Task 012 (#68 half 2, requirements E/J): the three-tier vocabulary (`trivial < normal < hard`) with `escalate_tier`/`step_down_tier` as the only ordering moves, and `resolve_bundle` — the pure `(hat, effective_tier, host_map) -> HatBundle` resolver, no I/O, no clock, never touching `transitions.TABLE`. `default_host_map` is the one place a `JobConfig` is consulted, delegating to `JobConfig.bundle_for` rather than opening a second model-resolution pathway. Applied at the single dispatch call site in `loop.py` (task 016), never inside the transition table itself. |
 | `src/ralphd/engine/scheduler.py` | Task 115 (#60, requirement C/F): the pure task-selection algorithm (`select_next_task()`) -- validation-failed first, then in-progress, then the `dependsOn`/`priority`-aware pending scheduler, else `None` (the pending step gated on the open plan phase when given the `phases` list, v0.37) -- mirroring `worker.md`'s documented pick rule. Wired into `loop.py`'s `_step_worker` (task 116): the harness runs it and writes the pre-spawn `in-progress` claim itself, before the worker subprocess ever starts (§4.1). |
 | `src/ralphd/engine/router.py` | The harness's single constrained question for a state whose next legal edge is not decidable from disk alone (task 018): deterministic-first (never asks for a state with ≤1 legal edge), one JSON question validated against the table and a schema, bounded by a timeout, falling back to the table's declared choice rather than ever accepting an illegal transition. |
+| `src/ralphd/engine/prd_brief.py` | v0.40.2 (§4.8): the PRD brief. `ensure_brief` returns the cached `prd-brief.md` when `prd-brief.json` records an `ok` brief for the current PRD's SHA-256, else asks the `brief` hat once (fail-open: an exception, an empty answer or one under 100 words records `status: failed`, emits `prd_brief.failed`, and is never retried for that hash in the same process; a spend-cap refusal propagates); `render_section` builds the per-hat `## The big picture: PRD brief` section the worker, task-verify and steer prompts carry. Holds no engine state. |
 | `src/ralphd/engine/contracts.py` | The one validator every hat response contract goes through (task 009, fact 16/#65): per-hat JSON schema declared beside its table entry, `validate_payload()`/`validate_against()` as the sole check, so there is exactly one re-derivation of "does this payload match its schema" in the whole codebase. |
 | `src/ralphd/engine/hat_tools.py` | Task 033 (operator-inserted scope, #114): the steer hat's tool surface WIRED LIVE. `STEER_WIRED_TOOLS` is the one declaration of what the hat can call -- `state.STEER_HAT_TOOLS`'s four entries (never re-listed here) plus `context-read`/`context-write` over the run-context files -- and `extension_source()` renders it into the generated `pi` extension (`pi.registerTool()` per entry, each declaring via `parameters_source()` exactly the top-level keys of its own documented usage payload -- the schema the live tool accepts is the payload `prompts/steer.md` tells the hat to send, and the call is forwarded verbatim) the steer iteration alone is launched with (`LoopSupervisor._hat_extensions` -> `PiRunner.run`'s `-e`), so the registered set cannot drift from the wired set. `SteerToolBroker` is the only thing that EXECUTES a call, in the engine process (the uid that owns `tasks.json` under the #60 privsep boundary), over a request/response spool under `<run>/hat-tools/` that the hat writes into and reads answers from: every applier guarantee therefore holds unchanged (`state.apply_task_status_change` for a `status` key with its documented refusal diagnostics, `origin=steer`/`status=pending` on an insert, a delete refused while another task's `dependsOn` names the target), `tasks.json` is readable but never writable through `context-write`, and every served call emits `steer.tool_call` while every write also emits `steer.context_write` naming the file and the steering entry that caused it. `call()`/`main()` are the hat-side client the extension shells out to (`python -m ralphd.engine.hat_tools <tool>`), so the protocol is written down exactly once; a call nothing serves times out into an answer, never a hang. The same tools run on the `claude-code` harness: `json_schema()` renders each tool's parameters as JSON Schema from the same `_TOOL_PARAMS` declaration, `sdk_tool_specs()` adds the `extension_source` description, `LoopSupervisor._hat_tool_names` hands the live broker's names to the runner, and the wrapper serves them as in-process SDK tools (`mcp__ralphd__<name>`) whose handlers relay through the same spool and broker, so the scope per hat and every applier guarantee are the same on both harnesses. A `codex` hat reaches the same tools through the stdio MCP relay `ralphd.harness.codex_mcp` (`[mcp_servers.ralphd]` in the wrapper's `config.toml`), which relays through `hat_tools.call` identically. |
 | `src/ralphd/engine/findings.py` | The structured findings channel beside `review-findings.md` (task 001, requirement A, #110): `FINDING_SCHEMA` (`severity` enum `blocking|residual`, `curable` bool, `clause`, `evidence`), validated per-element through `contracts.validate_against` — no second validator — and round-tripped through the `review-findings.json` sidecar (`write_findings_json`/`read_findings_json`). The markdown channel is kept unchanged. `compute_verdict` (task 002, requirement A.2, #110) is the ONE place that reduces a findings list to `"rejected"`/`"verified"` from its severities alone — `LoopSupervisor._review_verdict`/`_review_contract_ladder` (`loop.py`) are its only callers; the rubric default and the prompt update stay later tasks. `all_blocking_findings_incurable` (task 005, requirement B, #111) is the ONE place that answers whether a rejection's blocking findings are ALL incurable — it takes the findings list alone (no run dir, no workspace path), so curability stays asserted by review only; the rejection ladder's incurable trigger reads it. v0.27 requirement B.3 (#274, task 006): `FINDING_SCHEMA` also declares two more optional fields, `reopens` (string) and `regression` (boolean) — a confirmation review's own linking obligation (see the `review.md` row below) — and `apply_confirmation_review_downgrade`/`confirmation_review_downgrade_candidates`/`confirmation_review_exempt` implement the downgrade rule itself: every `severity: "blocking"` entry carrying no `reopens` value that RESOLVES to one of the current confirmation section's own listed cure task ids (cure-01-02-2, PRD B.3/B.5: `listed_cure_task_ids`, `LoopSupervisor._confirmation_review_listed_cure_task_ids` -- the most recent granted pass's own `findings` keys; an unrelated or unresolved string is treated exactly like no `reopens` at all, never a bypass), carrying no `regression: true` either, and not exempt (an exposed secret or an absent-behaviour finding -- cure-01-03, PRD B.3, DoD 2: asserted explicitly by review's own optional `always_blocking_exception` field, `"exposed_secret"` or `"absent_behavior"`, never inferred from incidental use, or incidental absence, of the bare words "secret"/"absent" in the finding's own `clause`/`evidence` text), is replaced by a copy carrying `severity: "residual"` instead. Called from `LoopSupervisor._review_findings_channel` (every reader's one source of the list -- the contract ladder, `_review_verdict`, the post-verdict readers), guarded on `LoopSupervisor._is_confirmation_review()` and on the read not being a mid-run adjudication episode or mid-plan review (`mid_run=True`), which emits `review.finding_downgraded` once per downgraded entry per review pass. v0.27 requirement B.4 (#274, task 007): `reopened_root_finding_ids` resolves a confirmation review's reopened findings to their roots by identity (since v0.36 requirement C.2 a same-set or superset of roots no longer refuses a cure; it spends one round and cures while rounds remain) -- every blocking finding's `reopens` cure task id, followed back through `state.root_cure_task_id` to its root finding, never through a `clause` string. |
@@ -2866,6 +2868,62 @@ a `(model, thinking)` BUNDLE per `(hat, tier)` cell from whatever the job's own
 `job.yaml` configures, with the effective tier itself moving under a task's own
 validation history.
 
+### 4.8 The PRD brief
+
+A worker sees one task's title and success criteria; the PRD is named only by
+its path under `## Job context`. Since v0.40.2 the engine also gives the
+**worker** (cure workers included), **task-verify** and **steer** hats a short,
+machine-written summary of the PRD, so a task is done and checked the way its
+requirement means it, and points them at the full PRD whenever the slice is not
+enough (`engine/prd_brief.py`).
+
+- **Written by the `brief` hat**, a tenth `MODEL_HATS` entry configured like the
+  router: `model_for("brief")` resolves `brief_model` (`JobConfig.brief_model`,
+  env `RALPHD_BRIEF_MODEL`, `job.yaml` key `brief_model`), then
+  `model_overrides["brief"]`/`models.brief`, then whatever `model_for("router")`
+  resolves (§4.1's four rungs). `harness_for("brief")` is the `harnesses.brief`
+  entry, else the router's harness (`ralphctl start`, which writes every hat
+  into `harnesses:`, gives `brief` the router's resolved entry unless the
+  registry, the template or `--harness-for` names `brief`); `bundle_for("brief")` takes
+  `thinking_overrides["brief"]`, else the router's entry. The registry and
+  template `models:`/`harnesses:` keys, `--model-for`/`--harness-for`,
+  `spend_caps` hat names, the route check (`check_hat_routes`) and the `ralphctl
+  status` provisioning table all accept `brief` because they iterate
+  `MODEL_HATS`.
+- **One side call per PRD content.** The cache key is the SHA-256 of the file
+  `state.prd_path` names (`composite-prd.md` when written, else `prd.md`; so a
+  replan's composite PRD gets a fresh brief). `LoopSupervisor._ensure_prd_brief`
+  runs in `run_iteration` for the three phases, after that phase's own spend-cap
+  check and before the prompt is built; when `prd-brief.json` does not record
+  `status: ok` for the current hash it asks the brief hat once through
+  `_run_side_call` (`_ask_brief`): no iteration slot, bounded by
+  `brief_timeout_s` (`RALPHD_BRIEF_TIMEOUT_S`, default `300.0`, `GET /config`'s
+  `budgets.briefTimeoutS`), usage into `usage.byPhase["brief"]`, spend into the
+  `brief` hat's counter and `total` and held to their caps (§4.5), transcript at
+  `artifacts/brief/NNNN.jsonl`. The prompt is the builtin `prd_brief.md`
+  template (replaceable by mount only, §6.4) followed by the PRD text. The answer
+  is written to `<run-dir>/prd-brief.md`, and `prd-brief.json` records
+  `{sha256, prd, model, ts, status: "ok", words}`; the event is
+  `prd_brief.generated` (`model`, `words`, `sha256`, `prd`).
+- **Fail-open.** An exception from the call, an empty answer or one under 100
+  words writes `prd-brief.json` with `status: "failed"` and a `reason`, emits
+  `prd_brief.failed` (`model`, `sha256`, `reason`), and the prompts go without
+  the section. A hash is asked at most once per engine process whatever the
+  outcome; a later process (a resume) tries a failed hash again once. A spend-cap
+  refusal is not a generation failure: it propagates and the run takes the spent
+  cap's outcome exactly as for a router call.
+- **Injection.** `build_prompt` adds `## The big picture: PRD brief` just before
+  `## Job context` in worker, task-verify and steer prompts only (never planning,
+  review, plan_review, verdict_gate, reflect, or the router's questions): a
+  hat-specific instruction block (orientation, not the contract; open the full PRD
+  when a criterion is ambiguous, on a retry, or when the change touches a shared
+  surface; the full PRD wins over the brief and operator steering outranks both),
+  then `### PRD brief` and the brief with its `### ` headings demoted to `#### `.
+  A missing, failed or stale brief adds nothing.
+- **Opt-out.** `prd_brief: true` is the default; `job.yaml` `prd_brief: false`
+  or `ralphctl start --no-prd-brief` turns the whole feature off (no side call,
+  no section). `resume` never rewrites the key.
+
 ## 5. Data model
 
 Everything about a run lives in two host directories: `~/.ralphd/runs/<run-id>/`
@@ -2892,6 +2950,8 @@ strictly append-only.
 ├── events.jsonl             # append-only lifecycle log, monotonic ids (§5.4)
 ├── prd.md                   # the PRD exactly as handed to `ralphctl start`
 ├── composite-prd.md         # PRD + previous-approach history (§4.2), when written
+├── prd-brief.md             # the brief hat's summary of the current PRD (§4.8), when generated
+├── prd-brief.json           # its cache record: {sha256, model, ts, status, ...} (§4.8)
 ├── notes.md                 # the agent's cross-iteration handoff notes
 ├── standing-rules.md        # harness-pinned copy of notes.md's "## Standing rules" block (§4.3)
 ├── review-findings.md       # the reviewer's unmet-requirement list, when rejected
@@ -4336,17 +4396,19 @@ prompt fresh, in `LoopSupervisor.build_prompt()`:
 1. the phase's prompt text, resolved overlay → `/config/prompts/<name>.md` →
    builtin (`prompt_text()`, evaluated per iteration, so an override never
    requires a restart);
-2. a `## Job context` block: run state directory, the workspace note (§6.3), and
+2. in worker, task-verify and steer prompts only, the `## The big picture: PRD
+   brief` section (§4.8), when a brief exists for the PRD's current content;
+3. a `## Job context` block: run state directory, the workspace note (§6.3), and
    the paths of the PRD, `tasks.json`, the handoff notes and the artifacts dir;
-3. a `## Docker siblings` section, only when `--allow-docker` set the
+4. a `## Docker siblings` section, only when `--allow-docker` set the
    `RALPHD_HOST_*` vars — the host-path rule, the two labels every sibling must
    carry (`ralphd.run=<run-id>` **and** `ralphd.role=sibling`), and why a cleanup
    sweep must filter on both;
-4. a `## Credentials` section, only when `~/.creds/*.env` is non-empty (§7.4);
-5. pending operator steering — as a MUST-take-priority block in phases that may
+5. a `## Credentials` section, only when `~/.creds/*.env` is non-empty (§7.4);
+6. pending operator steering — as a MUST-take-priority block in phases that may
    consume it, or as an explicitly read-only "not for this phase" note in
    review/verify, so a non-actionable phase cannot swallow it;
-6. a `## Recent operator messages (read-only context)` echo — the most recent
+7. a `## Recent operator messages (read-only context)` echo — the most recent
    operator messages of the run (up to `STEERING_ECHO_MAX_MESSAGES`, each body
    capped at `STEERING_ECHO_MAX_BODY_CHARS` with a pointer to the file),
    **whatever the phase and whatever each message's state**, including messages
@@ -4355,8 +4417,8 @@ prompt fresh, in `LoopSupervisor.build_prompt()`:
    that some hat processed the message and never a claim that the tasks it
    produced are `done` (`tasks.json` is the single source of truth for that),
    and presence in the list is not permission to act — whether the reading hat
-   may act on a still-pending message is what item 5 says;
-7. the phase's own `extra` (the task under verification, the review findings, and
+   may act on a still-pending message is what item 6 says;
+8. the phase's own `extra` (the task under verification, the review findings, and
    so on).
 
 The composed text is written to `<run-dir>/iterations/<n>/prompt.md`, so the
@@ -4367,9 +4429,9 @@ Overrides come from two places. An operator-provided file at
 `ralphctl prompts <run-id> set <phase> <file>` uploads the raw text into the
 overlay and reports as `api`. `ralphctl prompts <run-id> ls` shows the effective
 source per phase (`builtin` / `mounted` / `api`). The CRUD set is the four
-loop phases (`planning`, `worker`, `review`, `task-verify`); `reflect` has a
-builtin prompt and resolves through the same order, but is not accepted by the
-CRUD route. An override takes effect the next time that phase builds a prompt and
+loop phases (`planning`, `worker`, `review`, `task-verify`); `reflect` (and the
+PRD brief's summariser prompt `prd_brief`, §4.8) has a builtin prompt and
+resolves through the same order, but is not accepted by the CRUD route. An override takes effect the next time that phase builds a prompt and
 is never retroactive to an in-flight iteration.
 
 **The `api` overlay is a host-only surface under requirement A's split
@@ -4545,7 +4607,9 @@ judging hats' disposable-clone identity protocol; no registry level either,
 since the path is a property of one product's repository), `network` and
 `auto_resume`, plus `route_task_selection` (#278 B.5, task 003 -- ON by
 default; `ralphctl start --no-route-tasks` is the CLI-flag opt-out, same
-shape as `operator_input_needed_pause`'s own disable flag above), plus the
+shape as `operator_input_needed_pause`'s own disable flag above), plus
+`prd_brief` (v0.40.2, §4.8 -- ON by default; `ralphctl start
+--no-prd-brief` is the CLI-flag opt-out, the same shape), plus the
 three image supply keys `image`, `base_image` and
 `dockerfile` (settled as one unit, §3.2), plus three
 path-valued keys resolved relative to the template directory: `skills` (a list of
@@ -5742,10 +5806,10 @@ iteration's `state.iteration_spend(usage)` to its hat's counter and to `total`, 
 both levels: the quoted `costUSD`, plus the host-derived `costDerivedUSD`, plus
 `listEquivalentUSD`. A subscription-billed iteration therefore counts at its
 list-equivalent price, never at its `$0` `costUSD`. The payer stamp moves money
-into `listEquivalentUSD` rather than copying it, so nothing counts twice. Router
-and contract-repair calls are not iterations, but their cost IS counted, the same
+into `listEquivalentUSD` rather than copying it, so nothing counts twice. Router,
+brief and contract-repair calls are not iterations, but their cost IS counted, the same
 way, when the call finishes (`_run_side_call`): a router call into the `router`
-hat's counter, a contract re-ask into the hat whose payload it repairs, and both
+hat's counter, a PRD brief call (§4.8) into the `brief` hat's counter, a contract re-ask into the hat whose payload it repairs, and both
 into `total`, at both levels; neither charges an iteration slot. A new approach
 adds a new `byApproach` key, so its counters start at zero while `overall` carries
 on. The counters live in status.json, so `resume` reads them back unchanged. A run
@@ -6421,6 +6485,7 @@ returns immediately.
 | `--mid-plan-review` | off | opt-in mid-plan review episode (PRD requirement K.2, #169): once per approach, once a declared fraction of the plan has already validated, run one review episode scoped to those requirements, opening cure tasks from its findings through the existing cure machinery; `JobConfig.mid_plan_review`, same unset-stays-out-of-`job.yaml` shape as `--peer-plan-review` above |
 | `--input-timeout MINUTES` | template `input_timeout`, else registry `input_timeout_min`, else `60` | v0.36 requirement E.1: the input timeout in minutes, written to job.yaml as `input_timeout_min` (§4.5). `0` = never; a negative value exits `2` |
 | `--no-operator-input-needed-pause` | on (disable flag) | the rejection ladder's park (v0.36 requirement B; PRD A.1, #224): ON by default, unlike the two peer gates above -- a rejection with an incurable finding, a reviewer escalation or spent cure rounds holds in `awaiting_input` with `pauseReason: "operator_input_needed"`; turning it off resolves the park at once with its unanswered outcome (D.3: the input timeout fires at the moment of the park); `JobConfig.operator_input_needed_pause`, resolved by the `_TEMPLATE_SCALAR_FIELDS` loop (§6.7) so job.yaml always carries an explicit `true`/`false`, unlike the two peer gates. The SAME flag also gates the peer verdict gate's own mirror edge (v0.27 requirement C.1, task 008; widened by cure task 002 to every blocking-set shape): a `verdict_gate` rejection parks with `pauseReason: "verdict_gate_operator_input_needed"` when a blocking finding is incurable or the current approach's cure-round allowance (`cure_pass_ceiling` plus its top-ups, shared with review) is already spent, whether the rejection is all-curable, mixed, or all-incurable, disabled by the same flag |
+| `--no-prd-brief` | on (disable flag) | v0.40.2: disables the PRD brief (§4.8) -- by default the `brief` hat summarises the PRD once per PRD content and worker, task-verify and steer prompts carry the summary; this flag (or a `job.yaml` `prd_brief: false` key) leaves them without it. `JobConfig.prd_brief`, resolved by the same `_TEMPLATE_SCALAR_FIELDS` loop as `--no-route-tasks` below, so job.yaml always carries an explicit `true`/`false`; no `resume` equivalent |
 | `--no-route-tasks` | on (disable flag) | task 003 (#278 B.5): disables router-assisted task selection -- by default, once `scheduler.pending_candidates` finds 2+ runnable tasks, the router picks which one to work next; this flag (or a `job.yaml` `route_task_selection: false` key) restores `scheduler.select_next_task`'s own fully deterministic pick unconditionally. `JobConfig.route_task_selection`, resolved by the SAME `_TEMPLATE_SCALAR_FIELDS` loop as `--no-operator-input-needed-pause` above, so job.yaml always carries an explicit `true`/`false`; no `resume` equivalent -- `resume` never rewrites this key, so the value a run started with is replayed unchanged on every later resume |
 | `--reflect` | off | one extra post-terminal `reflect` iteration into `artifacts/reflection/` |
 | `--model REF` | unset | `pi` model ref used by any hat with no per-hat override |

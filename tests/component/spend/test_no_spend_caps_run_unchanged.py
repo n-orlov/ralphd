@@ -424,6 +424,27 @@ def _without_providers(doc):
     return doc
 
 
+def _without_brief_hat(doc):
+    """`doc` without what 0.40.2 adds to every run's provisioning: the
+    `brief` hat's row (and its display line). Everything else in the table
+    stays held to the golden."""
+    doc = json.loads(json.dumps(doc))
+    rows = doc.get("provisioning")
+    if isinstance(rows, list):
+        assert [r["hat"] for r in rows].count("brief") == 1, rows
+        doc["provisioning"] = [r for r in rows if r["hat"] != "brief"]
+    lines = doc.get("provisioningLines")
+    if isinstance(lines, list):
+        doc["provisioningLines"] = [ln for ln in lines
+                                    if not re.match(r"brief\s", ln)]
+    return doc
+
+
+def _without_brief_line(text: str) -> str:
+    assert len(re.findall(r"(?m)^  brief\s", text)) == 1, text
+    return re.sub(r"(?m)^  brief\s.*\n", "", text)
+
+
 def capture(name, tmp_path, monkeypatch, capsys) -> dict:
     """The normalised record of scripted run `name`, as its golden holds it."""
     from ralphd import __version__
@@ -455,7 +476,9 @@ def capture(name, tmp_path, monkeypatch, capsys) -> dict:
     }
     record = _mask(record, root, __version__)
     record["status"] = _without_providers(record["status"])
-    record["statusJson"][1] = _without_providers(record["statusJson"][1])
+    record["statusJson"][1] = _without_brief_hat(
+        _without_providers(record["statusJson"][1]))
+    record["statusText"][1] = _without_brief_line(record["statusText"][1])
     return json.loads(json.dumps(record))
 
 

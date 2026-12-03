@@ -491,9 +491,9 @@ Top-level keys: `name`, `description`, `expect` (what the harness asserts: `stat
 `succeeded`, `failed` or `timeout`; mockagent never reads it), `model` (the model name reported
 in usage), `legacy` (set only by the stub shims, see "The stub shims and the `STUB_*` ratchet")
 and `phases`. `phases` maps a hat to its steps. The hats are `planning`, `worker`,
-`verify`, `review`, `plan_review`, `verdict_gate`, `steer`, `reflect` and `router`, found by
-the role line the engine writes into each prompt (the router's two questions carry none and are
-told apart by their first sentence). A hat's body is a step list that every visit runs, or
+`verify`, `review`, `plan_review`, `verdict_gate`, `steer`, `reflect`, `router` and `brief`,
+found by the role line the engine writes into each prompt (the router's two questions and the
+PRD brief's summariser prompt carry none and are told apart by their first sentence). A hat's body is a step list that every visit runs, or
 `{visits: [[steps], [steps]]}`: visit n runs entry n and the last entry repeats. Visits are
 counted per hat in `.mockagent-visits.json` in the run directory. Strings in a step may use
 `{run_id}`, `{task_id}`, `{visit}` and `{phase}`.
@@ -511,7 +511,9 @@ A step is a one-key mapping (`- think: text`) or a bare name. The eight steps:
   `plan-proposal.json`. A rejecting `review` or `verdict_gate` claim takes `findings` and writes
   the findings files the payload points at. The `router` answers its edge question with the
   first legal option and its task question with the deterministic pick, unless the claim says
-  otherwise. A `reflect` claim writes the report and the suggestions diff.
+  otherwise. A `reflect` claim writes the report and the suggestions diff. A `brief` claim
+  answers with a canned PRD brief of more than 100 words (a string replaces it), and
+  `hat-brief.yaml` drives it.
 - `fail`: `{exit?, text?}` or an exit code. Final text, then a non-zero exit.
 - `hang`: `{after_text?}`. Sends some traffic first (unless `after_text: false`), then sleeps
   until a signal ends it (exit 130).

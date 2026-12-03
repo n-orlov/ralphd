@@ -61,6 +61,7 @@
     "tests/unit/test_model_tiers_config.py": 0.59,
     "tests/unit/test_operator_input_needed_marker.py": 0.07,
     "tests/unit/test_plan_phases_proposal.py": 0.14,
+    "tests/unit/test_prd_brief.py": 2.0,
     "tests/unit/test_prompt_cancelled_not_a_verdict.py": 0.04,
     "tests/unit/test_prompt_dependency_doom.py": 0.06,
     "tests/unit/test_prompt_derived_tallies.py": 0.06,
@@ -100,7 +101,7 @@
    "shards": [
     {
      "id": "unit-01",
-     "recorded_seconds": 197.6,
+     "recorded_seconds": 199.6,
      "modules": [
       "tests/unit/test_ambient_home_allowlist_guard.py",
       "tests/unit/test_ambient_task_record_dir.py",
@@ -149,6 +150,7 @@
       "tests/unit/test_model_tiers_config.py",
       "tests/unit/test_operator_input_needed_marker.py",
       "tests/unit/test_plan_phases_proposal.py",
+      "tests/unit/test_prd_brief.py",
       "tests/unit/test_prompt_cancelled_not_a_verdict.py",
       "tests/unit/test_prompt_dependency_doom.py",
       "tests/unit/test_prompt_derived_tallies.py",
@@ -222,6 +224,7 @@
     "tests/component/cli/test_cli_model_per_hat.py": 2.1,
     "tests/component/cli/test_cli_model_per_tier.py": 2.13,
     "tests/component/cli/test_cli_network.py": 3.47,
+    "tests/component/cli/test_cli_prd_brief.py": 0.6,
     "tests/component/cli/test_cli_prompts_crud.py": 13.34,
     "tests/component/cli/test_cli_repair.py": 11.02,
     "tests/component/cli/test_cli_resume.py": 17.2,
@@ -453,6 +456,7 @@
     "tests/component/engine/test_plan_phases_scheduler.py": 0.33,
     "tests/component/engine/test_planning_death_terminal_reason.py": 0.16,
     "tests/component/engine/test_planning_reflection_additions.py": 0.04,
+    "tests/component/engine/test_prd_brief_prompts.py": 1.3,
     "tests/component/engine/test_progress_budget_estimate_surface_task028.py": 0.12,
     "tests/component/engine/test_progress_budget_governs_exhaustion_task005.py": 3.43,
     "tests/component/engine/test_progress_budget_surface_task014.py": 0.86,
@@ -737,7 +741,7 @@
    "shards": [
     {
      "id": "component-01",
-     "recorded_seconds": 232.6,
+     "recorded_seconds": 233.9,
      "modules": [
       "tests/component/cli/test_cli_creds.py",
       "tests/component/cli/test_cli_doctor_notifier_config.py",
@@ -752,6 +756,7 @@
       "tests/component/engine/test_escalation_commands.py",
       "tests/component/engine/test_hub_steering.py",
       "tests/component/engine/test_infra_retry_schedule.py",
+      "tests/component/engine/test_prd_brief_prompts.py",
       "tests/component/engine/test_retry_now.py",
       "tests/component/engine/test_secret_redaction.py",
       "tests/component/engine/test_standing_rules_pin.py",
@@ -771,10 +776,11 @@
     },
     {
      "id": "component-02",
-     "recorded_seconds": 232.6,
+     "recorded_seconds": 233.2,
      "modules": [
       "tests/component/cli/test_cli_approach_denominator.py",
       "tests/component/cli/test_cli_features.py",
+      "tests/component/cli/test_cli_prd_brief.py",
       "tests/component/cli/test_cli_status_degraded.py",
       "tests/component/engine/test_commit_hooks.py",
       "tests/component/engine/test_contract_ladder.py",

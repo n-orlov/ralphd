@@ -1,0 +1,6 @@
+name: hat-brief
+description: the brief hat summarises the PRD and every worker and verifier prompt carries it
+expect: {state: succeeded}
+phases:
+  brief:
+    - claim
