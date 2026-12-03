@@ -1,8 +1,8 @@
-"""The layout guard (PRD A.1): every test module lives under exactly one of
+"""The layout guard (PRD A.1): every test module of the checkout lives under exactly one of
 tests/unit/, tests/component/<area>/ or tests/e2e/, and a layer marker never
 contradicts its directory.
 
-The guard's own scan of tests/ defines the module set and nothing is exempt: there is no
+The guard's own scan of the whole checkout (generated and third-party trees excepted) defines the module set and nothing is exempt: there is no
 flat-module allowlist and no tests/flows/ directory any more. The guard is proven on
 planted trees (a stray module, an unknown area, a contradicting marker) and the layers'
 directory-derived markers are proven through a child pytest that reuses the REAL
@@ -83,6 +83,47 @@ def test_a_stray_module_in_a_temp_tree_is_named_by_the_guard(tmp_path):
     assert [p.split(":")[0] for p in problems] == [
         "tests/flows/test_stray_flow.py", "tests/test_stray.py"]
     assert all("outside tests/unit/, tests/component/<area>/ and tests/e2e/" in p for p in problems)
+
+
+@pytest.mark.parametrize("rel", [
+    "src/ralphd/test_planted.py",            # the finding's own case: inside the package
+    "scripts/test_planted.py",
+    "tools/sub/dir/planted_test.py",         # the other pytest filename pattern, nested
+    "docs/examples/test_planted.py",
+    "ci/test_planted.py",
+    "test_at_the_root.py",
+    "tests_package_pin_dir/test_planted.py",  # a first-party dir whose name merely starts like tests
+])
+def test_a_test_module_anywhere_outside_tests_is_named_with_its_path(tmp_path, rel):
+    _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    problems = layout_problems(tmp_path)
+    assert [p.split(":")[0] for p in problems] == [rel]
+    assert "outside tests/unit/, tests/component/<area>/ and tests/e2e/" in problems[0]
+
+
+@pytest.mark.parametrize("rel", [
+    ".venv/lib/python3.12/site-packages/pkg/test_vendor.py",
+    "venv/lib/site-packages/pkg/test_vendor.py",
+    "node_modules/pkg/test_vendor.py",
+    "build/lib/ralphd/test_built.py",
+    "dist/pkg/test_built.py",
+    "ralphd.egg-info/test_meta.py",
+    "artifacts/run/test_output.py",
+    ".lanes/shard-1/test_checkout.py",
+    "allure-results-fast/test_report.py",
+    "src/ralphd/__pycache__/test_cached.py",
+    ".git/hooks/test_hook.py",
+])
+def test_generated_and_third_party_trees_are_not_scanned(tmp_path, rel):
+    _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert layout_problems(tmp_path) == []
+    assert tier_layers.list_test_modules(tmp_path) == ["tests/unit/test_fine.py"]
+
+
+def test_the_real_checkout_scan_covers_first_party_directories_but_not_the_virtualenv():
+    modules = tier_layers.list_test_modules(REPO)
+    assert modules and all(m.startswith("tests/") for m in modules)
+    assert not [m for m in modules if ".venv" in m or "site-packages" in m]
 
 
 def test_a_component_module_outside_the_nine_areas_is_named(tmp_path):

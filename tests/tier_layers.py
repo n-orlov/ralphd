@@ -13,8 +13,8 @@ Three facts live here and nowhere else:
   the checked-in reference lists (tests/data/layers/reference-<marker>.txt)
   through the rename map (tests/data/layers/rename-map.json), never recomputed
   from the module's path or source (`TierMembership`);
-* the layout guard's own scan of tests/ (`list_test_modules`) defines the module set:
-  a test module outside tests/unit/, tests/component/<area>/ and tests/e2e/ is a
+* the layout guard's own scan of the checkout (`list_test_modules`, generated and third-party
+  trees excepted) defines the module set: a test module outside tests/unit/, tests/component/<area>/ and tests/e2e/ is a
   problem, with no exemption (`layout_problems`).
 """
 
@@ -257,12 +257,28 @@ def assert_shim_holds(root: Path) -> None:
 
 # --- the layout guard ------------------------------------------------------
 
+# Directories the scan never enters: generated output, caches, virtualenvs and third-party
+# trees. Every other directory of the checkout, first-party or not, is scanned.
+GENERATED_DIRS = frozenset({
+    "__pycache__", "node_modules", "site-packages", "venv", "env", "build", "dist",
+    "artifacts", ".lanes", "allure-report", "allure-history",
+})
+GENERATED_DIR_PREFIXES = ("allure-results", ".docker-e2e-")
+GENERATED_DIR_SUFFIXES = (".egg-info", ".dist-info")
+
+
+def is_generated_dir(name: str) -> bool:
+    """A directory name that holds generated or third-party files, never first-party tests."""
+    return (name.startswith(".") or name in GENERATED_DIRS
+            or name.startswith(GENERATED_DIR_PREFIXES) or name.endswith(GENERATED_DIR_SUFFIXES))
+
+
 def list_test_modules(root: Path) -> list[str]:
-    """Every pytest test module under <root>/tests, as sorted posix paths."""
-    base = Path(root) / "tests"
+    """Every pytest test module anywhere in the checkout at <root> (generated and third-party
+    trees excepted, see `is_generated_dir`), as sorted posix paths."""
     found = []
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__pycache__"]
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not is_generated_dir(d)]
         for name in filenames:
             if is_test_module(name):
                 found.append(Path(dirpath, name).relative_to(root).as_posix())
@@ -301,7 +317,7 @@ def _layer_marker_uses(source: str) -> set[str]:
 
 def layout_problems(root: Path) -> list[str]:
     """Every way the tree at `root` breaks the layout rule: a test module found by the scan
-    of <root>/tests outside tests/unit/, tests/component/<area>/ and tests/e2e/, a component
+    of the checkout outside tests/unit/, tests/component/<area>/ and tests/e2e/, a component
     module outside the nine areas, and a layer marker that contradicts the directory."""
     root = Path(root)
     problems: list[str] = []
