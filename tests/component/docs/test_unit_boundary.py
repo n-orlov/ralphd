@@ -593,6 +593,137 @@ def test_fake_clocks_that_stand_still_or_step_per_read_stay_legal(pytester):
     result.assert_outcomes(passed=2)
 
 
+_DELEGATING_LOOP = (
+    "import asyncio, time\n\n"
+    "class DelegatingLoop(asyncio.SelectorEventLoop):\n"
+    "    def call_later(self, delay, callback, *args, context=None):\n"
+    "        return self.call_at(self.time() + delay, callback, *args, context=context)\n\n")
+
+
+@pytest.mark.parametrize("statement", [
+    "await asyncio.sleep(0.002)",
+    "await asyncio.gather(asyncio.sleep(0.002), asyncio.sleep(0))",
+    "await asyncio.wait_for(asyncio.sleep(0.002), timeout=5)",
+    "await asyncio.wait([asyncio.ensure_future(asyncio.sleep(0.002))])"])
+def test_an_async_sleep_is_caught_when_the_loop_delegates_its_timer_scheduling(pytester, statement):
+    result = _run(pytester, _DELEGATING_LOOP + (
+        "async def go():\n"
+        f"    {statement}\n\n"
+        "def test_x():\n"
+        "    loop = DelegatingLoop()\n"
+        "    try:\n"
+        "        loop.run_until_complete(go())\n"
+        "    finally:\n"
+        "        loop.close()\n"))
+    _breach(result, "sleep", "asyncio.sleep(0.002)")
+
+
+@pytest.mark.parametrize("setup", [
+    "loop.call_later = lambda delay, cb, *a, **k: type(loop).call_later(loop, delay, cb, *a, **k)",
+    "loop.call_later = lambda delay, cb, *a, **k: loop.call_at(loop.time() + delay, cb, *a, **k)",
+    "monkeypatch.setattr(asyncio.base_events.BaseEventLoop, 'call_later', "
+    "lambda self, delay, cb, *a, **k: self.call_at(self.time() + delay, cb, *a, **k))"])
+def test_an_async_sleep_is_caught_when_call_later_is_wrapped_or_replaced(pytester, setup):
+    result = _run(pytester, (
+        "import asyncio\n\n"
+        "def test_x(monkeypatch):\n"
+        "    loop = asyncio.new_event_loop()\n"
+        f"    {setup}\n"
+        "    try:\n"
+        "        loop.run_until_complete(asyncio.sleep(0.003))\n"
+        "    finally:\n"
+        "        loop.close()\n"))
+    _breach(result, "sleep", "asyncio.sleep(0.003)")
+
+
+def test_a_delegated_timer_on_a_fake_clock_loop_and_a_zero_delay_stay_legal(pytester):
+    result = _run(pytester, (
+        "import asyncio\n\n"
+        "class FakeDelegating(asyncio.SelectorEventLoop):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.now = 0.0\n"
+        "    def time(self):\n"
+        "        return self.now\n"
+        "    def call_later(self, delay, callback, *args, context=None):\n"
+        "        return self.call_at(self.now + delay, callback, *args, context=context)\n"
+        "    def _run_once(self):\n"
+        "        if not self._ready and self._scheduled:\n"
+        "            self.now = max(self.now, self._scheduled[0]._when)\n"
+        "        super()._run_once()\n\n"
+        "async def both():\n"
+        "    await asyncio.gather(asyncio.sleep(600), asyncio.sleep(0))\n\n"
+        "def test_a_fake_clock_with_a_delegating_call_later():\n"
+        "    loop = FakeDelegating()\n"
+        "    try:\n"
+        "        loop.run_until_complete(both())\n"
+        "        assert loop.now >= 600\n"
+        "    finally:\n"
+        "        loop.close()\n\n"
+        "def test_a_zero_delay_yield_on_a_delegating_real_clock_loop():\n"
+        "    loop = asyncio.new_event_loop()\n"
+        "    loop.call_later = lambda delay, cb, *a, **k: loop.call_at(loop.time() + delay, cb, *a, **k)\n"
+        "    try:\n"
+        "        loop.run_until_complete(asyncio.sleep(0))\n"
+        "    finally:\n"
+        "        loop.close()\n"))
+    result.assert_outcomes(passed=2)
+
+
+_OUTSIDE_FD_MODULE = (
+    "import io, os\n\n"
+    "OUTSIDE_FD = os.open({path!r}, os.O_WRONLY)\n\n"
+    "def teardown_module():\n"
+    "    os.close(OUTSIDE_FD)\n\n")
+
+
+@pytest.mark.parametrize("statement", [
+    "open(OUTSIDE_FD, 'w', closefd=False).write('changed')",
+    "open(OUTSIDE_FD, 'wb', closefd=False).write(b'changed')",
+    "open(OUTSIDE_FD, 'a', closefd=False).write('changed')",
+    "open(OUTSIDE_FD, 'r+', closefd=False).write('changed')",
+    "io.open(OUTSIDE_FD, 'w', closefd=False).write('changed')",
+    "os.fdopen(OUTSIDE_FD, 'w', closefd=False).write('changed')",
+    "io.FileIO(OUTSIDE_FD, 'w', closefd=False).write(b'changed')",
+    "open(os.dup(OUTSIDE_FD), 'w').write('changed')"])
+def test_a_write_mode_open_of_an_existing_descriptor_is_judged_by_the_file_it_names(pytester, statement):
+    target = pytester.path / "outside.txt"
+    target.write_text("kept")
+    before = target.stat()
+    result = _run(pytester, _OUTSIDE_FD_MODULE.format(path=str(target)) + (
+        "def test_x():\n"
+        f"    {statement}\n"))
+    _breach(result, "write outside the temp dir", "through descriptor", "with open", str(target))
+    assert target.read_text() == "kept"
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def test_a_write_mode_open_of_a_descriptor_stays_legal_inside_the_temp_dir_or_without_writing(pytester):
+    outside = pytester.path / "outside.txt"
+    outside.write_text("kept")
+    result = _run(pytester, _OUTSIDE_FD_MODULE.format(path=str(outside)) + (
+        "def test_a_descriptor_of_a_file_inside_tmp_path(tmp_path):\n"
+        "    fd = os.open(str(tmp_path / 'f'), os.O_WRONLY | os.O_CREAT)\n"
+        "    with open(fd, 'w') as handle:\n"
+        "        handle.write('inside')\n"
+        "    assert (tmp_path / 'f').read_text() == 'inside'\n"
+        "    other = os.open(str(tmp_path / 'g'), os.O_RDWR | os.O_CREAT)\n"
+        "    with os.fdopen(other, 'r+') as handle:\n"
+        "        handle.write('again')\n\n"
+        "def test_a_read_only_wrap_of_an_outside_descriptor():\n"
+        "    fd = os.open(" + repr(str(outside)) + ", os.O_RDONLY)\n"
+        "    with open(fd) as handle:\n"
+        "        assert handle.read() == 'kept'\n\n"
+        "def test_a_pipe_wrapped_for_writing():\n"
+        "    read, write = os.pipe()\n"
+        "    with open(write, 'w') as handle:\n"
+        "        handle.write('x')\n"
+        "    with open(read) as handle:\n"
+        "        assert handle.read() == 'x'\n"))
+    result.assert_outcomes(passed=3)
+    assert outside.read_text() == "kept"
+
+
 def test_bound_and_low_level_writes_inside_the_temp_dir_and_bytecode_caching_stay_legal(pytester):
     (pytester.path / "tests" / "unit").mkdir(parents=True)
     (pytester.path / "tests" / "unit" / "planted_helper.py").write_text("VALUE = 7\n")

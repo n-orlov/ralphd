@@ -9,7 +9,7 @@ it:
 * a socket (a `socket.socket` that is not the wrapper of an existing descriptor, so
   `socket.socketpair()` and asyncio's own self-pipe stay legal),
 * a sleep (`time.sleep`, however the name was imported, and a nonzero `asyncio.sleep`, which
-  is caught where it arms the event loop's timer; `asyncio.sleep(0)`, a bare yield to the
+  is caught where the `sleep` coroutine starts, however the loop schedules its timer; `asyncio.sleep(0)`, a bare yield to the
   loop, and a loop whose clock does not move with real time, a fake clock, stay legal),
 * a read of the wall clock (`time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`,
   `date.today`), and
@@ -22,7 +22,7 @@ it:
   and `dir_fd=None` changes nothing. A call that acts on a directory entry (`unlink`,
   `rename`, `mkdir`, any call given `follow_symlinks=False`, ...) is judged by the entry, not
   by a symlink's target, and a descriptor given in place of a path (`os.utime(fd)`,
-  `os.fchmod(fd)`, an object with `__index__`, ...) is judged by the file it names. The write
+  `os.fchmod(fd)`, `open(fd, "w")`, an object with `__index__`, ...) is judged by the file it names. The write
   guard does not depend on how the function was reached: wrappers installed when this module
   is imported (before any test module is collected) are what a name bound at collection time
   holds, and an audit hook judges a write that reaches the C layer any other way (`posix`,
@@ -266,7 +266,6 @@ class _Guard:
                 self._forbid(os, name, "subprocess", f"os.{name}", advice_sub,
                              lambda a, k: a[0] if a else "")
         self._install_socket()
-        self._install_async_sleep()
         if self.allowed_root is not None:
             self._previous_tempdir = tempfile.tempdir
             tempfile.tempdir = self.allowed_root
@@ -289,35 +288,35 @@ class _Guard:
 
         self._patch(socket.socket, "__init__", refused)
 
-    def _install_async_sleep(self) -> None:
-        """Refuse a real, nonzero `asyncio.sleep`, however the name was imported.
+    def _async_sleep_breach(self, frame) -> UnitBoundaryBreach | None:
+        """A breach when `frame` is the start of a test-owned, real, nonzero `asyncio.sleep`.
 
-        `asyncio.sleep(d)` arms the loop's timer with `loop.call_later(d, ...)` from the
-        `sleep` coroutine, so that is where it is caught. `sleep(0)` never reaches the timer
-        (a bare yield to the loop), a loop whose clock does not move with real time is a fake
-        clock and is let through (`_clock_is_real`), and a sleep awaited by the standard
-        library (outside asyncio's own task machinery), an installed package or the clock
-        adapter is not the test's, as for `time.sleep`.
-        """
-        original = asyncio.base_events.BaseEventLoop.call_later
-        sleep_code = asyncio.tasks.sleep.__code__
-        guard = self
-
-        def call_later(loop, delay, callback, *args, **kwargs):
-            caller = sys._getframe(1)
-            if (guard.mine() and delay and delay > 0 and caller.f_code is sleep_code
-                    and guard._clock_is_real(loop)):
-                origin = caller.f_back
-                # A sleep wrapped in a task (`gather`, `wait_for`, `create_task`) has no
-                # awaiting frame: the loop itself is its caller, and the test spawned it.
-                if origin is None or _is_asyncio_internal(origin.f_code.co_filename) or (
-                        not _caller_is_exempt(origin.f_code.co_filename)):
-                    raise guard.breach(
-                        "sleep", f"the test slept on the real clock (asyncio.sleep({delay!r}))",
-                        "drive a fake clock or yield with asyncio.sleep(0)")
-            return original(loop, delay, callback, *args, **kwargs)
-
-        self._patch(asyncio.base_events.BaseEventLoop, "call_later", call_later)
+        The check is made where the `sleep` coroutine starts (the profile hook's `call`
+        event), not where the timer is armed, so it does not matter how the loop schedules
+        the wait: `call_later`, `call_at`, an override that delegates, a wrapper around either.
+        `sleep(0)` never waits (a bare yield to the loop), a loop whose clock does not move
+        with real time is a fake clock and is let through (`_clock_is_real`), and a sleep
+        awaited by the standard library (outside asyncio's own task machinery), an installed
+        package or the clock adapter is not the test's, as for `time.sleep`."""
+        delay = frame.f_locals.get("delay")
+        try:
+            positive = bool(delay) and delay > 0
+        except TypeError:
+            return None
+        if not positive:
+            return None
+        loop = asyncio.events._get_running_loop()
+        if loop is None or not self._clock_is_real(loop):
+            return None
+        origin = frame.f_back
+        # A sleep wrapped in a task (`gather`, `wait_for`, `create_task`) has no awaiting
+        # frame: the loop itself is its caller, and the test spawned it.
+        if origin is not None and not _is_asyncio_internal(origin.f_code.co_filename) and (
+                _caller_is_exempt(origin.f_code.co_filename)):
+            return None
+        return self.breach(
+            "sleep", f"the test slept on the real clock (asyncio.sleep({delay!r}))",
+            "drive a fake clock or yield with asyncio.sleep(0)")
 
     def _clock_is_real(self, loop) -> bool:
         """True when the loop's `time()` moves with real time, so a timer it arms waits for
@@ -347,6 +346,12 @@ class _Guard:
 
     # -- the C-call hook ---------------------------------------------------
     def _profile(self, frame, event, arg):
+        if event == "call":
+            if frame.f_code is _SLEEP_CODE:
+                breach = self._async_sleep_breach(frame)
+                if breach is not None:
+                    raise breach
+            return
         if event != "c_call":
             return
         if arg in _SLEEP_BUILTINS:
@@ -367,6 +372,7 @@ class _Guard:
 
 
 _STOCK_LOOP_TIME = asyncio.base_events.BaseEventLoop.time
+_SLEEP_CODE = asyncio.tasks.sleep.__code__
 _UNRESOLVABLE = "<unresolvable dir_fd>"
 
 
@@ -478,11 +484,12 @@ def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, 
 
 
 def _install_write_guards() -> None:
-    # `open(fd, "w")` wraps a descriptor already open: it creates and changes nothing, and a
-    # write needs a descriptor opened for writing, whose own open was checked. An `opener`
-    # decides the real open itself, and its own call is judged.
+    # `open(fd, "w")` wraps a descriptor already open, one that may have been opened for
+    # writing before the body ran (a fixture, a module-level handle, `os.dup`): the file the
+    # descriptor names is judged before any byte is written. An `opener` decides the real
+    # open itself, and its own call is judged.
     _replace((builtins, io), "open", "open", "open", writes=_open_writes, targets=_open_target,
-             follows=True)
+             follows=True, fds=True)
     _replace(os, "open", "os.open", "open", writes=_os_open_writes, follows=True)
     # Calls that act on the directory entry they name, never on a symlink's target.
     for name, event in (("mkdir", "os.mkdir"), ("remove", "os.remove"), ("unlink", "os.remove"),
@@ -529,6 +536,8 @@ def _audit(event: str, args: tuple) -> None:
 
 
 def _in_pycache(event: str, args: tuple) -> bool:
+    if event == "open" and isinstance(args[0], int):  # a descriptor the import system opened
+        args = (_Guard._fd_file(args[0]),)
     paths = args[:2] if event in ("os.rename",) else args[:1]
     return all(isinstance(p, str) and os.path.basename(os.path.dirname(p)) == "__pycache__"
                for p in paths) or (event == "os.mkdir" and isinstance(args[0], str)
@@ -567,7 +576,10 @@ def _audit_open(guard: _Guard, event: str, args: tuple, caller) -> None:
     if guard.allowed_root is None or not (isinstance(flags, int) and flags & _OPEN_WRITE_FLAGS):
         return
     if not isinstance(path, (str, bytes, os.PathLike)):
-        return  # `FileIO(fd)` wraps a descriptor already open, as for `open(fd, "w")`
+        # `FileIO(fd, "w")` wraps a descriptor already open: the file it names is judged, as
+        # for `open(fd, "w")`, before a byte is written.
+        guard.check_write("open", [(path, None)], True, True)
+        return
     raw = os.fsdecode(os.fspath(path))
     label = "open" if mode is not None else "os.open"
     dir_fd = None
@@ -665,7 +677,9 @@ def _open_writes(args, kwargs) -> bool:
 
 def _open_target(args, kwargs):
     target = args[0] if args else kwargs.get("file")
-    return [(target, None)] if isinstance(target, (str, bytes, os.PathLike)) else []
+    if isinstance(target, (str, bytes, os.PathLike)):
+        return [(target, None)]
+    return [] if target is None else [(target, None)]  # a descriptor: an int or an `__index__` object
 
 
 def _os_open_writes(args, kwargs) -> bool:
