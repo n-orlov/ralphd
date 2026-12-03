@@ -8,6 +8,12 @@ event does, and the bound is only what a hung subject costs. The outer bound is
 which CI sets per agent class (1 on a fast agent, so a fast agent's bound is
 never above 60 s). An unset, unparsable or non-positive value is 1.
 
+The hermetic fixture (tests/conftest.py) removes every `RALPHD_*` name from a test's
+environment, this one included, so the process's own value is read once at import
+(tests/conftest.py imports this module before any fixture runs) and `wait_scale()`
+falls back to it when the test's environment does not carry the name. The fixture still
+hides the variable from the test and from the processes it spawns: nothing is put back.
+
 The clock and the sleep are parameters, so the helper's own component test
 (tests/component/engine/test_event_wait.py) runs on a fake clock and never
 sleeps for real.
@@ -15,6 +21,7 @@ sleeps for real.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Callable, Mapping
@@ -26,14 +33,20 @@ BASE_BOUND_S = 60.0
 POLL_INTERVAL_S = 0.05
 SCALE_ENV = "RALPHD_TEST_WAIT_SCALE"
 
+# What CI (or the developer) started pytest with, taken before any fixture can drop it.
+_PROCESS_SCALE = os.environ.get(SCALE_ENV, "")
+
 
 def wait_scale(env: Mapping[str, str] | None = None) -> float:
-    raw = (os.environ if env is None else env).get(SCALE_ENV, "")
+    if env is None:
+        raw = os.environ.get(SCALE_ENV, _PROCESS_SCALE)
+    else:
+        raw = env.get(SCALE_ENV, "")
     try:
         scale = float(raw)
     except ValueError:
         return 1.0
-    return scale if scale > 0 else 1.0
+    return scale if scale > 0 and math.isfinite(scale) else 1.0
 
 
 def wait_bound(env: Mapping[str, str] | None = None) -> float:

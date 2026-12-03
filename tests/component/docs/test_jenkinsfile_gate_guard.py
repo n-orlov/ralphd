@@ -147,6 +147,66 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
     return problems
 
 
+def _groovy_regexes(method: str) -> list[str]:
+    return re.findall(r"==~ /((?:[^/\\\n]|\\.)+)/", method)
+
+
+def wait_scale_for_label(jenkinsfile: Path, label: str, params: Mapping[str, str]) -> str | None:
+    """What `waitScaleFor(label)` returns for the given job parameter values, evaluated from the
+    Jenkinsfile's own method text: the AGENT_WAIT_SCALE value, or DOCKER_AGENT_WAIT_SCALE when it is set and the
+    label is the docker label (DOCKER_AGENT_LABEL, else AGENT_LABEL); not a positive plain number: 1."""
+    method = _method(_code(jenkinsfile.read_text()), "waitScaleFor")
+    patterns = _groovy_regexes(method)
+    if len(patterns) != 2:
+        return None
+    agent = (params.get("AGENT_LABEL") or "").strip() or "ralphd-dedicated"
+    docker_label = (params.get("DOCKER_AGENT_LABEL") or "").strip() or agent
+    raw = (params.get("AGENT_WAIT_SCALE") or "").strip()
+    docker = (params.get("DOCKER_AGENT_WAIT_SCALE") or "").strip()
+    if docker and label == docker_label:
+        raw = docker
+    plain, zero = patterns
+    return raw if re.fullmatch(plain, raw) and not re.fullmatch(zero, raw) else "1"
+
+
+def check_wait_scale_is_per_agent_class(jenkinsfile: Path) -> list[str]:
+    """CI sets the tests' event-wait scale once per agent class, never as one pipeline-wide value:
+    no `RALPHD_TEST_WAIT_SCALE` in `environment { }`, every shard and lane stage sets it from
+    `waitScaleFor(<the label its node() takes>)`, the parameters exist with a fast-agent default of 1, and the lane
+    script passes the variable into the container."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    env_block = re.search(r"\n  environment \{(.*?)\n  \}", code, re.S)
+    if env_block and "RALPHD_TEST_WAIT_SCALE" in env_block.group(1):
+        problems.append("RALPHD_TEST_WAIT_SCALE is one pipeline-wide value in environment { }")
+    for method, label in (("shardBranch", "shardLabel(shard)"), ("laneBranch", "laneLabel(lane)")):
+        body = _method(code, method)
+        if "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(" + label + ")" not in body:
+            problems.append(f"{method} does not set RALPHD_TEST_WAIT_SCALE from the label its node() takes")
+    for want in ("string(name: 'AGENT_WAIT_SCALE', defaultValue: '1'",
+                 "string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: ''"):
+        if want not in code:
+            problems.append(f"the Jenkinsfile lacks {want!r}")
+    if "if (docker && label == dockerAgentLabel())" not in _method(code, "waitScaleFor"):
+        problems.append("waitScaleFor does not give the docker agent class its own scale")
+    cases = [
+        ({}, "x", "1"),
+        ({"AGENT_WAIT_SCALE": "2.5"}, "ralphd-dedicated", "2.5"),
+        ({"AGENT_WAIT_SCALE": "fast"}, "ralphd-dedicated", "1"),
+        ({"AGENT_WAIT_SCALE": "0"}, "ralphd-dedicated", "1"),
+        ({"AGENT_WAIT_SCALE": "-3"}, "ralphd-dedicated", "1"),
+        ({"AGENT_WAIT_SCALE": "2", "DOCKER_AGENT_LABEL": "dk", "DOCKER_AGENT_WAIT_SCALE": "4"}, "dk", "4"),
+        ({"AGENT_WAIT_SCALE": "2", "DOCKER_AGENT_LABEL": "dk", "DOCKER_AGENT_WAIT_SCALE": "4"}, "ralphd-dedicated", "2"),
+    ]
+    for params, label, want in cases:
+        got = wait_scale_for_label(jenkinsfile, label, params)
+        if got != want:
+            problems.append(f"waitScaleFor({label!r}) with {dict(params)} is {got!r}, not {want!r}")
+    if "-e RALPHD_TEST_WAIT_SCALE" not in LANE_SCRIPT.read_text():
+        problems.append("ci/jenkins-lane.sh does not pass RALPHD_TEST_WAIT_SCALE into the container")
+    return problems
+
+
 def check_locks(jenkinsfile: Path) -> list[str]:
     """No global lock, and a `lock(` only around the L2 stages (the docker shards, the lanes marked l2)."""
     code = _code(jenkinsfile.read_text())
@@ -503,6 +563,10 @@ def test_agent_labels_come_from_parameters_that_default_to_the_dedicated_label()
     assert check_labels_come_from_parameters(JENKINSFILE) == []
 
 
+def test_the_event_wait_scale_is_set_once_per_agent_class():
+    assert check_wait_scale_is_per_agent_class(JENKINSFILE) == []
+
+
 def test_only_the_l2_stages_take_a_per_resource_lock():
     assert check_locks(JENKINSFILE) == []
 
@@ -600,6 +664,21 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
 def test_a_literal_agent_label_in_a_node_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
     assert check_labels_come_from_parameters(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("global-scale-back", "  environment {\n", "  environment {\n    RALPHD_TEST_WAIT_SCALE = '1'\n"),
+    ("shard-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(shardLabel(shard))", "'X=1'"),
+    ("lane-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(laneLabel(lane))", "'X=1'"),
+    ("lane-scale-from-the-wrong-label", "waitScaleFor(laneLabel(lane))", "waitScaleFor(agentLabel())"),
+    ("no-agent-class-parameter", "string(name: 'AGENT_WAIT_SCALE', defaultValue: '1'", "string(name: 'AGENT_WAIT_SCALE', defaultValue: '2'"),
+    ("scale-ignores-the-docker-class", "if (docker && label == dockerAgentLabel())", "if (false)"),
+    ("scale-accepts-zero", "!(raw ==~ /0+(\\.0+)?/)", "true"),
+    ("scale-accepts-any-text", "raw ==~ /\\d+(\\.\\d+)?/ &&", "raw &&"),
+])
+def test_an_event_wait_scale_not_set_per_agent_class_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_wait_scale_is_per_agent_class(planted), name
 
 
 @pytest.mark.parametrize("name,old,new", [

@@ -61,6 +61,20 @@ def dockerAgentLabel() {
   return (params.DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel()
 }
 
+// The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times this) for the agent class
+// a stage is about to run on. The class is the label the stage's node() takes: AGENT_WAIT_SCALE is the
+// scale of the AGENT_LABEL class, DOCKER_AGENT_WAIT_SCALE (when set) of the DOCKER_AGENT_LABEL class. One
+// value per class, never a global; the default is 1, so a fast agent's bound is never above 60 s. A
+// value that is not a positive plain number is 1 (the helper reads it the same way).
+def waitScaleFor(String label) {
+  def raw = (params.AGENT_WAIT_SCALE ?: '').trim()
+  def docker = (params.DOCKER_AGENT_WAIT_SCALE ?: '').trim()
+  if (docker && label == dockerAgentLabel()) {
+    raw = docker
+  }
+  return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
+}
+
 // The label a plan shard's node() takes: the plan names the parameter.
 def shardLabel(Map shard) {
   return shard.docker ? dockerAgentLabel() : agentLabel()
@@ -236,7 +250,8 @@ def shardBranch(Map shard) {
           stage(shard.id) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
-                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id]) {
+                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id,
+                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(shardLabel(shard))]) {
               def run = {
                 try {
                   timeout(time: SHARD_MINUTES, unit: 'MINUTES') {
@@ -275,7 +290,8 @@ def laneBranch(Map lane) {
         node(laneLabel(lane)) {
           stage(lane.name) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
-                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id]) {
+                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
+                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(laneLabel(lane))]) {
               def run = {
                 try {
                   timeout(time: lane.minutes, unit: 'MINUTES') {
@@ -334,6 +350,10 @@ pipeline {
            description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the default dedicated label')
     string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full, and of the one node Prepare builds the images on (the browser lanes queue there too while IMAGE_REGISTRY is empty). Empty: the same as AGENT_LABEL')
+    string(name: 'AGENT_WAIT_SCALE', defaultValue: '1',
+           description: 'Scale of the tests event-wait bound (60 s times this) on the agents AGENT_LABEL selects. 1 is a fast agent; a slower class sets a larger value. Not a positive number: 1')
+    string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: '',
+           description: 'The same scale for the agents DOCKER_AGENT_LABEL selects. Empty: AGENT_WAIT_SCALE')
     string(name: 'SHARD_TARGET_SECONDS', defaultValue: '',
            description: 'Recorded test seconds per shard (the plan script derives the shard count from it). Empty: the plan default of about four minutes')
     string(name: 'SHARD_COUNT', defaultValue: '',
@@ -351,9 +371,6 @@ pipeline {
   environment {
     // The unit and component shards' and the lint lane's image, and the root helper ci/jenkins-reap.sh runs.
     PY_IMAGE = 'python:3.12.3@sha256:3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6'
-    // The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times
-    // this). One value per agent class; ralphd-dedicated is the fast class.
-    RALPHD_TEST_WAIT_SCALE = '1'
   }
 
   stages {

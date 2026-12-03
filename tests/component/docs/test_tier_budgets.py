@@ -1260,8 +1260,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # the runtime backstop), `-m fast --collect-only` -> 10677/623, `-m smoke` -> 8683/492.
     # Cure 01-10 second retry: +12 ambient-guard nodes (the collection layer and the teardown
     # report hook), `-m fast --collect-only` -> 10689/623, `-m smoke` -> 8695/492.
-    "fast": {"tests": 10689, "modules": 624},
-    "smoke": {"tests": 8695, "modules": 492},
+    # Cure 01-11: +19 nodes in tests/component/engine/test_event_wait.py and the Jenkinsfile gate guard
+    # (the configured wait scale under the real hermetic fixture, the per-agent-class scale),
+    # `-m fast --collect-only` -> 10708/623, `-m smoke` -> 8714/492.
+    "fast": {"tests": 10708, "modules": 624},
+    "smoke": {"tests": 8714, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1394,7 +1397,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-10: +41 ambient-guard nodes, `-m component --collect-only` -> 9044/540.
     # Cure 01-10 retry: +67 ambient-guard nodes, `-m component --collect-only` -> 9111/540.
     # Cure 01-10 second retry: +12 ambient-guard nodes, `-m component --collect-only` -> 9123/540.
-    "component": {"tests": 9123, "modules": 540},
+    # Cure 01-11: +19 nodes (test_event_wait.py, test_jenkinsfile_gate_guard.py), `-m component --collect-only` -> 9142/540.
+    "component": {"tests": 9142, "modules": 540},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

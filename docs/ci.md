@@ -121,6 +121,8 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate and Browser full when `IMAGE_REGISTRY` is set; empty means the default |
 | `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards and E2E full (they drive a docker host), the one node Prepare builds the images on, and Browser gate and Browser full while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
+| `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
+| `DOCKER_AGENT_WAIT_SCALE` | empty | the same scale for the agents `DOCKER_AGENT_LABEL` selects; empty means `AGENT_WAIT_SCALE` |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
 | `IMAGE_REGISTRY` | empty | a registry Prepare pushes its images to and other agents pull them from; empty means nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
@@ -215,8 +217,9 @@ instead of looping) and a per-lane `--timeout=120`, equal to the global
 test (`tests/component/docs/test_lane_flag_guard.py`) fails on a pytest lane in
 the `Jenkinsfile` or `ci/jenkins-tier.sh` without either. The `Jenkinsfile`
 sets `RALPHD_TEST_WAIT_SCALE` (the scale of the tests' event-wait bound,
-`docs/testing.md`) once per agent class, and the lane script passes it into
-the container.
+`docs/testing.md`) on each shard and lane stage from the agent class its
+`node()` takes (`AGENT_WAIT_SCALE`, `DOCKER_AGENT_WAIT_SCALE`, above), never as
+one pipeline-wide value, and the lane script passes it into the container.
 
 **Reruns.** No lane reruns a failure: there is no `--reruns` in `pyproject.toml` or in the
 `Jenkinsfile`, and a node that fails once fails the lane. The only repeat is a stage that lost
