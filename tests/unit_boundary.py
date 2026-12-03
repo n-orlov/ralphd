@@ -8,27 +8,62 @@ it:
   `os.fork`),
 * a socket (a `socket.socket` that is not the wrapper of an existing descriptor, so
   `socket.socketpair()` and asyncio's own self-pipe stay legal),
-* a sleep (`time.sleep`, however the name was imported, and a nonzero `asyncio.sleep`, which
-  is caught where the `sleep` coroutine starts, however the loop schedules its timer; `asyncio.sleep(0)`, a bare yield to the
-  loop, and a loop whose clock does not move with real time, a fake clock, stay legal),
+* a sleep (`time.sleep`, however the name was imported, and an `asyncio.sleep` that is not one
+  of the two legal forms below; it is caught where the `sleep` coroutine starts, however the
+  loop schedules its timer),
 * a read of the wall clock (`time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`,
   `date.today`), and
 * a write outside the temp dir (an `open` for writing, `os.open` with a write flag, `mkdir`,
   `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`,
   `chown`, `utime`, `setxattr`, `removexattr`, `mkfifo`, `mknod`, `lchown`, `ftruncate`,
   `fchmod`, `fchown`, `sqlite3.connect` on a path outside the session's pytest temp dir;
-  `tempfile` is pointed at that dir while the body runs). The path checked is the effective
-  one: a relative path given with a `dir_fd` is resolved against that descriptor's directory,
-  and `dir_fd=None` changes nothing. A call that acts on a directory entry (`unlink`,
-  `rename`, `mkdir`, any call given `follow_symlinks=False`, ...) is judged by the entry, not
-  by a symlink's target, and a descriptor given in place of a path (`os.utime(fd)`,
-  `os.fchmod(fd)`, `open(fd, "w")`, an object with `__index__`, even one that also has `__fspath__`, ...) is
-  judged by the file it names, with or without an `opener` (Python ignores one given with a descriptor). A write-mode
-  `open` of a path with an `opener` is judged by the descriptor the opener returns. The write
-  guard does not depend on how the function was reached: wrappers installed when this module
-  is imported (before any test module is collected) are what a name bound at collection time
-  holds, and an audit hook judges a write that reaches the C layer any other way (`posix`,
-  `io.FileIO`, a name bound earlier). Both act only while a guard is active.
+  `tempfile` is pointed at that dir while the body runs).
+
+The boundary is fail closed: it accepts a small documented set of forms it can prove and
+treats everything else as a breach. It never tries to work out what Python would do with an
+unusual object.
+
+**A test-owned `asyncio.sleep` is legal in two cases only.**
+
+1. The delay is zero and its type is exactly `int` or exactly `float` (a bare yield to the
+   loop). A `bool`, a subclass, `Decimal`, `Fraction` or any object with its own comparison or
+   `__bool__` is not provable, and neither is a nonzero or negative delay.
+2. The running loop is in the fake-clock registry (`FAKE_CLOCK_LOOP_TYPES`, matched by exact
+   type, and `register_fake_clock_loop(loop)`, matched by identity). A loop is a fake clock
+   because a test registered it, never because of how its `time()` behaves: the stock clock,
+   an offset, scaled or delegating override and a fixed-tick clock outside the registry are
+   real. `FakeClockLoop` (a virtual-time loop that jumps to its next timer) is registered
+   by type.
+
+Every other `asyncio.sleep` raises `UnitBoundaryBreach` naming `asyncio.sleep`, including a
+delay whose comparison raises. A sleep awaited by the standard library or an installed package
+is not the test's and is let through.
+
+**A guarded write takes its arguments only from a small set.** A write-capable call (every one
+in the list above, and `open`/`io.FileIO` in a write mode) is judged only when each path or
+descriptor argument is one of:
+
+* an exact `str` or exact `bytes`,
+* a standard-library pathlib path object (exactly `PurePath`, `PurePosixPath`,
+  `PureWindowsPath`, `Path`, `PosixPath` or `WindowsPath`),
+* an exact `int` descriptor (a path-or-descriptor call and the descriptor-only calls), and
+* for a `dir_fd`: absent, `None` or an exact `int`.
+
+Anything else raises `UnitBoundaryBreach` naming the operation before the target changes: a
+`str`, `bytes` or `int` subclass (a `bool` too), any other object with `__index__` or
+`__fspath__` (or both), a write-mode `open` or `io.FileIO` given an `opener` (the plain function
+`tempfile.TemporaryFile` defines for its own `O_TMPFILE` open is the one exception), a non-int
+`dir_fd`, and a mode, flags or `follow_symlinks` argument that is not an exact `str`, `int`
+or `bool` (judged as a write, both ways). Calling a write with a missing argument is also
+unprovable. An accepted form keeps the effective-path check: a relative path given with a
+`dir_fd` is resolved against that descriptor's directory, a call that acts on a directory
+entry (`unlink`, `rename`, `mkdir`, any call given `follow_symlinks=False`, ...) is judged by
+the entry, not by a symlink's target, and an exact `int` given in place of a path
+(`os.utime(fd)`, `os.fchmod(fd)`, `open(fd, "w")`) is judged by the file it names. The write
+guard does not depend on how the function was reached: wrappers installed when this module
+is imported (before any test module is collected) are what a name bound at collection time
+holds, and an audit hook judges a write that reaches the C layer any other way (`posix`,
+`io.FileIO`, a name bound earlier). Both act only while a guard is active.
 
 Sleeps and clock reads are caught by a per-thread profile hook on the C call, so a name
 imported before the test started (`from time import sleep`) is caught too, and only a call
@@ -55,7 +90,6 @@ import datetime
 import dis
 import functools
 import io
-import operator
 import os
 import posix
 import socket
@@ -65,8 +99,9 @@ import sysconfig
 import tempfile
 import threading
 import time
+import types
 import weakref
-from pathlib import Path
+from pathlib import Path, PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
 
 import pytest
 
@@ -136,7 +171,6 @@ class _Guard:
         self._undo: list = []
         self._previous_profile = None
         self._previous_tempdir = None
-        self._clocks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
     # -- reporting ---------------------------------------------------------
     def breach(self, kind: str, what: str, advice: str) -> UnitBoundaryBreach:
@@ -172,8 +206,8 @@ class _Guard:
     def _fd_directory(fd) -> str | None:
         """The directory a `dir_fd` descriptor names, or None when it cannot be told."""
         try:
-            return os.path.realpath(os.readlink(f"/proc/self/fd/{operator.index(fd)}"))
-        except (OSError, ValueError, TypeError):
+            return os.path.realpath(os.readlink(f"/proc/self/fd/{fd}"))
+        except (OSError, ValueError, TypeError, OverflowError):
             return None
 
     @staticmethod
@@ -208,17 +242,12 @@ class _Guard:
     def _effective(self, target, dir_fd=None, follow=True, fds=False) -> str | None:
         """The effective real path a write touches, or None when there is nothing to check.
 
-        A descriptor is anything Python accepts as one: an int, a bool, or an object with
-        `__index__` (what `os.fchmod` and a path argument that allows a descriptor take), judged
-        as a descriptor even when it also has `__fspath__`, because that is what Python opens."""
+        Only called for arguments `require_provable` accepted: a descriptor is an exact `int`."""
         if self.allowed_root is None or target is None:
             return None
-        fd = _descriptor(target) if fds else None
-        if fd is not None:
-            found = self._fd_file(fd)
+        if fds and type(target) is int:
+            found = self._fd_file(target)
             return None if found is None else os.path.realpath(found)
-        if not isinstance(target, (str, bytes, os.PathLike)):
-            return None
         raw = os.fspath(target)
         if isinstance(raw, bytes):
             raw = os.fsdecode(raw)
@@ -239,16 +268,41 @@ class _Guard:
         real = self._effective(target, dir_fd, follow, fds)
         return real is not None and not self._inside(real)
 
+    def require_provable(self, label: str, target, dir_fd, fds: bool) -> None:
+        """Raise a breach unless `target` and `dir_fd` are in the accepted set (see the module
+        docstring): nothing about an unusual object is ever worked out, and nothing of the
+        object's own runs. Called before the target changes."""
+        kind = "write outside the temp dir"
+        advice = "write under the tmp_path fixture with a plain str, bytes, pathlib path or int descriptor"
+        if target is None:
+            raise self.breach(kind, f"the test called {label} without a path or descriptor the boundary can prove", advice)
+        if not (type(target) in _ACCEPTED_PATHS or (fds and type(target) is int)):
+            raise self.breach(
+                kind, f"the test passed a {type(target).__qualname__} as the path of {label}, which the "
+                      "boundary cannot prove is inside the temp dir", advice)
+        if dir_fd is not None and type(dir_fd) is not int:
+            raise self.breach(
+                kind, f"the test passed a {type(dir_fd).__qualname__} as the dir_fd of {label}, which the "
+                      "boundary cannot prove is a directory inside the temp dir", advice)
+
+    def refuse(self, label: str, what: str) -> UnitBoundaryBreach:
+        return self.breach(
+            "write outside the temp dir", f"the test called {label} with {what} the boundary cannot prove",
+            "write under the tmp_path fixture with plain arguments")
+
     def check_write(self, label: str, pairs, follows, fds: bool) -> None:
-        """Raise a breach for the first (target, dir_fd) pair whose effective path is outside
-        the temp dir. `follows` is True (the call follows a final symlink), False (it acts on
-        the entry), or None (not known: judged both ways, so neither may be outside)."""
+        """Raise a breach for the first (target, dir_fd) pair that is not in the accepted set
+        or whose effective path is outside the temp dir. `follows` is True (the call follows a
+        final symlink), False (it acts on the entry), or None (not known: judged both ways,
+        so neither may be outside)."""
+        for target, dir_fd in pairs:
+            self.require_provable(label, target, dir_fd, fds)
         for target, dir_fd in pairs:
             for follow in ((True, False) if follows is None else (follows,)):
                 real = self._effective(target, dir_fd, follow, fds)
                 if real is None or self._inside(real):
                     continue
-                if fds and _descriptor(target) is not None:
+                if fds and type(target) is int:
                     what = f"the test wrote through descriptor {target!r} ({real!r}) with {label}"
                 else:
                     via = f" (relative to dir_fd={dir_fd!r})" if dir_fd not in (None, -1) else ""
@@ -289,24 +343,21 @@ class _Guard:
         self._patch(socket.socket, "__init__", refused)
 
     def _async_sleep_breach(self, frame) -> UnitBoundaryBreach | None:
-        """A breach when `frame` is the start of a test-owned, real, nonzero `asyncio.sleep`.
+        """A breach when `frame` is the start of a test-owned `asyncio.sleep` that is not one of
+        the two legal forms: a delay of exactly zero whose type is exactly `int` or `float`, or
+        any delay on a running loop in the fake-clock registry.
 
         The check is made where the `sleep` coroutine starts (the profile hook's `call`
         event), not where the timer is armed, so it does not matter how the loop schedules
         the wait: `call_later`, `call_at`, an override that delegates, a wrapper around either.
-        `sleep(0)` never waits (a bare yield to the loop), a loop whose clock does not move
-        with real time is a fake clock and is let through (`_clock_is_real`), and a sleep
+        Nothing is measured and no comparison runs on an object of the test's own: a delay
+        that is not an exact `int` or `float` is not provable, so it is a breach. A sleep
         awaited by the standard library (outside asyncio's own task machinery), an installed
         package or the clock adapter is not the test's, as for `time.sleep`."""
         delay = frame.f_locals.get("delay")
-        try:
-            positive = bool(delay) and delay > 0
-        except TypeError:
+        if type(delay) in (int, float) and delay == 0:
             return None
-        if not positive:
-            return None
-        loop = asyncio.events._get_running_loop()
-        if loop is None or not self._clock_is_real(loop):
+        if _is_fake_clock_loop(asyncio.events._get_running_loop()):
             return None
         origin = frame.f_back
         # A sleep wrapped in a task (`gather`, `wait_for`, `create_task`) has no awaiting
@@ -315,23 +366,8 @@ class _Guard:
                 _caller_is_exempt(origin.f_code.co_filename)):
             return None
         return self.breach(
-            "sleep", f"the test slept on the real clock (asyncio.sleep({delay!r}))",
-            "drive a fake clock or yield with asyncio.sleep(0)")
-
-    def _clock_is_real(self, loop) -> bool:
-        """True when the loop's `time()` moves with real time, so a timer it arms waits for
-        real: the stock clock, or any override that tracks the monotonic clock (an offset, a
-        scale, a delegate). A fake clock stands still between its own advances, or moves by
-        its own steps, and does not follow two real intervals of different lengths; the
-        answer is measured once per loop by spinning (never sleeping) through those
-        intervals."""
-        clock = getattr(loop, "time", None)
-        if getattr(clock, "__func__", None) is _STOCK_LOOP_TIME:
-            return True
-        known = self._clocks.get(loop)
-        if known is None:
-            known = self._clocks[loop] = any(_follows_real_time(clock) for _ in range(3))
-        return known
+            "sleep", f"the test slept on a clock the boundary cannot prove fake (asyncio.sleep({_describe_delay(delay)}))",
+            "drive a registered fake-clock loop or yield with asyncio.sleep(0)")
 
     def remove(self) -> None:
         global _ACTIVE
@@ -371,36 +407,59 @@ class _Guard:
         raise self.breach(kind, what, advice)
 
 
-_STOCK_LOOP_TIME = asyncio.base_events.BaseEventLoop.time
+_ACCEPTED_PATHS = frozenset({str, bytes, PurePath, PurePosixPath, PureWindowsPath, Path, PosixPath, WindowsPath})
 _SLEEP_CODE = asyncio.tasks.sleep.__code__
 _UNRESOLVABLE = "<unresolvable dir_fd>"
 
 
-def _spin(seconds: float) -> float:
-    """Busy-wait (never sleep) for `seconds` of monotonic time, returning the time spent."""
-    start = time.monotonic()
-    while (spent := time.monotonic() - start) < seconds:
-        pass
-    return spent
+# --- the fake-clock registry ---------------------------------------------------------
+#
+# A loop is a fake clock only when it is listed here: by exact type (`FAKE_CLOCK_LOOP_TYPES`,
+# a subclass is not matched) or by identity (`register_fake_clock_loop`). Nothing about how
+# a loop's `time()` behaves is looked at.
+
+class FakeClockLoop(asyncio.SelectorEventLoop):
+    """A virtual-time event loop: `time()` stands still until the loop has nothing ready, then
+    jumps to the next timer, so a long `asyncio.sleep` returns at once. Registered by type."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.now = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+    def _run_once(self) -> None:
+        if not self._ready and self._scheduled:
+            self.now = max(self.now, self._scheduled[0]._when)
+        super()._run_once()
 
 
-def _follows_real_time(clock) -> bool:
-    """One measurement: does `clock()` advance in proportion to real time over two real
-    intervals of different lengths (0.5 ms, then 2 ms)? A stopped clock does not advance, and
-    a clock that steps by a fixed amount per read advances the same over both."""
-    try:
-        before = clock()
-        short = _spin(0.0005)
-        middle = clock()
-        long = _spin(0.002)
-        after = clock()
-        first, second = float(middle - before), float(after - middle)
-    except (TypeError, ValueError, ArithmeticError):
+FAKE_CLOCK_LOOP_TYPES: tuple[type, ...] = (FakeClockLoop,)
+_REGISTERED_LOOPS: dict[int, weakref.ref] = {}
+
+
+def register_fake_clock_loop(loop):
+    """Declare `loop` (by identity) a fake clock, for a test that drives its own virtual-time
+    loop. Returns `loop`."""
+    key = id(loop)
+    _REGISTERED_LOOPS[key] = weakref.ref(loop, lambda _ref, key=key: _REGISTERED_LOOPS.pop(key, None))
+    return loop
+
+
+def _is_fake_clock_loop(loop) -> bool:
+    if loop is None:
         return False
-    if first <= 0 or second <= 0:
-        return False
-    ratio = (second / long) / (first / short)
-    return 0.6 <= ratio <= 1.67
+    if type(loop) in FAKE_CLOCK_LOOP_TYPES:
+        return True
+    ref = _REGISTERED_LOOPS.get(id(loop))
+    return ref is not None and ref() is loop
+
+
+def _describe_delay(delay) -> str:
+    """A delay for the message, without calling anything of the test's own: the value of an
+    exact `int` or `float`, the type name otherwise."""
+    return repr(delay) if type(delay) in (int, float) else f"<{type(delay).__qualname__}>"
 
 
 # --- the filesystem writes ---------------------------------------------------
@@ -439,21 +498,19 @@ def _first_and(dir_fd_key: str | None = "dir_fd"):
     return pairs
 
 
-def _write_wrapper(original, label: str, event: str | None, writes, targets, follows: bool, fds: bool,
-                   rewrite=None):
+def _write_wrapper(original, label: str, event: str | None, writes, targets, follows: bool, fds: bool):
     """A permanent wrapper of one write function. `follows` says the call follows a final
-    symlink unless given `follow_symlinks=False`; `fds` says it accepts a descriptor.
-    `rewrite(guard, args, kwargs)` may return the arguments the original is called with."""
+    symlink unless given `follow_symlinks=False`; `fds` says it accepts a descriptor."""
     @functools.wraps(original)
     def checked(*args, **kwargs):
         guard = _current()
         if guard is None:
             return original(*args, **kwargs)
         if writes(args, kwargs):
-            follow = bool(follows and kwargs.get("follow_symlinks", True))
-            guard.check_write(label, targets(args, kwargs), follow, fds)
-        if rewrite is not None:
-            args, kwargs = rewrite(guard, args, kwargs)
+            follow_symlinks = kwargs.get("follow_symlinks", True)
+            if not _plain(follow_symlinks):
+                raise guard.refuse(label, f"a {type(follow_symlinks).__qualname__} follow_symlinks")
+            guard.check_write(label, targets(args, kwargs), bool(follows and follow_symlinks), fds)
         # The audit event the original raises was judged here, with every argument.
         _TLS.pending = event
         try:
@@ -466,7 +523,7 @@ def _write_wrapper(original, label: str, event: str | None, writes, targets, fol
 
 
 def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, k: True,
-             targets=None, follows: bool = False, fds: bool = False, rewrite=None) -> None:
+             targets=None, follows: bool = False, fds: bool = False) -> None:
     """Put one wrapper of `name` on each of `owners` (a module or a tuple of modules that hold
     the same function), so the name resolves to the same object wherever it is looked up and
     a function pickled by reference still round-trips."""
@@ -475,7 +532,7 @@ def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, 
     if current is None:
         return
     original = getattr(current, _WRAPPED, current)  # a re-import wraps the original, once
-    wrapper = _write_wrapper(original, label, event, writes, targets or _first_and(), follows, fds, rewrite)
+    wrapper = _write_wrapper(original, label, event, writes, targets or _first_and(), follows, fds)
     wrapper.__module__ = owners[0].__name__
     for owner in owners:
         setattr(owner, name, wrapper)
@@ -490,12 +547,10 @@ def _replace(owners, name: str, label: str, event: str | None, writes=lambda a, 
 def _install_write_guards() -> None:
     # `open(fd, "w")` wraps a descriptor already open, one that may have been opened for
     # writing before the body ran (a fixture, a module-level handle, `os.dup`): the file the
-    # descriptor names is judged before any byte is written, with or without an `opener`
-    # (Python ignores an opener given with a descriptor). For a path, an `opener` decides
-    # the real open itself: its own calls are judged, and so is the descriptor it returns
-    # (one opened earlier, a `dup`), before the file object takes it.
+    # descriptor names is judged before any byte is written. A write-mode `open` given an
+    # `opener` is refused outright: the opener decides the real open, which cannot be proved.
     _replace((builtins, io), "open", "open", "open", writes=_open_writes, targets=_open_target,
-             follows=True, fds=True, rewrite=_judge_opener)
+             follows=True, fds=True)
     _replace(os, "open", "os.open", "open", writes=_os_open_writes, follows=True)
     # Calls that act on the directory entry they name, never on a symlink's target.
     for name, event in (("mkdir", "os.mkdir"), ("remove", "os.remove"), ("unlink", "os.remove"),
@@ -550,8 +605,8 @@ def _in_pycache(event: str, args: tuple) -> bool:
                                    and os.path.basename(args[0]) == "__pycache__")
 
 
-def _call_keywords(frame) -> tuple[str, ...] | None:
-    """The keyword names of the call `frame` is making, () for a positional call, or None
+def _call_shape(frame) -> tuple[int, tuple[str, ...]] | None:
+    """The (positional argument count, keyword names) of the call `frame` is making, or None
     when they cannot be told (`f(*a, **k)`, or the frame is not at a call)."""
     try:
         instructions = _INSTRUCTIONS.get(frame.f_code)
@@ -565,13 +620,19 @@ def _call_keywords(frame) -> tuple[str, ...] | None:
         before = instructions[index - 1] if index else None
         if instruction.opname == "CALL_KW":  # 3.13+: the names are the constant loaded last
             names = before.argval if before is not None and before.opname == "LOAD_CONST" else None
-            return tuple(names) if isinstance(names, tuple) else None
+            return (instruction.arg - len(names), tuple(names)) if isinstance(names, tuple) else None
         if instruction.opname == "CALL":  # 3.12: KW_NAMES precedes a call with keywords
             if before is not None and before.opname == "KW_NAMES":
-                return tuple(before.argval)
-            return ()
+                return (instruction.arg - len(before.argval), tuple(before.argval))
+            return (instruction.arg, ())
         return None
     return None
+
+
+def _call_keywords(frame) -> tuple[str, ...] | None:
+    """The keyword names of the call `frame` is making, or None when they cannot be told."""
+    shape = _call_shape(frame)
+    return None if shape is None else shape[1]
 
 
 _INSTRUCTIONS: dict = {}
@@ -581,24 +642,21 @@ def _audit_open(guard: _Guard, event: str, args: tuple, caller) -> None:
     path, mode, flags = args
     if guard.allowed_root is None or not (isinstance(flags, int) and flags & _OPEN_WRITE_FLAGS):
         return
-    if not isinstance(path, (str, bytes, os.PathLike)) or (mode is not None and _descriptor(path) is not None):
-        # `FileIO(fd, "w")` wraps a descriptor already open: the file it names is judged, as
-        # for `open(fd, "w")`, before a byte is written (also for an object with both
-        # `__index__` and `__fspath__`, which FileIO takes as the descriptor).
+    label = "open" if mode is not None else "os.open"
+    names = _call_keywords(caller)
+    if mode is not None and _opener_possible(caller):
+        # A write-mode `io.FileIO` (or an `_io.open`, a name bound before this module was
+        # imported) given an opener, or a call whose arguments cannot be told: the opener decides
+        # the real open, which cannot be proved.
+        raise guard.refuse(label, "an opener, or arguments")
+    # `FileIO(fd, "w")` wraps a descriptor already open: the file it names is judged before a
+    # byte is written. Anything but an exact int, a str, bytes or a stdlib path is refused.
+    guard.require_provable(label, path, None, mode is not None)
+    if type(path) is int:
         guard.check_write("open", [(path, None)], True, True)
         return
     raw = os.fsdecode(os.fspath(path))
-    label = "open" if mode is not None else "os.open"
     dir_fd = None
-    names = _call_keywords(caller)
-    if mode is not None and names is not None and "opener" in names:
-        # An opener the wrapper never saw (`io.FileIO`, a name bound before this module was
-        # imported) decides the real open, and the descriptor it returns cannot be seen here.
-        raise guard.breach(
-            "write outside the temp dir",
-            f"the test opened {raw!r} for writing through open with an opener the boundary cannot "
-            "see (the function was not reached through builtins.open)",
-            "call builtins.open with the opener, or write under the tmp_path fixture")
     if not os.path.isabs(raw) and mode is None and (names is None or "dir_fd" in names):
         dir_fd = _UNRESOLVABLE_FD
     if dir_fd is _UNRESOLVABLE_FD:
@@ -608,6 +666,14 @@ def _audit_open(guard: _Guard, event: str, args: tuple, caller) -> None:
             "(the function was not reached through os.open)",
             "call os.open by its module attribute, or write under the tmp_path fixture")
     guard.check_write(label, [(path, None)], True, False)
+
+
+def _opener_possible(frame) -> bool:
+    """True unless the call `frame` is making provably passes no `opener`: a keyword named
+    `opener`, four or more positional arguments (`io.FileIO`'s fourth is the opener) and a call
+    whose arguments cannot be told (`f(*a, **k)`) all count as one."""
+    shape = _call_shape(frame)
+    return shape is None or "opener" in shape[1] or shape[0] >= 4
 
 
 _UNRESOLVABLE_FD = object()
@@ -631,8 +697,7 @@ def _audit_sqlite(guard: _Guard, event: str, args: tuple, caller) -> None:
     """`sqlite3.connect` creates its database file: judged like an open for writing. An
     in-memory database touches no file, and a `file:` URI is judged by its path."""
     database = args[0]
-    if not isinstance(database, (str, bytes, os.PathLike)):
-        return
+    guard.require_provable("sqlite3.connect", database, None, False)
     raw = os.fsdecode(os.fspath(database))
     if raw.startswith("file:"):
         raw, _, query = raw[len("file:"):].partition("?")
@@ -680,76 +745,42 @@ def _destination(dir_fd: str):
     return pairs
 
 
+def _plain(value) -> bool:
+    """True for an exact `str`, `int` or `bool`: a flags or `follow_symlinks` value the
+    boundary can read without running anything of the test's own (a mode must be an exact `str`)."""
+    return type(value) in (str, int, bool)
+
+
 def _open_writes(args, kwargs) -> bool:
-    """True when an `open` call is judged here: a write mode, and no `opener` that makes the
-    real open. Python calls an opener only for a path. Given a descriptor it ignores the
-    opener and wraps the descriptor it was handed, so the descriptor is judged whatever
-    `opener` says."""
+    """True when an `open` call is judged here: a write mode. A mode that is not an exact `str`
+    is judged as a write (and refused), and so is an `opener` on a write-mode open, which
+    decides the real open itself and cannot be proved."""
     mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
-    if not (isinstance(mode, str) and any(c in mode for c in "wax+")):
+    if type(mode) is not str:
+        raise _current().refuse("open", f"a {type(mode).__qualname__} mode")
+    if not any(c in mode for c in "wax+"):
         return False
-    target = args[0] if args else kwargs.get("file")
-    if target is not None and _taken_as_descriptor(target):
-        return True  # a descriptor: the opener is never called
     opener = args[7] if len(args) > 7 else kwargs.get("opener")
-    return opener is None
+    if opener is not None and not _is_tempfile_opener(opener):
+        raise _current().refuse("open", "an opener")
+    return True
 
 
-def _judge_opener(guard: _Guard, args, kwargs):
-    """The arguments of a write-mode `open` of a path with an `opener`, the opener replaced
-    by one that judges the descriptor it returns before the file object wraps it. An outside
-    descriptor is refused and left open: the file object never owned it."""
-    mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
-    opener = args[7] if len(args) > 7 else kwargs.get("opener")
-    target = args[0] if args else kwargs.get("file")
-    if opener is None or target is None or _taken_as_descriptor(target) or not (
-            isinstance(mode, str) and any(c in mode for c in "wax+")):
-        return args, kwargs
-
-    def judged(path, flags):
-        fd = opener(path, flags)
-        guard.check_write("open", [(fd, None)], True, True)
-        return fd
-
-    if len(args) > 7:
-        return args[:7] + (judged,) + args[8:], kwargs
-    return args, {**kwargs, "opener": judged}
+def _is_tempfile_opener(opener) -> bool:
+    """The one opener that is legal: the plain function `tempfile.TemporaryFile` defines for its
+    `O_TMPFILE` open (pytest's capture makes one). Its path is judged as for any write."""
+    return type(opener) is types.FunctionType and opener.__code__.co_filename == tempfile.__file__
 
 
 def _open_target(args, kwargs):
     target = args[0] if args else kwargs.get("file")
-    return [] if target is None else [(target, None)]  # a path, or a descriptor (`_descriptor`)
-
-
-_C_INT_MAX = 2**31 - 1
-
-
-def _descriptor(target) -> int | None:
-    """The descriptor number a call that accepts a descriptor takes `target` as, or None when
-    it takes `target` as a path (or as nothing it can use).
-
-    CPython asks `__index__` before `__fspath__`: `io.FileIO` (so `open`, `io.open`,
-    `os.fdopen`) and a path argument that allows a descriptor (`os.chmod`, `os.truncate`,
-    `os.fchmod`, ...) use the number `__index__` returns, so an object with both is the
-    descriptor, never the path `__fspath__` names. An `__index__` that raises, or returns a
-    number past a C int, sends `open` on to `__fspath__` (an `os` call fails instead), so it
-    counts as a path here. A negative number makes the call fail and names no open file."""
-    if isinstance(target, (str, bytes)) or not hasattr(type(target), "__index__"):
-        return None
-    try:
-        fd = operator.index(target)
-    except Exception:
-        return None
-    return fd if fd <= _C_INT_MAX else None
-
-
-def _taken_as_descriptor(target) -> bool:
-    """True when `open` takes `target` as a descriptor, so Python ignores any opener."""
-    return _descriptor(target) is not None or not isinstance(target, (str, bytes, os.PathLike))
+    return [(target, None)]  # a path, or a descriptor
 
 
 def _os_open_writes(args, kwargs) -> bool:
     flags = args[1] if len(args) > 1 else kwargs.get("flags", 0)
+    if not _plain(flags):
+        raise _current().refuse("os.open", f"a {type(flags).__qualname__} flags")
     return bool(flags & _OPEN_WRITE_FLAGS)
 
 

@@ -1,10 +1,15 @@
 """The unit boundary (PRD A.3), proven by `pytester`: a test under tests/unit/ that starts a
-subprocess, opens a socket, sleeps (`time.sleep` or a nonzero `asyncio.sleep`), reads the wall
+subprocess, opens a socket, sleeps (`time.sleep` or an `asyncio.sleep` outside the two legal forms), reads the wall
 clock or writes outside its temp dir (also through a `dir_fd`, on an outside directory
 entry a symlink names, through a descriptor given in place of a path, through a function bound
 before the body ran, or below the os module) fails with a message naming the breach. One node
 per breach kind, each plants the breach in a temp module under tests/unit/ and runs it through
 the real plugin (tests/unit_boundary.py).
+
+The boundary is fail closed (steer 004): an `asyncio.sleep` is legal only as an exact zero
+`int`/`float` or on a loop in the fake-clock registry, and a write argument only as an exact
+`str`/`bytes`, a stdlib pathlib path, an exact `int` descriptor or an absent/None/exact-int
+`dir_fd`. A table-driven node per side plants one unit test for each form outside those sets.
 
 The same module carries the nodes that keep the boundary honest: the clock adapter is
 allowlisted, what a unit test may do (an in-process socketpair, a write under its temp dir,
@@ -94,6 +99,180 @@ def test_a_write_outside_the_temp_dir_in_a_unit_test_fails_naming_the_write(pyte
     assert not leak.exists()
 
 
+# --- the fail-closed table: one planted unit test per form outside the accepted sets ---------
+
+_SLEEP_PRELUDE = (
+    "import asyncio\n"
+    "from decimal import Decimal\n"
+    "from fractions import Fraction\n"
+    "import time\n\n"
+    "class IntLike(int):\n"
+    "    pass\n\n"
+    "class FloatLike(float):\n"
+    "    pass\n\n"
+    "class Number:\n"
+    "    def __eq__(self, other):\n"
+    "        return True\n"
+    "    def __gt__(self, other):\n"
+    "        return False\n"
+    "    def __bool__(self):\n"
+    "        return False\n"
+    "    __hash__ = None\n\n"
+    "class Raising:\n"
+    "    def __eq__(self, other):\n"
+    "        raise RuntimeError('no comparison')\n"
+    "    __hash__ = None\n\n"
+    "class TickLoop(asyncio.SelectorEventLoop):\n"
+    "    def __init__(self):\n"
+    "        super().__init__()\n"
+    "        self.now = 0.0\n"
+    "    def time(self):\n"
+    "        self.now += 0.025\n"
+    "        return self.now\n\n"
+    "class OffsetLoop(asyncio.SelectorEventLoop):\n"
+    "    def time(self):\n"
+    "        return time.monotonic() + 1000.0\n\n"
+    "class DelegatingLoop(asyncio.SelectorEventLoop):\n"
+    "    def call_later(self, delay, callback, *args, context=None):\n"
+    "        return self.call_at(self.time() + delay, callback, *args, context=context)\n\n"
+    "def on(loop_type):\n"
+    "    loop = loop_type()\n"
+    "    try:\n"
+    "        loop.run_until_complete(asyncio.sleep(0.001))\n"
+    "    finally:\n"
+    "        loop.close()\n\n")
+
+# row id -> (statement the planted test runs, what the breach message names)
+SLEEP_ROWS = {
+    "a bool delay": ("asyncio.run(asyncio.sleep(False))", "asyncio.sleep(<bool>)"),
+    "an int subclass": ("asyncio.run(asyncio.sleep(IntLike(0)))", "asyncio.sleep(<IntLike>)"),
+    "a float subclass": ("asyncio.run(asyncio.sleep(FloatLike(0.0)))", "asyncio.sleep(<FloatLike>)"),
+    "a Decimal": ("asyncio.run(asyncio.sleep(Decimal(0)))", "asyncio.sleep(<Decimal>)"),
+    "a Fraction": ("asyncio.run(asyncio.sleep(Fraction(0)))", "asyncio.sleep(<Fraction>)"),
+    "a custom number": ("asyncio.run(asyncio.sleep(Number()))", "asyncio.sleep(<Number>)"),
+    "a delay whose comparison raises": ("asyncio.run(asyncio.sleep(Raising()))", "asyncio.sleep(<Raising>)"),
+    "an unregistered 25 ms tick loop clock": ("on(TickLoop)", "asyncio.sleep(0.001)"),
+    "an offset loop clock": ("on(OffsetLoop)", "asyncio.sleep(0.001)"),
+    "a delegating loop clock": ("on(DelegatingLoop)", "asyncio.sleep(0.001)"),
+}
+
+_WRITE_PRELUDE = (
+    "import io, os\n\n"
+    "DIRECTORY = {directory!r}\n"
+    "OUTSIDE = {outside!r}\n"
+    "OUTSIDE_FD = os.open(OUTSIDE, os.O_RDWR)\n"
+    "DIRECTORY_FD = os.open(DIRECTORY, os.O_RDONLY)\n\n"
+    "def teardown_module():\n"
+    "    os.close(OUTSIDE_FD)\n"
+    "    os.close(DIRECTORY_FD)\n\n"
+    "class StrLike(str):\n"
+    "    def __index__(self):\n"
+    "        return OUTSIDE_FD\n\n"
+    "class IntLike(int):\n"
+    "    pass\n\n"
+    "class BytesLike(bytes):\n"
+    "    pass\n\n"
+    "class Index:\n"
+    "    def __index__(self):\n"
+    "        return OUTSIDE_FD\n\n"
+    "class DirIndex:\n"
+    "    def __index__(self):\n"
+    "        return DIRECTORY_FD\n\n"
+    "class Fspath:\n"
+    "    def __fspath__(self):\n"
+    "        return OUTSIDE\n\n"
+    "class Both(Index, Fspath):\n"
+    "    pass\n\n"
+    "def opener(path, flags):\n"
+    "    return os.open(path, flags)\n\n")
+
+WRITE_ROWS = {
+    "a str subclass with __index__": ("os.truncate(StrLike(OUTSIDE), 0)", "StrLike as the path of os.truncate"),
+    "an int subclass": ("os.ftruncate(IntLike(OUTSIDE_FD), 0)", "IntLike as the path of os.ftruncate"),
+    "a bool descriptor": ("os.ftruncate(True, 0)", "bool as the path of os.ftruncate"),
+    "an __index__ object": ("os.ftruncate(Index(), 0)", "Index as the path of os.ftruncate"),
+    "an __fspath__ object": ("os.truncate(Fspath(), 0)", "Fspath as the path of os.truncate"),
+    "an object with __index__ and __fspath__": ("os.truncate(Both(), 0)", "Both as the path of os.truncate"),
+    "a bytes subclass": ("os.truncate(BytesLike(OUTSIDE.encode()), 0)", "BytesLike as the path of os.truncate"),
+    "a write-mode open with an opener": ("open(OUTSIDE, 'w', opener=opener)", "called open with an opener"),
+    "an io.FileIO with an opener": ("io.FileIO(OUTSIDE, 'w', opener=opener)", "called open with an opener"),
+    "a non-int dir_fd": (
+        "os.open('kept.txt', os.O_WRONLY | os.O_TRUNC, dir_fd=DirIndex())", "DirIndex as the dir_fd of os.open"),
+}
+
+
+@pytest.mark.parametrize("row", sorted(SLEEP_ROWS))
+def test_an_asyncio_sleep_outside_the_two_legal_forms_is_a_breach(pytester, row):
+    statement, mention = SLEEP_ROWS[row]
+    result = _run(pytester, _SLEEP_PRELUDE + f"def test_x():\n    {statement}\n")
+    _breach(result, "sleep", mention)
+
+
+@pytest.mark.parametrize("row", sorted(WRITE_ROWS))
+def test_a_write_argument_outside_the_accepted_set_is_a_breach_before_the_target_changes(pytester, row):
+    statement, mention = WRITE_ROWS[row]
+    directory = pytester.path / "outside"
+    directory.mkdir()
+    target = directory / "kept.txt"
+    target.write_text("kept")
+    result = _run(pytester, _WRITE_PRELUDE.format(directory=str(directory), outside=str(target)) + (
+        f"def test_x():\n    {statement}\n"))
+    _breach(result, "write outside the temp dir", mention)
+    assert target.read_text() == "kept"
+
+
+def test_the_fail_closed_table_has_a_row_for_every_form_the_criteria_name():
+    assert set(SLEEP_ROWS) >= {
+        "a bool delay", "an int subclass", "a float subclass", "a Decimal", "a Fraction", "a custom number",
+        "an unregistered 25 ms tick loop clock", "an offset loop clock", "a delegating loop clock",
+        "a delay whose comparison raises"}
+    assert set(WRITE_ROWS) >= {
+        "a str subclass with __index__", "an int subclass", "an __index__ object", "an __fspath__ object",
+        "an object with __index__ and __fspath__", "a bytes subclass", "a write-mode open with an opener",
+        "an io.FileIO with an opener", "a non-int dir_fd"}
+
+
+def test_the_accepted_forms_stay_legal(pytester):
+    outside = pytester.path / "outside.txt"
+    outside.write_text("kept")
+    result = _run(pytester, (
+        "import asyncio, os\n"
+        "from pathlib import Path\n"
+        "from tests.unit_boundary import FakeClockLoop\n\n"
+        "def test_zero_delays():\n"
+        "    async def go():\n"
+        "        await asyncio.sleep(0)\n"
+        "        await asyncio.sleep(0.0)\n"
+        "    asyncio.run(go())\n\n"
+        "def test_a_positive_sleep_on_a_registered_fake_clock_loop():\n"
+        "    loop = FakeClockLoop()\n"
+        "    try:\n"
+        "        loop.run_until_complete(asyncio.sleep(60))\n"
+        "    finally:\n"
+        "        loop.close()\n\n"
+        "def test_in_tree_writes_with_a_str_and_a_path(tmp_path):\n"
+        "    (tmp_path / 'a').write_text('a')\n"
+        "    with open(str(tmp_path / 'b'), 'w') as handle:\n"
+        "        handle.write('b')\n"
+        "    os.mkdir(os.fspath(tmp_path / 'd'), dir_fd=None)\n"
+        "    fd = os.open(tmp_path / 'c', os.O_WRONLY | os.O_CREAT)\n"
+        "    os.ftruncate(fd, 0)\n"
+        "    os.close(fd)\n\n"
+        "def test_read_only_opens():\n"
+        f"    assert open({str(outside)!r}).read() == 'kept'\n"
+        f"    assert Path({str(outside)!r}).read_text() == 'kept'\n"))
+    result.assert_outcomes(passed=4)
+    assert outside.read_text() == "kept"
+
+
+def test_the_docs_list_both_accepted_sets_and_the_registry():
+    text = (REPO / "docs" / "testing.md").read_text(encoding="utf-8")
+    section = text[text.index("The unit boundary"):]
+    for phrase in ("FAKE_CLOCK_LOOP_TYPES", "register_fake_clock_loop", "exact `str` or exact `bytes`",
+                   "pathlib", "exact `int`", "`dir_fd`", "opener", "unprovable"):
+        assert phrase in section, phrase
+
+
 # --- the other clock reads and the other ways to start a process -------------
 
 @pytest.mark.parametrize("expression", [
@@ -172,7 +351,7 @@ def test_a_swallowed_async_sleep_breach_still_fails_the_test(pytester):
     assert "unit boundary breach (sleep)" in result.stdout.str()
 
 
-def test_a_zero_delay_yield_and_a_loop_with_its_own_clock_stay_legal(pytester):
+def test_a_zero_delay_yield_and_a_registered_fake_clock_loop_stay_legal(pytester):
     result = _run(pytester, (
         "import asyncio\n\n"
         "def test_zero_delay_yields():\n"
@@ -182,6 +361,7 @@ def test_a_zero_delay_yield_and_a_loop_with_its_own_clock_stay_legal(pytester):
         "        await asyncio.sleep(0.0)\n"
         "        return 1\n"
         "    assert asyncio.run(go()) == 1\n\n"
+        "from tests.unit_boundary import FakeClockLoop, register_fake_clock_loop\n\n"
         "class VirtualLoop(asyncio.SelectorEventLoop):\n"
         "    def __init__(self):\n"
         "        super().__init__()\n"
@@ -192,13 +372,20 @@ def test_a_zero_delay_yield_and_a_loop_with_its_own_clock_stay_legal(pytester):
         "        if not self._ready and self._scheduled:\n"
         "            self.now = max(self.now, self._scheduled[0]._when)\n"
         "        super()._run_once()\n\n"
-        "def test_a_fake_clock_loop_runs_a_long_sleep_instantly():\n"
-        "    loop = VirtualLoop()\n"
+        "def test_a_registered_fake_clock_loop_runs_a_long_sleep_instantly():\n"
+        "    loop = register_fake_clock_loop(VirtualLoop())\n"
         "    async def go():\n"
         "        await asyncio.sleep(3600)\n"
         "        return loop.now\n"
         "    try:\n"
         "        assert loop.run_until_complete(go()) >= 3600\n"
+        "    finally:\n"
+        "        loop.close()\n\n"
+        "def test_the_fake_clock_loop_of_the_registry_runs_a_long_sleep_instantly():\n"
+        "    loop = FakeClockLoop()\n"
+        "    try:\n"
+        "        loop.run_until_complete(asyncio.sleep(3600))\n"
+        "        assert loop.time() >= 3600\n"
         "    finally:\n"
         "        loop.close()\n\n"
         "def test_a_faked_sleep_function_is_not_a_real_sleep(monkeypatch):\n"
@@ -208,7 +395,7 @@ def test_a_zero_delay_yield_and_a_loop_with_its_own_clock_stay_legal(pytester):
         "    monkeypatch.setattr(asyncio, 'sleep', fake)\n"
         "    asyncio.run(asyncio.sleep(30))\n"
         "    assert slept == [30]\n"))
-    result.assert_outcomes(passed=3)
+    result.assert_outcomes(passed=4)
 
 
 def test_a_dir_fd_that_is_none_does_not_exempt_a_write_outside_the_temp_dir(pytester):
@@ -500,7 +687,7 @@ def test_a_relative_open_the_audit_hook_cannot_resolve_fails_even_from_inside_th
     "os.ftruncate(Fd(fd), 0)",
     "os.utime(Fd(fd), (1, 1))",
     "os.truncate(Fd(fd), 0)"])
-def test_a_descriptor_given_as_an_index_object_is_judged_by_the_file_it_names(pytester, statement):
+def test_a_descriptor_given_as_an_index_object_is_refused_before_the_file_changes(pytester, statement):
     target = pytester.path / "outside.txt"
     target.write_text("kept")
     target.chmod(0o644)
@@ -518,7 +705,7 @@ def test_a_descriptor_given_as_an_index_object_is_judged_by_the_file_it_names(py
         f"        {statement}\n"
         "    finally:\n"
         "        os.close(fd)\n"))
-    _breach(result, "write outside the temp dir", "through descriptor", str(target))
+    _breach(result, "write outside the temp dir", f"as the path of {statement.split('(')[0]}")
     after = target.stat()
     assert target.read_text() == "kept"
     assert (after.st_mode & 0o777, after.st_mtime_ns) == (0o644, before.st_mtime_ns)
@@ -556,9 +743,10 @@ def test_an_async_sleep_on_a_loop_whose_clock_is_replaced_on_the_instance_is_cau
     _breach(result, "sleep", "asyncio.sleep(0.002)")
 
 
-def test_fake_clocks_that_stand_still_or_step_per_read_stay_legal(pytester):
+def test_registered_fake_clocks_that_stand_still_or_step_per_read_stay_legal(pytester):
     result = _run(pytester, (
-        "import asyncio\n\n"
+        "import asyncio\n"
+        "from tests.unit_boundary import register_fake_clock_loop\n\n"
         "class SteppingLoop(asyncio.SelectorEventLoop):\n"
         "    def __init__(self):\n"
         "        super().__init__()\n"
@@ -571,13 +759,13 @@ def test_fake_clocks_that_stand_still_or_step_per_read_stay_legal(pytester):
         "            self.now = max(self.now, self._scheduled[0]._when)\n"
         "        super()._run_once()\n\n"
         "def test_a_clock_that_steps_on_each_read():\n"
-        "    loop = SteppingLoop()\n"
+        "    loop = register_fake_clock_loop(SteppingLoop())\n"
         "    try:\n"
         "        loop.run_until_complete(asyncio.sleep(30))\n"
         "    finally:\n"
         "        loop.close()\n\n"
         "def test_a_stopped_clock_replaced_on_the_instance():\n"
-        "    loop = asyncio.new_event_loop()\n"
+        "    loop = register_fake_clock_loop(asyncio.new_event_loop())\n"
         "    state = {'now': 0.0}\n"
         "    loop.time = lambda: state['now']\n"
         "    async def go():\n"
@@ -638,7 +826,8 @@ def test_an_async_sleep_is_caught_when_call_later_is_wrapped_or_replaced(pyteste
 
 def test_a_delegated_timer_on_a_fake_clock_loop_and_a_zero_delay_stay_legal(pytester):
     result = _run(pytester, (
-        "import asyncio\n\n"
+        "import asyncio\n"
+        "from tests.unit_boundary import register_fake_clock_loop\n\n"
         "class FakeDelegating(asyncio.SelectorEventLoop):\n"
         "    def __init__(self):\n"
         "        super().__init__()\n"
@@ -654,7 +843,7 @@ def test_a_delegated_timer_on_a_fake_clock_loop_and_a_zero_delay_stay_legal(pyte
         "async def both():\n"
         "    await asyncio.gather(asyncio.sleep(600), asyncio.sleep(0))\n\n"
         "def test_a_fake_clock_with_a_delegating_call_later():\n"
-        "    loop = FakeDelegating()\n"
+        "    loop = register_fake_clock_loop(FakeDelegating())\n"
         "    try:\n"
         "        loop.run_until_complete(both())\n"
         "        assert loop.now >= 600\n"
@@ -719,14 +908,14 @@ _OUTSIDE_RDWR_MODULE = (
     "os.fdopen(OUTSIDE_FD, 'a', closefd=False, opener=unexpected_opener).write('changed')",
     "open(Index(), 'wb', closefd=False, opener=unexpected_opener).write(b'changed')",
     "open(os.dup(OUTSIDE_FD), 'w', opener=unexpected_opener).write('changed')"])
-def test_a_write_mode_open_of_a_descriptor_is_judged_even_when_an_opener_is_given(pytester, statement):
+def test_a_write_mode_open_given_an_opener_is_refused_even_with_a_descriptor(pytester, statement):
     target = pytester.path / "outside.txt"
     target.write_text("kept")
     before = target.stat()
     result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(target)) + (
         "def test_x():\n"
         f"    {statement}\n"))
-    _breach(result, "write outside the temp dir", "through descriptor", "with open", str(target))
+    _breach(result, "write outside the temp dir", "called open with an opener")
     assert target.read_text() == "kept"
     assert target.stat().st_mtime_ns == before.st_mtime_ns
 
@@ -736,47 +925,45 @@ def test_a_write_mode_open_of_a_descriptor_is_judged_even_when_an_opener_is_give
     "open(str(tmp_path / 'f'), 'a', opener=lambda path, flags: os.dup(OUTSIDE_FD)).write('changed')",
     ("open(tmp_path / 'f', 'r+b', -1, None, None, None, True, lambda path, flags: os.dup(OUTSIDE_FD))"
      ".write(b'changed')")])
-def test_a_path_open_whose_opener_returns_an_outside_descriptor_is_judged_by_that_file(pytester, statement):
+def test_a_write_mode_open_of_a_path_given_an_opener_is_refused_before_it_runs(pytester, statement):
     target = pytester.path / "outside.txt"
     target.write_text("kept")
     result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(target)) + (
         "def test_x(tmp_path):\n"
         f"    {statement}\n"))
-    _breach(result, "write outside the temp dir", "through descriptor", "with open", str(target))
+    _breach(result, "write outside the temp dir", "called open with an opener")
     assert target.read_text() == "kept"
+    assert not (pytester.path / "f").exists()
 
 
-def test_an_opener_the_wrapper_never_sees_fails_naming_the_open(pytester):
+@pytest.mark.parametrize("statement", [
+    "io.FileIO(str(tmp_path / 'f'), 'w', opener=lambda path, flags: os.dup(OUTSIDE_FD)).write(b'changed')",
+    "io.FileIO(str(tmp_path / 'f'), 'w', True, lambda path, flags: os.dup(OUTSIDE_FD)).write(b'changed')"])
+def test_an_opener_the_wrapper_never_sees_fails_naming_the_open(pytester, statement):
     target = pytester.path / "outside.txt"
     target.write_text("kept")
     result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(target)) + (
         "def test_x(tmp_path):\n"
-        "    io.FileIO(str(tmp_path / 'f'), 'w', opener=lambda path, flags: os.dup(OUTSIDE_FD)).write(b'changed')\n"))
-    _breach(result, "write outside the temp dir", "through open with an opener the boundary cannot see",
-            "/f'")
+        f"    {statement}\n"))
+    _breach(result, "write outside the temp dir", "called open with an opener")
     assert target.read_text() == "kept"
 
 
-def test_an_opener_stays_legal_for_a_read_or_a_file_inside_the_temp_dir(pytester):
+def test_an_opener_stays_legal_for_a_read_and_for_the_temporary_files_of_the_standard_library(pytester):
     outside = pytester.path / "outside.txt"
     outside.write_text("kept")
     result = _run(pytester, _OUTSIDE_RDWR_MODULE.format(path=str(outside)) + (
-        "def test_an_opener_that_opens_inside_tmp_path(tmp_path):\n"
-        "    with open(tmp_path / 'f', 'w', opener=lambda p, f: os.open(p, f, 0o600)) as handle:\n"
-        "        handle.write('inside')\n"
-        "    assert (tmp_path / 'f').read_text() == 'inside'\n\n"
-        "def test_a_descriptor_inside_tmp_path_with_an_ignored_opener(tmp_path):\n"
-        "    fd = os.open(str(tmp_path / 'g'), os.O_RDWR | os.O_CREAT)\n"
-        "    with open(fd, 'w', opener=unexpected_opener) as handle:\n"
-        "        handle.write('again')\n"
-        "    assert (tmp_path / 'g').read_text() == 'again'\n\n"
         "def test_a_read_of_an_outside_descriptor_with_an_opener():\n"
         "    with open(OUTSIDE_FD, 'r', closefd=False, opener=unexpected_opener) as handle:\n"
         "        assert handle.read() == 'kept'\n"
         "    with open(" + repr(str(outside)) + ", 'r', opener=lambda p, f: os.dup(OUTSIDE_FD)) as handle:\n"
         "        handle.seek(0)\n"
-        "        assert handle.read() == 'kept'\n"))
-    result.assert_outcomes(passed=3)
+        "        assert handle.read() == 'kept'\n\n"
+        "def test_a_temporary_file_is_made_with_the_opener_of_tempfile(tmp_path):\n"
+        "    import tempfile\n"
+        "    with tempfile.TemporaryFile(dir=str(tmp_path)) as handle:\n"
+        "        handle.write(b'x')\n"))
+    result.assert_outcomes(passed=2)
     assert outside.read_text() == "kept"
 
 
@@ -802,16 +989,18 @@ _HYBRID_MODULE = (
 
 @pytest.mark.parametrize("statement, label", [
     # the review finding's own cases: __index__ names the outside file, __fspath__ an inside one
-    ("open(Hybrid(tmp_path / 'in'), 'w', closefd=False).write('changed')", "with open"),
-    ("io.FileIO(Hybrid(tmp_path / 'in'), 'w', closefd=False).write(b'changed')", "with open"),
+    ("open(Hybrid(tmp_path / 'in'), 'w', closefd=False).write('changed')", "as the path of open"),
+    ("io.FileIO(Hybrid(tmp_path / 'in'), 'w', closefd=False).write(b'changed')", "as the path of open"),
     # the same rule, through calls the finding did not list
-    ("io.open(Hybrid(tmp_path / 'in'), 'r+', closefd=False).write('changed')", "with open"),
-    ("open(Hybrid(tmp_path / 'in'), 'ab', closefd=False, opener=unexpected_opener).write(b'changed')", "with open"),
-    ("os.truncate(Hybrid(tmp_path / 'in'), 0)", "with os.truncate"),
+    ("io.open(Hybrid(tmp_path / 'in'), 'r+', closefd=False).write('changed')", "as the path of open"),
+    ("open(Hybrid(tmp_path / 'in'), 'ab', closefd=False, opener=unexpected_opener).write(b'changed')",
+     "called open with an opener"),
+    ("os.truncate(Hybrid(tmp_path / 'in'), 0)", "as the path of os.truncate"),
+    # reached below the os module, the audit hook sees the descriptor Python resolved it to
     ("posix.truncate(Hybrid(tmp_path / 'in'), 0)", "with os.truncate"),
-    ("os.ftruncate(Hybrid(tmp_path / 'in'), 0)", "with os.ftruncate"),
-    ("os.fchmod(Hybrid(tmp_path / 'in'), 0o600)", "with os.fchmod")])
-def test_an_object_with_index_and_fspath_is_judged_by_the_descriptor_python_writes(pytester, statement, label):
+    ("os.ftruncate(Hybrid(tmp_path / 'in'), 0)", "as the path of os.ftruncate"),
+    ("os.fchmod(Hybrid(tmp_path / 'in'), 0o600)", "as the path of os.fchmod")])
+def test_an_object_with_index_and_fspath_is_refused_before_the_file_changes(pytester, statement, label):
     target = pytester.path / "outside.txt"
     target.write_text("kept")
     target.chmod(0o644)
@@ -820,40 +1009,31 @@ def test_an_object_with_index_and_fspath_is_judged_by_the_descriptor_python_writ
         "def test_x(tmp_path):\n"
         f"    {statement}\n"
         "    assert not (tmp_path / 'in').exists()\n"))
-    _breach(result, "write outside the temp dir", "through descriptor", label, str(target))
+    _breach(result, "write outside the temp dir", label)
     assert target.read_text() == "kept"
     after = target.stat()
     assert (after.st_mtime_ns, after.st_mode) == (before.st_mtime_ns, before.st_mode)
 
 
 @pytest.mark.parametrize("fd", ["RuntimeError('no descriptor')", "2 ** 40"])
-def test_an_index_python_cannot_use_sends_open_to_fspath_and_that_path_is_judged(pytester, fd):
+def test_an_object_with_an_unusable_index_and_an_fspath_is_refused_too(pytester, fd):
     target = pytester.path / "outside.txt"
     target.write_text("kept")
     result = _run(pytester, _HYBRID_MODULE.format(path=str(target)) + (
         "def test_x():\n"
         f"    open(Hybrid(OUTSIDE, fd={fd}), 'w').write('changed')\n"))
-    _breach(result, "write outside the temp dir", "through open", str(target))
+    _breach(result, "write outside the temp dir", "as the path of open")
     assert target.read_text() == "kept"
 
 
-def test_an_object_with_index_and_fspath_stays_legal_when_python_writes_inside_or_only_reads(pytester):
+def test_an_object_with_index_and_fspath_stays_legal_when_python_only_reads(pytester):
     outside = pytester.path / "outside.txt"
     outside.write_text("kept")
     result = _run(pytester, _HYBRID_MODULE.format(path=str(outside)) + (
-        "def test_an_inside_descriptor_with_an_outside_fspath(tmp_path):\n"
-        "    fd = os.open(str(tmp_path / 'g'), os.O_RDWR | os.O_CREAT)\n"
-        "    with open(Hybrid(OUTSIDE, fd=fd), 'w') as handle:\n"
-        "        handle.write('inside')\n"
-        "    assert (tmp_path / 'g').read_text() == 'inside'\n\n"
         "def test_a_read_of_an_outside_descriptor_with_an_inside_fspath(tmp_path):\n"
         "    with open(Hybrid(tmp_path / 'in'), 'r', closefd=False) as handle:\n"
-        "        assert handle.read() == 'kept'\n\n"
-        "def test_an_index_that_raises_falls_back_to_an_inside_fspath(tmp_path):\n"
-        "    with open(Hybrid(tmp_path / 'h', fd=RuntimeError('no')), 'w') as handle:\n"
-        "        handle.write('path')\n"
-        "    assert (tmp_path / 'h').read_text() == 'path'\n"))
-    result.assert_outcomes(passed=3)
+        "        assert handle.read() == 'kept'\n"))
+    result.assert_outcomes(passed=1)
     assert outside.read_text() == "kept"
 
 

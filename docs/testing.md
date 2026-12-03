@@ -229,13 +229,13 @@ it (`unit boundary breach (<kind>): ...`):
 |---|---|
 | `subprocess` | `subprocess.Popen` (so `run`, `check_output`, asyncio subprocesses), `os.system`, `os.posix_spawn`, `os.fork` |
 | `socket` | a `socket.socket` that is not the wrapper of an existing descriptor (`socket.socketpair()` and asyncio's self-pipe stay legal) |
-| `sleep` | `time.sleep`, however the name was imported, and a nonzero `asyncio.sleep` (including one wrapped in a task by `gather` or `wait_for`) on a loop whose clock moves with real time: the stock clock, or a `time()` override, on the class or the instance, that tracks the monotonic clock with an offset, a scale or a delegate. `asyncio.sleep(0)`, a bare yield to the loop, a fake clock (a loop `time()` that stands still between its own advances or steps by its own amount per read, measured once per loop by spinning through two real intervals of different lengths) and a replaced `asyncio.sleep` stay legal |
+| `sleep` | `time.sleep`, however the name was imported, and an `asyncio.sleep` that is not one of the two legal forms below (including one wrapped in a task by `gather` or `wait_for`) |
 | `wall clock` | `time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`, `date.today` |
-| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`, `chown`, `utime`, `setxattr`, `removexattr`, `mkfifo`, `mknod`, `lchown`, `ftruncate`, `fchmod`, `fchown`, `sqlite3.connect` (an in-memory database stays legal) on a path outside the session's pytest temp dir. The path checked is the effective one: a relative path given with a `dir_fd` is resolved against that descriptor's directory (an unresolvable descriptor counts as outside), an absolute path is judged as given, and `dir_fd=None` exempts nothing. A call that acts on the directory entry it names (`unlink`, `remove`, `rmdir`, `mkdir`, `rename` and `replace` on both names, the new name of `symlink` and `link`, `mkfifo`, `mknod`, `lchown`, and any call given `follow_symlinks=False`) is judged by that entry, never by the target a symlink there points at. A call that follows a final symlink (`open`, `truncate`, `chmod`, `chown`, `utime`, the xattr calls) is judged by the target. A call given an open descriptor in place of a path (`os.utime(fd)`, `os.chmod(fd)`, `os.truncate(fd)`, `os.fchmod`, `os.fchown`, `os.ftruncate`, ..., the descriptor given as an int or as any object with `__index__`) is judged by the file that descriptor names. An object with both `__index__` and `__fspath__` is judged as the descriptor `__index__` returns, because that is the file Python writes (an `__index__` that raises or overflows sends `open` on to `__fspath__`, and the path is judged then); a pipe, a socket or an unlinked file is in no tree and stays legal. An `open` for writing given a descriptor (`open(fd, "w")`, `os.fdopen(fd, "w")`, `io.FileIO(fd, "w")`, also a `dup` of one, or an object whose `__index__` returns one whatever its `__fspath__` names) is judged by the file that descriptor names, before any byte is written: a descriptor opened for writing before the body ran (a fixture, a module-level handle) may name a file outside the temp dir, so the breach names `open` and the resolved path. A pipe, a socket, an unlinked file and a descriptor of a file under the temp dir stay legal, and so does a read-only wrap. An `opener` changes nothing for a descriptor: Python ignores an opener given with one, so `open(fd, "wb", opener=...)` is judged by the file the descriptor names like any other descriptor open. A write-mode `open` of a path given an `opener` is judged by the calls the opener makes and by the descriptor it returns, before the file object takes it, so an opener that hands back a descriptor of an outside file (one opened earlier, a `dup`) fails naming `open` and that file's path. An `opener` passed where the wrapper cannot see it (`io.FileIO(path, "w", opener=...)`, a name bound before the plugin was imported) fails naming `open` and the path, inside the temp dir or not, because the descriptor it returns cannot be judged there. The check does not depend on how the function was reached: the wrappers are installed when the plugin is imported, before any test module is collected, so a name bound at collection time (`from os import open`, `_open = os.open`) is the wrapper; an audit hook (`sys.addaudithook`) judges a write that reaches the C layer any other way (`posix.open`, `io.FileIO`, a name bound earlier, a C extension). The audit event does not carry `open`'s `dir_fd` or any call's `follow_symlinks`, so through that route a relative path opened by a call that passes `dir_fd` (or arguments the hook cannot read) counts as outside, and a call that may follow a symlink is judged by both the entry and its target. The import system caching bytecode in a `__pycache__` directory is not the test's write. Both act only while a test body is guarded |
+| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`, `chown`, `utime`, `setxattr`, `removexattr`, `mkfifo`, `mknod`, `lchown`, `ftruncate`, `fchmod`, `fchown`, `sqlite3.connect` (an in-memory database stays legal) on a path outside the session's pytest temp dir, or with an argument outside the accepted set below. Accepted forms keep the effective-path check: a relative path given with a `dir_fd` is resolved against that descriptor's directory (an unresolvable descriptor counts as outside), an absolute path is judged as given, a call that acts on the directory entry it names (`unlink`, `remove`, `rmdir`, `mkdir`, `rename` and `replace` on both names, the new name of `symlink` and `link`, `mkfifo`, `mknod`, `lchown`, and any call given `follow_symlinks=False`) is judged by that entry, never by the target a symlink there points at, a call that follows a final symlink is judged by the target, and an exact `int` given in place of a path (`os.utime(fd)`, `os.fchmod(fd)`, `open(fd, "w")`) is judged by the file it names (a pipe, a socket or an unlinked file is in no tree and stays legal, and so does a read-only wrap). The check does not depend on how the function was reached: the wrappers are installed when the plugin is imported, before any test module is collected, so a name bound at collection time (`from os import open`, `_open = os.open`) is the wrapper; an audit hook (`sys.addaudithook`) judges a write that reaches the C layer any other way (`posix.open`, `io.FileIO`, a name bound earlier, a C extension). The audit event does not carry `open`'s `dir_fd` or any call's `follow_symlinks`, so through that route a relative path opened by a call that passes `dir_fd` (or arguments the hook cannot read) counts as outside, and a call that may follow a symlink is judged by both the entry and its target. The import system caching bytecode in a `__pycache__` directory is not the test's write. Both act only while a test body is guarded |
 
 The guarded call raises `UnitBoundaryBreach` at the call site; a test that swallows it still
 fails when the body ends. `tempfile` is pointed at the pytest temp dir for the body, so
-`tempfile.TemporaryDirectory()` stays legal. A nonzero `asyncio.sleep` is caught where the `sleep` coroutine starts, so how the loop schedules the timer (`call_later`, `call_at`, an override that delegates, a wrapper around either) does not matter. Other sleeps and clock reads are caught by a per-thread
+`tempfile.TemporaryDirectory()` stays legal. An `asyncio.sleep` is judged where the `sleep` coroutine starts, so how the loop schedules the timer (`call_later`, `call_at`, an override that delegates, a wrapper around either) does not matter. Other sleeps and clock reads are caught by a per-thread
 profile hook on the C call, which sees a name imported before the test began. Only a call made
 from Python source outside the standard library and installed packages counts, so asyncio's
 monotonic clock and a logging record's timestamp are not the test's. The **clock adapter**,
@@ -246,7 +246,51 @@ clock. A test that needs a real process, socket or clock belongs in
 `tests/component/<area>/`. `tests/component/docs/test_unit_boundary.py` proves each
 breach kind with one `pytester` node that plants the breach in a temp module under
 `tests/unit/`, and proves that the adapter, library clock reads, in-process sockets and writes
-under the temp dir pass.
+under the temp dir pass. One table-driven node per side (sleep, write) plants a unit test for each
+form outside the accepted sets and asserts the breach, and a completeness node names the forms the
+table must keep.
+
+The boundary is fail closed. It accepts a small documented set of forms it can prove and
+treats everything else as a breach: an unprovable sleep or write argument is a breach. It never
+works out what Python would do with an unusual object (no descriptor, `__index__`, `__fspath__`
+or comparison protocol is run on an object of the test's own, and no clock is measured).
+
+**An `asyncio.sleep` of the test's own is legal in two cases only.**
+
+1. The delay is zero and its type is exactly `int` or exactly `float`: `asyncio.sleep(0)` and
+   `asyncio.sleep(0.0)`, a bare yield to the loop. A `bool`, a subclass of either, a `Decimal`, a
+   `Fraction` or any object with its own comparison or `__bool__` is not provable.
+2. The running loop is in the fake-clock registry in `tests/unit_boundary.py`: its exact type is
+   listed in `FAKE_CLOCK_LOOP_TYPES` (`FakeClockLoop`, a virtual-time loop that jumps to its next
+   timer, is the one entry), or the test registered that loop object by identity with
+   `register_fake_clock_loop(loop)`. A loop is a fake clock because it is registered, never because
+   of how its `time()` behaves: the stock clock, an offset, scaled or delegating override and a
+   fixed-tick clock that is not registered are real. A subclass of a registered type is not
+   matched.
+
+Any other `asyncio.sleep` raises `UnitBoundaryBreach` naming `asyncio.sleep`, including a delay
+whose comparison raises. A sleep awaited by the standard library or an installed package is not
+the test's.
+
+**A guarded write takes its path and descriptor arguments only from this set.**
+
+* an exact `str` or exact `bytes`,
+* a standard-library pathlib path object (exactly `PurePath`, `PurePosixPath`, `PureWindowsPath`,
+  `Path`, `PosixPath` or `WindowsPath`),
+* an exact `int` descriptor, for a call that takes a path or a descriptor, and
+* for `dir_fd`: absent, `None` or an exact `int`.
+
+Outside that set the call raises `UnitBoundaryBreach` naming the operation, before the target
+changes: a `str`, `bytes` or `int` subclass (a `bool` too), any other object with `__index__` or
+`__fspath__` or both (a `py.path.local` among them: pass `str(path)`), a write-mode `open` or
+`io.FileIO` given an `opener` (the opener decides the real open, so it cannot be proved; the
+plain function `tempfile.TemporaryFile` defines for its own `O_TMPFILE` open is the one
+exception, and its path is judged as usual), a `dir_fd` that is not an exact `int`, and a mode,
+flags or `follow_symlinks` argument that is not an exact `str`, `int` or `bool`. Calling a write
+with its path missing is unprovable as well. A call reached below the os module (`posix.truncate`)
+shows the audit hook the descriptor Python already resolved, an exact `int`, and is judged by
+the file that names.
+
 
 ### `covers`: which test owns a SPEC clause
 
