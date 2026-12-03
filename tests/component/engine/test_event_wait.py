@@ -14,14 +14,13 @@ import os
 import pytest
 
 from tests import event_wait
-from tests.hermetic_probe import run_planted
 from tests.event_wait import (
     BASE_BOUND_S,
     SCALE_ENV,
     wait_bound,
     wait_for_event,
 )
-
+from tests.hermetic_probe import run_planted
 
 pytest_plugins = ["pytester"]
 
