@@ -449,18 +449,20 @@ def area_for_path(rel_path: str, table: Mapping[str, str]) -> str | None:
     return table[best] if best is not None else None
 
 
-def _layer_marker_uses(source: str) -> set[str]:
-    """Layer marker names applied anywhere in a source file as `<x>.mark.<layer>`
-    (a decorator, a `pytestmark`, a parametrize `marks=`, a call)."""
+def _layer_marker_uses(source: str, markers: Iterable[str] = LAYER_MARKERS) -> dict[str, int]:
+    """Layer marker name -> the first line that applies it, for each of `markers` a source
+    file applies anywhere (a decorator, a `pytestmark`, a parametrize `marks=`, a call,
+    `add_marker`). The question is the ambient guard's (`_AmbientFlow`), asked of each layer
+    marker: it follows values, not spellings, so `pytest.mark.e2e`, `from pytest import mark`
+    then `mark.e2e`, `MARK_GEN.e2e`, `getattr(pytest.mark, "e2e")`, `Mark("e2e", (), {})` and
+    a name bound to any of them all reach the same answer. The lint lane runs this with the
+    standard library only (ci/check_layout.py)."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return set()
-    return {
-        node.attr for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and node.attr in LAYER_MARKERS
-        and isinstance(node.value, ast.Attribute) and node.value.attr == "mark"
-    }
+        return {}
+    found = _AmbientFlow(tree, targets=tuple(markers)).marker_lines()
+    return {marker: lines[0] for marker, lines in found.items()}
 
 
 def layout_problems(root: Path) -> list[str]:
@@ -482,8 +484,10 @@ def layout_problems(root: Path) -> list[str]:
         layer = layer_of(rel)
         if layer is None or "/." in rel or "__pycache__" in rel:
             continue
-        for used in sorted(_layer_marker_uses(path.read_text(encoding="utf-8", errors="replace")) - {layer}):
-            problems.append(f"{rel}: applies the {used} marker but lives under the {layer} layer")
+        others = [m for m in LAYER_MARKERS if m != layer]
+        uses = _layer_marker_uses(path.read_text(encoding="utf-8", errors="replace"), others)
+        for used, lineno in sorted(uses.items()):
+            problems.append(f"{rel}:{lineno}: applies the {used} marker but lives under the {layer} layer")
     return problems
 
 
@@ -498,7 +502,7 @@ _PRIVATE_PKG = "_pytest"      # the `_pytest` package itself
 _GEN = "generator"            # pytest's marker generator (`pytest.mark`, `MARK_GEN`)
 _GEN_CLASS = "MarkGenerator"
 _MARK_CLASS = "Mark"          # `Mark` or `MarkDecorator`
-_AMBIENT = "ambient-mark"     # a marker (or a decorator holding one) named `ambient`
+_MARK_OF = "mark:"            # `mark:<name>`: a marker (or a decorator holding one) named <name>
 _NAMESPACE = "namespace"      # `vars(pytest)` / `pytest.__dict__` and the like
 _SYS = "sys"
 _SYS_MODULES = "sys.modules"
@@ -529,12 +533,14 @@ class _AmbientFlow:
     """A flow-insensitive value analysis of one module: for each name, the set of things it
     may hold (pytest, its marker generator, the `Mark` classes, an `ambient` marker, ...) and
     the strings it may hold. The guard then asks, for each expression, whether it may evaluate
-    to a marker named `ambient`. It does not match spellings: `pytest.mark.ambient`,
+    to a marker named `ambient` -- or named `target`, which the layout guard sets to each layer
+    marker in turn (`_layer_marker_uses`). It does not match spellings: `pytest.mark.ambient`,
     `getattr(getattr(pytest, "mark"), NAME)`, `vars(pytest)["mark"].ambient` and
     `Mark(name="ambient", ...)` all reach the same kind through the same rules."""
 
-    def __init__(self, tree: ast.AST):
+    def __init__(self, tree: ast.AST, targets: tuple[str, ...] = (AMBIENT_MARKER,)):
         self.tree = tree
+        self.targets = targets  # the marker names asked about (`ambient`, or layer markers)
         self.kinds: dict[str, set[str]] = {}
         self.strings: dict[str, set[str]] = {}
         self._bind_imports()
@@ -680,10 +686,10 @@ class _AmbientFlow:
         out: set[str] = set()
         for kind in owner:
             out.update(k for n, k in _MEMBERS.get(kind, {}).items() if n == name)
-            if kind == _GEN and name == AMBIENT_MARKER:
-                out.add(_AMBIENT)
-            if kind == _AMBIENT and name in ("with_args", "mark", "combined_with"):
-                out.add(_AMBIENT)
+            if kind == _GEN and name in self.targets:
+                out.add(_MARK_OF + name)
+            if kind.startswith(_MARK_OF) and name in ("with_args", "mark", "combined_with"):
+                out.add(kind)
             if kind == _NAMESPACE:
                 out.update(self._member({_PYTEST, _PRIVATE}, name))
             if kind in (_PYTEST, _PRIVATE, _GEN) and name in ("__getattr__", "__getattribute__"):
@@ -761,13 +767,13 @@ class _AmbientFlow:
             out.add(_GEN)
         if _MARK_CLASS in func:
             name = self._arg(call, 0, "name")
-            if name is not None and AMBIENT_MARKER in self.strings_of(name):
-                out.add(_AMBIENT)
+            if name is not None:
+                out.update(_MARK_OF + t for t in self.targets if t in self.strings_of(name))
             held = self._arg(call, 0, "mark")
-            if held is not None and _AMBIENT in self.kinds_of(held):
-                out.add(_AMBIENT)
-        if _AMBIENT in func:  # `@pytest.mark.ambient(...)`, `.with_args(...)`
-            out.add(_AMBIENT)
+            if held is not None:
+                out.update(k for k in self.kinds_of(held) if k.startswith(_MARK_OF))
+        # `@pytest.mark.ambient(...)`, `.with_args(...)`
+        out.update(k for k in func if k.startswith(_MARK_OF))
         if _ATTRGETTER in func:
             out.add(_ATTRGETTER + ":" + "|".join(sorted(self.strings_of(first)))
                     if first is not None else _ATTRGETTER)
@@ -779,22 +785,28 @@ class _AmbientFlow:
         return out
 
     # -- the question --------------------------------------------------------
-    def ambient_lines(self) -> list[int]:
-        """Lines holding an expression that may evaluate to a marker named `ambient`, or a
-        call to `add_marker` / `applymarker` handed the name `ambient` (positionally or as
-        `marker=`)."""
-        lines = set()
+    def marker_lines(self) -> dict[str, list[int]]:
+        """Target marker name -> the lines holding an expression that may evaluate to a marker
+        of that name, or a call to `add_marker` / `applymarker` handed that name (positionally
+        or as `marker=`). Only targets with at least one line appear."""
+        lines: dict[str, set[int]] = {}
         for node in ast.walk(self.tree):
             if not isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
                 continue
-            if _AMBIENT in self.kinds_of(node):
-                lines.add(node.lineno)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            for kind in self.kinds_of(node):
+                if kind.startswith(_MARK_OF):
+                    lines.setdefault(kind[len(_MARK_OF):], set()).add(node.lineno)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
                     and node.func.attr in ("add_marker", "applymarker"):
                 marker = self._arg(node, 0, "marker")
-                if marker is not None and AMBIENT_MARKER in self.strings_of(marker):
-                    lines.add(node.lineno)
-        return sorted(lines)
+                if marker is not None:
+                    for name in self.strings_of(marker) & set(self.targets):
+                        lines.setdefault(name, set()).add(node.lineno)
+        return {name: sorted(found) for name, found in lines.items()}
+
+    def ambient_lines(self) -> list[int]:
+        """The lines that apply the `ambient` marker (see `marker_lines`)."""
+        return self.marker_lines().get(AMBIENT_MARKER, [])
 
 
 def _ambient_uses(tree: ast.AST) -> list[int]:

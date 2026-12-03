@@ -173,8 +173,14 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
 
 * a test module outside `tests/unit/`, `tests/component/<area>/` and
   `tests/e2e/`, and on a `tests/component/` module outside the nine areas;
-* a layer marker that contradicts its directory, set by a decorator,
-  `pytestmark` or a parametrize `marks=` in any file of a layer directory;
+* a layer marker that contradicts its directory, applied in any file of a layer
+  directory by a decorator, `pytestmark`, a parametrize `marks=`, a `Mark(...)` or an
+  `add_marker` / `applymarker` call. The marker is judged by value, not spelling, with the
+  same analysis the ambient marker's guard uses: `pytest.mark.e2e`, `from pytest import mark`
+  then `mark.e2e`, an aliased module, `MARK_GEN.e2e`, `getattr(pytest.mark, "e2e")` and a name
+  bound to any of them are the same marker. Reading a marker (`get_closest_marker`) is not
+  applying it. The lint lane runs this check (`ci/check_layout.py`), so a contradiction fails
+  lint even when Ruff passes;
 
 The guard's own scan of the whole checkout (`tests.tier_layers.list_test_modules`) defines the
 module set and nothing first-party is exempt: a flat module, a module under a directory such as

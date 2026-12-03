@@ -322,6 +322,14 @@ def test_a_layer_marker_that_contradicts_its_directory_is_named(tmp_path, direct
         "parametrize": (
             "import pytest\n\n@pytest.mark.parametrize('v', "
             f"[pytest.param(1, marks=pytest.mark.{wrong})])\ndef test_x(v): pass\n"),
+        # The marker is judged by value, not spelling: each of these reaches the same marker.
+        "imported-mark": f"from pytest import mark\n\n@mark.{wrong}\ndef test_x(): pass\n",
+        "aliased-module": f"import pytest as pt\n\nLAYER = pt.mark.{wrong}\n\n@LAYER\ndef test_x(): pass\n",
+        "mark-gen": f"from _pytest.mark import MARK_GEN\n\npytestmark = [MARK_GEN.{wrong}]\n",
+        "getattr": f"import pytest\n\n@getattr(pytest.mark, {wrong!r})\ndef test_x(): pass\n",
+        "mark-class": ("from _pytest.mark.structures import Mark, MarkDecorator\n\n"
+                       f"pytestmark = MarkDecorator(Mark({wrong!r}, (), {{}}))\n"),
+        "add-marker": f"def test_x(request):\n    request.node.add_marker({wrong!r})\n",
     }
     for style, source in sources.items():
         root = tmp_path / style
@@ -334,6 +342,14 @@ def test_a_layer_marker_that_contradicts_its_directory_is_named(tmp_path, direct
 
 def test_a_layer_marker_that_agrees_with_its_directory_passes(tmp_path):
     _plant(tmp_path, {"tests/e2e/test_ok.py": "import pytest\n\n@pytest.mark.e2e\ndef test_x(): pass\n"})
+    assert layout_problems(tmp_path) == []
+    # Only applying a marker is a contradiction: asking for one, or a parameter that happens
+    # to share its name, is not.
+    _plant(tmp_path, {"tests/unit/test_ok.py": (
+        "import pytest\n\n@pytest.mark.parametrize('e2e', [1])\n"
+        "def test_x(e2e, request):\n"
+        "    assert request.node.get_closest_marker('e2e') is None\n"
+        "    assert 'component' not in [m.name for m in request.node.iter_markers()]\n")})
     assert layout_problems(tmp_path) == []
 
 

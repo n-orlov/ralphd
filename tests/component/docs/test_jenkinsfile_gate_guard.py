@@ -1705,6 +1705,19 @@ LAYOUT_BAD = {
         "def test_a(n):\n    pass\n")},
     "test-module-in-a-first-party-directory": {"scripts/test_stray.py": "def test_a():\n    pass\n"},
     "test-module-under-a-tests-subdirectory-outside-the-layers": {"tests/flows/test_x.py": "def test_a():\n    pass\n"},
+    # The second finding's case: the marker generator imported directly (`from pytest import mark`).
+    "contradictory-decorator-through-an-imported-mark": {
+        "tests/unit/test_x.py": "from pytest import mark\n\n\n@mark.e2e\ndef test_a():\n    pass\n"},
+    # Cases of the same rule (whatever spelling reaches the marker) that finding did not list.
+    "contradictory-pytestmark-through-mark-gen": {
+        "tests/component/hub/test_x.py": "from _pytest.mark import MARK_GEN as G\n\npytestmark = [G.e2e]\n"},
+    "contradictory-marker-through-getattr-on-a-bound-name": {
+        "tests/e2e/test_x.py": "import pytest\n\nM = pytest.mark\nUNIT = getattr(M, 'un' + 'it')\n\n\n@UNIT\ndef test_a():\n    pass\n"},
+    "contradictory-marker-added-at-run-time": {
+        "tests/unit/test_x.py": "def test_a(request):\n    request.node.add_marker('component')\n"},
+    "contradictory-marker-built-from-the-mark-class": {
+        "tests/unit/test_x.py": ("from _pytest.mark.structures import Mark, MarkDecorator\n\n"
+                                 "pytestmark = MarkDecorator(Mark('e2e', (), {}))\n")},
 }
 FAKE_RUFF = "#!/usr/bin/env bash\necho \"ruff stub: ${FAKE_RUFF_STATUS:-0}\"\nexit \"${FAKE_RUFF_STATUS:-0}\"\n"
 FAKE_VENV = "#!/usr/bin/env bash\nexit 0\n"
