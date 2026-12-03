@@ -1,34 +1,273 @@
 // ralphd CI on the homelab Jenkins: multibranch job ralphd/ci (see docs/ci.md).
 //
-// Every branch: Prepare (lane images, ci/jenkins-image.sh) -> the four tiers
-// in parallel, each in its own container and checkout (ci/jenkins-lane.sh
-// runs ci/jenkins-tier.sh <tier>):
-//   Lint     ruff, the E9/F63/F7/F821 selection        15 min, 4 CPUs
-//   Fast     -m fast -n 4, python:3.12.3               45 min, CPUs 0-3, 12 GB
-//   Docker   -m docker, host docker socket             120 min, 4 CPUs, 12 GB
-//   Browser  -m browser, playwright-cli + Chrome       60 min, 4 CPUs, 16 GB
-// main also runs nightly (02:23) in the nightly lane, which adds the six
-// dev-layout cells (docs/testing.md); the EXTENDED parameter asks for it on
-// demand. Reports are Jenkins HTML reports on the build page ("Allure", "CI
-// summary"), built in post { always } so a red build still has them.
+// Every branch: Prepare (reap, the wheelhouse, every image through ImageSet, the shard plan) -> Gate: one parallel map
+// of self-contained stages, each on its own node(<label parameter>), none relying on
+// another's node or workspace:
+//   unit, component and e2e-gate shards  generated from ci/shard-plan.json (the plan
+//                                        ci/jenkins-plan.sh prints): one stage per
+//                                        shard, whole modules, cut by a target duration
+//   Lint                                 ruff, the E9/F63/F7/F821 selection
+//   Browser gate                         pytest -m "e2e and browser and gate"
+// Every shard and lane is a stage with a bound of 30 minutes or less. A shard that
+// loses its agent runs once more (retry with the agent condition, around that one
+// node block); a test failure is never retried. Shards that need a docker host take
+// the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main)
+// adds E2E full (-m "e2e and not browser", the six install variants among it),
+// Browser full (-m browser) and the arm64 image. The last stage, Risky paths, reports whether
+// the diff against main needs that matrix (ci/risky-paths). The controller (post { always })
+// unstashes every shard's results, merges the JUnit XML, combines the per-shard
+// coverage files and prints "N/M shards passed". Reports are Jenkins HTML reports on
+// the build page ("Allure", "CI summary"), built in post { always } so a red build
+// still has them.
 //
 // Telegram: notifyTelegram from the homelab shared library
 // (github.com/n-orlov/jenkins-library), last, in post { cleanup }.
 @Library('homelab') _
 
+import groovy.transform.Field
+
+// What the gate's shard stages run, taken from ci/shard-plan.json in Prepare.
+@Field def planShards = []
+// shard id -> 'passed' (set by the shard's own stage after its tests passed).
+@Field def shardResults = [:]
+// The stashes the controller unstashes: one per shard and lane.
+@Field def stashNames = []
+
+// Each gate shard stage's bound, in minutes.
+@Field def SHARD_MINUTES = 30
+
+// The fixed gate lanes. `first` lanes queue before the shards. image: py (the pinned
+// python image), browser or docker-tier (the tags ci/jenkins-images.sh printed).
+@Field def GATE_LANES = [
+  [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],
+  [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
+]
+// Added by the full matrix (EXTENDED, nightly).
+@Field def FULL_LANES = [
+  [name: 'E2E full', id: 'e2e-full', minutes: 120, image: 'docker-tier', opts: '--cpus=4 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock', first: false, l2: true],
+  [name: 'Browser full', id: 'browser-full', minutes: 60, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
+]
+
+// What AGENT_LABEL means when it is empty: today's dedicated agent.
+@Field def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'
+
+// Agent labels come from parameters, defaulting to the dedicated agent. Without site
+// configuration everything runs on that one agent.
+def agentLabel() {
+  return (params.AGENT_LABEL ?: '').trim() ?: DEFAULT_AGENT_LABEL
+}
+
+def dockerAgentLabel() {
+  return (params.DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel()
+}
+
+// The label a plan shard's node() takes: the plan names the parameter.
+def shardLabel(Map shard) {
+  return shard.docker ? dockerAgentLabel() : agentLabel()
+}
+
+// The one label Prepare builds the images on: the docker agents, where the docker shards and the
+// l2 lanes run them.
+def imageAgentLabel() {
+  return dockerAgentLabel()
+}
+
+def imageRegistry() {
+  return (params.IMAGE_REGISTRY ?: '').trim()
+}
+
+// The label a fixed lane's node() takes. A lane that runs a Prepare-built image (browser,
+// docker-tier) queues on the image agents unless IMAGE_REGISTRY is set: without a registry the
+// images live only in the daemon Prepare built them in, and nothing builds them a second time.
+def laneLabel(Map lane) {
+  if (lane.l2) {
+    return dockerAgentLabel()
+  }
+  if (lane.image != 'py' && !imageRegistry()) {
+    return imageAgentLabel()
+  }
+  return agentLabel()
+}
+
+// Runs Prepare's image step exactly once per build, on one node: Prepare's own agent when the
+// image label is its label, else one node of the image label, checked out and cleaned first.
+// Never both.
+def onImageAgent(Closure body) {
+  if (imageAgentLabel() == agentLabel()) {
+    body()
+    return
+  }
+  node(imageAgentLabel()) {
+    checkout scm
+    sh 'ci/jenkins-reap.sh'
+    sh 'git clean -ffdxq'
+    body()
+  }
+}
+
+// The lane images are the tags Prepare built through ImageSet (ci/jenkins-images.sh) and kept
+// in the environment: no stage builds an image, and a stage reaches one only by its tag.
+def imageExpr(String image) {
+  return image == 'py' ? '"$PY_IMAGE"' : (image == 'browser' ? '"$BROWSER_IMAGE"' : '"$DOCKER_TIER_IMAGE"')
+}
+
+// Prepare's image step on the current node: every L2 role, install variant and lane image, once,
+// through ImageSet. Sets the lane image tags the stages read.
+def prepareImages() {
+  if (sh(returnStatus: true, script: 'ci/jenkins-wheelhouse.sh locate >/dev/null') != 0) {
+    unstash 'wheelhouse'
+  }
+  def refs = [:]
+  def lines = sh(returnStdout: true, script: 'ci/jenkins-images.sh').trim().split('\n')
+  for (int i = 0; i < lines.size(); i++) {
+    def at = lines[i].indexOf('=')
+    if (at > 0) {
+      refs[lines[i].substring(0, at).trim()] = lines[i].substring(at + 1).trim()
+    }
+  }
+  env.BROWSER_IMAGE = refs['lane-browser']
+  env.DOCKER_TIER_IMAGE = refs['lane-docker-tier']
+  if (!env.BROWSER_IMAGE || !env.DOCKER_TIER_IMAGE) {
+    error('ci/jenkins-images.sh printed no lane image tags: ' + refs)
+  }
+}
+
+// The wheelhouse a stage installs its venv from: the cached path when it is complete on this
+// node, else the stash Prepare made. Never built here.
+def wheelhousePath() {
+  def locate = 'ci/jenkins-wheelhouse.sh locate'
+  def path = sh(returnStdout: true, script: locate + ' || true').trim()
+  if (!path) {
+    unstash 'wheelhouse'
+    path = sh(returnStdout: true, script: locate).trim()
+  }
+  return path
+}
+
+// What a shard stage runs: ci/jenkins-lane.sh around ci/jenkins-tier.sh shard <id>.
+def shardCommand(Map shard) {
+  def opts = '--cpus=4 --memory=12g --pids-limit=4096'
+  def image = imageExpr('py')
+  if (shard.docker) {
+    opts += ' -v /var/run/docker.sock:/var/run/docker.sock'
+    image = imageExpr('docker-tier')
+  }
+  return 'ci/jenkins-lane.sh ' + shard.id + ' ' + SHARD_MINUTES + ' ' + image + ' ' + opts +
+         ' -- ci/jenkins-tier.sh shard ' + shard.id
+}
+
+def laneCommand(Map lane) {
+  return 'ci/jenkins-lane.sh ' + lane.id + ' ' + lane.minutes + ' ' + imageExpr(lane.image) + ' ' + lane.opts +
+         ' -- ci/jenkins-tier.sh ' + lane.id
+}
+
+// The results the controller reads, left by the lane under .lanes/<id>/.
+def stashLane(String id) {
+  def name = 'res-' + id
+  stash(name: name, allowEmpty: true,
+        includes: '.lanes/' + id + '/src/junit-*.xml,.lanes/' + id + '/src/allure-results-*/**,' +
+                  '.lanes/' + id + '/src/.coverage.*,.lanes/' + id + '/src/ruff-report.txt,' +
+                  '.lanes/' + id + '/evidence/**')
+  stashNames << name
+}
+
+// One stage of the plan: its own node, checkout, clean workspace, venv and one shard,
+// its junit and its coverage file (named by the shard id) stashed in `finally`. The
+// retry wraps the node block alone: a lost agent runs this shard once more on another
+// node, a failed test never does. Stages are generated from the plan, never written
+// by hand.
+def shardBranch(Map shard) {
+  return {
+    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+      retry(count: 2, conditions: [agent(), nonresumable()]) {
+        node(shardLabel(shard)) {
+          stage(shard.id) {
+            // Per-shard names, so another shard on this host never reaps this one's containers.
+            withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
+                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id]) {
+              def run = {
+                try {
+                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {
+                    checkout scm
+                    sh 'ci/jenkins-reap.sh'
+                    sh 'git clean -ffdxq'
+                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                      sh shardCommand(shard)
+                    }
+                  }
+                  shardResults[shard.id] = 'passed'
+                } finally {
+                  stashLane(shard.id)
+                }
+              }
+              if (shard.docker) {
+                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {
+                  run()
+                }
+              } else {
+                run()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// A fixed lane (lint, the browser lanes, the full matrix's e2e lane): the same shape.
+def laneBranch(Map lane) {
+  return {
+    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+      retry(count: 2, conditions: [agent(), nonresumable()]) {
+        node(laneLabel(lane)) {
+          stage(lane.name) {
+            withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
+                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id]) {
+              def run = {
+                try {
+                  timeout(time: lane.minutes, unit: 'MINUTES') {
+                    checkout scm
+                    sh 'ci/jenkins-reap.sh'
+                    sh 'git clean -ffdxq'
+                    if (lane.id == 'lint') {
+                      env.LINT_RESULT = 'failing'
+                    }
+                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                      sh laneCommand(lane)
+                    }
+                    if (lane.id == 'lint') {
+                      env.LINT_RESULT = 'passing'
+                    }
+                  }
+                } finally {
+                  stashLane(lane.id)
+                }
+              }
+              if (lane.l2) {
+                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {
+                  run()
+                }
+              } else {
+                run()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 pipeline {
-  agent { label 'ralphd-dedicated' }
+  agent none
 
   options {
     ansiColor('xterm')
     timestamps()
     buildDiscarder(logRotator(numToKeepStr: '30'))
     disableConcurrentBuilds()
-    // One ralphd/ci build at a time across all branches: the lanes and cells
-    // size themselves to the whole agent, and two builds at once push the
-    // fast tier past its bound (lockable-resources; docs/ci.md).
-    lock('ralphd-ci')
-    timeout(time: 420, unit: 'MINUTES')   // ceiling; lanes and cells carry their own
+    timeout(time: 420, unit: 'MINUTES')   // ceiling; shards and lanes carry their own
     // This job's next build of a branch reads allure-history/ (the pattern
     // matches the copier's absolute name).
     copyArtifactPermission('/ralphd/ci/*')
@@ -36,7 +275,21 @@ pipeline {
 
   parameters {
     booleanParam(name: 'EXTENDED', defaultValue: false,
-                 description: 'Nightly lane: also run the six dev-layout cells')
+                 description: 'Full matrix: also run E2E full and Browser full, and build the arm64 image when ARM64_AGENT_LABEL names an agent')
+    string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there. Empty: no arm64 build')
+    string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated',
+           description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the default dedicated label')
+    string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full, and of the one node Prepare builds the images on (the browser lanes queue there too while IMAGE_REGISTRY is empty). Empty: the same as AGENT_LABEL')
+    string(name: 'SHARD_TARGET_SECONDS', defaultValue: '',
+           description: 'Recorded test seconds per shard (the plan script derives the shard count from it). Empty: the plan default of about four minutes')
+    string(name: 'SHARD_COUNT', defaultValue: '',
+           description: 'An explicit shard count per selection; beats SHARD_TARGET_SECONDS. Empty: derived from the target')
+    string(name: 'IMAGE_REGISTRY', defaultValue: '',
+           description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
+    string(name: 'WHEELHOUSE_DIR', defaultValue: '',
+           description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
   }
 
   triggers {
@@ -44,12 +297,16 @@ pipeline {
   }
 
   environment {
-    // The fast and lint lanes' image, and the root helper ci/jenkins-reap.sh runs.
+    // The unit and component shards' and the lint lane's image, and the root helper ci/jenkins-reap.sh runs.
     PY_IMAGE = 'python:3.12.3@sha256:3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6'
+    // The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times
+    // this). One value per agent class; ralphd-dedicated is the fast class.
+    RALPHD_TEST_WAIT_SCALE = '1'
   }
 
   stages {
     stage('Prepare') {
+      agent { label agentLabel() }
       steps {
         script {
           def nightly = params.EXTENDED || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
@@ -57,7 +314,7 @@ pipeline {
           // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
           env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
           if (nightly) {
-            currentBuild.description = 'nightly (dev-layout cells)'
+            currentBuild.description = 'nightly'
           }
         }
         // The workspace persists between builds: hand back what the last
@@ -65,82 +322,87 @@ pipeline {
         sh 'ci/jenkins-reap.sh'
         sh 'git clean -ffdxq'
         script {
-          env.BROWSER_IMAGE = sh(returnStdout: true, script: 'ci/jenkins-image.sh browser').trim()
-          env.DOCKER_TIER_IMAGE = sh(returnStdout: true, script: 'ci/jenkins-image.sh docker-tier').trim()
+          // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
+          // at WHEELHOUSE_DIR and stashed for stages on agents without that path.
+          env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+          sh 'ci/jenkins-wheelhouse.sh build'
+          sh 'ci/jenkins-wheelhouse.sh stage'
+          stash name: 'wheelhouse', includes: '.wheelhouse-stash/**'
+          // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on one node of the
+          // image label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
+          onImageAgent {
+            prepareImages()
+          }
+          // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
+          def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
+          for (int i = 0; i < lines.size(); i++) {
+            def f = lines[i].trim().split('\t')
+            if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+              error('the shard plan printed a line that is not a shard: ' + lines[i])
+            }
+            planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
+          }
+          echo planShards.size() + ' shards in the plan'
         }
       }
     }
 
-    stage('Tiers') {
-      parallel {
-        stage('Lint') {
-          steps {
-            timeout(time: 15, unit: 'MINUTES') {
-              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                script {
-                  env.LINT_RESULT = 'failing'
-                  sh 'ci/jenkins-lane.sh lint 15 "$PY_IMAGE" --cpus=4 --cpuset-cpus=4-7 -- ci/jenkins-tier.sh lint'
-                  env.LINT_RESULT = 'passing'
-                }
-              }
-            }
-          }
-        }
-        stage('Fast') {
-          steps {
-            timeout(time: 45, unit: 'MINUTES') {
-              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                // The agent's first four CPUs, with first claim on them: the
-                // other lanes run on the rest (agent: 12 CPUs), and several
-                // fast tests hold millisecond-scale deadlines that miss when
-                // the lanes contend. The old runner scaler gave the same
-                // guarantee by never admitting more than 11 CPUs of jobs.
-                sh 'ci/jenkins-lane.sh fast 45 "$PY_IMAGE" --cpus=4 --cpuset-cpus=0-3 --cpu-shares=4096 --memory=12g --pids-limit=4096 -- ci/jenkins-tier.sh fast'
-              }
-            }
-          }
-        }
-        stage('Docker') {
-          steps {
-            timeout(time: 120, unit: 'MINUTES') {
-              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                sh 'ci/jenkins-lane.sh docker 120 "$DOCKER_TIER_IMAGE" --cpus=4 --cpuset-cpus=4-7 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock -- ci/jenkins-tier.sh docker'
-              }
-            }
-          }
-        }
-        stage('Browser') {
-          steps {
-            timeout(time: 60, unit: 'MINUTES') {
-              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                sh 'ci/jenkins-lane.sh browser 60 "$BROWSER_IMAGE" --cpus=4 --cpuset-cpus=4-7 --memory=16g --pids-limit=4096 --shm-size=1g -- ci/jenkins-tier.sh browser'
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Six cells (three images x PYTHONUSERBASE exported/unset), 2 CPUs each,
-    // three at a time: one wave per mode.
-    stage('Dev-layout cells') {
-      when { environment name: 'CI_NIGHTLY', value: 'true' }
+    stage('Gate') {
       steps {
         script {
-          for (mode in ['exported', 'unset']) {
-            def cells = [:]
-            for (image in ['ubuntu:24.04', 'python:3.11-slim', 'python:3.14-slim']) {
-              def cellImage = image
-              def cellMode = mode
-              cells[cellImage + ' ' + cellMode] = {
-                timeout(time: 120, unit: 'MINUTES') {
-                  catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                    sh "CELL_MINUTES=120 ci/jenkins-devlayout.sh '${cellImage}' ${cellMode}"
-                  }
-                }
-              }
+          def branches = [:]
+          for (int i = 0; i < GATE_LANES.size(); i++) {
+            if (GATE_LANES[i].first) {
+              branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
             }
-            parallel cells
+          }
+          for (int i = 0; i < planShards.size(); i++) {
+            branches[planShards[i].id] = shardBranch(planShards[i])
+          }
+          for (int i = 0; i < GATE_LANES.size(); i++) {
+            if (!GATE_LANES[i].first) {
+              branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+            }
+          }
+          if (env.CI_NIGHTLY == 'true') {
+            for (int i = 0; i < FULL_LANES.size(); i++) {
+              branches[FULL_LANES[i].name] = laneBranch(FULL_LANES[i])
+            }
+          }
+          parallel branches
+        }
+      }
+    }
+
+    // The full matrix's arm64 build of container/Dockerfile: only when a
+    // parameter names an arm64 agent (ci/jenkins-arm64-image.sh).
+    stage('Arm64 image') {
+      when {
+        beforeAgent true
+        allOf {
+          environment name: 'CI_NIGHTLY', value: 'true'
+          expression { params.ARM64_AGENT_LABEL?.trim() }
+        }
+      }
+      agent { label "${params.ARM64_AGENT_LABEL}" }
+      steps {
+        timeout(time: 30, unit: 'MINUTES') {
+          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+            sh 'ci/jenkins-arm64-image.sh'
+          }
+        }
+      }
+    }
+
+    // The gate's last stage: does this branch's diff against main touch a path of ci/risky-paths?
+    // It reports `full matrix required` or `full matrix not required` (ci/risky_paths.py) and never
+    // fails the build for the answer; a stage that cannot compute it makes the build unstable.
+    stage('Risky paths') {
+      agent { label agentLabel() }
+      steps {
+        timeout(time: 10, unit: 'MINUTES') {
+          catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+            sh 'ci/jenkins-risky.sh "$PY_IMAGE"'
           }
         }
       }
@@ -149,62 +411,91 @@ pipeline {
 
   post {
     always {
-      catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-        sh 'ci/jenkins-reap.sh'
-      }
-      copyArtifacts projectName: env.JOB_NAME, selector: lastCompleted(), filter: 'allure-history/**',
-                    target: 'previous', optional: true, fingerprintArtifacts: false
-      catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-        sh 'ci/jenkins-report.sh previous/allure-history'
-      }
-      junit testResults: 'junit/*.xml', allowEmptyResults: true,
-            skipMarkingBuildUnstable: true, skipPublishingChecks: true
-      publishHTML([reportName: 'Allure', reportDir: 'allure-report', reportFiles: 'index.html',
-                   keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
-      publishHTML([reportName: 'CI summary', reportDir: 'ci-summary', reportFiles: 'index.html',
-                   keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+      // The controller: a node of its own (no stage relies on another's workspace). It checks
+      // out, unstashes every shard's and lane's results, and builds the reports from them.
       script {
-        // README badges (public via https://int21h.mooo.com/jenkins-static/
-        // ralphd/ci/<branch>/<id>.svg; "build" is the plugin's own). Declared
-        // on every build, so a build without counts shows "not run", not the
-        // previous build's numbers.
-        def testsBadge = addEmbeddableBadgeConfiguration(id: 'tests', subject: 'tests', status: 'not run', color: 'lightgrey')
-        def lintBadge = addEmbeddableBadgeConfiguration(id: 'lint', subject: 'lint', status: 'not run', color: 'lightgrey')
-        if (env.LINT_RESULT) {
-          lintBadge.setStatus(env.LINT_RESULT)
-          lintBadge.setColor(env.LINT_RESULT == 'passing' ? 'brightgreen' : 'red')
-        }
-        if (fileExists('ci-summary/counts.txt')) {
-          def c = [:]
-          readFile('ci-summary/counts.txt').split('\n').each { line ->
-            def i = line.indexOf('=')
-            if (i > 0) {
-              c[line.substring(0, i)] = line.substring(i + 1).trim()
+        node(agentLabel()) {
+          checkout scm
+          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+            sh 'ci/jenkins-reap.sh'
+          }
+          sh 'git clean -ffdxq'
+          for (int i = 0; i < stashNames.size(); i++) {
+            try {
+              unstash stashNames[i]
+            } catch (err) {
+              echo 'no results to unstash from ' + stashNames[i]
             }
           }
-          if (c.pass) {
-            def text = 'Tests: ' + c.pass + ' passed, ' + c.fail + ' failed, ' + c.skip + ' skipped, ' + c.flaky + ' flaky'
-            def ok = c.fail == '0'
-            testsBadge.setStatus(ok ? c.pass + ' passed' : c.fail + ' failed')
-            testsBadge.setColor(ok ? 'brightgreen' : 'red')
-            addSummary(icon: ok ? 'symbol-checkmark-circle-outline plugin-ionicons-api'
-                                : 'symbol-close-circle-outline plugin-ionicons-api',
-                       text: text + ' (<a href="' + env.BUILD_URL + 'Allure/">Allure</a>, ' +
-                             '<a href="' + env.BUILD_URL + 'CI_20summary/">CI summary</a>)')
+          def passed = 0
+          for (int i = 0; i < planShards.size(); i++) {
+            if (shardResults[planShards[i].id] == 'passed') {
+              passed++
+            }
           }
+          echo passed + '/' + planShards.size() + ' shards passed'
+          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+            withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+              sh 'ci/jenkins-coverage.sh "$PY_IMAGE"'
+            }
+          }
+          copyArtifacts projectName: env.JOB_NAME, selector: lastCompleted(), filter: 'allure-history/**',
+                        target: 'previous', optional: true, fingerprintArtifacts: false
+          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+            sh 'ci/jenkins-report.sh previous/allure-history'
+          }
+          junit testResults: 'junit/*.xml', allowEmptyResults: true,
+                skipMarkingBuildUnstable: true, skipPublishingChecks: true
+          publishHTML([reportName: 'Allure', reportDir: 'allure-report', reportFiles: 'index.html',
+                       keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+          publishHTML([reportName: 'CI summary', reportDir: 'ci-summary', reportFiles: 'index.html',
+                       keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+          script {
+            // README badges (public via https://int21h.mooo.com/jenkins-static/
+            // ralphd/ci/<branch>/<id>.svg; "build" is the plugin's own). Declared
+            // on every build, so a build without counts shows "not run", not the
+            // previous build's numbers.
+            def testsBadge = addEmbeddableBadgeConfiguration(id: 'tests', subject: 'tests', status: 'not run', color: 'lightgrey')
+            def lintBadge = addEmbeddableBadgeConfiguration(id: 'lint', subject: 'lint', status: 'not run', color: 'lightgrey')
+            if (env.LINT_RESULT) {
+              lintBadge.setStatus(env.LINT_RESULT)
+              lintBadge.setColor(env.LINT_RESULT == 'passing' ? 'brightgreen' : 'red')
+            }
+            if (fileExists('ci-summary/counts.txt')) {
+              def c = [:]
+              readFile('ci-summary/counts.txt').split('\n').each { line ->
+                def i = line.indexOf('=')
+                if (i > 0) {
+                  c[line.substring(0, i)] = line.substring(i + 1).trim()
+                }
+              }
+              if (c.pass) {
+                def text = 'Tests: ' + c.pass + ' passed, ' + c.fail + ' failed, ' + c.skip + ' skipped, ' + c.flaky + ' flaky'
+                def ok = c.fail == '0'
+                testsBadge.setStatus(ok ? c.pass + ' passed' : c.fail + ' failed')
+                testsBadge.setColor(ok ? 'brightgreen' : 'red')
+                addSummary(icon: ok ? 'symbol-checkmark-circle-outline plugin-ionicons-api'
+                                    : 'symbol-close-circle-outline plugin-ionicons-api',
+                           text: text + ' (<a href="' + env.BUILD_URL + 'Allure/">Allure</a>, ' +
+                                 '<a href="' + env.BUILD_URL + 'CI_20summary/">CI summary</a>)')
+              }
+            }
+          }
+          archiveArtifacts artifacts: 'ci-summary/**, allure-history/**, junit/**, coverage/report.txt, coverage/coverage.xml, .lanes/*/evidence/**',
+                           allowEmptyArchive: true
         }
       }
-      archiveArtifacts artifacts: 'ci-summary/**, allure-history/**, junit/**, .lanes/*/evidence/**',
-                       allowEmptyArchive: true
     }
     // Every build posts one Telegram message, with the result, failed stage,
     // commit and test counts. Only a red or aborted main or nightly build
-    // makes a sound; everything else arrives silently.
+    // makes a sound; everything else arrives silently. It needs a node (curl).
     cleanup {
       script {
-        def watched = env.BRANCH_NAME == 'main' || env.CI_NIGHTLY == 'true'
-        notifyTelegram(notifyOn: 'ALL', silent: watched ? null : true,
-                       extra: env.CI_NIGHTLY == 'true' ? 'nightly (dev-layout cells)' : null)
+        node(agentLabel()) {
+          def watched = env.BRANCH_NAME == 'main' || env.CI_NIGHTLY == 'true'
+          notifyTelegram(notifyOn: 'ALL', silent: watched ? null : true,
+                         extra: env.CI_NIGHTLY == 'true' ? 'nightly' : null)
+        }
       }
     }
   }

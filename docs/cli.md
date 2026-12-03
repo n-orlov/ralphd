@@ -1097,7 +1097,7 @@ through the old transcript and on into the new iterations, right up to the
 real terminus — the same liveness contract `ralphctl watch` follows. Unlike
 `watch`, the logs path never inspected the event log for that decision, so it
 was never subject to the stale-terminal early close (#13); the behaviour is
-pinned by `tests/test_cli_logs_resumed_run.py`.
+pinned by `tests/component/cli/test_cli_logs_resumed_run.py`.
 
 Interactive exit from `-f`/`--follow` (task 002):
 - On a TTY, press **`q`** to stop following and return — no error, no
@@ -1167,7 +1167,7 @@ This does not change what secrets can leak: redaction
 transcript at write/serve time, upstream of rendering, so a full `bash`
 command or file path shown here is exactly what a `--raw` reader already
 sees -- rendering it is not a new exposure surface (see
-tests/test_secret_redaction.py, which asserts this stays true).
+tests/component/engine/test_secret_redaction.py, which asserts this stays true).
 
 **Live tool start-lines (task 003) and in-place TTY rewrite (task 004).**
 In a `-f`/`--follow` (live) session the invocation line above prints the
@@ -1264,7 +1264,7 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
 - `--iteration n` reads that iteration's transcript from disk the same way.
 - A run id with no run dir is still an error: exit `3` ("run not found").
 - A reachable run's behaviour and output are unchanged, and nothing is ever
-  written to stderr for it. Pinned by `tests/test_cli_logs_dead_run.py`.
+  written to stderr for it. Pinned by `tests/component/cli/test_cli_logs_dead_run.py`.
 
 **Empty transcript (task 041).** A run whose `iterations/` dir is empty (it
 just started, or it died before its first iteration was recorded) prints the
@@ -1279,7 +1279,7 @@ indistinguishable from a broken command. The hub's log tail shows the same
 wording for the same run (one definition, `ralphd.log_merge.NO_TRANSCRIPT`).
 `--raw` is excluded on purpose: it is a machine contract, and an empty
 transcript honestly is zero events, so its stdout stays byte-empty. Pinned
-by `tests/test_no_transcript_message.py`.
+by `tests/component/cli/test_no_transcript_message.py`.
 
 ### `ralphctl iteration <run-id> <n>`
 
@@ -1325,7 +1325,7 @@ steering:  001-focus.md
   hub's iteration dialog renders the identical three regions from the same
   server-side shaping (`state.iteration_detail_text`), so a fact cannot be
   labelled, ordered or worded differently on the two surfaces
-  (`tests/test_hub_iteration_dialog.py`).
+  (`tests/component/hub/test_hub_iteration_dialog.py`).
 - **`exit:` is the one-line verdict**, ranked from the raw signals the engine
   records (they overlap — a timed-out iteration also has an exit code): `still
   running` · `interrupted (a signal ended the iteration)` · `no-traffic
@@ -1436,14 +1436,14 @@ steering:  001-focus.md
 - Exit codes: `0` · `3` run not found · `1` no such iteration in that run,
   naming the ones on disk (`run X has no iteration 47 (iterations on disk:
   1..12)`), the same code the live `logs --iteration` path returns for the
-  engine's 404. Pinned by `tests/test_cli_iteration_detail.py`.
+  engine's 404. Pinned by `tests/component/engine/test_cli_iteration_detail.py`.
 - The three region bodies are worded ONCE, by
   `ralphd.engine.state.iteration_detail_text` (the outcome region is
   `iteration_summary_lines`, the input region is `read_iteration_prompt`, the
   logs region is the shared `log_render` output), and the hub's iteration
   dialog (task 020, `GET /api/runs/<id>/iterations/<n>`) shows those very
   regions — asserted line-for-line by
-  `tests/test_hub_iteration_dialog.py`, so the two surfaces cannot grow two
+  `tests/component/hub/test_hub_iteration_dialog.py`, so the two surfaces cannot grow two
   vocabularies for the same `meta.json`/`prompt.md`.
 
 ### `ralphctl fault <run-id>`
@@ -1574,7 +1574,7 @@ reconstructed by knowing `engine/faults.py`' table by heart and grepping
   `summaryLines` and `text` (the human block, verbatim).
 - Exit codes: `0` · `3` run not found. A run with no fault is **not** an error:
   "nothing went wrong" is an answer. Pinned by
-  `tests/test_cli_fault_explanation.py`.
+  `tests/component/engine/test_cli_fault_explanation.py`.
 - The block below the `run:` line is worded ONCE, by
   `ralphd.engine.state.fault_summary_lines`, so the hub's fault dialog (task
   026) explains the same fault in the same words: the hub's `GET
@@ -1720,7 +1720,7 @@ much of this figure is actually known" meant reading JSON by hand.
   row with `basis`, `costDisplay`, `footnote`, `listEquivalentDisplay` and its
   `models`); the key is absent otherwise.
 - Exit codes: `0` · `3` run not found. Pinned by
-  `tests/test_cli_cost_breakdown.py`.
+  `tests/component/engine/test_cli_cost_breakdown.py`.
 - The block below the `run:` line is worded ONCE, by
   `ralphd.engine.state.cost_breakdown_lines`, so the hub's cost-breakdown
   dialog (task 028, `GET /api/runs/<id>/cost`, opened by the usage card's cost
@@ -1807,7 +1807,7 @@ reached `finishing` (task 006, B.1) -- absent before that, same
   not the same as the document being missing.
 - Exit codes: `0` · `1` the named document is not there · `2` unknown document
   name (the message lists the keys) · `3` run not found. Pinned by
-  `tests/test_cli_run_documents.py`.
+  `tests/component/engine/test_cli_run_documents.py`.
 - The header block and the listing are worded ONCE, by
   `ralphd.engine.state.run_document_summary_lines` /
   `format_run_document_listing` / `format_run_document_size`, so the hub's
@@ -1837,7 +1837,7 @@ The read goes through the engine's hardened reader
 `docs/api.md`, "Stale task reads") appear in `--json` on the on-disk path too,
 alongside `live: true|false`. A run id with no run dir is still exit `3`.
 A reachable run with a healthy plan prints exactly what it always did, with
-nothing on stderr. Pinned by `tests/test_tasks_stale_cli.py`.
+nothing on stderr. Pinned by `tests/component/cli/test_tasks_stale_cli.py`.
 
 **A failed task says which kind of failed it is (task 025, issue #33).** The
 status column prints `failed (validation-exhausted)` or `failed
@@ -1950,7 +1950,7 @@ SEQ  STATE    ARRIVED                    NAME                MESSAGE
   message / `--file` / `--name` / `--now` is exit `2` rather than a surprise
   POST. Unknown run id is exit `3`; an unreachable API is *not* an error here.
 
-Pinned by `tests/test_cli_steer_list.py` (including a real engine steered from
+Pinned by `tests/component/cli/test_cli_steer_list.py` (including a real engine steered from
 the CLI: pending → applied → container gone, agreeing with the hub at every
 step).
 
@@ -2947,7 +2947,7 @@ until then, well-known ones (`run-record`/`run-record-json`) once written.
   the human view prints; `--json pull` prints `{pulled}`.
 - Exit codes: `0` · `1` the named artifact is not there · `2` not an artifact
   name (the message lists the well-known ones) · `3` run not found. Pinned by
-  `tests/test_cli_artifacts.py`.
+  `tests/component/cli/test_cli_artifacts.py`.
 - The listing and the header block are worded ONCE, by
   `ralphd.engine.state.format_artifact_listing` / `artifact_summary_lines` /
   `format_artifact_size`, so the hub's artifacts panel and dialog (task 024,
@@ -3132,9 +3132,9 @@ image:     5adb7924fa1b -> 63644df115a2  (the next `start` builds and runs it)
   another run's diff · `2` `apply` without `--yes`, a `--target` that is not a
   directory, a `--only` path the diff does not touch, or no checkout to default
   to · `3` run not found. Pinned by
-  `tests/test_cli_suggestions_verb.py`,
-  `tests/test_cli_suggestions_guards.py` and
-  `tests/test_cli_suggestions_subset.py`.
+  `tests/unit/test_cli_suggestions_verb.py`,
+  `tests/component/cli/test_cli_suggestions_guards.py` and
+  `tests/component/cli/test_cli_suggestions_subset.py`.
 
 ### `ralphctl skills <run-id> [ls|get <name> <dest>|add <dir>|rm <name>]`
 
@@ -4354,7 +4354,8 @@ One constraint the client cannot lift: **the URL must end in a slash.**
 `https://host/ralph/` works; `https://host/ralph` makes the browser resolve
 `app.js` and `style.css` against `/`, so neither loads and there is no client
 left to correct anything. Link the trailing-slash form.
-`tests/test_hub_path_prefix.py` holds both halves, and drives a real Chromium
+`tests/component/hub/test_hub_path_prefix.py` holds both halves, and
+`tests/e2e/test_hub_path_prefix_browser.py` drives a real Chromium
 against a real prefix-stripping proxy.
 
 Every response — the static bundle, every JSON route below and the raw
@@ -4618,11 +4619,11 @@ JSON endpoints served under `/api/`:
   just as well while the iteration this tail is served against is still
   RUNNING, between two of the live writer's own geometric publishes (task
   cure-01-01-4, v0.27 PRD D.1 and D.2/D.3 together, DoD 4,
-  `tests/test_d1_real_pirunner_active_iteration_reads_within_cap.py`,
+  `tests/component/engine/test_d1_real_pirunner_active_iteration_reads_within_cap.py`,
   which drives the real engine subprocess, kept alive before its own
   EOF), and just as well at an arbitrary PREFIX of either named fixture --
   not only wherever a real subprocess happens to publish at
-  (`tests/test_live_logs_prefix_read_bound.py`: PRD Q's canonical
+  (`tests/component/hub/test_live_logs_prefix_read_bound.py`: PRD Q's canonical
   fixture and both silent-prelude depths, each truncated one line short
   of its own full transcript and to 35%, 60%, 83% and 97% of its own raw
   line count, on both surfaces, first and a repeated request, once
@@ -5227,7 +5228,7 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   A refusal that arrives anyway (the run started again between the poll and the
   click) is shown in the dialog verbatim rather than swallowed.
 
-Browser e2e coverage (PRD req 23a): `tests/test_browser_hub.py`, marked
+Browser e2e coverage (PRD req 23a): `tests/e2e/test_browser_hub.py`, marked
 `@pytest.mark.browser`, drives a real Chromium via the external
 `playwright-cli` tool (shelled out to, never imported) against a real
 `ralphctl ui` server, proving the run list renders fixture runs, the run

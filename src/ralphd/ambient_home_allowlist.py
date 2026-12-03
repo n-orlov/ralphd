@@ -585,4 +585,27 @@ AMBIENT_HOME_ALLOWLIST: list[dict[str, str]] = [
                    "a value that is, and always would be, identical to what "
                    "place_creds() itself just used."),
     },
+    # -- src/ralphd/testing -- the scripted agent bodies that replaced tests/stub-pi
+    # (task 006). They are programs the engine launches as its agent, so the ambient
+    # home is the home the engine gave that process: the very thing they record.
+    {
+        "path": "testing/mockagent/legacy/pi.py",
+        "line": "785",
+        "code": "_skills_dir = os.path.join(os.environ.get(\"HOME\", os.path.expanduser(\"~\")),",
+        "reason": ("The scripted pi agent records the skill names visible under the "
+                   "HOME it was launched with, as black-box proof that runtime skills "
+                   "CRUD reaches the next iteration. It is a launched child, so the "
+                   "HOME in its own environment is the value under test; the same "
+                   "read lived in tests/stub-pi/pi before the body moved."),
+    },
+    {
+        "path": "testing/mockagent/legacy/pi.py",
+        "line": "827",
+        "code": "os.environ.get(\"HOME\", os.path.expanduser(\"~\")), \".pi\", \"agent\", \"models.json\")",
+        "reason": ("The scripted pi agent reads `models.json` under the HOME it was "
+                   "launched with, as pi itself does, to record the headers the "
+                   "engine placed there. A launched child's own HOME is the value "
+                   "under test; the same read lived in tests/stub-pi/pi before the "
+                   "body moved."),
+    },
 ]

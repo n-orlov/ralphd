@@ -1,0 +1,19 @@
+name: happy
+description: plan 2 tasks, 2 worker iterations that commit and push, review verifies
+expect: {state: succeeded, rejections: 0}
+phases:
+  planning:
+    - think: "Splitting the PRD into two small tasks."
+    - claim:
+        tasks:
+          - {id: "001", title: "write part one", successCriteria: "part1.txt exists"}
+          - {id: "002", title: "write part two", successCriteria: "part2.txt exists"}
+  worker:
+    - think: "Doing task {task_id}."
+    - tool_call: {name: bash, args: {command: "ls"}, run: "ls -a"}
+    - file_edit: {path: "part{task_id}.txt", content: "{run_id} task {task_id}\n",
+                  commit: "{run_id}: task {task_id}", push: true}
+    - claim: complete
+  review:
+    - think: "Checking both parts."
+    - claim: {verdict: verified}

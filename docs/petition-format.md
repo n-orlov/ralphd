@@ -191,7 +191,7 @@ BEFORE that loop starts, on every single pass (`loop.py:9433`, and the
 symmetric "held" branch at `loop.py:8386`). So a task can never reach a
 SECOND `_verify_task` call while an open, unadjudicated filing on the same
 obligation survives, without a bounded adjudication attempt having already run
-in between -- `tests/test_midrun_adjudication_episode.py`'s own point 1 pins
+in between -- `tests/component/judges/test_midrun_adjudication_episode.py`'s own point 1 pins
 exactly this ordering ("the adjudication episode's own 'review' phase call
 happens strictly BEFORE the 'verify' phase call for the task that was
 `awaiting-validation`"). The #212 shape this wave fixed (E.1-E.5) was the
@@ -239,7 +239,7 @@ evidence field the schema's own `type: "string"` check cannot catch) is
 refused the same way, through the ordinary contract re-ask ladder, and
 never reaches the file either.
 
-`tests/test_duplicate_petition_findings.py` (12 tests) pins each case by
+`tests/component/judges/test_duplicate_petition_findings.py` (12 tests) pins each case by
 name:
 
 - a second petition for the same obligation —

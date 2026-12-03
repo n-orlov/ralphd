@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import signal
+import socket
 import sys
 from pathlib import Path
 
@@ -350,9 +351,26 @@ async def amain() -> int:
     # 0.0.0.0 would expose the API on every host interface -- bind only the
     # address the operator asked for instead.
     bind = os.environ.get("RALPHD_BIND", "0.0.0.0")
-    server = uvicorn.Server(uvicorn.Config(app, host=bind, port=port,
-                                           log_level="warning"))
-    api_task = asyncio.create_task(server.serve())
+    # A start never leaves a previous episode's port behind: `api.port` names
+    # the port this process is serving or does not exist.
+    (run.root / "api.port").unlink(missing_ok=True)
+    server = _PortReportingServer(uvicorn.Config(app, host=bind, port=port,
+                                                 log_level="warning"),
+                                  run.root)
+    sockets = None
+    if port == 0:
+        # `RALPHD_PORT=0` asks the kernel for the port. The engine binds and
+        # listens on the socket itself (so the number is known and the
+        # connection backlog is live before anything can read it) and hands
+        # it to uvicorn, instead of a caller probing for a free port and
+        # racing every other process for it.
+        sock = socket.socket(socket.AF_INET6 if ":" in bind else socket.AF_INET)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind, 0))
+        sock.listen(2048)
+        port = sock.getsockname()[1]
+        sockets = [sock]
+    api_task = asyncio.create_task(server.serve(sockets=sockets))
     log.info("API listening on %s:%d (auth=%s, controlAuth=%s)", bind, port,
               bool(cfg.api_token), bool(cfg.control_token))
 
@@ -404,6 +422,8 @@ async def amain() -> int:
 
     server.should_exit = True
     await api_task
+    for _sock in sockets or ():
+        _sock.close()
     # Task 004 (requirement B, #202): the single shutdown funnel, whether
     # this run finished outright or idled until a signal/`/shutdown` woke
     # `stop` above -- release the protected task-record directory back to
@@ -419,6 +439,40 @@ async def amain() -> int:
     privsep.release_run_secrets_dir()
     lock_fh.close()
     return 0 if final_state == "succeeded" else 1
+
+
+class _PortReportingServer(uvicorn.Server):
+    """`uvicorn.Server` that writes the run dir's `api.port` once startup has
+    bound and is listening -- never before, so a fixed `RALPHD_PORT` another
+    process already holds (uvicorn logs the bind error and exits) leaves no
+    file naming a port this engine is not serving."""
+
+    def __init__(self, config: uvicorn.Config, run_root: Path) -> None:
+        super().__init__(config)
+        self._run_root = run_root
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started:
+            _write_api_port(self._run_root, _bound_port(self))
+
+
+def _bound_port(server: uvicorn.Server) -> int:
+    """The port the started server's first listening socket is bound to."""
+    for srv in server.servers:
+        for sock in srv.sockets or ():
+            return int(sock.getsockname()[1])
+    raise RuntimeError("uvicorn reported started with no listening socket")
+
+
+def _write_api_port(run_root: Path, port: int) -> None:
+    """Record the port the API is bound to in the run dir's `api.port`
+    (decimal digits and a newline), atomically, so a reader never sees a
+    partial number. Written once the server is listening, which for
+    `RALPHD_PORT=0` is the only place the kernel's choice is reported."""
+    tmp = run_root / ".api.port.tmp"
+    tmp.write_text(f"{port}\n")
+    os.replace(tmp, run_root / "api.port")
 
 
 def main() -> None:

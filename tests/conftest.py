@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import functools
 import json
 import os
@@ -15,16 +14,22 @@ import re
 import shutil
 import signal
 import site
-import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
+from tests import tier_layers as _tier_layers
+
+# The unit boundary (PRD A.3): the plugin's `pytest_runtest_call` wrapper, registered by being a hook
+# of this conftest. It guards only the bodies of tests under tests/unit/.
+from tests.unit_boundary import pytest_runtest_call  # noqa: E402,F401
 
 REPO = Path(__file__).parent.parent
 STUB_PI = REPO / "tests" / "stub-pi"
@@ -340,30 +345,6 @@ def pytest_configure(config):
     problem = _startup_error(_INTERPRETER_DIR, os.environ)
     if problem:
         raise pytest.UsageError(problem)
-    # Task 003 (#83 family): the one opt-out from the autouse in-process HOME
-    # isolation fixture below (`_isolate_ambient_home_in_process`) -- reuses
-    # the exact `AMBIENT_HOME` spelling as a marker name so there is still
-    # only one greppable token for "inherit the real ambient $HOME", not a
-    # second one under a different name.
-    config.addinivalue_line(
-        "markers",
-        "AMBIENT_HOME: opt this test out of the autouse in-process HOME "
-        "isolation fixture, so it (and anything it calls in-process, e.g. "
-        "amain()) sees the real ambient $HOME -- the same opt-in spelling "
-        "as the AMBIENT_HOME sentinel used for spawned-child stub_env",
-    )
-    # Task 040 (steer 002, #83-shaped): the one opt-in from the autouse
-    # RALPHD_NOTIFIER_URL scrub below (`_scrub_notifier_env_in_process`) --
-    # a test that genuinely wants to see the ambient notifier URL in its
-    # own os.environ (in-process JobConfig.load() call) marks itself with
-    # this and nothing else, so there stays exactly one greppable spelling
-    # for the opt-in.
-    config.addinivalue_line(
-        "markers",
-        "NOTIFIER_ENV: opt this test out of the autouse RALPHD_NOTIFIER_URL "
-        "scrub, so its own os.environ (and anything it calls in-process, "
-        "e.g. JobConfig.load()) sees the ambient notifier URL",
-    )
     # Task 048 (B.5 follow-on): moves an individual node (never a whole
     # module -- `real_backoff` already marks those three modules, and this
     # is deliberately narrower) out of `fast`/`smoke` into the nightly lane,
@@ -398,8 +379,6 @@ def pytest_configure(config):
 # The rules, in order:
 #   - an item carrying `docker` or `browser` is nightly: neither `smoke` nor
 #     `fast` (the two markers this suite already had, unchanged);
-#   - a `tests/test_host_like_dev_layout_script.py` item is nightly too --
-#     that is the dev-layout mode the tier table puts in the nightly lane;
 #   - everything else is `fast`;
 #   - a `fast` item is ALSO `smoke` unless its module spawns a real engine
 #     or a real `ralphctl`/console-script process, i.e. unless its own
@@ -423,8 +402,6 @@ _PROCESS_BOUNDARY_RE = re.compile(
     """,
     re.VERBOSE,
 )
-
-_NIGHTLY_MODULES = ("test_host_like_dev_layout_script.py",)
 
 # The nightly-lane per-node bound, in seconds (#203 follow-up).
 #
@@ -452,28 +429,6 @@ def _apply_nightly_lane_timeout(item) -> None:
     """
     if item.get_closest_marker("timeout") is None:
         item.add_marker(pytest.mark.timeout(_NIGHTLY_LANE_TIMEOUT_S))
-
-
-# The `flaky_infra` policy: ONE rerun, for a node that names it, through
-# pytest-rerunfailures' own per-node marker arguments. There is deliberately no
-# global `--reruns` in pyproject.toml or any workflow: a rerun that applies to
-# every node hides real regressions, and this one applies to the nodes whose
-# only known failure is the host (a pty, a signal race).
-FLAKY_INFRA_RERUNS = 1
-
-
-def _give_flaky_infra_one_rerun(item) -> None:
-    """Make `flaky(reruns=1)` the marker pytest-rerunfailures reads for a
-    `flaky_infra` node, whatever other `flaky` marker the node carries.
-
-    The plugin takes every rerun setting (count, delay, condition, the
-    only_rerun / rerun_except filters) from `item.get_closest_marker("flaky")`,
-    the first one found walking the node's own markers and then its class,
-    module and session. A direct `@pytest.mark.flaky(reruns=5)`, a module
-    `pytestmark` or a class decorator would therefore override a policy of
-    exactly one rerun, so the policy marker goes at the FRONT of the node's own
-    markers (`append=False`), where it is always the closest."""
-    item.add_marker(pytest.mark.flaky(reruns=FLAKY_INFRA_RERUNS), append=False)
 
 
 @functools.lru_cache(maxsize=None)
@@ -521,60 +476,27 @@ def _label_for_allure(item) -> None:
         item.add_marker(pytest.mark.allure_label(module, label_type="suite"))
 
 
-class _AllureFlakyStamp:
-    """Mark a passing rerun attempt as flaky in its Allure result.
-
-    allure-pytest writes one result per attempt, all sharing a historyId, but
-    never sets `statusDetails.flaky`, which is the only thing the pinned
-    report generator reads to call a test case flaky (it derives retries from
-    the shared historyId, not flakiness). pytest-rerunfailures numbers each
-    attempt in `item.execution_count`, so an attempt that PASSED with a count
-    above one is a pass that needed a rerun. The stamp is applied in
-    `pytest_runtest_logfinish`, before allure-pytest's own wrapper closes and
-    writes the result; the attempts that failed, and passes on the first try,
-    are left untouched."""
-
-    def __init__(self):
-        self._attempt = {}
-
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_makereport(self, item, call):
-        self._attempt[item.nodeid] = getattr(item, "execution_count", 1)
-        yield
-
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_logfinish(self, nodeid, location):
-        attempt = self._attempt.pop(nodeid, 1)
-        listener = self._listener
-        if attempt > 1 and listener is not None:
-            uuid = listener._cache.get(nodeid)
-            result = listener.allure_logger.get_test(uuid) if uuid else None
-            if result is not None and result.status == "passed":
-                from allure_commons.model2 import StatusDetails
-                if result.statusDetails is None:
-                    result.statusDetails = StatusDetails()
-                result.statusDetails.flaky = True
-        yield
-
-    @property
-    def _listener(self):
-        return self._config.pluginmanager.get_plugin("allure_listener")
-
-    def attach(self, config):
-        self._config = config
-        return self
+_TIER_MARKS = ("smoke", "fast")
 
 
-_ALLURE_FLAKY_PLUGIN = "ralphd_allure_flaky_stamp"
-
-
-def _stamp_flaky_in_allure(config) -> None:
-    """Register `_AllureFlakyStamp` once per session, only while the
-    allure-pytest listener is loaded (a run without it has no results)."""
-    pm = config.pluginmanager
-    if pm.get_plugin("allure_listener") is None or pm.has_plugin(_ALLURE_FLAKY_PLUGIN):
-        return
-    pm.register(_AllureFlakyStamp().attach(config), _ALLURE_FLAKY_PLUGIN)
+def _push_tier_marks_down_to_items(items) -> None:
+    """Move every `smoke`/`fast` marker a module, class or package carries
+    onto the items under it, so the shim can drop one item's source tier
+    marker without touching its siblings (a parent node's markers are shared
+    by every item below it, and `-m` reads them through `iter_markers`)."""
+    parents = {}
+    inherited = []
+    for item in items:
+        marks = []
+        for node in item.listchain()[:-1]:
+            if any(m.name in _TIER_MARKS for m in node.own_markers):
+                parents[id(node)] = node
+                marks.extend(m for m in node.own_markers if m.name in _TIER_MARKS)
+        inherited.append(marks)
+    for node in parents.values():
+        node.own_markers[:] = [m for m in node.own_markers if m.name not in _TIER_MARKS]
+    for item, marks in zip(items, inherited, strict=True):
+        item.own_markers.extend(marks)
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -589,16 +511,44 @@ def pytest_collection_modifyitems(config, items):
     subset black-box run) rather than merely unoptimised: moving just the
     node, not its whole module, keeps every genuinely fast sibling test in
     the same file inside the fast tier.
+
+    A node the pre-move reference lists name is the exception to both: its
+    `smoke`/`fast` membership is read from the lists (through the rename map)
+    before any lane marker is looked at, so for it a `nightly`, `docker` or
+    `browser` marker added later changes nothing about its tier, and a
+    `smoke`/`fast` marker its source sets is dropped (only the lists grant
+    one). The shim guard names a reference node that gains a
+    `docker`/`browser` marker.
     """
+    membership = _tier_layers.tier_membership(str(config.rootpath))
+    _push_tier_marks_down_to_items(items)
     for item in items:
-        if item.get_closest_marker("flaky_infra") is not None:
-            _give_flaky_infra_one_rerun(item)
+        layer = _tier_layers.layer_of(item.nodeid)
+        if layer is not None:
+            item.add_marker(getattr(pytest.mark, layer))
         keywords = item.keywords
         path = str(getattr(item, "fspath", "") or "")
         in_nightly_lane = (
             "docker" in keywords or "browser" in keywords or "nightly" in keywords
-            or any(path.endswith(name) for name in _NIGHTLY_MODULES)
         )
+        if membership.knows(item.nodeid):
+            # The shim: a node that existed before the move keeps the tier the
+            # checked-in reference lists gave it, whatever its module became and
+            # whatever lane marker (`nightly`, `docker`, `browser`) its source
+            # carries now. The lists are consulted before the lane exclusion, so
+            # a source edit cannot move a reference node out of `smoke`/`fast`.
+            # A `smoke`/`fast` marker its source sets (decorator, `pytestmark`,
+            # parametrize `marks=`) is dropped first, so a source edit cannot
+            # move it into a tier either: the lists are the only source.
+            item.own_markers[:] = [m for m in item.own_markers if m.name not in _TIER_MARKS]
+            tiered = False
+            for tier in ("fast", "smoke"):
+                if membership.has(tier, item.nodeid):
+                    item.add_marker(getattr(pytest.mark, tier))
+                    tiered = True
+            if in_nightly_lane and not tiered:
+                _apply_nightly_lane_timeout(item)
+            continue
         if in_nightly_lane:
             _apply_nightly_lane_timeout(item)
             continue
@@ -607,37 +557,6 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.smoke)
     for item in items:
         _label_for_allure(item)
-    _stamp_flaky_in_allure(config)
-
-
-def free_port() -> int:
-    """An ephemeral TCP port, currently free on 127.0.0.1.
-
-    `bind(("127.0.0.1", 0))` asks the kernel for a free port and releases it
-    the instant the probe socket above closes -- a TOCTOU race under a
-    loaded parallel run (`-n 8`, task 003/G.3): many workers racing for
-    ephemeral ports at once can have the OS hand the same just-released
-    number to a second bind before the first caller ever gets to use it.
-    Re-verify the candidate with a second, immediate bind right before
-    returning it, and retry with a fresh candidate on `EADDRINUSE` instead
-    of handing back a port that already lost the race -- this does not
-    close the window entirely (the port is released again after this
-    second bind too), but it shrinks it from "since the probe socket
-    closed" to "since this line ran".
-    """
-    for _ in range(10):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        try:
-            with socket.socket() as s2:
-                s2.bind(("127.0.0.1", port))
-        except OSError as e:
-            if e.errno != errno.EADDRINUSE:
-                raise
-            continue
-        return port
-    raise RuntimeError("free_port: no free port after 10 EADDRINUSE retries")
 
 
 class InProcessHub:
@@ -661,21 +580,9 @@ class InProcessHub:
 
         self.registry = Path(registry)
         self.registry.mkdir(parents=True, exist_ok=True)
-        last: OSError | None = None
-        server = None
-        for _ in range(5):
-            port = free_port()
-            try:
-                server = ui_server.make_server(self.registry, "127.0.0.1", port)
-            except OSError as exc:  # lost the free_port race, try another
-                if exc.errno != errno.EADDRINUSE:
-                    raise
-                last = exc
-                continue
-            break
-        if server is None:
-            raise RuntimeError(f"InProcessHub: no bindable port ({last})")
-        self._server = server
+        # Port 0: the kernel assigns the port at bind, and the bound port is
+        # read back from the server's own socket -- nothing is probed for.
+        self._server = ui_server.make_server(self.registry, "127.0.0.1", 0)
         self.port = self._server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._server.serve_forever,
@@ -718,6 +625,22 @@ class InProcessHub:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=10)
+
+
+STUB_PI_MISSING = "stub pi entrypoint (tests/stub-pi/pi) is absent or not executable"
+
+
+@pytest.fixture
+def require_stub_pi():
+    """The precondition the stub-`pi` flow modules carry: the stub `pi`
+    entrypoint is a plain repo file, not a resolved console script, so a tree
+    where it is missing or not executable SKIPS the module's tests rather than
+    erroring out of a fixture 15 s later. `tests/flows/conftest.py` applied it
+    by directory while the flows lived there; a flow module that moved into a
+    layer directory asks for it with `pytestmark`."""
+    entry = STUB_PI / "pi"
+    if not entry.exists() or not os.access(entry, os.X_OK):
+        pytest.skip(STUB_PI_MISSING)
 
 
 @pytest.fixture
@@ -790,56 +713,6 @@ def _resolved_home_env(default_home: Path, stub_env: dict | None) -> dict:
     return stub_env
 
 
-# --- default HOME isolation for the pytest PROCESS itself (task 003) ------
-# `_resolved_home_env()` above only isolates a *spawned* child's HOME. It
-# does nothing for code that runs in-process during a test -- most notably
-# `engine/main.py`'s `amain()`, which several unit tests
-# (tests/test_engine_budget_seed.py, tests/test_status_max_approaches.py)
-# call directly, with no subprocess involved at all. `amain()` calls
-# `place_skills(CONFIG_DIR, home=ambient_home())`, and `ambient_home()`
-# reads `os.environ["HOME"]` -- the pytest PROCESS's own $HOME -- whenever
-# a test doesn't monkeypatch it away first. Before this fixture, a test with
-# no `monkeypatch.setenv("HOME", ...)` of its own ran `amain()` against
-# whatever real $HOME the operator running pytest actually has, and
-# `place_skills`'s clear-then-fill wiped that real `~/.pi/agent/skills/` --
-# the same #83 loss task 001/002 closed for spawned children, left open here
-# for in-process calls. Task 002's attribution named the culprits: all four
-# `tests/test_engine_budget_seed.py` nodes and
-# `tests/test_status_max_approaches.py::test_the_first_status_write_already_carries_the_denominator`.
-#
-# The fix is the same shape as `_resolved_home_env` above, applied to the
-# pytest process's own environment instead of a child's: isolate `HOME` to a
-# throwaway directory by default, for every test in this suite (autouse),
-# with exactly one opt-out -- reusing the `AMBIENT_HOME` name, this time as
-# a marker (registered in `pytest_configure` above) rather than a sentinel
-# value, so there is still only one greppable spelling of "inherit the real
-# ambient $HOME" and not a second one under a different name. A test that
-# overrides `HOME` itself afterwards (`monkeypatch.setenv("HOME", ...)`, as
-# tests/test_skills_placement_ambient_home_loss.py and
-# tests/test_skills_placement_requires_home.py already do) is unaffected
-# either way: its own later call still wins, because this fixture only ever
-# runs before the test body does.
-#
-# task 018: the same fixture also pins PYTHONUSERBASE, to the exact
-# `_USER_BASE` value `with_ralphd_importable()` above already derived from
-# the real ambient HOME at import time -- one derivation, not a second one
-# computed here that could drift from it. Without this, an in-process test
-# that overrides HOME (this fixture, autouse) on a `pip install --user -e .`
-# layout un-installs the world for anything imported AFTER the override took
-# effect, the same #67 shape `with_ralphd_importable()` fixes for a spawned
-# child, just in-process instead. Skipped together with the HOME override,
-# under the same `AMBIENT_HOME` opt-out, for the same reason: a test that
-# asked to see the real ambient HOME gets the real ambient PYTHONUSERBASE
-# (i.e. none pinned here) too, not a second, different opt-out spelling.
-@pytest.fixture(autouse=True)
-def _isolate_ambient_home_in_process(request, monkeypatch, tmp_path_factory):
-    if request.node.get_closest_marker("AMBIENT_HOME"):
-        return
-    isolated = tmp_path_factory.mktemp("ambient-home-in-process")
-    monkeypatch.setenv("HOME", str(isolated))
-    monkeypatch.setenv("PYTHONUSERBASE", _USER_BASE)
-
-
 # --- keep the operator's real notifier URL out of the suite (steer 002, ---
 # --- task 040) ---------------------------------------------------------
 # This container exports `RALPHD_NOTIFIER_URL` (the operator's own
@@ -860,9 +733,8 @@ def _isolate_ambient_home_in_process(request, monkeypatch, tmp_path_factory):
 # `_without_notifier_env()` drops it from a spawned child's env dict
 # unless the caller's own `stub_env` names it explicitly (stub_env is
 # always merged in AFTER this, so an explicit stub_env entry still wins);
-# the autouse fixture below drops it from the pytest PROCESS's own
-# `os.environ`, with the `NOTIFIER_ENV` marker (registered in
-# `pytest_configure` above) as the one opt-in spelling.
+# the hermetic fixture below drops it, with every other `RALPHD_*` name,
+# from the pytest PROCESS's own `os.environ`.
 NOTIFIER_ENV_VAR = "RALPHD_NOTIFIER_URL"
 
 
@@ -876,53 +748,6 @@ def _without_notifier_env(env: dict) -> dict:
     never has to know about that case itself.
     """
     return {k: v for k, v in env.items() if k != NOTIFIER_ENV_VAR}
-
-
-@pytest.fixture(autouse=True)
-def _scrub_notifier_env_in_process(request, monkeypatch, tmp_path_factory):
-    if request.node.get_closest_marker("NOTIFIER_ENV"):
-        return
-    monkeypatch.delenv(NOTIFIER_ENV_VAR, raising=False)
-    # Task 002 (v0.20.2 requirement B.4): the env var is not the whole leak.
-    # `JobConfig.load()` (engine/config.py) falls back to reading
-    # `CONFIG_DIR / "job.yaml"` straight off disk whenever it is called
-    # with no explicit path -- and THIS container's own ambient
-    # `/config/job.yaml` (the job.yaml the engine running this very suite
-    # was started with) genuinely carries the operator's real notifier
-    # URL. Scrubbing the env var alone still left that ambient job-config
-    # FILE read as a second leak path for any in-process, no-argument
-    # `JobConfig.load()` call. Pointing `config.CONFIG_DIR` at a fresh,
-    # empty scratch directory for the same tests this fixture already
-    # scrubs the env var for closes it: no `job.yaml` exists there, so
-    # `JobConfig.load()` falls through to `raw = {}` and `notifier_url`
-    # stays `None` unless a test's own env/stub_env sets it explicitly.
-    from ralphd.engine import config as config_mod
-    isolated_config_dir = tmp_path_factory.mktemp("notifier-scrub-config-dir")
-    monkeypatch.setattr(config_mod, "CONFIG_DIR", isolated_config_dir)
-    # GH #209 defect 6: `engine.loop` holds its OWN binding of the same
-    # default (`from .config import CONFIG_DIR`), and the applier for
-    # operator `mode: status` rulings reads it at every worker and review
-    # step boundary now, not once per episode. Inside a self-dev container
-    # that directory is the operator's REAL `:ro` amendments mount, and
-    # fixture plans overwhelmingly use task id `001` -- so a live ruling on
-    # `001` could rewrite an unrelated test's `tasks.json` from a
-    # `_step_worker` drive. Isolated here, in the same fixture and for the
-    # same class of ambient leak as `config.CONFIG_DIR` above. The eleven
-    # modules that patch `loop.CONFIG_DIR` themselves still win: their own
-    # `monkeypatch.setattr` runs after this autouse fixture.
-    #
-    # Disclosed residual: the `NOTIFIER_ENV` opt-out at the top of this
-    # fixture opts a test out of THIS isolation too (and out of the
-    # `config.CONFIG_DIR` patch above, which has had the same property since
-    # v0.20.2 requirement B.4). A test carrying that marker must therefore
-    # not drive a worker or review step in process -- inside a self-dev
-    # container it would read the operator's real `:ro` `/config/amendments`
-    # mount at every step boundary, and a live `mode: status` ruling on task
-    # `001` (the id nearly every fixture plan uses) would rewrite that test's
-    # own `tasks.json`. Today's only holder spawns a subprocess and never
-    # builds a `LoopSupervisor`, so the hole is unreached rather than closed.
-    from ralphd.engine import loop as loop_mod
-    monkeypatch.setattr(loop_mod, "CONFIG_DIR", isolated_config_dir)
 
 
 # --- the container's own root-owned task record (task 013) --------------
@@ -940,7 +765,7 @@ def _scrub_notifier_env_in_process(request, monkeypatch, tmp_path_factory):
 #   PermissionError: [Errno 13] Permission denied:
 #   '/var/lib/ralphd/record/.tasks-last-good.json'
 #
-# Measured inside such a container before this fixture existed: 13 of 22
+# Measured inside such a container before the redirect existed: 13 of 22
 # nodes in tests/test_verify.py, 3 of 15 in
 # tests/test_operator_rule_channel.py, and (through a spawned engine that
 # dies the same way before it binds a port, reported as the usual
@@ -953,21 +778,15 @@ def _scrub_notifier_env_in_process(request, monkeypatch, tmp_path_factory):
 # `scripts/host_like_pytest.sh` deliberately cannot do, since it scrubs every
 # ambient `RALPHD_*` name to reproduce a developer host.
 #
-# So the fixture points the override at a path that does NOT exist, which is
-# exactly what a developer host has: `task_record_dir()` returns None there
-# and the record falls back to `legacy_protected_tasks_dir()` inside the run
-# dir -- privsep.py's own documented degrade ("the test suite's own
-# unprivileged engine"). It is inert wherever the suite is already green:
-# it fires only when the default directory both exists AND is unusable at
-# this uid, which is never true on a developer host or a CI runner (nothing
-# created it there) and never true when the invocation named its own
-# override (the operator's or the docker tier's explicit choice, left
-# alone). `monkeypatch.setenv` reaches spawned children too -- `_child_base_
-# env()` below copies `os.environ` -- so the live-engine harness inherits it
-# without a second mechanism. It holds its own `MonkeyPatch` instance rather
-# than the shared `monkeypatch` fixture, so a test body's own
-# `monkeypatch.undo()` cannot hand the ambient directory back mid-test (see
-# the fixture's own comment).
+# The hermetic fixture below points the override at a path that does NOT
+# exist, which is exactly what a developer host has: `task_record_dir()`
+# returns None there and the record falls back to `legacy_protected_tasks_dir()`
+# inside the run dir -- privsep.py's own documented degrade ("the test suite's
+# own unprivileged engine"). `monkeypatch.setenv` reaches spawned children too
+# -- `_child_base_env()` below copies `os.environ` -- so the live-engine harness
+# inherits it without a second mechanism. `ambient_task_record_dir_unusable`
+# stays as the pure predicate for the leaking-container shape, pinned by
+# tests/unit/test_ambient_task_record_dir.py.
 #
 # The key store (`petitions.key_store_dir()`, `/var/lib/ralphd/run-secrets`,
 # root-owned 0700 in the same container) needs no counterpart: it resolves
@@ -994,32 +813,91 @@ def ambient_task_record_dir_unusable(default: Path) -> bool:
     return not os.access(default, os.R_OK | os.W_OK | os.X_OK)
 
 
+# --- the hermetic environment (PRD C): ONE autouse fixture owns it ---------
+# Every test gets its own `$HOME`, no `RALPHD_*` variable (the notifier URL
+# included) and no registry, config or task-record directory but its own, all
+# under one per-test directory below pytest's base temp. It replaces three
+# fixtures that each did a part of this and are gone: the in-process HOME
+# isolation (#83 and #67), the notifier scrub (steer 002, with its
+# `config.CONFIG_DIR` and `loop.CONFIG_DIR` redirects) and the root-owned
+# task-record redirect (task 013). Why each part is needed:
+#
+# * `$HOME`: `engine/main.py`'s `amain()` calls `place_skills(..., home=ambient_home())`
+#   and its clear-then-fill wiped a human's real `~/.pi/agent/skills/` when a
+#   test ran it with no HOME override (#83). `PYTHONUSERBASE` is pinned to the
+#   value derived from the real HOME at import (`_USER_BASE`), so a
+#   `pip install --user -e .` layout keeps importing ralphd (#67).
+# * `RALPHD_*`: the container the suite runs in exports its own run, config and
+#   workspace directories and the operator's notifier URL. `JobConfig.load()`
+#   reads that URL out of `os.environ`, and the last-approach stagnation pause
+#   escalates through it, so a test engine used to POST to the operator's real
+#   endpoint. `CONFIG_DIR` (engine config and loop) is also redirected, because
+#   a no-argument `JobConfig.load()` read the container's own `/config/job.yaml`
+#   and the worker-step amendment applier read its `:ro` `/config/amendments`.
+# * the record directory: a job container has `/var/lib/ralphd/record` mounted
+#   root-owned 0700, which `privsep.task_record_dir()` finds through a 0755
+#   parent and then dies on at the agent uid. The override names a path that
+#   does not exist, which is what a developer host has, so the record falls
+#   back to `legacy_protected_tasks_dir()` inside the run dir.
+#
+# The registry is `~/.ralphd` (`cli.main.registry()`), so it lands in the temp
+# home with no variable of its own: a test that names a different HOME for a
+# spawned child gets that child's own registry, as it always did.
+#
+# The one opt-out is the `ambient` marker, and only an e2e test may carry it:
+# below tests/e2e/ the marker is ignored here and the guard in
+# tests/component/docs/test_hermetic_environment.py fails the module naming it.
+# An e2e test that reads the lane's own variables (`RALPHD_RUN_ID`,
+# `RALPHD_HOST_WORKSPACE`, the L2 placement) or the real HOME says so with it.
+#
+# The fixture holds its own `MonkeyPatch` instance, not the shared `monkeypatch`
+# fixture: a test body that calls `monkeypatch.undo()` mid-test
+# (tests/component/judges/test_confirmed_petition_survives_archive_and_episode.py
+# does) would otherwise hand the ambient values back in the middle of the test.
+# A test that sets one of these names itself afterwards still wins, because the
+# fixture only ever runs before the body does.
+# What the process had before any fixture touched it, for the nodes that prove
+# the fixture hides it. Taken at import, so it is the environment pytest started with.
+AMBIENT_ENVIRON = dict(os.environ)
+
+
+@dataclass(frozen=True)
+class HermeticEnv:
+    """The per-test locations the hermetic fixture points the suite at."""
+    root: Path
+    home: Path
+    registry: Path
+    config: Path
+    record: Path
+
+
 @pytest.fixture(autouse=True)
-def _isolate_ambient_task_record_dir(tmp_path_factory):
-    from ralphd.engine import privsep
-    if os.environ.get(privsep.TASK_RECORD_DIR_ENV) \
-            or not ambient_task_record_dir_unusable(
-                privsep.DEFAULT_TASK_RECORD_DIR):
-        yield
+def hermetic_environment(request, tmp_path_factory):
+    if (request.node.get_closest_marker("ambient") is not None
+            and _tier_layers.layer_of(request.node.nodeid) == "e2e"):
+        yield None
         return
-    # Deliberately NOT created: "there is no mount" is the state being
-    # reproduced. Under the session's own basetemp so that a stray mkdir by
-    # anything downstream lands somewhere writable and disposable rather
-    # than failing on a root-owned parent.
-    absent = tmp_path_factory.getbasetemp() / "no-ambient-task-record-dir"
-    # Its OWN MonkeyPatch instance, not the shared `monkeypatch` fixture the
-    # two fixtures above use: a test body that calls `monkeypatch.undo()`
-    # mid-test (tests/test_confirmed_petition_survives_archive_and_episode.py
-    # does, to mint a key in one episode and read it back in the next) undoes
-    # every action on the shared instance, including a fixture's -- which
-    # would hand the ambient root-owned directory straight back in the middle
-    # of the test that did it. Measured: that module's whitespace-edged-key
-    # node was the one red in the guard subset when this fixture shared the
-    # instance.
+    from ralphd.engine import config as config_mod
+    from ralphd.engine import loop as loop_mod
+    from ralphd.engine import privsep
+
+    root = tmp_path_factory.mktemp("hermetic")
+    env = HermeticEnv(root=root, home=root / "home", registry=root / "home" / ".ralphd",
+                      config=root / "config", record=root / "record-not-mounted")
+    env.home.mkdir()
+    env.config.mkdir()
+    # Deliberately NOT created: "there is no mount" is the state being reproduced.
     mp = pytest.MonkeyPatch()
-    mp.setenv(privsep.TASK_RECORD_DIR_ENV, str(absent))
     try:
-        yield
+        for name in [n for n in os.environ if n.startswith("RALPHD_")]:
+            mp.delenv(name)
+        mp.setenv("HOME", str(env.home))
+        mp.setenv("PYTHONUSERBASE", _USER_BASE)
+        mp.setenv("RALPHD_CONFIG_DIR", str(env.config))
+        mp.setenv(privsep.TASK_RECORD_DIR_ENV, str(env.record))
+        mp.setattr(config_mod, "CONFIG_DIR", env.config)
+        mp.setattr(loop_mod, "CONFIG_DIR", env.config)
+        yield env
     finally:
         mp.undo()
 
@@ -1154,7 +1032,8 @@ class LiveRun:
     """
 
     def __init__(self, tmp: Path, job: dict, stub_env: dict | None = None,
-                 *, run_id: str | None = None, registry: bool = False):
+                 *, run_id: str | None = None, registry: bool = False,
+                 port: int = 0):
         self.run_id = run_id or job.get("run_id")
         self.registry = tmp / "registry"
         if registry:
@@ -1173,7 +1052,11 @@ class LiveRun:
         (self.config_dir / "job.yaml").write_text(
             "".join(f"{k}: {json.dumps(v)}\n"
                     for k, v in _with_zero_backoff(job, stub_env).items()))
-        self.port = free_port()
+        # `RALPHD_PORT=0` (the default `port`): the engine binds an ephemeral
+        # port itself and reports it in `<run dir>/api.port`; `port` below
+        # reads it back. A fixed `port` is for tests of the fixed-port path.
+        self._port: int | None = None
+        (self.run_dir / "api.port").unlink(missing_ok=True)
         # The engine's PATH: STUB_PI stays *first*, because tests depend on the
         # stub `pi` shadowing any real one the operator has installed. After it
         # come the two directories that can hold this repo's own scripts -- the
@@ -1196,17 +1079,49 @@ class LiveRun:
             "RALPHD_RUN_DIR": str(self.run_dir),
             "RALPHD_CONFIG_DIR": str(self.config_dir),
             "RALPHD_WORKSPACE_DIR": str(self.workspace),
-            "RALPHD_PORT": str(self.port),
+            "RALPHD_PORT": str(port),
             **_resolved_home_env(self.home, stub_env),
         })
         self.proc = subprocess.Popen([str(RALPHD_ENGINE)], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True)
         if registry:
+            # A fixed port is the one the caller asked for, bound or not.
+            if not port:
+                try:
+                    port = self.port
+                except RuntimeError:  # the engine died before binding
+                    port = 0
             (self.run_dir / "host.json").write_text(json.dumps({
-                "runId": self.run_id, "container": "f" * 12, "port": self.port,
-                "apiUrl": f"http://127.0.0.1:{self.port}", "image": "n/a",
+                "runId": self.run_id, "container": "f" * 12, "port": port,
+                "apiUrl": f"http://127.0.0.1:{port}", "image": "n/a",
             }))
+
+    @property
+    def port(self) -> int:
+        """The API port the engine bound, read from its `api.port` file."""
+        if self._port is None:
+            self._port = self._read_bound_port()
+        return self._port
+
+    @port.setter
+    def port(self, value: int) -> None:
+        self._port = value
+
+    def _read_bound_port(self, timeout: float = 30) -> int:
+        deadline = time.time() + timeout
+        f = self.run_dir / "api.port"
+        while time.time() < deadline:
+            try:
+                return int(f.read_text())
+            except (FileNotFoundError, ValueError):
+                pass
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"engine exited ({self.proc.returncode}) before it "
+                    f"reported a bound port")
+            time.sleep(0.02)
+        raise TimeoutError(f"engine never reported a bound port in {f}")
 
     # -- black-box surface -------------------------------------------------
     def api(self, method: str, path: str, body: dict | None = None,
@@ -1745,7 +1660,7 @@ def live(tmp_path):
     All runs created are stopped at teardown."""
     runs = []
 
-    def make(run_id="logtest", job=None, stub_env=None):
+    def make(run_id="logtest", job=None, stub_env=None, port=0):
         defaults = {"run_id": run_id, "iterations": 12, "max_approaches": 3,
                     "on_complete": "idle",
                     # Task 014 (#224): see `DEFAULT_SUPERVISOR_CFG` above for
@@ -1756,7 +1671,7 @@ def live(tmp_path):
                     # wired in to answer a pause.
                     "operator_input_needed_pause": False}
         r = LiveRun(tmp_path, {**defaults, **(job or {})}, stub_env,
-                    run_id=run_id, registry=True)
+                    run_id=run_id, registry=True, port=port)
         runs.append(r)
         return r
 

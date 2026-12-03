@@ -1,0 +1,78 @@
+"""Wait for an event a test's subject will produce, without waiting out a
+fixed deadline.
+
+`wait_for_event` polls a check at a short fixed interval and returns the moment
+the check yields a value: a test that waits on its event takes as long as the
+event does, and the bound is only what a hung subject costs. The outer bound is
+`BASE_BOUND_S` (60 s) times the one environment value `RALPHD_TEST_WAIT_SCALE`,
+which CI sets per agent class (1 on a fast agent, so a fast agent's bound is
+never above 60 s). An unset, unparsable or non-positive value is 1.
+
+The clock and the sleep are parameters, so the helper's own component test
+(tests/component/engine/test_event_wait.py) runs on a fake clock and never
+sleeps for real.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable, Mapping
+from typing import TypeVar
+
+T = TypeVar("T")
+
+BASE_BOUND_S = 60.0
+POLL_INTERVAL_S = 0.05
+SCALE_ENV = "RALPHD_TEST_WAIT_SCALE"
+
+
+def wait_scale(env: Mapping[str, str] | None = None) -> float:
+    raw = (os.environ if env is None else env).get(SCALE_ENV, "")
+    try:
+        scale = float(raw)
+    except ValueError:
+        return 1.0
+    return scale if scale > 0 else 1.0
+
+
+def wait_bound(env: Mapping[str, str] | None = None) -> float:
+    """The outer bound of one wait, in seconds."""
+    return BASE_BOUND_S * wait_scale(env)
+
+
+def wait_for_event(
+    check: Callable[[], T | None],
+    *,
+    what: str,
+    bound: float | None = None,
+    interval: float = POLL_INTERVAL_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> T:
+    """Return the first non-None value `check` yields.
+
+    Raises TimeoutError naming `what` when `bound` (default `wait_bound()`)
+    passes first. `check` is called once more at the deadline, so an event that
+    lands during the last sleep is not lost.
+    """
+    limit = wait_bound() if bound is None else bound
+    deadline = clock() + limit
+    while True:
+        value = check()
+        if value is not None:
+            return value
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError(f"{what} (waited {limit:g}s)")
+        sleep(min(interval, remaining))
+
+
+def settle(seconds: float, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Pause for `seconds` of real time, for a test that must see something NOT happen.
+
+    An absence has no event to wait on, so the pause is the proof's own grace window. It
+    lives here, with the other real-clock reads, so a test module below e2e carries none
+    (the fake-clock ratchet) and the unit boundary has one clock adapter to allow.
+    """
+    sleep(seconds)

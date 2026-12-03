@@ -1,0 +1,31 @@
+# ci/risky-paths -- the paths whose change needs the full matrix (docs/ci.md "The risky-path rule").
+#
+# One glob per line, relative to the repository root; blank lines and `#` lines are ignored.
+# `*` matches within one path segment, `**` matches across segments, `?` one character that is
+# not `/`, and a trailing `/` names a whole directory. A diff against main that touches any of
+# these makes the gate's last stage and ci/risky_paths.py report "full matrix required".
+
+# install and packaging
+pyproject.toml
+tests_package_pin.py
+skills/**
+src/ralphd/cli/image.py
+src/ralphd/cli/versions.py
+src/ralphd/engine/skills.py
+src/ralphd/harness/skills_index.py
+
+# container and privsep
+container/**
+src/ralphd/engine/privsep.py
+src/ralphd/siblings.py
+
+# the distributed transport (the L2 harness's control channel and its docker and placement code)
+src/ralphd/testing/l2/control/**
+src/ralphd/testing/l2/docker.py
+src/ralphd/testing/l2/placement.py
+
+# the CI and harness files
+Jenkinsfile
+ci/**
+scripts/**
+src/ralphd/testing/**

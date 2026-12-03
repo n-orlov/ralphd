@@ -1,0 +1,7 @@
+# L2 control+worker runtime pins (fastapi, uvicorn, websockets) and mockagent's one dependency
+fastapi==0.165.0
+uvicorn==0.55.0
+websockets==17.4
+httpx==0.29.0
+PyNaCl==1.6.2
+PyYAML==6.0.4

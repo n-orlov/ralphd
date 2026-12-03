@@ -1,0 +1,13 @@
+tests/test_allure_tier_labels.py
+tests/test_engine_uid_boundary_docker.py
+tests/test_flaky_allure_pipeline.py
+tests/test_flaky_infra_marker.py
+tests/test_materiality_rubric.py
+tests/test_petition_deadlock_adjudication.py
+tests/test_petition_hold_bound.py
+tests/test_petition_hold_report.py
+tests/test_skills_discoverability_survives_suite.py
+tests/test_stub_pi_harness.py
+tests/test_tests_conftest_resolution.py
+tests/test_tier_budgets.py
+tests/test_transitions.py

@@ -109,7 +109,7 @@
 # Task cure-01-01-2 (Task 018 criterion 3): nightly calls this script with no
 # HOST_LIKE_DEV_LAYOUT_TIER override and no pytest args of its own -- the
 # exact shape task 018 found leaving the `nightly`-marked nodes and the 27
-# dev-layout nodes in `tests/test_host_like_dev_layout_script.py` (both
+# dev-layout nodes in `tests/component/docs/test_host_like_dev_layout_mechanics.py` (both
 # outside `fast`/`smoke`, and neither `docker` nor `browser`, so neither one
 # is covered by the Jenkinsfile's lanes either) uncovered by every CI
 # lane. THIS EXACT invocation shape -- no HOST_LIKE_DEV_LAYOUT_TIER override
@@ -246,7 +246,7 @@
 #                        left out that the Jenkinsfile's
 #                        `docker`/`browser` lanes do not cover either (the
 #                        `nightly`-marked nodes and
-#                        `tests/test_host_like_dev_layout_script.py`'s own
+#                        `tests/component/docs/test_host_like_dev_layout_mechanics.py`'s own
 #                        nodes). It is echoed the same way, on a line
 #                        starting `host_like_dev_layout.sh: default
 #                        invocation -- also running every collected node
@@ -403,7 +403,7 @@ MD
 # silently derives DEV_USERBASE from the wrong home and is invisible in
 # "exported" mode (install and run both use the same, wrongly-derived
 # value, so they still agree) -- exactly the failure the `unset` mode
-# exists to expose (see tests/test_host_like_dev_layout_script.py, which
+# exists to expose (see tests/component/docs/test_host_like_dev_layout_mechanics.py, which
 # invokes this script from inside a pytest process where task 018's fixture
 # has already pinned an ambient PYTHONUSERBASE).
 DEV_USERBASE="$(env -u PYTHONUSERBASE HOME="$DEV_HOME" "$PY" -c 'import site; print(site.getuserbase())')"
@@ -422,7 +422,7 @@ mkdir -p "$PIP_CACHE_DIR"
 # no marker is invoked exactly as before, with no extra flag.
 #
 # Task 076 pins this branch with named nodes in
-# tests/test_host_like_dev_layout_script.py:
+# tests/component/docs/test_host_like_dev_layout_mechanics.py:
 # test_break_system_packages_is_passed_exactly_when_the_marker_is_present
 # (both directions), test_the_pep668_install_targets_only_the_throwaway_user_base
 # and test_the_marker_probe_reads_the_selected_interpreters_own_stdlib. They

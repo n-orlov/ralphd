@@ -21,6 +21,12 @@
 #   * The container is labelled ralphd.ci=$BUILD_TAG; the Jenkinsfile removes
 #     whatever is left with that label when the build ends, aborts included.
 #
+# Nothing here builds an image or reaches an index. The image is the tag Prepare built through
+# ImageSet (ci/jenkins-images.sh); a tag this daemon lacks is pulled from $IMAGE_REGISTRY when one
+# is set, and fails the lane otherwise. The lane's venv is made offline from $WHEELHOUSE
+# (ci/jenkins-venv.sh), which is mounted read-only at its own path. RALPHD_L2_NO_BUILD makes the
+# tests' own ImageSet refuse a build too (RALPHD_L2_REGISTRY: the registry to pull from).
+#
 # Extra options before `--` go to `docker run` as they are (CPU, memory and
 # pid limits, the docker socket).
 set -euo pipefail
@@ -42,6 +48,29 @@ mkdir -p "$root/evidence"
 # the next lane's clone may not link it (fs.protected_hardlinks).
 git clone --quiet --local --no-hardlinks --no-checkout "$ws" "$root/src"
 git -C "$root/src" checkout --quiet --detach "$commit"
+# The product-unchanged guard (tests/component/docs/test_product_unchanged.py) compares the commit
+# with origin/main and fails without it. A branch build's checkout fetches only its own branch, and
+# a local clone carries none of the workspace's remote-tracking refs, so main is fetched afresh into
+# the workspace (a ref update: the objects are mostly there) and handed to the lane's clone.
+if ! git -C "$ws" fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
+  echo "ci/jenkins-lane.sh: could not fetch main from origin; the product-unchanged guard fails without it" >&2
+fi
+if git -C "$ws" rev-parse --verify -q refs/remotes/origin/main >/dev/null; then
+  git -C "$root/src" fetch --quiet --no-tags "$ws" +refs/remotes/origin/main:refs/remotes/origin/main
+fi
+
+if [[ "$image" == ralphd-l2-* || "$image" == */l2/* ]] && ! docker image inspect "$image" >/dev/null 2>&1; then
+  if [ -n "${IMAGE_REGISTRY:-}" ]; then
+    docker pull -q "$image" >/dev/null
+  else
+    echo "ci/jenkins-lane.sh: image $image is not on this agent and no IMAGE_REGISTRY is set: Prepare builds it once on its own agent, a lane never does" >&2
+    exit 3
+  fi
+fi
+wheelhouse_opts=()
+if [ -n "${WHEELHOUSE:-}" ]; then
+  wheelhouse_opts=(-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE)
+fi
 
 tag=$(printf '%s' "${BUILD_TAG:-local}" | tr -c 'A-Za-z0-9_.-' '-')
 name="ralphd-ci-$tag-$lane"
@@ -62,7 +91,8 @@ docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   -e RALPHD_TIMEOUT_EVIDENCE_DIR="$root/evidence" \
   -e ALLURE_RUNNER_IMAGE="$image" \
   -e GIT_COMMIT="$commit" -e BRANCH_NAME -e JOB_NAME -e BUILD_NUMBER -e BUILD_URL \
-  -e RALPHD_RUN_ID \
-  "${opts[@]}" \
+  -e RALPHD_RUN_ID -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT \
+  -e RALPHD_L2_NO_BUILD=1 -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" \
+  "${wheelhouse_opts[@]}" "${opts[@]}" \
   "$image" bash "$root/src/ci/jenkins-lane-entry.sh" "$@" &
 wait $!

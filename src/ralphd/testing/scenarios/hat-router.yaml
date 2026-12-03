@@ -1,0 +1,6 @@
+name: hat-router
+description: the router picks the second task, not the deterministic first one
+expect: {state: succeeded}
+phases:
+  router:
+    - claim: {candidate_id: "002", reason: "task 002 first"}

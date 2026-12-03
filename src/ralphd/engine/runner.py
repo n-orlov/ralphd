@@ -203,6 +203,34 @@ class IterationResult:
         return VERIFIED in (self.final_text or "") and not self.saw_verified
 
 
+def _kill_child(pid: int, sig: int) -> None:
+    """Signal the agent child's process group, never the caller's own.
+
+    `start_new_session=True` makes the child call `os.setsid()` before it
+    execs, and that call is not ordered against any read the caller makes of
+    the child's group. Before it has run, `os.getpgid(pid)` is the CALLER's
+    own group (inherited from the fork), so `os.killpg` of it would signal the
+    engine and every sibling in its group instead of the child. In that window
+    the child is signalled by pid (it cannot yet have grandchildren, since
+    `setsid` precedes the exec). Once it has a group of its own the whole
+    group is signalled. Raises `ProcessLookupError` when the child is gone."""
+    pgid = os.getpgid(pid)
+    if pgid == os.getpgid(0):
+        os.kill(pid, sig)
+    else:
+        os.killpg(pgid, sig)
+
+
+def _killpg_not_own(pgid: int, sig: int) -> None:
+    """`os.killpg(pgid, sig)` unless `pgid` is the caller's own group, which
+    is refused (nothing is signalled). For a group id taken from a child's
+    pid after the child was reaped: it must never turn into a signal to the
+    caller's own group."""
+    if pgid == os.getpgid(0):
+        return
+    os.killpg(pgid, sig)
+
+
 @runtime_checkable
 class AgentRunner(Protocol):
     """What the loop needs from a harness's runner: one iteration per
@@ -275,13 +303,7 @@ class _ChildProcessRunner:
         if not self.running:
             return False
         try:
-            pgid = os.getpgid(self._proc.pid)
-            if pgid == os.getpgid(0):
-                # Pre-setsid window: this "group" is ours, not the
-                # child's -- signal the pid directly instead of the group.
-                os.kill(self._proc.pid, signal.SIGINT)
-            else:
-                os.killpg(pgid, signal.SIGINT)
+            _kill_child(self._proc.pid, signal.SIGINT)
             return True
         except ProcessLookupError:
             return False
@@ -576,7 +598,7 @@ class _ChildProcessRunner:
             # whatever went wrong above, never leave an orphaned agent running
             if self._proc is not None and self._proc.returncode is None:
                 try:
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                    _kill_child(self._proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 await self._proc.wait()
@@ -895,7 +917,7 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         if not (result.timed_out or result.no_traffic_timeout or result.interrupted):
             return
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signal.SIGKILL)
+            _killpg_not_own(pgid, signal.SIGKILL)
 
     # -- per line ----------------------------------------------------------
 
@@ -1292,7 +1314,7 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
         if not (result.timed_out or result.no_traffic_timeout or result.interrupted):
             return
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signal.SIGKILL)
+            _killpg_not_own(pgid, signal.SIGKILL)
 
     def _append_stderr(self, text: str) -> None:
         """One stderr line (`codex`'s or the wrapper's own), through

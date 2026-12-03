@@ -1,0 +1,727 @@
+"""Guard (PRD E.3, E.4, steer 001): the Jenkinsfile's gate is a set of self-contained stages
+generated from the shard plan (ci/shard-plan.json), each on a parameter-labelled node, bounded,
+retried once on a lost agent and never on a test failure, with a per-resource lock that only the
+L2 stages take, and the union of the gate's and the full matrix's selections is every collected node.
+
+Every check returns a list of problems. Each runs against the real files (none) and against a
+planted bad Jenkinsfile (or tier script, or node set) that the same check must reject, one
+planting per check. The checks read the Jenkinsfile as text, the way tests/unit/test_jenkinsfile_guard.py
+does; the union check evaluates each selection's `-m` expression over the node set of a real
+`pytest --collect-only` session (tests/tier_layers.py, the one the shard plan's guard shares).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from pathlib import Path
+
+import pytest
+from _pytest.mark.expression import Expression
+
+from tests import tier_layers
+
+REPO = Path(__file__).resolve().parents[3]
+JENKINSFILE = REPO / "Jenkinsfile"
+TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
+PLAN = REPO / "ci" / "shard-plan.json"
+LANE_SCRIPT = REPO / "ci" / "jenkins-lane.sh"
+VENV_SCRIPT = REPO / "ci" / "jenkins-venv.sh"
+WHEELHOUSE_PY = REPO / "ci" / "wheelhouse.py"
+
+MAX_STAGE_MINUTES = 30
+RETRY = "retry(count: 2, conditions: [agent(), nonresumable()])"
+
+
+# --- reading the Jenkinsfile ---------------------------------------------------------------
+
+def _code(text: str) -> str:
+    return "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
+
+
+def _braces(text: str, start: int) -> str:
+    depth = 0
+    first = text.index("{", start)
+    for i in range(first, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[first + 1:i]
+    return text[first + 1:]
+
+
+def _method(code: str, name: str) -> str:
+    m = re.search(r"\ndef " + re.escape(name) + r"\(", code)
+    return _braces(code, m.start()) if m else ""
+
+
+def _tier_arm(script: str, tier: str) -> str:
+    m = re.search(r"\n  " + re.escape(tier) + r"\)\n(.*?)\n    ;;", script, re.S)
+    return m.group(1) if m else ""
+
+
+def _stage_body(code: str, name: str) -> str:
+    m = re.search(r"stage\('" + re.escape(name) + r"'\)\s*\{", code)
+    return _braces(code, m.start()) if m else ""
+
+
+# --- the checks ----------------------------------------------------------------------------
+
+def check_shards_are_generated_from_the_plan(jenkinsfile: Path) -> list[str]:
+    """No shard stage is written by hand: the Prepare stage reads the plan through
+    ci/jenkins-plan.sh, the Gate stage makes one branch per plan shard, and the only
+    `stage(` calls with a literal name are the declarative ones."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    if "ci/jenkins-plan.sh" not in _stage_body(code, "Prepare"):
+        problems.append("the Prepare stage does not read the shard plan (ci/jenkins-plan.sh)")
+    gate = _stage_body(code, "Gate")
+    if "branches[planShards[i].id] = shardBranch(planShards[i])" not in gate:
+        problems.append("the Gate stage does not make one branch per plan shard")
+    literal = set(re.findall(r"\bstage\(\s*['\"]([^'\"]+)['\"]", code))
+    extra = literal - {"Prepare", "Gate", "Arm64 image", "Risky paths"}
+    if extra:
+        problems.append(f"stages written by hand, not generated from the plan: {sorted(extra)}")
+    for name in re.findall(r"branches\[\s*['\"]([^'\"]+)['\"]", code):
+        problems.append(f"a parallel branch named {name!r} is written by hand")
+    if re.search(r"['\"](?:unit|component|e2e-gate)-\d+['\"]", code):
+        problems.append("a shard id is written into the Jenkinsfile by hand")
+    if "stage(shard.id)" not in _method(code, "shardBranch"):
+        problems.append("shardBranch does not name its stage by the plan's shard id")
+    return problems
+
+
+def check_stage_bounds(jenkinsfile: Path) -> list[str]:
+    """Every shard stage and every gate lane has a timeout of 30 minutes or less, and a full-matrix
+    lane has one."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    m = re.search(r"def SHARD_MINUTES = (\d+)", code)
+    minutes = int(m.group(1)) if m else None
+    if minutes is None or minutes > MAX_STAGE_MINUTES:
+        problems.append(f"SHARD_MINUTES is {minutes}, want at most {MAX_STAGE_MINUTES}")
+    if "timeout(time: SHARD_MINUTES, unit: 'MINUTES')" not in _method(code, "shardBranch"):
+        problems.append("a shard stage carries no timeout of SHARD_MINUTES minutes")
+    if "timeout(time: lane.minutes, unit: 'MINUTES')" not in _method(code, "laneBranch"):
+        problems.append("a lane stage carries no timeout of lane.minutes minutes")
+    gate = re.search(r"def GATE_LANES = \[(.*?)\n\]", code, re.S)
+    for name, lane_minutes in re.findall(r"\[name: '([^']+)', id: '[^']+', minutes: (\d+)",
+                                         gate.group(1) if gate else ""):
+        if int(lane_minutes) > MAX_STAGE_MINUTES:
+            problems.append(f"gate lane {name} has a bound of {lane_minutes} minutes, "
+                            f"over {MAX_STAGE_MINUTES}")
+    if not gate:
+        problems.append("the Jenkinsfile lists no GATE_LANES")
+    return problems
+
+
+def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
+    """No `node()` or `agent { label }` names a literal label, and the label parameters exist
+    with today's dedicated label as the default."""
+    text = jenkinsfile.read_text()
+    code = _code(text)
+    problems = []
+    for m in re.finditer(r"\bnode\(\s*(['\"])(?!\$\{)([^'\"]*)\1", code):
+        problems.append(f"node({m.group(1)}{m.group(2)}{m.group(1)}) names a literal agent label")
+    for m in re.finditer(r"\blabel\s+(['\"])(?!\$\{)([^'\"]*)\1", code):
+        problems.append(f"agent label {m.group(2)!r} is a literal")
+    for want in ("string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated'",
+                 "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''",
+                 "string(name: 'SHARD_TARGET_SECONDS', defaultValue: ''",
+                 "string(name: 'SHARD_COUNT', defaultValue: ''",
+                 "def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'"):
+        if want not in code:
+            problems.append(f"the Jenkinsfile lacks {want!r}")
+    if "node(shardLabel(shard))" not in _method(code, "shardBranch"):
+        problems.append("a shard's node() does not take the label of its plan selection")
+    if "shard.docker ? dockerAgentLabel() : agentLabel()" not in _method(code, "shardLabel"):
+        problems.append("the docker shards do not take the docker label parameter")
+    return problems
+
+
+def check_locks(jenkinsfile: Path) -> list[str]:
+    """No global lock, and a `lock(` only around the L2 stages (the docker shards, the lanes marked l2)."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    if "ralphd-ci" in code:
+        problems.append("the global lock('ralphd-ci') is back")
+    if re.search(r"options \{[^}]*\block\(", code, re.S):
+        problems.append("a lock in options { } serialises the whole pipeline")
+    for m in re.finditer(r"\block\(", code):
+        before = code[:m.start()].rstrip().splitlines()[-1].strip()
+        if before not in ("if (shard.docker) {", "if (lane.l2) {"):
+            problems.append(f"a lock outside the L2 stages (after {before!r})")
+    if len(re.findall(r"\block\(", code)) != 2:
+        problems.append("the L2 stages (docker shards and l2 lanes) do not both take the per-resource lock")
+    if "'ralphd-l2-' + env.NODE_NAME" not in code:
+        problems.append("the lock is not per resource (one per docker host)")
+    return problems
+
+
+def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
+    """A lost agent retries that one stage once (the agent condition, around its node block);
+    nothing else retries, so a test failure never does."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    for name in ("shardBranch", "laneBranch"):
+        body = _method(code, name)
+        if RETRY not in body:
+            problems.append(f"{name} lacks {RETRY}")
+            continue
+        at = body.index(RETRY)
+        retry_body = _braces(body, at)
+        if not retry_body.lstrip().startswith("node("):
+            problems.append(f"{name}: the retry does not wrap the node block alone")
+        if body.index("node(") < at:
+            problems.append(f"{name}: the node block is outside the retry")
+    if len(re.findall(r"\bretry\(", code)) != 2:
+        problems.append("a retry other than the two per-stage ones (the whole lane would rerun)")
+    if "--reruns" in code or "flaky_infra" in code:
+        problems.append("a test rerun is back in the Jenkinsfile")
+    return problems
+
+
+def check_shard_closure(jenkinsfile: Path) -> list[str]:
+    """A shard closure checks out, cleans, runs its one shard under the bound, and stashes its
+    results in `finally`."""
+    code = _code(jenkinsfile.read_text())
+    body = _method(code, "shardBranch")
+    problems = []
+    steps = ["checkout scm", "sh 'ci/jenkins-reap.sh'", "sh 'git clean -ffdxq'", "sh shardCommand(shard)"]
+    at = [body.find(s) for s in steps]
+    for step, i in zip(steps, at):
+        if i < 0:
+            problems.append(f"a shard closure lacks {step!r}")
+    if all(i >= 0 for i in at) and at != sorted(at):
+        problems.append("a shard closure does not check out, hand back, clean and then run, in that order")
+    if "finally {" not in body or "stashLane(shard.id)" not in _braces(body, body.index("finally {")):
+        problems.append("a shard closure does not stash its results in finally")
+    if body.find("timeout(") > body.find("checkout scm") or body.find("timeout(") < 0:
+        problems.append("a shard's bound does not cover its checkout")
+    stash = _method(code, "stashLane")
+    for want in ("junit-*.xml", ".coverage.*", "allure-results-*"):
+        if want not in stash:
+            problems.append(f"stashLane leaves {want} behind")
+    if "shardResults[shard.id] = 'passed'" not in body:
+        problems.append("a shard does not record that it passed")
+    return problems
+
+
+def check_per_shard_coverage_files(jenkinsfile: Path, tier_script: Path) -> list[str]:
+    """Each shard's coverage data file is named by its own id, and the controller combines them."""
+    arm = _tier_arm(tier_script.read_text(), "shard")
+    problems = []
+    if 'export COVERAGE_FILE="$PWD/.coverage.$id"' not in arm:
+        problems.append("the shard arm does not give its coverage file a name unique to the shard")
+    if "--cov=ralphd" not in arm:
+        problems.append("the shard arm does not collect coverage")
+    code = _code(jenkinsfile.read_text())
+    if "ci/jenkins-coverage.sh" not in code:
+        problems.append("the controller does not combine the shards' coverage files")
+    combine = (REPO / "ci" / "jenkins-coverage.sh").read_text()
+    if "coverage combine" not in combine:
+        problems.append("ci/jenkins-coverage.sh does not combine")
+    return problems
+
+
+def check_f6_flags(tier_script: Path) -> list[str]:
+    """F.6: the shard's pytest passes --max-worker-restart and a per-lane --timeout."""
+    arm = _tier_arm(tier_script.read_text(), "shard")
+    problems = []
+    runs = [l for l in arm.splitlines() if "-m pytest" in l]
+    if not runs:
+        problems.append("the shard arm runs no pytest")
+    for line in runs:
+        if not re.search(r"--max-worker-restart[=\s]+\d+", line):
+            problems.append("the shard's pytest lacks --max-worker-restart")
+        if not re.search(r"--timeout[=\s]+\d+", line):
+            problems.append("the shard's pytest lacks a per-lane --timeout")
+    return problems
+
+
+# Every way a stage could build an image (outside ImageSet) or reach an index.
+IMAGE_BUILD = re.compile(r"docker\s+(buildx\s+|image\s+|builder\s+)?build\b|docker-compose\s+build|"
+                         r"docker\s+compose\s+build|ralphctl\s+image\s+build|jenkins-image\.sh")
+NETWORK_INSTALL = re.compile(r"pip\d?\s+(install|download|wheel)|-m\s+pip\b|npm\s+(install|i|ci)\b|"
+                             r"apt(-get)?\s+install|uv\s+(pip|sync)|poetry\s+install")
+TIER_ARMS = ("lint", "shard", "browser-gate", "e2e-full", "browser-full")
+
+
+def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script: Path,
+                                                 lane_script: Path, images_script: Path) -> list[str]:
+    """Prepare builds every image through ImageSet (ci/jenkins-images.sh, python -m
+    ralphd.testing.l2 images) and never with a docker build of its own, once per build on one
+    node (a single prepareImages() call, run by onImageAgent on Prepare's agent or on one node of
+    the image label, never both), the lanes that run those images queue on the image label unless
+    a registry is set, a shard stage or a lane builds none (no build command in the shard and lane
+    closures, the tier arms or the lane script) and refuses an ImageSet build in the tests' own
+    session (RALPHD_L2_NO_BUILD)."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    prepare = _stage_body(code, "Prepare")
+    if "prepareImages()" not in prepare:
+        problems.append("Prepare does not build the images (prepareImages)")
+    calls = len(re.findall(r"(?<!def )\bprepareImages\(\)", code))
+    if calls != 1:
+        problems.append(f"prepareImages() is called {calls} times: the images are built more than once per build")
+    if not re.search(r"\bonImageAgent\s*\{\s*prepareImages\(\)\s*\}", prepare):
+        problems.append("Prepare does not run its one image step through onImageAgent (one node per build)")
+    once = _method(code, "onImageAgent")
+    if (once.count("body()") != 2 or "node(imageAgentLabel())" not in once
+            or not 0 <= once.find("return") < once.find("node(imageAgentLabel())")
+            or once.find("body()") > once.find("return")):
+        problems.append("onImageAgent does not run the image step on exactly one node "
+                        "(Prepare's agent, else one node of the image label)")
+    if "lane.image != 'py' && !imageRegistry()" not in _method(code, "laneLabel") or \
+            "return imageAgentLabel()" not in _method(code, "laneLabel"):
+        problems.append("a lane that runs a Prepare-built image does not queue on the image label without a registry")
+    if "node(laneLabel(lane))" not in _method(code, "laneBranch"):
+        problems.append("a lane's node() does not take laneLabel(lane)")
+    if "return dockerAgentLabel()" not in _method(code, "imageAgentLabel"):
+        problems.append("the images are not built on the docker agent label, where the docker shards run them")
+    if "ci/jenkins-images.sh" not in _method(code, "prepareImages"):
+        problems.append("prepareImages does not run ci/jenkins-images.sh")
+    if "ralphd.testing.l2 images" not in images_script.read_text():
+        problems.append("ci/jenkins-images.sh does not build through ImageSet")
+    for where, text in (("the Prepare stage", prepare), ("prepareImages", _method(code, "prepareImages")),
+                        ("ci/jenkins-images.sh", "\n".join(
+                            l for l in images_script.read_text().splitlines() if not l.startswith("#")))):
+        m = IMAGE_BUILD.search(text)
+        if m:
+            problems.append(f"{where} builds an image outside ImageSet: {m.group(0)!r}")
+    for method in ("shardBranch", "shardCommand", "laneBranch", "laneCommand", "imageExpr"):
+        m = IMAGE_BUILD.search(_method(code, method))
+        if m:
+            problems.append(f"{method} builds an image: {m.group(0)!r}")
+    script = tier_script.read_text()
+    for arm in TIER_ARMS:
+        m = IMAGE_BUILD.search(_tier_arm(script, arm))
+        if m:
+            problems.append(f"the {arm} tier arm builds an image: {m.group(0)!r}")
+    lane = "\n".join(l for l in lane_script.read_text().splitlines() if not l.startswith("#"))
+    m = IMAGE_BUILD.search(lane)
+    if m:
+        problems.append(f"ci/jenkins-lane.sh builds an image: {m.group(0)!r}")
+    if "RALPHD_L2_NO_BUILD=1" not in lane:
+        problems.append("ci/jenkins-lane.sh does not forbid an image build inside the lane")
+    imageexpr = _method(code, "imageExpr")
+    for want in ("$BROWSER_IMAGE", "$DOCKER_TIER_IMAGE"):
+        if want not in imageexpr:
+            problems.append(f"imageExpr does not take the lane image from {want}")
+    return problems
+
+
+def check_installs_come_from_the_offline_wheelhouse(jenkinsfile: Path, tier_script: Path,
+                                                    lane_script: Path, venv_script: Path,
+                                                    wheelhouse_py: Path) -> list[str]:
+    """Prepare builds the wheelhouse once, a shard stage and a lane reach it at the cached path or
+    through the stash and make their venv from it with no network: the tier arms call
+    ci/jenkins-venv.sh and run no pip, the venv script installs from the wheelhouse alone, and
+    every pip install of the wheelhouse module is `--no-index`."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    if "ci/jenkins-wheelhouse.sh build" not in _stage_body(code, "Prepare"):
+        problems.append("Prepare does not build the wheelhouse")
+    for method in ("shardBranch", "laneBranch"):
+        body = _method(code, method)
+        want = "withEnv(['WHEELHOUSE=' + wheelhousePath()])"
+        if want not in body:
+            problems.append(f"{method} gives its stage no wheelhouse")
+        elif body.find(want) > body.find("sh shardCommand(shard)" if method == "shardBranch"
+                                         else "sh laneCommand(lane)"):
+            problems.append(f"{method} runs before it has a wheelhouse")
+    path = _method(code, "wheelhousePath")
+    if "unstash 'wheelhouse'" not in path or "ci/jenkins-wheelhouse.sh locate" not in path:
+        problems.append("wheelhousePath does not take the cached path or the stash")
+    script = tier_script.read_text()
+    for arm in TIER_ARMS:
+        body = _tier_arm(script, arm)
+        if "ci/jenkins-venv.sh" not in body:
+            problems.append(f"the {arm} tier arm does not make its venv from the wheelhouse")
+        m = NETWORK_INSTALL.search(body)
+        if m:
+            problems.append(f"the {arm} tier arm installs outside the wheelhouse: {m.group(0)!r}")
+        if re.search(r"-m\s+venv", body):
+            problems.append(f"the {arm} tier arm makes a venv of its own")
+    venv = "\n".join(l for l in venv_script.read_text().splitlines() if not l.startswith("#"))
+    if 'ci/wheelhouse.py install --wheelhouse "$WHEELHOUSE"' not in venv:
+        problems.append("ci/jenkins-venv.sh does not install from $WHEELHOUSE")
+    if NETWORK_INSTALL.search(venv):
+        problems.append("ci/jenkins-venv.sh runs pip itself")
+    lane = lane_script.read_text()
+    if '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE' not in lane:
+        problems.append("ci/jenkins-lane.sh does not mount the wheelhouse read-only into the lane")
+    py = wheelhouse_py.read_text()
+    install = py[py.index("def install("):py.index("def main(")]
+    pips = [l for l in install.splitlines() if '"pip", "install"' in l]
+    if not pips:
+        problems.append("ci/wheelhouse.py install runs no pip install")
+    if 'offline = ["--no-index", "--find-links"' not in install:
+        problems.append("ci/wheelhouse.py install does not disable the index")
+    for line in pips:
+        if "*offline" not in line:
+            problems.append(f"a pip install of ci/wheelhouse.py is not offline: {line.strip()!r}")
+    if re.search(r"--(extra-)?index-url|PIP_INDEX_URL", install):
+        problems.append("ci/wheelhouse.py install names an index")
+    return problems
+
+
+def selections(jenkinsfile: Path, tier_script: Path, plan: Mapping) -> dict[str, str]:
+    """name -> `-m` expression of everything the Jenkinsfile runs: the plan's selections (its
+    shard stages), the fixed gate lanes and the full matrix's lanes, the last two read from the
+    tier script's arm of the lane's id."""
+    code = _code(jenkinsfile.read_text())
+    out = {f"plan:{name}": sel["marker"] for name, sel in plan["selections"].items()}
+    if "branches[planShards[i].id] = shardBranch(planShards[i])" not in _stage_body(code, "Gate"):
+        out = {}                                  # the plan's shards are not run at all
+    lists = re.findall(r"def (?:GATE_LANES|FULL_LANES) = \[(.*?)\n\]", code, re.S)
+    script = tier_script.read_text()
+    for lane_id in re.findall(r"id: '([a-z0-9-]+)'", "\n".join(lists)):
+        m = re.search(r"-m pytest\b[^\n]*? -m (?:\"([^\"$]+)\"|(\w+)\s)", _tier_arm(script, lane_id))
+        if m:
+            out[f"lane:{lane_id}"] = m.group(1) or m.group(2)
+    return out
+
+
+def uncovered_nodes(chosen: Mapping[str, str], membership: Mapping[str, list[str]]) -> list[str]:
+    """The collected nodes no selection picks. `membership` is node id -> its marker names."""
+    exprs = [Expression.compile(e) for e in chosen.values()]
+    return sorted(node for node, marks in membership.items()
+                  if not any(e.evaluate(lambda name, **_: name in marks) for e in exprs))
+
+
+def check_union_is_every_collected_node(jenkinsfile: Path, tier_script: Path, plan: Mapping,
+                                        membership: Mapping[str, list[str]]) -> list[str]:
+    chosen = selections(jenkinsfile, tier_script, plan)
+    problems = [f"collected node {n} is selected by no lane" for n in uncovered_nodes(chosen, membership)]
+    if not any(k.startswith("plan:") for k in chosen):
+        problems.append("the plan's shards are not part of the gate")
+    for lane in ("browser-gate", "e2e-full", "browser-full"):
+        if f"lane:{lane}" not in chosen:
+            problems.append(f"lane {lane} selects nothing")
+    return problems
+
+
+# --- the real files ------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def plan():
+    return json.loads(PLAN.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def membership():
+    return tier_layers.collect_membership(REPO)
+
+
+def test_the_shard_stages_are_generated_from_the_plan():
+    assert check_shards_are_generated_from_the_plan(JENKINSFILE) == []
+
+
+def test_every_shard_stage_and_gate_lane_is_bounded_to_thirty_minutes_or_less():
+    assert check_stage_bounds(JENKINSFILE) == []
+
+
+def test_agent_labels_come_from_parameters_that_default_to_the_dedicated_label():
+    assert check_labels_come_from_parameters(JENKINSFILE) == []
+
+
+def test_only_the_l2_stages_take_a_per_resource_lock():
+    assert check_locks(JENKINSFILE) == []
+
+
+def test_a_lost_agent_retries_one_stage_and_nothing_else_is_retried():
+    assert check_retry_on_a_lost_agent(JENKINSFILE) == []
+
+
+def test_a_shard_closure_checks_out_cleans_runs_and_stashes_in_finally():
+    assert check_shard_closure(JENKINSFILE) == []
+
+
+def test_each_shard_names_its_own_coverage_file_and_the_controller_combines_them():
+    assert check_per_shard_coverage_files(JENKINSFILE, TIER_SCRIPT) == []
+
+
+def test_the_shard_pytest_carries_the_f6_flags():
+    assert check_f6_flags(TIER_SCRIPT) == []
+
+
+def test_the_gate_and_the_full_matrix_select_every_collected_node(plan, membership):
+    assert check_union_is_every_collected_node(JENKINSFILE, TIER_SCRIPT, plan, membership) == []
+
+
+def test_the_six_install_variants_run_in_the_full_matrix(membership):
+    """The two gate variants and the four others are `e2e` and not `browser`: E2E full runs them."""
+    nodes = [n for n in membership if "install_variants" in n.split("::")[0]]
+    assert {n.split("::")[0] for n in nodes} == {
+        "tests/e2e/test_l2_install_variants_docker.py",
+        "tests/e2e/test_l2_install_variants_matrix_docker.py"}
+    assert all("e2e" in membership[n] and "browser" not in membership[n] for n in nodes)
+
+
+def test_the_full_matrix_runs_only_when_extended_or_nightly():
+    code = _code(JENKINSFILE.read_text())
+    gate = _stage_body(code, "Gate")
+    assert "if (env.CI_NIGHTLY == 'true') {" in gate
+    assert gate.index("if (env.CI_NIGHTLY == 'true') {") < gate.index("FULL_LANES[i].name")
+    assert "params.EXTENDED ||" in code
+
+
+def test_the_gate_pytest_selections_are_the_plans_markers_and_the_browser_gate(plan):
+    chosen = selections(JENKINSFILE, TIER_SCRIPT, plan)
+    assert chosen == {
+        "plan:unit": "unit", "plan:component": "component", "plan:e2e-gate": "e2e and gate",
+        "lane:browser-gate": "e2e and browser and gate",
+        "lane:e2e-full": "e2e and not browser", "lane:browser-full": "browser"}
+
+
+# --- planted bad files ---------------------------------------------------------------------
+
+def _plant(tmp_path: Path, source: Path, old: str, new: str, *, name: str = "planted") -> Path:
+    text = source.read_text()
+    assert old in text, f"{name}: anchor {old!r} not found in {source.name}"
+    out = tmp_path / f"{name}-{source.name}"
+    out.write_text(text.replace(old, new, 1))
+    return out
+
+
+HAND_WRITTEN_STAGE = ("          branches['component-99'] = { stage('component-99') { "
+                      "node('x') { sh 'true' } } }\n          parallel branches\n")
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("hand-written-shard-stage", "          parallel branches\n", HAND_WRITTEN_STAGE),
+    ("shard-stage-in-a-hand-written-loop",
+     "branches[planShards[i].id] = shardBranch(planShards[i])",
+     "branches['unit-01'] = shardBranch(planShards[i])"),
+    ("shards-not-from-the-plan", "script: 'ci/jenkins-plan.sh", "script: 'ci/jenkins-nothing.sh"),
+])
+def test_a_shard_stage_not_generated_from_the_plan_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_shards_are_generated_from_the_plan(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("shard-without-its-bound", "timeout(time: SHARD_MINUTES, unit: 'MINUTES')", "timeout(time: 1000, unit: 'HOURS')"),
+    ("shard-over-thirty-minutes", "def SHARD_MINUTES = 30", "def SHARD_MINUTES = 31"),
+    ("lint-over-thirty-minutes", "[name: 'Lint', id: 'lint', minutes: 15", "[name: 'Lint', id: 'lint', minutes: 45"),
+    ("lane-without-its-bound", "timeout(time: lane.minutes, unit: 'MINUTES')", "echo 'no bound'"),
+])
+def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_stage_bounds(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("literal-shard-label", "node(shardLabel(shard))", "node('ralphd-dedicated')"),
+    ("literal-lane-label", "node(laneLabel(lane))", 'node("ralphd-dedicated")'),
+    ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
+    ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
+    ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
+    ("dedicated-label-not-the-default", "string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated'", "string(name: 'AGENT_LABEL', defaultValue: ''"),
+])
+def test_a_literal_agent_label_in_a_node_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_labels_come_from_parameters(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("global-lock-in-options", "    timeout(time: 420, unit: 'MINUTES')",
+     "    lock('ralphd-ci')\n    timeout(time: 420, unit: 'MINUTES')"),
+    ("lock-for-every-shard", "              if (shard.docker) {\n                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()\n                }\n              } else {\n                run()\n              }",
+     "              lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                run()\n              }"),
+    ("lock-not-per-resource", "lock(resource: 'ralphd-l2-' + env.NODE_NAME)", "lock(resource: 'ralphd-ci')"),
+])
+def test_the_global_lock_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_locks(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("no-retry", RETRY, "echo 'no retry'"),
+    ("retry-without-the-agent-condition", RETRY, "retry(count: 2)"),
+    ("retry-without-conditions-list", RETRY, "retry(count: 2, conditions: [nonresumable()])"),
+])
+def test_a_missing_retry_agent_condition_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_retry_on_a_lost_agent(planted), name
+
+
+def test_a_retry_around_the_whole_gate_fails(tmp_path):
+    planted = _plant(tmp_path, JENKINSFILE, "          parallel branches\n",
+                     f"          {RETRY} {{\n            parallel branches\n          }}\n")
+    assert check_retry_on_a_lost_agent(planted)
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("no-max-worker-restart", " --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=\"allure-results-$id\"",
+     " --timeout=120 --durations=15 --alluredir=\"allure-results-$id\""),
+    ("no-per-lane-timeout", " --timeout=120 --durations=15 --alluredir=\"allure-results-$id\"",
+     " --durations=15 --alluredir=\"allure-results-$id\""),
+])
+def test_missing_f6_flags_fail(tmp_path, name, old, new):
+    planted = _plant(tmp_path, TIER_SCRIPT, old, new, name=name)
+    assert check_f6_flags(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("no-checkout", "                    checkout scm\n", ""),
+    ("no-clean", "                    sh 'git clean -ffdxq'\n", ""),
+    ("no-handback", "                    sh 'ci/jenkins-reap.sh'\n                    sh 'git clean", "                    sh 'git clean"),
+    ("clean-after-the-run", "                    sh 'git clean -ffdxq'\n                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n",
+     "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n                    sh 'git clean -ffdxq'\n"),
+    ("stash-not-in-finally", "                } finally {\n                  stashLane(shard.id)\n                }",
+     "                } finally {\n                  echo 'done'\n                }\n                stashLane(shard.id)"),
+    ("bound-after-checkout", "                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {\n                    checkout scm\n",
+     "                  checkout scm\n                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {\n"),
+    ("stash-drops-coverage", ".coverage.*,", ""),
+    ("pass-not-recorded", "                  shardResults[shard.id] = 'passed'\n", ""),
+])
+def test_a_shard_closure_without_checkout_and_clean_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_shard_closure(planted), name
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("shared-coverage-file", TIER_SCRIPT, 'COVERAGE_FILE="$PWD/.coverage.$id"', 'COVERAGE_FILE="$PWD/.coverage"'),
+    ("no-coverage-collected", TIER_SCRIPT, " --cov=ralphd", ""),
+    ("controller-skips-coverage", JENKINSFILE, "ci/jenkins-coverage.sh", "ci/jenkins-nothing.sh"),
+])
+def test_a_shared_coverage_file_name_fails(tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, source, old, new, name=name)
+    if source is TIER_SCRIPT:
+        assert check_per_shard_coverage_files(JENKINSFILE, planted), name
+    else:
+        assert check_per_shard_coverage_files(planted, TIER_SCRIPT), name
+
+
+def test_the_images_are_built_once_in_prepare_through_imageset():
+    assert check_images_are_built_once_through_imageset(
+        JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, REPO / "ci" / "jenkins-images.sh") == []
+
+
+def test_the_venvs_are_made_offline_from_the_wheelhouse():
+    assert check_installs_come_from_the_offline_wheelhouse(
+        JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, VENV_SCRIPT, WHEELHOUSE_PY) == []
+
+
+IMAGES_SCRIPT = REPO / "ci" / "jenkins-images.sh"
+
+
+def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path):
+    planted = _plant(tmp_path, JENKINSFILE, "          onImageAgent {\n            prepareImages()",
+                     "          sh 'docker build -t planted ci/browser'\n          onImageAgent {\n"
+                     "            prepareImages()", name="prepare-builds")
+    problems = check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT)
+    assert any("Prepare stage builds an image outside ImageSet" in p for p in problems), problems
+    planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker run --rm --user', 'docker build -t planted ci/browser\n'
+                     'docker run --rm --user', name="images-script-builds")
+    problems = check_images_are_built_once_through_imageset(JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, planted)
+    assert any("outside ImageSet" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("name,old,new", [
+    # The rejected shape: Prepare's own agent and then a node of the docker label, each building.
+    ("prepare-builds-on-two-nodes", "          onImageAgent {\n            prepareImages()\n          }\n",
+     "          prepareImages()\n          if (dockerAgentLabel() != agentLabel()) {\n"
+     "            node(dockerAgentLabel()) {\n              checkout scm\n              prepareImages()\n"
+     "            }\n          }\n"),
+    ("image-step-on-both-nodes", "    body()\n    return\n  }", "    body()\n  }"),
+    ("image-step-outside-onimageagent", "          onImageAgent {\n            prepareImages()\n          }\n",
+     "          prepareImages()\n"),
+    ("browser-lane-off-the-image-agent", "  if (lane.image != 'py' && !imageRegistry()) {\n    return imageAgentLabel()\n  }\n", ""),
+    ("lane-label-bypassed", "node(laneLabel(lane))", "node(agentLabel())"),
+])
+def test_a_planted_prepare_that_builds_an_image_on_two_nodes_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT), name
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("shard-arm-builds", TIER_SCRIPT, '    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
+     '    docker build -t planted ci/browser\n    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH'),
+    ("shard-command-builds", JENKINSFILE, "  def image = imageExpr('py')\n",
+     "  def image = imageExpr('py')\n  sh 'ci/jenkins-image.sh docker-tier'\n"),
+    ("lane-script-builds", LANE_SCRIPT, 'docker run --rm --init', 'docker build -t planted .\ndocker run --rm --init'),
+    ("lane-allows-a-build-in-the-session", LANE_SCRIPT, "-e RALPHD_L2_NO_BUILD=1 ", ""),
+])
+def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, source, old, new, name=name)
+    files = {"jenkinsfile": JENKINSFILE, "tier": TIER_SCRIPT, "lane": LANE_SCRIPT}
+    for key, original in (("jenkinsfile", JENKINSFILE), ("tier", TIER_SCRIPT), ("lane", LANE_SCRIPT)):
+        if original == source:
+            files[key] = planted
+    assert check_images_are_built_once_through_imageset(
+        files["jenkinsfile"], files["tier"], files["lane"], IMAGES_SCRIPT), name
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("shard-installs-from-an-index", TIER_SCRIPT,
+     '    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
+     '    python3 -m venv .venv\n    .venv/bin/python -m pip install -e ".[dev]"\n    export PATH'),
+    ("lint-lane-installs-from-an-index", TIER_SCRIPT,
+     '    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project\n',
+     '    .venv/bin/python -m pip install "ruff>=0.4"\n'),
+    ("browser-lane-installs-from-an-index", TIER_SCRIPT,
+     '    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh\n    # Chrome',
+     '    pip install -e ".[dev]"\n    # Chrome'),
+    ("venv-script-drops-the-wheelhouse", VENV_SCRIPT, '--wheelhouse "$WHEELHOUSE"', '--wheelhouse /nowhere'),
+    ("wheelhouse-install-reaches-the-index", WHEELHOUSE_PY, 'offline = ["--no-index", "--find-links", str(wheelhouse), "--quiet"]',
+     'offline = ["--find-links", str(wheelhouse), "--quiet"]'),
+    ("project-install-reaches-the-index", WHEELHOUSE_PY, '_run([py, "-m", "pip", "install", *offline, "--no-deps"',
+     '_run([py, "-m", "pip", "install", "--no-deps"'),
+    ("shard-without-a-wheelhouse", JENKINSFILE, "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)",
+     "withEnv(['WHEELHOUSE=']) {\n                      sh shardCommand(shard)"),
+    ("lane-does-not-mount-it", LANE_SCRIPT, '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE', '-e WHEELHOUSE'),
+    ("prepare-does-not-build-it", JENKINSFILE, "          sh 'ci/jenkins-wheelhouse.sh build'\n", ""),
+])
+def test_a_planted_shard_stage_or_lane_that_installs_without_the_offline_wheelhouse_fails(
+        tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, source, old, new, name=name)
+    paths = {"jenkinsfile": JENKINSFILE, "tier": TIER_SCRIPT, "lane": LANE_SCRIPT,
+             "venv": VENV_SCRIPT, "py": WHEELHOUSE_PY}
+    for key, original in list(paths.items()):
+        if original == source:
+            paths[key] = planted
+    assert check_installs_come_from_the_offline_wheelhouse(
+        paths["jenkinsfile"], paths["tier"], paths["lane"], paths["venv"], paths["py"]), name
+
+
+# The nine planted nodes: collected nodes whose markers no gate or full-matrix selection picks.
+NINE_PLANTED = {
+    "tests/planted/test_a.py::markerless": [],
+    "tests/planted/test_b.py::fast_only": ["fast"],
+    "tests/planted/test_c.py::smoke_only": ["smoke"],
+    "tests/planted/test_d.py::gate_only": ["gate"],
+    "tests/planted/test_e.py::docker_only": ["docker"],
+    "tests/planted/test_f.py::fast_and_smoke": ["fast", "smoke"],
+    "tests/planted/test_g.py::fast_and_docker": ["fast", "docker"],
+    "tests/planted/test_h.py::smoke_and_gate": ["smoke", "gate"],
+    "tests/planted/test_i.py::gate_and_docker": ["gate", "docker"],
+}
+
+
+def test_nine_planted_nodes_outside_every_selection_fail_the_union(plan, membership):
+    assert len(NINE_PLANTED) == 9
+    problems = check_union_is_every_collected_node(JENKINSFILE, TIER_SCRIPT, plan,
+                                                   {**membership, **NINE_PLANTED})
+    for node in NINE_PLANTED:
+        assert f"collected node {node} is selected by no lane" in problems, node
+    assert len(problems) == 9
+
+
+def test_a_selection_narrowed_so_a_real_layer_is_left_out_fails_the_union(tmp_path, plan, membership):
+    planted = _plant(tmp_path, TIER_SCRIPT, '-m "e2e and not browser"', '-m "e2e and gate"', name="narrowed")
+    problems = check_union_is_every_collected_node(JENKINSFILE, planted, plan, membership)
+    assert problems and all("selected by no lane" in p for p in problems)
+    planted = _plant(tmp_path, TIER_SCRIPT, '-m browser ', '-m "browser and gate" ', name="browser")
+    assert check_union_is_every_collected_node(JENKINSFILE, planted, plan, membership)
+
+
+def test_a_gate_that_stops_running_the_plans_shards_fails_the_union(tmp_path, plan, membership):
+    planted = _plant(tmp_path, JENKINSFILE, "branches[planShards[i].id] = shardBranch(planShards[i])",
+                     "echo 'no shards'", name="no-shards")
+    assert check_union_is_every_collected_node(planted, TIER_SCRIPT, plan, membership)

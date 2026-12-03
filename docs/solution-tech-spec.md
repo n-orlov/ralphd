@@ -1871,8 +1871,8 @@ The two gaps this section recorded at `0.20.2` are closed in the current source:
 
 | Gap at 0.20.2 | Current enforcement | Evidence |
 |---|---|---|
-| Agent-readable control credential (`.control-token` in the agent-mounted run directory) | `ralphctl start` writes both tokens to the host-only control directory; `resume` migrates and deletes any legacy copy in the run dir. A container-internal copy lives in root-owned `0700` `/var/lib/ralphd/control`. A run directory that predates control-token provisioning has none and resumes with the mutating gate open. | [`control_creds_dir`, `_migrate_legacy_control_creds`](../src/ralphd/cli/main.py); [`provision_control_credentials`](../src/ralphd/engine/privsep.py); `tests/test_control_plane_auth_docker.py` |
-| Replaceable authoritative `tasks.json` | The authoritative copy lives in `/var/lib/ralphd/record/`, a host bind mount the engine chowns root `0700` under root-owned ancestors. The run-dir copy is a view only. With no mount (an older `ralphctl`, or an unprivileged engine), the record falls back to the run dir. | [`task_record_dir`, `protected_tasks_dir`](../src/ralphd/engine/privsep.py); `tests/test_engine_uid_docker.py` (replacing the protected copy is refused, while replacing the view still succeeds) |
+| Agent-readable control credential (`.control-token` in the agent-mounted run directory) | `ralphctl start` writes both tokens to the host-only control directory; `resume` migrates and deletes any legacy copy in the run dir. A container-internal copy lives in root-owned `0700` `/var/lib/ralphd/control`. A run directory that predates control-token provisioning has none and resumes with the mutating gate open. | [`control_creds_dir`, `_migrate_legacy_control_creds`](../src/ralphd/cli/main.py); [`provision_control_credentials`](../src/ralphd/engine/privsep.py); `tests/e2e/test_control_plane_auth_docker.py` |
+| Replaceable authoritative `tasks.json` | The authoritative copy lives in `/var/lib/ralphd/record/`, a host bind mount the engine chowns root `0700` under root-owned ancestors. The run-dir copy is a view only. With no mount (an older `ralphctl`, or an unprivileged engine), the record falls back to the run dir. | [`task_record_dir`, `protected_tasks_dir`](../src/ralphd/engine/privsep.py); `tests/e2e/test_engine_uid_docker.py` (replacing the protected copy is refused, while replacing the view still succeeds) |
 
 The petition MAC key store (`/var/lib/ralphd/run-secrets`) and the git-sink hook
 directory (`/var/lib/ralphd/commit-scan-hooks`) received the same
@@ -1921,11 +1921,11 @@ The repository tests are tiered by pytest marker. Membership is derived in
 | Tier | Selection | Who runs it |
 |---|---|---|
 | `smoke` | `fast` items whose module spawns no real engine or `ralphctl` process: in-process engine, CLI, hub and docs/SPEC checks | The per-task verify pass of a run on this repository, and `scripts/final_sha_guards.sh` |
-| `fast` | Everything outside the nightly lanes, including the stub-pi flow modules in `tests/flows/`, the stub Claude Code CLI (`tests/stub-claude/claude`, v0.30) and process-boundary CLI tests | The Jenkinsfile's Fast lane on every pushed branch (`-m fast -n 4`, `docs/ci.md`) |
+| `fast` | Everything outside the nightly lanes, including the stub-pi flow modules (`test_flow_*.py`), the stub Claude Code CLI (`tests/stub-claude/claude`, v0.30) and process-boundary CLI tests | The Jenkinsfile's Fast lane on every pushed branch (`-m fast -n 4`, `docs/ci.md`) |
 | `docker`, `browser` | Real sibling-container tests (including the agent-UID boundary probes) and Chromium-driven hub tests | The Jenkinsfile's Docker and Browser lanes on every pushed branch, in parallel with Fast |
 | dev-layout and `nightly` nodes | A six-cell container matrix (`ubuntu:24.04`, `python:3.11-slim`, `python:3.14-slim` × `PYTHONUSERBASE` exported/unset) running `fast` plus every node the other lanes leave out | The Jenkinsfile's nightly lane: `main` at 02:23, or any build with `EXTENDED` |
 
-`tests/test_tier_budgets.py` checks the recorded wall-clock budgets in
+`tests/component/docs/test_tier_budgets.py` checks the recorded wall-clock budgets in
 [testing.md](testing.md). It also checks collected counts against ratcheting
 `TIER_CEILINGS`, which in the current tree are 7,468 tests in 499 modules for
 `fast` and 5,743 tests in 375 modules for `smoke`. Loop-driving tests must be
@@ -1935,13 +1935,13 @@ and CI policy.
 
 The `0.20.2` edition of this section cited a focused 279-test run and two container
 reproductions. Both boundaries now have agent-identity tests:
-`tests/test_control_plane_auth_docker.py` covers credential reads before and after
-`resume`, and `tests/test_engine_uid_docker.py` covers replacement of the protected
-task record. Commit-scan hook placement has `tests/test_commit_scan_engine_boundary.py`
-and `tests/test_commit_scan_hooks_docker.py`. For this revision, a focused
+`tests/e2e/test_control_plane_auth_docker.py` covers credential reads before and after
+`resume`, and `tests/e2e/test_engine_uid_docker.py` covers replacement of the protected
+task record. Commit-scan hook placement has `tests/component/engine/test_commit_scan_engine_boundary.py`
+and `tests/e2e/test_commit_scan_hooks_docker.py`. For this revision, a focused
 non-docker run passed 260 tests with 5 skipped. It covered the UID-boundary,
 control-plane auth, commit-scan boundary, run-secrets, task-record-dir, payer
-billing and tier-budget modules plus `tests/flows/`. Every skip needed an `agent`
+billing and tier-budget modules plus the `test_flow_*.py` flow modules. Every skip needed an `agent`
 account, a root-owned `/var/lib/ralphd`, or the host docker socket. This is focused
 evidence, not a full-suite or deployment certification, and the docker and browser
 tiers were not run for this revision. The open gaps in section 14 have no test,
@@ -1952,7 +1952,7 @@ For changes to the harness:
 - Extend role schemas, declared transitions, and the consuming handler together;
   update generated transition documentation when the table changes.
 - Apply task changes through the shared status applier and the single
-  `RunDir.write_tasks` writer (AST-audited by `tests/test_task_state_writer.py`),
+  `RunDir.write_tasks` writer (AST-audited by `tests/unit/test_task_state_writer.py`),
   and preserve provenance, criteria fingerprints and dependency semantics.
 - Keep infrastructure faults, work failures, interruptions, holds (`exhausted`,
   recorded pauses) and contract failures distinct in both accounting and recovery.

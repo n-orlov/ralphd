@@ -10,6 +10,8 @@ build/
 
 # scratch dirs left by docker e2e test fixtures if teardown is interrupted
 .docker-e2e-tmp-*
+.docker-e2e-stage-*
+.docker-e2e-uidcfg-*
 
 # run evidence a ralphd job writes into its workspace (logs, reports,
 # petitions, screenshots). It belongs to the run, not the repository: the

@@ -1,0 +1,314 @@
+"""Content-hashed images: ``<prefix>/l2/<role>:<hash>``.
+
+The hash covers the assembled build context (files and executable bits: the role's Dockerfile,
+the ralphd wheel, the controller and worker sources, anything else the role copies in) and the
+base image's digest. The same inputs give the same tag on any host, and one changed byte gives a
+new one. The hash is platform-free on purpose, so one tag can serve every architecture.
+
+``ensure`` makes a role's image present on one endpoint:
+
+1. the endpoint's daemon already has the tag: done (``local``);
+2. a registry is configured and its manifest list for the tag has the endpoint's platform: pull
+   it (``pulled``). A tag that exists for other platforms only is not enough, and an
+   amd64-only tag would make an arm64 pull fail;
+3. otherwise build it: for the union of the platforms the registry already serves and the
+   endpoint's, and push, when a registry is configured, or on the endpoint's own daemon when
+   none is (``built``).
+
+Images carry no attempt label: they are shared by attempts, and teardown never touches them.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from .docker import Docker, DockerFactory
+from .placement import Placement
+from .records import Records
+
+PKG = Path(__file__).resolve().parent
+IMAGES = PKG / "images"
+CONTROL = PKG / "control"
+WHEEL_ENV = "RALPHD_L2_WHEEL"
+# A stage that must not build (a CI shard or lane: the Prepare stage builds every image once)
+# sets this: `ensure_role` then refuses to build and says which tag is missing.
+NO_BUILD_ENV = "RALPHD_L2_NO_BUILD"
+# The CI lanes' own images, built from a directory of the checkout (its Dockerfile pins its
+# base by digest): role -> directory. They are planned and ensured like any other role.
+LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
+
+PY_BASE = "python:3.12-slim"
+ROLES: dict[str, dict] = {
+    "controller": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control"]},
+    "worker": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control", "wheels"]},
+    "cli": {"base": PY_BASE, "copy": ["wheels", "l2client.py", "faultproxy.py"]},
+    "git": {"base": "alpine:3.21", "copy": []},
+    # install variants of the worker (PRD E.1), each built from the tree's wheel. Not part of the
+    # stack's roles: Stack.variant_worker ensures one when a test asks for it.
+}
+# variant -> the base image its worker is built on. Together they cover Python 3.11 (the floor,
+# ``pipuser``) up to 3.14 (the newest supported, ``uvtool``).
+VARIANT_BASES = {"pipx": PY_BASE, "pipuser": "python:3.11-slim", "uvtool": "python:3.14-slim",
+                 "venv": "python:3.13-slim", "jobimage": "python:3.12-slim-bookworm",
+                 "selfdev": "debian:trixie-slim"}
+VARIANTS = tuple(VARIANT_BASES)
+for _v, _base in VARIANT_BASES.items():
+    ROLES[f"worker-{_v}"] = {"base": _base,
+                             "copy": ["requirements-proto.txt", "l2control", "wheels"]}
+# the roles of the stack itself: planned and ensured with it. A variant is planned when asked for.
+STACK_ROLES = tuple(r for r in ROLES if not r.startswith("worker-"))
+# the image each placement role runs
+ROLE_IMAGE = {"controller": "controller", "cli": "cli", "git": "git",
+              "worker-1": "worker", "worker-2": "worker",
+              **{f"worker-{v}": f"worker-{v}" for v in VARIANTS}}
+ARCH = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64", "amd64": "amd64"}
+
+
+def tree_hash(ctx: str | Path, base: str) -> str:
+    h = hashlib.sha256()
+    h.update(f"base={base}\n".encode())
+    for root, dirs, files in os.walk(ctx):
+        dirs.sort()
+        for name in sorted(files):
+            p = os.path.join(root, name)
+            h.update(f"{os.path.relpath(p, ctx)}\0{os.stat(p).st_mode & 0o111}\0".encode())
+            h.update(_content_digest(p))
+    return h.hexdigest()[:20]
+
+
+def _content_digest(path: str) -> bytes:
+    """A file's digest. A wheel is digested by its members' names and bytes: a rebuild of the
+    same tree writes different zip timestamps, and that must not move the tag."""
+    if path.endswith(".whl") and zipfile.is_zipfile(path):
+        h = hashlib.sha256()
+        with zipfile.ZipFile(path) as z:
+            for name in sorted(z.namelist()):
+                h.update(name.encode() + b"\0" + hashlib.sha256(z.read(name)).digest())
+        return h.digest()
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).digest()
+
+
+def assemble(role: str, out_dir: str | Path, *, wheel: str | Path | None) -> Path:
+    """The build context for ``role`` in ``out_dir/role`` (recreated)."""
+    ctx = Path(out_dir) / role
+    if ctx.exists():
+        shutil.rmtree(ctx)
+    ctx.mkdir(parents=True)
+    shutil.copy(IMAGES / f"{role}.Dockerfile", ctx / "Dockerfile")
+    for item in ROLES[role]["copy"]:
+        dst = ctx / item
+        if item == "l2control":
+            shutil.copytree(CONTROL, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        elif item == "wheels":
+            if wheel is None:
+                raise ValueError(f"image {role} needs the ralphd wheel: pass wheel= or set "
+                                 f"{WHEEL_ENV}")
+            dst.mkdir()
+            shutil.copy(wheel, dst)
+        elif item == "faultproxy.py":
+            shutil.copy(PKG / item, dst)
+        else:
+            shutil.copy(IMAGES / item, dst)
+    return ctx
+
+
+def build_wheel(out_dir: str | Path, repo: str | Path | None = None) -> Path:
+    """Build the tree's wheel into ``out_dir`` with the running interpreter."""
+    repo = Path(repo) if repo else PKG.parents[3]
+    if not (repo / "pyproject.toml").is_file():
+        raise ValueError(f"no checkout at {repo} to build a wheel from: pass wheel= or set "
+                         f"{WHEEL_ENV}")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
+                    "-q", "-w", str(out), str(repo)], check=True, capture_output=True, timeout=600)
+    return sorted(out.glob("ralphd-*.whl"))[-1]
+
+
+def base_digest(d: Docker, ref: str) -> str:
+    """The base image's repo digest (its manifest-list digest for a multi-platform tag). The
+    daemon's own copy decides; a missing base is pulled once."""
+    def digests() -> list[str]:
+        r = d.run("image", "inspect", "--format", "{{json .RepoDigests}}", ref, check=False)
+        return json.loads(r.stdout or "null") or [] if r.returncode == 0 else []
+    found = digests()
+    if not found:
+        d.run("pull", "-q", ref)
+        found = digests()
+    if not found:
+        return d.out("image", "inspect", "--format", "{{.Id}}", ref)
+    return sorted(found)[0].partition("@")[2]
+
+
+def endpoint_platform(d: Docker) -> str:
+    os_, arch = d.out("info", "--format", "{{.OSType}} {{.Architecture}}").split()
+    return f"{os_}/{ARCH.get(arch, arch)}"
+
+
+def manifest_platforms(d: Docker, ref: str) -> set[str] | None:
+    """The platforms the registry's manifest list for ``ref`` serves, or None when the tag is
+    absent."""
+    r = d.run("buildx", "imagetools", "inspect", "--raw", ref, check=False)
+    if r.returncode != 0:
+        r = d.run("manifest", "inspect", ref, check=False)
+        if r.returncode != 0:
+            return None
+    try:
+        doc = json.loads(r.stdout)
+    except ValueError:
+        return None
+    return {f"{m['platform']['os']}/{m['platform']['architecture']}"
+            for m in doc.get("manifests", []) if m.get("platform", {}).get("os") not in (None,
+                                                                                         "unknown")}
+
+
+@dataclass
+class Planned:
+    role: str
+    ctx: Path
+    base: str
+    hash: str
+
+
+class ImageSet:
+    def __init__(self, placement: Placement, planned: dict[str, Planned], *,
+                 docker: DockerFactory | None = None, records: Records | None = None):
+        self.placement = placement
+        self.planned = planned
+        self.records = records or Records(placement.redact)
+        self._docker = docker or self._default_docker
+        self._wheel: Path | None = None
+        self._work: Path | None = None
+
+    # ---- planning -----------------------------------------------------------------------
+    @classmethod
+    def plan(cls, placement: Placement, *, wheel: str | Path | None = None,
+             work_dir: str | Path | None = None, docker: DockerFactory | None = None,
+             records: Records | None = None, roles: list[str] | None = None) -> ImageSet:
+        records = records or Records(placement.redact)
+        self = cls(placement, {}, docker=docker, records=records)
+        work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="ralphd-l2-ctx-"))
+        wheel = wheel or os.environ.get(WHEEL_ENV) or None
+        if wheel is None and any("wheels" in ROLES[r]["copy"] for r in (roles or STACK_ROLES)):
+            wheel = build_wheel(work / "wheel")
+        self._wheel, self._work = wheel, work
+        for role in roles or STACK_ROLES:
+            self._plan_role(role)
+        records.emit("images.plan", tags={r: p.hash for r, p in self.planned.items()})
+        return self
+
+    def _plan_role(self, role: str) -> Planned:
+        probe = self._docker(self.placement.endpoint_of("controller"),
+                             self.placement.endpoint_name("controller"))
+        ctx = assemble(role, self._work / "ctx", wheel=self._wheel)
+        base = f"{ROLES[role]['base']}@{base_digest(probe, ROLES[role]['base'])}"
+        self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
+        return self.planned[role]
+
+    def plan_lane(self, role: str, repo: str | Path) -> Planned:
+        """Plan one CI lane image (a ``LANE_DIRS`` role) from its directory of ``repo``. The
+        directory is the whole build context and its Dockerfile's FROM line the base."""
+        src = Path(repo) / LANE_DIRS[role]
+        dockerfile = src / "Dockerfile"
+        if not dockerfile.is_file():
+            raise ValueError(f"no {dockerfile} to build the {role} image from")
+        base = next((ln.split()[1] for ln in dockerfile.read_text().splitlines()
+                     if ln.upper().startswith("FROM ")), "")
+        if not base:
+            raise ValueError(f"{dockerfile} has no FROM line")
+        work = self._work or Path(tempfile.mkdtemp(prefix="ralphd-l2-ctx-"))
+        ctx = work / "ctx" / role
+        if ctx.exists():
+            shutil.rmtree(ctx)
+        shutil.copytree(src, ctx, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
+        self.records.emit("images.plan", tags={role: self.planned[role].hash})
+        return self.planned[role]
+
+    def plan_role(self, role: str) -> Planned:
+        """Plan one more role (an install variant) from the wheel and work directory this set
+        was planned with."""
+        if role not in self.planned:
+            self._plan_role(role)
+            self.records.emit("images.plan", tags={role: self.planned[role].hash})
+        return self.planned[role]
+
+    def _default_docker(self, endpoint: str, key: str) -> Docker:
+        return Docker(endpoint, key=key, redact=self.placement.redact, emit=self.records.emit)
+
+    # ---- tags ---------------------------------------------------------------------------
+    def tag(self, role: str) -> str:
+        return f"l2/{role}:{self.planned[role].hash}"
+
+    def ref(self, role: str) -> str:
+        """The reference every endpoint uses: registry-qualified when one is configured."""
+        reg = self.placement.registry
+        return f"{reg}/{self.tag(role)}" if reg else f"ralphd-{self.tag(role).replace('/', '-', 1)}"
+
+    def refs(self) -> dict[str, str]:
+        return {r: self.ref(r) for r in self.planned}
+
+    # ---- ensure -------------------------------------------------------------------------
+    def ensure(self, endpoints: list[str] | None = None) -> list[dict]:
+        """Make every planned image the endpoint's roles need present on each endpoint (all the
+        placement's endpoints by default). Returns one record per (endpoint, role)."""
+        out = []
+        for ep in endpoints or self.placement.used_endpoints():
+            d = self._docker(self.placement.endpoints[ep], ep)
+            need = sorted({ROLE_IMAGE[r] for r in self.placement.roles_on(ep)} & set(self.planned))
+            for role in need:
+                out.append(self.ensure_role(d, role))
+        return out
+
+    def ensure_role(self, d: Docker, role: str, *, builder: Callable[[], Docker] | None = None
+                    ) -> dict:
+        item, ref = self.planned[role], self.ref(role)
+        t0 = time.monotonic()
+        rec = {"role": role, "endpoint": f"endpoint:{d.key}", "tag": self.tag(role)}
+
+        def done(path: str, **more) -> dict:
+            r = {**rec, "path": path, "s": round(time.monotonic() - t0, 3), **more}
+            self.records.emit("images.ensure", **r)
+            return r
+
+        if d.ok("image", "inspect", ref):
+            return done("local")
+        want = endpoint_platform(d)
+        reg = self.placement.registry
+        if os.environ.get(NO_BUILD_ENV):
+            # a stage that must not build may still pull what the Prepare stage pushed
+            have = manifest_platforms(d, ref) if reg else None
+            if have is not None and want in have:
+                d.run("pull", "-q", ref)
+                return done("pulled", platforms=sorted(have))
+            raise RuntimeError(f"image {self.tag(role)} is not on endpoint {d.key} and "
+                               f"{NO_BUILD_ENV} is set: the Prepare stage builds every image "
+                               f"once, a shard or lane never does")
+        if not reg:
+            d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
+                  "-t", ref, str(item.ctx), timeout=3600)
+            return done("built", platforms=want)
+        have = manifest_platforms(d, ref)
+        if have is not None and want in have:
+            d.run("pull", "-q", ref)
+            return done("pulled", platforms=sorted(have))
+        platforms = sorted((have or set()) | {want})
+        b = builder() if builder else d
+        b.run("buildx", "build", "-q", "--platform", ",".join(platforms),
+              "--build-arg", f"BASE={item.base}", "-t", ref, "--push", str(item.ctx),
+              timeout=3600)
+        if not d.ok("image", "inspect", ref):
+            d.run("pull", "-q", ref)
+        more = {"widened_from": sorted(have)} if have else {}
+        return done("built", platforms=platforms, **more)

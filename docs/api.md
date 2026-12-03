@@ -42,7 +42,7 @@ Two independent gates, and only the second is the boundary:
   `CONTROL_PLANE_ENV_VARS` strips — same mechanism as `RALPHD_PORT` and
   `RALPHD_API_TOKEN`, task 003), so an iteration's own HTTP client can never
   present it — asserted per route in
-  `tests/test_control_plane_auth.py`.
+  `tests/component/engine/test_control_plane_auth.py`.
 
 **Mutating routes** (require `control_token` when one is configured, i.e.
 unconditionally for any run started or resumed by `ralphctl` after task
@@ -50,7 +50,7 @@ unconditionally for any run started or resumed by `ralphctl` after task
 `POST /retry`, `POST /abort`, `POST /shutdown`, `PATCH /config/budget`,
 `PUT /config/prompts/{name}`, `PUT`/`DELETE /config/skills/{name}`,
 `PUT`/`DELETE /config/creds/{name}`, `PUT /config/llm`. This list is
-code-derived, not hand-maintained: `tests/test_route_inventory.py`'s
+code-derived, not hand-maintained: `tests/component/engine/test_route_inventory.py`'s
 `EXPECTED_MUTATING` is exactly this set, checked against the live app's own
 `app.routes` on every test run.
 
@@ -66,6 +66,18 @@ read all of these): `GET /healthz`, `GET /version`, `GET /status`,
 say so: it is a network control (who on the network the operator exposed
 the port to may call the API at all), not a defence against the iteration
 running inside the same container the API is served from.
+
+## The port the API listens on
+
+The engine serves the API on `RALPHD_PORT` (default `7777`) at `RALPHD_BIND`
+(default `0.0.0.0`). `RALPHD_PORT=0` asks the kernel for an ephemeral port: the
+engine binds and listens on it itself, so nothing has to probe for a free
+port first. Whatever port is bound, the engine reports it in the run dir's
+`api.port` file: decimal digits and a newline, written atomically once the
+socket is listening, never before. Each start removes the previous start's
+file first, so a fixed port the engine cannot bind (another process holds it)
+leaves no `api.port` at all. Read that file instead of guessing the port. It
+is a run-dir file, not a `status.json` key.
 
 ## Conventions
 
@@ -1732,7 +1744,7 @@ directly: there is no `ralphctl llm set` wrapper in v0.6 (docs/cli.md). `204`.
 
 ## Versioning
 
-`GET /version` → `{"ralphd": "0.40.0", "api": 1}` — the package version and the
+`GET /version` → `{"ralphd": "0.40.1", "api": 1}` — the package version and the
 API contract version (`ralphd.API_VERSION`), and nothing else: the engine does
 not report pi's version here (`GET /iterations` reports the model each iteration
 actually used, which is the version-shaped question operators ask). Breaking API

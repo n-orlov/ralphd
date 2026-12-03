@@ -21,3 +21,5 @@ docs
 # here has ever belonged in the image; excluding it removes the failure mode
 # rather than relying on every test to shut its container down gracefully.
 .docker-e2e-tmp-*
+.docker-e2e-stage-*
+.docker-e2e-uidcfg-*

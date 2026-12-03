@@ -17,8 +17,17 @@ RUN npm install -g --registry https://registry.npmjs.org \
 # static docker CLI (client only — no daemon, no containerd, no buildx).
 # Used with `ralphctl start --allow-docker`, which mounts the host docker
 # socket; siblings run on the HOST daemon (volume paths resolve host-side).
+# The static archive's arch name comes from TARGETARCH (BuildKit sets it;
+# without BuildKit it is empty and the image's own dpkg arch stands in), so one
+# recipe builds on amd64 and arm64.
 ARG DOCKER_VERSION=29.7.2
-RUN curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" \
+ARG TARGETARCH
+RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) docker_arch=x86_64 ;; \
+      arm64) docker_arch=aarch64 ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_VERSION}.tgz" \
       | tar -xz -C /usr/local/bin --strip-components=1 docker/docker \
     && docker --version
 
@@ -28,12 +37,24 @@ RUN curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${
 # so `install chrome` is mandatory; `install-deps chromium` pulls the shared
 # system libs. Run npx from the package dir so it resolves the playwright
 # bundled with @playwright/cli instead of downloading another copy.
+# Google Chrome has no Linux arm64 build, so on arm64 Playwright's Chromium is
+# installed instead and linked at the paths `chrome` would have had.
 ARG PLAYWRIGHT_CLI_VERSION=0.1.14
 RUN npm install -g --registry https://registry.npmjs.org \
         "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
     && cd "$(npm root -g)/@playwright/cli" \
     && npx playwright install-deps chromium \
-    && npx playwright install chrome \
+    && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) npx playwright install chrome ;; \
+      arm64) PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright npx playwright install chromium \
+             && chromium_bin="$(find /opt/ms-playwright -path '*/chrome-linux*/chrome' -type f | head -n 1)" \
+             && test -n "$chromium_bin" \
+             && chmod -R a+rX /opt/ms-playwright \
+             && mkdir -p /opt/google/chrome \
+             && ln -sf "$chromium_bin" /opt/google/chrome/chrome \
+             && ln -sf /opt/google/chrome/chrome /usr/bin/google-chrome ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -u 1000 -s /bin/bash agent \

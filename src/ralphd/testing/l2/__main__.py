@@ -1,0 +1,59 @@
+"""``python -m ralphd.testing.l2 reap (--attempt A | --stale | --all-attempts)``: the cleanup a
+SIGKILLed session needs. Placement comes from RALPHD_L2_PLACEMENT (default all-local).
+
+``python -m ralphd.testing.l2 images --repo DIR``: what the CI Prepare stage runs. It plans every
+L2 role (the stack's and the six install variants) and the CI lane images from DIR, makes each
+present on the placement's endpoints through ``ImageSet`` (built once, tagged by content hash,
+pushed only when RALPHD_L2_REGISTRY or the placement names a registry), and prints one
+``<role>=<ref>`` line per image. Nothing else builds an image in CI."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .images import LANE_DIRS, ROLES, ImageSet
+from .placement import Placement
+from .stack import reap, reap_stale
+
+
+def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = None,
+                  docker=None) -> dict[str, str]:
+    """Plan and ensure every L2 role and lane image of ``repo``; returns role -> ref."""
+    images = ImageSet.plan(placement, roles=list(ROLES), work_dir=work_dir, docker=docker)
+    for role in LANE_DIRS:
+        images.plan_lane(role, repo)
+    for ep in placement.used_endpoints():
+        d = images._docker(placement.endpoints[ep], ep)
+        for role in images.planned:
+            images.ensure_role(d, role)
+    return images.refs()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ralphd.testing.l2")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("reap")
+    g = r.add_mutually_exclusive_group(required=True)
+    g.add_argument("--attempt")
+    g.add_argument("--stale", action="store_true", help="what a dead session left")
+    g.add_argument("--all-attempts", action="store_true")
+    i = sub.add_parser("images")
+    i.add_argument("--repo", default=".")
+    i.add_argument("--work-dir")
+    a = ap.parse_args(argv)
+    placement = Placement.load()
+    if a.cmd == "images":
+        for role, ref in sorted(ensure_images(placement, a.repo, work_dir=a.work_dir).items()):
+            print(f"{role}={ref}")
+        return 0
+    if a.stale:
+        out = reap_stale(placement)
+    else:
+        out = reap(placement, a.attempt, all_attempts=a.all_attempts)
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

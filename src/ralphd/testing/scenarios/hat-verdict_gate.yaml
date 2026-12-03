@@ -1,0 +1,7 @@
+name: hat-verdict_gate
+description: the blind peer verdict gate agrees with the review
+expect: {state: succeeded}
+phases:
+  verdict_gate:
+    - think: "Weighing the evidence without the reviewer's reasons."
+    - claim: {verdict: verified}

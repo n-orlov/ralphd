@@ -1,7 +1,7 @@
 # The browser tier's image (task 011, requirement H, #205 step 3).
 #
 # The Jenkinsfile's Browser lane runs in THIS image, built on the agent by
-# `ci/jenkins-image.sh browser` and tagged by a hash of this directory, and takes
+# `ci/jenkins-images.sh` and tagged by a hash of this directory, and takes
 # `playwright-cli`, Google Chrome and Chrome's system dependencies from it --
 # not from the agent host's ambient provisioning (which drifted once already:
 # the VPS-to-workstation move silently lost python3.12.3, #205's own
@@ -24,6 +24,10 @@ LABEL org.opencontainers.image.description="ralphd browser tier: playwright-cli 
 # the host provisioning pin, so containerizing the tier changes the toolchain's
 # SOURCE and not its version.
 ARG PLAYWRIGHT_CLI_VERSION=0.1.19
+# BuildKit sets TARGETARCH; Google Chrome has no Linux arm64 build, so amd64
+# installs Google Chrome and arm64 installs Playwright's Chromium, linked at
+# the paths the tier (`google-chrome`, /opt/google/chrome/chrome) looks for.
+ARG TARGETARCH
 
 # Gotcha (same one `container/Dockerfile` documents for the product image):
 # playwright-cli's DEFAULT browser channel is `chrome`, not chromium, so bare
@@ -41,7 +45,17 @@ RUN npm install -g --registry https://registry.npmjs.org \
         "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
     && cd "$(npm root -g)/@playwright/cli" \
     && npx playwright install-deps chromium \
-    && npx playwright install chrome \
+    && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) npx playwright install chrome ;; \
+      arm64) PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright npx playwright install chromium \
+             && chromium_bin="$(find /opt/ms-playwright -path '*/chrome-linux*/chrome' -type f | head -n 1)" \
+             && test -n "$chromium_bin" \
+             && chmod -R a+rX /opt/ms-playwright \
+             && mkdir -p /opt/google/chrome \
+             && ln -sf "$chromium_bin" /opt/google/chrome/chrome \
+             && ln -sf /opt/google/chrome/chrome /usr/bin/google-chrome ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
     && apt-get update \
     && apt-get install -y --no-install-recommends python3.12-venv \
     && rm -rf /var/lib/apt/lists/*

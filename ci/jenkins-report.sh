@@ -8,7 +8,8 @@
 #                          as the build's "Allure" HTML report
 #   allure-history/        that report's history/, archived so the next build of
 #                          the same branch carries the trend on
-#   junit/                 the tiers' JUnit XML, for Jenkins' Test Result page
+#   junit/junit-merged.xml every lane's and shard's JUnit XML merged into one file
+#                          (ci/merge_junit.py), for Jenkins' Test Result page
 #   ci-summary/index.html  the lint verdict (LINT_RESULT, set by the
 #                          Jenkinsfile) with ruff's output, the per-tier table
 #                          and rerun list (scripts/allure_summary.py) and any
@@ -28,13 +29,14 @@ rm -rf allure-results allure-report allure-history junit ci-summary
 mkdir -p allure-results junit ci-summary
 
 shopt -s nullglob
-sources=(.lanes/*/src/allure-results-* .lanes/devlayout/results/*)
+sources=(.lanes/*/src/allure-results-*)
 for d in "${sources[@]}"; do
   [ -d "$d" ] && cp -r "$d"/. allure-results/
 done
-for f in .lanes/*/src/junit-*.xml; do
-  cp "$f" junit/
-done
+junit_files=(.lanes/*/src/junit-*.xml)
+if [ "${#junit_files[@]}" -gt 0 ]; then
+  python3 "$here/ci/merge_junit.py" junit/junit-merged.xml "${junit_files[@]}"
+fi
 
 have_results=0
 if [ -n "$(ls -A allure-results)" ]; then

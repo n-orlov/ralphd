@@ -2,9 +2,9 @@
 name = "ralphd"
 # First release of the line the roadmap records as shipped (v0.1-v0.6). The same
 # string is spelled in src/ralphd/__init__.py (__version__, served by
-# `GET /version` and both --version flags); tests/test_packaging_metadata.py
+# `GET /version` and both --version flags); tests/component/install/test_packaging_metadata.py
 # holds the two in agreement and checks the docs' claims against them.
-version = "0.40.0"
+version = "0.40.1"
 description = "Locally runnable, dockerized autonomous coding loop (Ralph technique) driven by pi"
 readme = "README.md"
 license = "Apache-2.0"
@@ -17,11 +17,11 @@ dependencies = [
 ]
 
 # One extra, and every requirement in it is used by something in this repo --
-# tests/test_packaging_metadata.py names where, so a dependency that stops being
+# tests/component/install/test_packaging_metadata.py names where, so a dependency that stops being
 # used (as `httpx`/`rich` never were in the dropped `cli` extra) fails the suite
 # instead of shipping forever in the metadata.
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-xdist>=3.8", "pytest-timeout>=2.3", "pytest-rerunfailures>=14", "allure-pytest>=2.13", "httpx>=0.27", "ruff>=0.4", "build>=1.0", "hatchling>=1.20", "claude-agent-sdk==0.2.187"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-xdist>=3.8", "pytest-timeout>=2.3", "allure-pytest>=2.13", "httpx>=0.27", "ruff>=0.4", "build>=1.0", "hatchling>=1.20", "claude-agent-sdk==0.2.187"]
 
 [project.scripts]
 ralphctl = "ralphd.cli.main:main"
@@ -101,7 +101,12 @@ markers = [
     "docker: docker-sibling container-level e2e tests (skip cleanly if the docker socket is absent)",
     "smoke: the per-task tier (task 004, G.8) -- in-process engine flows, in-process CLI, in-process hub, docs-against-code checks; no real engine/ralphctl process. Applied by derivation in tests/conftest.py, budget in docs/testing.md",
     "fast: the final-sha tier (task 004, G.8) -- smoke plus the stub-pi flows and the process-boundary CLI tests; everything outside the nightly docker/browser/dev-layout lanes. Applied by derivation in tests/conftest.py, budget in docs/testing.md",
+    "unit: layer marker, applied at collection from tests/unit/ alone (tests/conftest.py); a module there passes the unit boundary. Never set by hand: the layout guard fails a marker that contradicts the directory. docs/testing.md",
+    "component: layer marker, applied at collection from tests/component/<area>/ alone (tests/conftest.py); the in-process and stubbed-boundary tests of one area. Never set by hand. docs/testing.md",
+    "e2e: layer marker, applied at collection from tests/e2e/ alone (tests/conftest.py); real processes, real docker, a real browser (browser tests also carry `browser`). Never set by hand. docs/testing.md",
+    "covers: the SPEC clause (or PRD requirement id) a test owns, `@covers(\"SPEC §4.2\")` from tests/covers.py -- usable at every layer, `reference=True` for a test that only exercises a clause another layer owns. Guard and shrink-only baseline in tests/covers_ratchet.py, docs/testing.md",
     "real_backoff: opt-out from tests/conftest.py's autouse class-level LoopSupervisor._wait_out_backoff stub (task 047, B.4 cure) -- used only by the three PRD-named modules that test the backoff/retry schedule itself.",
-    "flaky_infra: a node whose only known failure is the host (a pty, a signal race) -- tests/conftest.py gives it exactly ONE rerun through pytest-rerunfailures' own flaky(reruns=1) marker; never applied to a node that can fail for a product reason. Policy in docs/testing.md and docs/ci.md",
+    "ambient: opts an e2e test out of the hermetic environment fixture in tests/conftest.py (its real $HOME, the lane's RALPHD_* variables and the notifier URL stay visible). Only tests under tests/e2e/ may carry it: below e2e the fixture ignores it and the guard in tests/component/docs/test_hermetic_environment.py fails the module. docs/testing.md",
+    "gate: an e2e node that runs in the pull-request gate (the `e2e and gate` lane) rather than only in the full matrix. Set by hand on the node or module, only together with the e2e layer; docs/testing.md",
     "nightly: this individual node belongs in the nightly lane, not fast/smoke -- applied directly to a node (task 048, B.5 follow-on), never derived, unlike docker/browser/dev-layout",
 ]

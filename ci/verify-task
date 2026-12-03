@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# ci/verify-task -- verify one task: `unit` plus the component shards of the areas the diff against
+# main touches (ci/verify_task.py, docs/testing.md "Verifying a task"). Arguments go to it
+# (--base, --paths-file, --list, --workers), the rest to pytest. $PYTHON picks the interpreter,
+# else .venv/bin/python, else python3.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+py=${PYTHON:-}
+if [ -z "$py" ]; then
+  if [ -x .venv/bin/python ]; then py=.venv/bin/python; else py=python3; fi
+fi
+exec "$py" ci/verify_task.py "$@"

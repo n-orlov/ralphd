@@ -3,27 +3,31 @@
 This suite is tiered by pytest marker. A tier is a promise about *cost*: what it
 covers, what it deliberately leaves out, and how long it may take before it stops
 being usable at the point in the loop that runs it. The tiers and their measured
-budgets are checked by `tests/test_tier_budgets.py`, which reads this file.
+budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads this file.
 
 | tier | marker | who runs it | what it covers |
 |---|---|---|---|
-| smoke | `smoke` | the per-task verify pass of a run on this repository (the run's Standing rules name this recipe; the verify prompt itself names no project tier), and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
-| fast | `fast` | the final sha of a wave, and any pull request | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
-| nightly | `docker`, `browser`, and the dev-layout module | a sweep, never a per-task check | the docker-sibling tier, the browser tier, and the Jenkinsfile's nightly six-cell dev-layout container matrix (`ubuntu:24.04`, `python:3.11-slim`, `python:3.14-slim` x `PYTHONUSERBASE` exported/unset, two waves of three cells, with `PIP_DEFAULT_TIMEOUT=60`, `PIP_RETRIES=10` and the `ci-pip-cache` volume as the pip cache) -- each cell's `pytest` invocation itself now runs the `fast` tier by default (task 076, `scripts/host_like_dev_layout.sh`'s `HOST_LIKE_DEV_LAYOUT_TIER`), not the whole suite unfiltered, PLUS (task cure-01-01-2) a supplemental pass over every node that default leaves outside `fast`/`smoke`/`docker`/`browser` -- the `nightly`-marked nodes and the dev-layout module's own nodes -- so nothing collected goes uncovered by every lane; see the dev-layout rows below |
+| smoke | `smoke` | a developer who wants every in-process test in one run, and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers. A task is not verified on it: the per-task check is [`ci/verify-task`](#verifying-a-task-civerify-task) | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
+| fast | `fast` | a developer, locally. CI does not select it by marker: the plain build's gate runs the unit, component and e2e-gate shards of [the shard plan](ci.md#the-shard-plan) | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
+| nightly | `docker`, `browser` | the full matrix only (an `EXTENDED=true` build, and the sweep): its E2E full lane (`-m "e2e and not browser"`) and Browser full lane (`-m browser`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
 
 ## Recipes
 
-    # the per-task tier, in parallel (the one to reach for while working)
+    # verify one task: `unit` plus the component shards of the areas the diff
+    # touches (the one to reach for while working; never a whole tier)
+    ci/verify-task
+
+    # a single module or node id, while working on it -- seconds
+    .venv/bin/python -m pytest -q tests/component/docs/test_tier_budgets.py
+
+    # the smoke tier, in parallel (every in-process test; not a per-task check)
     .venv/bin/python -m pytest -q -m smoke -n 8 --dist loadfile
 
     # the same tier, serial (what the PRD's smoke target is stated against)
     .venv/bin/python -m pytest -q -m smoke
 
-    # the final-sha tier, in parallel
+    # the fast tier, in parallel (everything outside the nightly lanes)
     .venv/bin/python -m pytest -q -m fast -n 8 --dist loadfile
-
-    # a single module or node id, while working on it -- seconds
-    .venv/bin/python -m pytest -q tests/test_tier_budgets.py
 
     # the subset a docs-only commit can break: the script discovers every
     # test module that reads docs/, README or SPEC.md, then selects the
@@ -32,8 +36,9 @@ budgets are checked by `tests/test_tier_budgets.py`, which reads this file.
 
 `-n 8 --dist loadfile` is the parallel recipe: `loadfile` keeps a module's tests
 on one worker, which is what the module-scoped fixtures in this suite assume.
-The nightly lanes are run by `scripts/host_like_pytest.sh` and
-`scripts/host_like_dev_layout.sh`, not from here.
+The nightly tiers are run by the full matrix's two lanes, E2E full and Browser full, which
+`ci/jenkins-tier.sh` runs through pytest directly ([CI](ci.md#stages)). `scripts/host_like_pytest.sh` and
+`scripts/host_like_dev_layout.sh` are a developer's own host-layout runs: no lane runs either.
 
 ## How a test lands in a tier
 
@@ -43,8 +48,7 @@ omits modules, and a module written tomorrow would belong to no tier at all.
 `pytest_collection_modifyitems` in `tests/conftest.py` stamps every collected
 item:
 
-1. an item marked `docker` or `browser`, and every item of the dev-layout
-   module, is nightly: it gets neither tier marker; so is an item marked
+1. an item marked `docker` or `browser` is nightly: it gets neither tier marker; so is an item marked
    `nightly` directly -- applied to one node at a time (task 048, B.5
    follow-on), for a node that is inherently slow (a real backoff/outage
    schedule under test, or a real nested-pytest-subset run) rather than
@@ -59,43 +63,275 @@ item:
 Rule 3 is where the two tiers differ, and it is chosen from measurement rather
 than taste: a real engine, real sleep or subprocess spawn accounts for most of
 the serial wall clock, so excluding the spawning modules is what makes a
-per-task tier affordable at all.
+whole in-process tier cheap enough to run in one sitting (a task itself is
+verified by `ci/verify-task`, not by this tier).
 Nested `pytest --collect-only` children are deliberately *not* in that list, so
 a module that only collects (never runs) a nested suite stays in smoke.
 
-## The `flaky_infra` marker: one rerun, for named nodes only
+## The three layers
 
-`flaky_infra` marks a node whose only known failure is the host it runs on (a
-pty, a signal race), not the product. `pytest-rerunfailures` is in the `dev`
-extra, and `pytest_collection_modifyitems` in `tests/conftest.py` gives a marked
-node exactly one rerun through the plugin's own marker arguments
-(`flaky(reruns=1)`). The policy is enforced, not a default: the hook puts that
-marker first among the node's own markers, so it is the one the plugin reads, and a
-direct, class or module `flaky` marker (a higher count, `reruns=0`, a `condition`,
-an `only_rerun` filter, a delay) cannot raise, remove or filter the single rerun.
-A `flaky` marker on a node that does not carry `flaky_infra` is untouched.
-A node that fails twice fails; an unmarked node is never rerun. There is no
-global `--reruns` in `pyproject.toml` or in the `Jenkinsfile`, and a guard in
-`tests/test_flaky_infra_marker.py` pins that. Two nodes carry it:
-`test_cli_logs_pty_termios.py::test_sigint_restores_termios_mode` and
+Every test module lives under exactly one of three directories, and the layer is
+declared by the directory alone:
+
+| layer | directory | marker | what lives there |
+|---|---|---|---|
+| unit | `tests/unit/` | `unit` | modules that pass the unit boundary |
+| component | `tests/component/<area>/` | `component` | the in-process and stubbed-boundary tests of one area |
+| e2e | `tests/e2e/` | `e2e` | real processes, real docker, a real browser (browser tests also carry `browser`) |
+
+`<area>` is one of nine: `engine`, `judges` (review, verify, verdict gate,
+petitions, amendments), `spend` (budget, pricing, provider caps), `cli`, `hub`,
+`container` (privsep, uid isolation, run-secrets, the container entry),
+`distributed`, `docs` (docs and spec conformance) and `install` (packaging,
+skills install, bundles). A module that spans areas lives where most of what it
+drives lives. `pytest_collection_modifyitems` in `tests/conftest.py` applies the
+layer marker from the node id's directory (`tests.tier_layers.layer_of`), so no
+module sets `unit`, `component` or `e2e` by hand. Shared data, fixtures and the
+stub programs stay in non-test directories (`tests/data/`, `tests/fixtures/`).
+
+### The area table
+
+One checked-in table, `tests/data/layers/area-table.json`, maps `src/ralphd/` path
+prefixes to the nine areas (`tests.tier_layers.area_for_path`): a key is a file or a
+directory ending in `/`, and the longest matching key wins. The engine package is the
+default (`engine`); the table carves out the files that belong elsewhere: the review,
+verify, verdict-gate and plan-review prompts with `petitions.py` and `findings.py` go to
+`judges`, `pricing.py`, `pricing_aws.py` and `spend_caps.py` to `spend`, `privsep.py` and
+`siblings.py` to `container`, `cli/web/`, `cli/ui_server.py` and the run-index renderers to
+`hub`, the image and version-pin code with the skills install to `install`, and the L2
+harness package `testing/l2/` to `distributed`. The guard
+(`tests/component/docs/test_area_table.py`) fails on a value that is not one of the nine
+areas, on an area no key names, on a key that names no path, and on a source file of the
+package the table does not resolve. A module is placed by the source it drives, never by
+its name: a module that checks the hat prompts drives `src/ralphd/prompts/` and is an
+`engine` test, and a run-directory compatibility module drives the engine's state loader
+and is one too. A module that spans areas lives where most of what it
+drives lives, counted in collected nodes: a `ralphctl fault` module whose nodes mostly call
+`engine/state.py`'s fault shaping before a few CLI cases is an `engine` test, whatever its
+name says. A module that starts a process, opens a socket, sleeps or reads the wall
+clock is a component test even when it drives a pure function.
+
+Every test module lives in a layer directory: there are no flat `tests/test_*.py`
+modules and no `tests/flows/` directory. A module holding both `docker` or `browser`
+reference nodes and others is split: those nodes live in `tests/e2e/` (in a module named
+`test_<module>_docker.py` or `test_<module>_browser.py`, marked `e2e` by the directory) and
+the rest stays below, and the rename map carries the nodes with `module::name` keys. New
+tests go straight into a layer directory.
+
+### The shim: `smoke` and `fast` keep their node sets
+
+The move changes where a module lives, never what `-m smoke`, `-m fast`,
+`-m docker` and `-m browser` select. A node that existed before the move reads
+its `smoke`/`fast` membership from four checked-in node-id lists,
+`tests/data/layers/reference-<marker>.txt`, generated with
+`pytest -q --collect-only -m <marker>` before any module moved, and not from its
+module's path or source: the shim drops a `smoke` or `fast` marker that a
+reference node's source sets (a decorator, a module or class `pytestmark`, a
+parametrize `marks=`), so a source edit can move such a node neither into nor out
+of a tier. A new node in the same module keeps the module's marker. The lists
+are read before any lane marker is looked at:
+a `nightly`, `docker` or `browser` marker added to a reference node later does not
+take it out of `smoke` or `fast` (and the guard below names the `docker` or
+`browser` one). A node the lists do not name is new and is stamped by the
+derivation described above, where `nightly`, `docker` and `browser` keep it out of
+both tiers.
+
+A moved module's ids reach the lists through the **rename map**,
+`tests/data/layers/rename-map.json`: old node-id prefix to new node-id prefix.
+A key is a module path (`tests/<module>.py`), a `module::name` for a test or class
+split off its module (so one module may map to two layers), or a directory ending
+in `/`. The longest matching key wins and a parametrize suffix is carried over.
+The ratchet allowlists of the other guards are keyed by module path, and a move
+renames their entries through this same map (`tests.tier_layers.map_id`). Every
+target must sit under a layer directory.
+
+The **shim guard** (`tests/component/docs/test_tier_shim_guard.py`) collects the
+repository in a child session and fails on a reference node that is not collected
+(missing, or mapped to a path that does not exist), on a reference node collected
+without its marker (reclassified out of its set), and on a node that carries a
+marker the reference does not put it under (reclassified into another set). It
+also pins the lists' sizes and SHA-256 digests, because the lists are frozen.
+Planted mismatches run the same guard body over temp trees through `pytester` and
+see it name the node.
+
+### The layout guard
+
+The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
+`tests.tier_layers.layout_problems`) fails on:
+
+* a test module outside `tests/unit/`, `tests/component/<area>/` and
+  `tests/e2e/`, and on a `tests/component/` module outside the nine areas;
+* a layer marker that contradicts its directory, set by a decorator,
+  `pytestmark` or a parametrize `marks=` in any file of a layer directory;
+
+The guard's own scan of `tests/` (`tests.tier_layers.list_test_modules`) defines the module set
+and nothing is exempt: a flat module, or a module under a directory such as `tests/flows/`,
+is named as outside the layer directories. The guard is shown on planted temp trees: a stray
+module (flat and under `tests/flows/`), a `tests/component/` module outside the nine areas and a
+layer marker that contradicts its directory.
+
+### The unit boundary
+
+A module goes to `tests/unit/` only if its tests stay inside their own process and their own
+temp dir. `tests/unit_boundary.py` enforces that while the body of each `tests/unit/` test
+runs (the `call` phase, in the test's own thread; `tests/conftest.py` registers its
+`pytest_runtest_call` wrapper). Five breaches fail the test, each with a message that names
+it (`unit boundary breach (<kind>): ...`):
+
+| kind | what trips it |
+|---|---|
+| `subprocess` | `subprocess.Popen` (so `run`, `check_output`, asyncio subprocesses), `os.system`, `os.posix_spawn`, `os.fork` |
+| `socket` | a `socket.socket` that is not the wrapper of an existing descriptor (`socket.socketpair()` and asyncio's self-pipe stay legal) |
+| `sleep` | `time.sleep`, however the name was imported |
+| `wall clock` | `time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`, `date.today` |
+| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link` on a path outside the session's pytest temp dir |
+
+The guarded call raises `UnitBoundaryBreach` at the call site; a test that swallows it still
+fails when the body ends. `tempfile` is pointed at the pytest temp dir for the body, so
+`tempfile.TemporaryDirectory()` stays legal. Sleeps and clock reads are caught by a per-thread
+profile hook on the C call, which sees a name imported before the test began. Only a call made
+from Python source outside the standard library and installed packages counts, so asyncio's
+monotonic clock and a logging record's timestamp are not the test's. The **clock adapter**,
+`tests/event_wait.py` (`CLOCK_ADAPTER_MODULES` in the plugin), may sleep and read the real
+clock on purpose, and a call made from it is allowed: that is where `wait_for_event` and
+`settle` (a bounded pause for a test that must see something *not* happen) keep the real
+clock. A test that needs a real process, socket or clock belongs in
+`tests/component/<area>/`. `tests/component/docs/test_unit_boundary.py` proves each
+breach kind with one `pytester` node that plants the breach in a temp module under
+`tests/unit/`, and proves that the adapter, library clock reads, in-process sockets and writes
+under the temp dir pass.
+
+### `covers`: which test owns a SPEC clause
+
+`@covers("SPEC §4.2")` (`tests/covers.py`, also `pytest.mark.covers(...)`, `pytestmark`
+and parametrize `marks=`) says the test owns that clause. It is registered and usable at
+every layer. A clause is `SPEC §<number>`, the number of a numbered heading of `SPEC.md`
+outside a code fence, or a PRD requirement id that SPEC absorbed (not checked against SPEC).
+`reference=True` marks a test that only exercises a clause another layer owns, and a
+reference is never an owner.
+
+`tests/covers_ratchet.py` and `tests/component/docs/test_covers_guard.py` read the
+`covers` calls from each test module's syntax tree and fail on:
+
+* a SPEC clause no test owns that `tests/data/ratchets/covers-baseline.txt` does not list;
+* a clause owned at two different layers (two owners in one layer are fine, and the
+  layer is the one the module's directory gives);
+* a `SPEC §` clause that no heading carries (a typo, or a removed section);
+* a baseline entry that a test owns now, that SPEC no longer has, or that was not unowned at
+  the launch tree.
+
+The baseline is the shrink-only list of clauses nothing owns yet: the frozen seed
+`covers-launch.txt` (digest pinned) holds the clauses unowned at the launch tree, and the
+baseline starts equal to it. So a SPEC clause added later is refused until a test owns it, and
+owning an old one means deleting its baseline line in the same change. Draining the baseline is
+later work. The guard is shown on planted trees: a new unowned clause, a clause owned at two
+layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
+
+### The fake-clock and nested-pytest ratchets
+
+Below e2e, a test should neither wait on the real clock nor start a second collection.
+`tests/below_e2e_ratchets.py` scans the test modules under `tests/unit/` and
+`tests/component/` (`tests/e2e/` is outside the scan) on the syntax tree, with imports
+resolved:
+
+* **fake clock**: `time.sleep`, `asyncio.sleep` with a non-zero numeric literal, and a use of
+  `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along;
+* **nested pytest**: `pytest.main`, `pytester.runpytest_subprocess`, a subprocess call whose
+  arguments name `pytest`, and a `"-m", "pytest"` command line. `pytester`'s in-process run is
+  not nested pytest in this sense.
+
+Each ratchet has a shrink-only allowlist of modules, `tests/data/ratchets/fake-clock-allowlist.txt`
+and `tests/data/ratchets/nested-pytest-allowlist.txt`, seeded from the same scan at the launch
+tree (the frozen `*-launch.txt`, digests pinned). The guards,
+`tests/component/docs/test_below_e2e_ratchets.py`, fail on an offending module that is not listed
+(a new module with the offence, in any layer below e2e), on a stale entry whose module left the scan
+(moved to `tests/e2e/`, or deleted) or no longer offends, and on an entry that was not a launch
+module. Entries are keyed by module path and read through the rename map: a `git mv` of a listed
+offender into `tests/component/<area>/` passes once the map carries it there, and a new module with
+the same offence still fails. A move to `tests/e2e/` deletes the entries in the same commit, and a
+move never adds one. Draining the lists, onto a fake clock and out of nested collection, is later
+work. Real-clock reads that a test needs on purpose go through the clock adapter
+(`tests/event_wait.py`), which is not a test module and so is not scanned.
+
+## Where a new test goes, and the per-task recipe
+
+Place a new test by what it needs, from the cheapest layer up, and take the first that fits:
+
+1. **`tests/unit/`** when it drives one function or class with no I/O beyond `tmp_path`: no
+   subprocess, no socket, no real clock, no docker. The unit boundary guard
+   (`tests/unit_boundary.py`) refuses a module that reaches past that, so a unit module stays
+   fast enough to run on every task.
+2. **`tests/component/<area>/`** when it drives engine behaviour in one process with the
+   boundary faked: `mockagent` for the agent, `mockmodel` for the model endpoint, a fake clock, injected
+   costs and a fake docker client. Pick the [area](#the-area-table) the module mostly drives.
+3. **`tests/e2e/`** only when the claim is about a real process boundary: a real engine and CLI, real
+   docker, the L2 harness or a browser. An e2e node is never the first place a behaviour is tested.
+
+Why this order: the gate's speed comes from shards of unit and component modules, and e2e is the
+slow, scarce layer. A behaviour proven below e2e stays proven on every task, and the layer is
+declared by the directory alone, so there is no marker to forget. A test never sleeps out a real timeout
+and never sets a `STUB_*` variable ([ratchets](#the-fake-clock-and-nested-pytest-ratchets)).
+
+The per-task recipe:
+
+1. Write the test in its layer's directory, then run it alone: `pytest -q <module>`.
+2. Run `ci/verify-task` ([below](#verifying-a-task-civerify-task)): `unit` plus the component modules
+   of the areas the diff touches, with the gate's flags.
+3. A new, moved or removed test module needs the shard plan regenerated (`ci/shard_plan.py`, see
+   [CI](ci.md#the-shard-plan)), or the Jenkinsfile guard fails on a node in no shard.
+4. Push. The plain build runs the gate, and the last stage says whether the diff needs the full matrix
+   ([`ci/risky-paths`](ci.md#the-risky-path-rule)).
+
+The product is unchanged by test work: `tests/component/docs/test_product_unchanged.py` lists the non-test
+`src/` files the branch changes against `origin/main` outside `src/ralphd/testing/` and fails on one that
+its allowlist does not name. It never skips: a checkout without `origin/main` fails it, so fetch main
+first (`git fetch origin +refs/heads/main:refs/remotes/origin/main`); every CI lane's clone has it.
+
+## Verifying a task: `ci/verify-task`
+
+A task is verified on `unit` plus the component shards of the areas its diff touches, never on a
+whole tier (a whole tier is the gate's job in CI):
+
+    ci/verify-task                    # this branch against main: committed, staged and untracked files
+    ci/verify-task --list             # print the selection and stop
+    ci/verify-task --base <ref>       # against another base
+    ci/verify-task --paths-file <f>   # changed paths from a file, one per line ("-" is stdin)
+
+The recipe maps each changed path to an area and runs the unit modules and the touched areas'
+component modules in one `pytest -n 8 --dist loadfile` session with the gate's flags
+(`--max-worker-restart=2 --timeout=120`). A `src/ralphd/` path reaches its area through the
+[area table](#the-area-table). A `tests/component/<area>/` path is that area. The files outside the
+package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `README.md`, `examples/`,
+`ci/`, `Jenkinsfile` and `scripts/` to `docs` (the guards over them live there), `container/` to
+`container`, and `pyproject.toml`, `tests_package_pin.py` and `skills/` to `install`. A change to the
+test support outside `tests/unit/`, `tests/component/<area>/` and `tests/e2e/` touches every area. A
+diff that touches no area runs `unit` alone, and the e2e layer is never part of the recipe.
+
+The modules come from the checkout on disk, never from the plan's lists: the unit modules are the test
+modules under `tests/unit/`, and the component modules are those under the touched areas'
+`tests/component/<area>/` directories. The shard plan (`ci/shard-plan.json`) only groups them by the
+shard each one sits in, so a red `component-07` here is the CI stage of that name. A module on disk
+that the plan does not hold yet (new or moved) is listed as `unplanned` and still runs, and a plan
+module no longer on disk (moved or removed) is dropped. The recipe is read-only about the plan.
+`tests/component/docs/test_verify_task.py` holds it over planted diffs, and
+`tests/component/docs/test_area_table.py` fails on a `src/ralphd/` package path that no explicit table
+key names (the default key `src/ralphd/` only makes a new path resolve, so a new package must be placed
+on purpose). A change that [`ci/risky-paths`](ci.md#the-risky-path-rule) lists also needs the full
+matrix, which no local recipe runs.
+
+## A failing test fails once
+
+Nothing reruns a failing test. There is no `--reruns` in `pyproject.toml` or in the `Jenkinsfile`,
+the `dev` extra does not carry a rerun plugin, and `tests/conftest.py` adds no marker that changes
+how often a node runs. A node that cannot pass on a host is fixed, moved or given a fake terminal,
+never retried. The two nodes that once needed a host (a real pty and a real signal) live in
+`tests/e2e/`: `test_cli_logs_pty_termios.py::test_sigint_restores_termios_mode` and
 `test_cli_logs_signal.py::test_sigint_during_follow_exits_clean_no_traceback`.
-Do not apply it to a node that can fail for a product reason: a rerun would hide
-the regression. `tests/test_flaky_infra_marker.py` shows, through pytester, that
-a fail-once marked node passes on its second attempt and is reported as rerun,
-the same node unmarked fails, a fail-twice marked node fails, and a marked node
-that also carries a conflicting `flaky` marker (direct, class or module) still gets
-exactly one rerun while an ordinary `flaky` node keeps its own count.
-
-A rerun that passes is also flaky in Allure. allure-pytest writes one result per attempt
-(same `historyId`) but never sets `statusDetails.flaky`, the field the pinned report generator
-reads to call a test case flaky. `tests/conftest.py` therefore registers a small plugin from the
-collection hook (only while allure-pytest is loaded) that sets `statusDetails.flaky` on an attempt
-that passed with `item.execution_count` above one, before the result is written; first-attempt
-passes and final failures are left alone, so the step summary, the results and the report agree.
-`tests/test_flaky_allure_pipeline.py` drives the real hook, pytest-rerunfailures, allure-pytest and
-`scripts/allure_summary.py` over a mixed child run (fail-once and fail-twice `flaky_infra` nodes, a
-plain `flaky(reruns=2)` node, ordinary passes and failures); its `docker` node runs the pinned
-report generator over the same results and asserts the rerun node's case is `flaky` with a retry.
+`tests/component/docs/test_no_rerun_policy.py` pins that through pytester: a planted failing node
+runs once and carries no `flaky` marker, whatever other markers it has, and the config and the
+shared conftest hold no rerun setting. In Allure a node therefore has one result and none is
+flaky (`tests/component/docs/test_no_rerun_allure_results.py`, and its `docker` sibling
+`tests/e2e/test_no_rerun_allure_report_docker.py` over the pinned report generator).
 
 ## Allure results: `--alluredir`, one directory per tier
 
@@ -112,13 +348,13 @@ neither docker nor browser reports as `nightly`) is the Allure parent suite and
 its test module is the suite. A `-m fast` run is a superset of `-m smoke`, and a
 node that is both reports under `smoke`. The labels only attach while the
 plugin is loaded, so a run without `allure-pytest` is unchanged.
-`tests/test_allure_tier_labels.py` reads the labels back out of a child run's
+`tests/component/docs/test_allure_tier_labels.py` reads the labels back out of a child run's
 result files, one node per tier.
 
-The Jenkinsfile's `fast`, `docker` and `browser` lanes pass
-`--alluredir=allure-results-<tier>`, and the build's `post { always }` merges
-every lane's directory (and every nightly cell's) into one Allure report on the
-build page, so a red tier still keeps its results (`docs/ci.md`). The
+Every shard stage and gate lane of the Jenkinsfile passes
+`--alluredir=allure-results-<id>`, and the build's `post { always }` merges
+every shard's and lane's directory into one Allure report on the
+build page, so a red shard still keeps its results (`docs/ci.md`). The
 directories are ignored by git. Write the flag as `--alluredir=<dir>`, one
 token: pytest's early argument scan reads a bare `--alluredir <dir>` whose
 directory already exists outside the repository as a path to collect, and the
@@ -130,9 +366,44 @@ run then loses the repository's `pyproject.toml` settings.
 into the directory it is given, creating it if the tier left none. Each tier in
 `ci/jenkins-tier.sh` runs it on exit, whatever the tier's result, so the report
 shows the commit and the build beside the results. A variable Jenkins does not
-set is written as `unknown`; `tests/test_allure_env_script.py` pins both files'
+set is written as `unknown`; `tests/component/docs/test_allure_env_script.py` pins both files'
 exact contents. `runner_image` is the lane's container image, as
 `ci/jenkins-lane.sh` started it.
+
+## The hermetic environment
+
+One autouse fixture in the root `tests/conftest.py`, `hermetic_environment`, gives every test its
+own environment. It replaces three fixtures that each did a part of it (the in-process `$HOME`
+isolation, the notifier scrub and the task-record redirect). Per test it creates one directory
+below pytest's base temp and, for the whole test:
+
+* sets `$HOME` to a fresh directory in it and pins `PYTHONUSERBASE` to the value derived from
+  the real home at import, so a `pip install --user` layout keeps importing ralphd;
+* removes every `RALPHD_*` variable from `os.environ`, the notifier URL included, so a spawned
+  child inherits none of them either;
+* points the three directories at its own tree: the registry is `~/.ralphd` and so lives in the
+  temp home, the config directory is an empty directory (`$RALPHD_CONFIG_DIR`,
+  `engine.config.CONFIG_DIR` and `engine.loop.CONFIG_DIR`, so no `job.yaml` or amendments mount of
+  the container is read), and the task-record directory is a path that does not exist
+  (`$RALPHD_TASK_RECORD_DIR`, see the next section).
+
+The fixture returns a `HermeticEnv` (`root`, `home`, `registry`, `config`, `record`). It holds its
+own `MonkeyPatch`, so a test body's `monkeypatch.undo()` cannot hand the ambient values back, and
+a test that sets one of these names itself afterwards still wins. `tests.conftest.AMBIENT_ENVIRON`
+is the environment pytest started with, for a node that proves the fixture hides it.
+
+A test that needs the ambient environment says so with the one marker, `ambient`, and only an e2e
+test may carry it: an e2e test that reads the lane's own `RALPHD_RUN_ID` or `RALPHD_HOST_WORKSPACE`,
+the L2 placement or the real home. Below `tests/e2e/` the fixture ignores the marker, and the guard in
+`tests/component/docs/test_hermetic_environment.py` (`tier_layers.ambient_marker_problems`) fails
+the run naming the module and line. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
+it asks `LiveRun` to give a spawned child the test process's own `$HOME` instead of a fresh one.
+
+`tests/component/docs/test_hermetic_environment.py` proves all of it from the outside with
+`pytester`: a planted unit test and a planted component test run under an outer environment seeded
+with a `RALPHD_*` variable and the notifier URL, a component test plants sentinel files in a fake
+real home and the fixture hides them, a write to `~` lands in the temp home, and the marker is
+honoured in a planted e2e module and is a guard failure in a planted component one.
 
 ## Running the suite inside a ralphd job container
 
@@ -148,22 +419,17 @@ suite aims at that directory and dies at the agent uid with `PermissionError:
 spawned live engine dies the same way before it binds a port -- surfacing as
 the misleading `TimeoutError: engine API never came up`.
 
-`tests/conftest.py::_isolate_ambient_task_record_dir` (autouse) closes that
-ambient leak, in the same spirit as the in-process `$HOME` and
-`RALPHD_NOTIFIER_URL` fixtures beside it: when -- and only when -- the default
-record directory both exists and is unusable at this uid, and the invocation
-named no `$RALPHD_TASK_RECORD_DIR` of its own, it points that variable at a
-path that does not exist. That is precisely the state a developer host or a CI
-runner is in, where nothing ever created the directory: `task_record_dir()`
-returns `None` and the record falls back to the run-dir location
-(`privsep.legacy_protected_tasks_dir`), the degrade privsep.py documents for
-"the test suite's own unprivileged engine". The fixture is therefore inert
-wherever the suite is already green, and `monkeypatch.setenv` reaches spawned
-children through `_child_base_env()`, so the live-engine harness needs no
-second mechanism. No hand-exported override is needed to run the suite from
-inside a job container -- which matters for `scripts/host_like_pytest.sh`,
-whose whole job is to scrub every ambient `RALPHD_*` name and which therefore
-cannot carry one.
+The hermetic fixture below ("The hermetic environment") closes that ambient leak: it always
+points `$RALPHD_TASK_RECORD_DIR` at a path inside the test's own directory that does not exist.
+That is precisely the state a developer host or a CI runner is in, where nothing ever created
+the directory: `task_record_dir()` returns `None` and the record falls back to the run-dir
+location (`privsep.legacy_protected_tasks_dir`), the degrade privsep.py documents for "the test
+suite's own unprivileged engine". `monkeypatch.setenv` reaches spawned children through
+`_child_base_env()`, so the live-engine harness needs no second mechanism. No hand-exported
+override is needed to run the suite from inside a job container -- which matters for
+`scripts/host_like_pytest.sh`, whose whole job is to scrub every ambient `RALPHD_*` name and
+which therefore cannot carry one. `ambient_task_record_dir_unusable` stays as the pure predicate
+for the leaking-container shape, pinned in `tests/unit/test_ambient_task_record_dir.py`.
 
 The key store (`petitions.key_store_dir()`, `/var/lib/ralphd/run-secrets`,
 root-owned 0700 in the same container) has no counterpart fixture and needs
@@ -172,6 +438,386 @@ none: it resolves to that default only under a real uid boundary
 an unusable ambient store is never consulted. Forcing an override there would
 instead *create* a store where a developer host has none, changing the
 memory-only-key degrade under test.
+
+## Waiting for an event in a test
+
+A test that waits for something its subject produces (a marker file, a status
+transition) waits on that event, not on a fixed deadline: `wait_for_event` in
+`tests/event_wait.py` polls a check every 50 ms and returns the moment it
+yields a value, so the wait costs what the event costs and a hung subject costs
+only the outer bound. The bound is 60 s times `RALPHD_TEST_WAIT_SCALE`, the one
+environment value CI sets per agent class (`1` on the dedicated, fast agent, so
+a fast agent never waits longer than 60 s; an unset, unparsable or non-positive
+value is `1`). The clock and the sleep are parameters; the helper's component
+test (`tests/component/engine/test_event_wait.py`) drives it on a fake clock and
+fails if it waits out a fixed deadline. The stub-supervisor wait
+(`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the
+resume and LLM-header modules) goes through it.
+
+## mockagent: a scripted agent for tests
+
+`python -m ralphd.testing.mockagent` (package `src/ralphd/testing/mockagent/`) is an agent
+that answers the engine's hats from a scenario file instead of a model. It needs no network
+and no credential, and it ships in the wheel so an installed worker can run it too. Nothing in
+it delegates to a stub program: every hat is answered by mockagent itself.
+
+### Front-ends
+
+One scenario, three wire protocols. The front-end is `MOCKAGENT_FRONTEND` (`pi`, `claude` or
+`codex`), else it is read off the agent argv (`exec` is `codex`, the stream-json flags are
+`claude`, anything else is `pi`).
+
+| front-end | speaks | how the engine reaches it |
+|---|---|---|
+| `pi` | `pi -p --mode json` NDJSON events | a `pi` launcher first on the engine's `PATH` |
+| `claude` | Claude Code's stream-json control protocol, driven by the real `claude_agent_sdk` (the `dev` extra installs it) | `RALPHD_CLAUDE_CLI_PATH` names a launcher |
+| `codex` | `codex exec --json` NDJSON events | `RALPHD_CODEX_CLI_PATH` names a launcher |
+
+`python -m ralphd.testing.mockagent launchers DIR` writes executable `pi`, `claude` and `codex`
+launchers into `DIR`. A job runs a hat on a front-end with the job's `harnesses` and `models`
+entries for that hat; a test points the engine's `PATH` and the two CLI-path variables at
+the launchers and names no stub directory. The `codex` wrapper refuses to start without a
+gateway profile, so a test sets `AWS_BEARER_TOKEN_BEDROCK` and `AIGW_OPENAI_BASE_URL` to
+placeholders that name nothing.
+
+### Scenarios and the shared directory
+
+A scenario is a YAML file. `MOCKAGENT_SCENARIO` is a path or a bare name from the one shared
+directory, `src/ralphd/testing/scenarios/` (`python -m ralphd.testing.mockagent list` and
+`path` show it). Component tests and the L2 harness read scenarios from that directory and
+nowhere else. With no scenario every hat gives its contract's happy answer.
+
+Top-level keys: `name`, `description`, `expect` (what the harness asserts: `state` is
+`succeeded`, `failed` or `timeout`; mockagent never reads it), `model` (the model name reported
+in usage), `legacy` (set only by the stub shims, see "The stub shims and the `STUB_*` ratchet")
+and `phases`. `phases` maps a hat to its steps. The hats are `planning`, `worker`,
+`verify`, `review`, `plan_review`, `verdict_gate`, `steer`, `reflect` and `router`, found by
+the role line the engine writes into each prompt (the router's two questions carry none and are
+told apart by their first sentence). A hat's body is a step list that every visit runs, or
+`{visits: [[steps], [steps]]}`: visit n runs entry n and the last entry repeats. Visits are
+counted per hat in `.mockagent-visits.json` in the run directory. Strings in a step may use
+`{run_id}`, `{task_id}`, `{visit}` and `{phase}`.
+
+A step is a one-key mapping (`- think: text`) or a bare name. The eight steps:
+
+- `think`: text, sent as a thinking block.
+- `tool_call`: `{name, args, result?, run?, sleep?}`, a tool call and its result. With `run` the
+  command really runs in the workspace (a string, or `true` for `args.command`) and its output
+  is the result. A failing command reports an error result.
+- `file_edit`: `{path, content, append?, commit?, push?}`, writes the file in the workspace,
+  optionally commits it and pushes. Reported as a `write` tool call.
+- `claim`: the hat's contract payload. The argument is a mapping merged over the hat's default
+  payload (a string is its `verdict`). A planner's claim takes `tasks` and `goal` and writes
+  `plan-proposal.json`. A rejecting `review` or `verdict_gate` claim takes `findings` and writes
+  the findings files the payload points at. The `router` answers its edge question with the
+  first legal option and its task question with the deterministic pick, unless the claim says
+  otherwise. A `reflect` claim writes the report and the suggestions diff.
+- `fail`: `{exit?, text?}` or an exit code. Final text, then a non-zero exit.
+- `hang`: `{after_text?}`. Sends some traffic first (unless `after_text: false`), then sleeps
+  until a signal ends it (exit 130).
+- `ignore_signal`: `true` or `false`. A later `hang` ignores SIGINT, SIGTERM and SIGHUP, so
+  only SIGKILL of the tree or the engine's own deadline ends it.
+- `emit_usage`: a mapping merged into the usage the turn reports, with the keys
+  `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` and `cost_usd`.
+  Each front-end renders them in its own shape.
+
+The shipped scenarios are one per hat (`hat-<hat>.yaml`), each shaped to take that hat's next
+transition: a plan the engine ingests, an objection and a revision, a worker that edits the
+workspace, a rejected then verified task, a verified review, an agreeing verdict gate, an
+operator message settled by the steer hat, a reflection report, and a router that picks the
+second task.
+
+### The observation log
+
+mockagent appends JSON lines to `$MOCKAGENT_OBSERVE`, else to `.mockagent-observed.jsonl` in
+`$RALPHD_RUN_DIR` (the working directory when neither is set). A test asserts on it. There are
+three kinds of line, joined by an `invocation` id:
+
+- `invocation`: one per run, written first. The fields are `argv`, `env_names` (names only:
+  the only values recorded are the `MOCKAGENT_*` settings), `cwd`, `uid` and `stdin_sha256`
+  (the digest of the prompt the agent read: stdin for `pi` and `codex`, the first user message
+  for `claude`), plus `frontend`, `hat`, `visit`, `task_id`, `scenario`, `pid` and `program`
+  (the real path of the mockagent package that ran).
+- `exec`: one per program that starts below the invocation, measured as it starts. A `spawn`
+  line comes from an audit hook (`sys.addaudithook`) in the mockagent process and covers each
+  subprocess it starts itself. A `python-startup` line comes from the start-up hook in
+  `src/ralphd/testing/mockagent/exechook/`, which mockagent puts first on its children's
+  `PYTHONPATH`. It covers Python programs started at any depth below the invocation, through
+  shells or `env`, as long as they keep the environment (`env -i` and `python -I` opt out).
+  The fields are `program` (the executable's real path), `argv`, `files` (the real paths of
+  the argv entries that are files, so a script run by an interpreter is named), `pid` and
+  `ppid`.
+- `answer`: one per final reply that mockagent's own emitter wrote, with `pid`, `program` and
+  `answer` (`claim`, `final` or `fail`).
+
+`observe.read` returns the invocations, each with its `execs` and `answers`. The tests under
+`tests/component/engine/` (`test_mockagent_hats.py`, `test_mockagent_dsl.py`) read the log.
+For each front-end and hat they check that every reply came from the mockagent process its
+invocation names, and that no measured `exec` line names a program or script under the
+repository's stub directories. A further node runs the codex stub below mockagent and shows
+that the same check catches it.
+
+### The stub shims and the `STUB_*` ratchet
+
+`tests/stub-pi/pi`, `tests/stub-claude/claude` and `tests/stub-codex/codex` are shims. Each
+reads the `STUB_*` variables of its environment, writes them into a mockagent scenario (a JSON
+file named for the SHA-256 of its content, in a per-user directory under the temp directory)
+and replaces itself with `python -m ralphd.testing.mockagent`, so the process id, the pipes,
+the signals and the exit code stay the caller's. The scenario has one top-level key beside
+`name` and `description`:
+
+```json
+{"name": "stub-pi", "legacy": {"frontend": "pi", "env": {"STUB_TASKS": "3"}}}
+```
+
+mockagent's `legacy` front-end (`frontends/legacy.py`) drops every `STUB_*` variable from its
+own environment, puts `legacy.env` back, and runs the scripted behaviour of the former stub,
+now kept in `src/ralphd/testing/mockagent/legacy/` (`pi.py`, `claude.py`, `codex.py`). Every
+`STUB_*` knob and scenario is documented in the docstring of that file. Because the scenario is
+the only source of the knobs, a shim that fails to translate a variable loses its effect. The
+observation log records the invocation, the programs started below it and one `answer` line of
+kind `stub`. A shim is standard library only, so any `python3` can run it, and it falls back to
+the checkout's `src/` when the package is not installed for that interpreter. `tests/stub-docker`
+is not a shim and is unchanged.
+
+`tests/component/engine/test_stub_shims.py` has one node per shim. It runs the shim with a
+`STUB_*` setting and reads mockagent's observation log: one invocation of that front-end by the
+mockagent package, whose scenario file carries exactly the setting, answered by the process that
+started, with an `answer` line written by mockagent. The same check fails on a program that
+answers without mockagent and on a shim whose scenario does not carry the setting.
+
+The **ratchet** stops new tests from using the knobs. `tests/stub_env_ratchet.py` and
+`tests/component/docs/test_stub_env_ratchet.py` fail on a test module that sets a `STUB_*`
+variable (a string literal in its code that names one, except where it is only read) and is not
+on `tests/data/ratchets/stub-env-allowlist.txt`, and on an allowlist entry whose module no longer
+sets one. The allowlist is seeded from the modules that set a `STUB_*` variable at the launch
+sha, frozen as `tests/data/ratchets/stub-env-launch.txt` (its digest is pinned), and only
+shrinks: an entry must be a launch module or the module the rename map carries one to. A moved
+module needs no edit, because the guard reads each entry through
+`tests/data/layers/rename-map.json`, while the same content under a name the map does not
+carry is a new offender. The shim's own proof module is the one exemption besides the list.
+New tests drive mockagent with a scenario instead. Migrating the listed modules and then
+removing the shims is later work.
+
+The listed modules run on the shims as one targeted run, by the list itself:
+`pytest -q -n 8 --dist loadfile $(cat tests/data/ratchets/stub-env-allowlist.txt)`. The
+docker-tier modules among them all use the module-scoped `test_image` fixture of
+`tests/e2e/test_docker_sibling_e2e.py`, which `tests/docker_image_share.py` shares across the xdist
+workers of one host. Under a file lock, the first live user builds the image and the last one
+removes it, so no worker removes the image, or lets the daemon collect its layers, while
+another worker builds or uses it. A serial run, as in the Jenkins docker lane, still builds and
+removes it once per module. The fixture's `work_root` is built under a staging name and renamed
+into place once its owner marker is written, so a concurrent module's stale-litter sweep never
+reads a live registry as litter.
+
+## The L2 harness: the real controller, CLI and workers in containers
+
+`src/ralphd/testing/l2/` runs a stack of **controller, CLI, git and two workers** as containers on
+one labelled network, so an L2 test drives the real `ralphd-engine` through the controller the way
+an installed worker would. The images carry the wheel built from the tree (the worker runs
+`ralphd-engine` with the `mockagent` launchers first on `PATH`), never a bind mount of the source,
+so a remote endpoint needs no checkout.
+
+| object | what it is |
+|---|---|
+| `Placement` | endpoints (name to docker URL), roles (role to endpoint name), `reach` (how a role on another endpoint is reached, site-provided: the harness reads the published port back and never computes an address) and an optional `registry`. Loaded from the file `RALPHD_L2_PLACEMENT` names; with it unset, or `all-local`, every role is on the local daemon and reaches the others by container name. |
+| `ImageSet` | `ImageSet.plan(placement)` assembles one build context per role (controller, worker, cli, git) and tags each `<registry>/l2/<role>:<hash>` over the context's files, mode bits and the base image's digest, so the same inputs give the same tag on any host and one changed byte gives a new one. A wheel is hashed by its members' names and bytes, not its zip timestamps. `ensure()` per endpoint: the tag is in the daemon (`local`), else with a registry and the endpoint's platform in the registry's manifest list, pull (`pulled`), else build (`built`, for the union of the registry's platforms and the endpoint's, pushed when a registry is set). With no registry the image is built on the endpoint's own daemon, which is the default. |
+| `Stack` | `Stack.up(placement, images, attempt=...)` is a context manager: a network per endpoint, a state volume per role, the containers (per-endpoint cpuset from `RALPHD_L2_CPUSET=<endpoint>=<cpus>,...`), then it waits for both workers to register. `stack.get(path)` reads the controller from inside the CLI container. |
+| `Scenario` | `with stack.scenario(deadline=60) as sc:` gives one test its own run id (`s-<attempt>-<n>`, also the job id), its own label namespace (`ns=<id>`, added to the worker chosen for it before the submit, required by its job, removed on exit), its own bare repo in the git container and its own deadline. `sc.submit("happy")` runs a mockagent scenario (a path, or a name in `src/ralphd/testing/l2/scenarios/`) and returns a `Run`, which ends in the job's terminal state or in `timeout` when the deadline sent the abort (the worker then kills the engine's tree). Everything is read back through the controller: `run.job()`, `run.tasks()`, `sc.events()`, `sc.observed()`. |
+| fault proxy | `sc.fault("drop" / "stall" / "blackhole")` puts a fault on the scenario's own route. The CLI container runs one proxy process (`faultproxy.py`) with a named route per scenario to the controller, and the scenario's client goes through its route once it has one. A fault changes what that scenario's client sees (`RouteFault`) and nothing else: another scenario's route is not on it, and the workers' own connections to the controller do not go through it. `sc.clear_fault()` lifts it, and a route is back to `pass` when the scenario closes. |
+
+Cleanup is by label. Every container, network and volume carries `ralphd.ci=<attempt id>`, a creator
+(`ralphd.ci.owner`) and a creation time, and its id is recorded as it is created. Teardown runs on
+success, failure and timeout alike: it removes by the recorded ids, then lists what still carries
+the attempt's label and removes that by exact id, and a leftover is a `CleanupError`. The harness
+never runs a filtered `prune` or a wildcard remove; a guard over its source fails on both. A session
+that is SIGKILLed runs no teardown, so `Stack.up` starts every session with `reap_stale`, before it
+creates anything: it removes an attempt whose creating process is gone (same machine) or that is older than three hours (created
+elsewhere), and leaves a live sibling session's stack alone. The same reap is
+`python -m ralphd.testing.l2 reap --stale`, or `--attempt <id>` for one attempt.
+
+Records name placement keys, never hosts. Logs (the `ralphd.l2` logger) and records
+(`RALPHD_L2_RECORDS`, a JSON-lines file) map endpoint URLs to `endpoint:<name>`, published addresses to
+`reach:<role>` and the registry to `<registry>`, in every command, event and error.
+
+Tests: `tests/component/distributed/test_l2_*.py` drive the harness against a fake docker daemon
+(`tests/l2_fakes.py`: tag stability, pull-versus-build, the label on everything asked for, the
+guard, the reap, the records). `tests/e2e/test_l2_cleanup_docker.py` runs four nodes against the
+host's daemon, one after teardown on success, failure and timeout and one after a SIGKILLed session
+and the session-start reap, each asking plain `docker` for the attempt's label. Run them alone:
+
+    python -m pytest -q tests/e2e/test_l2_cleanup_docker.py
+
+The first run builds the four role images (a minute or two); later runs find them by tag.
+
+### Scenarios, concurrency and the gate nodes
+
+Scenarios share the session's stack, up to `RALPHD_L2_CONCURRENCY` open at once (default 8): a
+scenario over the bound waits for a free slot instead of starting. Workers are chosen round-robin
+unless a test names one. `stack.crosstalk([a, b])` takes the scenarios open together and returns a
+problem for each foreign `ns` label held by a worker, foreign run id in a run's events, foreign
+commit in a repo, and job that ran on a worker its label was not on. The fixtures are in
+`tests/e2e/conftest.py`: `l2_stack` (one per session, from `RALPHD_L2_PLACEMENT`) and `scenario`
+(one per test).
+
+The `gate` marker names the e2e nodes that run in the pull-request gate (`-m "e2e and gate"`), the
+others run in the full matrix. It is set by hand, together with the e2e layer, and these nodes carry it:
+
+- `tests/e2e/test_l2_scenarios_docker.py`: a happy path ending `succeeded` and read back through
+  the controller, an agent that exits nonzero ending `failed`, and an agent that hangs ending at the
+  scenario's deadline (`timeout`, the job `aborted`);
+- `tests/e2e/test_l2_install_variants_docker.py`: one worker per install variant, built from the
+  tree's wheel, that signs up and finishes a stub job. `pipx` installs the wheel with pipx
+  (`~/.local/pipx/venvs/ralphd`) and the engine and the mockagent launchers run from that venv.
+  `pipuser` is `pip install --user` on Python 3.11 into a home populated before the install (an
+  ambient `~/.pi/agent/models.json` naming a provider nothing in the run names), with no
+  `PYTHONUSERBASE`, and the engine runs with that `$HOME` (`L2_ENGINE_HOME`). The node asserts the
+  floor interpreter, ralphd imported from the home's user site, `ralphctl` resolved into the user
+  base, no PEP 668 marker and the ambient file left as it was. The engine rebuilds
+  `~/.pi/agent/skills` at startup by design, so no skill is placed there.
+  `stack.variant_worker("pipx")` starts one such worker next to the stack's own and removes it by
+  its recorded id on exit.
+
+The other four variants run in the full matrix, in `tests/e2e/test_l2_install_variants_matrix_docker.py`
+(docker, not `gate`). The six variants together run Python 3.11 through 3.14:
+
+| variant | image | Python | install |
+|---|---|---|---|
+| `pipx` | `worker-pipx` | 3.12 | `pipx install` of the wheel |
+| `pipuser` | `worker-pipuser` | 3.11 (the floor) | `pip install --user` under the hostile `$HOME` |
+| `uvtool` | `worker-uvtool` | 3.14 (the newest supported) | `uv tool install` of the wheel from the image's own interpreter |
+| `venv` | `worker-venv` | 3.13 | `python -m venv` and `pip install` of the wheel |
+| `jobimage` | `worker-jobimage` | 3.12 | the job image's shape: system-wide `pip install` as root, the uid-1000 `agent` account, `HOME=/home/agent` |
+| `selfdev` | `worker-selfdev` | 3.13 | the self-dev host: `pip install --user --break-system-packages` on the PEP 668 `/usr/bin/python3` with `PYTHONUSERBASE` exported, so `~/.local/bin/ralphctl` starts `#!/usr/bin/python3` |
+
+What the dev-layout cells checked, and where each guarantee is checked now (the cells, their
+Jenkinsfile stage and their test module are removed, and
+`tests/unit/test_dev_layout_removal_guard.py` fails when one of the three files reappears or a
+lane references one):
+
+- ralphd imports from the user base that `$HOME` decides, with `PYTHONUSERBASE` unset: the
+  `pipuser` node. With it exported: the `selfdev` node.
+- the console scripts resolve into the user base's `bin`, never a system copy: the `selfdev` node
+  (`command -v ralphctl`) and the `pipuser` node.
+- a PEP 668 interpreter takes the install only with `--break-system-packages` and only into the
+  user base: the `selfdev` node (the marker is present, ralphd is in the user site and nowhere
+  else). An interpreter without the marker installs without the flag: the `pipuser` node.
+- an ambient `~/.pi/agent/models.json` is left alone, and its provider is one no fixture names:
+  the `pipuser` node, and `tests/component/distributed/test_l2_images.py`'s decoy-name node.
+- a suite run does not delete a skill a developer placed (the #83 class): L1, because only the
+  test suite's own `$HOME` can observe it, in `tests/component/docs/test_hermetic_environment.py`
+  (`test_sentinel_files_in_a_fake_real_home_are_hidden_from_a_component_test`).
+- what is about `scripts/host_like_dev_layout.sh` itself (it refuses a venv interpreter, the order
+  of its population and install, the PEP 668 flag decision, the tier selection and its shape
+  check, its exit status, its header's claims) stays L1 in
+  `tests/component/docs/test_host_like_dev_layout_mechanics.py`, with the script's install
+  recorded by a stub interpreter instead of performed.
+
+`tests/e2e/test_l2_concurrency_docker.py` (full matrix) runs two scenarios at once, on two workers
+and on one, and checks `crosstalk` and each scenario's own events and repo, and it sets a fault on
+scenario A's route while B's job runs and finds A faulted and B finished `succeeded`.
+`tests/component/distributed/test_l2_scenario.py` covers the same objects against the fake daemon
+and real loopback sockets: two routes of the proxy in each mode, the scenario's own id, label,
+repo and deadline, the bound, and `crosstalk` over planted foreign data.
+
+Recipes. Run one node alone (each needs the daemon, and the first run builds the images):
+
+    python -m pytest -q tests/e2e/test_l2_scenarios_docker.py -k happy
+    python -m pytest -q tests/e2e/test_l2_install_variants_docker.py -k pipx
+    python -m pytest -q tests/e2e/test_l2_install_variants_matrix_docker.py -k uv_tool
+    python -m pytest -q tests/e2e/test_l2_concurrency_docker.py
+
+The gate set is `python -m pytest -q -m "e2e and gate"`. Fewer scenarios at once:
+`RALPHD_L2_CONCURRENCY=2`. A stack killed mid-run is reaped by `python -m ralphd.testing.l2 reap
+--stale`.
+
+## mockmodel: a scripted model endpoint for tests
+
+`python -m ralphd.testing.mockmodel serve` (package `src/ralphd/testing/mockmodel/`) is an HTTP
+server that answers the model APIs the engine's clients call, from the same scenario files
+mockagent reads. It binds loopback only: `--host` takes a loopback address or `localhost`
+(default `127.0.0.1`), and any other host, `0.0.0.0` and `::` included, is refused with exit
+status 2 before a socket is made (`MockModel` raises `ValueError` for one). An IPv6 loopback
+(`::1`) is served over an IPv6 socket and printed bracketed (`http://[::1]:PORT`), and
+`localhost` binds `127.0.0.1`. A bind the host itself refuses (a port in use, `::1` where IPv6
+is switched off) exits 1 with a `cannot bind` message and writes no port file. `--port 0` picks a
+free port, `--port-file FILE` writes it, and the first line on stdout is `mockmodel listening on
+http://HOST:PORT`. It needs no credential and makes no outbound call. In a test,
+`MockModel(scenario)` from `ralphd.testing.mockmodel.server` is the same server in-process
+(`.url`, `.requests`, `.add_fault`). `list` and `path` print the shared scenarios, as for
+mockagent. It ships in the wheel.
+
+### Shapes
+
+| shape | routes | stream | the engine's client that speaks it |
+|---|---|---|---|
+| OpenAI responses | `POST /v1/responses` (also `/responses`) | SSE: `response.created` to `response.completed`, with usage | `ralphd.harness.codex` over the `codex` CLI |
+| Anthropic messages | `POST /v1/messages` | SSE: `message_start` to `message_stop`, thinking then text blocks | `ralphd.harness.claude_code` over the Claude CLI |
+| Bedrock runtime (the gateway shape) | `POST /model/<id>/converse`, `/converse-stream`, `/invoke`, `/invoke-with-response-stream` | AWS event stream (length and CRC32 framed); `invoke-with-response-stream` carries Anthropic events in `chunk` frames | the same Claude wrapper with the CLI set to Bedrock |
+
+The reply is the scenario's answer for the hat the request's text addresses (hats are found as
+mockagent finds them). `claim` becomes the reply text (the contract JSON after the claim's
+line), `think` a reasoning block, `emit_usage` the reported usage, and `fail` a 500. Steps that
+are an agent's own side effects (`tool_call`, `file_edit`, `hang`, `ignore_signal`) are not a
+model's and are skipped. Visits are counted per hat in the server. A structured-output side
+request (Claude Code asks one to name its session) is answered from its schema and is neither
+a visit nor a target of a fault. `GET /_mockmodel/requests` (or `.requests`) lists every model
+call: shape, path, hat, fault, whether the whole reply was `delivered`, `frames` written and
+`elapsed_s`.
+
+The shape nodes (`tests/component/engine/test_mockmodel_shapes.py`) run the wrapper the engine
+spawns against a live server and check that the reply the engine's own router validator
+accepts is the scenario's. The Claude CLI ships in the `claude-agent-sdk` wheel (the `dev`
+extra). The wrapper scrubs the routing variables from its own environment, so the node hands
+it a launcher as `RALPHD_CLAUDE_CLI_PATH` that sets them for the CLI alone
+(`tests/mockmodel_clients.py`). The `codex` node needs the `codex` executable, which the job
+image installs: a lane without it reports that node as skipped, and the wire node beside it
+still reads the responses stream event by event.
+
+### Faults
+
+A fault is queued with `POST /_mockmodel/fault` (`{"fault": KIND, "count": N or null,
+"status": 5xx, "delay_s": S, "retry": bool}`), with `--fault KIND[:COUNT]` on the command line,
+or for one request with the `X-Mockmodel-Fault` header. Queued faults are taken in order, one
+per model call, each lasting `count` calls (default 1, `null` until `POST /_mockmodel/reset`).
+
+| fault | what the client sees |
+|---|---|
+| `429` | status 429 in the shape's own error body (`rate_limit_error`, `ThrottlingException`) |
+| `5xx` | status 503 (or `status`), the shape's server-error body (`ServiceUnavailableException` for Bedrock) |
+| `truncated` | the reply cut in half and the connection dropped with no closing frame |
+| `slow` | each frame (or the whole reply) held back `delay_s` (default 0.2 s) |
+
+An error reply carries `x-should-retry: false` (the header the SDKs obey) unless `retry` is
+true, so one instructed fault is not turned into minutes of client backoff. The fault nodes
+(`tests/component/engine/test_mockmodel_faults.py`) instruct each fault over the wire, run the
+claude-code wrapper against it and read the result: the 429 and 5xx end the stream with an
+error the engine's `faults.classify_fault` calls `infra` (families `backpressure` and
+`http-5xx`), the truncated stream is cut and the CLI's own retry completes, and the slow
+stream completes paced by its pauses.
+
+### No route out, no credential
+
+`tests/component/engine/test_mockmodel_offline.py` runs mockagent (two front-ends) and
+mockmodel (three shapes) as real processes with no variable named like a credential, each
+started through `tests/no_route.py`. That launcher installs a seccomp filter before it execs the
+program. The kernel applies it to the program and to every process below it (a shell, a
+`run_shell` step's children, `python -I`, `env -i`, a native binary): `connect` to any address,
+`sendto` with a destination, `sendmsg`, `sendmmsg` and `io_uring_setup` fail with EPERM, while
+binding, accepting and answering on loopback still work. A start-up guard (`sitecustomize`, an
+audit hook) also records any connect or name lookup a Python process tries outside loopback. The
+proof nodes run first: a Python connect and lookup are refused and recorded, and a mockagent
+scenario whose `run_shell` step probes a listener the test owns (on the host's non-loopback
+address, where it has one) through `bash`'s `/dev/tcp`, `python -I` and `env -i` reaches it
+unguarded and does not reach it guarded. A last node shows that mockmodel refuses to bind outside
+loopback. The credential check reads the running server's own
+`/proc/<pid>/environ`. The clients the shape nodes drive do need a placeholder token in their
+own environment (the harness wrappers insist on one), which mockmodel never reads.
+
+`tests/component/install/test_wheel_ships_mocks.py` builds a wheel from the tree
+(`python -m build --wheel --no-isolation`) and fails unless it holds `ralphd.testing.mockagent`,
+`ralphd.testing.mockmodel` and every file of the shared scenario directory, then runs both
+entry points from the unpacked wheel alone.
 
 ## Loop-driving tests must be bounded
 
@@ -184,14 +830,14 @@ reaches a terminal phase -- and a bare `asyncio.run(...)` over either one hangs
 the test process, and with it whichever lane collected that test. Bound the
 await instead: `asyncio.run(asyncio.wait_for(coro, timeout))`, or a per-module
 `_bounded(coro, timeout=30.0)` helper when several call sites in one module
-need the same wrapping (`tests/test_peer_verdict_gate.py` and `tests/test_
+need the same wrapping (`tests/component/judges/test_peer_verdict_gate.py` and `tests/test_
 peer_plan_review_gate.py` both added one for task 072). A bound written in the
 module that only *imports* a loop-driving helper from elsewhere does not reach
 an `asyncio.run(...)` inside that helper's own module -- the helper's own
 module needs its own bound, which is exactly what task 072's second commit
 had to add after its first missed it.
 
-`tests/test_loop_driving_await_guard.py` (task 073, steer 001 §2) enforces
+`tests/unit/test_loop_driving_await_guard.py` (task 073, steer 001 §2) enforces
 this for the three named calls: it fails on a NEW bare `asyncio.run(...)` over
 any of them, in any module under `tests/`, against a per-file allowlist of the
 pre-existing occurrences it grandfathers (`LOOP_DRIVING_AWAIT_ALLOWLIST`,
@@ -202,7 +848,7 @@ never a deleted assertion, to make the guard pass.
 
 ## Budgets
 
-Two different things are checked under this name, by `tests/test_tier_budgets.py`:
+Two different things are checked under this name, by `tests/component/docs/test_tier_budgets.py`:
 
 * **Wall clock (recorded).** Measuring a tier's wall clock means *running* it,
   which no per-task check can afford (the fast tier is minutes), so the table
@@ -210,9 +856,10 @@ Two different things are checked under this name, by `tests/test_tier_budgets.py
   it and against the PRD's own target, with a miss stated with its measured
   number rather than rounded quietly into compliance.
 * **Collected count (live, in code).** How many tests and modules `smoke`/
-  `fast` collect right now is asked of pytest itself at check time and
+  `fast` collect right now, and how many each of the three layers (`unit`,
+  `component`, `e2e`) collects, is asked of pytest itself at check time and
   compared against a ratcheting ceiling, `TIER_CEILINGS` in
-  `tests/test_tier_budgets.py` -- a code constant, not a cell in the table
+  `tests/component/docs/test_tier_budgets.py` -- a code constant, not a cell in the table
   below, so it cannot go stale silently when this file is edited. A ceiling
   moves only with the measured count named in the commit message that moves
   it; neither the count nor its history is written into this doc or into a
@@ -227,62 +874,19 @@ Two different things are checked under this name, by `tests/test_tier_budgets.py
 | dev-layout, `PYTHONUSERBASE` unset (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE=unset scripts/host_like_dev_layout.sh` | 2047.32 s | 3600 s | < 900 s (15 min) | MISSED -- 2047.32 s measured against the 900 s target |
 | dev-layout, `PYTHONUSERBASE` exported (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `scripts/host_like_dev_layout.sh` (default mode, no `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE` override) | 2146.54 s | 3600 s | < 900 s (15 min) | MISSED -- 2146.54 s measured against the 900 s target |
 
-**The two dev-layout rows above are retired measurements (task 076, steer
-008).** `scripts/host_like_dev_layout.sh` no longer runs the whole suite
-unfiltered by default: its own `pytest` invocation now adds `-m fast` unless
-a caller names a different tier through `HOST_LIKE_DEV_LAYOUT_TIER` (see the
-script's own header), including the literal value `unfiltered`, which
-reproduces exactly the recipe the two rows above measured. A value that is
-not even shaped like a marker expression (blank, unbalanced parentheses, a
-character no marker expression uses) is refused by the script with exit 2
-before its install step; whether a shape-valid expression *means* anything is
-pytest's own judgement and surfaces as pytest's usage error. Both rows are
-kept verbatim -- same recipe text, same wall clock, same budget columns --
-because they are still the only measurement this repo has of that unfiltered
-invocation; they are labelled as retired rather than deleted or rewritten to
-a recipe they were never run against. The lane itself (task 077's container
-matrix) now runs each cell under the `fast` selection: the docker and
-browser tiers that selection drops are already covered at the gate-blocking
-level by the Jenkinsfile's Docker and Browser lanes and do not vary with the interpreter
-a dev-layout cell varies, so the six cells lose no coverage that varies with
-the axis under test. No fresh dev-layout wall-clock measurement exists yet
-for the `-m fast` selection; task 077's own container matrix cells are the
-mechanism that will produce one, as a CI build verdict, never as a locally
-recorded lane sweep (standing rule 1). The pipeline's own per-cell budget
-(the Jenkinsfile's 120-minute cell timeout -- raised from 60 by task 035 (steer
-026 §4) because 60 was already marginal (58 min observed at `bd284e79` with
-no interference) and task 035's own cure adds real per-attempt wall time to
-any cell whose startup watchdog has to re-arm under contention; `docs/ci.md`'s
-matching table entry carries the same figure) is sized to that `-m fast`
-selection's ~80 s parallel wall clock plus a cell's own image pull and, for
-the `ubuntu:24.04` cell only, its `apt-get install python3 python3-pip`
-step -- not to the 3600 s ceiling the two retired rows above were measured
-against, which was sized to the unfiltered whole suite this lane no longer
-runs.
-
-**Task cure-01-01-2 (task 018 criterion 3) adds one more pass on top of that
-`-m fast` default, for the exact no-override, no-extra-argument shape
-the nightly cell calls the script with.** `-m fast` alone left the
-`nightly`-marked nodes and `tests/test_host_like_dev_layout_script.py`'s own
-nodes -- neither `fast` nor `smoke` nor `docker` nor `browser` -- uncovered
-by any CI lane: not this cell (it never selected them), not
-the Jenkinsfile's tier lanes (its Docker and Browser lanes do not select
-them either). The script now runs a second pytest invocation afterwards, in
-the same already-built `$HOME`/user base (no re-install), selecting `-m
-"not fast and not smoke and not docker and not browser"` -- exactly that
-leftover set, since `tests/conftest.py`'s derivation stamps every collected
-node with exactly one of `fast`/`docker`/`browser`/that leftover. Passing an
-explicit `HOST_LIKE_DEV_LAYOUT_TIER` (even the literal value `fast`) or any
-pytest argument of the caller's own (a node id, a path, `--collect-only`)
-disables the addition, so a targeted or `--collect-only` invocation still
-runs exactly what it asked for. The script's own exit code is nonzero if
-either pass is, so a regression in the previously-uncovered set now fails
-the nightly cell instead of passing silently. This adds real wall time to
-the cell (the leftover set includes real editable-install-driven tests in
-its own module) but no new bound: the cell's existing 120-minute
-timeout is unchanged, and neither this table nor `docs/ci.md` is edited for
-it, per the standing prohibition on raising a
-bound to make a requirement pass.
+**The two dev-layout rows above are retired measurements, kept verbatim as history.** They timed
+`scripts/host_like_dev_layout.sh` running the whole suite unfiltered, from the nightly container
+matrix of dev-layout cells that once ran it. That matrix, its Jenkinsfile stage and its test module
+are removed ([above](#scenarios-concurrency-and-the-gate-nodes)), and no CI lane runs the script today: it is a
+developer's own host-layout run. Its default selection is now `-m fast` followed by a second pass
+over the nodes that are neither `fast` nor `docker` nor `browser`. `HOST_LIKE_DEV_LAYOUT_TIER`
+names another selection, and its literal value `unfiltered` reproduces the recipe the two rows
+measured. What the script does is checked at L1 by
+`tests/component/docs/test_host_like_dev_layout_mechanics.py` and
+`tests/component/docs/test_host_like_dev_layout_supplemental_run.py`, not by a wall-clock row. The
+rows keep their recipe text, wall clock and budget columns because they are the only measurement of
+that unfiltered invocation; they are labelled retired rather than rewritten to a recipe they were
+never run against.
 
 ## When a tier goes over budget
 
@@ -293,7 +897,7 @@ answers, in order of preference:
    module in-process) so the tier stays inside its ceiling;
 2. move the expensive coverage to the tier that can afford it -- a module that
    spawns a real engine belongs in `fast`, a docker-dependent one in nightly;
-3. raise the ceiling -- `TIER_CEILINGS` in `tests/test_tier_budgets.py` for a
+3. raise the ceiling -- `TIER_CEILINGS` in `tests/component/docs/test_tier_budgets.py` for a
    collected-count ceiling, the `budget wall clock` column above for a
    wall-clock one -- and name the measurement that earned the raise in the
    raising commit's OWN message, never as a fresh row or cell edited into
@@ -304,40 +908,44 @@ answers, in order of preference:
 
 Deleting or loosening the assertion is not on that list.
 
-### The stub-`pi` flow lane (`tests/flows/`)
+### The stub-`pi` flow lane (the `test_flow_*.py` modules)
 
-The flow modules requirement G.5 asks for live in their own directory, are
+The flow modules requirement G.5 asks for are `test_flow_*.py` modules, are
 `fast`-only by rule 3 above (each one spawns a real engine), and each has to
-stay under 20 s serial. Measured serially in this container, one module per
-invocation (`.venv/bin/python -m pytest -q tests/flows/<module>.py`):
+stay under 20 s serial. The ones the area table places in `engine`, `judges` and
+`spend` live under `tests/component/<area>/` and ask for the stub-`pi` precondition
+(`require_stub_pi` in `tests/conftest.py`) through `pytestmark`, as does the hub flow (`tests/component/hub/test_flow_hub_live.py`); the
+reading and assertion helpers are `tests/flowlib.py`.
+Measured serially in this container, one module per invocation
+(`.venv/bin/python -m pytest -q <module path>`):
 
 | module | wall clock |
 |---|---|
-| `tests/flows/test_flow_happy_path.py` | 1.41 s |
-| `tests/flows/test_flow_review_replan_pause.py` | 2.40 s |
-| `tests/flows/test_flow_petition_adjudication.py` | 1.40 s |
-| `tests/flows/test_flow_cure_pass.py` | 1.59 s |
-| `tests/flows/test_flow_validation_ladder.py` | 2.32 s |
-| `tests/flows/test_flow_peer_gates.py` | 2.13 s |
-| the whole directory (`tests/flows`) | 10.81 s |
+| `tests/component/engine/test_flow_happy_path.py` | 1.41 s |
+| `tests/component/judges/test_flow_review_replan_pause.py` | 2.40 s |
+| `tests/component/judges/test_flow_petition_adjudication.py` | 1.40 s |
+| `tests/component/engine/test_flow_cure_pass.py` | 1.59 s |
+| `tests/component/judges/test_flow_validation_ladder.py` | 2.32 s |
+| `tests/component/judges/test_flow_peer_gates.py` | 2.13 s |
 
-That table is prose, not the budget table `tests/test_tier_budgets.py` parses
+That table is prose, not the budget table `tests/component/docs/test_tier_budgets.py` parses
 (the one under "## Budgets" above): this one carries no `wall clock`/`budget
-wall clock` header pair, so the guard leaves it alone. The 10.81 s the
-directory adds is inside the fast lane's own recorded measurement above.
+wall clock` header pair, so the guard leaves it alone.
 
 ### The stub Claude Code CLI (`tests/stub-claude/claude`)
 
 Beside stub-`pi`, `tests/stub-claude/claude` is a fake Claude Code CLI that the
 real `claude_agent_sdk.query()` drives over the stream-json control protocol
-(`cli_path` or `RALPHD_CLAUDE_CLI_PATH`). Its scenarios and every `STUB_CLAUDE_*`
-knob are documented in the script's module docstring, and
-`tests/test_stub_claude.py` (smoke) covers each scenario.
+(`cli_path` or `RALPHD_CLAUDE_CLI_PATH`). It is a shim over mockagent (see "The stub shims and the `STUB_*`
+ratchet"). Its scenarios and every `STUB_CLAUDE_*` knob are documented in the docstring of
+`src/ralphd/testing/mockagent/legacy/claude.py`, and
+`tests/component/docs/test_stub_claude.py` (smoke) covers each scenario.
 
 ### The stub Codex CLI (`tests/stub-codex/codex`)
 
 `tests/stub-codex/codex` is a fake `codex` CLI for the codex harness
-(`RALPHD_CODEX_CLI_PATH`). It answers `--version` with `codex-cli
+(`RALPHD_CODEX_CLI_PATH`), a shim over mockagent whose behaviour lives in
+`src/ralphd/testing/mockagent/legacy/codex.py`. It answers `--version` with `codex-cli
 $STUB_CODEX_VERSION` (default `0.156.1`), reads the prompt from stdin, writes
 its observations (argv, env, cwd, uid, pid, stdin, the `$CODEX_HOME/config.toml`
 text) as JSON to `$STUB_CODEX_OBSERVE`, and replays the `codex exec --json`
@@ -351,5 +959,5 @@ event stream of the scenario `$STUB_CODEX_SCENARIO` selects: `text` (default),
 (`STUB_CODEX_TEXT`, `STUB_CODEX_USAGE`, `STUB_CODEX_SILENT`,
 `STUB_CODEX_SLEEP_BEFORE`, `STUB_CODEX_CHILD_PIDFILE`, `STUB_CODEX_WRITE_FILE`,
 `STUB_CODEX_HANG_CLAIM`, `STUB_RUN_DIR`) are documented in the script's module docstring, and
-`tests/test_stub_codex.py` covers each scenario and the observation file. The
+`tests/component/docs/test_stub_codex.py` covers each scenario and the observation file. The
 stub touches no network and needs no credential.

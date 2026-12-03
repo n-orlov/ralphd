@@ -1,0 +1,11 @@
+name: agent-fail
+description: the worker exits nonzero after producing traffic, every time (the engine's own ladder fails the run)
+expect: {state: failed}
+phases:
+  planning:
+    - claim:
+        tasks:
+          - {id: "001", title: "write part one", successCriteria: "part1.txt exists"}
+  worker:
+    - think: "Trying task {task_id}."
+    - fail: {exit: 1, text: "mockagent: deliberate work failure"}

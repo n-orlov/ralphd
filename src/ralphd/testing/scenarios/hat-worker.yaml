@@ -1,0 +1,10 @@
+name: hat-worker
+description: the worker does real work in the workspace for each task and claims it complete
+expect: {state: succeeded}
+phases:
+  worker:
+    - think: "Writing the file for task {task_id}."
+    - tool_call: {name: bash, args: {command: "echo checking"}, run: true}
+    - file_edit: {path: "out/task-{task_id}.txt", content: "{run_id} task {task_id} visit {visit}\n"}
+    - emit_usage: {input_tokens: 1200, output_tokens: 80}
+    - claim: complete

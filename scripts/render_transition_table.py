@@ -5,7 +5,7 @@ markdown block `docs/architecture.md` embeds between the
 `<!-- END GENERATED TRANSITION TABLE -->` markers.
 
 Task 016 (requirement B follow-through): the table in the docs is not a
-hand copy — this script (and `tests/test_transitions.py`, which
+hand copy — this script (and `tests/component/engine/test_transitions.py`, which
 calls the same function) is the ONLY place that turns `transitions.py`'s
 data into prose, so a changed table entry shows up as doc drift instead of
 silently going stale.
@@ -39,7 +39,7 @@ END_MARKER = "<!-- END GENERATED TRANSITION TABLE -->"
 # `TASK_STATUS_VIGILANT_DELTA`, composed by `task_status_table_for`), which
 # governs one task record's `status` field rather than the run's own FSM
 # position. Same discipline as the block above: generated, never
-# hand-edited, drift caught by `tests/test_transitions.py`. It exists
+# hand-edited, drift caught by `tests/component/engine/test_transitions.py`. It exists
 # because `superseded` is a real transition TARGET the engine writes
 # (`state.supersede_task`) and a table nobody renders is a table nobody
 # reads.
@@ -117,7 +117,7 @@ def render() -> str:
         f"Generated from `src/ralphd/engine/transitions.py` by "
         f"`scripts/render_transition_table.py` — do not hand-edit this "
         f"block; regenerate it with `python scripts/render_transition_table.py "
-        f"--write` and let `tests/test_transitions.py` catch drift. "
+        f"--write` and let `tests/component/engine/test_transitions.py` catch drift. "
         f"Entry state: `{transitions.ENTRY_STATE}`. Run-terminal states "
         f"(`status.json`'s top-level `state`, not a step state): "
         f"{', '.join(f'`{s}`' for s in transitions.RUN_TERMINAL_STATES)}."
@@ -193,7 +193,7 @@ def render_task_status_table() -> str:
         f"`scripts/render_transition_table.py` — do not hand-edit this "
         f"block; regenerate it with `python "
         f"scripts/render_transition_table.py --write` and let "
-        f"`tests/test_transitions.py` catch drift. This table governs one "
+        f"`tests/component/engine/test_transitions.py` catch drift. This table governs one "
         f"`tasks.json` record's `status` field, not the run's own FSM "
         f"position. Every move here is applied by the harness at a step "
         f"transition, never written by an agent itself; "

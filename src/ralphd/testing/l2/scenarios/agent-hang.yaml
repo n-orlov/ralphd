@@ -1,0 +1,11 @@
+name: agent-hang
+description: the worker emits a message then hangs, ignoring SIGINT/SIGTERM; only the harness deadline ends it
+expect: {state: timeout}
+phases:
+  planning:
+    - claim:
+        tasks:
+          - {id: "001", title: "write part one", successCriteria: "part1.txt exists"}
+  worker:
+    - ignore_signal: true
+    - hang
