@@ -80,6 +80,22 @@ def shardLabel(Map shard) {
   return shard.docker ? dockerAgentLabel() : agentLabel()
 }
 
+// What FALLBACK_AGENT_LABEL names, empty when it is not set: where a shard whose agent was lost
+// runs its one more try. Empty keeps the retry on the shard's own label.
+def fallbackLabel() {
+  return (params.FALLBACK_AGENT_LABEL ?: '').trim()
+}
+
+// The label the attempt-th try (1 is the first) of a shard's node block asks for. The first try is
+// always the shard's own label. A second try exists only after the agent was lost (the retry's
+// agent() condition), and asks for the fallback label when one is set, else the shard's own label again.
+def shardAttemptLabel(Map shard, int attempt) {
+  if (attempt > 1 && fallbackLabel()) {
+    return fallbackLabel()
+  }
+  return shardLabel(shard)
+}
+
 // The one label Prepare builds the images on: the docker agents, where the docker shards and the
 // l2 lanes run them.
 def imageAgentLabel() {
@@ -164,10 +180,13 @@ def wheelhousePath() {
 }
 
 // Every distinct label a configured stage of this build runs on: the shards' two label
-// parameters, the image node, and the lanes' labels, plus the full matrix's lanes and its
+// parameters, the fallback label when set, the image node, and the lanes' labels, plus the full matrix's lanes and its
 // Arm64 stage's ARM64_AGENT_LABEL only when the full matrix runs (the Arm64 stage's own `when`).
 def stageLabels() {
   def labels = [agentLabel(), dockerAgentLabel(), imageAgentLabel()]
+  if (fallbackLabel()) {
+    labels << fallbackLabel()
+  }
   def lanes = GATE_LANES + (env.CI_NIGHTLY == 'true' ? FULL_LANES : [])
   for (int i = 0; i < lanes.size(); i++) {
     labels << laneLabel(lanes[i])
@@ -245,8 +264,9 @@ def stashLane(String id) {
 def shardBranch(Map shard) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+      def attempt = 0
       retry(count: 2, conditions: [agent(), nonresumable()]) {
-        node(shardLabel(shard)) {
+        node(shardAttemptLabel(shard, ++attempt)) {
           stage(shard.id) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
@@ -350,6 +370,8 @@ pipeline {
            description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the default dedicated label')
     string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full, and of the one node Prepare builds the images on (the browser lanes queue there too while IMAGE_REGISTRY is empty). Empty: the same as AGENT_LABEL')
+    string(name: 'FALLBACK_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label a shard asks for on its one more try after its agent was lost (the first try is always its own label). Empty: the retry asks for the shard own label again. A test failure is never retried. Name agents that carry what the shard needs (a docker host for the e2e-gate shards)')
     string(name: 'AGENT_WAIT_SCALE', defaultValue: '1',
            description: 'Scale of the tests event-wait bound (60 s times this) on the agents AGENT_LABEL selects. 1 is a fast agent; a slower class sets a larger value. Not a positive number: 1')
     string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: '',

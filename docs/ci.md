@@ -120,6 +120,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 |---|---|---|
 | `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate and Browser full when `IMAGE_REGISTRY` is set; empty means the default |
 | `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards and E2E full (they drive a docker host), the one node Prepare builds the images on, and Browser gate and Browser full while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
+| `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its agent was lost (below); empty means the retry asks for the shard's own label again |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
 | `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
 | `DOCKER_AGENT_WAIT_SCALE` | empty | the same scale for the agents `DOCKER_AGENT_LABEL` selects; empty means `AGENT_WAIT_SCALE` |
@@ -142,7 +143,13 @@ component shards, lint and the browser lanes take no lock.
 **Retry.** Each shard and lane wraps its node block, and nothing else, in `retry(count: 2, conditions:
 [agent(), nonresumable()])`: an agent lost mid-stage runs that one stage once more on a node the label
 still matches, and a test failure (a non-zero exit) is not an agent loss, so it is never retried.
-There is no retry around the Gate stage or a whole lane group.
+A shard's first try always asks for its own label. Its second try asks for `FALLBACK_AGENT_LABEL`
+when that parameter is set, so a shard whose agent was lost is not queued behind the same agents
+again, and for its own label once more when it is empty (the retry count stays at one more try
+either way). A fallback label has to name agents that carry what the shard needs, a docker host for
+the e2e-gate shards, and agents of an architecture Prepare builds a wheelhouse for: the fallback
+label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser lanes, E2E full)
+keep their own label on the retry. There is no retry around the Gate stage or a whole lane group.
 
 The dedicated node has one executor, so its stages run one at a time and none contends with another
 for CPUs: a stage has the node's 8 CPUs to itself and takes `--cpus=4`. Several unit and component tests
@@ -312,7 +319,7 @@ the one step that reaches an index; a complete directory is reused) and copies i
 so there is one wheelhouse and one stash per architecture: the stash is named `wheelhouse-<arch>`
 (`ci/jenkins-wheelhouse.sh stash-name`) and holds only that architecture's directory
 (`stash-includes`). Prepare builds on its own node, then `prepareOtherWheelhouses` visits one node of
-each other label in `stageLabels()` (the shard label parameters, the image node, the lanes' labels,
+each other label in `stageLabels()` (the shard label parameters, `FALLBACK_AGENT_LABEL` when set, the image node, the lanes' labels,
 the full matrix's lanes and `ARM64_AGENT_LABEL` only when the full matrix runs) and builds and stashes there when that node's architecture has
 none yet. Each architecture is therefore built once, natively, and a label has to name agents of one
 architecture. Nothing else builds one: a shard stage, a lane, the
@@ -493,7 +500,7 @@ by content hash. `tests/component/docs/test_jenkinsfile_gate_guard.py` holds the
 check against a planted bad file: a shard stage written by hand and not generated from the plan, a
 shard stage without its bound or over 30 minutes, a literal agent label in a `node()`, the global
 lock (and a lock outside the L2 stages), a retry without the agent condition (or around the whole
-gate), a shard pytest without `--max-worker-restart` or `--timeout`, a shard closure without checkout
+gate), a fallback label that is ignored or asked for on the first try or when empty, a shard pytest without `--max-worker-restart` or `--timeout`, a shard closure without checkout
 and clean (or one that does not stash in `finally`), a coverage file name shared between shards, and
 nine planted collected nodes that no gate or full-matrix selection picks (the union of the plan's
 markers and the lanes' `-m` expressions must equal the node set of `pytest --collect-only`).

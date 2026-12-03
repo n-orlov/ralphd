@@ -140,8 +140,8 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
                  "def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'"):
         if want not in code:
             problems.append(f"the Jenkinsfile lacks {want!r}")
-    if "node(shardLabel(shard))" not in _method(code, "shardBranch"):
-        problems.append("a shard's node() does not take the label of its plan selection")
+    if "node(shardAttemptLabel(shard, ++attempt))" not in _method(code, "shardBranch"):
+        problems.append("a shard's node() does not take the label of its plan selection and attempt")
     if "shard.docker ? dockerAgentLabel() : agentLabel()" not in _method(code, "shardLabel"):
         problems.append("the docker shards do not take the docker label parameter")
     return problems
@@ -246,6 +246,50 @@ def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
         problems.append("a retry other than the two per-stage ones (the whole lane would rerun)")
     if "--reruns" in code or "flaky_infra" in code:
         problems.append("a test rerun is back in the Jenkinsfile")
+    return problems
+
+
+def shard_attempt_label(jenkinsfile: Path, attempt: int, fallback: str, own: str = "own-label") -> str | None:
+    """What `shardAttemptLabel(shard, attempt)` returns when FALLBACK_AGENT_LABEL is `fallback` and the shard's own
+    label is `own`, evaluated from the Jenkinsfile's own method text (its `if` condition and its two returns)."""
+    method = _method(_code(jenkinsfile.read_text()), "shardAttemptLabel")
+    m = re.fullmatch(r"\s*if \(([^\n{}]+)\) \{\s*return ([\w()]+)\s*\}\s*return ([\w()]+)\s*", method)
+    if not m:
+        return None
+    cond, then, other = m.groups()
+    names = {"fallbackLabel()": fallback, "shardLabel(shard)": own}
+    expr = cond.replace("fallbackLabel()", "fallback").replace("&&", " and ").replace("||", " or ")
+    if not re.fullmatch(r"[\w\s<>=!]+", expr):
+        return None
+    try:
+        taken = eval(expr, {"__builtins__": {}}, {"attempt": attempt, "fallback": fallback})
+    except Exception:
+        return None
+    return names.get(then if taken else other)
+
+
+def check_fallback_label(jenkinsfile: Path) -> list[str]:
+    """FALLBACK_AGENT_LABEL is a string parameter that is empty by default. A shard's first try asks for its
+    own label. Its second try (after the agent condition fired) asks for the fallback label when one is set and
+    for its own label again when it is empty. The retry stays one more try and still wraps the node block alone."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    if "string(name: 'FALLBACK_AGENT_LABEL', defaultValue: ''" not in code:
+        problems.append("FALLBACK_AGENT_LABEL is not a string parameter with an empty default")
+    body = _method(code, "shardBranch")
+    if "def attempt = 0" not in body or body.find("def attempt = 0") > body.find(RETRY):
+        problems.append("a shard's attempt counter is not made outside its retry")
+    if "node(shardAttemptLabel(shard, ++attempt))" not in body:
+        problems.append("a shard's node() does not ask shardAttemptLabel for its attempt's label")
+    cases = [(1, "", "own-label"), (2, "", "own-label"), (1, "fb", "own-label"), (2, "fb", "fb"), (3, "fb", "fb")]
+    for attempt, fallback, want in cases:
+        got = shard_attempt_label(jenkinsfile, attempt, fallback)
+        if got != want:
+            problems.append(f"attempt {attempt} with FALLBACK_AGENT_LABEL {fallback!r} asks for {got!r}, not {want!r}")
+    if "(params.FALLBACK_AGENT_LABEL ?: '').trim()" not in _method(code, "fallbackLabel"):
+        problems.append("fallbackLabel() does not read FALLBACK_AGENT_LABEL")
+    if "labels << fallbackLabel()" not in _method(code, "stageLabels"):
+        problems.append("the fallback label's architecture is not prepared (stageLabels lacks it)")
     return problems
 
 
@@ -575,6 +619,10 @@ def test_a_lost_agent_retries_one_stage_and_nothing_else_is_retried():
     assert check_retry_on_a_lost_agent(JENKINSFILE) == []
 
 
+def test_a_lost_agent_re_queues_a_shard_on_the_fallback_label_only_when_one_is_set():
+    assert check_fallback_label(JENKINSFILE) == []
+
+
 def test_a_shard_closure_checks_out_cleans_runs_and_stashes_in_finally():
     assert check_shard_closure(JENKINSFILE) == []
 
@@ -654,7 +702,7 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("literal-shard-label", "node(shardLabel(shard))", "node('ralphd-dedicated')"),
+    ("literal-shard-label", "node(shardAttemptLabel(shard, ++attempt))", "node('ralphd-dedicated')"),
     ("literal-lane-label", "node(laneLabel(lane))", 'node("ralphd-dedicated")'),
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
@@ -701,6 +749,22 @@ def test_the_global_lock_fails(tmp_path, name, old, new):
 def test_a_missing_retry_agent_condition_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
     assert check_retry_on_a_lost_agent(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("fallback-ignored", "attempt > 1 && fallbackLabel()", "false"),
+    ("retry-on-the-fallback-label-even-when-empty", "attempt > 1 && fallbackLabel()", "attempt > 1"),
+    ("first-try-on-the-fallback-label", "attempt > 1 && fallbackLabel()", "fallbackLabel()"),
+    ("shard-ignores-its-attempt", "node(shardAttemptLabel(shard, ++attempt))", "node(shardLabel(shard))"),
+    ("attempt-counter-inside-the-retry", "      def attempt = 0\n      retry(count: 2",
+     "      retry(count: 2"),
+    ("no-fallback-parameter", "string(name: 'FALLBACK_AGENT_LABEL', defaultValue: ''",
+     "string(name: 'FALLBACK_AGENT_LABEL', defaultValue: 'x'"),
+    ("fallback-not-prepared", "    labels << fallbackLabel()\n", ""),
+])
+def test_a_fallback_label_that_is_ignored_or_used_when_empty_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_fallback_label(planted), name
 
 
 def test_a_retry_around_the_whole_gate_fails(tmp_path):
