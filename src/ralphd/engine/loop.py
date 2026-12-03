@@ -2149,14 +2149,16 @@ class LoopSupervisor:
         from a router call.
 
         Called by the step handlers, never from `run_iteration`:
-        `_verify_task` and `_step_generic_hat` (steer) call it BEFORE their
-        own budget, abort, deadline and pause checks; `_step_worker` calls
+        `_step_generic_hat` (steer) calls it BEFORE its own budget, abort,
+        deadline and pause checks, and `_verify_task` before its budget,
+        abort and deadline checks (verify has no pause gate, as before
+        v0.40.2); `_step_worker` calls
         it once a pass is certain to dispatch (so a pass that archives,
         replans or routes elsewhere never pays for a brief) and takes those
         checks again after a call that ran, giving the pass's claim back.
-        Either way an abort, a stop, a pause, the deadline or a `steer
-        --now` that lands while the brief runs is seen before any hat is
-        dispatched, and the phase's own spend-cap check sees its spend.
+        Either way an abort, a stop or the deadline that lands while the
+        brief runs is seen before any hat is dispatched (a pause too, except
+        on verify), and the phase's own spend-cap check sees its spend.
 
         True when a side call was made (whatever its outcome), so a caller
         can re-check what may have changed while it ran."""
