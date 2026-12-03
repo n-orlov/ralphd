@@ -202,6 +202,11 @@ instead). Text can still miss a shadow, so `tests/component/docs/test_jenkinsfil
 venv's python and `docker`. The tier passes only if it runs the worker module through one bounded pytest
 call and then `ci/junit_require.py` on that run's JUnit file, and fails when pytest ran no test, skipped
 them or failed.
+The same module executes the real `ci/jenkins-arm64-worker.sh` the same way, with recording shims for `uname`,
+`ci/jenkins-images.sh` and `ci/jenkins-lane.sh`, and requires one lane call, `arm64-worker 40 <docker-tier image> ...
+-- ci/jenkins-tier.sh arm64-worker`, with `RALPHD_EXPECT_ARCH=arm64`. A lane failure must fail the wrapper, and an
+agent that is not arm64 or an incomplete wheelhouse must fail it before any lane call. Text cannot see an early
+`exec true` or `exit 0` that returns success without the call, so a planted one fails the run.
 
 The full matrix runs every `e2e` and `browser` test in full: E2E full is `-m "e2e and not browser"`, which
 holds the two gate install variants and the four others (`tests/e2e/test_l2_install_variants_docker.py` and

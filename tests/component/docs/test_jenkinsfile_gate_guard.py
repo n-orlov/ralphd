@@ -1077,6 +1077,134 @@ def test_a_planted_tier_that_does_not_run_the_arm64_worker_fails(tmp_path, name,
     assert check_arm64_worker_tier_runs(planted, tmp_path / "run"), name
 
 
+# --- the arm64 wrapper invokes the Docker lane with the worker tier ------------------------------
+# ci/jenkins-arm64-worker.sh is run as bash runs it, in a scratch tree whose ci/jenkins-images.sh,
+# ci/jenkins-lane.sh and uname are recording shims (the wrapper reaches the first two by relative path).
+# The wrapper must call the lane once, as `arm64-worker 40 <docker-tier image> ... -- ci/jenkins-tier.sh
+# arm64-worker`, with RALPHD_EXPECT_ARCH=arm64, whatever the text says: a planted early `exec true` or
+# `exit 0` that returns success without that call must fail the check.
+
+def run_arm64_wrapper(wrapper: Path, root: Path, *, uname: str = "aarch64", lane_status: int = 0,
+                      complete: bool = True) -> tuple[int, list[str]]:
+    """Run ``wrapper`` in a scratch tree under ``root``; its exit status and the lane shim's record,
+    two lines per call (its arguments, then the architecture it was told to expect)."""
+    (root / "ci").mkdir(parents=True)
+    (root / "bin").mkdir()
+    record = root / "lane-calls.txt"
+    shims = {
+        "ci/jenkins-images.sh": "#!/bin/sh\necho lane-browser=browser:shim\necho lane-docker-tier=docker-tier:shim\n",
+        "ci/jenkins-lane.sh": ("#!/bin/sh\n"
+                               f"echo \"ARGS $*\" >> '{record}'\n"
+                               f"echo \"EXPECT_ARCH=$RALPHD_EXPECT_ARCH\" >> '{record}'\n"
+                               f"exit {lane_status}\n"),
+        "bin/uname": f"#!/bin/sh\necho {uname}\n",
+    }
+    for rel, text in shims.items():
+        (root / rel).write_text(text)
+        (root / rel).chmod(0o755)
+    wheelhouse = root / "wheelhouses" / "lock123-arm64"
+    wheelhouse.mkdir(parents=True)
+    if complete:
+        (wheelhouse / ".complete").write_text("")
+    env = {"PATH": f"{root / 'bin'}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+           "HOME": str(root), "LC_ALL": "C", "PY_IMAGE": "python:shim", "WHEELHOUSE_LOCK": "lock123",
+           "WHEELHOUSE": str(wheelhouse)}
+    done = subprocess.run(["bash", str(wrapper)], cwd=root, env=env, capture_output=True, text=True,
+                          timeout=60, check=False)
+    return done.returncode, (record.read_text().splitlines() if record.is_file() else [])
+
+
+def check_arm64_wrapper_invokes_the_lane(wrapper: Path, root: Path) -> list[str]:
+    problems = []
+    status, calls = run_arm64_wrapper(wrapper, root / "ok")
+    if status != 0:
+        problems.append(f"the arm64 wrapper exits {status} on an arm64 agent with a complete wheelhouse")
+    if len(calls) != 2:
+        problems.append(f"the arm64 wrapper called the Docker lane {len(calls) // 2} times, want 1")
+    else:
+        words = calls[0].removeprefix("ARGS ").split()
+        if words[:3] != ["arm64-worker", "40", "docker-tier:shim"] or words[-3:] != [
+                "--", "ci/jenkins-tier.sh", "arm64-worker"]:
+            problems.append(f"the arm64 wrapper ran the lane as {calls[0]!r}, not as arm64-worker 40 "
+                            "<docker-tier image> ... -- ci/jenkins-tier.sh arm64-worker")
+        if calls[1] != "EXPECT_ARCH=arm64":
+            problems.append(f"the arm64 wrapper gave the lane {calls[1]!r}, want RALPHD_EXPECT_ARCH=arm64")
+    status, _ = run_arm64_wrapper(wrapper, root / "failing", lane_status=7)
+    if status == 0:
+        problems.append("the arm64 wrapper exits 0 when the Docker lane fails")
+    for what, kwargs in (("an agent that is not arm64", {"uname": "x86_64"}),
+                         ("a wheelhouse that is not complete", {"complete": False})):
+        status, calls = run_arm64_wrapper(wrapper, root / what.replace(" ", "-"), **kwargs)
+        if status == 0 or calls:
+            problems.append(f"the arm64 wrapper does not refuse {what} before the lane "
+                            f"(exit {status}, {len(calls) // 2} lane calls)")
+    return problems
+
+
+ARM64_WRAPPER = REPO / "ci" / "jenkins-arm64-worker.sh"
+ARM64_LANE_CALL = 'ci/jenkins-lane.sh arm64-worker 40 "$image"'
+ARM64_TIER_WORDS = "-- ci/jenkins-tier.sh arm64-worker"
+
+
+def test_the_arm64_wrapper_invokes_the_docker_lane_with_the_worker_tier_and_the_arm64_expectation(tmp_path):
+    assert check_arm64_wrapper_invokes_the_lane(ARM64_WRAPPER, tmp_path) == []
+
+
+def test_the_arm64_wrapper_passes_the_lane_options_and_its_status_through(tmp_path):
+    status, calls = run_arm64_wrapper(ARM64_WRAPPER, tmp_path / "ok")
+    assert status == 0
+    assert calls[0].startswith("ARGS arm64-worker 40 docker-tier:shim --cpus=4 --memory=12g ")
+    assert calls[0].endswith(" " + ARM64_TIER_WORDS)
+    assert run_arm64_wrapper(ARM64_WRAPPER, tmp_path / "fail", lane_status=3)[0] == 3
+
+
+def test_the_arm64_wrapper_accepts_both_arm64_machine_names_and_refuses_the_rest(tmp_path):
+    for n, machine in enumerate(("aarch64", "arm64")):
+        status, calls = run_arm64_wrapper(ARM64_WRAPPER, tmp_path / f"a{n}", uname=machine)
+        assert (status, len(calls)) == (0, 2), machine
+    for n, machine in enumerate(("x86_64", "amd64", "armv7l", "riscv64")):
+        assert run_arm64_wrapper(ARM64_WRAPPER, tmp_path / f"m{n}", uname=machine) == (2, []), machine
+
+
+@pytest.mark.parametrize("name,old,new", [
+    # The review finding's own case: a successful early exec after the wheelhouse setup.
+    ("exec-true-after-the-wheelhouse-setup", "export RALPHD_EXPECT_ARCH=arm64\n",
+     "export RALPHD_EXPECT_ARCH=arm64\nexec true\n"),
+    # Other successful early exits.
+    ("exec-true-before-the-images", "refs=$(ci/jenkins-images.sh)", "exec true\nrefs=$(ci/jenkins-images.sh)"),
+    ("exit-zero-after-the-image-lookup", '[ -n "$image" ] ||', 'exit 0\n[ -n "$image" ] ||'),
+    ("exit-zero-behind-an-env-test", "export WHEELHOUSE\n",
+     'export WHEELHOUSE\n[ -n "${CI_NIGHTLY:-}" ] || exit 0\n'),
+    ("exec-exit-zero-before-the-checks", ': "${PY_IMAGE:?', "exec sh -c 'exit 0'\n: \"${PY_IMAGE:?"),
+    # The lane call is replaced, swallowed, backgrounded or changed.
+    ("lane-call-replaced-by-true", ARM64_LANE_CALL, "true " + ARM64_LANE_CALL),
+    ("lane-failure-swallowed", ARM64_TIER_WORDS, ARM64_TIER_WORDS + " || true"),
+    ("lane-run-in-the-background", ARM64_TIER_WORDS, ARM64_TIER_WORDS + " &"),
+    ("another-tier-in-the-lane", ARM64_TIER_WORDS, "-- ci/jenkins-tier.sh lint"),
+    ("lane-named-for-another-tier", "ci/jenkins-lane.sh arm64-worker 40", "ci/jenkins-lane.sh lint 40"),
+    ("lane-run-in-the-browser-image", "lane-docker-tier=", "lane-browser="),
+    ("lane-called-twice", "  " + ARM64_TIER_WORDS, "  " + ARM64_TIER_WORDS + "\n" + ARM64_LANE_CALL + " " + ARM64_TIER_WORDS),
+    # The architecture expectation or a refusal goes missing.
+    ("wrong-architecture-expected", "export RALPHD_EXPECT_ARCH=arm64", "export RALPHD_EXPECT_ARCH=amd64"),
+    ("architecture-expectation-dropped", "export RALPHD_EXPECT_ARCH=arm64", "unset RALPHD_EXPECT_ARCH"),
+    ("any-architecture-accepted", '  *) echo "ci/jenkins-arm64-worker.sh: this agent is $arch, not arm64" >&2; exit 2 ;;',
+     "  *) ;;"),
+    ("incomplete-wheelhouse-accepted", '[ -f "$WHEELHOUSE/.complete" ] ||',
+     '[ -f "$WHEELHOUSE/.complete" ] || [ -d "$WHEELHOUSE" ] ||'),
+])
+def test_a_planted_arm64_wrapper_that_bypasses_the_lane_invocation_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, ARM64_WRAPPER, old, new, name=name)
+    assert check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "run"), name
+
+
+def test_a_planted_early_exit_is_reported_as_a_missing_lane_call(tmp_path):
+    planted = _plant(tmp_path, ARM64_WRAPPER, "export RALPHD_EXPECT_ARCH=arm64\n",
+                     "export RALPHD_EXPECT_ARCH=arm64\nexec true\n")
+    problems = check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "run")
+    assert problems[0] == "the arm64 wrapper called the Docker lane 0 times, want 1"
+    assert "the arm64 wrapper exits 0 when the Docker lane fails" in problems
+
+
 # --- the lint lane runs the layout guard ------------------------------------------------------
 # The lint tier is run (`ci/jenkins-tier.sh lint`) in a scratch tree: ruff is a stub that passes
 # (or fails), the bound runs its command, and the python is the real one, so the real
