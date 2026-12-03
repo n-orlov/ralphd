@@ -621,7 +621,8 @@ value is `1`). The hermetic fixture removes every `RALPHD_*` name from a test's
 environment, this one included, so the helper reads the process's value once at import
 (`tests/conftest.py` imports it before any fixture runs) and the test's own environment
 never carries it: the product environment stays hidden and the configured scale still
-reaches the wait. A value a test sets itself wins. The clock and the sleep are parameters; the helper's component
+reaches the wait. A reload of `tests/event_wait.py` keeps the value its first import read, so
+a reload under the fixture cannot drop it for the rest of the process. A value a test sets itself wins. The clock and the sleep are parameters; the helper's component
 test (`tests/component/engine/test_event_wait.py`) drives it on a fake clock and
 fails if it waits out a fixed deadline. The stub-supervisor wait
 (`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the

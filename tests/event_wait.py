@@ -13,6 +13,8 @@ environment, this one included, so the process's own value is read once at impor
 (tests/conftest.py imports this module before any fixture runs) and `wait_scale()`
 falls back to it when the test's environment does not carry the name. The fixture still
 hides the variable from the test and from the processes it spawns: nothing is put back.
+A reload of this module keeps the value the first import read, so a reload under the
+fixture cannot drop it for the rest of the process.
 
 The clock and the sleep are parameters, so the helper's own component test
 (tests/component/engine/test_event_wait.py) runs on a fake clock and never
@@ -34,7 +36,14 @@ POLL_INTERVAL_S = 0.05
 SCALE_ENV = "RALPHD_TEST_WAIT_SCALE"
 
 # What CI (or the developer) started pytest with, taken before any fixture can drop it.
-_PROCESS_SCALE = os.environ.get(SCALE_ENV, "")
+# Taken ONCE per module object: `importlib.reload` re-runs this file in the same namespace,
+# and a reload under the hermetic fixture (which hides the name) used to overwrite the
+# process's value with "" for every later wait in the process, including the bindings
+# other modules took at import. A reload keeps what the first import read.
+try:
+    _PROCESS_SCALE  # noqa: B018  (defined: this is a reload)
+except NameError:
+    _PROCESS_SCALE = os.environ.get(SCALE_ENV, "")
 
 
 def wait_scale(env: Mapping[str, str] | None = None) -> float:
