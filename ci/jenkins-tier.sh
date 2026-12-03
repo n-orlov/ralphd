@@ -31,7 +31,13 @@ case "$tier" in
   lint)
     scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh --only ruff --no-project
     # The CI summary shows ruff's own output (ci/jenkins-report.sh).
-    scripts/run_bounded.sh 300 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821 2>&1 | tee ruff-report.txt
+    # Both checks always run, so one failing never hides the other; the lane fails if either does.
+    status=0
+    scripts/run_bounded.sh 180 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821 2>&1 | tee ruff-report.txt || status=1
+    # The layout guard (tests.tier_layers.layout_problems, standard library only): a misplaced
+    # test module or a layer marker that contradicts its directory fails lint even when ruff passes.
+    scripts/run_bounded.sh 120 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1
+    exit "$status"
     ;;
 
   shard)

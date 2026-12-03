@@ -196,6 +196,15 @@ first-party directories outside `tests/`, including ones named like generated tr
 directory, virtualenvs, other checkouts and root-level outputs skipped by identity, and planted
 git repositories where a tracked environment fixture never exempts a test module.
 
+The lint lane runs the guard too, so a misplaced test module or a contradictory layer marker fails the
+gate's lint even when ruff passes: `ci/jenkins-tier.sh lint` runs `ruff check` and then
+`ci/check_layout.py` (standard library only, no project install), runs both even when one fails, and
+fails if either does. Its output is appended to the lane's `ruff-report.txt`, which the CI summary shows.
+`tests/component/docs/test_jenkinsfile_gate_guard.py` runs the real lint tier over planted trees with a
+passing ruff and rejects a flat module, a module under an unknown area or an unlisted directory, and a
+decorator, `pytestmark` or parametrize `marks=` that contradicts the directory, and it fails when the
+lint tier stops invoking the guard.
+
 ### The unit boundary
 
 A module goes to `tests/unit/` only if its tests stay inside their own process and their own

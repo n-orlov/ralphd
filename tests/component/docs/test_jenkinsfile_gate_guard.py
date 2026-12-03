@@ -996,3 +996,103 @@ def test_the_arm64_worker_tier_runs_the_worker_and_fails_when_it_did_not_run(tmp
 def test_a_planted_tier_that_does_not_run_the_arm64_worker_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, TIER_SCRIPT, old, new, name=name)
     assert check_arm64_worker_tier_runs(planted, tmp_path / "run"), name
+
+
+# --- the lint lane runs the layout guard ------------------------------------------------------
+# The lint tier is run (`ci/jenkins-tier.sh lint`) in a scratch tree: ruff is a stub that passes
+# (or fails), the bound runs its command, and the python is the real one, so the real
+# ci/check_layout.py and tests/tier_layers.py judge the planted tree. A misplaced test module or
+# a layer marker that contradicts its directory must fail the lane although ruff passed, and a
+# clean tree must pass.
+
+LAYOUT_SCRIPT = REPO / "ci" / "check_layout.py"
+LAYOUT_OK = {"tests/unit/test_fine.py": "import pytest\n\n\n@pytest.mark.unit\ndef test_a():\n    pass\n",
+             "tests/component/engine/test_fine.py": "def test_b():\n    pass\n",
+             "tests/e2e/test_fine.py": "import pytest\n\npytestmark = pytest.mark.e2e\n"}
+LAYOUT_BAD = {
+    # The review finding's own cases.
+    "flat-test-module": {"tests/test_flat.py": "def test_a():\n    pass\n"},
+    "contradictory-decorator": {"tests/unit/test_x.py": "import pytest\n\n\n@pytest.mark.e2e\ndef test_a():\n    pass\n"},
+    # Cases of the same rule the finding did not list.
+    "component-module-in-an-unknown-area": {"tests/component/nonsense/test_x.py": "def test_a():\n    pass\n"},
+    "contradictory-pytestmark-below-e2e": {"tests/component/hub/test_x.py": "import pytest\n\npytestmark = pytest.mark.unit\n"},
+    "contradictory-parametrize-mark": {"tests/e2e/test_x.py": (
+        "import pytest\n\n\n@pytest.mark.parametrize('n', [pytest.param(1, marks=pytest.mark.component)])\n"
+        "def test_a(n):\n    pass\n")},
+    "test-module-in-a-first-party-directory": {"scripts/test_stray.py": "def test_a():\n    pass\n"},
+    "test-module-under-a-tests-subdirectory-outside-the-layers": {"tests/flows/test_x.py": "def test_a():\n    pass\n"},
+}
+FAKE_RUFF = "#!/usr/bin/env bash\necho \"ruff stub: ${FAKE_RUFF_STATUS:-0}\"\nexit \"${FAKE_RUFF_STATUS:-0}\"\n"
+FAKE_VENV = "#!/usr/bin/env bash\nexit 0\n"
+FAKE_PYTHON_REAL = '#!/usr/bin/env bash\nexec "$REAL_PYTHON" "$@"\n'
+
+
+def run_lint_tier(tier_script: Path, root: Path, tree: Mapping[str, str], ruff_status: int = 0,
+                  layout_script: Path = LAYOUT_SCRIPT) -> tuple[int, str]:
+    """Run ``tier_script lint`` in a scratch checkout holding ``tree``; its exit status and the
+    lane's combined output (and ruff-report.txt, which the CI summary shows)."""
+    root.mkdir(parents=True)
+    for rel, text in {"ci/jenkins-tier.sh": tier_script.read_text(),
+                      "ci/check_layout.py": layout_script.read_text(),
+                      "tests/tier_layers.py": (REPO / "tests" / "tier_layers.py").read_text(),
+                      "ci/jenkins-venv.sh": FAKE_VENV,
+                      "scripts/run_bounded.sh": FAKE_BOUNDED.replace(
+                          'printf \'bounded %s\\n\' "$1" >> "$FAKE_CALL_LOG"\n', ""),
+                      ".venv/bin/ruff": FAKE_RUFF,
+                      ".venv/bin/python": FAKE_PYTHON_REAL,
+                      **tree}.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        if rel.startswith((".venv/", "scripts/")) or rel.endswith(".sh"):
+            path.chmod(0o755)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(root), "LC_ALL": "C",
+           "FAKE_RUFF_STATUS": str(ruff_status), "REAL_PYTHON": sys.executable}
+    done = subprocess.run(["bash", "ci/jenkins-tier.sh", "lint"], cwd=root, env=env,
+                          capture_output=True, text=True, timeout=120)
+    report = root / "ruff-report.txt"
+    return done.returncode, done.stdout + done.stderr + (report.read_text() if report.exists() else "")
+
+
+def check_lint_runs_the_layout_guard(tier_script: Path, root: Path, layout_script: Path = LAYOUT_SCRIPT) -> list[str]:
+    problems = []
+    status, out = run_lint_tier(tier_script, root / "clean", LAYOUT_OK, layout_script=layout_script)
+    if status != 0:
+        problems.append(f"lint fails ({status}) on a tree whose tests are all placed correctly: {out[-400:]}")
+    for name, tree in LAYOUT_BAD.items():
+        status, out = run_lint_tier(tier_script, root / name, {**LAYOUT_OK, **tree}, layout_script=layout_script)
+        if status == 0:
+            problems.append(f"lint passes (ruff passing) on a tree with a layout problem: {name}")
+        elif next(iter(tree)) not in out:
+            problems.append(f"lint fails on {name} but does not name {next(iter(tree))}: {out[-400:]}")
+    status, out = run_lint_tier(tier_script, root / "ruff-fails", LAYOUT_OK, ruff_status=1, layout_script=layout_script)
+    if status == 0:
+        problems.append("lint passes although ruff failed")
+    status, out = run_lint_tier(tier_script, root / "both-fail", {**LAYOUT_OK, **LAYOUT_BAD["flat-test-module"]},
+                                ruff_status=1, layout_script=layout_script)
+    if status == 0 or "tests/test_flat.py" not in out:
+        problems.append("lint does not report the layout problem when ruff also fails")
+    return problems
+
+
+def test_the_lint_lane_runs_the_layout_guard_and_fails_on_a_layout_problem_when_ruff_passes(tmp_path):
+    assert check_lint_runs_the_layout_guard(TIER_SCRIPT, tmp_path) == []
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("layout-guard-removed", '    scripts/run_bounded.sh 120 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1\n', ""),
+    ("layout-guard-failure-swallowed", "ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1", "ci/check_layout.py 2>&1 | tee -a ruff-report.txt || true"),
+    ("layout-guard-replaced-by-an-echo", ".venv/bin/python ci/check_layout.py", "echo ci/check_layout.py"),
+    ("layout-guard-points-at-nothing", "ci/check_layout.py 2>&1", "ci/no_such_layout.py 2>&1 || true; true 2>&1"),
+    ("exit-status-dropped", '    exit "$status"\n', "    exit 0\n"),
+    ("exit-before-the-layout-guard", '    status=0\n', '    status=0\n    exit 0\n'),
+    ("lint-arm-shadowed-by-an-empty-arm", "  lint)\n", "  lint|lint-layout)\n    ;;\n\n  lint)\n"),
+])
+def test_a_planted_lint_lane_that_stops_invoking_the_layout_guard_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, TIER_SCRIPT, old, new, name=name)
+    assert check_lint_runs_the_layout_guard(planted, tmp_path / "run"), name
+
+
+def test_a_layout_script_that_always_passes_fails_the_lint_check(tmp_path):
+    planted = _plant(tmp_path, LAYOUT_SCRIPT, "problems = layout_problems(root)", "problems = []", name="blind")
+    assert check_lint_runs_the_layout_guard(TIER_SCRIPT, tmp_path / "run", planted)

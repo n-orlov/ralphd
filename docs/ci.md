@@ -74,7 +74,7 @@ the shard's.
 
 | lane | stage timeout | image | limits | command |
 |---|---|---|---|---|
-| Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs | `ruff check . --select E9,F63,F7,F821` |
+| Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs | `ruff check . --select E9,F63,F7,F821`, then `ci/check_layout.py` (the layout guard) |
 | Browser gate | 30 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m "e2e and browser and gate"` |
 | E2E full (full matrix) | 120 min | docker-tier | 4 CPUs, 12 GB, 4096 pids, host docker socket | `pytest -m "e2e and not browser"` |
 | Browser full (full matrix) | 60 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m browser` |
@@ -407,7 +407,7 @@ in the lane's `RALPHD_TIMEOUT_EVIDENCE_DIR` -- then sends TERM, KILL after a
 grace period, and exits 1: an ordinary failure, with the reason in the log.
 
 The inner bounds per lane (seconds) are pinned and never raised: lint 300 +
-300, a shard 300 + 1200, the browser gate 300 + 1200, E2E full 600 + 6000, Browser full 600 + 2400.
+180 + 120 (ruff, then the layout guard: the layout guard's bound is paid for by ruff's, which was lowered), a shard 300 + 1200, the browser gate 300 + 1200, E2E full 600 + 6000, Browser full 600 + 2400.
 Each lane's sum stays under its stage timeout less a 300 s reserve (a shard's and the browser gate's
 stage timeout is 30 minutes, lint's 15).
 
