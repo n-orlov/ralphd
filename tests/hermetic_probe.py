@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 CONFTEST = (
     "import sys\n"
     f"sys.path.insert(0, {str(REPO)!r})\n"
-    "from tests.conftest import hermetic_environment  # noqa: F401\n")
+    "from tests.conftest import hermetic_environment, pytest_runtest_makereport  # noqa: F401\n")
 BASE = ["-p", "no:cacheprovider", "-p", "no:xdist", "-p", "no:rerunfailures"]
 
 

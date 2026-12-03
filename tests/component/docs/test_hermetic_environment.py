@@ -356,6 +356,90 @@ def test_the_runtime_backstop_names_the_module_below_e2e_only(nodeid, has, expec
         assert problem.startswith(expected + ": carries the `ambient` marker")
 
 
+# Marker names the source analysis cannot work out but pytest applies at collection: the
+# guard's collection layer names the module, and a test skipped before its fixtures run still
+# fails in its teardown report. The first is the review finding's own probe.
+HIDDEN_AMBIENT = {
+    "dict_subscript_and_platform_skip": (
+        "import sys\n\nimport pytest\nfrom pytest import mark\n\n"
+        "MARKER_NAMES = {'environment': 'ambient'}\n"
+        "pytestmark = getattr(mark, MARKER_NAMES['environment'])\n\n\n"
+        "@pytest.mark.skipif(sys.platform != 'never', reason='platform specific')\n"
+        "def test_platform_specific():\n    pass\n"),
+    "name_returned_by_a_function": (
+        "import pytest\n\n\ndef _name():\n    return ''.join(['amb', 'ient'])\n\n\n"
+        "pytestmark = getattr(pytest.mark, _name())\n\n\n"
+        "def test_x():\n    pass\n"),
+    "unconditional_skip_beside_a_list_item": (
+        "import pytest\n\nNAMES = ['slow', 'ambient']\n\n\n"
+        "@pytest.mark.skip(reason='later')\n@getattr(pytest.mark, NAMES[1])\n"
+        "def test_x():\n    pass\n"),
+}
+
+
+@pytest.mark.parametrize("spelling", sorted(HIDDEN_AMBIENT))
+@pytest.mark.parametrize("where, below", [
+    ("tests/component/docs/test_planted_mapping.py", True),
+    ("tests/unit/test_planted_mapping_unit.py", True),
+    ("tests/e2e/test_planted_mapping_e2e.py", False),
+])
+def test_a_marker_pytest_applies_at_collection_is_caught_below_e2e_whatever_builds_its_name(
+        pytester, spelling, where, below):
+    result = run_planted(pytester, where, HIDDEN_AMBIENT[spelling])
+    problems = tier_layers.ambient_marker_problems(pytester.path)
+    outcomes = result.parseoutcomes()
+    if below:
+        assert len(problems) == 1 and problems[0].startswith(where + ": "), problems
+        assert "carries the `ambient` marker at collection" in problems[0]
+        # pytest itself fails the run, skipped body or not, naming the module.
+        assert result.ret != 0
+        assert outcomes.get("errors") == 1, outcomes
+        result.stdout.fnmatch_lines([f"*{where}: carries the `ambient` marker*"])
+    else:
+        assert problems == []
+        assert result.ret == 0
+        assert "errors" not in outcomes, outcomes
+
+
+def test_a_marker_a_helper_module_holds_is_named_by_the_collection_layer(pytester):
+    # The marker object lives in a module the guard does not scan (not a test module, not a
+    # conftest): only pytest's own collection sees that the test carries it.
+    helper = pytester.path / "tests" / "component" / "docs" / "planted_marks.py"
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    helper.write_text("import pytest\n\nLANE = pytest.mark.ambient\n", encoding="utf-8")
+    where = "tests/component/docs/test_planted_helper_mark.py"
+    result = run_planted(pytester, where, "from planted_marks import LANE\n\npytestmark = LANE\n\n\n"
+                                          "def test_x():\n    pass\n")
+    problems = tier_layers.ambient_marker_problems(pytester.path)
+    assert [p.split(": ", 1)[0] for p in problems] == [where], problems
+    result.assert_outcomes(passed=1, errors=1)
+
+
+def test_a_fixture_that_applies_the_marker_and_then_skips_still_fails_in_teardown(pytester):
+    where = "tests/component/engine/test_planted_fixture_skip.py"
+    body = ("import pytest\n\n\n@pytest.fixture\ndef lane(request):\n"
+            "    request.applymarker(getattr(pytest.mark, ''.join(reversed('tneibma'))))\n"
+            "    pytest.skip('no lane here')\n\n\ndef test_x(lane):\n    pass\n")
+    result = run_planted(pytester, where, body)
+    result.assert_outcomes(skipped=1, errors=1)
+    result.stdout.fnmatch_lines([f"*{where}: carries the `ambient` marker*"])
+
+
+def test_collected_ambient_carriers_reads_markers_from_pytest_itself(tmp_path):
+    planted = {
+        "tests/unit/test_a.py": ("import pytest\n\nN = {'k': 'ambient'}\n\n\n"
+                                 "@getattr(pytest.mark, N['k'])\ndef test_marked():\n    pass\n\n\n"
+                                 "def test_plain():\n    pass\n"),
+        "tests/unit/test_b.py": "import pytest\n\n\n@pytest.mark.slow\ndef test_other():\n    pass\n",
+    }
+    for rel, source in planted.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(source, encoding="utf-8")
+    assert tier_layers.collected_ambient_carriers(tmp_path, sorted(planted)) == [
+        "tests/unit/test_a.py::test_marked"]
+    assert tier_layers.collected_ambient_carriers(tmp_path, []) == []
+
+
 def test_no_test_module_below_e2e_carries_the_ambient_marker():
     assert tier_layers.ambient_marker_problems(REPO) == []
 

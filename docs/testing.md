@@ -458,10 +458,16 @@ works out what each name may hold (pytest, `_pytest.mark`, the marker generator,
 `MarkDecorator`, a string) through imports and aliases, assignments, defaults, `getattr`,
 `__getattr__`, `import_module`, `__import__`, `sys.modules`, `vars()`, `operator.attrgetter`
 and strings built from literals. It then flags any expression that may evaluate to a marker named
-`ambient`, and `add_marker` / `applymarker` handed that name positionally or as `marker=`. A name
-no source analysis can work out (built at run time) is caught by the backstop: when a test outside
-`tests/e2e/` ends its run carrying the marker, however it got there, the fixture's teardown fails
-it naming the module (`tier_layers.ambient_marker_runtime_problem`). The `AMBIENT_HOME` value in a `stub_env` is a different thing:
+`ambient`, and `add_marker` / `applymarker` handed that name positionally or as `marker=`. The
+source analysis is not the authority. The guard then runs a real `--collect-only` child session
+over the same modules and asks pytest which collected items carry the marker
+(`tier_layers.collected_ambient_carriers`). So a name the analysis cannot work out (looked up in a
+dict, returned by a function, held in a helper module) still fails the guard, naming the module.
+A marker applied only at run time (from a fixture or the body) is caught by the backstop: when a
+test outside `tests/e2e/` ends its run carrying the marker, however it got there, its teardown
+report fails, naming the module (`pytest_runtest_makereport` in `tests/conftest.py`, through
+`tier_layers.ambient_marker_runtime_problem`). That holds for a test skipped before its fixtures
+ran (`skipif`, a platform skip) too. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
 it asks `LiveRun` to give a spawned child the test process's own `$HOME` instead of a fresh one.
 
 `tests/component/docs/test_hermetic_environment.py` proves all of it from the outside with

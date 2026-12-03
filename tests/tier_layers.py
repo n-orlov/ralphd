@@ -803,30 +803,79 @@ def _ambient_uses(tree: ast.AST) -> list[int]:
 
 
 def ambient_marker_problems(root: Path) -> list[str]:
-    """One line per use of the `ambient` marker, however pytest's marker generator is reached
-    and however the marker is applied, in a test module or a conftest.py outside tests/e2e/.
-    The marker opts a test out of the hermetic environment fixture and only an e2e test may do
-    that. `ambient_marker_runtime_problem` is the backstop for a name no source analysis can
-    work out."""
+    """One line per module outside tests/e2e/ that applies the `ambient` marker. The marker opts a
+    test out of the hermetic environment fixture and only an e2e test may do that.
+
+    Two layers, and the second is the authority. The source analysis (`_AmbientFlow`) names the
+    line, in a test module or a conftest.py, however pytest's marker generator is reached. Then a
+    real `--collect-only` child session of the same modules asks pytest itself which collected
+    items carry the marker (`collected_ambient_carriers`): whatever spelling applied it at
+    collection -- a name built from a dict, a call, another module -- a module whose items carry it
+    is named even when the source analysis saw nothing there. A marker applied only at run time
+    (from a fixture or the body) is caught by `ambient_marker_runtime_problem`, from the
+    teardown report hook in tests/conftest.py."""
     problems = []
-    for rel in list_test_modules(root, conftest=True):
-        if layer_of(rel) == "e2e":
-            continue
+    flagged: set[str] = set()
+    below = [rel for rel in list_test_modules(root, conftest=True) if layer_of(rel) != "e2e"]
+    for rel in below:
         try:
             tree = ast.parse((Path(root) / rel).read_text(encoding="utf-8"), filename=rel)
         except SyntaxError:
             continue
         for lineno in _ambient_uses(tree):
+            flagged.add(rel)
             problems.append(
                 f"{rel}:{lineno}: the `{AMBIENT_MARKER}` marker is for tests under "
                 f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
+    modules = [rel for rel in below if is_test_module(Path(rel).name)]
+    seen: set[str] = set()
+    for nodeid in collected_ambient_carriers(root, modules):
+        module = nodeid.split("::", 1)[0]
+        if layer_of(nodeid) == "e2e" or module in flagged or module in seen:
+            continue
+        seen.add(module)
+        problems.append(
+            f"{module}: {nodeid} carries the `{AMBIENT_MARKER}` marker at collection, which is "
+            f"for tests under tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
     return problems
 
 
+def collected_ambient_carriers(root: Path, modules: Iterable[str]) -> list[str]:
+    """The node ids, among the items a real `--collect-only` child session in `root` collects
+    from `modules`, that carry the `ambient` marker by the end of collection -- read from pytest's
+    own `iter_markers()` (the plugin is tests/tier_dump.py), so no spelling is involved."""
+    modules = sorted(modules)
+    if not modules:
+        return []
+    fd, dump_name = tempfile.mkstemp(prefix="ambient-dump-", suffix=".json")
+    os.close(fd)
+    out = Path(dump_name)
+    out.unlink()
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("RALPHD_NOTIFIER_URL", "RALPHD_TIER_DUMP")}
+    env["RALPHD_AMBIENT_DUMP"] = str(out)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(TESTS_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
+             "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist",
+             f"--rootdir={root}", *modules],
+            cwd=str(root), capture_output=True, text=True, env=env, timeout=600)
+        if not out.exists():
+            raise AssertionError(
+                f"collect-only in {root} wrote no ambient dump ({proc.returncode}):\n"
+                f"{proc.stdout[-3000:]}\n{proc.stderr[-2000:]}")
+        return list(json.loads(out.read_text(encoding="utf-8")))
+    finally:
+        out.unlink(missing_ok=True)
+
+
 def ambient_marker_runtime_problem(nodeid: str, has_marker: bool) -> str | None:
-    """The hermetic fixture's teardown check: a collected test outside tests/e2e/ that carries
-    the `ambient` marker by the end of its run -- applied however it was spelt, since pytest
-    itself reports it -- fails, naming its module."""
+    """The teardown report hook's check (tests/conftest.py): a test outside tests/e2e/ that
+    carries the `ambient` marker by the end of its run -- applied however it was spelt, since
+    pytest itself reports it, and whether the test passed, failed or was skipped -- fails,
+    naming its module."""
     if not has_marker or layer_of(nodeid) == "e2e":
         return None
     module = nodeid.split("::", 1)[0]
