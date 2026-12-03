@@ -273,7 +273,11 @@ once per build and the stages take the results.
 ### The image cache
 
 `ci/jenkins-images.sh` runs in Prepare, in a throwaway container of the pinned python image with
-the agent's docker CLI and socket and a venv made offline from the wheelhouse, so the agent needs no python.
+a docker CLI, the agent's socket and a venv made offline from the wheelhouse, so the agent needs no python.
+The CLI is the agent's own when it runs in that image. An agent whose CLI does not (one linked against
+another C library, such as a musl-based arm64 host) gets the statically linked CLI and its plugins
+copied out of a pinned multi-arch docker CLI image (`DOCKER_CLI_IMAGE` in the script), for its own
+architecture, by one container that is removed by its id. The Arm64 stage's worker runs the same script.
 It calls `python -m ralphd.testing.l2 images`, which plans these images through `ImageSet`
 (`src/ralphd/testing/l2/images.py`) and makes each one present on the agent's daemon:
 

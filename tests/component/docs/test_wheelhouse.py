@@ -434,3 +434,80 @@ def test_the_arm64_worker_refuses_a_wheelhouse_that_is_not_this_locks_complete_a
     done, calls, lane = run_worker(agent, str(directory))
     assert done.returncode == 4, (done.returncode, done.stderr)
     assert calls == [] and lane == ""
+
+
+# --- the image step's docker CLI on an agent whose own CLI cannot run in the python image ---------
+
+# The fake docker CLI of an agent whose CLI is linked against another C library (a musl-based arm64
+# host): the probe that runs the agent's CLI inside $PY_IMAGE fails, `create` prints a container id
+# and `cp` writes what it copies out. Everything else behaves as FAKE_DOCKER does.
+FOREIGN_CLI_DOCKER = """#!/bin/sh
+{ printf '%s' "$*" | tr '\\n' ' '; echo; } >> "$DOCKER_LOG"
+case "$*" in
+  *"--entrypoint /usr/local/bin/docker"*"--version"*) [ "$CLI_RUNS" = 1 ] && exit 0; exit 127 ;;
+  create*) echo cid-static-cli ;;
+  cp*) dst=$(eval "echo \\${$#}"); case "$dst" in *cli-plugins) mkdir -p "$dst" ;; *) : > "$dst" ;; esac ;;
+  *"wheelhouse.py build"*) exit 42 ;;
+  *"ralphd.testing.l2 images"*) echo "lane-docker-tier=fake/docker-tier:1" ;;
+esac
+exit 0
+"""
+
+
+def run_images(agent: Agent, cli_runs: bool) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """The real ci/jenkins-images.sh on an agent holding its arm64 wheelhouse in the cache, with the
+    fake docker above: (the run, the docker calls)."""
+    ci = agent.workspace / "ci"
+    ci.mkdir(exist_ok=True)
+    for real in (IMAGES, DELIVERY):
+        (ci / real.name).write_text(real.read_text())
+        (ci / real.name).chmod(0o755)
+    docker = agent.bin / "docker"
+    docker.write_text(FOREIGN_CLI_DOCKER)
+    docker.chmod(0o755)
+    sock = agent.workspace.parent / f"{agent.workspace.name}.sock"
+    sock.touch()
+    logs = agent.workspace.parent / f"{agent.workspace.name}-docker.log"
+    env = dict(os.environ, PATH=f"{agent.bin}:{os.environ['PATH']}", WHEELHOUSE_LOCK=LOCK,
+               WHEELHOUSE_DIR=str(agent.cache), WORKSPACE=str(agent.workspace), PY_IMAGE="fake/py:1",
+               DOCKER_SOCK=str(sock), DOCKER_LOG=str(logs), CLI_RUNS="1" if cli_runs else "0",
+               HOME=str(agent.workspace.parent))
+    env.pop("DOCKER_CLI_IMAGE", None)
+    done = subprocess.run([str(ci / IMAGES.name)], cwd=agent.workspace, env=env, capture_output=True, text=True)
+    return done, logs.read_text().splitlines() if logs.exists() else []
+
+
+def test_the_image_step_gives_an_agent_whose_cli_cannot_run_in_the_python_image_the_static_cli(tmp_path):
+    """Same delivery rule, a case the finding did not list: on a cold arm64 agent of another C
+    library the image step (Prepare's, and the Arm64 worker's) must still run offline from the arm64
+    wheelhouse. It copies the static CLI and plugins out of the pinned CLI image, mounts those over
+    the container's docker, removes the copy container by its id, and never mounts the agent's CLI."""
+    agent = Agent(tmp_path, "musl-arm64", "aarch64", cached=("arm64",))
+    done, calls = run_images(agent, cli_runs=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "lane-docker-tier=fake/docker-tier:1"
+    creates = [c for c in calls if c.startswith("create ")]
+    assert len(creates) == 1 and "docker:29.5.3-cli@sha256:" in creates[0], calls
+    assert "rm -f cid-static-cli" in calls, calls
+    images = [c for c in calls if "ralphd.testing.l2 images" in c]
+    assert len(images) == 1, calls
+    assert "/cli/docker:/usr/local/bin/docker:ro" in images[0], images[0]
+    assert "/cli/cli-plugins:/usr/local/libexec/docker/cli-plugins:ro" in images[0], images[0]
+    host_cli = subprocess.run(["sh", "-c", "command -v docker"], capture_output=True, text=True,
+                              env=dict(os.environ, PATH=f"{agent.bin}:{os.environ['PATH']}")).stdout.strip()
+    assert f"{host_cli}:/usr/local/bin/docker" not in images[0]
+    wheelhouse = str(agent.cache / f"{LOCK}-arm64")
+    assert f"-v {wheelhouse}:{wheelhouse}:ro" in images[0]
+    assert not any("wheelhouse.py build" in c for c in calls), calls
+
+
+def test_the_image_step_keeps_the_agents_own_cli_when_it_runs_in_the_python_image(tmp_path):
+    """The other side of the same rule: an agent whose CLI runs in $PY_IMAGE (today's amd64
+    agents) mounts its own CLI, pulls no CLI image and creates no container."""
+    agent = Agent(tmp_path, "glibc-amd64", "x86_64", cached=("amd64",))
+    done, calls = run_images(agent, cli_runs=True)
+    assert done.returncode == 0, done.stderr
+    assert not any(c.startswith(("create ", "cp ")) for c in calls), calls
+    images = [c for c in calls if "ralphd.testing.l2 images" in c]
+    assert len(images) == 1 and f"{agent.bin / 'docker'}:/usr/local/bin/docker:ro" in images[0], calls
+    assert "/cli/docker:" not in images[0]
