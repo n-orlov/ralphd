@@ -204,9 +204,17 @@ call and then `ci/junit_require.py` on that run's JUnit file, and fails when pyt
 them or failed.
 The same module executes the real `ci/jenkins-arm64-worker.sh` the same way, with recording shims for `uname`,
 `ci/jenkins-images.sh` and `ci/jenkins-lane.sh`, and requires one lane call, `arm64-worker 40 <docker-tier image> ...
--- ci/jenkins-tier.sh arm64-worker`, with `RALPHD_EXPECT_ARCH=arm64`. A lane failure must fail the wrapper, and an
-agent that is not arm64 or an incomplete wheelhouse must fail it before any lane call. Text cannot see an early
-`exec true` or `exit 0` that returns success without the call, so a planted one fails the run.
+-- ci/jenkins-tier.sh arm64-worker`, with `RALPHD_EXPECT_ARCH=arm64`. The lane shim records each argument on its
+own, so a tier script and tier name passed as one quoted word fail the check. A lane failure must fail the wrapper,
+and an agent that is not arm64 or an incomplete wheelhouse must fail it before any lane call. Text cannot see an
+early `exec true` or `exit 0` that returns success without the call, so a planted one fails the run. The wrapper
+runs three times: in a bare environment, and in the environment the Arm64 image stage gets in an extended branch
+run and in main's nightly timer run. That environment is derived from the Jenkinsfile: its parameters with the
+run's `EXTENDED` value and a label, its `environment` block, the `env.` values Prepare sets, `CI_NIGHTLY=true` (the
+stage's `when` requires it) and the variables Jenkins exports, such as `BRANCH_NAME`. A bypass that only fires in
+those runs, or only outside them, fails one of the three. The wrapper also may not name a variable of that
+environment beyond its inputs (`PY_IMAGE`, `WHEELHOUSE_LOCK`, `WHEELHOUSE`, `RALPHD_RUN_ID`), so a bypass gated on a
+value none of the three runs gives, such as a node label, fails too.
 
 The full matrix runs every `e2e` and `browser` test in full: E2E full is `-m "e2e and not browser"`, which
 holds the two gate install variants and the four others (`tests/e2e/test_l2_install_variants_docker.py` and
