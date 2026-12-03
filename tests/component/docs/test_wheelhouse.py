@@ -312,3 +312,125 @@ def test_an_agent_with_the_cache_needs_no_stash_and_a_missing_architecture_is_no
     done = cold.run("locate")
     assert done.returncode == 1 and done.stdout == ""
     assert not (cold.cache).exists(), "locate must not build or create the cache"
+
+
+# --- the Arm64 stage's worker on a cold arm64 agent: the wheelhouse Prepare delivered, never a build ---
+
+WORKER = REPO / "ci" / "jenkins-arm64-worker.sh"
+IMAGES = REPO / "ci" / "jenkins-images.sh"
+# The fake docker CLI: `wheelhouse.py build` (the one step of `jenkins-wheelhouse.sh build`, the
+# index-backed build) exits 42, the image step prints the lane image, everything else succeeds.
+# Every call is logged on one line. The lane is a recorder standing in for ci/jenkins-lane.sh.
+FAKE_DOCKER = """#!/bin/sh
+{ printf '%s' "$*" | tr '\\n' ' '; echo; } >> "$DOCKER_LOG"
+case "$*" in
+  *"wheelhouse.py build"*) exit 42 ;;
+  *"ralphd.testing.l2 images"*) echo "lane-docker-tier=fake/docker-tier:1" ;;
+esac
+exit 0
+"""
+FAKE_LANE = """#!/bin/sh
+printf 'WHEELHOUSE=%s\\n%s\\n' "$WHEELHOUSE" "$*" > "$LANE_LOG"
+"""
+
+
+def wheelhouse_path(agent: Agent, stashes: dict[str, dict[str, bytes]]) -> str | None:
+    """The Jenkinsfile's wheelhousePath() on this agent: the located wheelhouse, else unstash this
+    architecture's stash and locate again. None where that stash does not exist (the Jenkinsfile
+    raises `error(...)` there), so nothing is ever built."""
+    done = agent.run("locate")
+    if done.returncode == 0:
+        return done.stdout.strip()
+    if agent.out("stash-name") not in stashes:
+        return None
+    agent.unstash(stashes)
+    return agent.out("locate")
+
+
+def run_worker(agent: Agent, wheelhouse: str | None) -> tuple[subprocess.CompletedProcess, list[str], str]:
+    """The real ci/jenkins-arm64-worker.sh and ci/jenkins-images.sh, run from the agent's workspace
+    with the stage's WHEELHOUSE: (the run, the docker calls, what the lane recorder saw)."""
+    ci = agent.workspace / "ci"
+    ci.mkdir(exist_ok=True)
+    for real in (WORKER, IMAGES, DELIVERY):
+        (ci / real.name).write_text(real.read_text())
+        (ci / real.name).chmod(0o755)
+    (ci / "jenkins-lane.sh").write_text(FAKE_LANE)
+    (ci / "jenkins-lane.sh").chmod(0o755)
+    docker = agent.bin / "docker"
+    docker.write_text(FAKE_DOCKER)
+    docker.chmod(0o755)
+    sock = agent.workspace.parent / f"{agent.workspace.name}.sock"
+    sock.touch()
+    logs = agent.workspace.parent / f"{agent.workspace.name}-docker.log"
+    lane = agent.workspace.parent / f"{agent.workspace.name}-lane.log"
+    env = dict(os.environ, PATH=f"{agent.bin}:{os.environ['PATH']}", WHEELHOUSE_LOCK=LOCK,
+               WHEELHOUSE_DIR=str(agent.cache), WORKSPACE=str(agent.workspace), PY_IMAGE="fake/py:1",
+               DOCKER_SOCK=str(sock), DOCKER_LOG=str(logs), LANE_LOG=str(lane), HOME=str(agent.workspace.parent))
+    env.pop("WHEELHOUSE", None)
+    if wheelhouse is not None:
+        env["WHEELHOUSE"] = wheelhouse
+    done = subprocess.run([str(ci / WORKER.name)], cwd=agent.workspace, env=env, capture_output=True, text=True)
+    calls = logs.read_text().splitlines() if logs.exists() else []
+    return done, calls, lane.read_text() if lane.exists() else ""
+
+
+def test_the_arm64_worker_on_a_cold_agent_runs_from_the_wheelhouse_prepare_stashed_for_it(tmp_path):
+    """The review finding's own probe: Prepare stashed an arm64 wheelhouse (its arm64 label's node),
+    the Arm64 stage's agent is cold, the shared lookup unstashes and locates it, and the worker runs
+    the images and the lane from exactly that wheelhouse, never invoking the index-backed build."""
+    stashes: dict[str, dict[str, bytes]] = {}
+    prepare(Agent(tmp_path, "prep-amd", "x86_64", cached=("amd64",)), stashes)
+    prepare(Agent(tmp_path, "prep-arm", "aarch64", cached=("arm64",)), stashes)
+    cold = Agent(tmp_path, "cold-arm64-stage", "aarch64")
+    located = wheelhouse_path(cold, stashes)
+    assert located == str(cold.workspace / ".wheelhouse-stash" / f"{LOCK}-arm64")
+    done, calls, lane = run_worker(cold, located)
+    assert done.returncode == 0, done.stderr
+    assert not any("wheelhouse.py build" in c for c in calls), calls
+    images = [c for c in calls if "ralphd.testing.l2 images" in c]
+    assert len(images) == 1 and f"-v {located}:{located}:ro" in images[0], calls
+    assert lane.splitlines()[0] == f"WHEELHOUSE={located}"
+    assert "arm64-worker 40 fake/docker-tier:1" in lane
+
+
+def test_the_arm64_worker_on_a_warm_agent_uses_the_cached_wheelhouse_without_a_stash(tmp_path):
+    """Same rule, a case the finding did not list: an agent that already holds the arm64 cache
+    needs no stash at all, and still builds nothing."""
+    warm = Agent(tmp_path, "warm-arm64-stage", "aarch64", cached=("arm64",))
+    located = wheelhouse_path(warm, {})
+    assert located == str(warm.cache / f"{LOCK}-arm64")
+    done, calls, lane = run_worker(warm, located)
+    assert done.returncode == 0, done.stderr
+    assert not any("wheelhouse.py build" in c for c in calls), calls
+    assert lane.splitlines()[0] == f"WHEELHOUSE={located}"
+
+
+def test_an_arm64_stage_whose_architecture_prepare_skipped_fails_without_building(tmp_path):
+    """Same rule, a case the finding did not list: Prepare made only the amd64 wheelhouse. The
+    lookup finds nothing to unstash (the Jenkinsfile errors there), and the worker run without a
+    wheelhouse fails before any docker call, so no index is reached either way."""
+    stashes: dict[str, dict[str, bytes]] = {}
+    prepare(Agent(tmp_path, "prep-amd", "x86_64", cached=("amd64",)), stashes)
+    cold = Agent(tmp_path, "cold-arm64-stage", "aarch64")
+    assert wheelhouse_path(cold, stashes) is None
+    done, calls, lane = run_worker(cold, None)
+    assert done.returncode != 0 and "WHEELHOUSE" in done.stderr
+    assert calls == [] and lane == ""
+
+
+@pytest.mark.parametrize("case", ["amd64-wheelhouse", "incomplete-arm64-wheelhouse", "another-lock"])
+def test_the_arm64_worker_refuses_a_wheelhouse_that_is_not_this_locks_complete_arm64_one(tmp_path, case):
+    """Same rule, more cases the finding did not list: handed the other architecture's
+    wheelhouse, an arm64 one with no .complete marker, or another lock's, the worker fails before
+    any docker call instead of installing from it or building a fresh one."""
+    agent = Agent(tmp_path, "arm64-stage", "aarch64")
+    directory = {"amd64-wheelhouse": agent.cache / f"{LOCK}-amd64",
+                 "incomplete-arm64-wheelhouse": agent.cache / f"{LOCK}-arm64",
+                 "another-lock": agent.cache / "other-lock-arm64"}[case]
+    Agent.make(directory)
+    if case == "incomplete-arm64-wheelhouse":
+        (directory / ".complete").unlink()
+    done, calls, lane = run_worker(agent, str(directory))
+    assert done.returncode == 4, (done.returncode, done.stderr)
+    assert calls == [] and lane == ""

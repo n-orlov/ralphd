@@ -323,7 +323,12 @@ ARM64_WHEN_CONDITIONS = {
     "expression { params.ARM64_AGENT_LABEL?.trim() }": "label",
 }
 ARM64_STEP_HEADERS = (re.compile(r"timeout\(time: \d+, unit: 'MINUTES'\)"),
-                      re.compile(r"catchError\(buildResult: 'FAILURE', stageResult: 'FAILURE'\)"))
+                      re.compile(r"catchError\(buildResult: 'FAILURE', stageResult: 'FAILURE'\)"),
+                      re.compile(r"script"))
+# The one block that hands a step the wheelhouse: the shared lookup (cached path, else this
+# architecture's stash, else an error), read as the pseudo-script "wheelhousePath()" in the run.
+WHEELHOUSE_HEADER = "withEnv(['WHEELHOUSE=' + wheelhousePath()])"
+WHEELHOUSE_LOOKUP = "wheelhousePath()"
 SH_STEP_RE = re.compile(r"sh '([^']+)'")
 
 
@@ -346,9 +351,11 @@ def _arm64_when_runs(when: str, *, nightly: bool, label: str) -> bool:
 
 def _steps_run(lines: list[str]) -> list[str] | None:
     """The scripts a steps block runs, in order: `sh '<script>'` lines, at top level or nested in
-    `timeout(time: N, unit: 'MINUTES') { }` and `catchError(buildResult: 'FAILURE', stageResult:
-    'FAILURE') { }`. None when the block holds any other statement (an `if`, a `script`, a
-    catchError that lets a failure through, an `sh` with options): the guard does not model it."""
+    `timeout(time: N, unit: 'MINUTES') { }`, `catchError(buildResult: 'FAILURE', stageResult:
+    'FAILURE') { }`, `script { }` and `withEnv(['WHEELHOUSE=' + wheelhousePath()]) { }` (which
+    runs the shared wheelhouse lookup first, read as "wheelhousePath()"). None when the block holds
+    any other statement (an `if`, a catchError that lets a failure through, another withEnv, an
+    `sh` with options): the guard does not model it."""
     run: list[str] = []
     i = 0
     while i < len(lines):
@@ -358,7 +365,9 @@ def _steps_run(lines: list[str]) -> list[str] | None:
             run.append(sh.group(1))
             i += 1
             continue
-        if not line.endswith("{") or not any(h.fullmatch(line[:-1].strip()) for h in ARM64_STEP_HEADERS):
+        header = line[:-1].strip() if line.endswith("{") else None
+        if header is None or not (header == WHEELHOUSE_HEADER
+                                  or any(h.fullmatch(header) for h in ARM64_STEP_HEADERS)):
             return None
         depth, j = 1, i + 1
         while j < len(lines) and depth:
@@ -369,6 +378,8 @@ def _steps_run(lines: list[str]) -> list[str] | None:
         inner = _steps_run(lines[i + 1:j - 1])
         if inner is None:
             return None
+        if header == WHEELHOUSE_HEADER:
+            run.append(WHEELHOUSE_LOOKUP)
         run.extend(inner)
         i = j
     return run
@@ -514,7 +525,9 @@ def _shell_code(script: str) -> str:
 
 
 def check_arm64_worker_script(worker_script: Path) -> list[str]:
-    """ci/jenkins-arm64-worker.sh refuses an agent that is not arm64, builds the images natively and
+    """ci/jenkins-arm64-worker.sh refuses an agent that is not arm64, takes the arm64 wheelhouse the
+    stage located ($WHEELHOUSE, refusing one that is missing, of another architecture or incomplete)
+    and never builds one, builds the images natively and
     ends by running the arm64-worker tier in the docker-tier lane. Nothing may end it early with
     success or swallow the lane's failure: no `exit` that is not a failure, no `return`, `trap`,
     `set +e` or `|| true`, and the lane call is the last command, with no control operator."""
@@ -522,9 +535,13 @@ def check_arm64_worker_script(worker_script: Path) -> list[str]:
     code = _shell_code(script)
     problems = []
     for want in ("aarch64|arm64) ;;", "export RALPHD_EXPECT_ARCH=arm64", "refs=$(ci/jenkins-images.sh)",
-                 "set -euo pipefail"):
+                 "set -euo pipefail", ': "${WHEELHOUSE:?', '*/"$WHEELHOUSE_LOCK-arm64") ;;',
+                 '[ -f "$WHEELHOUSE/.complete" ] ||', "export WHEELHOUSE"):
         if want not in code:
             problems.append(f"ci/jenkins-arm64-worker.sh lacks {want!r}")
+    if re.search(r"jenkins-wheelhouse\.sh\s+build|wheelhouse\.py\s+build|pip3?\s+(install|download|wheel)", code):
+        problems.append("ci/jenkins-arm64-worker.sh builds a wheelhouse or installs from an index "
+                        "instead of taking the one the stage located")
     for bad, why in ((r"\bexit(?!\s+[1-9])", "an exit that is not a failure"),
                      (r"\breturn\b", "a return"), (r"\btrap\b", "a trap"), (r"(?m)^\s*set \+", "set +"),
                      (r"\|\|\s*(true|:)(\s|;|$)", "a swallowed failure"), (r"PYTEST_ADDOPTS", "PYTEST_ADDOPTS")):
@@ -607,6 +624,19 @@ def check_arm64_worker_module(test_module: Path) -> list[str]:
     return problems
 
 
+def _groovy_method(code: str, name: str) -> str:
+    """The text of a top-level `def <name>(...) { ... }` of the Jenkinsfile, braces included."""
+    m = re.search(r"\ndef " + re.escape(name) + r"\(", code)
+    if not m:
+        return ""
+    depth, start = 0, code.index("{", m.start())
+    for i in range(start, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        if depth == 0:
+            return code[m.start():i + 1]
+    return ""
+
+
 def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path,
                        test_module: Path) -> list[str]:
     """The full matrix runs a worker on the arm64 agent through registration and a completed stub
@@ -617,6 +647,11 @@ def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path
     on = arm64_stage_scripts(jenkinsfile, nightly=True, label="arm64")
     if "ci/jenkins-arm64-worker.sh" not in on:
         problems.append("the Arm64 stage does not run ci/jenkins-arm64-worker.sh when the label is set")
+    elif on[on.index("ci/jenkins-arm64-worker.sh") - 1] != WHEELHOUSE_LOOKUP:
+        problems.append("the Arm64 stage runs ci/jenkins-arm64-worker.sh without the wheelhouse "
+                        "the shared lookup located (withEnv WHEELHOUSE=wheelhousePath())")
+    elif "git clean -ffdxq" not in on[:on.index(WHEELHOUSE_LOOKUP)]:
+        problems.append("the Arm64 stage locates its wheelhouse before it cleans the workspace")
     if "ci/jenkins-arm64-image.sh" not in on:
         problems.append("the Arm64 stage does not build the image when the label is set")
     for nightly, label in ((True, ""), (True, "  "), (False, "arm64"), (False, "")):
@@ -626,8 +661,14 @@ def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path
     stage = _stage(code, "Arm64 image")
     if 'agent { label "${params.ARM64_AGENT_LABEL}" }' not in [l.strip() for l in stage.splitlines()]:
         problems.append("the Arm64 stage does not run on the ARM64_AGENT_LABEL agent")
-    if "params.ARM64_AGENT_LABEL" in code.replace(stage, ""):
-        problems.append("params.ARM64_AGENT_LABEL is read outside the Arm64 stage")
+    labels = _groovy_method(code, "stageLabels")
+    if "params.ARM64_AGENT_LABEL" in code.replace(stage, "").replace(labels, ""):
+        problems.append("params.ARM64_AGENT_LABEL is read outside the Arm64 stage and stageLabels()")
+    arm64_label = "  if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {\n" \
+                  "    labels << params.ARM64_AGENT_LABEL.trim()\n  }\n"
+    if arm64_label not in labels or labels.count("ARM64_AGENT_LABEL") != 2:
+        problems.append("stageLabels() does not add ARM64_AGENT_LABEL exactly when the Arm64 stage "
+                        "runs, so Prepare makes no arm64 wheelhouse for it")
     problems += check_arm64_worker_script(worker_script)
     problems += check_arm64_worker_tier(tier_script)
     problems += check_arm64_worker_module(test_module)
@@ -964,7 +1005,7 @@ WORKER_TEST = REPO / "tests" / "e2e" / "test_l2_arm64_worker_docker.py"
 def test_the_arm64_stage_runs_the_image_and_the_worker_with_a_label_and_nothing_without_one():
     on = arm64_stage_scripts(JENKINSFILE, nightly=True, label="arm64")
     assert on == ["ci/jenkins-reap.sh", "git clean -ffdxq", "ci/jenkins-arm64-image.sh",
-                  "ci/jenkins-arm64-worker.sh"]
+                  "wheelhousePath()", "ci/jenkins-arm64-worker.sh"]
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label="") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label=" \t") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=False, label="arm64") == []
@@ -994,8 +1035,24 @@ def test_the_full_matrix_runs_a_worker_on_arm64_through_registration_and_a_stub_
     ("worker-step-status-ignored", "sh 'ci/jenkins-arm64-worker.sh'",
      "sh script: 'ci/jenkins-arm64-worker.sh', returnStatus: true"),
     ("worker-failure-let-through",
-     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n            sh 'ci/jenkins-arm64-worker.sh'",
-     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n            sh 'ci/jenkins-arm64-worker.sh'"),
+     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n            script {\n              withEnv",
+     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n            script {\n              withEnv"),
+    # The worker runs without the wheelhouse the shared lookup located for its architecture (the
+    # second review finding's own case, then others of the same rule).
+    ("worker-without-the-located-wheelhouse",
+     "              withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                sh 'ci/jenkins-arm64-worker.sh'\n              }\n",
+     "              sh 'ci/jenkins-arm64-worker.sh'\n"),
+    ("worker-given-a-fixed-wheelhouse",
+     "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                sh 'ci/jenkins-arm64-worker.sh'",
+     "withEnv(['WHEELHOUSE=/var/cache/wheelhouse']) {\n                sh 'ci/jenkins-arm64-worker.sh'"),
+    ("wheelhouse-located-for-the-image-step-only",
+     "            sh 'ci/jenkins-arm64-image.sh'\n",
+     "            script { withEnv(['WHEELHOUSE=' + wheelhousePath()]) { sh 'ci/jenkins-arm64-image.sh' } }\n"),
+    ("prepare-skips-the-arm64-label",
+     "  if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {\n    labels << params.ARM64_AGENT_LABEL.trim()\n  }\n", ""),
+    ("prepare-adds-the-arm64-label-on-every-build",
+     "  if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {",
+     "  if (params.ARM64_AGENT_LABEL?.trim()) {"),
     ("worker-on-another-agent", 'agent { label "${params.ARM64_AGENT_LABEL}" }', "agent { label agentLabel() }"),
 ])
 def test_the_arm64_worker_check_rejects_a_broken_jenkinsfile(tmp_path, name, old, new):
@@ -1003,7 +1060,7 @@ def test_the_arm64_worker_check_rejects_a_broken_jenkinsfile(tmp_path, name, old
     assert check_arm64_worker(mutated, WORKER_SCRIPT, TIER_SCRIPT, WORKER_TEST), name
 
 
-WORKER_LANE = WORKER_SCRIPT.read_text()[WORKER_SCRIPT.read_text().index("WHEELHOUSE=$("):].rstrip("\n")
+WORKER_LANE = WORKER_SCRIPT.read_text()[WORKER_SCRIPT.read_text().index("ci/jenkins-lane.sh arm64-worker"):].rstrip("\n")
 ARM64_PYTEST = "-m pytest -q tests/e2e/test_l2_arm64_worker_docker.py"
 ARM64_REQUIRE = ".venv/bin/python ci/junit_require.py junit-arm64-worker.xml tests/e2e/test_l2_arm64_worker_docker.py"
 ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-base\" >/dev/null 2>&1 || true' EXIT\n    : \"${RALPHD_RUN_ID:?the arm64"
@@ -1019,8 +1076,15 @@ DISPATCH_MUTATIONS = {"tier-removed", "shadowed-by-an-earlier-glob-arm", "shadow
      "export RALPHD_EXPECT_ARCH=any"),
     (WORKER_SCRIPT, "no-lane", "ci/jenkins-lane.sh arm64-worker", "echo arm64-worker"),
     (WORKER_SCRIPT, "no-images", "refs=$(ci/jenkins-images.sh)", "refs="),
-    (WORKER_SCRIPT, "exit-before-the-lane", "WHEELHOUSE=$(ci/jenkins-wheelhouse.sh locate)",
-     "exit 0\nWHEELHOUSE=$(ci/jenkins-wheelhouse.sh locate)"),
+    (WORKER_SCRIPT, "exit-before-the-lane", "ci/jenkins-lane.sh arm64-worker",
+     "exit 0\nci/jenkins-lane.sh arm64-worker"),
+    (WORKER_SCRIPT, "worker-builds-its-own-wheelhouse", "refs=$(ci/jenkins-images.sh)",
+     "ci/jenkins-wheelhouse.sh build >/dev/null\nrefs=$(ci/jenkins-images.sh)"),
+    (WORKER_SCRIPT, "worker-installs-from-an-index", "refs=$(ci/jenkins-images.sh)",
+     "pip install -r requirements.txt\nrefs=$(ci/jenkins-images.sh)"),
+    (WORKER_SCRIPT, "worker-needs-no-wheelhouse", ': "${WHEELHOUSE:?', ': "${WHEELHOUSE:-'),
+    (WORKER_SCRIPT, "worker-takes-another-architecture", '*/"$WHEELHOUSE_LOCK-arm64") ;;', '*) ;;'),
+    (WORKER_SCRIPT, "worker-takes-an-incomplete-one", '[ -f "$WHEELHOUSE/.complete" ] ||', 'true ||'),
     (WORKER_SCRIPT, "wrong-arch-exits-green", "not arm64\" >&2; exit 2", "not arm64\" >&2; exit 0"),
     (WORKER_SCRIPT, "lane-swallowed", "-- ci/jenkins-tier.sh arm64-worker", "-- ci/jenkins-tier.sh arm64-worker || true"),
     (WORKER_SCRIPT, "lane-backgrounded", "-- ci/jenkins-tier.sh arm64-worker", "-- ci/jenkins-tier.sh arm64-worker &"),

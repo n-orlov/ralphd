@@ -1233,8 +1233,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-02: +6 delivery nodes in tests/component/docs/test_wheelhouse.py and +12 per-architecture
     # wheelhouse guard nodes in tests/component/docs/test_jenkinsfile_gate_guard.py, measured
     # `-m fast --collect-only` -> 10343/623, `-m smoke` -> 8373/492.
-    "fast": {"tests": 10343, "modules": 623},
-    "smoke": {"tests": 8373, "modules": 492},
+    # Cure 01-02 retry: +10 arm64-worker wheelhouse nodes in tests/unit/test_jenkinsfile_guard.py,
+    # +9 only-Prepare-builds nodes in tests/component/docs/test_jenkinsfile_gate_guard.py and +6
+    # cold arm64 worker nodes in tests/component/docs/test_wheelhouse.py, measured
+    # `-m fast --collect-only` -> 10368/623, `-m smoke` -> 8388/492.
+    "fast": {"tests": 10368, "modules": 623},
+    "smoke": {"tests": 8388, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1265,7 +1269,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-01 retry: +43 arm64-worker guard and run-requirement nodes, measured `-m unit
     # --collect-only` -> 1569/82.
     # Cure 01-01 second retry: +7 dispatch-shadow nodes, measured `-m unit --collect-only` -> 1576/82.
-    "unit": {"tests": 1576, "modules": 82},
+    # Cure 01-02 retry: +10 arm64-worker wheelhouse nodes, measured `-m unit --collect-only` -> 1586/82.
+    "unit": {"tests": 1586, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1344,7 +1349,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8748/539.
     # Cure 01-02: +18 per-architecture wheelhouse nodes, measured `-m component --collect-only`
     # -> 8766/539.
-    "component": {"tests": 8766, "modules": 539},
+    # Cure 01-02 retry: +9 only-Prepare-builds nodes and +6 cold arm64 worker nodes, measured
+    # `-m component --collect-only` -> 8781/539.
+    "component": {"tests": 8781, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

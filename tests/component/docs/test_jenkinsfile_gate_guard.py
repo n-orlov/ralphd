@@ -340,7 +340,7 @@ def check_wheelhouse_is_delivered_per_architecture(jenkinsfile: Path, wheelhouse
             problems.append(f"prepareOtherWheelhouses lacks {want!r}")
     labels = _method(code, "stageLabels")
     for want in ("agentLabel()", "dockerAgentLabel()", "imageAgentLabel()", "laneLabel(lanes[i])",
-                 "GATE_LANES", "FULL_LANES"):
+                 "GATE_LANES", "FULL_LANES", "labels << params.ARM64_AGENT_LABEL.trim()"):
         if want not in labels:
             problems.append(f"stageLabels leaves out {want!r}")
     path = _method(code, "wheelhousePath")
@@ -360,6 +360,31 @@ def check_wheelhouse_is_delivered_per_architecture(jenkinsfile: Path, wheelhouse
         problems.append("stage wipes the other architectures' stash")
     if "$arch" not in script.split("  stash-name)", 1)[-1].split(";;", 1)[0]:
         problems.append("stash-name does not name the architecture")
+    return problems
+
+
+# Where a wheelhouse may be built (the one step that reaches an index): Prepare's own node and
+# prepareOtherWheelhouses' node of each other stage label. Every other stage, lane and ci script
+# locates the one Prepare made for its architecture.
+WHEELHOUSE_BUILD = re.compile(r"jenkins-wheelhouse\.sh['\"]?\s+build|wheelhouse\.py\s+build")
+
+
+def check_only_prepare_builds_a_wheelhouse(jenkinsfile: Path, ci_dir: Path) -> list[str]:
+    """No stage, lane or ci script other than Prepare (its own node and prepareOtherWheelhouses)
+    builds a wheelhouse: a shard, a lane or the Arm64 stage on a cold agent takes the one Prepare
+    made for its architecture (wheelhousePath()) and fails without it, never reaching an index."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    rest = code.replace(_stage_body(code, "Prepare"), "").replace(_method(code, "prepareOtherWheelhouses"), "")
+    for m in WHEELHOUSE_BUILD.finditer(rest):
+        line = rest[:m.start()].count("\n") + 1
+        problems.append(f"the Jenkinsfile builds a wheelhouse outside Prepare (line {line} of its code)")
+    for script in sorted(ci_dir.glob("*.sh")):
+        if script.name == "jenkins-wheelhouse.sh":
+            continue
+        body = "\n".join(l for l in script.read_text().splitlines() if not l.lstrip().startswith("#"))
+        if WHEELHOUSE_BUILD.search(body):
+            problems.append(f"ci/{script.name} builds a wheelhouse instead of locating Prepare's")
     return problems
 
 
@@ -751,6 +776,7 @@ def test_the_wheelhouse_is_delivered_per_architecture():
     ("other-labels-never-visited", JENKINSFILE, "    node(labels[i]) {\n      checkout scm", "    node(agentLabel()) {\n      checkout scm"),
     ("every-arch-assumed-prepared", JENKINSFILE, "      if (!prepared[arch]) {", "      if (true) {"),
     ("docker-label-not-a-stage-label", JENKINSFILE, "[agentLabel(), dockerAgentLabel(), imageAgentLabel()]", "[agentLabel()]"),
+    ("arm64-label-not-a-stage-label", JENKINSFILE, "    labels << params.ARM64_AGENT_LABEL.trim()\n", ""),
     ("lane-labels-not-stage-labels", JENKINSFILE, "    labels << laneLabel(lanes[i])\n", ""),
     ("shard-unstashes-a-fixed-name", JENKINSFILE,
      "unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim()", "unstash 'wheelhouse-amd64'"),
@@ -765,6 +791,54 @@ def test_a_planted_wheelhouse_that_is_not_delivered_per_architecture_fails(tmp_p
     jenkinsfile = planted if source == JENKINSFILE else JENKINSFILE
     script = planted if source == WHEELHOUSE_SH else WHEELHOUSE_SH
     assert check_wheelhouse_is_delivered_per_architecture(jenkinsfile, script), name
+
+
+def _ci_tree(tmp_path: Path, name: str, plant: tuple[str, str, str] | None = None) -> Path:
+    """A copy of ci/*.sh, with one script's text replaced (plant = script name, old, new)."""
+    out = tmp_path / f"{name}-ci"
+    out.mkdir()
+    for script in (REPO / "ci").glob("*.sh"):
+        text = script.read_text()
+        if plant and script.name == plant[0]:
+            assert plant[1] in text, f"{name}: anchor {plant[1]!r} not found in {script.name}"
+            text = text.replace(plant[1], plant[2], 1)
+        (out / script.name).write_text(text)
+    return out
+
+
+def test_only_prepare_builds_a_wheelhouse():
+    assert check_only_prepare_builds_a_wheelhouse(JENKINSFILE, REPO / "ci") == []
+
+
+@pytest.mark.parametrize("name,script,old,new", [
+    # The second review finding's own case: the Arm64 worker built its own on its agent.
+    ("arm64-worker-builds-its-own", "jenkins-arm64-worker.sh", "refs=$(ci/jenkins-images.sh)",
+     "ci/jenkins-wheelhouse.sh build >/dev/null\nrefs=$(ci/jenkins-images.sh)"),
+    # Cases of the same rule the finding did not list.
+    ("image-step-builds-its-own", "jenkins-images.sh", "wh=$(ci/jenkins-wheelhouse.sh locate)",
+     "wh=$(ci/jenkins-wheelhouse.sh build)"),
+    ("coverage-falls-back-to-a-build", "jenkins-coverage.sh",
+     ': "${WHEELHOUSE:?the wheelhouse the controller installs coverage from}"',
+     'WHEELHOUSE=${WHEELHOUSE:-$(ci/jenkins-wheelhouse.sh build)}'),
+    ("tier-builds-in-the-lane", "jenkins-tier.sh", "set -euo pipefail\n",
+     "set -euo pipefail\npython3 ci/wheelhouse.py build --root . --out /tmp/wh\n"),
+])
+def test_a_planted_ci_script_that_builds_its_own_wheelhouse_fails(tmp_path, name, script, old, new):
+    problems = check_only_prepare_builds_a_wheelhouse(JENKINSFILE, _ci_tree(tmp_path, name, (script, old, new)))
+    assert problems == [f"ci/{script} builds a wheelhouse instead of locating Prepare's"], name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("shard-builds-on-a-cold-agent", "      error('no ' + arch",
+     "      sh 'ci/jenkins-wheelhouse.sh build'\n      error('no ' + arch"),
+    ("arm64-stage-builds-before-the-worker", "                sh 'ci/jenkins-arm64-worker.sh'\n",
+     "                sh 'ci/jenkins-wheelhouse.sh build'\n                sh 'ci/jenkins-arm64-worker.sh'\n"),
+    ("controller-builds-for-coverage", "          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {\n            withEnv",
+     "          sh 'ci/jenkins-wheelhouse.sh build'\n          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {\n            withEnv"),
+])
+def test_a_planted_stage_that_builds_its_own_wheelhouse_fails(tmp_path, name, old, new):
+    problems = check_only_prepare_builds_a_wheelhouse(_plant(tmp_path, JENKINSFILE, old, new, name=name), REPO / "ci")
+    assert len(problems) == 1 and "builds a wheelhouse outside Prepare" in problems[0], (name, problems)
 
 
 # The nine planted nodes: collected nodes whose markers no gate or full-matrix selection picks.

@@ -161,9 +161,12 @@ Chrome on amd64 and Playwright's Chromium (linked at Chrome's paths) on arm64,
 because Google ships no Linux arm64 Chrome; `container/Dockerfile` does the
 same for its own browser.
 
-On the same agent the stage then runs a worker (`ci/jenkins-arm64-worker.sh`): it builds the
-wheelhouse and every L2 image natively on that agent's daemon (`ci/jenkins-images.sh`, through
-`ImageSet`), then runs `tests/e2e/test_l2_arm64_worker_docker.py` in the docker-tier lane image
+On the same agent the stage then runs a worker (`ci/jenkins-arm64-worker.sh`). Its wheelhouse is the
+arm64 one Prepare made for `ARM64_AGENT_LABEL` (next section but three): the stage takes it through
+the same lookup as a shard (`wheelhousePath()`) and passes it as `WHEELHOUSE`, and the worker refuses
+one that is missing, incomplete, of another lock or of another architecture. It never builds one. It
+builds every L2 image natively on that agent's daemon (`ci/jenkins-images.sh`, through `ImageSet`,
+offline from that wheelhouse), then runs `tests/e2e/test_l2_arm64_worker_docker.py` in the docker-tier lane image
 (`ci/jenkins-tier.sh arm64-worker`) with `RALPHD_EXPECT_ARCH=arm64`. The L2 stack's worker registers
 with the controller and finishes a stub job (`happy`), and the test checks the worker container's
 architecture is the daemon's and, here, arm64. The module also runs, with no expectation set, in E2E
@@ -279,9 +282,10 @@ so there is one wheelhouse and one stash per architecture: the stash is named `w
 (`ci/jenkins-wheelhouse.sh stash-name`) and holds only that architecture's directory
 (`stash-includes`). Prepare builds on its own node, then `prepareOtherWheelhouses` visits one node of
 each other label in `stageLabels()` (the shard label parameters, the image node, the lanes' labels,
-the full matrix's only when it runs) and builds and stashes there when that node's architecture has
+the full matrix's lanes and `ARM64_AGENT_LABEL` only when the full matrix runs) and builds and stashes there when that node's architecture has
 none yet. Each architecture is therefore built once, natively, and a label has to name agents of one
-architecture. A shard stage or a lane then reaches its wheelhouse one of two ways:
+architecture. Nothing else builds one: a shard stage, a lane, the
+controller or the Arm64 stage's worker then reaches its wheelhouse one of two ways:
 `ci/jenkins-wheelhouse.sh locate` finds it at the cached path on an agent that has built or
 unstashed it, otherwise the stage unstashes the stash of its own architecture and asks again. A cold
 agent of any prepared architecture gets its own wheels, never another's, and a node of an
@@ -293,12 +297,17 @@ back to an index. The controller installs `coverage` from it the same way.
 
 The component tests (`tests/component/docs/test_wheelhouse.py`) prove the hash is stable and moves
 with the lock, run the real delivery script as agents of both architectures (Prepare on each, then a
-cold agent of each locating its own wheelhouse after its own stash is unstashed), and build a
+cold agent of each locating its own wheelhouse after its own stash is unstashed), run the real
+`ci/jenkins-arm64-worker.sh` and `ci/jenkins-images.sh` on a cold arm64 agent with a fake docker
+whose wheelhouse build fails (the worker must run from the delivered wheelhouse, and fail before any
+docker call when it has none or the wrong one), and build a
 wheelhouse and install from it with the index set to an address that
 cannot answer. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
 script that does not install from `$WHEELHOUSE`, and a `pip install` of the wheelhouse module without
 `--no-index`, and one that stashes or unstashes a wheelhouse without the architecture in its name
-or leaves out a stage label.
+or leaves out a stage label (`ARM64_AGENT_LABEL` among them). It also fails a stage of the
+Jenkinsfile outside Prepare, or a `ci/*.sh` script, that builds a wheelhouse, and an Arm64 stage
+that runs the worker without the looked-up `WHEELHOUSE`.
 
 ## The shard plan
 

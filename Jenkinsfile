@@ -150,12 +150,16 @@ def wheelhousePath() {
 }
 
 // Every distinct label a configured stage of this build runs on: the shards' two label
-// parameters, the image node, and the lanes' labels (the full matrix's only when it runs).
+// parameters, the image node, and the lanes' labels, plus the full matrix's lanes and its
+// Arm64 stage's ARM64_AGENT_LABEL only when the full matrix runs (the Arm64 stage's own `when`).
 def stageLabels() {
   def labels = [agentLabel(), dockerAgentLabel(), imageAgentLabel()]
   def lanes = GATE_LANES + (env.CI_NIGHTLY == 'true' ? FULL_LANES : [])
   for (int i = 0; i < lanes.size(); i++) {
     labels << laneLabel(lanes[i])
+  }
+  if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {
+    labels << params.ARM64_AGENT_LABEL.trim()
   }
   def distinct = []
   for (int i = 0; i < labels.size(); i++) {
@@ -430,7 +434,8 @@ pipeline {
 
     // The full matrix's arm64 build of container/Dockerfile and arm64 worker (a worker that
     // registers and finishes a stub job), ci/jenkins-arm64-image.sh and ci/jenkins-arm64-worker.sh:
-    // only when a parameter names an arm64 agent. With it empty the stage does not run.
+    // only when a parameter names an arm64 agent. With it empty the stage does not run. The worker
+    // takes the arm64 wheelhouse Prepare made for that label (wheelhousePath()), never builds one.
     stage('Arm64 image') {
       when {
         beforeAgent true
@@ -450,7 +455,11 @@ pipeline {
         }
         timeout(time: 60, unit: 'MINUTES') {
           catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-            sh 'ci/jenkins-arm64-worker.sh'
+            script {
+              withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                sh 'ci/jenkins-arm64-worker.sh'
+              }
+            }
           }
         }
       }
