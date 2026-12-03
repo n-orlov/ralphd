@@ -506,8 +506,17 @@ def check_wheelhouse_is_delivered_per_architecture(jenkinsfile: Path, wheelhouse
                  "ci/jenkins-wheelhouse.sh stash-name", "ci/jenkins-wheelhouse.sh stash-includes"):
         if want not in others:
             problems.append(f"prepareOtherWheelhouses lacks {want!r}")
+    # A node of another label that is never scheduled must not hold Prepare (and its node) forever:
+    # the visit sits inside a bounded timeout, and its failure is an error that names the label.
+    bounded = re.search(r"timeout\(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES'\) \{\s*node\(labels\[i\]\)", others)
+    bound = re.search(r"@Field def OTHER_WHEELHOUSE_MINUTES = (\d+)\n", code)
+    if not bounded or not bound or not 0 < int(bound.group(1)) <= 30:
+        problems.append("prepareOtherWheelhouses waits for a node of another label without a bound of 30 minutes or less")
+    if not re.search(r"catch \(err\) \{\s*error\('Prepare could not prepare the wheelhouse of the stage label named ' \+ label", others):
+        problems.append("prepareOtherWheelhouses does not fail naming the label whose wheelhouse it could not prepare")
     labels = _method(code, "stageLabels")
     for want in ("agentLabel()", "dockerAgentLabel()", "imageAgentLabel()", "laneLabel(lanes[i])",
+                 "labels << fallbackLabel()",
                  "GATE_LANES", "FULL_LANES", "labels << params.ARM64_AGENT_LABEL.trim()"):
         if want not in labels:
             problems.append(f"stageLabels leaves out {want!r}")
@@ -996,7 +1005,7 @@ def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source
     ("shard-without-a-wheelhouse", JENKINSFILE, "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)",
      "withEnv(['WHEELHOUSE=']) {\n                      sh shardCommand(shard)"),
     ("lane-does-not-mount-it", LANE_SCRIPT, '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE', '-e WHEELHOUSE'),
-    ("prepare-does-not-build-it", JENKINSFILE, "          sh 'ci/jenkins-wheelhouse.sh build'\n", ""),
+    ("prepare-does-not-build-it", JENKINSFILE, "\n          sh 'ci/jenkins-wheelhouse.sh build'\n          sh 'ci/jenkins-wheelhouse.sh stage'\n          stash", "\n          sh 'ci/jenkins-wheelhouse.sh stage'\n          stash"),
 ])
 def test_a_planted_shard_stage_or_lane_that_installs_without_the_offline_wheelhouse_fails(
         tmp_path, name, source, old, new):
@@ -1019,11 +1028,23 @@ def test_the_wheelhouse_is_delivered_per_architecture():
     ("one-stash-for-every-architecture", JENKINSFILE,
      "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                includes",
      "stash name: 'wheelhouse',\n                includes"),
-    ("other-labels-never-visited", JENKINSFILE, "    node(labels[i]) {\n      checkout scm", "    node(agentLabel()) {\n      checkout scm"),
+    ("other-labels-never-visited", JENKINSFILE, "        node(labels[i]) {\n          placed = true", "        node(agentLabel()) {\n          placed = true"),
     ("every-arch-assumed-prepared", JENKINSFILE, "      if (!prepared[arch]) {", "      if (true) {"),
     ("docker-label-not-a-stage-label", JENKINSFILE, "[agentLabel(), dockerAgentLabel(), imageAgentLabel()]", "[agentLabel()]"),
     ("arm64-label-not-a-stage-label", JENKINSFILE, "    labels << params.ARM64_AGENT_LABEL.trim()\n", ""),
     ("lane-labels-not-stage-labels", JENKINSFILE, "    labels << laneLabel(lanes[i])\n", ""),
+    # Cases of the same rule the review finding did not list: a shard retried on the fallback
+    # label (another architecture's pool) finds its wheelhouse, and a label whose node is never
+    # scheduled fails Prepare by name instead of holding it with no wheelhouse delivered.
+    ("fallback-label-not-a-stage-label", JENKINSFILE, "    labels << fallbackLabel()\n", ""),
+    ("other-label-visit-unbounded", JENKINSFILE,
+     "      timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {\n        node(labels[i]) {",
+     "      if (true) {\n        node(labels[i]) {"),
+    ("other-label-bound-above-30-minutes", JENKINSFILE,
+     "@Field def OTHER_WHEELHOUSE_MINUTES = 30\n", "@Field def OTHER_WHEELHOUSE_MINUTES = 240\n"),
+    ("other-label-failure-unnamed", JENKINSFILE,
+     "      error('Prepare could not prepare the wheelhouse of the stage label named ' + label",
+     "      echo('Prepare could not prepare the wheelhouse of the stage label named ' + label"),
     ("shard-unstashes-a-fixed-name", JENKINSFILE,
      "unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim()", "unstash 'wheelhouse-amd64'"),
     ("unprepared-arch-passes-silently", JENKINSFILE, "      error('no ' + arch", "      echo('no ' + arch"),

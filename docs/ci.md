@@ -331,7 +331,9 @@ so there is one wheelhouse and one stash per architecture: the stash is named `w
 each other label in `stageLabels()` (the shard label parameters, `FALLBACK_AGENT_LABEL` when set, the image node, the lanes' labels,
 the full matrix's lanes and `ARM64_AGENT_LABEL` only when the full matrix runs) and builds and stashes there when that node's architecture has
 none yet. Each architecture is therefore built once, natively, and a label has to name agents of one
-architecture. Nothing else builds one: a shard stage, a lane, the
+architecture. Each of those visits is bounded (`OTHER_WHEELHOUSE_MINUTES`, 30): a label whose node is
+never scheduled, or whose wheelhouse does not arrive in time, fails Prepare with an error naming the
+label, instead of holding Prepare's own node with no wheelhouse delivered. Nothing else builds one: a shard stage, a lane, the
 controller or the Arm64 stage's worker then reaches its wheelhouse one of two ways:
 `ci/jenkins-wheelhouse.sh locate` finds it at the cached path on an agent that has built or
 unstashed it, otherwise the stage unstashes the stash of its own architecture and asks again. A cold
@@ -352,7 +354,8 @@ wheelhouse and install from it with the index set to an address that
 cannot answer. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
 script that does not install from `$WHEELHOUSE`, and a `pip install` of the wheelhouse module without
 `--no-index`, and one that stashes or unstashes a wheelhouse without the architecture in its name
-or leaves out a stage label (`ARM64_AGENT_LABEL` among them). It also fails a stage of the
+or leaves out a stage label (`ARM64_AGENT_LABEL` and `FALLBACK_AGENT_LABEL` among them), and a visit to
+another label's node that is unbounded, bounded above 30 minutes, or fails without naming the label. It also fails a stage of the
 Jenkinsfile outside Prepare, or a `ci/*.sh` script, that builds a wheelhouse, and an Arm64 stage
 that runs the worker without the looked-up `WHEELHOUSE`.
 

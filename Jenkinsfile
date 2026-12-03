@@ -36,6 +36,11 @@ import groovy.transform.Field
 // Each gate shard stage's bound, in minutes.
 @Field def SHARD_MINUTES = 30
 
+// Prepare's bound, in minutes, on reaching one node of another stage label and preparing that
+// node's wheelhouse there. Past it Prepare fails, naming the label, instead of holding its own
+// node while it waits for a node that is never scheduled.
+@Field def OTHER_WHEELHOUSE_MINUTES = 30
+
 // The fixed gate lanes. `first` lanes queue before the shards. image: py (the pinned
 // python image), browser or docker-tier (the tags ci/jenkins-images.sh printed).
 @Field def GATE_LANES = [
@@ -207,24 +212,37 @@ def stageLabels() {
 // (Prepare's own node did its own). A wheelhouse is built where it runs, in a container of
 // PY_IMAGE for that architecture, so each architecture is prepared once, on a node of it, and
 // stashed under its own name: a cold agent of any prepared architecture unstashes its own.
+// Each visit is bounded (OTHER_WHEELHOUSE_MINUTES): a label whose node is never scheduled, or
+// whose wheelhouse does not arrive in time, fails Prepare with an error naming that label.
 def prepareOtherWheelhouses(Map prepared) {
   def labels = stageLabels()
   for (int i = 0; i < labels.size(); i++) {
     if (labels[i] == agentLabel()) {
       continue
     }
-    node(labels[i]) {
-      checkout scm
-      def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
-      if (!prepared[arch]) {
-        sh 'ci/jenkins-reap.sh'
-        sh 'git clean -ffdxq'
-        sh 'ci/jenkins-wheelhouse.sh build'
-        sh 'ci/jenkins-wheelhouse.sh stage'
-        stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
-              includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
-        prepared[arch] = true
+    def label = labels[i]
+    def placed = false
+    try {
+      timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {
+        node(labels[i]) {
+          placed = true
+          checkout scm
+          def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+          if (!prepared[arch]) {
+            sh 'ci/jenkins-reap.sh'
+            sh 'git clean -ffdxq'
+            sh 'ci/jenkins-wheelhouse.sh build'
+            sh 'ci/jenkins-wheelhouse.sh stage'
+            stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                  includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+            prepared[arch] = true
+          }
+        }
       }
+    } catch (err) {
+      error('Prepare could not prepare the wheelhouse of the stage label named ' + label + ' (bound ' +
+            OTHER_WHEELHOUSE_MINUTES + ' minutes): ' +
+            (placed ? 'its node failed or ran out of time' : 'no node of that label was scheduled') + ' (' + err + ')')
     }
   }
 }
