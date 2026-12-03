@@ -67,15 +67,20 @@ def dockerAgentLabel() {
 }
 
 // The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times this) for the agent class
-// a stage is about to run on. The class is the label the stage's node() takes: AGENT_WAIT_SCALE is the
-// scale of the AGENT_LABEL class, DOCKER_AGENT_WAIT_SCALE (when set) of the DOCKER_AGENT_LABEL class. One
-// value per class, never a global; the default is 1, so a fast agent's bound is never above 60 s. A
-// value that is not a positive plain number is 1 (the helper reads it the same way).
+// a stage is about to run on. The class is the label the stage's node() takes on this try, and the
+// scale is a function of that label alone: DOCKER_AGENT_WAIT_SCALE (when set) for the DOCKER_AGENT_LABEL
+// class, else FALLBACK_AGENT_WAIT_SCALE (when set) for the FALLBACK_AGENT_LABEL class, else
+// AGENT_WAIT_SCALE. Parameters naming the same label are one class, read in that order. One value per
+// class, never a global; the default is 1, so a fast agent's bound is never above 60 s. A value that is
+// not a positive plain number is 1 (the helper reads it the same way).
 def waitScaleFor(String label) {
   def raw = (params.AGENT_WAIT_SCALE ?: '').trim()
   def docker = (params.DOCKER_AGENT_WAIT_SCALE ?: '').trim()
+  def fallback = (params.FALLBACK_AGENT_WAIT_SCALE ?: '').trim()
   if (docker && label == dockerAgentLabel()) {
     raw = docker
+  } else if (fallback && fallbackLabel() && label == fallbackLabel()) {
+    raw = fallback
   }
   return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
 }
@@ -284,12 +289,15 @@ def shardBranch(Map shard) {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
       def attempt = 0
       retry(count: 2, conditions: [agent(), nonresumable()]) {
-        node(shardAttemptLabel(shard, ++attempt)) {
+        // One label per try: the node() it asks for and the event-wait scale of that class, so a
+        // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
+        def nodeLabel = shardAttemptLabel(shard, ++attempt)
+        node(nodeLabel) {
           stage(shard.id) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id,
-                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(shardLabel(shard)),
+                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel),
                      'SHARD_CPUS=' + (params.SHARD_CPUS ?: ''),
                      'SHARD_MEMORY=' + (params.SHARD_MEMORY ?: ''),
                      'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')]) {
@@ -328,11 +336,12 @@ def laneBranch(Map lane) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
       retry(count: 2, conditions: [agent(), nonresumable()]) {
-        node(laneLabel(lane)) {
+        def nodeLabel = laneLabel(lane)
+        node(nodeLabel) {
           stage(lane.name) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
-                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(laneLabel(lane))]) {
+                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel)]) {
               def run = {
                 try {
                   timeout(time: lane.minutes, unit: 'MINUTES') {
@@ -397,6 +406,8 @@ pipeline {
            description: 'Scale of the tests event-wait bound (60 s times this) on the agents AGENT_LABEL selects. 1 is a fast agent; a slower class sets a larger value. Not a positive number: 1')
     string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: '',
            description: 'The same scale for the agents DOCKER_AGENT_LABEL selects. Empty: AGENT_WAIT_SCALE')
+    string(name: 'FALLBACK_AGENT_WAIT_SCALE', defaultValue: '',
+           description: 'The same scale for the agents FALLBACK_AGENT_LABEL selects (a shard retried there takes it). A label that DOCKER_AGENT_LABEL also names keeps DOCKER_AGENT_WAIT_SCALE. Empty: AGENT_WAIT_SCALE')
     string(name: 'SHARD_TARGET_SECONDS', defaultValue: '',
            description: 'Recorded test seconds per shard (the plan script derives the shard count from it). Empty: the plan default of about four minutes')
     string(name: 'SHARD_COUNT', defaultValue: '',

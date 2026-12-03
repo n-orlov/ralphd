@@ -123,6 +123,19 @@ def check_stage_bounds(jenkinsfile: Path) -> list[str]:
     return problems
 
 
+def _node_label(body: str) -> str:
+    """The expression a branch method's `node()` takes on one try: the argument itself, or, when the argument
+    is a local name, the right-hand side of that name's one `def <name> = ...` made before the node()."""
+    m = re.search(r"\bnode\(([^()]*(?:\([^()]*\))?[^()]*)\)\s*\{", body)
+    if not m:
+        return ""
+    arg = m.group(1).strip()
+    if re.fullmatch(r"[A-Za-z_]\w*", arg):
+        binds = [b for b in re.finditer(r"\bdef " + arg + r" = ([^\n]+)", body) if b.start() < m.start()]
+        return binds[0].group(1).strip() if len(binds) == 1 else ""
+    return arg
+
+
 def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
     """No `node()` or `agent { label }` names a literal label, and the label parameters exist
     with today's dedicated label as the default."""
@@ -140,7 +153,7 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
                  "def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'"):
         if want not in code:
             problems.append(f"the Jenkinsfile lacks {want!r}")
-    if "node(shardAttemptLabel(shard, ++attempt))" not in _method(code, "shardBranch"):
+    if _node_label(_method(code, "shardBranch")) != "shardAttemptLabel(shard, ++attempt)":
         problems.append("a shard's node() does not take the label of its plan selection and attempt")
     if "shard.docker ? dockerAgentLabel() : agentLabel()" not in _method(code, "shardLabel"):
         problems.append("the docker shards do not take the docker label parameter")
@@ -151,44 +164,134 @@ def _groovy_regexes(method: str) -> list[str]:
     return re.findall(r"==~ /((?:[^/\\\n]|\\.)+)/", method)
 
 
-def wait_scale_for_label(jenkinsfile: Path, label: str, params: Mapping[str, str]) -> str | None:
+def wait_scale_for_label(jenkinsfile: Path, label: str | None, params: Mapping[str, str]) -> str | None:
     """What `waitScaleFor(label)` returns for the given job parameter values, evaluated from the
-    Jenkinsfile's own method text: the AGENT_WAIT_SCALE value, or DOCKER_AGENT_WAIT_SCALE when it is set and the
-    label is the docker label (DOCKER_AGENT_LABEL, else AGENT_LABEL); not a positive plain number: 1."""
+    Jenkinsfile's own method text: DOCKER_AGENT_WAIT_SCALE when it is set and the label is the docker label
+    (DOCKER_AGENT_LABEL, else AGENT_LABEL), else FALLBACK_AGENT_WAIT_SCALE when it is set and the label is a set
+    FALLBACK_AGENT_LABEL, else AGENT_WAIT_SCALE; not a positive plain number: 1."""
     method = _method(_code(jenkinsfile.read_text()), "waitScaleFor")
     patterns = _groovy_regexes(method)
-    if len(patterns) != 2:
+    if len(patterns) != 2 or label is None:
         return None
     agent = (params.get("AGENT_LABEL") or "").strip() or "ralphd-dedicated"
     docker_label = (params.get("DOCKER_AGENT_LABEL") or "").strip() or agent
+    fallback_label = (params.get("FALLBACK_AGENT_LABEL") or "").strip()
     raw = (params.get("AGENT_WAIT_SCALE") or "").strip()
     docker = (params.get("DOCKER_AGENT_WAIT_SCALE") or "").strip()
+    fallback = (params.get("FALLBACK_AGENT_WAIT_SCALE") or "").strip()
     if docker and label == docker_label:
         raw = docker
+    elif fallback and fallback_label and label == fallback_label:
+        raw = fallback
     plain, zero = patterns
     return raw if re.fullmatch(plain, raw) and not re.fullmatch(zero, raw) else "1"
 
 
+def stage_tries(jenkinsfile: Path, method: str, params: Mapping[str, str], *, docker: bool = False,
+                lane: Mapping[str, object] | None = None, tries: int = 2) -> list[tuple[str | None, str | None]]:
+    """Per try of a shard stage (`shardBranch`) or a fixed lane (`laneBranch`), as the Jenkinsfile's own text
+    runs it: (the label its `node()` asks for, the label its `waitScaleFor(...)` is given). A try evaluates the
+    `def` bindings inside the retry in order, then the node() argument, then the waitScaleFor argument, and a
+    `++attempt` counts up across tries the way the counter made outside the retry does. An expression this
+    reader does not know is None."""
+    body = _method(_code(jenkinsfile.read_text()), method)
+    inside = body[body.find(RETRY):] if RETRY in body else ""
+    node = re.search(r"\bnode\(([^()]*(?:\([^()]*\))?[^()]*)\)\s*\{", inside)
+    scale = re.search(r"'RALPHD_TEST_WAIT_SCALE=' \+ waitScaleFor\(([^()]*(?:\([^()]*\))?[^()]*)\)", inside)
+    if not node or not scale:
+        return []
+    binds = [(b.group(1), b.group(2).strip())
+             for b in re.finditer(r"\bdef ([A-Za-z_]\w*) = ([^\n]+)", inside[:node.start()])]
+    agent = (params.get("AGENT_LABEL") or "").strip() or "ralphd-dedicated"
+    docker_label = (params.get("DOCKER_AGENT_LABEL") or "").strip() or agent
+    fallback = (params.get("FALLBACK_AGENT_LABEL") or "").strip()
+    registry = (params.get("IMAGE_REGISTRY") or "").strip()
+    own = docker_label if docker else agent
+    lane = lane or {"l2": False, "image": "py"}
+    lane_label = (docker_label if lane["l2"] else
+                  docker_label if lane["image"] != "py" and not registry else agent)
+    counter = [0]
+
+    def value(expr: str, env: dict[str, str | None]) -> str | None:
+        expr = expr.strip()
+        if expr in env:
+            return env[expr]
+        fixed = {"agentLabel()": agent, "dockerAgentLabel()": docker_label, "fallbackLabel()": fallback,
+                 "imageAgentLabel()": docker_label, "shardLabel(shard)": own, "laneLabel(lane)": lane_label}
+        if expr in fixed:
+            return fixed[expr]
+        m = re.fullmatch(r"shardAttemptLabel\(shard, (\+\+)?attempt\)", expr)
+        if m:
+            if m.group(1):
+                counter[0] += 1
+            return shard_attempt_label(jenkinsfile, counter[0], fallback, own)
+        return None
+
+    out = []
+    for _ in range(tries):
+        env: dict[str, str | None] = {}
+        for name, expr in binds:
+            env[name] = value(expr, env)
+        out.append((value(node.group(1), env), value(scale.group(1), env)))
+    return out
+
+
+# Parameter sets a stage's per-try scale is judged under. The first is the verifier's probe: the slow class
+# (2.75) loses an agent and the shard retries on the fast docker class (1). The others are cases of the same
+# rule it did not list: a docker shard retried on the slow class, a third fallback class with its own scale,
+# a fallback class with no scale of its own, and docker and agent label naming one class.
+SCALE_PARAMS = [
+    {"AGENT_LABEL": "slow", "AGENT_WAIT_SCALE": "2.75", "DOCKER_AGENT_LABEL": "dk",
+     "DOCKER_AGENT_WAIT_SCALE": "1", "FALLBACK_AGENT_LABEL": "dk"},
+    {"AGENT_LABEL": "slow", "AGENT_WAIT_SCALE": "2.75", "DOCKER_AGENT_LABEL": "dk",
+     "DOCKER_AGENT_WAIT_SCALE": "1", "FALLBACK_AGENT_LABEL": "slow"},
+    {"AGENT_LABEL": "slow", "AGENT_WAIT_SCALE": "2.75", "DOCKER_AGENT_LABEL": "dk",
+     "DOCKER_AGENT_WAIT_SCALE": "1.5", "FALLBACK_AGENT_LABEL": "spare", "FALLBACK_AGENT_WAIT_SCALE": "0.5"},
+    {"AGENT_LABEL": "fast", "AGENT_WAIT_SCALE": "1", "DOCKER_AGENT_LABEL": "dk",
+     "DOCKER_AGENT_WAIT_SCALE": "3", "FALLBACK_AGENT_LABEL": "spare"},
+    {"AGENT_WAIT_SCALE": "2", "DOCKER_AGENT_WAIT_SCALE": "4", "FALLBACK_AGENT_LABEL": "ralphd-dedicated"},
+    {},
+]
+
+
 def check_wait_scale_is_per_agent_class(jenkinsfile: Path) -> list[str]:
     """CI sets the tests' event-wait scale once per agent class, never as one pipeline-wide value:
-    no `RALPHD_TEST_WAIT_SCALE` in `environment { }`, every shard and lane stage sets it from
-    `waitScaleFor(<the label its node() takes>)`, the parameters exist with a fast-agent default of 1, and the lane
-    script passes the variable into the container."""
+    no `RALPHD_TEST_WAIT_SCALE` in `environment { }`, every try of every shard and lane stage exports the
+    scale of the label that try's `node()` takes (a shard retried on FALLBACK_AGENT_LABEL included), the
+    parameters exist with a fast-agent default of 1, and the lane script passes the variable into the container."""
     code = _code(jenkinsfile.read_text())
     problems = []
     env_block = re.search(r"\n  environment \{(.*?)\n  \}", code, re.S)
     if env_block and "RALPHD_TEST_WAIT_SCALE" in env_block.group(1):
         problems.append("RALPHD_TEST_WAIT_SCALE is one pipeline-wide value in environment { }")
-    for method, label in (("shardBranch", "shardLabel(shard)"), ("laneBranch", "laneLabel(lane)")):
-        body = _method(code, method)
-        if "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(" + label + ")" not in body:
-            problems.append(f"{method} does not set RALPHD_TEST_WAIT_SCALE from the label its node() takes")
+    kinds = [("shardBranch", {"docker": False}), ("shardBranch", {"docker": True}),
+             ("laneBranch", {"lane": {"l2": False, "image": "py"}}),
+             ("laneBranch", {"lane": {"l2": False, "image": "browser"}}),
+             ("laneBranch", {"lane": {"l2": True, "image": "docker-tier"}})]
+    for method, kind in kinds:
+        for params in SCALE_PARAMS:
+            tries = stage_tries(jenkinsfile, method, params, **kind)
+            if not tries:
+                problems.append(f"{method} does not set RALPHD_TEST_WAIT_SCALE from waitScaleFor(...) inside its retry")
+                break
+            for n, (node_label, scale_label) in enumerate(tries, 1):
+                got = wait_scale_for_label(jenkinsfile, scale_label, params)
+                want = wait_scale_for_label(jenkinsfile, node_label, params)
+                if node_label is None or got is None or got != want:
+                    problems.append(f"{method} {dict(kind)} try {n} with {params}: node({node_label!r}) exports "
+                                    f"scale {got!r}, the class's scale is {want!r}")
     for want in ("string(name: 'AGENT_WAIT_SCALE', defaultValue: '1'",
-                 "string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: ''"):
+                 "string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: ''",
+                 "string(name: 'FALLBACK_AGENT_WAIT_SCALE', defaultValue: ''"):
         if want not in code:
             problems.append(f"the Jenkinsfile lacks {want!r}")
-    if "if (docker && label == dockerAgentLabel())" not in _method(code, "waitScaleFor"):
+    scale_method = _method(code, "waitScaleFor")
+    if "if (docker && label == dockerAgentLabel())" not in scale_method:
         problems.append("waitScaleFor does not give the docker agent class its own scale")
+    if "else if (fallback && fallbackLabel() && label == fallbackLabel())" not in scale_method:
+        problems.append("waitScaleFor does not give the fallback agent class its own scale")
+    if "(params.FALLBACK_AGENT_WAIT_SCALE ?: '').trim()" not in scale_method:
+        problems.append("waitScaleFor does not read FALLBACK_AGENT_WAIT_SCALE")
     cases = [
         ({}, "x", "1"),
         ({"AGENT_WAIT_SCALE": "2.5"}, "ralphd-dedicated", "2.5"),
@@ -197,6 +300,11 @@ def check_wait_scale_is_per_agent_class(jenkinsfile: Path) -> list[str]:
         ({"AGENT_WAIT_SCALE": "-3"}, "ralphd-dedicated", "1"),
         ({"AGENT_WAIT_SCALE": "2", "DOCKER_AGENT_LABEL": "dk", "DOCKER_AGENT_WAIT_SCALE": "4"}, "dk", "4"),
         ({"AGENT_WAIT_SCALE": "2", "DOCKER_AGENT_LABEL": "dk", "DOCKER_AGENT_WAIT_SCALE": "4"}, "ralphd-dedicated", "2"),
+        ({"AGENT_WAIT_SCALE": "2", "FALLBACK_AGENT_LABEL": "fb", "FALLBACK_AGENT_WAIT_SCALE": "3"}, "fb", "3"),
+        ({"AGENT_WAIT_SCALE": "2", "FALLBACK_AGENT_LABEL": "fb"}, "fb", "2"),
+        ({"AGENT_WAIT_SCALE": "2", "FALLBACK_AGENT_WAIT_SCALE": "3"}, "ralphd-dedicated", "2"),
+        ({"AGENT_WAIT_SCALE": "2", "DOCKER_AGENT_LABEL": "dk", "DOCKER_AGENT_WAIT_SCALE": "4",
+          "FALLBACK_AGENT_LABEL": "dk", "FALLBACK_AGENT_WAIT_SCALE": "3"}, "dk", "4"),
     ]
     for params, label, want in cases:
         got = wait_scale_for_label(jenkinsfile, label, params)
@@ -238,7 +346,13 @@ def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
             continue
         at = body.index(RETRY)
         retry_body = _braces(body, at)
-        if not retry_body.lstrip().startswith("node("):
+        # Before the node block the retry may only name the label this try asks for (one plain label call
+        # bound to a local), and nothing follows the node block.
+        rest = re.sub(r"^\s*def [A-Za-z_]\w* = (?:shardAttemptLabel\(shard, \+\+attempt\)|laneLabel\(lane\))\n",
+                      "", retry_body)
+        node_at = rest.find("node(")
+        if not rest.lstrip().startswith("node(") or rest[node_at:].count("{") == 0 \
+                or rest[rest.index("{", node_at):].strip() != "{" + _braces(rest, node_at) + "}":
             problems.append(f"{name}: the retry does not wrap the node block alone")
         if body.index("node(") < at:
             problems.append(f"{name}: the node block is outside the retry")
@@ -279,8 +393,10 @@ def check_fallback_label(jenkinsfile: Path) -> list[str]:
     body = _method(code, "shardBranch")
     if "def attempt = 0" not in body or body.find("def attempt = 0") > body.find(RETRY):
         problems.append("a shard's attempt counter is not made outside its retry")
-    if "node(shardAttemptLabel(shard, ++attempt))" not in body:
+    if _node_label(body) != "shardAttemptLabel(shard, ++attempt)":
         problems.append("a shard's node() does not ask shardAttemptLabel for its attempt's label")
+    if not 0 <= body.find(RETRY) < body.find("shardAttemptLabel(shard, ++attempt)"):
+        problems.append("a shard's attempt label is not asked for inside its retry (every try asks again)")
     cases = [(1, "", "own-label"), (2, "", "own-label"), (1, "fb", "own-label"), (2, "fb", "fb"), (3, "fb", "fb")]
     for attempt, fallback, want in cases:
         got = shard_attempt_label(jenkinsfile, attempt, fallback)
@@ -451,7 +567,7 @@ def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script:
     if "lane.image != 'py' && !imageRegistry()" not in _method(code, "laneLabel") or \
             "return imageAgentLabel()" not in _method(code, "laneLabel"):
         problems.append("a lane that runs a Prepare-built image does not queue on the image label without a registry")
-    if "node(laneLabel(lane))" not in _method(code, "laneBranch"):
+    if _node_label(_method(code, "laneBranch")) != "laneLabel(lane)":
         problems.append("a lane's node() does not take laneLabel(lane)")
     if "return dockerAgentLabel()" not in _method(code, "imageAgentLabel"):
         problems.append("the images are not built on the docker agent label, where the docker shards run them")
@@ -787,8 +903,9 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("literal-shard-label", "node(shardAttemptLabel(shard, ++attempt))", "node('ralphd-dedicated')"),
-    ("literal-lane-label", "node(laneLabel(lane))", 'node("ralphd-dedicated")'),
+    ("literal-shard-label", "node(nodeLabel) {\n          stage(shard.id)", "node('ralphd-dedicated') {\n          stage(shard.id)"),
+    ("literal-lane-label", "node(nodeLabel) {\n          stage(lane.name)", 'node("ralphd-dedicated") {\n          stage(lane.name)'),
+    ("shard-label-bound-to-a-literal", "def nodeLabel = shardAttemptLabel(shard, ++attempt)", "def nodeLabel = 'ralphd-dedicated'"),
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
     ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
@@ -801,9 +918,18 @@ def test_a_literal_agent_label_in_a_node_fails(tmp_path, name, old, new):
 
 @pytest.mark.parametrize("name,old,new", [
     ("global-scale-back", "  environment {\n", "  environment {\n    RALPHD_TEST_WAIT_SCALE = '1'\n"),
-    ("shard-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(shardLabel(shard))", "'X=1'"),
-    ("lane-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(laneLabel(lane))", "'X=1'"),
-    ("lane-scale-from-the-wrong-label", "waitScaleFor(laneLabel(lane))", "waitScaleFor(agentLabel())"),
+    ("shard-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel),", "'X=1',"),
+    ("lane-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel)]", "'X=1']"),
+    ("lane-scale-from-the-wrong-label", "waitScaleFor(nodeLabel)]", "waitScaleFor(agentLabel())]"),
+    # The rejected shape: the retry's node() takes the fallback label, its scale the first try's class.
+    ("shard-scale-from-the-first-try-label", "waitScaleFor(nodeLabel),", "waitScaleFor(shardLabel(shard)),"),
+    ("shard-scale-asks-for-another-attempt", "waitScaleFor(nodeLabel),", "waitScaleFor(shardAttemptLabel(shard, ++attempt)),"),
+    ("shard-scale-from-the-agent-class", "waitScaleFor(nodeLabel),", "waitScaleFor(agentLabel()),"),
+    ("shard-label-made-once-outside-the-retry",
+     "      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        // One label per try: the node() it asks for and the event-wait scale of that class, so a\n        // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.\n        def nodeLabel = shardAttemptLabel(shard, ++attempt)\n",
+     "      def nodeLabel = shardAttemptLabel(shard, ++attempt)\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n"),
+    ("scale-ignores-the-fallback-class", "else if (fallback && fallbackLabel() && label == fallbackLabel())", "else if (false)"),
+    ("no-fallback-class-parameter", "string(name: 'FALLBACK_AGENT_WAIT_SCALE', defaultValue: ''", "string(name: 'FALLBACK_AGENT_WAIT_SCALE', defaultValue: '2'"),
     ("no-agent-class-parameter", "string(name: 'AGENT_WAIT_SCALE', defaultValue: '1'", "string(name: 'AGENT_WAIT_SCALE', defaultValue: '2'"),
     ("scale-ignores-the-docker-class", "if (docker && label == dockerAgentLabel())", "if (false)"),
     ("scale-accepts-zero", "!(raw ==~ /0+(\\.0+)?/)", "true"),
@@ -830,6 +956,12 @@ def test_the_global_lock_fails(tmp_path, name, old, new):
     ("no-retry", RETRY, "echo 'no retry'"),
     ("retry-without-the-agent-condition", RETRY, "retry(count: 2)"),
     ("retry-without-conditions-list", RETRY, "retry(count: 2, conditions: [nonresumable()])"),
+    ("work-before-the-lane-node", "        def nodeLabel = laneLabel(lane)\n",
+     "        def nodeLabel = laneLabel(lane)\n        sh 'ci/jenkins-reap.sh'\n"),
+    ("a-lane-rerun-bound-to-the-label", "        def nodeLabel = laneLabel(lane)\n",
+     "        def nodeLabel = runLane(lane)\n"),
+    ("work-after-the-shard-node", "def nodeLabel = shardAttemptLabel(shard, ++attempt)\n        node(nodeLabel) {",
+     "def nodeLabel = shardAttemptLabel(shard, ++attempt)\n        node(nodeLabel) {\n          sh 'true'\n        }\n        node(nodeLabel) {"),
 ])
 def test_a_missing_retry_agent_condition_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
@@ -840,7 +972,7 @@ def test_a_missing_retry_agent_condition_fails(tmp_path, name, old, new):
     ("fallback-ignored", "attempt > 1 && fallbackLabel()", "false"),
     ("retry-on-the-fallback-label-even-when-empty", "attempt > 1 && fallbackLabel()", "attempt > 1"),
     ("first-try-on-the-fallback-label", "attempt > 1 && fallbackLabel()", "fallbackLabel()"),
-    ("shard-ignores-its-attempt", "node(shardAttemptLabel(shard, ++attempt))", "node(shardLabel(shard))"),
+    ("shard-ignores-its-attempt", "def nodeLabel = shardAttemptLabel(shard, ++attempt)", "def nodeLabel = shardLabel(shard)"),
     ("attempt-counter-inside-the-retry", "      def attempt = 0\n      retry(count: 2",
      "      retry(count: 2"),
     ("no-fallback-parameter", "string(name: 'FALLBACK_AGENT_LABEL', defaultValue: ''",
@@ -962,7 +1094,7 @@ def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path)
     ("image-step-outside-onimageagent", "          onImageAgent {\n            prepareImages()\n          }\n",
      "          prepareImages()\n"),
     ("browser-lane-off-the-image-agent", "  if (lane.image != 'py' && !imageRegistry()) {\n    return imageAgentLabel()\n  }\n", ""),
-    ("lane-label-bypassed", "node(laneLabel(lane))", "node(agentLabel())"),
+    ("lane-label-bypassed", "def nodeLabel = laneLabel(lane)", "def nodeLabel = agentLabel()"),
 ])
 def test_a_planted_prepare_that_builds_an_image_on_two_nodes_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)

@@ -920,10 +920,10 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
     ("e2e-full-not-l2", "first: false, l2: true]", "first: false, l2: false]"),
     ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
     ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
-    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(laneLabel",
-     "{\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        node(laneLabel"),
-    ("timeout-around-the-queue", "        node(laneLabel(lane)) {\n          stage(lane.name) {",
-     "        timeout(time: lane.minutes, unit: 'MINUTES') {\n        node(laneLabel(lane)) {\n          stage(lane.name) {"),
+    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        def nodeLabel = laneLabel",
+     "{\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        def nodeLabel = laneLabel"),
+    ("timeout-around-the-queue", "        node(nodeLabel) {\n          stage(lane.name) {",
+     "        timeout(time: lane.minutes, unit: 'MINUTES') {\n        node(nodeLabel) {\n          stage(lane.name) {"),
     ("lane-cmd-without-id", "' -- ci/jenkins-tier.sh ' + lane.id", "' -- ci/jenkins-tier.sh lint'"),
 ])
 def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):
