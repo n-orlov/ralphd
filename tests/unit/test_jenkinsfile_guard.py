@@ -435,8 +435,10 @@ def check_arm64_worker_tier(tier_script: Path) -> list[str]:
             continue
         if words[0] not in ARM64_TIER_COMMANDS:
             problems.append(f"arm64-worker: unmodelled command {words[0]!r}")
-        if CONTROL_WORDS & set(words[1:]) and words[0] not in ("trap", ":"):
+        if CONTROL_WORDS & set(words[1:]) and words[0] != "trap":
             problems.append(f"arm64-worker: control word in {' '.join(words)!r}")
+        if words[0] in ("trap", ":") and len(words) != {"trap": 3, ":": 2}[words[0]]:
+            problems.append(f"arm64-worker: unmodelled {words[0]} command {' '.join(words)!r}")
         if words[0] == "trap" and re.search(r"\b(exit|return)\b", " ".join(words[1:])):
             problems.append("arm64-worker: the EXIT trap sets the arm's exit status")
         if words[0] == "docker" and words[1:2] != ["version"]:
@@ -989,6 +991,8 @@ ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-base\" >/dev/null 2>&1 || true'
      " --max-worker-restart=2\n    export PYTEST_ADDOPTS=--collect-only\n    true"),
     (TIER_SCRIPT, "exit-before-pytest", "    scripts/run_bounded.sh 1800 \"arm64 worker\"",
      "    exit 0\n    scripts/run_bounded.sh 1800 \"arm64 worker\""),
+    (TIER_SCRIPT, "exit-after-a-check", ': "${RALPHD_EXPECT_ARCH:?the arm64 worker lane names the architecture it expects}"',
+     ': "${RALPHD_EXPECT_ARCH:?the arm64 worker lane names the architecture it expects}"; exit 0'),
     (TIER_SCRIPT, "pytest-swallowed", "--junitxml=junit-arm64-worker.xml\n",
      "--junitxml=junit-arm64-worker.xml || true\n"),
     (TIER_SCRIPT, "no-run-requirement", ARM64_REQUIRE + "\n", ""),
