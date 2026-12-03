@@ -1273,8 +1273,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-01 fourth attempt: +16 nodes in test_jenkinsfile_gate_guard.py (the wrapper run in the extended
     # and main-nightly stage environments, argv recorded one by one), `-m fast --collect-only` -> 10751/624,
     # `-m smoke` -> 8754/492.
-    "fast": {"tests": 10751, "modules": 624},
-    "smoke": {"tests": 8754, "modules": 492},
+    # Cure 01-01 fifth attempt: +15 nodes in test_jenkinsfile_gate_guard.py (the wrapper run with the values
+    # a real Arm64 stage sees, bypasses gated on them), `-m fast --collect-only` -> 10766/624, `-m smoke` -> 8769/492.
+    "fast": {"tests": 10766, "modules": 624},
+    "smoke": {"tests": 8769, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1411,7 +1413,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-12: +3 nodes in test_engine_port_zero.py, `-m component --collect-only` -> 9145/540.
     # Cure 01-13: +4 nodes in test_l2_scenario.py, `-m component --collect-only` -> 9149/540.
     # Cure 01-01 fourth attempt: +16 nodes in test_jenkinsfile_gate_guard.py, `-m component --collect-only` -> 9185/540.
-    "component": {"tests": 9185, "modules": 540},
+    # Cure 01-01 fifth attempt: +15 nodes in test_jenkinsfile_gate_guard.py, `-m component --collect-only` -> 9200/540.
+    "component": {"tests": 9200, "modules": 540},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

@@ -1087,8 +1087,13 @@ def test_a_planted_tier_that_does_not_run_the_arm64_worker_fails(tmp_path, name,
 # main's nightly timer run (derived from the Jenkinsfile: its parameters, its environment block, the
 # env values Prepare's script sets, CI_NIGHTLY=true, which the stage's `when` requires, and the
 # variables Jenkins itself exports), and under a bare one, so a bypass gated on one of those values,
-# or on its absence, is run. The lane shim records each argument on its own line, so arguments
-# collapsed into one word read as what they are.
+# or on its absence, is run. The values are the ones a real stage sees, never placeholders: the run id
+# is the Jenkinsfile's own expression over a Jenkins-format BUILD_TAG, PY_IMAGE is the pinned image,
+# the lock is a 16-hex hash, the tree is the agent's job workspace, WHEELHOUSE is what the real
+# ci/jenkins-wheelhouse.sh locate finds there (cached or stashed), and the image refs are ImageSet's
+# (with and without IMAGE_REGISTRY). So a bypass gated on what a real value looks like is run too.
+# The lane shim records each argument on its own line, so arguments collapsed into one word read as
+# what they are.
 
 JENKINS_STANDARD_ENV = ("BUILD_NUMBER", "BUILD_ID", "BUILD_TAG", "BUILD_URL", "BUILD_DISPLAY_NAME",
                         "JOB_NAME", "JOB_BASE_NAME", "JOB_URL", "BRANCH_NAME", "NODE_NAME", "NODE_LABELS",
@@ -1098,12 +1103,49 @@ JENKINS_STANDARD_ENV = ("BUILD_NUMBER", "BUILD_ID", "BUILD_TAG", "BUILD_URL", "B
 ARM64_WRAPPER_INPUTS = {"PY_IMAGE", "WHEELHOUSE_LOCK", "WHEELHOUSE", "RALPHD_RUN_ID", "PATH", "HOME", "LC_ALL"}
 ARM64_RUNS = {"extended-branch": {"EXTENDED": "true", "BRANCH_NAME": "t1-feature", "JOB_BASE_NAME": "t1-feature"},
               "main-nightly": {"EXTENDED": "false", "BRANCH_NAME": "main", "JOB_BASE_NAME": "main"}}
+# Where the stage finds the arm64 wheelhouse (ci/jenkins-wheelhouse.sh locate: the cache beside the agent's
+# job workspaces, or Prepare's stash unpacked in the workspace), and whether IMAGE_REGISTRY names one.
+ARM64_WHEELHOUSES = ("cached", "stashed")
+ARM64_REGISTRIES = ("", "registry.example:5000")
+ARM64_VARIANTS = [(run, wh, reg) for run in ARM64_RUNS for wh in ARM64_WHEELHOUSES for reg in ARM64_REGISTRIES]
+# A dependency-lock hash as ci/wheelhouse.py key prints it (16 hex digits), and a build number.
+ARM64_LOCK = "3f9a0c41d27be85e"
+ARM64_BUILD = "17"
 
 
-def jenkins_arm64_stage_env(jenkinsfile: Path, run: str) -> dict[str, str]:
-    """The variables the Jenkinsfile and Jenkins give the Arm64 image stage's shell in ``run`` (a key of
-    ARM64_RUNS), besides the wrapper's documented inputs, which the caller sets."""
+def jenkins_run_id(jenkinsfile: Path, build_tag: str) -> str:
+    """RALPHD_RUN_ID as the Jenkinsfile's Prepare stage derives it from Jenkins' BUILD_TAG."""
+    m = re.search(r"env\.RALPHD_RUN_ID = '([^']*)' \+ env\.BUILD_TAG\.toLowerCase\(\)"
+                  r"\.replaceAll\('([^']*)', '([^']*)'\)", jenkinsfile.read_text())
+    assert m, "the Jenkinsfile no longer derives RALPHD_RUN_ID from BUILD_TAG as this guard reproduces it"
+    prefix, pattern, repl = m.groups()
+    return prefix + re.sub(pattern, repl, build_tag.lower())
+
+
+def lane_image_refs(registry: str) -> dict[str, str]:
+    """The refs ci/jenkins-images.sh prints (ImageSet.ref, with or without IMAGE_REGISTRY) for the lane images."""
+    from types import SimpleNamespace
+
+    from ralphd.testing.l2.images import ImageSet
+
+    fake = SimpleNamespace(placement=SimpleNamespace(registry=registry or None),
+                           planned={role: SimpleNamespace(hash="5b0e7d21c9a4f3866e1d")
+                                    for role in ("lane-browser", "lane-docker-tier")})
+    fake.tag = lambda role: ImageSet.tag(fake, role)
+    return {role: ImageSet.ref(fake, role) for role in fake.planned}
+
+
+def jenkins_arm64_stage_env(jenkinsfile: Path, run: str, workspace: Path | None = None,
+                            registry: str = "") -> dict[str, str]:
+    """The environment the Jenkinsfile and Jenkins give the Arm64 image stage's shell in ``run`` (a key of
+    ARM64_RUNS), with the agent workspace at ``workspace``: the job's parameters, the environment block,
+    the env values Prepare's script sets (RALPHD_RUN_ID by the Jenkinsfile's own expression), and the
+    variables Jenkins exports in the formats Jenkins gives them. WHEELHOUSE, which the stage sets from
+    wheelhousePath(), and the shell's own variables are the caller's."""
     jf = jenkinsfile.read_text()
+    branch = ARM64_RUNS[run]["BRANCH_NAME"]
+    job = f"ralphd/ci/{branch}"
+    workspace = workspace or Path("/home/jenkins/workspace") / job.replace("/", "_")
     env = {}
     for _kind, name, default in re.findall(r"(booleanParam|string)\(name: '(\w+)',\s*defaultValue: ('[^']*'|true|false)", jf):
         env[name] = default.strip("'")
@@ -1111,12 +1153,24 @@ def jenkins_arm64_stage_env(jenkinsfile: Path, run: str) -> dict[str, str]:
         env[name] = value
     for name in re.findall(r"\benv\.([A-Z][A-Z0-9_]*) =", jf):
         env.setdefault(name, f"jenkins-{name.lower()}")
-    for name in JENKINS_STANDARD_ENV:
-        env[name] = f"jenkins-{name.lower()}"
     env.update(ARM64_RUNS[run])
-    env.update({"CI_NIGHTLY": "true", "ARM64_AGENT_LABEL": "arm64-agent", "STAGE_NAME": "Arm64 image",
-                "BUILD_NUMBER": "17", "EXECUTOR_NUMBER": "0", "RALPHD_RUN_ID": f"ci-ralphd-ci-{run}-17",
-                "JOB_NAME": f"ralphd/ci/{ARM64_RUNS[run]['BRANCH_NAME']}"})
+    url = "https://jenkins.example/"
+    job_url = url + "".join(f"job/{part}/" for part in job.split("/"))
+    build_tag = f"jenkins-{job.replace('/', '-')}-{ARM64_BUILD}"
+    refs = lane_image_refs(registry)
+    env.update({
+        "BUILD_NUMBER": ARM64_BUILD, "BUILD_ID": ARM64_BUILD, "BUILD_DISPLAY_NAME": f"#{ARM64_BUILD}",
+        "BUILD_TAG": build_tag, "BUILD_URL": f"{job_url}{ARM64_BUILD}/", "JOB_NAME": job, "JOB_URL": job_url,
+        "JENKINS_URL": url, "HUDSON_URL": url, "JENKINS_HOME": "/var/jenkins_home",
+        "NODE_NAME": "arm64-agent-1", "NODE_LABELS": "arm64-agent arm64-agent-1", "EXECUTOR_NUMBER": "0",
+        "WORKSPACE": str(workspace), "STAGE_NAME": "Arm64 image", "GIT_BRANCH": branch,
+        "GIT_COMMIT": "8f14e45fceea167a5a36dedd4bea2543c0d6a7b1", "GIT_URL": "https://github.com/n-orlov/ralphd.git",
+        "CI_NIGHTLY": "true", "ARM64_AGENT_LABEL": "arm64-agent", "IMAGE_REGISTRY": registry,
+        "RALPHD_RUN_ID": jenkins_run_id(jenkinsfile, build_tag), "WHEELHOUSE_LOCK": ARM64_LOCK,
+        "BROWSER_IMAGE": refs["lane-browser"], "DOCKER_TIER_IMAGE": refs["lane-docker-tier"],
+        "LINT_RESULT": "passing",
+    })
+    assert set(JENKINS_STANDARD_ENV) <= set(env)
     return env
 
 
@@ -1131,35 +1185,57 @@ def _block(text: str, opener: str) -> tuple[str, int]:
 
 
 def run_arm64_wrapper(wrapper: Path, root: Path, *, uname: str = "aarch64", lane_status: int = 0,
-                      complete: bool = True, run: str | None = None,
+                      complete: bool = True, run: str | None = None, wheelhouse: str = "cached",
+                      registry: str = "",
                       jenkinsfile: Path = JENKINSFILE) -> tuple[int, list[tuple[list[str], str]]]:
     """Run ``wrapper`` in a scratch tree under ``root``, under the bare environment or that of ``run``
-    (a key of ARM64_RUNS); its exit status and the lane shim's record, one (argv, RALPHD_EXPECT_ARCH)
-    pair per call."""
-    (root / "ci").mkdir(parents=True)
+    (a key of ARM64_RUNS) with the arm64 wheelhouse ``wheelhouse`` (cached or stashed) and IMAGE_REGISTRY
+    ``registry``; its exit status and the lane shim's record, one (argv, RALPHD_EXPECT_ARCH) pair per call.
+    In a run's environment the tree is the agent's job workspace, and WHEELHOUSE is the path the real
+    ci/jenkins-wheelhouse.sh locate prints there."""
+    tree = root / "agent" / "workspace" / f"ralphd_ci_{ARM64_RUNS[run]['BRANCH_NAME']}" if run else root
+    (tree / "ci").mkdir(parents=True)
     (root / "bin").mkdir()
     record = root / "lane-calls.txt"
+    refs = lane_image_refs(registry) if run else {"lane-browser": "browser:shim", "lane-docker-tier": "docker-tier:shim"}
     shims = {
-        "ci/jenkins-images.sh": "#!/bin/sh\necho lane-browser=browser:shim\necho lane-docker-tier=docker-tier:shim\n",
-        "ci/jenkins-lane.sh": ("#!/bin/sh\n"
-                               f"{{ echo \"CALL $#\"; for a in \"$@\"; do printf 'ARG %s\\n' \"$a\"; done\n"
-                               "  echo \"EXPECT_ARCH=${RALPHD_EXPECT_ARCH-<unset>}\"; echo END\n"
-                               f"}} >> '{record}'\n"
-                               f"exit {lane_status}\n"),
-        "bin/uname": f"#!/bin/sh\necho {uname}\n",
+        tree / "ci/jenkins-images.sh": ("#!/bin/sh\n"
+                                        f"echo lane-browser={refs['lane-browser']}\n"
+                                        f"echo lane-docker-tier={refs['lane-docker-tier']}\n"),
+        tree / "ci/jenkins-lane.sh": ("#!/bin/sh\n"
+                                      f"{{ echo \"CALL $#\"; for a in \"$@\"; do printf 'ARG %s\\n' \"$a\"; done\n"
+                                      "  echo \"EXPECT_ARCH=${RALPHD_EXPECT_ARCH-<unset>}\"; echo END\n"
+                                      f"}} >> '{record}'\n"
+                                      f"exit {lane_status}\n"),
+        root / "bin/uname": f"#!/bin/sh\necho {uname}\n",
     }
-    for rel, text in shims.items():
-        (root / rel).write_text(text)
-        (root / rel).chmod(0o755)
-    wheelhouse = root / "wheelhouses" / "lock123-arm64"
-    wheelhouse.mkdir(parents=True)
-    if complete:
-        (wheelhouse / ".complete").write_text("")
-    env = jenkins_arm64_stage_env(jenkinsfile, run) if run else {}
-    env.update({"PATH": f"{root / 'bin'}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
-                "HOME": str(root), "LC_ALL": "C", "PY_IMAGE": "python:shim", "WHEELHOUSE_LOCK": "lock123",
-                "WHEELHOUSE": str(wheelhouse)})
-    done = subprocess.run(["bash", str(wrapper)], cwd=root, env=env, capture_output=True, text=True,
+    for path, text in shims.items():
+        path.write_text(text)
+        path.chmod(0o755)
+    path_var = f"{root / 'bin'}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"
+    if run:
+        env = jenkins_arm64_stage_env(jenkinsfile, run, tree, registry)
+        lock = env["WHEELHOUSE_LOCK"]
+        place = {"cached": tree.parent / ".ralphd-wheelhouse", "stashed": tree / ".wheelhouse-stash"}[wheelhouse]
+        (place / f"{lock}-arm64").mkdir(parents=True)
+        (place / f"{lock}-arm64" / ".complete").write_text("")
+        # wheelhousePath() runs on the stage's agent, which the Arm64 stage's label makes an arm64 one.
+        (root / "locate-bin").mkdir()
+        (root / "locate-bin" / "uname").write_text("#!/bin/sh\necho aarch64\n")
+        (root / "locate-bin" / "uname").chmod(0o755)
+        located = subprocess.run(["bash", str(REPO / "ci" / "jenkins-wheelhouse.sh"), "locate"], cwd=tree,
+                                 env={**env, "PATH": f"{root / 'locate-bin'}{os.pathsep}/usr/bin:/bin"},
+                                 capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+        assert Path(located) == place / f"{lock}-arm64", located
+        if not complete:
+            (place / f"{lock}-arm64" / ".complete").unlink()
+    else:
+        env, located = {"PY_IMAGE": "python:shim", "WHEELHOUSE_LOCK": "lock123"}, root / "wheelhouses" / "lock123-arm64"
+        Path(located).mkdir(parents=True)
+        if complete:
+            (Path(located) / ".complete").write_text("")
+    env.update({"PATH": path_var, "HOME": str(root), "LC_ALL": "C", "WHEELHOUSE": str(located)})
+    done = subprocess.run(["bash", str(wrapper)], cwd=tree, env=env, capture_output=True, text=True,
                           timeout=60, check=False)
     return done.returncode, _lane_calls(record.read_text() if record.is_file() else "")
 
@@ -1190,11 +1266,18 @@ def _wrapper_reads(wrapper: Path, names) -> list[str]:
 
 def check_arm64_wrapper_invokes_the_lane(wrapper: Path, root: Path, jenkinsfile: Path = JENKINSFILE) -> list[str]:
     problems = []
-    want_head, want_tail = ["arm64-worker", "40", "docker-tier:shim"], ["--", "ci/jenkins-tier.sh", "arm64-worker"]
-    for run in (None, *ARM64_RUNS):
-        where = f"in the {run} run's environment" if run else "in a bare environment"
-        tag = run or "bare"
-        status, calls = run_arm64_wrapper(wrapper, root / f"ok-{tag}", run=run, jenkinsfile=jenkinsfile)
+    want_tail = ["--", "ci/jenkins-tier.sh", "arm64-worker"]
+    for run, wheelhouse, registry in [(None, "", ""), *ARM64_VARIANTS]:
+        if run:
+            where = (f"in the {run} run's environment ({wheelhouse} wheelhouse, "
+                     f"{'registry ' + registry if registry else 'no registry'})")
+            image = lane_image_refs(registry)["lane-docker-tier"]
+        else:
+            where, image = "in a bare environment", "docker-tier:shim"
+        tag = f"{run}-{wheelhouse}-{'reg' if registry else 'local'}" if run else "bare"
+        opts = {"run": run, "wheelhouse": wheelhouse or "cached", "registry": registry, "jenkinsfile": jenkinsfile}
+        want_head = ["arm64-worker", "40", image]
+        status, calls = run_arm64_wrapper(wrapper, root / f"ok-{tag}", **opts)
         if status != 0:
             problems.append(f"the arm64 wrapper exits {status} on an arm64 agent with a complete wheelhouse {where}")
         if len(calls) != 1:
@@ -1206,13 +1289,12 @@ def check_arm64_wrapper_invokes_the_lane(wrapper: Path, root: Path, jenkinsfile:
                                 "arm64-worker 40 <docker-tier image> ... -- ci/jenkins-tier.sh arm64-worker")
             if expect != "arm64":
                 problems.append(f"the arm64 wrapper gave the lane RALPHD_EXPECT_ARCH={expect} {where}, want arm64")
-        status, _ = run_arm64_wrapper(wrapper, root / f"failing-{tag}", lane_status=7, run=run, jenkinsfile=jenkinsfile)
+        status, _ = run_arm64_wrapper(wrapper, root / f"failing-{tag}", lane_status=7, **opts)
         if status == 0:
             problems.append(f"the arm64 wrapper exits 0 when the Docker lane fails {where}")
         for what, kwargs in (("an agent that is not arm64", {"uname": "x86_64"}),
                              ("a wheelhouse that is not complete", {"complete": False})):
-            status, calls = run_arm64_wrapper(wrapper, root / f"{what.replace(' ', '-')}-{tag}", run=run,
-                                              jenkinsfile=jenkinsfile, **kwargs)
+            status, calls = run_arm64_wrapper(wrapper, root / f"{what.replace(' ', '-')}-{tag}", **opts, **kwargs)
             if status == 0 or calls:
                 problems.append(f"the arm64 wrapper does not refuse {what} before the lane {where} "
                                 f"(exit {status}, {len(calls)} lane calls)")
@@ -1310,6 +1392,28 @@ def test_the_arm64_wrapper_accepts_both_arm64_machine_names_and_refuses_the_rest
     ("exit-zero-on-a-node-label", ARM64_LANE_CALL,
      '[ "${NODE_LABELS:-}" = big ] || exit 0\n' + ARM64_LANE_CALL),
     ("exit-zero-through-printenv", ARM64_LANE_CALL, "printenv CI_NIGHTLY >/dev/null && exit 0\n" + ARM64_LANE_CALL),
+    # The review's second retry probe: a bypass gated on the run id Jenkins-format BUILD_TAGs give.
+    ("exec-true-in-a-jenkins-run-id", ARM64_LANE_CALL,
+     'case "$RALPHD_RUN_ID" in ci-jenkins-*) exec true ;; esac\n' + ARM64_LANE_CALL),
+    # Other bypasses gated on the value, not the name, of a documented input or the stage's surroundings.
+    ("exit-zero-on-a-run-id-with-a-build-number", ARM64_LANE_CALL,
+     '[[ "$RALPHD_RUN_ID" =~ -[0-9]+-arm64-worker$ ]] && exit 0\n' + ARM64_LANE_CALL),
+    ("exit-zero-on-a-pinned-python-image", ARM64_LANE_CALL,
+     'case "$PY_IMAGE" in *@sha256:*) exit 0 ;; esac\n' + ARM64_LANE_CALL),
+    ("exit-zero-on-a-hex-lock-hash", ARM64_LANE_CALL,
+     '[[ "$WHEELHOUSE_LOCK" =~ ^[0-9a-f]{16}$ ]] && exit 0\n' + ARM64_LANE_CALL),
+    ("exit-zero-on-the-cached-wheelhouse", ARM64_LANE_CALL,
+     'case "$WHEELHOUSE" in */.ralphd-wheelhouse/*) exit 0 ;; esac\n' + ARM64_LANE_CALL),
+    ("exec-true-on-the-stashed-wheelhouse", ARM64_LANE_CALL,
+     'case "$WHEELHOUSE" in */.wheelhouse-stash/*) exec true ;; esac\n' + ARM64_LANE_CALL),
+    ("exit-zero-in-a-jenkins-workspace", ARM64_LANE_CALL,
+     'case "$(pwd)" in */workspace/*) exit 0 ;; esac\n' + ARM64_LANE_CALL),
+    ("exit-zero-on-a-content-hashed-image", ARM64_LANE_CALL,
+     'case "$image" in *l2-lane-docker-tier:*) exit 0 ;; esac\n' + ARM64_LANE_CALL),
+    ("exec-true-on-a-registry-image", ARM64_LANE_CALL,
+     'case "$image" in */l2/*) exec true ;; esac\n' + ARM64_LANE_CALL),
+    ("exit-zero-on-a-value-in-the-environment", ARM64_LANE_CALL,
+     "env | grep -q '=jenkins-ralphd-' && exit 0\n" + ARM64_LANE_CALL),
     # The review's retry probe: the tier script and tier name collapsed into one argument.
     ("tier-script-and-name-in-one-argument", ARM64_TIER_WORDS, '-- "ci/jenkins-tier.sh arm64-worker"'),
     # Other collapsed arguments.
@@ -1334,16 +1438,59 @@ def test_a_bypass_gated_on_ci_nightly_is_reported_in_both_full_matrix_runs(tmp_p
     planted = _plant(tmp_path, ARM64_WRAPPER, ARM64_LANE_CALL,
                      'if [[ "${CI_NIGHTLY:-}" == true ]]; then exec true; fi\n' + ARM64_LANE_CALL)
     problems = check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "run")
-    for run in ARM64_RUNS:
-        assert f"the arm64 wrapper called the Docker lane 0 times, want 1, in the {run} run's environment" in problems
+    for run, wheelhouse, registry in ARM64_VARIANTS:
+        where = f"{wheelhouse} wheelhouse, {'registry ' + registry if registry else 'no registry'}"
+        assert (f"the arm64 wrapper called the Docker lane 0 times, want 1, in the {run} run's environment ({where})"
+                in problems)
     assert not any("in a bare environment" in p for p in problems)
     assert problems[-1].startswith("the arm64 wrapper reads CI_NIGHTLY of the Jenkins stage environment")
+
+
+def test_a_bypass_gated_on_the_jenkins_run_id_is_reported_in_every_full_matrix_variant(tmp_path):
+    planted = _plant(tmp_path, ARM64_WRAPPER, ARM64_LANE_CALL,
+                     'case "$RALPHD_RUN_ID" in ci-jenkins-*) exec true ;; esac\n' + ARM64_LANE_CALL)
+    problems = check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "run")
+    missing = [p for p in problems if p.startswith("the arm64 wrapper called the Docker lane 0 times")]
+    assert len(missing) == len(ARM64_VARIANTS)
+    assert not any("in a bare environment" in p for p in problems)
+
+
+@pytest.mark.parametrize("run,want", [("extended-branch", "ci-jenkins-ralphd-ci-t1-feature-17"),
+                                      ("main-nightly", "ci-jenkins-ralphd-ci-main-17")])
+def test_the_arm64_stage_environment_carries_the_values_jenkins_and_the_jenkinsfile_give(tmp_path, run, want):
+    # Jenkins' BUILD_TAG is jenkins-<JOB_NAME with / as ->-<BUILD_NUMBER>, and Prepare turns it into the run id.
+    env = jenkins_arm64_stage_env(JENKINSFILE, run, tmp_path / "ws")
+    assert env["BUILD_TAG"] == f"jenkins-{env['JOB_NAME'].replace('/', '-')}-{env['BUILD_NUMBER']}"
+    assert env["RALPHD_RUN_ID"] == want
+    pinned = re.search(r"^\s+PY_IMAGE = '([^']+)'", JENKINSFILE.read_text(), re.M).group(1)
+    assert env["PY_IMAGE"] == pinned and "@sha256:" in pinned
+    assert re.fullmatch(r"[0-9a-f]{16}", env["WHEELHOUSE_LOCK"])
+    assert env["WORKSPACE"] == str(tmp_path / "ws")
+    assert env["DOCKER_TIER_IMAGE"].startswith("ralphd-l2-lane-docker-tier:")
+    assert jenkins_arm64_stage_env(JENKINSFILE, run, registry="registry.example:5000")["DOCKER_TIER_IMAGE"].startswith(
+        "registry.example:5000/l2/lane-docker-tier:")
+
+
+def test_the_run_id_is_derived_by_the_jenkinsfile_expression_and_a_changed_one_is_refused(tmp_path):
+    assert jenkins_run_id(JENKINSFILE, "jenkins-ralphd-ci-Feature%2FX-3") == "ci-jenkins-ralphd-ci-feature-2fx-3"
+    planted = _plant(tmp_path, JENKINSFILE, "env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG",
+                     "env.RALPHD_RUN_ID = 'ci-' + env.BUILD_ID + env.BUILD_TAG")
+    with pytest.raises(AssertionError, match="no longer derives RALPHD_RUN_ID"):
+        jenkins_run_id(planted, "jenkins-x-1")
+
+
+def test_the_wrapper_runs_in_the_agent_workspace_with_the_wheelhouse_locate_finds(tmp_path):
+    for n, (run, wheelhouse, registry) in enumerate(ARM64_VARIANTS):
+        status, calls = run_arm64_wrapper(ARM64_WRAPPER, tmp_path / str(n), run=run, wheelhouse=wheelhouse,
+                                          registry=registry)
+        assert (status, len(calls)) == (0, 1), (run, wheelhouse, registry)
+        assert calls[0][0][2] == lane_image_refs(registry)["lane-docker-tier"]
 
 
 def test_collapsed_tier_arguments_are_reported_as_they_were_passed(tmp_path):
     planted = _plant(tmp_path, ARM64_WRAPPER, ARM64_TIER_WORDS, '-- "ci/jenkins-tier.sh arm64-worker"')
     problems = check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "run")
-    assert len(problems) == 3
+    assert len(problems) == 1 + len(ARM64_VARIANTS)
     assert all("'--', 'ci/jenkins-tier.sh arm64-worker']" in p for p in problems)
 
 

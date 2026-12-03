@@ -208,11 +208,16 @@ The same module executes the real `ci/jenkins-arm64-worker.sh` the same way, wit
 own, so a tier script and tier name passed as one quoted word fail the check. A lane failure must fail the wrapper,
 and an agent that is not arm64 or an incomplete wheelhouse must fail it before any lane call. Text cannot see an
 early `exec true` or `exit 0` that returns success without the call, so a planted one fails the run. The wrapper
-runs three times: in a bare environment, and in the environment the Arm64 image stage gets in an extended branch
-run and in main's nightly timer run. That environment is derived from the Jenkinsfile: its parameters with the
-run's `EXTENDED` value and a label, its `environment` block, the `env.` values Prepare sets, `CI_NIGHTLY=true` (the
-stage's `when` requires it) and the variables Jenkins exports, such as `BRANCH_NAME`. A bypass that only fires in
-those runs, or only outside them, fails one of the three. The wrapper also may not name a variable of that
+runs in a bare environment, and in the environment the Arm64 image stage gets in an extended branch run and in
+main's nightly timer run, each with the wheelhouse cached or stashed and with or without `IMAGE_REGISTRY`. That
+environment is derived from the Jenkinsfile: its parameters with the run's `EXTENDED` value and a label, its
+`environment` block, the `env.` values Prepare sets, `CI_NIGHTLY=true` (the stage's `when` requires it) and the
+variables Jenkins exports, such as `BRANCH_NAME`. Its values are the ones a real stage sees, never placeholders.
+`RALPHD_RUN_ID` is the Jenkinsfile's own expression over a Jenkins-format `BUILD_TAG` (`ci-jenkins-ralphd-ci-...`).
+`PY_IMAGE` is the pinned image and the lock is a 16-hex hash. The wrapper runs in the agent's job workspace, with
+the `WHEELHOUSE` that the real `ci/jenkins-wheelhouse.sh locate` finds there, and the image refs are the ones
+ImageSet prints. A bypass that only fires in those runs, or only outside them, fails one of them. So does a bypass
+keyed on what a real value looks like, such as `ci-jenkins-*`. The wrapper also may not name a variable of that
 environment beyond its inputs (`PY_IMAGE`, `WHEELHOUSE_LOCK`, `WHEELHOUSE`, `RALPHD_RUN_ID`), so a bypass gated on a
 value none of the three runs gives, such as a node label, fails too.
 
