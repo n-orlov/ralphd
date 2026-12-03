@@ -262,6 +262,27 @@ def test_outside_git_an_environment_needs_what_its_tool_always_writes(tmp_path, 
     assert [p.split(":")[0] for p in layout_problems(tmp_path)] == ["tools/audit/test_export.py"]
 
 
+def test_the_checked_in_packaging_ignores_apply_only_at_the_checkout_root(tmp_path):
+    """The repository's own `.gitignore` anchors dist/ and build/, so git itself hides the root
+    packaging outputs and never a first-party directory of the same name nested below."""
+    real = (Path(__file__).resolve().parents[3] / ".gitignore").read_text(encoding="utf-8")
+    _commit(tmp_path, {".gitignore": real, "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    _plant(tmp_path, {
+        "dist/test_built.py": "def test_x(): pass\n",                        # root control: generated
+        "build/lib/ralphd/test_built.py": "def test_x(): pass\n",             # root control: generated
+        "src/ralphd/dist/test_first_party.py": "def test_x(): pass\n",        # nested: first-party
+        "src/ralphd/build/test_first_party.py": "def test_x(): pass\n",       # nested: first-party
+        "tools/release/build/lib/test_deeper.py": "def test_x(): pass\n",     # nested, deeper
+        "packages/web/dist/test_other.py": "def test_x(): pass\n",            # nested, another tree
+    })
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [
+        "packages/web/dist/test_other.py",
+        "src/ralphd/build/test_first_party.py",
+        "src/ralphd/dist/test_first_party.py",
+        "tools/release/build/lib/test_deeper.py",
+    ]
+
+
 def test_a_root_level_output_name_is_skipped_only_at_the_root(tmp_path):
     _plant(tmp_path, {
         "build/lib/test_built.py": "def test_x(): pass\n",

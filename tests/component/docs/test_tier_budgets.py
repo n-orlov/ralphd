@@ -1237,8 +1237,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +9 only-Prepare-builds nodes in tests/component/docs/test_jenkinsfile_gate_guard.py and +6
     # cold arm64 worker nodes in tests/component/docs/test_wheelhouse.py, measured
     # `-m fast --collect-only` -> 10368/623, `-m smoke` -> 8388/492.
-    "fast": {"tests": 10368, "modules": 623},
-    "smoke": {"tests": 8388, "modules": 492},
+    # Cure 01-03: +1 root-anchored packaging-ignore node in tests/component/docs/
+    # test_test_layout_guard.py, measured `-m fast --collect-only` -> 10369/623, `-m smoke` -> 8389/492.
+    "fast": {"tests": 10369, "modules": 623},
+    "smoke": {"tests": 8389, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1351,7 +1353,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> 8766/539.
     # Cure 01-02 retry: +9 only-Prepare-builds nodes and +6 cold arm64 worker nodes, measured
     # `-m component --collect-only` -> 8781/539.
-    "component": {"tests": 8781, "modules": 539},
+    # Cure 01-03: +1 packaging-ignore node, measured `-m component --collect-only` -> 8782/539.
+    "component": {"tests": 8782, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
