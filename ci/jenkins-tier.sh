@@ -86,11 +86,24 @@ case "$tier" in
     google-chrome --version
     report_cpu
     status=0
-    scripts/run_bounded.sh 1200 "browser gate" -- .venv/bin/python -m pytest -q -m "e2e and browser and gate" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-gate --junitxml=junit-browser-gate.xml || status=$?
+    scripts/run_bounded.sh 600 "browser gate" -- .venv/bin/python -m pytest -q -m "e2e and browser and gate" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-gate --junitxml=junit-browser-gate.xml || status=$?
     if [ "$status" -eq 5 ]; then
       echo "browser gate: no collected node carries e2e, browser and gate; nothing to run"
       status=0
     fi
+    # The engine-client proof of the OpenAI Responses shape: ralphd.harness.codex over the real
+    # codex CLI this lane's image carries, against mockmodel (no credential, no model service).
+    # RALPHD_REQUIRE_CODEX turns a missing executable into a failure, and junit_require refuses
+    # a skipped node, so the lane cannot go green on a skip.
+    proof=tests/component/engine/test_mockmodel_shapes.py
+    command -v codex
+    codex --version
+    proof_status=0
+    RALPHD_REQUIRE_CODEX=1 scripts/run_bounded.sh 600 "responses client proof" -- .venv/bin/python -m pytest -q "$proof" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-client-proof --junitxml=junit-client-proof.xml || proof_status=$?
+    if [ "$proof_status" -ne 0 ]; then
+      status=1
+    fi
+    .venv/bin/python ci/junit_require.py junit-client-proof.xml "$proof" || status=1
     exit "$status"
     ;;
 

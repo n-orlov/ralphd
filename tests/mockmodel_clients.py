@@ -31,8 +31,25 @@ WORKER_PROMPT = "Role: Worker\n\n## Task assigned this iteration\n\n- **id**: 00
 CLAUDE_SHAPES = ("anthropic", "bedrock")
 
 
+REQUIRE_CODEX_ENV = "RALPHD_REQUIRE_CODEX"
+
+
 def codex_cli() -> str | None:
     return shutil.which("codex")
+
+
+def codex_required() -> bool:
+    """True in a lane that carries the codex CLI by design (``RALPHD_REQUIRE_CODEX`` set).
+
+    There a missing executable is a failed proof, never a skipped one: an image that lost the
+    client must turn the lane red, not turn the engine-client node into a silent skip.
+    """
+    return os.environ.get(REQUIRE_CODEX_ENV, "").strip().lower() not in ("", "0", "false", "no")
+
+
+def missing_codex_outcome() -> str:
+    """What a node that needs the codex CLI does when ``codex_cli()`` is None: fail or skip."""
+    return "fail" if codex_required() else "skip"
 
 
 def _base_env(home: Path) -> dict:

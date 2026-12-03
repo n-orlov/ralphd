@@ -829,8 +829,12 @@ accepts is the scenario's. The Claude CLI ships in the `claude-agent-sdk` wheel 
 extra). The wrapper scrubs the routing variables from its own environment, so the node hands
 it a launcher as `RALPHD_CLAUDE_CLI_PATH` that sets them for the CLI alone
 (`tests/mockmodel_clients.py`). The `codex` node needs the `codex` executable, which the job
-image installs: a lane without it reports that node as skipped, and the wire node beside it
-still reads the responses stream event by event.
+image and the browser lane image (`ci/browser/Dockerfile`) install. Where the executable is absent
+the node skips, and the wire node beside it still reads the responses stream event by event. A
+lane that carries the client by design sets `RALPHD_REQUIRE_CODEX=1` (the Browser gate lane does,
+`docs/ci.md`): there a missing executable fails the node, and `ci/junit_require.py` fails the lane
+on any skipped node of the module, so the engine-client proof of the Responses shape never turns
+into a silent skip in CI.
 
 ### Faults
 

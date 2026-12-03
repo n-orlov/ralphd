@@ -41,8 +41,12 @@ ARG TARGETARCH
 # on the bare base (verified against this exact digest). The browser tier
 # builds its venv from the image's interpreter, so the module belongs here
 # rather than in an apt install the job re-runs every time.
+# The codex CLI the Browser gate lane's engine-client proof drives (the OpenAI Responses shape,
+# tests/component/engine/test_mockmodel_shapes.py), at the version container/Dockerfile ships.
+ARG CODEX_VERSION=0.171.0
 RUN npm install -g --registry https://registry.npmjs.org \
         "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
+        "@openai/codex@${CODEX_VERSION}" \
     && cd "$(npm root -g)/@playwright/cli" \
     && npx playwright install-deps chromium \
     && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
@@ -60,10 +64,11 @@ RUN npm install -g --registry https://registry.npmjs.org \
     && apt-get install -y --no-install-recommends python3.12-venv \
     && rm -rf /var/lib/apt/lists/*
 
-# Fail the BUILD, not the lane, if either tool is missing: the tier's own
+# Fail the BUILD, not the lane, if a tool is missing: the tier's own
 # toolchain assertion step reports these versions, and it can only report what
 # this layer proved present.
 RUN playwright-cli --version \
+    && codex --version \
     && google-chrome --version \
     && python3 -m venv /tmp/_venv_probe \
     && rm -rf /tmp/_venv_probe

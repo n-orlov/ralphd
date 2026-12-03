@@ -56,7 +56,7 @@ def lane_flag_problems(path: Path) -> list[str]:
 
 
 def test_the_tier_script_has_the_pytest_lanes_and_each_is_bounded():
-    assert len(pytest_lanes(TIER_SCRIPT)) == 5
+    assert len(pytest_lanes(TIER_SCRIPT)) == 6
     assert lane_flag_problems(TIER_SCRIPT) == []
 
 

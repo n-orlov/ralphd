@@ -75,7 +75,7 @@ the shard's.
 | lane | stage timeout | image | limits | command |
 |---|---|---|---|---|
 | Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs | `ruff check . --select E9,F63,F7,F821`, then `ci/check_layout.py` (the layout guard) |
-| Browser gate | 30 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m "e2e and browser and gate"` |
+| Browser gate | 30 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m "e2e and browser and gate"`, then the engine-client Responses proof (below) |
 | E2E full (full matrix) | 120 min | docker-tier | 4 CPUs, 12 GB, 4096 pids, host docker socket | `pytest -m "e2e and not browser"` |
 | Browser full (full matrix) | 60 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m browser` |
 
@@ -84,6 +84,16 @@ A shard's limits are `--cpus=4 --memory=12g --pids-limit=4096` on the pinned pyt
 image). No node carries `e2e`, `browser` and `gate` today: the browser gate then collects nothing,
 pytest exits 5 and `ci/jenkins-tier.sh browser-gate` says so and passes. Any other
 non-zero status, a failure included, fails the lane.
+
+The same lane runs the **engine-client Responses proof**: `tests/component/engine/test_mockmodel_shapes.py`
+(`ralphd.harness.codex` over the real `codex` CLI, against mockmodel, so no credential and no model
+service). The shard images (`python:3.12.3`) carry no `codex` executable, so that node skips in the
+component shard that runs it. The browser image installs the CLI (`ci/browser/Dockerfile`, pinned to
+the version `container/Dockerfile` ships), and the lane runs the module with `RALPHD_REQUIRE_CODEX=1`,
+which turns a missing executable into a failure of the node. Then `ci/junit_require.py` reads
+`junit-client-proof.xml` and fails the lane unless every node of the module ran and passed, a skip
+included. The report of a build therefore holds the passing client node, and a lane image that loses
+the client goes red instead of skipping.
 
 Each `ci/jenkins-lane.sh` run makes a fresh `git clone --local
 --no-hardlinks` of the build's commit under `.lanes/<lane>/src` (full history,
@@ -407,7 +417,7 @@ in the lane's `RALPHD_TIMEOUT_EVIDENCE_DIR` -- then sends TERM, KILL after a
 grace period, and exits 1: an ordinary failure, with the reason in the log.
 
 The inner bounds per lane (seconds) are pinned and never raised: lint 300 +
-180 + 120 (ruff, then the layout guard: the layout guard's bound is paid for by ruff's, which was lowered), a shard 300 + 1200, the browser gate 300 + 1200, E2E full 600 + 6000, Browser full 600 + 2400.
+180 + 120 (ruff, then the layout guard: the layout guard's bound is paid for by ruff's, which was lowered), a shard 300 + 1200, the browser gate 300 + 600 + 600 (the gate selection, then the Responses client proof), E2E full 600 + 6000, Browser full 600 + 2400.
 Each lane's sum stays under its stage timeout less a 300 s reserve (a shard's and the browser gate's
 stage timeout is 30 minutes, lint's 15).
 

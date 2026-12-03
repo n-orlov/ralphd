@@ -78,9 +78,14 @@ TIER_COMMANDS = {
     "browser-gate": [
         'scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh',
         """printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json""",
-        'scripts/run_bounded.sh 1200 "browser gate" -- .venv/bin/python -m pytest -q -m "e2e and browser and gate" '
+        'scripts/run_bounded.sh 600 "browser gate" -- .venv/bin/python -m pytest -q -m "e2e and browser and gate" '
         "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-gate --junitxml=junit-browser-gate.xml",
         'if [ "$status" -eq 5 ]; then',
+        'RALPHD_REQUIRE_CODEX=1 scripts/run_bounded.sh 600 "responses client proof" -- .venv/bin/python -m pytest -q "$proof" '
+        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-client-proof --junitxml=junit-client-proof.xml",
+        '.venv/bin/python ci/junit_require.py junit-client-proof.xml "$proof" || status=1',
+        "proof=tests/component/engine/test_mockmodel_shapes.py",
+        'if [ "$proof_status" -ne 0 ]; then',
     ],
     "e2e-full": [
         'scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh',
@@ -99,7 +104,7 @@ TIER_COMMANDS = {
 }
 # The inner bounds each tier has always had (a shard's and the browser gate's are the new
 # lanes' own); a tier may never raise them.
-TIER_BOUNDS = {"lint": [300, 180, 120], "shard": [300, 1200], "browser-gate": [300, 1200],
+TIER_BOUNDS = {"lint": [300, 180, 120], "shard": [300, 1200], "browser-gate": [300, 600, 600],
                "e2e-full": [600, 6000], "browser-full": [600, 2400]}
 # The stage timeout of a shard, in minutes (the Jenkinsfile's SHARD_MINUTES).
 SHARD_MINUTES = 30
@@ -932,6 +937,10 @@ def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):
     ("e2e-full-bound-raised", 'run_bounded.sh 6000 "e2e full"', 'run_bounded.sh 6600 "e2e full"'),
     ("browser-full-unwrapped", 'scripts/run_bounded.sh 2400 "browser full" -- .venv', ".venv"),
     ("browser-gate-selection-widened", '-m "e2e and browser and gate"', '-m "e2e and browser"'),
+    ("client-proof-optional", "RALPHD_REQUIRE_CODEX=1 scripts/run_bounded.sh 600", "scripts/run_bounded.sh 600"),
+    ("client-proof-not-required-to-pass", '.venv/bin/python ci/junit_require.py junit-client-proof.xml "$proof" || status=1', "true"),
+    ("client-proof-failure-ignored", "if [ \"$proof_status\" -ne 0 ]; then", "if false; then"),
+    ("client-proof-module-swapped", "proof=tests/component/engine/test_mockmodel_shapes.py", "proof=tests/component/engine/test_mockmodel_faults.py"),
     ("browser-gate-tolerates-any-exit", 'if [ "$status" -eq 5 ]; then', 'if [ "$status" -ne 99 ]; then'),
     ("lint-wider-selection", "--select E9,F63,F7,F821", "--select E"),
     ("no-sandbox-dropped", '"args":["--no-sandbox"]', '"args":[]'),

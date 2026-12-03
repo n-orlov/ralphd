@@ -1241,7 +1241,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_test_layout_guard.py, measured `-m fast --collect-only` -> 10369/623, `-m smoke` -> 8389/492.
     # Cure 01-04: +9 lint-lane layout-guard nodes in tests/component/docs/test_jenkinsfile_gate_guard.py,
     # measured `-m fast --collect-only` -> 10378/623, `-m smoke` -> 8398/492.
-    "fast": {"tests": 10378, "modules": 623},
+    # Cure 01-07: the same +15 nodes / +1 module, `-m fast --collect-only` -> 10392/624.
+    "fast": {"tests": 10392, "modules": 624},
     "smoke": {"tests": 8398, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1274,7 +1275,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 1569/82.
     # Cure 01-01 second retry: +7 dispatch-shadow nodes, measured `-m unit --collect-only` -> 1576/82.
     # Cure 01-02 retry: +10 arm64-worker wheelhouse nodes, measured `-m unit --collect-only` -> 1586/82.
-    "unit": {"tests": 1586, "modules": 82},
+    # Cure 01-07: +4 planted client-proof arms in the Jenkinsfile guard, measured `-m unit --collect-only` -> 1590/82.
+    "unit": {"tests": 1590, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1361,7 +1363,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8802/539.
     # Cure 01-06: +9 overlapping-scenario nodes in test_l2_scenario.py, measured
     # `-m component --collect-only` -> 8811/539.
-    "component": {"tests": 8811, "modules": 539},
+    # Cure 01-07: +15 nodes / +1 module (test_mockmodel_client_required.py), measured
+    # `-m component --collect-only` -> 8826/540.
+    "component": {"tests": 8826, "modules": 540},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

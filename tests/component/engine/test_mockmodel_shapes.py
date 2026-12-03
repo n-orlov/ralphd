@@ -67,7 +67,9 @@ def _assert_router_pick(reply: str) -> None:
 
 def test_the_responses_shape_is_served_to_the_codex_wrapper(mock, tmp_path):
     if mc.codex_cli() is None:
-        pytest.skip("no codex executable on PATH (the job image installs it; see docs/testing.md)")
+        if mc.missing_codex_outcome() == "fail":
+            pytest.fail(f"no codex executable on PATH, and {mc.REQUIRE_CODEX_ENV} says this lane carries it")
+        pytest.skip("no codex executable on PATH (the browser gate lane's image installs it; see docs/testing.md)")
     events, proc = mc.run_codex(tmp_path, mock.url, _router_prompt())
     assert proc.returncode == 0, proc.stdout[-800:] + proc.stderr[-800:]
     _assert_router_pick(mc.reply_text(events))
