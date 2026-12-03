@@ -281,7 +281,10 @@ Below e2e, a test should neither wait on the real clock nor start a second colle
 `tests/component/` (`tests/e2e/` is outside the scan) on the syntax tree, with imports
 resolved:
 
-* **fake clock**: `time.sleep`, `asyncio.sleep` with a non-zero numeric literal delay (positional or `delay=`), and a use of
+* **fake clock**: `time.sleep`, `asyncio.sleep` (or a `functools.partial` of it) with a non-zero
+  numeric literal delay, or arithmetic over literals, however the delay is bound: positionally,
+  through `*` over a tuple, list or set display, as `delay=`, or through a `**{...}` or
+  `**dict(...)` mapping (a zero delay, a bare yield, passes), and a use of
   `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along;
 * **nested pytest**: `pytest.main`, `pytester.runpytest_subprocess`, a subprocess call whose
   arguments name `pytest`, and a `"-m", "pytest"` command line. `pytester`'s in-process run is

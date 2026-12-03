@@ -12,8 +12,10 @@ tests/e2e/ is outside the scan, so an entry whose module moved there is stale.
 What counts, found on the syntax tree (a docstring or a string literal is prose, a comment is
 not code), with `import` aliases resolved:
 
-* fake clock: a call to `time.sleep`, a call to `asyncio.sleep` whose delay (first positional
-  argument or `delay=` keyword) is a non-zero numeric literal, and a use of `time.time`, `time.monotonic`, `datetime.now` or
+* fake clock: a call to `time.sleep`, a call to `asyncio.sleep` (or a `functools.partial` of
+  it) whose delay is a non-zero numeric literal or arithmetic over literals, however the delay
+  is bound (positionally, through `*` over a tuple, list or set display, as `delay=`, or
+  through a `**{...}` or `**dict(...)` mapping), and a use of `time.time`, `time.monotonic`, `datetime.now` or
   `datetime.utcnow` (called or passed along, never an assignment target);
 * nested pytest: a call to `pytest.main`, a call to `pytester.runpytest_subprocess`, a
   subprocess-starting call whose arguments name `pytest` (a list element, or a shell
@@ -79,14 +81,73 @@ def _dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return ".".join([head, *reversed(parts)])
 
 
+_FOLD = {
+    ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b, ast.FloorDiv: lambda a, b: a // b, ast.Mod: lambda a, b: a % b,
+}
+
+
 def _number(node: ast.AST) -> float | None:
+    """The value of a numeric literal, a signed one, or arithmetic over literals; else None."""
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
         inner = _number(node.operand)
         return None if inner is None else (-inner if isinstance(node.op, ast.USub) else inner)
+    if isinstance(node, ast.BinOp) and type(node.op) in _FOLD:
+        left, right = _number(node.left), _number(node.right)
+        if left is None or right is None:
+            return None
+        try:
+            return float(_FOLD[type(node.op)](left, right))
+        except (ArithmeticError, ValueError):
+            return None
     if (isinstance(node, ast.Constant) and isinstance(node.value, (int, float))
             and not isinstance(node.value, bool)):
         return float(node.value)
     return None
+
+
+def _first_positional(args: Iterable[ast.AST]) -> ast.AST | None:
+    """The expression a call's first positional parameter binds to, with `*` over a tuple,
+    list or set display expanded in place (`*(), 0.5` and `*[0.5]` both bind 0.5). A `*`
+    over anything else may be empty, so the first element after it is still a candidate."""
+    for arg in args:
+        if isinstance(arg, ast.Starred):
+            if isinstance(arg.value, (ast.Tuple, ast.List, ast.Set)):
+                found = _first_positional(arg.value.elts)
+                if found is not None:
+                    return found
+            continue
+        return arg
+    return None
+
+
+def _keyword_values(keywords: Iterable[ast.keyword], name: str) -> list[ast.AST]:
+    """The expressions a call passes for keyword parameter `name`: `name=...`, and the
+    `name` entry of a `**{...}` display or a `**dict(...)` call, nested ones included."""
+    found: list[ast.AST] = []
+    for kw in keywords:
+        if kw.arg == name:
+            found.append(kw.value)
+        elif kw.arg is None:
+            mapping = kw.value
+            if isinstance(mapping, ast.Dict):
+                for key, value in zip(mapping.keys, mapping.values, strict=True):
+                    if key is None:
+                        found += _keyword_values([ast.keyword(arg=None, value=value)], name)
+                    elif isinstance(key, ast.Constant) and key.value == name:
+                        found.append(value)
+            elif (isinstance(mapping, ast.Call) and isinstance(mapping.func, ast.Name)
+                    and mapping.func.id == "dict"):
+                found += _keyword_values(mapping.keywords, name)
+    return found
+
+
+def _sleep_delays(args: list[ast.AST], keywords: list[ast.keyword]) -> list[ast.AST]:
+    """Every expression `asyncio.sleep(delay, result=None)` can bind `delay` to from these
+    arguments, however it is spelled: positionally (starred displays expanded) or by
+    keyword (directly or through a `**` mapping display)."""
+    first = _first_positional(args)
+    return ([] if first is None else [first]) + _keyword_values(keywords, "delay")
 
 
 def _parse(source: str) -> tuple[ast.AST, dict[str, str]] | None:
@@ -114,13 +175,13 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
         if name == "time.sleep":
             found.append((node.lineno, "time.sleep"))
             called.add(id(node.func))
-        elif name == "asyncio.sleep":
-            # `asyncio.sleep(delay, result=None)`: the delay is the first positional
-            # argument or the `delay` keyword.
-            delay = node.args[0] if node.args else next(
-                (k.value for k in node.keywords if k.arg == "delay"), None)
-            seconds = None if delay is None else _number(delay)
-            if seconds:
+        elif name == "asyncio.sleep" or (
+                name == "functools.partial" and node.args
+                and _dotted(node.args[0], aliases) == "asyncio.sleep"):
+            # `asyncio.sleep(delay, result=None)`: the delay binds however it is spelled,
+            # including through `functools.partial(asyncio.sleep, ...)`.
+            args = node.args if name == "asyncio.sleep" else node.args[1:]
+            if any(_number(d) for d in _sleep_delays(args, node.keywords)):
                 found.append((node.lineno, "asyncio.sleep with a non-zero literal"))
                 called.add(id(node.func))
     for node in ast.walk(tree):
