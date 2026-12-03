@@ -168,7 +168,14 @@ def test_the_ambient_marker_is_honoured_at_e2e_and_ignored_below_it(
     monkeypatch.setenv("PYTHONUSERBASE", "/ambient/userbase-sentinel")
     body = AMBIENT_BODY.format(layer=layer, outer_home=outer_home, probe=PROBE,
                                userbase="/ambient/userbase-sentinel", ambient=sees_ambient)
-    run_planted(pytester, where, body).assert_outcomes(passed=1)
+    result = run_planted(pytester, where, body)
+    if sees_ambient:
+        result.assert_outcomes(passed=1)
+    else:
+        # The body still ran under the hermetic environment (its assertions passed), and the
+        # runtime backstop then fails the test in teardown, naming its module.
+        result.assert_outcomes(passed=1, errors=1)
+        result.stdout.fnmatch_lines([f"*{where}: carries the `ambient` marker*"])
 
 
 def test_the_ambient_marker_below_e2e_is_a_guard_failure_naming_the_module(tmp_path):
@@ -212,6 +219,43 @@ AMBIENT_SPELLINGS = {
         "pytestmark = MarkDecorator(Mark('ambient', (), {}, _ispytest=True))\n"),
     "internal_generator": (
         "from _pytest.mark import MARK_GEN as g\n\npytestmark = g.ambient\n"),
+    # the second review's cases: the marker name as a keyword, the generator through getattr
+    "add_marker_keyword": (
+        "def test_x(request):\n    request.node.add_marker(marker='ambient')\n"),
+    "getattr_generator": (
+        "import pytest\n\nmarks = getattr(pytest, 'mark')\n\n\n@marks.ambient\n"
+        "def test_x():\n    pass\n"),
+    # the same rule, reached by spellings neither review named
+    "applymarker_keyword_from_a_name": (
+        "WHICH = 'AMBIENT'.lower()\n\n\ndef test_x(request):\n"
+        "    request.applymarker(marker=WHICH)\n"),
+    "hand_built_marker_by_keyword": (
+        "from pytest import Mark, MarkDecorator\n\npytestmark = MarkDecorator("
+        "Mark(name='ambient', args=(), kwargs={}, _ispytest=True), _ispytest=True)\n"),
+    "marker_name_in_a_variable": (
+        "import pytest\n\nNAME = 'ambient'\npytestmark = getattr(pytest.mark, NAME)\n"),
+    "marker_name_concatenated": (
+        "import pytest\n\npytestmark = getattr(pytest.mark, 'amb' + 'ient')\n"),
+    "marker_name_formatted": (
+        "import pytest\n\nA = 'amb'\npytestmark = getattr(pytest.mark, f'{A}ient')\n"),
+    "generator_dunder_getattr": (
+        "import pytest\n\npytestmark = pytest.mark.__getattr__('ambient')\n"),
+    "importlib_import_module": (
+        "import importlib\n\npytestmark = importlib.import_module('pytest').mark.ambient\n"),
+    "dunder_import": "pytestmark = __import__('pytest').mark.ambient\n",
+    "sys_modules": "import sys\n\npytestmark = sys.modules['pytest'].mark.ambient\n",
+    "module_namespace": "import pytest\n\npytestmark = vars(pytest)['mark'].ambient\n",
+    "module_dict": "import pytest\n\npytestmark = pytest.__dict__['mark'].ambient\n",
+    "fresh_generator": (
+        "import pytest\n\npytestmark = pytest.MarkGenerator(_ispytest=True).ambient\n"),
+    "attrgetter": (
+        "import operator\nimport pytest\n\n"
+        "pytestmark = operator.attrgetter('mark.ambient')(pytest)\n"),
+    "generator_as_a_default": (
+        "import pytest\n\n\ndef test_x(request, m=pytest.mark):\n"
+        "    request.applymarker(m.ambient)\n"),
+    "tuple_unpacking": "import pytest\n\na, b = pytest, 1\npytestmark = a.mark.ambient\n",
+    "walrus": "import pytest\n\npytestmark = [(m := pytest.mark).slow, m.ambient]\n",
 }
 
 
@@ -244,12 +288,72 @@ def test_the_ambient_marker_stays_permitted_at_e2e_whatever_the_spelling(tmp_pat
     "mark = object()\n\n\ndef test_x():\n    assert not hasattr(mark, 'x')\n",
     "# pytest.mark.ambient is for e2e only\nDOC = 'from pytest import mark; mark.ambient'\n",
     "def test_x(request):\n    request.node.add_marker('slow')\n",
+    # reading the marker, a different marker through getattr, and the name as a dict key
+    "def test_x(request):\n    assert request.node.get_closest_marker('ambient') is None\n",
+    "import pytest\n\npytestmark = getattr(pytest.mark, 'slow')\n",
+    "D = {'ambient': 1}\n\n\ndef test_x():\n    assert D['ambient']\n",
 ])
 def test_the_ambient_marker_guard_leaves_unrelated_code_alone(tmp_path, source):
     path = tmp_path / "tests/component/engine/test_planted_innocent.py"
     path.parent.mkdir(parents=True)
     path.write_text(source, encoding="utf-8")
     assert tier_layers.ambient_marker_problems(tmp_path) == []
+
+
+@pytest.mark.parametrize("where, flagged", [
+    ("tests/component/engine/conftest.py", True), ("tests/e2e/conftest.py", False)])
+def test_a_conftest_below_e2e_that_applies_the_ambient_marker_is_a_guard_failure(
+        tmp_path, where, flagged):
+    path = tmp_path / where
+    path.parent.mkdir(parents=True)
+    path.write_text("def pytest_collection_modifyitems(items):\n    for item in items:\n"
+                    "        item.add_marker(marker='ambient')\n", encoding="utf-8")
+    problems = tier_layers.ambient_marker_problems(tmp_path)
+    if flagged:
+        assert problems and all(p.startswith(where + ":3:") for p in problems), problems
+    else:
+        assert problems == []
+
+
+# A marker name no source analysis works out: it is built at run time.
+COMPUTED_AMBIENT = (
+    "import pytest\n"
+    "\n"
+    "\n"
+    "def test_computed(request):\n"
+    "    request.applymarker(getattr(pytest.mark, ''.join(reversed('tneibma'))))\n")
+
+
+@pytest.mark.parametrize("where, fails", [
+    ("tests/component/engine/test_planted_computed.py", True),
+    ("tests/unit/test_planted_computed_unit.py", True),
+    ("tests/e2e/test_planted_computed_e2e.py", False),
+])
+def test_the_runtime_backstop_fails_a_computed_ambient_marker_below_e2e_naming_the_module(
+        pytester, where, fails):
+    result = run_planted(pytester, where, COMPUTED_AMBIENT)
+    # The source guard cannot see this one: the fixture's teardown is what catches it.
+    assert tier_layers.ambient_marker_problems(pytester.path) == []
+    if fails:
+        result.assert_outcomes(passed=1, errors=1)
+        result.stdout.fnmatch_lines([f"*{where}: carries the `ambient` marker*"])
+    else:
+        result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("nodeid, has, expected", [
+    ("tests/component/cli/test_a.py::test_x[1]", True, "tests/component/cli/test_a.py"),
+    ("tests/unit/test_b.py::C::test_y", True, "tests/unit/test_b.py"),
+    ("tests/test_flat.py::test_z", True, "tests/test_flat.py"),
+    ("tests/e2e/test_c.py::test_x", True, None),
+    ("tests/component/cli/test_a.py::test_x", False, None),
+])
+def test_the_runtime_backstop_names_the_module_below_e2e_only(nodeid, has, expected):
+    problem = tier_layers.ambient_marker_runtime_problem(nodeid, has)
+    if expected is None:
+        assert problem is None
+    else:
+        assert problem.startswith(expected + ": carries the `ambient` marker")
 
 
 def test_no_test_module_below_e2e_carries_the_ambient_marker():

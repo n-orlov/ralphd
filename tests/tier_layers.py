@@ -83,6 +83,10 @@ def is_test_module(name: str) -> bool:
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
+def _is_test_module_or_conftest(name: str) -> bool:
+    return name == "conftest.py" or is_test_module(name)
+
+
 # --- the rename map and the reference lists -------------------------------
 
 def _data_dir(root: Path) -> Path:
@@ -402,18 +406,20 @@ def _in_generated_tree(rel: str, root: Path, tracked_dirs: frozenset[str]) -> bo
     return False
 
 
-def list_test_modules(root: Path) -> list[str]:
+def list_test_modules(root: Path, *, conftest: bool = False) -> list[str]:
     """Every pytest test module anywhere in the checkout at <root> (generated and third-party
-    trees excepted, see the rules above `TOOL_OWNED_DIRS`), as sorted posix paths."""
+    trees excepted, see the rules above `TOOL_OWNED_DIRS`), as sorted posix paths, with every
+    conftest.py too when `conftest` is set."""
     root = Path(root)
+    wanted = _is_test_module_or_conftest if conftest else is_test_module
     listing = _git_listing(root)
     if listing is not None:
         tracked, untracked = listing
         found = {rel for rel in tracked
-                 if is_test_module(rel.rsplit("/", 1)[-1]) and (root / rel).is_file()}
+                 if wanted(rel.rsplit("/", 1)[-1]) and (root / rel).is_file()}
         tracked_dirs = _tracked_dirs(tracked)
         found |= {rel for rel in untracked
-                  if is_test_module(rel.rsplit("/", 1)[-1]) and (root / rel).is_file()
+                  if wanted(rel.rsplit("/", 1)[-1]) and (root / rel).is_file()
                   and not _in_generated_tree(rel, root, tracked_dirs)}
         return sorted(found)
     found = []
@@ -422,7 +428,7 @@ def list_test_modules(root: Path) -> list[str]:
         at_root = here == root
         dirnames[:] = [d for d in dirnames if not is_generated_dir(here / d, at_root=at_root)]
         for name in filenames:
-            if is_test_module(name):
+            if wanted(name):
                 found.append((here / name).relative_to(root).as_posix())
     return sorted(found)
 
@@ -485,95 +491,325 @@ def layout_problems(root: Path) -> list[str]:
 
 AMBIENT_MARKER = "ambient"
 
+# What an expression may evaluate to, as far as the guard cares (`_AmbientFlow`).
+_PYTEST = "pytest"            # the pytest module
+_PRIVATE = "_pytest.mark"     # `_pytest.mark` or `_pytest.mark.structures`
+_PRIVATE_PKG = "_pytest"      # the `_pytest` package itself
+_GEN = "generator"            # pytest's marker generator (`pytest.mark`, `MARK_GEN`)
+_GEN_CLASS = "MarkGenerator"
+_MARK_CLASS = "Mark"          # `Mark` or `MarkDecorator`
+_AMBIENT = "ambient-mark"     # a marker (or a decorator holding one) named `ambient`
+_NAMESPACE = "namespace"      # `vars(pytest)` / `pytest.__dict__` and the like
+_SYS = "sys"
+_SYS_MODULES = "sys.modules"
+_ATTRGETTER = "attrgetter"
+_IMPORTER = "importer"        # `__import__`, `importlib.import_module`
+_GETATTR = "getattr"
 
-def _mark_generators(tree: ast.AST) -> tuple[set[str], set[str]]:
-    """The names a module binds to pytest itself and to pytest's marker generator
-    (`import pytest as pt`, `from pytest import mark as m`, `m = pt.mark`, and the
-    internal `MARK_GEN`), found by looping the bindings until no new name appears."""
-    modules: set[str] = set()
-    marks: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules.update((a.asname or a.name) for a in node.names if a.name == "pytest")
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            for a in node.names:
-                if node.module == "pytest" and a.name == "mark":
-                    marks.add(a.asname or a.name)
-                elif node.module.startswith("_pytest.mark") and a.name == "MARK_GEN":
-                    marks.add(a.asname or a.name)
-                elif node.module == "_pytest" and a.name == "mark":
-                    modules.add(a.asname or a.name)
+_MODULE_KINDS = {"pytest": _PYTEST, "_pytest.mark": _PRIVATE,
+                 "_pytest.mark.structures": _PRIVATE, "_pytest": _PRIVATE_PKG}
+# Attribute name -> kind, per kind of owner.
+_MEMBERS = {
+    _PYTEST: {"mark": _GEN, "Mark": _MARK_CLASS, "MarkDecorator": _MARK_CLASS,
+              "MarkGenerator": _GEN_CLASS},
+    _PRIVATE: {"MARK_GEN": _GEN, "Mark": _MARK_CLASS, "MarkDecorator": _MARK_CLASS,
+               "MarkGenerator": _GEN_CLASS, "structures": _PRIVATE},
+    _PRIVATE_PKG: {"mark": _PRIVATE},
+    _SYS: {"modules": _SYS_MODULES},
+    "importlib": {"import_module": _IMPORTER},
+    "operator": {"attrgetter": _ATTRGETTER},
+}
+_PLAIN_MODULES = {"pytest": _PYTEST, "sys": _SYS, "importlib": "importlib", "operator": "operator"}
+_STRING_METHODS = {"lower": str.lower, "upper": str.upper, "strip": str.strip,
+                   "casefold": str.casefold, "lstrip": str.lstrip, "rstrip": str.rstrip}
+_STRING_LIMIT = 64
 
-    def is_mark(expr: ast.AST) -> bool:
-        if isinstance(expr, ast.Name):
-            return expr.id in marks
-        if isinstance(expr, ast.Attribute):
-            return expr.attr in ("mark", "MARK_GEN")
-        return False
 
-    grew = True
-    while grew:
+class _AmbientFlow:
+    """A flow-insensitive value analysis of one module: for each name, the set of things it
+    may hold (pytest, its marker generator, the `Mark` classes, an `ambient` marker, ...) and
+    the strings it may hold. The guard then asks, for each expression, whether it may evaluate
+    to a marker named `ambient`. It does not match spellings: `pytest.mark.ambient`,
+    `getattr(getattr(pytest, "mark"), NAME)`, `vars(pytest)["mark"].ambient` and
+    `Mark(name="ambient", ...)` all reach the same kind through the same rules."""
+
+    def __init__(self, tree: ast.AST):
+        self.tree = tree
+        self.kinds: dict[str, set[str]] = {}
+        self.strings: dict[str, set[str]] = {}
+        self._bind_imports()
+        grew = True
+        while grew:
+            grew = False
+            for target, value in self._bindings():
+                grew |= self._bind(target, value)
+
+    # -- bindings ----------------------------------------------------------
+    def _add(self, name: str, kinds: set[str], strings: set[str] | None) -> bool:
         grew = False
-        for node in ast.walk(tree):
-            targets: list[ast.expr] = []
-            value = None
+        if kinds - self.kinds.get(name, set()):
+            self.kinds.setdefault(name, set()).update(kinds)
+            grew = True
+        if strings and (strings - self.strings.get(name, set())) \
+                and len(self.strings.get(name, set())) < _STRING_LIMIT:
+            self.strings.setdefault(name, set()).update(strings)
+            grew = True
+        return grew
+
+    def _bind_imports(self) -> None:
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.asname:
+                        kind = _MODULE_KINDS.get(a.name) or _PLAIN_MODULES.get(a.name)
+                        if kind:
+                            self._add(a.asname, {kind}, None)
+                    else:
+                        head = a.name.split(".")[0]
+                        kind = _PLAIN_MODULES.get(head) or (
+                            _PRIVATE_PKG if head == "_pytest" else None)
+                        if kind:
+                            self._add(head, {kind}, None)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                owner = _MODULE_KINDS.get(node.module)
+                for a in node.names:
+                    local = a.asname or a.name
+                    if owner and a.name in _MEMBERS.get(owner, {}):
+                        self._add(local, {_MEMBERS[owner][a.name]}, None)
+                    elif node.module == "importlib" and a.name == "import_module":
+                        self._add(local, {_IMPORTER}, None)
+                    elif node.module == "operator" and a.name == "attrgetter":
+                        self._add(local, {_ATTRGETTER}, None)
+                    elif node.module == "sys" and a.name == "modules":
+                        self._add(local, {_SYS_MODULES}, None)
+
+    def _bindings(self) -> Iterable[tuple[ast.expr, ast.expr]]:
+        for node in ast.walk(self.tree):
             if isinstance(node, ast.Assign):
-                targets, value = node.targets, node.value
+                for target in node.targets:
+                    yield from self._pairs(target, node.value)
             elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-                targets, value = [node.target], node.value
-            if value is None:
+                yield node.target, node.value
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                args = node.args
+                positional = args.posonlyargs + args.args
+                for arg, default in zip(positional[len(positional) - len(args.defaults):],
+                                        args.defaults):
+                    yield ast.Name(id=arg.arg, ctx=ast.Store()), default
+                for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+                    if default is not None:
+                        yield ast.Name(id=arg.arg, ctx=ast.Store()), default
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        yield item.optional_vars, item.context_expr
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                if isinstance(node.iter, (ast.List, ast.Tuple, ast.Set)):
+                    for elt in node.iter.elts:
+                        yield node.target, elt
+
+    def _pairs(self, target: ast.expr, value: ast.expr) -> Iterable[tuple[ast.expr, ast.expr]]:
+        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) \
+                and len(target.elts) == len(value.elts):
+            for t, v in zip(target.elts, value.elts):
+                yield from self._pairs(t, v)
+        else:
+            yield target, value
+
+    def _bind(self, target: ast.expr, value: ast.expr) -> bool:
+        if not isinstance(target, ast.Name):
+            return False
+        kinds = self.kinds_of(value)
+        strings = self.strings_of(value)
+        return self._add(target.id, kinds, strings)
+
+    # -- evaluation --------------------------------------------------------
+    def strings_of(self, expr: ast.AST) -> set[str]:
+        """The strings `expr` may evaluate to (empty when none is known)."""
+        if isinstance(expr, ast.Constant):
+            return {expr.value} if isinstance(expr.value, str) else set()
+        if isinstance(expr, ast.Name):
+            return set(self.strings.get(expr.id, ()))
+        if isinstance(expr, ast.IfExp):
+            return self.strings_of(expr.body) | self.strings_of(expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return set().union(*(self.strings_of(v) for v in expr.values))
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self._product([self.strings_of(expr.left), self.strings_of(expr.right)])
+        if isinstance(expr, ast.JoinedStr):
+            parts = []
+            for v in expr.values:
+                if isinstance(v, ast.FormattedValue):
+                    if v.format_spec is not None or v.conversion not in (-1, 115):
+                        return set()
+                    parts.append(self.strings_of(v.value))
+                else:
+                    parts.append(self.strings_of(v))
+            return self._product(parts)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            receiver = self.strings_of(expr.func.value)
+            method = expr.func.attr
+            if method in _STRING_METHODS and not expr.args:
+                return {_STRING_METHODS[method](s) for s in receiver}
+            if method == "join" and len(expr.args) == 1 \
+                    and isinstance(expr.args[0], (ast.List, ast.Tuple)):
+                parts = []
+                for i, elt in enumerate(expr.args[0].elts):
+                    if i:
+                        parts.append(receiver)
+                    parts.append(self.strings_of(elt))
+                return self._product(parts)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) \
+                and expr.func.id == "str" and len(expr.args) == 1:
+            return self.strings_of(expr.args[0])
+        return set()
+
+    @staticmethod
+    def _product(parts: list[set[str]]) -> set[str]:
+        out = {""}
+        for part in parts:
+            if not part:
+                return set()
+            out = {a + b for a in out for b in part}
+            if len(out) > _STRING_LIMIT:
+                return set()
+        return out
+
+    def _member(self, owner: set[str], name: str) -> set[str]:
+        """What `<owner>.<name>` may be."""
+        out: set[str] = set()
+        for kind in owner:
+            out.update(k for n, k in _MEMBERS.get(kind, {}).items() if n == name)
+            if kind == _GEN and name == AMBIENT_MARKER:
+                out.add(_AMBIENT)
+            if kind == _AMBIENT and name in ("with_args", "mark", "combined_with"):
+                out.add(_AMBIENT)
+            if kind == _NAMESPACE:
+                out.update(self._member({_PYTEST, _PRIVATE}, name))
+            if kind in (_PYTEST, _PRIVATE, _GEN) and name in ("__getattr__", "__getattribute__"):
+                out.add(f"{_GETATTR}:{kind}")
+            if kind in (_PYTEST, _PRIVATE) and name == "__dict__":
+                out.add(_NAMESPACE)
+        # Any `<x>.mark` / `<x>.MARK_GEN` is read as pytest's marker generator: an unknown
+        # owner is far more often pytest under a spelling the analysis does not model.
+        if name in ("mark", "MARK_GEN"):
+            out.add(_GEN)
+        return out
+
+    def _attr_path(self, owner: set[str], dotted: str) -> set[str]:
+        for name in dotted.split("."):
+            owner = self._member(owner, name)
+        return owner
+
+    def kinds_of(self, expr: ast.AST) -> set[str]:
+        if isinstance(expr, ast.Name):
+            kinds = set(self.kinds.get(expr.id, ()))
+            if expr.id == "__import__":
+                kinds.add(_IMPORTER)
+            elif expr.id == "getattr":
+                kinds.add(_GETATTR)
+            elif expr.id == "vars":
+                kinds.add("vars")
+            return kinds
+        if isinstance(expr, ast.Attribute):
+            return self._member(self.kinds_of(expr.value), expr.attr)
+        if isinstance(expr, ast.Subscript):
+            owner = self.kinds_of(expr.value)
+            keys = self.strings_of(expr.slice)
+            out: set[str] = set()
+            for key in keys:
+                if _SYS_MODULES in owner and key in _MODULE_KINDS:
+                    out.add(_MODULE_KINDS[key])
+                if _NAMESPACE in owner:
+                    out.update(self._member({_NAMESPACE}, key))
+            return out
+        if isinstance(expr, (ast.IfExp,)):
+            return self.kinds_of(expr.body) | self.kinds_of(expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return set().union(*(self.kinds_of(v) for v in expr.values))
+        if isinstance(expr, ast.NamedExpr):
+            return self.kinds_of(expr.value)
+        if isinstance(expr, ast.Call):
+            return self._call(expr)
+        return set()
+
+    def _arg(self, call: ast.Call, index: int, keyword: str | None) -> ast.expr | None:
+        if len(call.args) > index and not isinstance(call.args[index], ast.Starred):
+            return call.args[index]
+        for kw in call.keywords:
+            if keyword is not None and kw.arg == keyword:
+                return kw.value
+        return None
+
+    def _call(self, call: ast.Call) -> set[str]:
+        func = self.kinds_of(call.func)
+        out: set[str] = set()
+        first = self._arg(call, 0, None)
+        if _GETATTR in func and len(call.args) >= 2:
+            owner = self.kinds_of(call.args[0])
+            for name in self.strings_of(call.args[1]):
+                out |= self._member(owner, name)
+        for kind in func:
+            if kind.startswith(_GETATTR + ":") and first is not None:
+                for name in self.strings_of(first):
+                    out |= self._member({kind.split(":", 1)[1]}, name)
+        if _IMPORTER in func and first is not None:
+            out.update(_MODULE_KINDS[s] for s in self.strings_of(first) if s in _MODULE_KINDS)
+        if "vars" in func and first is not None and self.kinds_of(first) & {_PYTEST, _PRIVATE}:
+            out.add(_NAMESPACE)
+        if _GEN_CLASS in func:
+            out.add(_GEN)
+        if _MARK_CLASS in func:
+            name = self._arg(call, 0, "name")
+            if name is not None and AMBIENT_MARKER in self.strings_of(name):
+                out.add(_AMBIENT)
+            held = self._arg(call, 0, "mark")
+            if held is not None and _AMBIENT in self.kinds_of(held):
+                out.add(_AMBIENT)
+        if _AMBIENT in func:  # `@pytest.mark.ambient(...)`, `.with_args(...)`
+            out.add(_AMBIENT)
+        if _ATTRGETTER in func:
+            out.add(_ATTRGETTER + ":" + "|".join(sorted(self.strings_of(first)))
+                    if first is not None else _ATTRGETTER)
+        for kind in func:
+            if kind.startswith(_ATTRGETTER + ":") and first is not None:
+                owner = self.kinds_of(first)
+                for dotted in filter(None, kind.split(":", 1)[1].split("|")):
+                    out |= self._attr_path(owner, dotted)
+        return out
+
+    # -- the question --------------------------------------------------------
+    def ambient_lines(self) -> list[int]:
+        """Lines holding an expression that may evaluate to a marker named `ambient`, or a
+        call to `add_marker` / `applymarker` handed the name `ambient` (positionally or as
+        `marker=`)."""
+        lines = set()
+        for node in ast.walk(self.tree):
+            if not isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
                 continue
-            for target in targets:
-                if not isinstance(target, ast.Name):
-                    continue
-                if isinstance(value, ast.Name) and value.id in modules and target.id not in modules:
-                    modules.add(target.id)
-                    grew = True
-                if is_mark(value) and target.id not in marks:
-                    marks.add(target.id)
-                    grew = True
-    return modules, marks
+            if _AMBIENT in self.kinds_of(node):
+                lines.add(node.lineno)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr in ("add_marker", "applymarker"):
+                marker = self._arg(node, 0, "marker")
+                if marker is not None and AMBIENT_MARKER in self.strings_of(marker):
+                    lines.add(node.lineno)
+        return sorted(lines)
 
 
 def _ambient_uses(tree: ast.AST) -> list[int]:
-    """Line numbers where a module applies the `ambient` marker by any spelling the
-    fixture's `get_closest_marker("ambient")` would see: `<mark>.ambient` where `<mark>`
-    is pytest's marker generator under any alias, `getattr(<mark>, "ambient")`, and the
-    dynamic `add_marker` / `applymarker` given the name, or a marker object built by hand."""
-    _modules, marks = _mark_generators(tree)
-
-    def is_mark(expr: ast.AST) -> bool:
-        if isinstance(expr, ast.Name):
-            return expr.id in marks
-        return isinstance(expr, ast.Attribute) and expr.attr in ("mark", "MARK_GEN")
-
-    def names_ambient(expr: ast.AST) -> bool:
-        return isinstance(expr, ast.Constant) and expr.value == AMBIENT_MARKER
-
-    lines = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == AMBIENT_MARKER and is_mark(node.value):
-            lines.append(node.lineno)
-        elif isinstance(node, ast.Call):
-            func = node.func
-            callee = func.id if isinstance(func, ast.Name) else (
-                func.attr if isinstance(func, ast.Attribute) else "")
-            first = node.args[0] if node.args else None
-            if (callee == "getattr" and len(node.args) >= 2
-                    and is_mark(node.args[0]) and names_ambient(node.args[1])):
-                lines.append(node.lineno)
-            elif callee in ("add_marker", "applymarker", "Mark", "MarkDecorator") and first is not None \
-                    and names_ambient(first):
-                lines.append(node.lineno)
-    return sorted(set(lines))
+    """Line numbers where a module applies the `ambient` marker (see `_AmbientFlow`)."""
+    return _AmbientFlow(tree).ambient_lines()
 
 
 def ambient_marker_problems(root: Path) -> list[str]:
-    """One line per use of the `ambient` marker, however pytest's marker generator is
-    imported or aliased, in a test module outside tests/e2e/. The marker opts a test out of
-    the hermetic environment fixture and only an e2e test may do that."""
+    """One line per use of the `ambient` marker, however pytest's marker generator is reached
+    and however the marker is applied, in a test module or a conftest.py outside tests/e2e/.
+    The marker opts a test out of the hermetic environment fixture and only an e2e test may do
+    that. `ambient_marker_runtime_problem` is the backstop for a name no source analysis can
+    work out."""
     problems = []
-    for rel in list_test_modules(root):
+    for rel in list_test_modules(root, conftest=True):
         if layer_of(rel) == "e2e":
             continue
         try:
@@ -585,3 +821,14 @@ def ambient_marker_problems(root: Path) -> list[str]:
                 f"{rel}:{lineno}: the `{AMBIENT_MARKER}` marker is for tests under "
                 f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
     return problems
+
+
+def ambient_marker_runtime_problem(nodeid: str, has_marker: bool) -> str | None:
+    """The hermetic fixture's teardown check: a collected test outside tests/e2e/ that carries
+    the `ambient` marker by the end of its run -- applied however it was spelt, since pytest
+    itself reports it -- fails, naming its module."""
+    if not has_marker or layer_of(nodeid) == "e2e":
+        return None
+    module = nodeid.split("::", 1)[0]
+    return (f"{module}: carries the `{AMBIENT_MARKER}` marker, which is for tests under "
+            f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")

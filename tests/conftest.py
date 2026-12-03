@@ -849,6 +849,8 @@ def ambient_task_record_dir_unusable(default: Path) -> bool:
 # The one opt-out is the `ambient` marker, and only an e2e test may carry it:
 # below tests/e2e/ the marker is ignored here and the guard in
 # tests/component/docs/test_hermetic_environment.py fails the module naming it.
+# As a backstop for a marker name no source analysis can work out, a test below
+# e2e that carries the marker when its run ends also fails here, in teardown.
 # An e2e test that reads the lane's own variables (`RALPHD_RUN_ID`,
 # `RALPHD_HOST_WORKSPACE`, the L2 placement) or the real HOME says so with it.
 #
@@ -902,6 +904,12 @@ def hermetic_environment(request, tmp_path_factory):
         yield env
     finally:
         mp.undo()
+    # The backstop to the source guard: whatever spelling applied it (at collection, from
+    # a fixture or from the body), pytest reports the marker here, and below e2e it fails.
+    problem = _tier_layers.ambient_marker_runtime_problem(
+        request.node.nodeid, request.node.get_closest_marker("ambient") is not None)
+    if problem:
+        pytest.fail(problem, pytrace=False)
 
 
 # `_STRIPPED_CHILD_ENV_VARS`: variables a spawned engine must never inherit

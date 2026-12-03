@@ -452,10 +452,16 @@ A test that needs the ambient environment says so with the one marker, `ambient`
 test may carry it: an e2e test that reads the lane's own `RALPHD_RUN_ID` or `RALPHD_HOST_WORKSPACE`,
 the L2 placement or the real home. Below `tests/e2e/` the fixture ignores the marker, and the guard in
 `tests/component/docs/test_hermetic_environment.py` (`tier_layers.ambient_marker_problems`) fails
-the run naming the module and line. The guard follows pytest's marker generator through its
-bindings (`from pytest import mark as m`, `import pytest as pt`, `m = pytest.mark`,
-`getattr(pytest.mark, "ambient")`) and the dynamic `add_marker("ambient")`, so the import spelling
-does not hide the marker. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
+the run naming the module and line. The guard reads every test module and conftest.py outside
+`tests/e2e/` and does not match spellings: a small value analysis (`tier_layers._AmbientFlow`)
+works out what each name may hold (pytest, `_pytest.mark`, the marker generator, `Mark` and
+`MarkDecorator`, a string) through imports and aliases, assignments, defaults, `getattr`,
+`__getattr__`, `import_module`, `__import__`, `sys.modules`, `vars()`, `operator.attrgetter`
+and strings built from literals. It then flags any expression that may evaluate to a marker named
+`ambient`, and `add_marker` / `applymarker` handed that name positionally or as `marker=`. A name
+no source analysis can work out (built at run time) is caught by the backstop: when a test outside
+`tests/e2e/` ends its run carrying the marker, however it got there, the fixture's teardown fails
+it naming the module (`tier_layers.ambient_marker_runtime_problem`). The `AMBIENT_HOME` value in a `stub_env` is a different thing:
 it asks `LiveRun` to give a spawned child the test process's own `$HOME` instead of a fresh one.
 
 `tests/component/docs/test_hermetic_environment.py` proves all of it from the outside with
