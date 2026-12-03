@@ -1227,8 +1227,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m fast --collect-only` -> 10268/623.
     # Cure 01-01 retry: +43 arm64-worker guard and run-requirement nodes in
     # tests/unit/test_jenkinsfile_guard.py, measured `-m fast --collect-only` -> 10311/623.
-    "fast": {"tests": 10311, "modules": 623},
-    "smoke": {"tests": 8348, "modules": 492},
+    # Cure 01-01 second retry: +7 dispatch-shadow nodes in tests/unit/test_jenkinsfile_guard.py and
+    # +7 arm64 tier-run nodes in tests/component/docs/test_jenkinsfile_gate_guard.py, measured
+    # `-m fast --collect-only` -> 10325/623, `-m smoke` -> 8355/492.
+    "fast": {"tests": 10325, "modules": 623},
+    "smoke": {"tests": 8355, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1258,7 +1261,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-01: +15 arm64-worker guard nodes, measured `-m unit --collect-only` -> 1526/82.
     # Cure 01-01 retry: +43 arm64-worker guard and run-requirement nodes, measured `-m unit
     # --collect-only` -> 1569/82.
-    "unit": {"tests": 1569, "modules": 82},
+    # Cure 01-01 second retry: +7 dispatch-shadow nodes, measured `-m unit --collect-only` -> 1576/82.
+    "unit": {"tests": 1576, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1333,7 +1337,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # privsep.py change reverted), measured `-m component --collect-only` -> 8691/539.
     # Cure 01-03: +37 layout-guard nodes, measured `-m component --collect-only` -> 8728/539.
     # Cure 01-03 retry: +13 layout-guard nodes, measured `-m component --collect-only` -> 8741/539.
-    "component": {"tests": 8741, "modules": 539},
+    # Cure 01-01 second retry: +7 arm64 tier-run nodes in test_jenkinsfile_gate_guard.py, measured
+    # `-m component --collect-only` -> 8748/539.
+    "component": {"tests": 8748, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

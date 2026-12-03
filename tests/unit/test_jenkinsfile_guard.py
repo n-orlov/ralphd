@@ -19,6 +19,7 @@ broken shape, written under `tmp_path`, which the same check must reject.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import importlib.util
 import re
 import shlex
@@ -429,6 +430,7 @@ def check_arm64_worker_tier(tier_script: Path) -> list[str]:
     arm = _tier_arm(script, "arm64-worker")
     if not arm:
         return problems + ["ci/jenkins-tier.sh has no arm64-worker arm"]
+    problems += check_tier_dispatch(script, "arm64-worker")
     commands = _shell_commands(arm)
     for words in commands:
         if re.fullmatch(r"result_name=[\w-]+", words[0]) and len(words) == 1:
@@ -463,6 +465,47 @@ def check_arm64_worker_tier(tier_script: Path) -> list[str]:
     if commands[-1] != require:
         problems.append("arm64-worker: the arm does not end by requiring the module's tests to have "
                         "run and passed (ci/junit_require.py)")
+    return problems
+
+
+# A `case` arm's pattern line: one or more `|`-separated words, then `)` (an optional leading `(`).
+CASE_ARM = re.compile(r"(?m)^[ \t]*\(?([^\s()|]+(?:[ \t]*\|[ \t]*[^\s()|]+)*)[ \t]*\)")
+NEVER_IN_THE_PREAMBLE = {"exit", "return", "exec", "kill", "trap", "shift", "set", "eval", "source", "."}
+
+
+def check_tier_dispatch(script: str, tier: str) -> list[str]:
+    """`ci/jenkins-tier.sh <tier>` reaches the tier's own arm: the script dispatches once, on the
+    `tier` it read once from $1, with nothing before the `case` that can end or redirect the run
+    (no exit, return, exec, trap, kill, shift, set but the errexit line, eval or source), and no
+    earlier arm whose pattern also matches the tier's name (bash takes the first arm that
+    matches, so an `arm64-*)` above `arm64-worker)` would run instead of it)."""
+    code = _shell_code(script)
+    problems = []
+    if len(re.findall(r'(?m)^case "\$tier" in$', code)) != 1 or len(re.findall(r"(?m)^esac$", code)) != 1:
+        return [f"{tier}: ci/jenkins-tier.sh does not dispatch exactly once, on \"$tier\""]
+    if len(re.findall(r"\btier\s*\+?=", code)) != 1 or not re.search(r"(?m)^tier=\$\{1:\?", code):
+        problems.append(f"{tier}: `tier` is not read exactly once, from $1")
+    if re.search(r"\b(read|declare|local|typeset|readonly|printf\s+-v)\b[^\n]*\btier\b", code):
+        problems.append(f"{tier}: `tier` is set by a command other than its one assignment")
+    preamble, _, body = code.partition('case "$tier" in')
+    for words in _shell_commands(preamble):
+        if words == ["set", "-euo", "pipefail"]:
+            continue
+        hit = NEVER_IN_THE_PREAMBLE & set(words)
+        if hit:
+            problems.append(f"{tier}: {sorted(hit)} before the dispatch in {' '.join(words)!r}")
+    body = body.partition("\nesac")[0]
+    reached = False
+    for m in CASE_ARM.finditer(body):
+        patterns = [p.strip().strip("'\"") for p in m.group(1).split("|")]
+        if patterns == [tier] and m.group(0).strip() == f"{tier})":
+            reached = True
+            break
+        shadow = [p for p in patterns if fnmatch.fnmatchcase(tier, p)]
+        if shadow:
+            problems.append(f"{tier}: the arm {m.group(0).strip()!r} above it matches {tier!r} first")
+    if not reached:
+        problems.append(f"{tier}: no arm `{tier})` is reached in the dispatch")
     return problems
 
 
@@ -966,6 +1009,11 @@ ARM64_REQUIRE = ".venv/bin/python ci/junit_require.py junit-arm64-worker.xml tes
 ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-base\" >/dev/null 2>&1 || true' EXIT\n    : \"${RALPHD_RUN_ID:?the arm64"
 
 
+DISPATCH_MUTATIONS = {"tier-removed", "shadowed-by-an-earlier-glob-arm", "shadowed-by-an-alternation",
+                      "shadowed-by-a-quoted-arm", "exit-before-the-dispatch", "exit-inside-a-helper-it-calls",
+                      "tier-remapped", "dispatch-on-another-word"}
+
+
 @pytest.mark.parametrize("source,name,old,new", [
     (WORKER_SCRIPT, "no-arch-assertion", "export RALPHD_EXPECT_ARCH=arm64",
      "export RALPHD_EXPECT_ARCH=any"),
@@ -981,6 +1029,17 @@ ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-base\" >/dev/null 2>&1 || true'
     (WORKER_SCRIPT, "errexit-off", "set -euo pipefail\n", "set -euo pipefail\nset +e\n"),
     (TIER_SCRIPT, "tier-removed", "  arm64-worker)", "  arm64-worker-gone)"),
     (TIER_SCRIPT, "tier-runs-nothing", "tests/e2e/test_l2_arm64_worker_docker.py", "tests/e2e"),
+    # The arm is intact but the dispatch never reaches it (the second review finding's own case
+    # first). tests/component/docs/test_jenkinsfile_gate_guard.py runs the tier for the same cases.
+    (TIER_SCRIPT, "shadowed-by-an-earlier-glob-arm", "  lint)\n", "  arm64-*)\n    ;;\n\n  lint)\n"),
+    (TIER_SCRIPT, "shadowed-by-an-alternation", "  lint)\n", "  lint|arm64-worker)\n"),
+    (TIER_SCRIPT, "shadowed-by-a-quoted-arm", "  lint)\n", "  'arm64-worker')\n    ;;\n  lint)\n"),
+    (TIER_SCRIPT, "exit-before-the-dispatch", 'case "$tier" in', '[ "$tier" = arm64-worker ] && exit 0\ncase "$tier" in'),
+    (TIER_SCRIPT, "exit-inside-a-helper-it-calls", "report_cpu() {\n",
+     'report_cpu() {\n  [ "$tier" = arm64-worker ] && exit 0\n'),
+    (TIER_SCRIPT, "tier-remapped", "result_name=$tier\n",
+     'result_name=$tier\n[ "$tier" = arm64-worker ] && tier=browser-gate\n'),
+    (TIER_SCRIPT, "dispatch-on-another-word", 'case "$tier" in', 'case "${tier}x" in'),
     # pytest runs but executes no test (the review finding's own case, then others).
     (TIER_SCRIPT, "collect-only", ARM64_PYTEST, "-m pytest -q --collect-only tests/e2e/test_l2_arm64_worker_docker.py"),
     (TIER_SCRIPT, "collect-only-short", ARM64_PYTEST, "-m pytest -q --co tests/e2e/test_l2_arm64_worker_docker.py"),
@@ -1011,7 +1070,7 @@ ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-base\" >/dev/null 2>&1 || true'
 ])
 def test_the_arm64_worker_check_fails_when_worker_execution_is_removed(tmp_path, source, name, old, new):
     mutated = _mutate(tmp_path, source, name, old, new)
-    if source == TIER_SCRIPT and name != "tier-removed":
+    if source == TIER_SCRIPT and name not in DISPATCH_MUTATIONS:
         assert _tier_arm(mutated.read_text(), "arm64-worker") != _tier_arm(source.read_text(), "arm64-worker"), \
             f"{name}: the mutation does not land in the arm64-worker arm"
     paths = {WORKER_SCRIPT: WORKER_SCRIPT, TIER_SCRIPT: TIER_SCRIPT, WORKER_TEST: WORKER_TEST}

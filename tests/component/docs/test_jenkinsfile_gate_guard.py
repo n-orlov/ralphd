@@ -12,8 +12,12 @@ does; the union check evaluates each selection's `-m` expression over the node s
 
 from __future__ import annotations
 
+import ast
 import json
+import os
 import re
+import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -725,3 +729,123 @@ def test_a_gate_that_stops_running_the_plans_shards_fails_the_union(tmp_path, pl
     planted = _plant(tmp_path, JENKINSFILE, "branches[planShards[i].id] = shardBranch(planShards[i])",
                      "echo 'no shards'", name="no-shards")
     assert check_union_is_every_collected_node(planted, TIER_SCRIPT, plan, membership)
+
+
+# --- the arm64 worker tier, run (PRD E.3, DoD 5) -------------------------------------------
+# tests/unit/test_jenkinsfile_guard.py reads the arm64-worker arm as text. Text can be shadowed
+# (an earlier `arm64-*)` arm, an exit before the dispatch), so this runs the real
+# `ci/jenkins-tier.sh arm64-worker` in a scratch tree where the tools it calls are stubs that log
+# their arguments: the bound (scripts/run_bounded.sh) runs its command, the venv's python logs a
+# pytest run and writes the JUnit file the run is told to write, and runs anything else (so the
+# real ci/junit_require.py judges that file). The tier must run the worker module through pytest
+# once and then the run requirement, and must fail when pytest ran no test, skipped them or failed.
+
+ARM64_MODULE = "tests/e2e/test_l2_arm64_worker_docker.py"
+ARM64_JUNIT = "junit-arm64-worker.xml"
+
+FAKE_PYTHON = r"""#!/usr/bin/env bash
+if [ "${1-}" = -m ] && [ "${2-}" = pytest ]; then
+  { printf 'pytest'; printf ' %s' "${@:3}"; printf '\n'; } >> "$FAKE_CALL_LOG"
+  for a in "$@"; do
+    case "$a" in --junitxml=*) cp "$FAKE_JUNIT" "${a#--junitxml=}" ;; esac
+  done
+  exit "${FAKE_PYTEST_STATUS:-0}"
+fi
+{ printf 'python'; printf ' %s' "$@"; printf '\n'; } >> "$FAKE_CALL_LOG"
+exec "$REAL_PYTHON" "$@"
+"""
+FAKE_BOUNDED = r"""#!/usr/bin/env bash
+printf 'bounded %s\n' "$1" >> "$FAKE_CALL_LOG"
+shift 2
+[ "${1-}" = -- ] && shift
+"$@"
+"""
+FAKE_CALL_LOGGING = """#!/usr/bin/env bash
+{{ printf '{name}'; printf ' %s' "$@"; printf '\\n'; }} >> "$FAKE_CALL_LOG"
+"""
+
+
+def _arm64_junit(outcome: str) -> str:
+    """A JUnit file in which the worker module's tests all had ``outcome`` (``passed``,
+    ``skipped`` or ``none``, the last recording no test at all, as a collect-only run does)."""
+    tree = ast.parse((REPO / ARM64_MODULE).read_text())
+    names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    body = {"passed": "", "skipped": '<skipped message="no arm64"/>'}
+    classname = ARM64_MODULE[:-3].replace("/", ".")
+    cases = "" if outcome == "none" else "".join(
+        f'<testcase classname="{classname}" name="{n}" time="1.0">{body[outcome]}</testcase>' for n in names)
+    return f'<?xml version="1.0"?><testsuites><testsuite name="pytest">{cases}</testsuite></testsuites>'
+
+
+def run_arm64_tier(tier_script: Path, root: Path, outcome: str, pytest_status: int = 0) -> tuple[int, list[str]]:
+    """Run ``tier_script arm64-worker`` in a scratch tree under ``root``; its exit status and the
+    stubs' log, one line per call."""
+    root.mkdir(parents=True)
+    for rel, text in {"ci/jenkins-tier.sh": tier_script.read_text(),
+                      "ci/junit_require.py": (REPO / "ci" / "junit_require.py").read_text(),
+                      ARM64_MODULE: (REPO / ARM64_MODULE).read_text(),
+                      "ci/jenkins-venv.sh": FAKE_CALL_LOGGING.format(name="venv"),
+                      "scripts/allure_env.sh": "#!/usr/bin/env bash\n",
+                      "scripts/run_bounded.sh": FAKE_BOUNDED,
+                      ".venv/bin/python": FAKE_PYTHON,
+                      "bin/docker": FAKE_CALL_LOGGING.format(name="docker"),
+                      "junit-fixture.xml": _arm64_junit(outcome)}.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+    log = root / "calls.log"
+    log.write_text("")
+    env = {"PATH": f"{root / 'bin'}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+           "HOME": str(root), "LC_ALL": "C", "RALPHD_RUN_ID": "guard", "RALPHD_EXPECT_ARCH": "arm64",
+           "FAKE_CALL_LOG": str(log), "FAKE_JUNIT": str(root / "junit-fixture.xml"),
+           "FAKE_PYTEST_STATUS": str(pytest_status), "REAL_PYTHON": sys.executable}
+    done = subprocess.run(["bash", "ci/jenkins-tier.sh", "arm64-worker"], cwd=root, env=env,
+                          capture_output=True, text=True, timeout=60)
+    return done.returncode, log.read_text().splitlines()
+
+
+def check_arm64_worker_tier_runs(tier_script: Path, root: Path) -> list[str]:
+    problems = []
+    status, calls = run_arm64_tier(tier_script, root / "passed", "passed")
+    if status != 0:
+        problems.append(f"the tier fails ({status}) when the worker's tests ran and passed")
+    runs = [n for n, c in enumerate(calls) if c.startswith("pytest ")]
+    if len(runs) != 1:
+        return problems + [f"`ci/jenkins-tier.sh arm64-worker` ran pytest {len(runs)} times, want 1: {calls}"]
+    n = runs[0]
+    args = calls[n].split()[1:]
+    if args.count(ARM64_MODULE) != 1 or f"--junitxml={ARM64_JUNIT}" not in args:
+        problems.append(f"the tier's pytest run does not run {ARM64_MODULE} into {ARM64_JUNIT}: {args}")
+    if n == 0 or not calls[n - 1].startswith("bounded "):
+        problems.append("the tier's pytest run is not bounded by scripts/run_bounded.sh")
+    require = f"python ci/junit_require.py {ARM64_JUNIT} {ARM64_MODULE}"
+    if require not in calls[n + 1:]:
+        problems.append("the tier does not check the run's JUnit file with ci/junit_require.py after pytest")
+    for outcome, pytest_status, what in (("none", 0, "pytest ran no test"),
+                                         ("skipped", 0, "the worker's tests were skipped"),
+                                         ("passed", 1, "pytest failed")):
+        status, _ = run_arm64_tier(tier_script, root / f"{outcome}-{pytest_status}", outcome, pytest_status)
+        if status == 0:
+            problems.append(f"the tier exits 0 when {what}")
+    return problems
+
+
+def test_the_arm64_worker_tier_runs_the_worker_and_fails_when_it_did_not_run(tmp_path):
+    assert check_arm64_worker_tier_runs(TIER_SCRIPT, tmp_path) == []
+
+
+@pytest.mark.parametrize("name,old,new", [
+    # The review finding's own case: an empty arm above the real one takes the dispatch.
+    ("shadowed-by-an-earlier-glob-arm", "  lint)\n", "  arm64-*)\n    ;;\n\n  lint)\n"),
+    ("shadowed-by-a-star-arm", "  lint)\n", "  *-worker) ;;\n  lint)\n"),
+    ("exit-before-the-dispatch", 'case "$tier" in', '[ "$tier" = arm64-worker ] && exit 0\ncase "$tier" in'),
+    ("exit-inside-a-helper-it-calls", "report_cpu() {\n",
+     'report_cpu() {\n  [ "$tier" = arm64-worker ] && exit 0\n'),
+    ("tier-remapped", "result_name=$tier\n", "result_name=$tier\n[ \"$tier\" = arm64-worker ] && tier=browser-gate\n"),
+    ("run-requirement-swallowed", f".venv/bin/python ci/junit_require.py {ARM64_JUNIT} {ARM64_MODULE}",
+     f".venv/bin/python ci/junit_require.py {ARM64_JUNIT} {ARM64_MODULE} || true"),
+])
+def test_a_planted_tier_that_does_not_run_the_arm64_worker_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, TIER_SCRIPT, old, new, name=name)
+    assert check_arm64_worker_tier_runs(planted, tmp_path / "run"), name

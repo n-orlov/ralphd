@@ -179,6 +179,14 @@ than by substring. Only the `when` conditions, step wrappers, shell commands and
 stage needs are modelled, and anything else (an extra condition such as `expression { false }`, an
 `if` or `|| true` around a step, an early `exit 0`, a pytest option such as `--collect-only`, `-k`
 or `-m`, a skip or an early return in a test) reads as the worker not running, so the guard fails.
+The same guard reads the tier's dispatch: `tier` is read once from `$1` and dispatched on once, nothing
+before the `case` can exit, return, exec or re-point it, and no arm above `arm64-worker)` has a pattern that
+also matches `arm64-worker` (bash runs the first arm that matches, so an empty `arm64-*)` above it would run
+instead). Text can still miss a shadow, so `tests/component/docs/test_jenkinsfile_gate_guard.py` also runs
+`ci/jenkins-tier.sh arm64-worker` in a scratch tree with stubs that log each call in place of the bound, the
+venv's python and `docker`. The tier passes only if it runs the worker module through one bounded pytest
+call and then `ci/junit_require.py` on that run's JUnit file, and fails when pytest ran no test, skipped
+them or failed.
 
 The full matrix runs every `e2e` and `browser` test in full: E2E full is `-m "e2e and not browser"`, which
 holds the two gate install variants and the four others (`tests/e2e/test_l2_install_variants_docker.py` and
