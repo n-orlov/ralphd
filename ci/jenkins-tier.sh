@@ -113,6 +113,9 @@ case "$tier" in
     report_cpu
     docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
     scripts/run_bounded.sh 1800 "arm64 worker" -- .venv/bin/python -m pytest -q tests/e2e/test_l2_arm64_worker_docker.py --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-arm64-worker --junitxml=junit-arm64-worker.xml
+    # An exit status of 0 is not proof the worker ran (a collect-only or all-skipped run exits 0):
+    # every test of the module must have run and passed in the lane's JUnit XML.
+    .venv/bin/python ci/junit_require.py junit-arm64-worker.xml tests/e2e/test_l2_arm64_worker_docker.py
     ;;
 
   browser-full)

@@ -1225,7 +1225,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> 10253/623, `-m smoke` -> 8348/492.
     # Cure 01-01: +15 arm64-worker guard nodes in tests/unit/test_jenkinsfile_guard.py, measured
     # `-m fast --collect-only` -> 10268/623.
-    "fast": {"tests": 10268, "modules": 623},
+    # Cure 01-01 retry: +42 arm64-worker guard and run-requirement nodes in
+    # tests/unit/test_jenkinsfile_guard.py, measured `-m fast --collect-only` -> 10310/623.
+    "fast": {"tests": 10310, "modules": 623},
     "smoke": {"tests": 8348, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1254,7 +1256,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # --collect-only` -> 1510/82.
     # Task 016: the Jenkinsfile guard's image-step nodes, measured `-m unit --collect-only` -> 1511/82.
     # Cure 01-01: +15 arm64-worker guard nodes, measured `-m unit --collect-only` -> 1526/82.
-    "unit": {"tests": 1526, "modules": 82},
+    # Cure 01-01 retry: +42 arm64-worker guard and run-requirement nodes, measured `-m unit
+    # --collect-only` -> 1568/82.
+    "unit": {"tests": 1568, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch

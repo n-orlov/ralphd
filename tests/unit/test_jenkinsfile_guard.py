@@ -18,7 +18,10 @@ broken shape, written under `tmp_path`, which the same check must reject.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -292,28 +295,6 @@ def check_nightly(jenkinsfile: Path) -> list[str]:
     return problems
 
 
-ARM64_STEP_RE = re.compile(r"sh '(ci/jenkins-arm64-[a-z]+\.sh)'")
-
-
-def arm64_stage_scripts(jenkinsfile: Path, *, nightly: bool, label: str) -> list[str]:
-    """What the Arm64 stage of this Jenkinsfile runs for a build that is (or is not) a full-matrix
-    build, with ARM64_AGENT_LABEL set to ``label``: the scripts its steps call, in order, or [] when
-    its `when` block leaves the stage out. Only the two conditions the stage may use are modelled,
-    and a stage with any other condition is read as never running."""
-    stage = _stage(jenkinsfile.read_text(), "Arm64 image")
-    when = _block(stage, stage.index("when {")) if "when {" in stage else ""
-    conditions = {
-        "environment name: 'CI_NIGHTLY', value: 'true'": nightly,
-        "expression { params.ARM64_AGENT_LABEL?.trim() }": bool(label.strip()),
-    }
-    if "allOf {" not in when:
-        return []
-    stated = [c for c in conditions if c in when]
-    if len(stated) != len(conditions) or not all(conditions[c] for c in stated):
-        return []
-    return ARM64_STEP_RE.findall(stage)
-
-
 def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
     """The full matrix builds container/Dockerfile on an arm64 agent, and only
     when the ARM64_AGENT_LABEL parameter names one."""
@@ -336,6 +317,251 @@ def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
     return problems
 
 
+ARM64_WHEN_CONDITIONS = {
+    "environment name: 'CI_NIGHTLY', value: 'true'": "nightly",
+    "expression { params.ARM64_AGENT_LABEL?.trim() }": "label",
+}
+ARM64_STEP_HEADERS = (re.compile(r"timeout\(time: \d+, unit: 'MINUTES'\)"),
+                      re.compile(r"catchError\(buildResult: 'FAILURE', stageResult: 'FAILURE'\)"))
+SH_STEP_RE = re.compile(r"sh '([^']+)'")
+
+
+def _arm64_when_runs(when: str, *, nightly: bool, label: str) -> bool:
+    """Whether the Arm64 stage's `when` block lets the stage run. The block is read exactly: an
+    optional `beforeAgent true`, then one `allOf { ... }` holding the two modelled conditions once
+    each and nothing else. Any other line (another condition, `anyOf`, `not`, `expression { false }`)
+    is not modelled, and a block holding one is read as never running."""
+    lines = [l.strip() for l in when.splitlines() if l.strip()]
+    if lines[:1] == ["beforeAgent true"]:
+        lines = lines[1:]
+    if len(lines) < 2 or lines[0] != "allOf {" or lines[-1] != "}":
+        return False
+    conditions = lines[1:-1]
+    if sorted(conditions) != sorted(ARM64_WHEN_CONDITIONS):
+        return False
+    value = {"nightly": nightly, "label": bool(label.strip())}
+    return all(value[ARM64_WHEN_CONDITIONS[c]] for c in conditions)
+
+
+def _steps_run(lines: list[str]) -> list[str] | None:
+    """The scripts a steps block runs, in order: `sh '<script>'` lines, at top level or nested in
+    `timeout(time: N, unit: 'MINUTES') { }` and `catchError(buildResult: 'FAILURE', stageResult:
+    'FAILURE') { }`. None when the block holds any other statement (an `if`, a `script`, a
+    catchError that lets a failure through, an `sh` with options): the guard does not model it."""
+    run: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        sh = SH_STEP_RE.fullmatch(line)
+        if sh:
+            run.append(sh.group(1))
+            i += 1
+            continue
+        if not line.endswith("{") or not any(h.fullmatch(line[:-1].strip()) for h in ARM64_STEP_HEADERS):
+            return None
+        depth, j = 1, i + 1
+        while j < len(lines) and depth:
+            depth += lines[j].count("{") - lines[j].count("}")
+            j += 1
+        if depth or lines[j - 1] != "}":
+            return None
+        inner = _steps_run(lines[i + 1:j - 1])
+        if inner is None:
+            return None
+        run.extend(inner)
+        i = j
+    return run
+
+
+def arm64_stage_scripts(jenkinsfile: Path, *, nightly: bool, label: str) -> list[str]:
+    """What the Arm64 stage of this Jenkinsfile runs for a build that is (or is not) a full-matrix
+    build, with ARM64_AGENT_LABEL set to ``label``: the scripts its steps call, in order, or [] when
+    its `when` block leaves the stage out. Only the conditions and step shapes the stage may use
+    are modelled (_arm64_when_runs, _steps_run), and a stage using any other one is read as running
+    nothing, so the guard fails closed."""
+    stage = _stage(jenkinsfile.read_text(), "Arm64 image")
+    if "when {" not in stage or "steps {" not in stage:
+        return []
+    if not _arm64_when_runs(_block(stage, stage.index("when {")), nightly=nightly, label=label):
+        return []
+    steps = [l.strip() for l in _block(stage, stage.index("steps {")).splitlines() if l.strip()]
+    return _steps_run(steps) or []
+
+
+def _shell_commands(text: str) -> list[list[str]]:
+    """The logical commands of a shell fragment: continuation lines joined, comments dropped, each
+    split into words the way the shell quotes them (control operators stay words of their own)."""
+    joined = re.sub(r"\\\n", " ", text)
+    commands = []
+    for line in joined.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        words = list(lexer)
+        if words:
+            commands.append(words)
+    return commands
+
+
+ARM64_MODULE = "tests/e2e/test_l2_arm64_worker_docker.py"
+ARM64_JUNIT = "junit-arm64-worker.xml"
+ARM64_PYTEST_OPTIONS = tuple(re.compile(p) for p in (
+    r"-q", r"--max-worker-restart=\d+", r"--timeout=\d+", r"--durations=\d+",
+    r"--alluredir=allure-results-arm64-worker", r"--junitxml=" + re.escape(ARM64_JUNIT)))
+# The words after the bound in the arm's pytest command, as the shell splits them (parsed, never run).
+ARM64_PYTEST_HEAD = '"arm64 worker" -- .venv/bin/python -m pytest'
+ARM64_TIER_COMMANDS = {"trap", ":", "scripts/run_bounded.sh", "report_cpu", "docker", ".venv/bin/python"}
+CONTROL_WORDS = {";", ";;", "&", "&&", "|", "||", "exit", "return", "exec", "set", "export", "unset",
+                 "if", "then", "fi", "true", "false", "eval", "source", "."}
+
+
+def check_arm64_worker_tier(tier_script: Path) -> list[str]:
+    """ci/jenkins-tier.sh's arm64-worker arm runs the worker module and fails when it did not run.
+    The arm is read command by command: only the commands it needs, no control operator, one
+    pytest command whose words are the module once plus the lane's own allowed options (so no
+    --collect-only, -k, -m, --deselect or plugin switch), then ci/junit_require.py over that run's
+    JUnit XML as its last command."""
+    script = tier_script.read_text()
+    problems = []
+    if "set -euo pipefail" not in _shell_code(script) or re.search(r"(?m)^\s*set \+", script):
+        problems.append("ci/jenkins-tier.sh does not stop on the first failing command")
+    if "PYTEST_ADDOPTS" in script:
+        problems.append("ci/jenkins-tier.sh sets PYTEST_ADDOPTS")
+    arm = _tier_arm(script, "arm64-worker")
+    if not arm:
+        return problems + ["ci/jenkins-tier.sh has no arm64-worker arm"]
+    commands = _shell_commands(arm)
+    for words in commands:
+        if re.fullmatch(r"result_name=[\w-]+", words[0]) and len(words) == 1:
+            continue
+        if words[0] not in ARM64_TIER_COMMANDS:
+            problems.append(f"arm64-worker: unmodelled command {words[0]!r}")
+        if CONTROL_WORDS & set(words[1:]) and words[0] not in ("trap", ":"):
+            problems.append(f"arm64-worker: control word in {' '.join(words)!r}")
+        if words[0] == "trap" and re.search(r"\b(exit|return)\b", " ".join(words[1:])):
+            problems.append("arm64-worker: the EXIT trap sets the arm's exit status")
+        if words[0] == "docker" and words[1:2] != ["version"]:
+            problems.append(f"arm64-worker: unmodelled docker command {' '.join(words)!r}")
+    runs = [n for n, w in enumerate(commands) if "pytest" in w]
+    if len(runs) != 1:
+        return problems + [f"arm64-worker: {len(runs)} pytest commands, want 1"]
+    words = commands[runs[0]]
+    head = words[:7]
+    if not (len(head) == 7 and head[0] == "scripts/run_bounded.sh" and head[1].isdigit()
+            and head[2:] == shlex.split(ARM64_PYTEST_HEAD)):
+        problems.append(f"arm64-worker: the pytest command is not a bounded venv pytest run: {head}")
+    args = words[7:]
+    if args.count(ARM64_MODULE) != 1:
+        problems.append(f"arm64-worker: the pytest command does not name {ARM64_MODULE} once")
+    for arg in args:
+        if arg != ARM64_MODULE and not any(p.fullmatch(arg) for p in ARM64_PYTEST_OPTIONS):
+            problems.append(f"arm64-worker: pytest argument {arg!r} is not one the worker run allows")
+    if f"--junitxml={ARM64_JUNIT}" not in args:
+        problems.append(f"arm64-worker: the pytest command does not write {ARM64_JUNIT}")
+    require = [".venv/bin/python", "ci/junit_require.py", ARM64_JUNIT, ARM64_MODULE]
+    if commands[-1] != require:
+        problems.append("arm64-worker: the arm does not end by requiring the module's tests to have "
+                        "run and passed (ci/junit_require.py)")
+    return problems
+
+
+def _shell_code(script: str) -> str:
+    return "\n".join(l for l in script.splitlines() if not l.strip().startswith("#"))
+
+
+def check_arm64_worker_script(worker_script: Path) -> list[str]:
+    """ci/jenkins-arm64-worker.sh refuses an agent that is not arm64, builds the images natively and
+    ends by running the arm64-worker tier in the docker-tier lane. Nothing may end it early with
+    success or swallow the lane's failure: no `exit` that is not a failure, no `return`, `trap`,
+    `set +e` or `|| true`, and the lane call is the last command, with no control operator."""
+    script = worker_script.read_text()
+    code = _shell_code(script)
+    problems = []
+    for want in ("aarch64|arm64) ;;", "export RALPHD_EXPECT_ARCH=arm64", "refs=$(ci/jenkins-images.sh)",
+                 "set -euo pipefail"):
+        if want not in code:
+            problems.append(f"ci/jenkins-arm64-worker.sh lacks {want!r}")
+    for bad, why in ((r"\bexit(?!\s+[1-9])", "an exit that is not a failure"),
+                     (r"\breturn\b", "a return"), (r"\btrap\b", "a trap"), (r"(?m)^\s*set \+", "set +"),
+                     (r"\|\|\s*(true|:)(\s|;|$)", "a swallowed failure"), (r"PYTEST_ADDOPTS", "PYTEST_ADDOPTS")):
+        if re.search(bad, code):
+            problems.append(f"ci/jenkins-arm64-worker.sh holds {why}")
+    commands = _shell_commands(code)
+    last = commands[-1] if commands else []
+    while last and re.fullmatch(r"[A-Z_]+=.*", last[0]):
+        word, last = last[0], last[1:]
+        if "$(" in word and not word.endswith(")"):
+            while last and not last[0].endswith(")"):
+                last = last[1:]
+            last = last[1:]
+    if not (last[:2] == ["ci/jenkins-lane.sh", "arm64-worker"]
+            and last[-3:] == ["--", "ci/jenkins-tier.sh", "arm64-worker"]
+            and not CONTROL_WORDS & set(last)):
+        problems.append("ci/jenkins-arm64-worker.sh does not end by running the arm64-worker tier "
+                        "in its lane (ci/jenkins-lane.sh arm64-worker ... -- ci/jenkins-tier.sh arm64-worker)")
+    return problems
+
+
+def _calls(node: ast.AST) -> list[str]:
+    """The dotted names of the calls in an expression, outermost first."""
+    names = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            names.append(ast.unparse(sub.func))
+    return names
+
+
+SKIPPING = {"skip", "skipif", "xfail", "importorskip"}
+
+
+def check_arm64_worker_module(test_module: Path) -> list[str]:
+    """The worker module's two tests do their work unconditionally: no skip or xfail anywhere, no
+    decorator, no early return or raise. The stub-job test submits the `happy` stub job inside the
+    stack's scenario as its first statement there and awaits success and completion. The
+    architecture test reads `uname -m` in the worker and compares it with RALPHD_EXPECT_ARCH."""
+    if not test_module.is_file():
+        return ["the arm64 worker test module is missing"]
+    tree = ast.parse(test_module.read_text())
+    problems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in SKIPPING:
+            problems.append(f"the arm64 worker module uses {node.attr}")
+    tests = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
+    stub = [t for t in tests.values() if "submit('happy')" in ast.unparse(t)]
+    arch = [t for t in tests.values() if "RALPHD_EXPECT_ARCH" in ast.unparse(t)]
+    if len(stub) != 1:
+        problems.append("the arm64 worker module has no single stub-job test")
+    if len(arch) != 1:
+        problems.append("the arm64 worker module has no single architecture test")
+    for test in tests.values():
+        if test.decorator_list:
+            problems.append(f"{test.name} is decorated")
+        for sub in ast.walk(test):
+            if isinstance(sub, (ast.Return, ast.Raise, ast.Try, ast.While, ast.For)):
+                problems.append(f"{test.name} holds an early exit or a loop ({type(sub).__name__})")
+            if isinstance(sub, ast.If) and not (isinstance(sub.test, ast.Name) and sub.test.id == "expected"
+                                                and test in arch):
+                problems.append(f"{test.name} runs part of itself conditionally")
+    for test in stub:
+        withs = [s for s in test.body if isinstance(s, ast.With)]
+        scenario = [w for w in withs if any("l2_stack.scenario" in _calls(i.context_expr)
+                                            for i in w.items)]
+        if not scenario:
+            problems.append(f"{test.name} does not run inside l2_stack.scenario(...)")
+            continue
+        first = scenario[0].body[0]
+        want = 'sc.submit("happy").expect(state="succeeded").expect_all_done()'
+        if not (isinstance(first, ast.Expr) and ast.unparse(first.value).replace("'", '"') == want):
+            problems.append(f"{test.name} does not first submit the stub job and await its success")
+    for test in arch:
+        text = ast.unparse(test)
+        if "machine(l2_stack, scenario_worker) == daemon" not in text or "daemon == expected" not in text:
+            problems.append(f"{test.name} does not compare the worker's architecture with the expected one")
+    machine = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "machine"), None)
+    if machine is None or "'uname', '-m'" not in ast.unparse(machine):
+        problems.append("the arm64 worker module does not read uname -m in the worker")
+    return problems
+
+
 def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path,
                        test_module: Path) -> list[str]:
     """The full matrix runs a worker on the arm64 agent through registration and a completed stub
@@ -352,27 +578,14 @@ def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path
         if arm64_stage_scripts(jenkinsfile, nightly=nightly, label=label):
             problems.append(f"the Arm64 stage runs with nightly={nightly} and label={label!r}")
     code = _code(jf)
-    outside = code.replace(_stage(code, "Arm64 image"), "")
-    if "params.ARM64_AGENT_LABEL" in outside:
+    stage = _stage(code, "Arm64 image")
+    if 'agent { label "${params.ARM64_AGENT_LABEL}" }' not in [l.strip() for l in stage.splitlines()]:
+        problems.append("the Arm64 stage does not run on the ARM64_AGENT_LABEL agent")
+    if "params.ARM64_AGENT_LABEL" in code.replace(stage, ""):
         problems.append("params.ARM64_AGENT_LABEL is read outside the Arm64 stage")
-    script = worker_script.read_text()
-    for want in ("aarch64|arm64", "export RALPHD_EXPECT_ARCH=arm64",
-                 "refs=$(ci/jenkins-images.sh)", "ci/jenkins-lane.sh arm64-worker", "ci/jenkins-tier.sh arm64-worker"):
-        if want not in script:
-            problems.append(f"ci/jenkins-arm64-worker.sh lacks {want!r}")
-    tier = tier_script.read_text()
-    if "  arm64-worker)" not in tier or "tests/e2e/test_l2_arm64_worker_docker.py" not in tier:
-        problems.append("ci/jenkins-tier.sh has no arm64-worker tier running the worker module")
-    if not test_module.is_file():
-        problems.append("the arm64 worker test module is missing")
-    else:
-        mod = test_module.read_text()
-        for want in ('sc.submit("happy")', 'expect(state="succeeded")', "expect_all_done()",
-                     "RALPHD_EXPECT_ARCH", 'uname", "-m"'):
-            if want not in mod:
-                problems.append(f"the arm64 worker test lacks {want!r}")
-        if "pytest.mark.skip" in mod or "pytest.skip" in mod:
-            problems.append("the arm64 worker test skips")
+    problems += check_arm64_worker_script(worker_script)
+    problems += check_arm64_worker_tier(tier_script)
+    problems += check_arm64_worker_module(test_module)
     return problems
 
 
@@ -705,7 +918,8 @@ WORKER_TEST = REPO / "tests" / "e2e" / "test_l2_arm64_worker_docker.py"
 
 def test_the_arm64_stage_runs_the_image_and_the_worker_with_a_label_and_nothing_without_one():
     on = arm64_stage_scripts(JENKINSFILE, nightly=True, label="arm64")
-    assert on == ["ci/jenkins-arm64-image.sh", "ci/jenkins-arm64-worker.sh"]
+    assert on == ["ci/jenkins-reap.sh", "git clean -ffdxq", "ci/jenkins-arm64-image.sh",
+                  "ci/jenkins-arm64-worker.sh"]
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label="") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label=" \t") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=False, label="arm64") == []
@@ -721,10 +935,33 @@ def test_the_full_matrix_runs_a_worker_on_arm64_through_registration_and_a_stub_
     ("worker-runs-without-a-label", "          expression { params.ARM64_AGENT_LABEL?.trim() }\n", ""),
     ("label-read-by-a-gate-stage", "agent { label agentLabel() }\n      steps {\n        timeout(time: 10",
      "agent { label params.ARM64_AGENT_LABEL }\n      steps {\n        timeout(time: 10"),
+    # The stage can never run with a configured label (the review finding's own case, then others).
+    ("when-expression-false", "          expression { params.ARM64_AGENT_LABEL?.trim() }\n",
+     "          expression { params.ARM64_AGENT_LABEL?.trim() }\n          expression { false }\n"),
+    ("when-not-nightly", "          environment name: 'CI_NIGHTLY', value: 'true'\n",
+     "          not { environment name: 'CI_NIGHTLY', value: 'true' }\n"),
+    ("when-branch-never", "        allOf {\n", "        allOf {\n          branch 'never-a-branch'\n"),
+    ("when-anyof", "        allOf {\n", "        anyOf {\n"),
+    # The worker step is present but cannot run, or cannot fail the build.
+    ("worker-step-behind-if", "sh 'ci/jenkins-arm64-worker.sh'",
+     "script { if (false) { sh 'ci/jenkins-arm64-worker.sh' } }"),
+    ("worker-step-swallowed", "sh 'ci/jenkins-arm64-worker.sh'", "sh 'ci/jenkins-arm64-worker.sh || true'"),
+    ("worker-step-status-ignored", "sh 'ci/jenkins-arm64-worker.sh'",
+     "sh script: 'ci/jenkins-arm64-worker.sh', returnStatus: true"),
+    ("worker-failure-let-through",
+     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n            sh 'ci/jenkins-arm64-worker.sh'",
+     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n            sh 'ci/jenkins-arm64-worker.sh'"),
+    ("worker-on-another-agent", 'agent { label "${params.ARM64_AGENT_LABEL}" }', "agent { label agentLabel() }"),
 ])
 def test_the_arm64_worker_check_rejects_a_broken_jenkinsfile(tmp_path, name, old, new):
     mutated = _mutate(tmp_path, JENKINSFILE, name, old, new)
     assert check_arm64_worker(mutated, WORKER_SCRIPT, TIER_SCRIPT, WORKER_TEST), name
+
+
+WORKER_LANE = WORKER_SCRIPT.read_text()[WORKER_SCRIPT.read_text().index("WHEELHOUSE=$("):].rstrip("\n")
+ARM64_PYTEST = "-m pytest -q tests/e2e/test_l2_arm64_worker_docker.py"
+ARM64_REQUIRE = ".venv/bin/python ci/junit_require.py junit-arm64-worker.xml tests/e2e/test_l2_arm64_worker_docker.py"
+ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-base\" >/dev/null 2>&1 || true' EXIT\n    : \"${RALPHD_RUN_ID:?the arm64"
 
 
 @pytest.mark.parametrize("source,name,old,new", [
@@ -732,14 +969,47 @@ def test_the_arm64_worker_check_rejects_a_broken_jenkinsfile(tmp_path, name, old
      "export RALPHD_EXPECT_ARCH=any"),
     (WORKER_SCRIPT, "no-lane", "ci/jenkins-lane.sh arm64-worker", "echo arm64-worker"),
     (WORKER_SCRIPT, "no-images", "refs=$(ci/jenkins-images.sh)", "refs="),
+    (WORKER_SCRIPT, "exit-before-the-lane", "WHEELHOUSE=$(ci/jenkins-wheelhouse.sh locate)",
+     "exit 0\nWHEELHOUSE=$(ci/jenkins-wheelhouse.sh locate)"),
+    (WORKER_SCRIPT, "wrong-arch-exits-green", "not arm64\" >&2; exit 2", "not arm64\" >&2; exit 0"),
+    (WORKER_SCRIPT, "lane-swallowed", "-- ci/jenkins-tier.sh arm64-worker", "-- ci/jenkins-tier.sh arm64-worker || true"),
+    (WORKER_SCRIPT, "lane-backgrounded", "-- ci/jenkins-tier.sh arm64-worker", "-- ci/jenkins-tier.sh arm64-worker &"),
+    (WORKER_SCRIPT, "lane-in-an-uncalled-function", WORKER_LANE, "never() {\n" + WORKER_LANE + "\n}"),
+    (WORKER_SCRIPT, "lane-behind-if-false", WORKER_LANE, "if false; then\n" + WORKER_LANE + "\nfi"),
+    (WORKER_SCRIPT, "errexit-off", "set -euo pipefail\n", "set -euo pipefail\nset +e\n"),
     (TIER_SCRIPT, "tier-removed", "  arm64-worker)", "  arm64-worker-gone)"),
     (TIER_SCRIPT, "tier-runs-nothing", "tests/e2e/test_l2_arm64_worker_docker.py", "tests/e2e"),
+    # pytest runs but executes no test (the review finding's own case, then others).
+    (TIER_SCRIPT, "collect-only", ARM64_PYTEST, "-m pytest -q --collect-only tests/e2e/test_l2_arm64_worker_docker.py"),
+    (TIER_SCRIPT, "collect-only-short", ARM64_PYTEST, "-m pytest -q --co tests/e2e/test_l2_arm64_worker_docker.py"),
+    (TIER_SCRIPT, "deselect-all", ARM64_PYTEST, "-m pytest -q -k nothing tests/e2e/test_l2_arm64_worker_docker.py"),
+    (TIER_SCRIPT, "setup-only", ARM64_PYTEST, "-m pytest -q --setup-only tests/e2e/test_l2_arm64_worker_docker.py"),
+    (TIER_SCRIPT, "marker-deselects", ARM64_PYTEST, "-m pytest -q -m browser tests/e2e/test_l2_arm64_worker_docker.py"),
+    (TIER_SCRIPT, "addopts", ARM64_PYTEST, "-m pytest -q tests/e2e/test_l2_arm64_worker_docker.py"
+     " --max-worker-restart=2\n    export PYTEST_ADDOPTS=--collect-only\n    true"),
+    (TIER_SCRIPT, "exit-before-pytest", "    scripts/run_bounded.sh 1800 \"arm64 worker\"",
+     "    exit 0\n    scripts/run_bounded.sh 1800 \"arm64 worker\""),
+    (TIER_SCRIPT, "pytest-swallowed", "--junitxml=junit-arm64-worker.xml\n",
+     "--junitxml=junit-arm64-worker.xml || true\n"),
+    (TIER_SCRIPT, "no-run-requirement", ARM64_REQUIRE + "\n", ""),
+    (TIER_SCRIPT, "run-requirement-swallowed", ARM64_REQUIRE, ARM64_REQUIRE + " || true"),
+    (TIER_SCRIPT, "trap-sets-status", ARM64_TRAP_END, ARM64_TRAP_END.replace("|| true' EXIT", "|| true; exit 0' EXIT")),
     (WORKER_TEST, "no-stub-job", 'sc.submit("happy")', 'sc.submit("nothing")'),
     (WORKER_TEST, "no-arch-check", 'uname", "-m"', 'uname", "-r"'),
     (WORKER_TEST, "job-not-awaited", 'expect(state="succeeded")', "expect()"),
+    (WORKER_TEST, "stub-job-returns-early", "    with l2_stack.scenario(", "    return\n    with l2_stack.scenario("),
+    (WORKER_TEST, "stub-job-behind-if", "    with l2_stack.scenario(",
+     "    if os.environ.get('NEVER'):\n      with l2_stack.scenario("),
+    (WORKER_TEST, "stub-job-skipped", "def test_a_worker_signs_up", "@pytest.mark.skip\ndef test_a_worker_signs_up"),
+    (WORKER_TEST, "module-skipif", "pytestmark = [pytest.mark.docker, pytest.mark.ambient]",
+     "pytestmark = [pytest.mark.docker, pytest.mark.ambient, pytest.mark.skipif(True, reason='x')]"),
+    (WORKER_TEST, "arch-check-never-asserts", "    if expected:", "    if expected and False:"),
 ])
 def test_the_arm64_worker_check_fails_when_worker_execution_is_removed(tmp_path, source, name, old, new):
     mutated = _mutate(tmp_path, source, name, old, new)
+    if source == TIER_SCRIPT and name != "tier-removed":
+        assert _tier_arm(mutated.read_text(), "arm64-worker") != _tier_arm(source.read_text(), "arm64-worker"), \
+            f"{name}: the mutation does not land in the arm64-worker arm"
     paths = {WORKER_SCRIPT: WORKER_SCRIPT, TIER_SCRIPT: TIER_SCRIPT, WORKER_TEST: WORKER_TEST}
     paths[source] = mutated
     assert check_arm64_worker(JENKINSFILE, paths[WORKER_SCRIPT], paths[TIER_SCRIPT],
@@ -751,6 +1021,60 @@ def test_the_arm64_worker_check_fails_for_a_missing_module_or_a_skipping_one(tmp
     skipping = tmp_path / "skipping.py"
     skipping.write_text(WORKER_TEST.read_text() + "\npytest.skip('no arm64')\n")
     assert check_arm64_worker(JENKINSFILE, WORKER_SCRIPT, TIER_SCRIPT, skipping)
+
+# --- ci/junit_require.py: the arm64-worker lane fails unless its module's tests ran and passed ---
+
+_jr_spec = importlib.util.spec_from_file_location("junit_require", REPO / "ci" / "junit_require.py")
+junit_require = importlib.util.module_from_spec(_jr_spec)
+_jr_spec.loader.exec_module(junit_require)
+
+ARM64_CLASS = "tests.e2e.test_l2_arm64_worker_docker"
+ARM64_TESTS = ("test_the_worker_runs_on_the_architecture_of_the_daemon_that_started_it",
+               "test_a_worker_signs_up_and_finishes_a_stub_job_on_the_daemons_architecture")
+
+
+def _junit(path: Path, cases: str) -> Path:
+    path.write_text(f'<?xml version="1.0"?><testsuites><testsuite name="pytest">{cases}</testsuite></testsuites>')
+    return path
+
+
+def _case(name: str, body: str = "", classname: str = ARM64_CLASS) -> str:
+    return f'<testcase classname="{classname}" name="{name}" time="1.0">{body}</testcase>'
+
+
+def _require(junit: Path, module: Path = WORKER_TEST) -> int:
+    return junit_require.main(["junit_require.py", str(junit), str(module)])
+
+
+def test_the_run_requirement_names_the_worker_modules_two_tests():
+    assert tuple(junit_require.module_tests(WORKER_TEST)) == ARM64_TESTS
+
+
+def test_the_run_requirement_passes_when_both_worker_tests_ran_and_passed(tmp_path):
+    assert _require(_junit(tmp_path / "j.xml", "".join(_case(n) for n in ARM64_TESTS))) == 0
+
+
+@pytest.mark.parametrize("name,cases", [
+    ("collect-only", ""),
+    ("one-test-missing", _case(ARM64_TESTS[0])),
+    ("all-skipped", "".join(_case(n, '<skipped message="no docker daemon"/>') for n in ARM64_TESTS)),
+    ("one-skipped", _case(ARM64_TESTS[0]) + _case(ARM64_TESTS[1], '<skipped message="x"/>')),
+    ("one-failed", _case(ARM64_TESTS[0], '<failure message="x"/>') + _case(ARM64_TESTS[1])),
+    ("one-errored", _case(ARM64_TESTS[0]) + _case(ARM64_TESTS[1], '<error message="x"/>')),
+    ("another-modules-tests", "".join(_case(n, classname="tests.e2e.test_other") for n in ARM64_TESTS)),
+])
+def test_the_run_requirement_fails_when_a_worker_test_did_not_run_and_pass(tmp_path, name, cases):
+    assert _require(_junit(tmp_path / "j.xml", cases)) == 1, name
+
+
+def test_the_run_requirement_fails_for_a_missing_or_broken_junit_file_or_an_empty_module(tmp_path):
+    assert _require(tmp_path / "absent.xml") == 1
+    broken = tmp_path / "broken.xml"
+    broken.write_text("<testsuites><testsuite")
+    assert _require(broken) == 1
+    empty = tmp_path / "test_l2_arm64_worker_docker.py"
+    empty.write_text("def helper():\n    pass\n")
+    assert _require(_junit(tmp_path / "j.xml", "".join(_case(n) for n in ARM64_TESTS)), empty) == 1
 
 
 @pytest.mark.parametrize("name,old,new", [

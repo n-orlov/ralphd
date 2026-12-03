@@ -169,8 +169,16 @@ with the controller and finishes a stub job (`happy`), and the test checks the w
 architecture is the daemon's and, here, arm64. The module also runs, with no expectation set, in E2E
 full on the other agents, so no node of it is ever skipped. With the label empty the stage is
 omitted whole and nothing else changes: only the optional arm64 checks are left out.
+A pytest exit status of 0 is not proof the worker ran (a collect-only run, a deselected one or one
+whose nodes all skip for want of a docker daemon also exits 0), so the tier ends with
+`ci/junit_require.py junit-arm64-worker.xml tests/e2e/test_l2_arm64_worker_docker.py`: the lane fails
+unless every test function of the module has a passed testcase in that run's JUnit XML.
 `tests/unit/test_jenkinsfile_guard.py` evaluates the stage's `when` block for a label set and unset
-and fails when the worker step, its script, the tier or the stub-job test is removed.
+and reads the stage's steps, the worker script, the tier arm and the test module structurally rather
+than by substring. Only the `when` conditions, step wrappers, shell commands and pytest options the
+stage needs are modelled, and anything else (an extra condition such as `expression { false }`, an
+`if` or `|| true` around a step, an early `exit 0`, a pytest option such as `--collect-only`, `-k`
+or `-m`, a skip or an early return in a test) reads as the worker not running, so the guard fails.
 
 The full matrix runs every `e2e` and `browser` test in full: E2E full is `-m "e2e and not browser"`, which
 holds the two gate install variants and the four others (`tests/e2e/test_l2_install_variants_docker.py` and
