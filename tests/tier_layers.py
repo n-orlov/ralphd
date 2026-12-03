@@ -257,31 +257,53 @@ def assert_shim_holds(root: Path) -> None:
 
 # --- the layout guard ------------------------------------------------------
 
-# Directories the scan never enters: generated output, caches, virtualenvs and third-party
-# trees. Every other directory of the checkout, first-party or not, is scanned.
-GENERATED_DIRS = frozenset({
-    "__pycache__", "node_modules", "site-packages", "venv", "env", "build", "dist",
-    "artifacts", ".lanes", "allure-report", "allure-history",
+# Generated and third-party trees are told apart from first-party directories by what they ARE,
+# never by a name a first-party package could also carry (a package `src/ralphd/engine/env/`,
+# `src/ralphd/build/` or `tools/venv/` is scanned like any other directory):
+# * at any depth, a tree a tool owns by construction: a virtualenv or conda env whatever its
+#   name (it holds `pyvenv.cfg` or `conda-meta/`), another checkout (a nested directory holding
+#   `.git`, such as a git worktree or a lane clone), and the names a tool reserves for its own
+#   output (`TOOL_OWNED_DIRS`, `*.egg-info`, `*.dist-info`);
+# * at the checkout root only, the generated outputs and tool state this repository writes
+#   there (`ROOT_GENERATED_DIRS`, the `.gitignore` anchors them to the root too).
+TOOL_OWNED_DIRS = frozenset({
+    ".git", "__pycache__", "node_modules", "site-packages", "dist-packages",
 })
-GENERATED_DIR_PREFIXES = ("allure-results", ".docker-e2e-")
-GENERATED_DIR_SUFFIXES = (".egg-info", ".dist-info")
+TOOL_OWNED_DIR_SUFFIXES = (".egg-info", ".dist-info")
+ROOT_GENERATED_DIRS = frozenset({
+    "build", "dist", "artifacts", "coverage", "htmlcov", "allure-report", "allure-history",
+    "ci-summary", "junit", "previous",
+    ".venv", ".lanes", ".tox", ".nox", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+    ".hypothesis", ".cache", ".local", ".playwright", ".playwright-cli", ".wheelhouse-stash",
+    ".idea", ".vscode", ".claude",
+})
+ROOT_GENERATED_DIR_PREFIXES = ("allure-results", ".docker-e2e-")
 
 
-def is_generated_dir(name: str) -> bool:
-    """A directory name that holds generated or third-party files, never first-party tests."""
-    return (name.startswith(".") or name in GENERATED_DIRS
-            or name.startswith(GENERATED_DIR_PREFIXES) or name.endswith(GENERATED_DIR_SUFFIXES))
+def is_generated_dir(path: Path, *, at_root: bool) -> bool:
+    """Whether the directory `path` holds generated or third-party files, never first-party
+    tests. `at_root` says it sits directly in the checkout root."""
+    name = path.name
+    if name in TOOL_OWNED_DIRS or name.endswith(TOOL_OWNED_DIR_SUFFIXES):
+        return True
+    if at_root and (name in ROOT_GENERATED_DIRS or name.startswith(ROOT_GENERATED_DIR_PREFIXES)):
+        return True
+    return ((path / "pyvenv.cfg").is_file() or (path / "conda-meta").is_dir()
+            or (path / ".git").exists())
 
 
 def list_test_modules(root: Path) -> list[str]:
     """Every pytest test module anywhere in the checkout at <root> (generated and third-party
     trees excepted, see `is_generated_dir`), as sorted posix paths."""
+    root = Path(root)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not is_generated_dir(d)]
+        here = Path(dirpath)
+        at_root = here == root
+        dirnames[:] = [d for d in dirnames if not is_generated_dir(here / d, at_root=at_root)]
         for name in filenames:
             if is_test_module(name):
-                found.append(Path(dirpath, name).relative_to(root).as_posix())
+                found.append((here / name).relative_to(root).as_posix())
     return sorted(found)
 
 

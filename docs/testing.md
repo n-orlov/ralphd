@@ -168,10 +168,22 @@ The guard's own scan of the whole checkout (`tests.tier_layers.list_test_modules
 module set and nothing first-party is exempt: a flat module, a module under a directory such as
 `tests/flows/`, or a module in `src/`, `scripts/`, `tools/` or any other first-party directory
 is named, by path, as outside the layer directories. The scan skips only generated and
-third-party trees (hidden directories, `__pycache__`, virtualenvs, `node_modules`, `build`,
-`dist`, `*.egg-info`, `artifacts`, the Jenkins lane checkouts and Allure output). The guard is shown on planted temp trees: a stray
-module (flat, under `tests/flows/` and in first-party directories outside `tests/`), a `tests/component/` module outside the nine areas and a
-layer marker that contradicts its directory.
+third-party trees, told apart by what they are rather than by a name a first-party package
+could also carry:
+
+* at any depth, a virtualenv or conda env whatever its name (it holds `pyvenv.cfg` or
+  `conda-meta/`), another checkout (a nested directory holding `.git`, such as a git worktree or
+  a Jenkins lane clone), and the names a tool reserves for its own output: `.git`,
+  `__pycache__`, `node_modules`, `site-packages`, `dist-packages`, `*.egg-info`, `*.dist-info`;
+* at the checkout root only, the outputs and tool state written there: `build`, `dist`,
+  `artifacts`, coverage, junit and Allure output, `.lanes`, `.venv` and the tool caches.
+
+So a package such as `src/ralphd/engine/env/`, `src/ralphd/build/` or `tools/venv/` is scanned
+like any other directory, and only becomes a skipped tree once it is a virtualenv. The guard is
+shown on planted temp trees: a stray module (flat, under `tests/flows/` and in first-party
+directories outside `tests/`, including ones named like generated trees), a `tests/component/`
+module outside the nine areas, a layer marker that contradicts its directory, and virtualenvs,
+other checkouts and root-level outputs skipped by identity.
 
 ### The unit boundary
 

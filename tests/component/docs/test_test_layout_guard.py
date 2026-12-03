@@ -93,6 +93,15 @@ def test_a_stray_module_in_a_temp_tree_is_named_by_the_guard(tmp_path):
     "ci/test_planted.py",
     "test_at_the_root.py",
     "tests_package_pin_dir/test_planted.py",  # a first-party dir whose name merely starts like tests
+    # first-party packages that merely share a name with a generated tree (the finding's case
+    # first): only a virtualenv, another checkout or a root-level output is skipped
+    "src/ralphd/engine/env/test_verifier_environment_defaults.py",
+    "src/ralphd/build/test_planted.py",
+    "src/ralphd/dist/test_planted.py",
+    "tools/venv/test_planted.py",
+    "scripts/artifacts/test_planted.py",
+    "src/ralphd/.hidden/test_planted.py",
+    ".github/scripts/test_planted.py",
 ])
 def test_a_test_module_anywhere_outside_tests_is_named_with_its_path(tmp_path, rel):
     _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
@@ -103,8 +112,9 @@ def test_a_test_module_anywhere_outside_tests_is_named_with_its_path(tmp_path, r
 
 @pytest.mark.parametrize("rel", [
     ".venv/lib/python3.12/site-packages/pkg/test_vendor.py",
-    "venv/lib/site-packages/pkg/test_vendor.py",
     "node_modules/pkg/test_vendor.py",
+    "src/web/node_modules/pkg/test_vendor.py",
+    "vendor/lib/python3.12/site-packages/pkg/test_vendor.py",
     "build/lib/ralphd/test_built.py",
     "dist/pkg/test_built.py",
     "ralphd.egg-info/test_meta.py",
@@ -118,6 +128,50 @@ def test_generated_and_third_party_trees_are_not_scanned(tmp_path, rel):
     _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
     assert layout_problems(tmp_path) == []
     assert tier_layers.list_test_modules(tmp_path) == ["tests/unit/test_fine.py"]
+
+
+@pytest.mark.parametrize("marker_file, rel", [
+    # a virtualenv is known by its pyvenv.cfg, whatever its name or depth
+    ("env/pyvenv.cfg", "env/lib/python3.12/site-packages/pkg/test_vendor.py"),
+    ("venv/pyvenv.cfg", "venv/lib/pkg/test_vendor.py"),
+    ("tools/py312/pyvenv.cfg", "tools/py312/lib/pkg/test_vendor.py"),
+    # a conda env by its conda-meta/
+    ("src/condaenv/conda-meta/history", "src/condaenv/lib/pkg/test_vendor.py"),
+    # another checkout (a git worktree's .git file, a lane clone's .git directory)
+    ("wt/feature/.git", "wt/feature/tests/test_stray.py"),
+    ("scratch/clone/.git/HEAD", "scratch/clone/test_other_repo.py"),
+])
+def test_a_virtualenv_or_another_checkout_is_skipped_by_identity_not_name(tmp_path, marker_file, rel):
+    _plant(tmp_path, {marker_file: "", rel: "def test_x(): pass\n",
+                      "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert layout_problems(tmp_path) == []
+    assert tier_layers.list_test_modules(tmp_path) == ["tests/unit/test_fine.py"]
+
+
+@pytest.mark.parametrize("venv_dir, rel", [
+    ("src/ralphd/engine/env", "src/ralphd/engine/env/test_x.py"),
+    ("tools/venv", "tools/venv/lib/test_x.py"),
+    ("scripts/build", "scripts/build/test_x.py"),
+])
+def test_the_same_directory_is_skipped_only_once_it_is_a_virtualenv(tmp_path, venv_dir, rel):
+    """The name alone never exempts a directory: the same tree is named until a pyvenv.cfg
+    makes it a virtualenv."""
+    _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [rel]
+    _plant(tmp_path, {venv_dir + "/pyvenv.cfg": "home = /usr/bin\n"})
+    assert layout_problems(tmp_path) == []
+
+
+def test_a_root_level_output_name_is_skipped_only_at_the_root(tmp_path):
+    _plant(tmp_path, {
+        "build/lib/test_built.py": "def test_x(): pass\n",
+        "artifacts/test_out.py": "def test_x(): pass\n",
+        "src/ralphd/build/test_first_party.py": "def test_x(): pass\n",
+        "src/ralphd/artifacts/test_first_party.py": "def test_x(): pass\n",
+        "tests/unit/build/test_fine.py": "def test_z(): pass\n",
+    })
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [
+        "src/ralphd/artifacts/test_first_party.py", "src/ralphd/build/test_first_party.py"]
 
 
 def test_the_real_checkout_scan_covers_first_party_directories_but_not_the_virtualenv():
