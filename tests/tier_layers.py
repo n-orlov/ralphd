@@ -257,13 +257,27 @@ def assert_shim_holds(root: Path) -> None:
 
 # --- the layout guard ------------------------------------------------------
 
-# Generated and third-party trees are told apart from first-party directories by what they ARE,
-# never by a name a first-party package could also carry (a package `src/ralphd/engine/env/`,
-# `src/ralphd/build/` or `tools/venv/` is scanned like any other directory):
+# Generated and third-party trees are told apart from first-party files by what they ARE, never
+# by a name or a marker file a first-party tree could also carry.
+#
+# In a git checkout, git is the authority on what is first-party (`_git_listing`):
+# * a TRACKED file is first-party by the repository's own declaration, so a tracked test module
+#   is scanned wherever it sits, with no exemption at all: a tracked `conda-meta/` or
+#   `pyvenv.cfg` fixture beside it, or a tracked path under `build/` or `node_modules/`, never
+#   hides it;
+# * a file git IGNORES is generated (the `.gitignore` names the virtualenvs, outputs and caches);
+# * an untracked file git does not ignore would be committed by `git add -A`, so it is scanned
+#   unless it sits in a generated tree by identity (`is_generated_dir` below), where a
+#   directory git tracks any file under is never an environment, whatever marker files it
+#   holds: a real environment is never committed. Another checkout (a nested repository or a submodule) is never descended into.
+#
+# Outside git (an exported tree), the same identity rules apply to every directory, and an
+# environment is recognised by what its tool always writes: a `pyvenv.cfg` carrying a `home`
+# key, a `conda-meta/history` file. The identity rules are:
 # * at any depth, a tree a tool owns by construction: a virtualenv or conda env whatever its
-#   name (it holds `pyvenv.cfg` or `conda-meta/`), another checkout (a nested directory holding
-#   `.git`, such as a git worktree or a lane clone), and the names a tool reserves for its own
-#   output (`TOOL_OWNED_DIRS`, `*.egg-info`, `*.dist-info`);
+#   name, another checkout (a nested directory holding `.git`, such as a git worktree or a lane
+#   clone), and the names a tool reserves for its own output (`TOOL_OWNED_DIRS`, `*.egg-info`,
+#   `*.dist-info`);
 # * at the checkout root only, the generated outputs and tool state this repository writes
 #   there (`ROOT_GENERATED_DIRS`, the `.gitignore` anchors them to the root too).
 TOOL_OWNED_DIRS = frozenset({
@@ -280,22 +294,96 @@ ROOT_GENERATED_DIRS = frozenset({
 ROOT_GENERATED_DIR_PREFIXES = ("allure-results", ".docker-e2e-")
 
 
-def is_generated_dir(path: Path, *, at_root: bool) -> bool:
+def _is_virtualenv(path: Path) -> bool:
+    cfg = path / "pyvenv.cfg"
+    if not cfg.is_file():
+        return False
+    try:
+        lines = cfg.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    return any(line.partition("=")[0].strip().lower() == "home" for line in lines if "=" in line)
+
+
+def _is_conda_env(path: Path) -> bool:
+    return (path / "conda-meta" / "history").is_file()
+
+
+def is_generated_dir(path: Path, *, at_root: bool, root: Path | None = None,
+                     tracked_dirs: frozenset[str] = frozenset()) -> bool:
     """Whether the directory `path` holds generated or third-party files, never first-party
-    tests. `at_root` says it sits directly in the checkout root."""
+    tests. `at_root` says it sits directly in the checkout `root`. A directory listed in
+    `tracked_dirs` (repo-relative posix directories git tracks a file under) is first-party: a
+    marker file inside it is a fixture and never makes it an environment."""
     name = path.name
     if name in TOOL_OWNED_DIRS or name.endswith(TOOL_OWNED_DIR_SUFFIXES):
         return True
     if at_root and (name in ROOT_GENERATED_DIRS or name.startswith(ROOT_GENERATED_DIR_PREFIXES)):
         return True
-    return ((path / "pyvenv.cfg").is_file() or (path / "conda-meta").is_dir()
-            or (path / ".git").exists())
+    if (path / ".git").exists():
+        return True
+    if tracked_dirs and root is not None and path.relative_to(root).as_posix() in tracked_dirs:
+        return False
+    return _is_virtualenv(path) or _is_conda_env(path)
+
+
+def _git_listing(root: Path) -> tuple[frozenset[str], frozenset[str]] | None:
+    """(tracked, untracked-and-not-ignored) repo-relative files when `root` is the top of a git
+    work tree, else None. Inherited GIT_* variables (a hook's GIT_DIR or GIT_INDEX_FILE) are
+    dropped, so the listing is always of `root`'s own repository."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args: str) -> str | None:
+        try:
+            proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                                  text=True, env=env, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return proc.stdout if proc.returncode == 0 else None
+
+    top = git("rev-parse", "--show-toplevel")
+    if top is None or Path(top.strip()).resolve() != root.resolve():
+        return None
+    tracked = git("ls-files", "-z", "--cached")
+    others = git("ls-files", "-z", "--others", "--exclude-standard")
+    if tracked is None or others is None:
+        return None
+    split = lambda out: frozenset(p for p in out.split("\0") if p and not p.endswith("/"))  # noqa: E731
+    return split(tracked), split(others)
+
+
+def _tracked_dirs(tracked: Iterable[str]) -> frozenset[str]:
+    dirs = set()
+    for rel in tracked:
+        parts = rel.split("/")[:-1]
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    return frozenset(dirs)
+
+
+def _in_generated_tree(rel: str, root: Path, tracked_dirs: frozenset[str]) -> bool:
+    parts = rel.split("/")[:-1]
+    here = root
+    for depth, part in enumerate(parts):
+        here = here / part
+        if is_generated_dir(here, at_root=depth == 0, root=root, tracked_dirs=tracked_dirs):
+            return True
+    return False
 
 
 def list_test_modules(root: Path) -> list[str]:
     """Every pytest test module anywhere in the checkout at <root> (generated and third-party
-    trees excepted, see `is_generated_dir`), as sorted posix paths."""
+    trees excepted, see the rules above `TOOL_OWNED_DIRS`), as sorted posix paths."""
     root = Path(root)
+    listing = _git_listing(root)
+    if listing is not None:
+        tracked, untracked = listing
+        found = {rel for rel in tracked
+                 if is_test_module(rel.rsplit("/", 1)[-1]) and (root / rel).is_file()}
+        tracked_dirs = _tracked_dirs(tracked)
+        found |= {rel for rel in untracked
+                  if is_test_module(rel.rsplit("/", 1)[-1]) and (root / rel).is_file()
+                  and not _in_generated_tree(rel, root, tracked_dirs)}
+        return sorted(found)
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
         here = Path(dirpath)

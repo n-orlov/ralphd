@@ -1220,8 +1220,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # first-party directory outside tests/, by path, including ones named like generated trees,
     # and virtualenvs, other checkouts and root-level outputs skipped by identity), measured
     # `-m fast --collect-only` -> 10240/623, `-m smoke` -> 8335/492.
-    "fast": {"tests": 10240, "modules": 623},
-    "smoke": {"tests": 8335, "modules": 492},
+    # Cure 01-03 retry: +13 layout-guard nodes (git decides what is first-party: a tracked
+    # environment fixture never exempts a tracked test module), measured `-m fast --collect-only`
+    # -> 10253/623, `-m smoke` -> 8348/492.
+    "fast": {"tests": 10253, "modules": 623},
+    "smoke": {"tests": 8348, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1322,7 +1325,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 018 retry: +2 product-unchanged nodes, -1 test_engine_uid_boundary.py node (its
     # privsep.py change reverted), measured `-m component --collect-only` -> 8691/539.
     # Cure 01-03: +37 layout-guard nodes, measured `-m component --collect-only` -> 8728/539.
-    "component": {"tests": 8728, "modules": 539},
+    # Cure 01-03 retry: +13 layout-guard nodes, measured `-m component --collect-only` -> 8741/539.
+    "component": {"tests": 8741, "modules": 539},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

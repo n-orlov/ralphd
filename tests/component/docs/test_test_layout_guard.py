@@ -12,6 +12,8 @@ collection hook from tests/conftest.py.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -32,6 +34,27 @@ def _plant(root: Path, files: dict[str, str]) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
     return root
+
+
+def _git(root: Path, *args: str) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "-c", "commit.gpgsign=false", *args],
+                   check=True, capture_output=True, env=env, timeout=60)
+
+
+def _commit(root: Path, files: dict[str, str]) -> Path:
+    """Plant `files` in a git repository at `root` and commit them (tracked)."""
+    if not (root / ".git").exists():
+        root.mkdir(parents=True, exist_ok=True)
+        _git(root, "init", "-q")
+    _plant(root, files)
+    _git(root, "add", "-f", "--", *files)
+    _git(root, "commit", "-q", "--no-verify", "-m", "plant")
+    return root
+
+
+VENV_CFG = "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.3\n"
 
 
 # --- the real tree ---------------------------------------------------------
@@ -142,7 +165,8 @@ def test_generated_and_third_party_trees_are_not_scanned(tmp_path, rel):
     ("scratch/clone/.git/HEAD", "scratch/clone/test_other_repo.py"),
 ])
 def test_a_virtualenv_or_another_checkout_is_skipped_by_identity_not_name(tmp_path, marker_file, rel):
-    _plant(tmp_path, {marker_file: "", rel: "def test_x(): pass\n",
+    content = VENV_CFG if marker_file.endswith("pyvenv.cfg") else ""
+    _plant(tmp_path, {marker_file: content, rel: "def test_x(): pass\n",
                       "tests/unit/test_fine.py": "def test_z(): pass\n"})
     assert layout_problems(tmp_path) == []
     assert tier_layers.list_test_modules(tmp_path) == ["tests/unit/test_fine.py"]
@@ -160,6 +184,82 @@ def test_the_same_directory_is_skipped_only_once_it_is_a_virtualenv(tmp_path, ve
     assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [rel]
     _plant(tmp_path, {venv_dir + "/pyvenv.cfg": "home = /usr/bin\n"})
     assert layout_problems(tmp_path) == []
+
+
+# --- git is the authority on what is first-party ---------------------------
+
+@pytest.mark.parametrize("fixture, content", [
+    # the finding's own case: a tracked conda-meta fixture beside a tracked test module
+    ("tools/environment-audit/conda-meta/example-export.json", "{}\n"),
+    # the same rule, with fixtures the finding did not list
+    ("tools/environment-audit/conda-meta/history", "==> 2024-01-01 <==\n"),
+    ("tools/environment-audit/pyvenv.cfg", VENV_CFG),
+    ("tools/conda-meta/history", "==> 2024-01-01 <==\n"),  # the fixture makes an ANCESTOR look like an env
+])
+def test_a_tracked_environment_fixture_never_exempts_a_tracked_test_module(tmp_path, fixture, content):
+    rel = "tools/environment-audit/test_export.py"
+    _commit(tmp_path, {rel: "def test_normalizes_exported_packages(): pass\n",
+                       "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [rel]
+    _commit(tmp_path, {fixture: content})
+    problems = layout_problems(tmp_path)
+    assert [p.split(":")[0] for p in problems] == [rel]
+    assert "outside tests/unit/, tests/component/<area>/ and tests/e2e/" in problems[0]
+
+
+@pytest.mark.parametrize("rel", [
+    "build/lib/test_committed.py",          # a root output name, but committed
+    "src/web/node_modules/pkg/test_committed.py",
+    "pkg.egg-info/test_committed.py",
+    "tools/env/lib/python3.12/site-packages/pkg/test_committed.py",
+])
+def test_a_tracked_test_module_is_scanned_whatever_tree_it_sits_in(tmp_path, rel):
+    _commit(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [rel]
+
+
+def test_an_untracked_module_beside_a_tracked_environment_fixture_is_named(tmp_path):
+    """A directory git tracks any file under is first-party: its marker files are fixtures,
+    so an untracked (not yet committed) planted module there is still named."""
+    _commit(tmp_path, {"tools/audit/conda-meta/history": "x\n", "tools/audit/pyvenv.cfg": VENV_CFG,
+                       "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    _plant(tmp_path, {"tools/audit/test_planted.py": "def test_x(): pass\n",
+                      "tools/audit/lib/test_deeper.py": "def test_x(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [
+        "tools/audit/lib/test_deeper.py", "tools/audit/test_planted.py"]
+
+
+def test_in_git_ignored_and_untracked_generated_trees_are_skipped(tmp_path):
+    _commit(tmp_path, {".gitignore": "/scratch/\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    _plant(tmp_path, {
+        "scratch/test_ignored.py": "def test_x(): pass\n",                 # ignored by .gitignore
+        "envs/py312/pyvenv.cfg": VENV_CFG,                                 # an untracked virtualenv
+        "envs/py312/lib/pkg/test_vendor.py": "def test_x(): pass\n",
+        "envs/conda/conda-meta/history": "x\n",                            # an untracked conda env
+        "envs/conda/lib/pkg/test_vendor.py": "def test_x(): pass\n",
+        "src/web/node_modules/pkg/test_vendor.py": "def test_x(): pass\n",
+        "src/ralphd/test_untracked_stray.py": "def test_x(): pass\n",      # first-party, uncommitted
+    })
+    _commit(tmp_path / "wt", {"test_other_repo.py": "def test_x(): pass\n"})  # a nested checkout
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == ["src/ralphd/test_untracked_stray.py"]
+
+
+def test_an_inherited_git_dir_does_not_redirect_the_scan(tmp_path, monkeypatch):
+    """Inside a git hook GIT_DIR/GIT_INDEX_FILE point at the outer repository: the scan of a
+    planted checkout still lists that checkout's own files."""
+    _commit(tmp_path, {"tools/test_stray.py": "def test_x(): pass\n"})
+    monkeypatch.setenv("GIT_DIR", str(REPO / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(REPO / ".git" / "index"))
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == ["tools/test_stray.py"]
+
+
+@pytest.mark.parametrize("fixture, content", [
+    ("tools/audit/conda-meta/example-export.json", "{}\n"),   # conda-meta/ without a history
+    ("tools/audit/pyvenv.cfg", "version = 3.12\n"),          # a pyvenv.cfg without a home key
+])
+def test_outside_git_an_environment_needs_what_its_tool_always_writes(tmp_path, fixture, content):
+    _plant(tmp_path, {fixture: content, "tools/audit/test_export.py": "def test_x(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == ["tools/audit/test_export.py"]
 
 
 def test_a_root_level_output_name_is_skipped_only_at_the_root(tmp_path):
