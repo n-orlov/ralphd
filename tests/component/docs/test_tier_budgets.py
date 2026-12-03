@@ -1263,7 +1263,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-11: +19 nodes in tests/component/engine/test_event_wait.py and the Jenkinsfile gate guard
     # (the configured wait scale under the real hermetic fixture, the per-agent-class scale),
     # `-m fast --collect-only` -> 10708/623, `-m smoke` -> 8714/492.
-    "fast": {"tests": 10708, "modules": 624},
+    # Cure 01-12: +3 nodes in tests/component/engine/test_engine_port_zero.py (engines and hubs
+    # started at the same moment on port zero), `-m fast --collect-only` -> 10711/623.
+    "fast": {"tests": 10711, "modules": 624},
     "smoke": {"tests": 8714, "modules": 492},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1398,7 +1400,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-10 retry: +67 ambient-guard nodes, `-m component --collect-only` -> 9111/540.
     # Cure 01-10 second retry: +12 ambient-guard nodes, `-m component --collect-only` -> 9123/540.
     # Cure 01-11: +19 nodes (test_event_wait.py, test_jenkinsfile_gate_guard.py), `-m component --collect-only` -> 9142/540.
-    "component": {"tests": 9142, "modules": 540},
+    # Cure 01-12: +3 nodes in test_engine_port_zero.py, `-m component --collect-only` -> 9145/540.
+    "component": {"tests": 9145, "modules": 540},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
