@@ -874,64 +874,19 @@ Two different things are checked under this name, by `tests/component/docs/test_
 | dev-layout, `PYTHONUSERBASE` unset (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE=unset scripts/host_like_dev_layout.sh` | 2047.32 s | 3600 s | < 900 s (15 min) | MISSED -- 2047.32 s measured against the 900 s target |
 | dev-layout, `PYTHONUSERBASE` exported (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `scripts/host_like_dev_layout.sh` (default mode, no `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE` override) | 2146.54 s | 3600 s | < 900 s (15 min) | MISSED -- 2146.54 s measured against the 900 s target |
 
-**The nightly container matrix the next paragraphs describe is removed (the install variants and
-`tests/component/docs/test_host_like_dev_layout_mechanics.py` replace it, above); they stay as the
-history of the script's own default.** **The two dev-layout rows above are retired measurements (task 076, steer
-008).** `scripts/host_like_dev_layout.sh` no longer runs the whole suite
-unfiltered by default: its own `pytest` invocation now adds `-m fast` unless
-a caller names a different tier through `HOST_LIKE_DEV_LAYOUT_TIER` (see the
-script's own header), including the literal value `unfiltered`, which
-reproduces exactly the recipe the two rows above measured. A value that is
-not even shaped like a marker expression (blank, unbalanced parentheses, a
-character no marker expression uses) is refused by the script with exit 2
-before its install step; whether a shape-valid expression *means* anything is
-pytest's own judgement and surfaces as pytest's usage error. Both rows are
-kept verbatim -- same recipe text, same wall clock, same budget columns --
-because they are still the only measurement this repo has of that unfiltered
-invocation; they are labelled as retired rather than deleted or rewritten to
-a recipe they were never run against. The lane itself (task 077's container
-matrix) now runs each cell under the `fast` selection: the docker and
-browser tiers that selection drops are already covered at the gate-blocking
-level by the Jenkinsfile's Docker and Browser lanes and do not vary with the interpreter
-a dev-layout cell varies, so the six cells lose no coverage that varies with
-the axis under test. No fresh dev-layout wall-clock measurement exists yet
-for the `-m fast` selection; task 077's own container matrix cells are the
-mechanism that will produce one, as a CI build verdict, never as a locally
-recorded lane sweep (standing rule 1). The pipeline's own per-cell budget
-(the Jenkinsfile's 120-minute cell timeout -- raised from 60 by task 035 (steer
-026 §4) because 60 was already marginal (58 min observed at `bd284e79` with
-no interference) and task 035's own cure adds real per-attempt wall time to
-any cell whose startup watchdog has to re-arm under contention; `docs/ci.md`'s
-matching table entry carries the same figure) is sized to that `-m fast`
-selection's ~80 s parallel wall clock plus a cell's own image pull and, for
-the `ubuntu:24.04` cell only, its `apt-get install python3 python3-pip`
-step -- not to the 3600 s ceiling the two retired rows above were measured
-against, which was sized to the unfiltered whole suite this lane no longer
-runs.
-
-**Task cure-01-01-2 (task 018 criterion 3) adds one more pass on top of that
-`-m fast` default, for the exact no-override, no-extra-argument shape
-the nightly cell calls the script with.** `-m fast` alone left the
-`nightly`-marked nodes and `tests/component/docs/test_host_like_dev_layout_mechanics.py`'s own
-nodes -- neither `fast` nor `smoke` nor `docker` nor `browser` -- uncovered
-by any CI lane: not this cell (it never selected them), not
-the Jenkinsfile's tier lanes (its Docker and Browser lanes do not select
-them either). The script now runs a second pytest invocation afterwards, in
-the same already-built `$HOME`/user base (no re-install), selecting `-m
-"not fast and not smoke and not docker and not browser"` -- exactly that
-leftover set, since `tests/conftest.py`'s derivation stamps every collected
-node with exactly one of `fast`/`docker`/`browser`/that leftover. Passing an
-explicit `HOST_LIKE_DEV_LAYOUT_TIER` (even the literal value `fast`) or any
-pytest argument of the caller's own (a node id, a path, `--collect-only`)
-disables the addition, so a targeted or `--collect-only` invocation still
-runs exactly what it asked for. The script's own exit code is nonzero if
-either pass is, so a regression in the previously-uncovered set now fails
-the nightly cell instead of passing silently. This adds real wall time to
-the cell (the leftover set includes real editable-install-driven tests in
-its own module) but no new bound: the cell's existing 120-minute
-timeout is unchanged, and neither this table nor `docs/ci.md` is edited for
-it, per the standing prohibition on raising a
-bound to make a requirement pass.
+**The two dev-layout rows above are retired measurements, kept verbatim as history.** They timed
+`scripts/host_like_dev_layout.sh` running the whole suite unfiltered, from the nightly container
+matrix of dev-layout cells that once ran it. That matrix, its Jenkinsfile stage and its test module
+are removed ([above](#scenarios-concurrency-and-the-gate-nodes)), and no CI lane runs the script today: it is a
+developer's own host-layout run. Its default selection is now `-m fast` followed by a second pass
+over the nodes that are neither `fast` nor `docker` nor `browser`. `HOST_LIKE_DEV_LAYOUT_TIER`
+names another selection, and its literal value `unfiltered` reproduces the recipe the two rows
+measured. What the script does is checked at L1 by
+`tests/component/docs/test_host_like_dev_layout_mechanics.py` and
+`tests/component/docs/test_host_like_dev_layout_supplemental_run.py`, not by a wall-clock row. The
+rows keep their recipe text, wall clock and budget columns because they are the only measurement of
+that unfiltered invocation; they are labelled retired rather than rewritten to a recipe they were
+never run against.
 
 ## When a tier goes over budget
 
