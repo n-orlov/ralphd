@@ -285,6 +285,7 @@
     "tests/component/docs/test_no_rerun_allure_results.py": 4.62,
     "tests/component/docs/test_no_rerun_policy.py": 21.99,
     "tests/component/docs/test_product_unchanged.py": 0.46,
+    "tests/component/docs/test_report_step_containers.py": 2.2,
     "tests/component/docs/test_risky_paths.py": 5.99,
     "tests/component/docs/test_rm_force_finishing_docs.py": 2.89,
     "tests/component/docs/test_shard_plan.py": 49.44,
@@ -1083,7 +1084,7 @@
     },
     {
      "id": "component-11",
-     "recorded_seconds": 231.5,
+     "recorded_seconds": 233.7,
      "modules": [
       "tests/component/cli/test_cli_auto_resume_operator_terminated.py",
       "tests/component/cli/test_cli_docker_access_replay.py",
@@ -1093,6 +1094,7 @@
       "tests/component/cli/test_cli_watch_resumed_run.py",
       "tests/component/cli/test_tasks_stale_cli.py",
       "tests/component/docs/test_lane_flag_guard.py",
+      "tests/component/docs/test_report_step_containers.py",
       "tests/component/docs/test_tests_conftest_resolution.py",
       "tests/component/engine/test_absolute_timestamps.py",
       "tests/component/engine/test_approach_progress_context.py",

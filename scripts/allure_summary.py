@@ -112,11 +112,19 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("results", nargs="+", type=Path, help="Allure results directories")
     ap.add_argument("--output", type=Path, help="append the markdown here (default: stdout)")
+    ap.add_argument("--counts", action="store_true",
+                    help="print pass=, fail=, skip= and flaky= totals (the CI summary's counts.txt) instead of the markdown")
     args = ap.parse_args(argv)
     missing = [str(d) for d in args.results if not d.is_dir()]
     if missing:
         print(f"allure_summary.py: not a directory: {', '.join(missing)}", file=sys.stderr)
         return 2
+    if args.counts:
+        totals, _ = summarise(args.results)
+        keys = {"pass": PASSED, "fail": FAILED, "skip": SKIPPED, "flaky": "flaky"}
+        text = "".join(f"{name}={sum(c[key] for c in totals.values())}\n" for name, key in keys.items())
+        sys.stdout.write(text)
+        return 0
     text = render(*summarise(args.results))
     if args.output:
         with args.output.open("a") as fh:

@@ -31,3 +31,4 @@ allure-results*/
 /ci-summary/
 /junit/
 /previous/
+/.allure-tool-cache/

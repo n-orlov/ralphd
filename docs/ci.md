@@ -440,6 +440,24 @@ the target unless it is one module longer than the target.
 Everything is on the Jenkins build page, built in `post { always }` so a red
 build has them too (`ci/jenkins-report.sh`):
 
+**The report step runs in containers and needs only docker on the agent.** Nothing in
+`ci/jenkins-report.sh` calls the agent's own python3 or java, so a broken or missing interpreter on the
+agent that happens to take the controller step cannot fail it or turn the build UNSTABLE. Each tool
+runs through `ci/jenkins-step.sh <sub-step> <image> [docker options] -- <command>`: a throwaway
+container as the agent's own uid and gid (`--user`), the workspace mounted at its own path, the
+wheelhouse mounted read-only when `WHEELHOUSE` is set, `HOME=/tmp`. The merge, the summary and
+the counts (`scripts/allure_summary.py --counts`) run in `$PY_IMAGE`, the pinned python image. Allure's
+Java runs in a digest-pinned multi-arch JRE image (amd64 and arm64; override with `ALLURE_IMAGE`),
+so no JRE is chosen by architecture. The Allure CLI archive is downloaded into `ALLURE_TOOL_CACHE`
+(a host directory; default `.allure-tool-cache` in the workspace) and checked against the checksum
+`scripts/allure_report.sh` pins. A sub-step that fails prints one console line naming it and its
+exit code (`ci/jenkins-step.sh: sub-step merge-junit failed with exit code 7`; 125 to 127 are
+docker's own), the other sub-steps still run so the page carries what could be built, and the
+script then exits 1. `tests/component/docs/test_report_step_containers.py` runs the script over
+fixture results with a trap for `python3`, `python` and `java` on PATH and a docker stub, and
+asserts the trap is never hit, every container names the pinned image with `--user`, and a failing
+sub-step is named.
+
 - **Test Result**: the shards' and lanes' JUnit files, merged into one by `ci/merge_junit.py`.
   A node that one file records as skipped and another as passed is listed once, as passed (a node
   that needs a client only one lane's image carries, like the codex CLI behind the Responses

@@ -18,12 +18,31 @@
 #   ci-summary/counts.txt  pass=, fail=, skip=, flaky= lines the Jenkinsfile
 #                          reads for the build page and the README badges
 #
-# Runs on the agent (Allure needs the agent's JRE). Never fails because a
-# lane left nothing: whatever exists is reported.
+# Needs nothing of the agent but docker (and the POSIX tools that shuffle files): every tool runs
+# through ci/jenkins-step.sh, in a throwaway container as the agent's uid. The merge, the summary
+# and the counts run in "$PY_IMAGE" (the Jenkinsfile's pinned python, which carries no
+# dependency these scripts do not already have). Allure's Java runs in $ALLURE_IMAGE, a
+# digest-pinned multi-arch JRE image (amd64 and arm64), so the agent needs no java and no JRE
+# is picked by architecture here. The Allure CLI archive is fetched into
+# $ALLURE_TOOL_CACHE (a host directory, default .allure-tool-cache in the workspace) and checked
+# against scripts/allure_report.sh's pinned checksum.
+#
+# Never fails because a lane left nothing: whatever exists is reported. A sub-step that fails
+# is named, with its exit code, on one console line by ci/jenkins-step.sh; the others still
+# run so the page carries what could be built, and the script then exits 1.
 set -euo pipefail
 
 history_dir=${1:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
+: "${PY_IMAGE:?ci/jenkins-report.sh: PY_IMAGE (the pinned python image the merge, summary and counts run in) is not set}"
+ALLURE_IMAGE=${ALLURE_IMAGE:-eclipse-temurin:21.0.8_9-jre-jammy@sha256:db1689535962d757a5adabf57387584ed543d38c0b9d1fe870123ea362ad73b0}
+allure_cache=${ALLURE_TOOL_CACHE:-$PWD/.allure-tool-cache}
+failed=()
+# step <sub-step> <image> [docker options] -- <command...>: one containerised tool. A failure is
+# recorded (the wrapper has already named it) and the report goes on.
+step() {
+  "$here/ci/jenkins-step.sh" "$@" || failed+=("$1")
+}
 
 rm -rf allure-results allure-report allure-history junit ci-summary
 mkdir -p allure-results junit ci-summary
@@ -35,13 +54,15 @@ for d in "${sources[@]}"; do
 done
 junit_files=(.lanes/*/src/junit-*.xml)
 if [ "${#junit_files[@]}" -gt 0 ]; then
-  python3 "$here/ci/merge_junit.py" junit/junit-merged.xml "${junit_files[@]}"
+  step merge-junit "$PY_IMAGE" -- python "$here/ci/merge_junit.py" junit/junit-merged.xml "${junit_files[@]}"
 fi
 
 have_results=0
 if [ -n "$(ls -A allure-results)" ]; then
   have_results=1
-  "$here/scripts/allure_report.sh" allure-results allure-report "$history_dir"
+  mkdir -p "$allure_cache"
+  step allure "$ALLURE_IMAGE" -v "$allure_cache:$allure_cache" -e "ALLURE_TOOL_CACHE=$allure_cache" -- \
+    bash "$here/scripts/allure_report.sh" allure-results allure-report "$history_dir"
   if [ -d allure-report/history ]; then
     cp -r allure-report/history allure-history
   fi
@@ -49,7 +70,7 @@ fi
 
 summary=ci-summary/summary.md
 if [ "$have_results" -eq 1 ]; then
-  python3 "$here/scripts/allure_summary.py" allure-results > "$summary"
+  step summary "$PY_IMAGE" -- python "$here/scripts/allure_summary.py" allure-results > "$summary"
 else
   echo "(no test results: the build stopped before any tier wrote them)" > "$summary"
 fi
@@ -59,18 +80,7 @@ html_escape() {
 }
 
 if [ "$have_results" -eq 1 ]; then
-  PYTHONPATH="$here/scripts" python3 - allure-results > ci-summary/counts.txt <<'PY'
-import sys
-from pathlib import Path
-
-import allure_summary
-
-totals, _ = allure_summary.summarise([Path(sys.argv[1])])
-keys = {"pass": allure_summary.PASSED, "fail": allure_summary.FAILED,
-        "skip": allure_summary.SKIPPED, "flaky": "flaky"}
-for name, key in keys.items():
-    print(f"{name}={sum(c[key] for c in totals.values())}")
-PY
+  step counts "$PY_IMAGE" -- python "$here/scripts/allure_summary.py" --counts allure-results > ci-summary/counts.txt
 else
   : > ci-summary/counts.txt
 fi
@@ -197,3 +207,7 @@ EOF
 } > ci-summary/index.html
 
 cat ci-summary/counts.txt
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "ci/jenkins-report.sh: the report is incomplete, failed sub-steps: ${failed[*]}" >&2
+  exit 1
+fi
