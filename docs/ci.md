@@ -367,6 +367,14 @@ registry's, pushes, and an agent without the tag pulls it (`RALPHD_L2_REGISTRY` 
 into the stages). The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
 and a stage reaches an image only by that tag.
 
+Before it builds, the step requires the pinned python image (`PY_IMAGE`, the unit, component and lint
+stages' image) to be a multi-architecture index that serves `linux/amd64` and `linux/arm64`
+(`ci/py_image_index.py`, which asks the registry with `docker manifest inspect`). A digest of one
+architecture's manifest would pull on that architecture only, so an agent of the other one would fail inside
+a shard, and a registry that cannot answer fails the step too: unproven means failed. The unit and component
+stages therefore run on an arm64 pool and an amd64 agent from the one reference, and an e2e-gate shard finds
+its images on its agent's daemon (or pulls them with `IMAGE_REGISTRY`) and never builds.
+
 The step runs once per build, on one node: Prepare calls it once, through `onImageAgent`, which
 runs it on Prepare's own agent when `DOCKER_AGENT_LABEL` is empty or equal to `AGENT_LABEL`, and
 otherwise on one node of `DOCKER_AGENT_LABEL` (checked out and cleaned first) and not on Prepare's

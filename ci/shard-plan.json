@@ -306,6 +306,7 @@
     "tests/component/docs/test_tier_shim_guard.py": 61.99,
     "tests/component/docs/test_unit_boundary.py": 2.73,
     "tests/component/docs/test_verify_task.py": 2.97,
+    "tests/component/docs/test_py_image_index.py": 1.0,
     "tests/component/docs/test_wheelhouse.py": 31.13,
     "tests/component/engine/test_aborted_stream_fault_class.py": 0.4,
     "tests/component/engine/test_absolute_timestamps.py": 1.6,
@@ -1191,12 +1192,13 @@
     },
     {
      "id": "component-14",
-     "recorded_seconds": 231.5,
+     "recorded_seconds": 232.5,
      "modules": [
       "tests/component/cli/test_cli_route_task_selection.py",
       "tests/component/cli/test_cost_render_surfaces.py",
       "tests/component/docs/test_llm_profile_examples.py",
       "tests/component/docs/test_merge_junit.py",
+      "tests/component/docs/test_py_image_index.py",
       "tests/component/docs/test_risky_paths.py",
       "tests/component/docs/test_tier_budgets.py",
       "tests/component/engine/test_claude_code_hat_tools.py",

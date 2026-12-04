@@ -17,6 +17,8 @@
 # the commit under test (a clone under the scratch directory), never on the agent's own workspace,
 # which the lane uid cannot write. POSIX sh (no bash): the agent offers docker, git and a POSIX sh,
 # nothing else (docs/ci.md "The agent contract").
+# Before the build it requires $PY_IMAGE to be a multi-architecture index (ci/py_image_index.py): the
+# unit and component stages run in it on agents of either architecture.
 # The CLI is the agent's own when it runs in $PY_IMAGE. An agent whose CLI does not (one linked
 # against another C library, such as a musl-based arm64 host) gets the statically linked CLI and
 # its plugins copied out of $DOCKER_CLI_IMAGE, a pinned multi-arch image, for its architecture.
@@ -49,7 +51,7 @@ git -C "$work/src" checkout --quiet --detach "$commit"
 # The docker options of the container, in one positional list: the socket and its group, the
 # registry, the wheelhouse (ci/jenkins-step.sh mounts it read-only), the docker CLI and its config.
 set -- -v "$sock:/var/run/docker.sock" --group-add "$(ls -lnL "$sock" | awk '{print $4}')" \
-  -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}"
+  -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" -e PY_IMAGE="$image"
 if ci/jenkins-step.sh docker-cli-probe "$image" -v "$docker_cli:/usr/local/bin/docker:ro" \
      -- /usr/local/bin/docker --version >/dev/null 2>&1; then
   set -- "$@" -v "$docker_cli:/usr/local/bin/docker:ro"
@@ -79,6 +81,7 @@ set -- "$@" -- sh -c '
   work=$1
   shift
   python ci/wheelhouse.py install --wheelhouse "$WHEELHOUSE" --venv "$work/venv" >&2
+  python ci/py_image_index.py "$PY_IMAGE" >&2
   "$work/venv/bin/python" -m ralphd.testing.l2 images --repo "$work/src" --work-dir "$work/ctx" "$@"
 ' images "$work"
 for role in $roles; do
