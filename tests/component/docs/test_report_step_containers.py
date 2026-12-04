@@ -8,7 +8,8 @@ docs/ci.md says an agent provides: a POSIX sh (/bin/sh, dash on the lane image) 
 the report names, plus a `docker` stub. PATH also holds a `python3`, `python`, `java` and `bash`
 trap that records any call and exits non-zero, and an `id` that answers 2100:2200, an agent account
 that is not the lane's. The docker stub records its arguments and runs the inner command locally
-with a container PATH of its own (where `python` is this interpreter), so the trap never answers a
+with a container PATH of its own (where `python` is this interpreter, and the JRE image carries a
+java and an aarch64 uname of its own), so the trap never answers a
 containerised step. A copy of the script with one step planted back onto the host's python3 hits
 the trap, and a copy with a failing step names it on the console. The other two scripts the
 Jenkinsfile's post block runs on the agent (ci/jenkins-reap.sh, ci/jenkins-coverage.sh) run under
@@ -64,8 +65,12 @@ if os.environ.get("FAKE_DOCKER_FAIL") == image:
     sys.exit(int(os.environ.get("FAKE_DOCKER_FAIL_CODE", "125")))
 if os.environ.get("FAKE_DOCKER_NOEXEC"):
     sys.exit(0)
-# the container's own PATH: its python (this interpreter), its sh and bash, never the agent's
+# the container's own PATH: its python (this interpreter), its sh and bash, never the agent's.
+# A JRE image also carries its own java, and its uname answers aarch64 on any host, so the report
+# is shown to need neither the agent's java nor an x64 JRE download on an arm64 agent.
 env["PATH"] = os.environ["FAKE_CONTAINER_PATH"]
+if "jre" in image.split("@")[0]:
+    env["PATH"] = os.environ["FAKE_JRE_PATH"] + os.pathsep + env["PATH"]
 sys.exit(subprocess.run(command, env=env, cwd=cwd).returncode)
 """
 
@@ -96,12 +101,18 @@ def agent(tmp_path):
     container.mkdir()
     for name in ("python", "python3"):
         (container / name).symlink_to(sys.executable)
+    jre = tmp_path / "jre-bin"
+    jre.mkdir()
+    _executable(jre / "java", '#!/bin/sh\necho "openjdk 21 (the JRE image\'s own java)"\n')
+    _executable(jre / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo aarch64 ;; '
+                               '*) echo Linux ;; esac\n')
     return bindir, traps
 
 
 def _agent_env(tmp_path, bindir: Path, **extra) -> dict:
     return {"PATH": str(bindir), "HOME": str(tmp_path / "home"),
             "FAKE_CONTAINER_PATH": f"{tmp_path / 'container-bin'}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "FAKE_JRE_PATH": str(tmp_path / "jre-bin"),
             **extra}
 
 
@@ -174,6 +185,9 @@ def test_the_report_never_calls_an_interpreter_of_the_agent(tmp_path, agent):
     proc, workspace, calls, trapped = _run_report(tmp_path, agent)
     assert proc.returncode == 0, proc.stderr
     assert trapped == [], f"the report called a host interpreter: {trapped}"
+    # Allure's Java is the JRE image's own, on an arm64 container too: no JRE is fetched
+    assert "fetching Temurin JRE" not in proc.stderr, proc.stderr
+    assert "no pinned JRE" not in proc.stderr, proc.stderr
     assert (workspace / "junit" / "junit-merged.xml").is_file()
     assert (workspace / "ci-summary" / "counts.txt").read_text().split() == [
         "pass=2", "fail=1", "skip=0", "flaky=0"]
