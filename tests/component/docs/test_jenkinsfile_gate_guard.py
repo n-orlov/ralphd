@@ -36,6 +36,9 @@ WHEELHOUSE_PY = REPO / "ci" / "wheelhouse.py"
 WHEELHOUSE_SH = REPO / "ci" / "jenkins-wheelhouse.sh"
 
 MAX_STAGE_MINUTES = 30
+# An extended shard (ci/extended-plan.json) holds whole e2e or browser modules, so its own bound is
+# larger; the tier arm's inner bounds (600 + 2400 s) and the lane reserve still have to fit inside it.
+MAX_EXTENDED_MINUTES = 60
 RETRY = "retry(count: 2, conditions: [agent(), nonresumable()])"
 
 
@@ -81,13 +84,17 @@ def check_shards_are_generated_from_the_plan(jenkinsfile: Path) -> list[str]:
     `stage(` calls with a literal name are the declarative ones."""
     code = _code(jenkinsfile.read_text())
     problems = []
-    if "ci/jenkins-plan.sh" not in _stage_body(code, "Prepare"):
+    if "script: 'ci/jenkins-plan.sh \"$PY_IMAGE\"')" not in _stage_body(code, "Prepare"):
         problems.append("the Prepare stage does not read the shard plan (ci/jenkins-plan.sh)")
     gate = _stage_body(code, "Gate")
     if "branches[planShards[i].id] = shardBranch(planShards[i])" not in gate:
         problems.append("the Gate stage does not make one branch per plan shard")
+    if "branches[extendedShards[i].id] = shardBranch(extendedShards[i])" not in gate:
+        problems.append("the Gate stage does not make one branch per extended plan shard")
+    if "ci/jenkins-plan.sh \"$PY_IMAGE\" extended" not in _stage_body(code, "Prepare"):
+        problems.append("the Prepare stage does not read the extended plan (ci/jenkins-plan.sh ... extended)")
     literal = set(re.findall(r"\bstage\(\s*['\"]([^'\"]+)['\"]", code))
-    extra = literal - {"Prepare", "Gate", "Arm64 image", "Risky paths"}
+    extra = literal - {"Prepare", "Checks", "Gate", "Arm64 image", "Risky paths"}
     if extra:
         problems.append(f"stages written by hand, not generated from the plan: {sorted(extra)}")
     for name in re.findall(r"branches\[\s*['\"]([^'\"]+)['\"]", code):
@@ -108,8 +115,15 @@ def check_stage_bounds(jenkinsfile: Path) -> list[str]:
     minutes = int(m.group(1)) if m else None
     if minutes is None or minutes > MAX_STAGE_MINUTES:
         problems.append(f"SHARD_MINUTES is {minutes}, want at most {MAX_STAGE_MINUTES}")
-    if "timeout(time: SHARD_MINUTES, unit: 'MINUTES')" not in _method(code, "shardBranch"):
-        problems.append("a shard stage carries no timeout of SHARD_MINUTES minutes")
+    if "timeout(time: shardMinutes(shard), unit: 'MINUTES')" not in _method(code, "shardBranch"):
+        problems.append("a shard stage carries no timeout of shardMinutes(shard) minutes")
+    if "return shard.ext ? shard.minutes : SHARD_MINUTES" not in _method(code, "shardMinutes"):
+        problems.append("shardMinutes is not the gate's SHARD_MINUTES or the extended shard's own bound")
+    ext = json.loads((REPO / "ci" / "extended-plan.json").read_text(encoding="utf-8"))
+    for name, sel in ext["selections"].items():
+        if not 0 < int(sel["resources"]["minutes"]) <= MAX_EXTENDED_MINUTES:
+            problems.append(f"extended selection {name} has a bound of {sel['resources']['minutes']} "
+                            f"minutes, over {MAX_EXTENDED_MINUTES}")
     if "timeout(time: lane.minutes, unit: 'MINUTES')" not in _method(code, "laneBranch"):
         problems.append("a lane stage carries no timeout of lane.minutes minutes")
     gate = re.search(r"def GATE_LANES = \[(.*?)\n\]", code, re.S)
@@ -325,7 +339,7 @@ def check_locks(jenkinsfile: Path) -> list[str]:
         problems.append("a lock in options { } serialises the whole pipeline")
     for m in re.finditer(r"\block\(", code):
         before = code[:m.start()].rstrip().splitlines()[-1].strip()
-        if before not in ("if (shard.docker) {", "if (lane.l2) {"):
+        if before not in ("if (needsL2Lock(shard)) {", "if (lane.l2) {"):
             problems.append(f"a lock outside the L2 stages (after {before!r})")
     if len(re.findall(r"\block\(", code)) != 2:
         problems.append("the L2 stages (docker shards and l2 lanes) do not both take the per-resource lock")
@@ -577,7 +591,7 @@ IMAGE_BUILD = re.compile(r"docker\s+(buildx\s+|image\s+|builder\s+)?build\b|dock
                          r"docker\s+compose\s+build|ralphctl\s+image\s+build|jenkins-image\.sh")
 NETWORK_INSTALL = re.compile(r"pip\d?\s+(install|download|wheel)|-m\s+pip\b|npm\s+(install|i|ci)\b|"
                              r"apt(-get)?\s+install|uv\s+(pip|sync)|poetry\s+install")
-TIER_ARMS = ("lint", "shard", "browser-gate", "e2e-full", "browser-full")
+TIER_ARMS = ("lint", "shard", "browser-gate", "extended")
 
 
 def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script: Path,
@@ -674,7 +688,7 @@ def check_wheelhouse_is_delivered_per_architecture(jenkinsfile: Path, wheelhouse
     labels = _method(code, "stageLabels")
     for want in ("agentLabel()", "dockerAgentLabel()", "imageAgentLabel()", "laneLabel(lanes[i])",
                  "labels << fallbackLabel()",
-                 "GATE_LANES", "FULL_LANES", "labels << params.ARM64_AGENT_LABEL.trim()"):
+                 "GATE_LANES", "extendedLabel()", "labels << params.ARM64_AGENT_LABEL.trim()"):
         if want not in labels:
             problems.append(f"stageLabels leaves out {want!r}")
     path = _method(code, "wheelhousePath")
@@ -777,15 +791,22 @@ def check_installs_come_from_the_offline_wheelhouse(jenkinsfile: Path, tier_scri
     return problems
 
 
-def selections(jenkinsfile: Path, tier_script: Path, plan: Mapping) -> dict[str, str]:
+EXTENDED_PLAN = REPO / "ci" / "extended-plan.json"
+
+
+def selections(jenkinsfile: Path, tier_script: Path, plan: Mapping,
+               extended_plan: Path = EXTENDED_PLAN) -> dict[str, str]:
     """name -> `-m` expression of everything the Jenkinsfile runs: the plan's selections (its
-    shard stages), the fixed gate lanes and the full matrix's lanes, the last two read from the
-    tier script's arm of the lane's id."""
+    shard stages), the extended plan's selections (ci/extended-plan.json, the complement of the gate)
+    and the fixed gate lanes, read from the tier script's arm of the lane's id."""
     code = _code(jenkinsfile.read_text())
     out = {f"plan:{name}": sel["marker"] for name, sel in plan["selections"].items()}
     if "branches[planShards[i].id] = shardBranch(planShards[i])" not in _stage_body(code, "Gate"):
         out = {}                                  # the plan's shards are not run at all
-    lists = re.findall(r"def (?:GATE_LANES|FULL_LANES) = \[(.*?)\n\]", code, re.S)
+    extended = json.loads(extended_plan.read_text(encoding="utf-8"))
+    if "shardBranch(extendedShards[i])" in _stage_body(code, "Gate"):
+        out.update({f"extended:{name}": sel["marker"] for name, sel in extended["selections"].items()})
+    lists = re.findall(r"def GATE_LANES = \[(.*?)\n\]", code, re.S)
     script = tier_script.read_text()
     for lane_id in re.findall(r"id: '([a-z0-9-]+)'", "\n".join(lists)):
         m = re.search(r"-m pytest\b[^\n]*? -m (?:\"([^\"$]+)\"|(\w+)\s)", _tier_arm(script, lane_id))
@@ -802,14 +823,16 @@ def uncovered_nodes(chosen: Mapping[str, str], membership: Mapping[str, list[str
 
 
 def check_union_is_every_collected_node(jenkinsfile: Path, tier_script: Path, plan: Mapping,
-                                        membership: Mapping[str, list[str]]) -> list[str]:
-    chosen = selections(jenkinsfile, tier_script, plan)
+                                        membership: Mapping[str, list[str]],
+                                        extended_plan: Path = EXTENDED_PLAN) -> list[str]:
+    chosen = selections(jenkinsfile, tier_script, plan, extended_plan)
     problems = [f"collected node {n} is selected by no lane" for n in uncovered_nodes(chosen, membership)]
     if not any(k.startswith("plan:") for k in chosen):
         problems.append("the plan's shards are not part of the gate")
-    for lane in ("browser-gate", "e2e-full", "browser-full"):
-        if f"lane:{lane}" not in chosen:
-            problems.append(f"lane {lane} selects nothing")
+    if not any(k.startswith("extended:") for k in chosen):
+        problems.append("the extended plan's shards are not part of the gate")
+    if "lane:browser-gate" not in chosen:
+        problems.append("lane browser-gate selects nothing")
     return problems
 
 
@@ -882,7 +905,8 @@ def test_the_gate_and_the_full_matrix_select_every_collected_node(plan, membersh
 
 
 def test_the_six_install_variants_run_in_the_full_matrix(membership):
-    """The two gate variants and the four others are `e2e` and not `browser`: E2E full runs them."""
+    """The two gate variants and the four others are `e2e` and not `browser`: the gate runs the first
+    two and the extended plan the other four."""
     nodes = [n for n in membership if "install_variants" in n.split("::")[0]]
     assert {n.split("::")[0] for n in nodes} == {
         "tests/e2e/test_l2_install_variants_docker.py",
@@ -893,8 +917,11 @@ def test_the_six_install_variants_run_in_the_full_matrix(membership):
 def test_the_full_matrix_runs_only_when_extended_or_nightly():
     code = _code(JENKINSFILE.read_text())
     gate = _stage_body(code, "Gate")
-    assert "if (env.CI_NIGHTLY == 'true') {" in gate
-    assert gate.index("if (env.CI_NIGHTLY == 'true') {") < gate.index("FULL_LANES[i].name")
+    # The extended shards are put into the gate's map in the same loop, selected by stageSelected.
+    assert "shardBranch(extendedShards[i])" in gate
+    # extendedShards is read from the plan only when CI_NIGHTLY is true (the full matrix).
+    start = code.index("planShards.size() + ' shards in the plan'")
+    assert 0 < code.index("if (nightly) {", start) - start < code.index("extendedShards << [") - start
     assert "params.EXTENDED ||" in code
 
 
@@ -902,8 +929,8 @@ def test_the_gate_pytest_selections_are_the_plans_markers_and_the_browser_gate(p
     chosen = selections(JENKINSFILE, TIER_SCRIPT, plan)
     assert chosen == {
         "plan:unit": "unit", "plan:component": "component", "plan:e2e-gate": "e2e and gate",
-        "lane:browser-gate": "e2e and browser and gate",
-        "lane:e2e-full": "e2e and not browser", "lane:browser-full": "browser"}
+        "extended:e2e-ext": "e2e and not gate and not browser", "extended:browser-ext": "browser and not gate",
+        "lane:browser-gate": "e2e and browser and gate"}
 
 
 # --- planted bad files ---------------------------------------------------------------------
@@ -933,7 +960,7 @@ def test_a_shard_stage_not_generated_from_the_plan_fails(tmp_path, name, old, ne
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("shard-without-its-bound", "timeout(time: SHARD_MINUTES, unit: 'MINUTES')", "timeout(time: 1000, unit: 'HOURS')"),
+    ("shard-without-its-bound", "timeout(time: shardMinutes(shard), unit: 'MINUTES')", "timeout(time: 1000, unit: 'HOURS')"),
     ("shard-over-thirty-minutes", "def SHARD_MINUTES = 30", "def SHARD_MINUTES = 31"),
     ("lint-over-thirty-minutes", "[name: 'Lint', id: 'lint', minutes: 15", "[name: 'Lint', id: 'lint', minutes: 45"),
     ("lane-without-its-bound", "timeout(time: lane.minutes, unit: 'MINUTES')", "echo 'no bound'"),
@@ -984,7 +1011,7 @@ def test_an_event_wait_scale_not_set_per_agent_class_fails(tmp_path, name, old, 
 @pytest.mark.parametrize("name,old,new", [
     ("global-lock-in-options", "    timeout(time: 420, unit: 'MINUTES')",
      "    lock('ralphd-ci')\n    timeout(time: 420, unit: 'MINUTES')"),
-    ("lock-for-every-shard", "              if (shard.docker) {\n                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()\n                }\n              } else {\n                run()\n              }",
+    ("lock-for-every-shard", "              if (needsL2Lock(shard)) {\n                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()\n                }\n              } else {\n                run()\n              }",
      "              lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                run()\n              }"),
     ("lock-not-per-resource", "lock(resource: 'ralphd-l2-' + env.NODE_NAME)", "lock(resource: 'ralphd-ci')"),
 ])
@@ -997,7 +1024,7 @@ def test_the_shard_closure_holds_only_the_per_node_l2_lock():
     assert check_shard_closure_locks(JENKINSFILE) == []
 
 
-_RUN_AND_LOCK = ("              if (shard.docker) {\n                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n"
+_RUN_AND_LOCK = ("              if (needsL2Lock(shard)) {\n                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n"
                  "                  run()\n                }\n              } else {\n                run()\n              }")
 
 
@@ -1008,8 +1035,8 @@ _RUN_AND_LOCK = ("              if (shard.docker) {\n                lock(resour
      "              lock('ralphd-gate') {\n" + _RUN_AND_LOCK + "\n              }"),
     ("l2-lock-renamed-build-wide", "lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()",
      "lock(resource: 'ralphd-l2-' + env.BUILD_TAG) {\n                  run()"),
-    ("second-lock-with-a-constant-resource", "                try {\n                  timeout(time: SHARD_MINUTES",
-     "                lock(resource: 'ralphd-checkout') { sh 'true' }\n                try {\n                  timeout(time: SHARD_MINUTES"),
+    ("second-lock-with-a-constant-resource", "                try {\n                  timeout(time: shardMinutes(shard)",
+     "                lock(resource: 'ralphd-checkout') { sh 'true' }\n                try {\n                  timeout(time: shardMinutes(shard)"),
     ("lock-by-label", "lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()",
      "lock(label: 'l2', quantity: 1) {\n                  run()"),
     ("no-lock-at-all-for-the-docker-shards", "lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()\n                }",
@@ -1104,8 +1131,8 @@ def test_a_shard_sized_by_a_hard_coded_value_fails(tmp_path, name, source, old, 
      "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n                    sh 'git clean -ffdxq'\n"),
     ("stash-not-in-finally", "                } finally {\n                  stashLane(shard.id)\n                }",
      "                } finally {\n                  echo 'done'\n                }\n                stashLane(shard.id)"),
-    ("bound-after-checkout", "                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {\n                    checkout scm\n",
-     "                  checkout scm\n                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {\n"),
+    ("bound-after-checkout", "                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n                    checkout scm\n",
+     "                  checkout scm\n                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n"),
     ("stash-drops-coverage", ".coverage.*,", ""),
     ("pass-not-recorded", "                  shardResults[shard.id] = 'passed'\n", ""),
 ])
@@ -1196,8 +1223,8 @@ def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source
      '    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh\n',
      '    .venv/bin/python -m pip install "ruff>=0.4" -e .\n'),
     ("browser-lane-installs-from-an-index", TIER_SCRIPT,
-     '    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh\n    # Chrome',
-     '    pip install -e ".[dev]"\n    # Chrome'),
+     '    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
+     '    pip install -e ".[dev]"\n    export PATH'),
     ("venv-script-drops-the-wheelhouse", VENV_SCRIPT, '--wheelhouse "$WHEELHOUSE"', '--wheelhouse /nowhere'),
     ("wheelhouse-install-reaches-the-index", WHEELHOUSE_PY, 'offline = ["--no-index", "--find-links", str(wheelhouse), "--quiet"]',
      'offline = ["--find-links", str(wheelhouse), "--quiet"]'),
@@ -1333,11 +1360,15 @@ def test_nine_planted_nodes_outside_every_selection_fail_the_union(plan, members
 
 
 def test_a_selection_narrowed_so_a_real_layer_is_left_out_fails_the_union(tmp_path, plan, membership):
-    planted = _plant(tmp_path, TIER_SCRIPT, '-m "e2e and not browser"', '-m "e2e and gate"', name="narrowed")
-    problems = check_union_is_every_collected_node(JENKINSFILE, planted, plan, membership)
+    planted = _plant(tmp_path, EXTENDED_PLAN, '"marker": "e2e and not gate and not browser"',
+                     '"marker": "e2e and gate"', name="narrowed")
+    problems = check_union_is_every_collected_node(JENKINSFILE, TIER_SCRIPT, plan, membership,
+                                                   extended_plan=planted)
     assert problems and all("selected by no lane" in p for p in problems)
-    planted = _plant(tmp_path, TIER_SCRIPT, '-m browser ', '-m "browser and gate" ', name="browser")
-    assert check_union_is_every_collected_node(JENKINSFILE, planted, plan, membership)
+    planted = _plant(tmp_path, EXTENDED_PLAN, '"marker": "browser and not gate"',
+                     '"marker": "browser and gate"', name="browser")
+    assert check_union_is_every_collected_node(JENKINSFILE, TIER_SCRIPT, plan, membership,
+                                               extended_plan=planted)
 
 
 def test_a_gate_that_stops_running_the_plans_shards_fails_the_union(tmp_path, plan, membership):

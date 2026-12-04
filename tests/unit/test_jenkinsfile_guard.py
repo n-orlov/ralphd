@@ -5,7 +5,7 @@ Telegram notification and the README badge block.
 The Jenkinsfile is read as text: declarative stages are found by
 `stage('<name>') {` and cut at their matching brace, the helper methods by
 `def <name>(`, comment lines are dropped before matching. The gate's lanes are
-the `GATE_LANES` and `FULL_LANES` lists, and its shard stages are generated
+the `GATE_LANES` list, and its shard stages are generated
 from ci/shard-plan.json; the checks on those (labels, locks, retry, bounds,
 coverage names, the union of the selections) are in
 tests/component/docs/test_jenkinsfile_gate_guard.py. The per-tier commands live
@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import importlib.util
+import json
 import re
 import shlex
 from pathlib import Path
@@ -41,23 +42,17 @@ PY_IMAGE = (
     "3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6"
 )
 
-STAGES = ["Prepare", "Gate", "Arm64 image", "Risky paths"]
+STAGES = ["Prepare", "Checks", "Gate", "Arm64 image", "Risky paths"]
 
-# The fixed gate and full-matrix lanes, as the Jenkinsfile's GATE_LANES and FULL_LANES list them:
+# The fixed gate lanes, as the Jenkinsfile's GATE_LANES lists them:
 # name -> the map literal, verbatim.
 LANE_LINES = {
     "Lint": "[name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],",
     "Browser gate": "[name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', "
                     "opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],",
-    "E2E full": "[name: 'E2E full', id: 'e2e-full', minutes: 120, image: 'docker-tier', "
-                "opts: '--cpus=4 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock', "
-                "first: false, l2: true],",
-    "Browser full": "[name: 'Browser full', id: 'browser-full', minutes: 60, image: 'browser', "
-                    "opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],",
 }
 # lane name -> (tier arm, stage timeout minutes)
-LANES = {"Lint": ("lint", 15), "Browser gate": ("browser-gate", 30),
-         "E2E full": ("e2e-full", 120), "Browser full": ("browser-full", 60)}
+LANES = {"Lint": ("lint", 15), "Browser gate": ("browser-gate", 30)}
 
 # tier -> the commands its case arm must run, verbatim
 TIER_COMMANDS = {
@@ -88,25 +83,25 @@ TIER_COMMANDS = {
         "proof=tests/component/engine/test_mockmodel_shapes.py",
         'if [ "$proof_status" -ne 0 ]; then',
     ],
-    "e2e-full": [
-        'scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh',
-        'scripts/run_bounded.sh 6000 "e2e full" -- .venv/bin/python -m pytest -q -m "e2e and not browser" '
-        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-e2e-full --junitxml=junit-e2e-full.xml",
-        'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
-    ],
-    "browser-full": [
+    "extended": [
+        'spec=$(python3 ci/extended_plan.py --shard "$id")',
         'scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh',
         """printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json""",
         "playwright-cli --version",
         "google-chrome --version",
-        'scripts/run_bounded.sh 2400 "browser full" -- .venv/bin/python -m pytest -q -m browser '
-        "--max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-full --junitxml=junit-browser-full.xml",
+        'export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon',
+        'scripts/run_bounded.sh 2400 "extended shard $id" -- python -m pytest -q -m "$marker" '
+        '--max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" '
+        '--junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"',
+        'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
     ],
 }
 # The inner bounds each tier has always had (a shard's and the browser gate's are the new
 # lanes' own); a tier may never raise them.
 TIER_BOUNDS = {"lint": [300, 60, 60, 180], "shard": [300, 1200], "browser-gate": [300, 600, 600],
-               "e2e-full": [600, 6000], "browser-full": [600, 2400]}
+               "extended": [600, 2400]}
+# The stage timeout of an extended shard, in minutes (ci/extended_plan.py's resources.minutes).
+EXTENDED_MINUTES = 55
 # The stage timeout of a shard, in minutes (the Jenkinsfile's SHARD_MINUTES).
 SHARD_MINUTES = 30
 # What a lane keeps back from its stage timeout for the venv-free steps.
@@ -200,13 +195,16 @@ def check_stages(jenkinsfile: Path) -> list[str]:
     gate = _stage(jf, "Gate")
     if "parallel branches" not in gate:
         problems.append("the Gate stage does not run its shards and lanes in parallel")
-    for lane in ("GATE_LANES", "FULL_LANES"):
-        if f"{lane}.size()" not in gate:
-            problems.append(f"the Gate stage does not add the {lane}")
+    if "GATE_LANES.size()" not in gate:
+        problems.append("the Gate stage does not add the GATE_LANES")
+    if "for (int i = 0; i < extendedShards.size(); i++)" not in gate:
+        problems.append("the Gate stage does not add the extended shards")
+    if "Checks" not in _stages(jf) or "parallel {" not in jf.split("stage('Checks')")[1].split("stage('Gate')")[0]:
+        problems.append("the Gate and the Arm64 image stages do not run side by side under Checks")
     prepare = _stage(jf, "Prepare")
     for want in ("sh 'ci/jenkins-reap.sh'", "sh 'git clean -ffdxq'",
                  "ci/jenkins-wheelhouse.sh build", "prepareImages()",
-                 "ci/jenkins-plan.sh"):
+                 "ci/jenkins-plan.sh \"$PY_IMAGE\"'", "ci/jenkins-plan.sh \"$PY_IMAGE\" extended'"):
         if want not in prepare:
             problems.append(f"the Prepare stage lacks {want!r}")
     if "onImageAgent {" not in prepare or prepare.count("prepareImages()") != 1:
@@ -281,6 +279,8 @@ def check_bounds_fit_the_lanes(jenkinsfile: Path, tier_script: Path) -> list[str
         minutes[lane] = int(m.group(1)) if m else 0
     m = re.search(r"def SHARD_MINUTES = (\d+)", jf)
     minutes["shard"] = int(m.group(1)) if m else 0
+    plan = json.loads((REPO / "ci" / "extended-plan.json").read_text())
+    minutes["extended"] = min(int(r["resources"]["minutes"]) for r in plan["selections"].values())
     for lane, stage_min in minutes.items():
         total = sum(int(b) for b in re.findall(r"scripts/run_bounded\.sh (\d+)",
                                                _tier_arm(script, lane)))
@@ -332,6 +332,8 @@ def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
 ARM64_WHEN_CONDITIONS = {
     "environment name: 'CI_NIGHTLY', value: 'true'": "nightly",
     "expression { params.ARM64_AGENT_LABEL?.trim() }": "label",
+    # ONLY_STAGES empty (the build's default) selects every stage, so this one is always met.
+    "expression { stageSelected(['arm64-image', 'arm64-worker', 'arm64']) }": "select",
 }
 ARM64_STEP_HEADERS = (re.compile(r"timeout\(time: \d+, unit: 'MINUTES'\)"),
                       re.compile(r"catchError\(buildResult: 'FAILURE', stageResult: 'FAILURE'\)"),
@@ -356,7 +358,7 @@ def _arm64_when_runs(when: str, *, nightly: bool, label: str) -> bool:
     conditions = lines[1:-1]
     if sorted(conditions) != sorted(ARM64_WHEN_CONDITIONS):
         return False
-    value = {"nightly": nightly, "label": bool(label.strip())}
+    value = {"nightly": nightly, "label": bool(label.strip()), "select": True}
     return all(value[ARM64_WHEN_CONDITIONS[c]] for c in conditions)
 
 
@@ -950,11 +952,13 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
     ("no-reap", "        sh 'ci/jenkins-reap.sh'\n        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse",
      "        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse"),
     ("no-images", "onImageAgent {\n            prepareImages()", "onImageAgent {\n            echo 'no images'"),
-    ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"", "cat ci/shard-plan.json"),
+    ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"'", "cat ci/shard-plan.json'"),
     ("ghcr-pull", "onImageAgent {\n            prepareImages()", "onImageAgent {\n            sh 'docker pull ghcr.io/n-orlov/x'"),
     ("unpinned-python", PY_IMAGE, "python:3.12"),
     ("pipeline-agent", "pipeline {\n  agent none\n", "pipeline {\n  agent { label 'x' }\n"),
-    ("full-lanes-dropped", "FULL_LANES.size()", "0"),
+    ("extended-shards-dropped", "for (int i = 0; i < extendedShards.size(); i++) {\n                if (stageSelected",
+     "for (int i = 0; i < 0; i++) {\n                if (stageSelected"),
+    ("no-extended-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\" extended'", "ci/jenkins-plan.sh \"$PY_IMAGE\"'"),
 ])
 def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
     assert check_stages(_mutate(tmp_path, JENKINSFILE, name, old, new)), name
@@ -963,10 +967,8 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
 @pytest.mark.parametrize("name,old,new", [
     ("lint-timeout-raised", "minutes: 15, image: 'py'", "minutes: 45, image: 'py'"),
     ("lint-uncapped", "opts: '--cpus=4', first: true", "opts: '', first: true"),
-    ("browser-gate-no-shm", "--pids-limit=4096 --shm-size=1g', first: false, l2: false],\n]\n// Added",
-     "--pids-limit=4096', first: false, l2: false],\n]\n// Added"),
-    ("e2e-full-no-socket", " -v /var/run/docker.sock:/var/run/docker.sock', first: false, l2: true", "', first: false, l2: true"),
-    ("e2e-full-not-l2", "first: false, l2: true]", "first: false, l2: false]"),
+    ("browser-gate-no-shm", "--pids-limit=4096 --shm-size=1g', first: false, l2: false],",
+     "--pids-limit=4096', first: false, l2: false],"),
     ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
     ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
     ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        def nodeLabel = laneLabel",
@@ -984,8 +986,9 @@ def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):
     ("shard-bound-raised", 'run_bounded.sh 1200 "shard $id"', 'run_bounded.sh 2400 "shard $id"'),
     ("shard-shared-coverage-file", 'COVERAGE_FILE="$PWD/.coverage.$id"', 'COVERAGE_FILE="$PWD/.coverage"'),
     ("shard-no-coverage-plugin", ' --cov=ralphd --cov-config=ci/coveragerc --cov-report=', ""),
-    ("e2e-full-bound-raised", 'run_bounded.sh 6000 "e2e full"', 'run_bounded.sh 6600 "e2e full"'),
-    ("browser-full-unwrapped", 'scripts/run_bounded.sh 2400 "browser full" -- .venv', ".venv"),
+    ("extended-bound-raised", 'run_bounded.sh 2400 "extended shard $id"', 'run_bounded.sh 4800 "extended shard $id"'),
+    ("extended-shared-coverage-file", 'COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon\n    scripts/run_bounded.sh 2400', 'COVERAGE_FILE="$PWD/.coverage" COVERAGE_CORE=sysmon\n    scripts/run_bounded.sh 2400'),
+    ("extended-unwrapped", 'scripts/run_bounded.sh 2400 "extended shard $id" -- python', "python"),
     ("browser-gate-selection-widened", '-m "e2e and browser and gate"', '-m "e2e and browser"'),
     ("client-proof-optional", "RALPHD_REQUIRE_CODEX=1 scripts/run_bounded.sh 600", "scripts/run_bounded.sh 600"),
     ("client-proof-not-required-to-pass", '.venv/bin/python ci/junit_require.py junit-client-proof.xml "$proof" || status=1', "true"),
@@ -1002,11 +1005,11 @@ def test_the_tier_check_rejects_a_broken_tier(tmp_path, name, old, new):
 
 
 def test_the_bounds_check_rejects_bounds_that_outgrow_the_lane(tmp_path):
-    tier = _mutate(tmp_path, TIER_SCRIPT, "e2e-7000",
-                   'run_bounded.sh 6000 "e2e full"', 'run_bounded.sh 7000 "e2e full"')
+    tier = _mutate(tmp_path, TIER_SCRIPT, "extended-7000",
+                   'run_bounded.sh 2400 "extended shard $id"', 'run_bounded.sh 7000 "extended shard $id"')
     assert check_bounds_fit_the_lanes(JENKINSFILE, tier)
-    jf = _mutate(tmp_path, JENKINSFILE, "browser-full-50",
-                 "id: 'browser-full', minutes: 60", "id: 'browser-full', minutes: 50")
+    jf = _mutate(tmp_path, JENKINSFILE, "browser-gate-20",
+                 "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 20")
     assert check_bounds_fit_the_lanes(jf, TIER_SCRIPT)
     jf = _mutate(tmp_path, JENKINSFILE, "shard-20", "def SHARD_MINUTES = 30", "def SHARD_MINUTES = 20")
     assert check_bounds_fit_the_lanes(jf, TIER_SCRIPT)
@@ -1017,7 +1020,7 @@ def test_the_bounds_check_rejects_bounds_that_outgrow_the_lane(tmp_path):
     ("cron-moved", "'23 2 * * *'", "'0 2 * * *'"),
     ("extended-on", "booleanParam(name: 'EXTENDED', defaultValue: false",
      "booleanParam(name: 'EXTENDED', defaultValue: true"),
-    ("timer-ignored", "params.EXTENDED || !currentBuild", "params.EXTENDED && !currentBuild"),
+    ("timer-ignored", "params.EXTENDED ||", "params.EXTENDED &&"),
     ("cells-every-build", "      when { environment name: 'CI_NIGHTLY', value: 'true' }\n", ""),
     ("cell-dropped", "'python:3.11-slim', ", ""),
     ("one-mode", "['exported', 'unset']", "['exported']"),
@@ -1048,8 +1051,7 @@ def test_the_full_matrix_builds_the_product_image_on_arm64_only_when_a_label_is_
     ("label-default-set", "string(name: 'ARM64_AGENT_LABEL', defaultValue: ''",
      "string(name: 'ARM64_AGENT_LABEL', defaultValue: 'arm64'"),
     ("runs-without-a-label", "          expression { params.ARM64_AGENT_LABEL?.trim() }\n", ""),
-    ("not-in-the-full-matrix", "          environment name: 'CI_NIGHTLY', value: 'true'\n          expression",
-     "          expression"),
+    ("not-in-the-full-matrix", "              environment name: 'CI_NIGHTLY', value: 'true'\n", ""),
     ("on-the-default-agent", 'agent { label "${params.ARM64_AGENT_LABEL}" }', "agent any"),
     ("no-build", "sh 'ci/jenkins-arm64-image.sh'", "echo skipped"),
 ])
@@ -1110,27 +1112,27 @@ def test_the_full_matrix_runs_a_worker_on_arm64_through_registration_and_a_stub_
     ("worker-step-status-ignored", "sh 'ci/jenkins-arm64-worker.sh'",
      "sh script: 'ci/jenkins-arm64-worker.sh', returnStatus: true"),
     ("worker-failure-let-through",
-     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n          timeout(time: 60",
-     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n          timeout(time: 60"),
+     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n              timeout(time: 60",
+     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n              timeout(time: 60"),
     # A step's bound outside its catchError: when it fires it ends the stage, so a slow image build
     # skips the worker (the finding's case), and the same for the worker's own bound.
     ("image-bound-outside-its-catcherror",
-     "        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n          timeout(time: 30, unit: 'MINUTES') {\n",
-     "        timeout(time: 30, unit: 'MINUTES') {\n          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
+     "            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n              timeout(time: 30, unit: 'MINUTES') {\n",
+     "            timeout(time: 30, unit: 'MINUTES') {\n              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
     ("worker-bound-outside-its-catcherror",
-     "        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n          timeout(time: 60, unit: 'MINUTES') {\n",
-     "        timeout(time: 60, unit: 'MINUTES') {\n          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
+     "            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n              timeout(time: 60, unit: 'MINUTES') {\n",
+     "            timeout(time: 60, unit: 'MINUTES') {\n              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
     ("image-step-unbounded",
-     "          timeout(time: 30, unit: 'MINUTES') {\n            sh 'ci/jenkins-arm64-image.sh'\n          }\n",
-     "          script {\n            sh 'ci/jenkins-arm64-image.sh'\n          }\n"),
+     "              timeout(time: 30, unit: 'MINUTES') {\n                sh 'ci/jenkins-arm64-image.sh'\n              }\n",
+     "              script {\n                sh 'ci/jenkins-arm64-image.sh'\n              }\n"),
     # The worker runs without the wheelhouse the shared lookup located for its architecture (the
     # second review finding's own case, then others of the same rule).
     ("worker-without-the-located-wheelhouse",
-     "              withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                sh 'ci/jenkins-arm64-worker.sh'\n              }\n",
-     "              sh 'ci/jenkins-arm64-worker.sh'\n"),
+     "                  withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                    sh 'ci/jenkins-arm64-worker.sh'\n                  }\n",
+     "                  sh 'ci/jenkins-arm64-worker.sh'\n"),
     ("worker-given-a-fixed-wheelhouse",
-     "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                sh 'ci/jenkins-arm64-worker.sh'",
-     "withEnv(['WHEELHOUSE=/var/cache/wheelhouse']) {\n                sh 'ci/jenkins-arm64-worker.sh'"),
+     "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                    sh 'ci/jenkins-arm64-worker.sh'",
+     "withEnv(['WHEELHOUSE=/var/cache/wheelhouse']) {\n                    sh 'ci/jenkins-arm64-worker.sh'"),
     ("wheelhouse-located-for-the-image-step-only",
      "            sh 'ci/jenkins-arm64-image.sh'\n",
      "            script { withEnv(['WHEELHOUSE=' + wheelhousePath()]) { sh 'ci/jenkins-arm64-image.sh' } }\n"),

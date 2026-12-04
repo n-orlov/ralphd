@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full|arm64-worker> -- one test tier, exactly as
+# ci/jenkins-tier.sh <lint|shard <id>|extended <id>|browser-gate|arm64-worker> -- one test tier, exactly as
 # the Jenkinsfile's lane runs it: inside the lane's container, as the agent's
 # uid, in the lane's own checkout (ci/jenkins-lane.sh). Every step that can
 # take real time is wrapped in scripts/run_bounded.sh with the bound the tier
@@ -9,7 +9,7 @@
 # offline from the wheelhouse (ci/jenkins-venv.sh): no tier installs from an index.
 set -euo pipefail
 
-tier=${1:?"usage: ci/jenkins-tier.sh <lint|shard <id>|browser-gate|e2e-full|browser-full|arm64-worker>"}
+tier=${1:?"usage: ci/jenkins-tier.sh <lint|shard <id>|extended <id>|browser-gate|arm64-worker>"}
 result_name=$tier
 
 describe() {
@@ -112,20 +112,6 @@ case "$tier" in
     exit "$status"
     ;;
 
-  e2e-full)
-    # The full matrix's e2e lane: every e2e node that is not a browser one (the browser
-    # ones run in browser-full), the gate's included and the six install variants with
-    # them (tests/e2e/test_l2_install_variants_docker.py and ..._matrix_docker.py).
-    result_name=e2e-full
-    trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
-    : "${RALPHD_RUN_ID:?the e2e lane tags its images with RALPHD_RUN_ID}"
-    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh
-    report_cpu
-    echo "mem: $(free -m | awk '/^Mem/{print $2}') MB"
-    docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
-    scripts/run_bounded.sh 6000 "e2e full" -- .venv/bin/python -m pytest -q -m "e2e and not browser" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-e2e-full --junitxml=junit-e2e-full.xml
-    ;;
-
   arm64-worker)
     # The full matrix's arm64 worker (ci/jenkins-arm64-worker.sh): the L2 stack's worker registers
     # with the controller and finishes a stub job on this agent's daemon, which must be arm64.
@@ -142,23 +128,50 @@ case "$tier" in
     .venv/bin/python ci/junit_require.py junit-arm64-worker.xml tests/e2e/test_l2_arm64_worker_docker.py
     ;;
 
-  browser-full)
-    # The full matrix's browser lane: every browser node (`-m browser`).
-    result_name=browser-full
+  extended)
+    # One shard of the full matrix's extended plan (ci/extended-plan.json, ci/extended_plan.py
+    # --shard): the e2e and browser nodes the gate does not run, whole modules. Like a gate shard,
+    # its results and coverage file carry its id, so shards run on different nodes never write the
+    # same name. A docker shard tags its images ralphd:test-<RALPHD_RUN_ID> (per shard, set by the
+    # Jenkinsfile) and removes them on exit; a browser shard writes the playwright config and
+    # checks the toolchain the image carries (ci/browser/Dockerfile). One pytest process, no xdist:
+    # these tests hold a stack or a browser each.
+    id=${2:?"usage: ci/jenkins-tier.sh extended <shard id>"}
+    result_name=$id
     trap describe EXIT
+    spec=$(python3 ci/extended_plan.py --shard "$id")
+    mapfile -t spec_lines <<<"$spec"
+    marker=${spec_lines[0]#marker=}
+    docker_shard=${spec_lines[1]#docker=}
+    modules=("${spec_lines[@]:2}")
+    browser_shard=false
+    case "$marker" in browser|"browser "*) browser_shard=true ;; esac
+    echo "extended shard $id: -m \"$marker\", ${#modules[@]} modules, docker host: $docker_shard, browser: $browser_shard"
+    if [ "$docker_shard" = true ]; then
+      : "${RALPHD_RUN_ID:?a docker shard tags its images with RALPHD_RUN_ID}"
+      trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
+    fi
     scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh
-    # Chrome cannot use its sandbox in an unprivileged container.
-    mkdir -p .playwright
-    printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json
-    cat .playwright/cli.config.json; echo
-    # The toolchain comes from the image (ci/browser/Dockerfile).
-    command -v playwright-cli
-    playwright-cli --version
-    command -v google-chrome
-    google-chrome --version
-    echo "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-<unset>}"
+    export PATH="$PWD/.venv/bin:$PATH"
+    python -V
     report_cpu
-    scripts/run_bounded.sh 2400 "browser full" -- .venv/bin/python -m pytest -q -m browser --max-worker-restart=2 --timeout=120 --durations=15 --alluredir=allure-results-browser-full --junitxml=junit-browser-full.xml
+    echo "mem: $(free -m | awk '/^Mem/{print $2}') MB"
+    if [ "$docker_shard" = true ]; then
+      docker version --format 'docker client={{.Client.Version}} server={{.Server.Version}}'
+    fi
+    if [ "$browser_shard" = true ]; then
+      # Chrome cannot use its sandbox in an unprivileged container.
+      mkdir -p .playwright
+      printf %s '{"browser":{"launchOptions":{"args":["--no-sandbox"]}}}' > .playwright/cli.config.json
+      cat .playwright/cli.config.json; echo
+      command -v playwright-cli
+      playwright-cli --version
+      command -v google-chrome
+      google-chrome --version
+      echo "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-<unset>}"
+    fi
+    export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon
+    scripts/run_bounded.sh 2400 "extended shard $id" -- python -m pytest -q -m "$marker" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" --junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"
     ;;
 
   *)

@@ -1337,8 +1337,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Merge of origin/main (v0.40.2 PRD brief) into the cure branch: both sides' nodes, measured `-m fast --collect-only` -> 11431/631, `-m smoke` -> 9423/500, `-m unit` -> 1637/83, `-m component` -> 9818/547.
     # Cure for the EXTENDED sweep build (job image held below opentelemetry-api 1.46): +1 node in tests/component/install/test_packaging_metadata.py, measured `-m fast --collect-only` -> 11432/631, `-m component` -> 9819/547.
     # Cure for the EXTENDED sweep build (the arm64 worker's image step on a pool agent whose docker config is owner-only): +2 nodes in tests/component/docs/test_host_scripts_on_a_bare_agent.py, measured `-m fast --collect-only` -> 11434/631, `-m smoke` -> 9425/500, `-m component` -> 9821/547.
-    "fast": {"tests": 11434, "modules": 631},
-    "smoke": {"tests": 9425, "modules": 500},
+    # Extended shard plan (ci/extended_plan.py): +27 nodes in tests/component/docs/test_extended_plan.py (+1 module) -> fast +27, smoke +27, component +27 over the ceilings above.
+    "fast": {"tests": 11461, "modules": 631},
+    "smoke": {"tests": 9452, "modules": 500},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1509,7 +1510,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # tests/component/cli/test_cli_prd_brief.py) and the mockagent `brief` hat's
     # nodes, measured `-m component --collect-only` -> 8713/541; its review fixes'
     # loop, fault and runner tests, measured -> 8725/541.
-    "component": {"tests": 9821, "modules": 547},
+    "component": {"tests": 9848, "modules": 547},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

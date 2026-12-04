@@ -8,12 +8,16 @@
 //                                        shard, whole modules, cut by a target duration
 //   Lint                                 ruff, the E9/F63/F7/F821 selection
 //   Browser gate                         pytest -m "e2e and browser and gate"
-// Every shard and lane is a stage with a bound of 30 minutes or less. A shard that
+// Every gate shard and lane is a stage with a bound of 30 minutes or less. A shard that
 // loses its agent runs once more (retry with the agent condition, around that one
 // node block); a test failure is never retried. Shards that need a docker host take
-// the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main)
-// adds E2E full (-m "e2e and not browser", the six install variants among it),
-// Browser full (-m browser) and the arm64 image and worker. The last stage, Risky paths, reports whether
+// the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main) adds the
+// extended shards, the COMPLEMENT of the gate (the gate is a subset of full): every e2e and
+// browser node the gate does not run, as whole-module shards generated from
+// ci/extended-plan.json (ci/extended_plan.py) on node(EXTENDED_AGENT_LABEL), and the arm64 image
+// and worker. They all start together at the head of the one parallel map, so a cheap stage
+// fails within minutes and the slowest shard, not the sum of the stages, sets the wall time.
+// ONLY_STAGES runs chosen stages alone. The last stage, Risky paths, reports whether
 // the diff against main needs that matrix (ci/risky-paths). The controller (post { always })
 // unstashes every shard's results, merges the JUnit XML, combines the per-shard
 // coverage files and prints "N/M shards passed". Reports are Jenkins HTML reports on
@@ -32,6 +36,8 @@ import groovy.transform.Field
 @Field def shardResults = [:]
 // The stashes the controller unstashes: one per shard and lane.
 @Field def stashNames = []
+// What the full matrix's extended shards run, taken from ci/extended-plan.json in Prepare.
+@Field def extendedShards = []
 
 // Each gate shard stage's bound, in minutes.
 @Field def SHARD_MINUTES = 30
@@ -47,12 +53,6 @@ import groovy.transform.Field
   [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],
   [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
 ]
-// Added by the full matrix (EXTENDED, nightly).
-@Field def FULL_LANES = [
-  [name: 'E2E full', id: 'e2e-full', minutes: 120, image: 'docker-tier', opts: '--cpus=4 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock', first: false, l2: true],
-  [name: 'Browser full', id: 'browser-full', minutes: 60, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
-]
-
 // What AGENT_LABEL means when it is empty: today's dedicated agent.
 @Field def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'
 
@@ -64,6 +64,46 @@ def agentLabel() {
 
 def dockerAgentLabel() {
   return (params.DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel()
+}
+
+// Where the extended shards run: EXTENDED_AGENT_LABEL (a label or a label expression naming several
+// workers), else the docker agents. Never a literal here: the value is supplied at dispatch.
+def extendedLabel() {
+  return (params.EXTENDED_AGENT_LABEL ?: '').trim() ?: dockerAgentLabel()
+}
+
+// ONLY_STAGES: the stage names a build is limited to, comma or space separated. Each names a shard
+// id, a selection (unit, component, e2e-gate, e2e-ext, browser-ext), a lane id (lint,
+// browser-gate), an arm64 stage id, or a group (gate, extended, arm64, risky). Empty: every stage
+// the build would run anyway.
+def onlyStages() {
+  return (params.ONLY_STAGES ?: '').split(/[\s,]+/).findAll { it }
+}
+
+// Whether a stage that answers to `names` (its id, its selection and its group) is selected.
+def stageSelected(List names) {
+  def only = onlyStages()
+  if (only.isEmpty()) {
+    return true
+  }
+  for (int i = 0; i < names.size(); i++) {
+    if (only.contains(names[i])) {
+      return true
+    }
+  }
+  return false
+}
+
+// A selection that names an extended shard or selection, the extended group, or an arm64 stage
+// turns the full matrix on for this build, as EXTENDED does.
+def selectionNamesFullMatrix() {
+  def only = onlyStages()
+  for (int i = 0; i < only.size(); i++) {
+    if (only[i] == 'extended' || only[i] == 'arm64' || only[i] ==~ /(e2e|browser)-ext(-\d+)?|arm64-.*/) {
+      return true
+    }
+  }
+  return false
 }
 
 // The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times this) for the agent class
@@ -87,6 +127,9 @@ def waitScaleFor(String label) {
 
 // The label a plan shard's node() takes: the plan names the parameter.
 def shardLabel(Map shard) {
+  if (shard.ext) {
+    return extendedLabel()
+  }
   return shard.docker ? dockerAgentLabel() : agentLabel()
 }
 
@@ -190,16 +233,19 @@ def wheelhousePath() {
 }
 
 // Every distinct label a configured stage of this build runs on: the shards' two label
-// parameters, the fallback label when set, the image node, and the lanes' labels, plus the full matrix's lanes and its
-// Arm64 stage's ARM64_AGENT_LABEL only when the full matrix runs (the Arm64 stage's own `when`).
+// parameters, the fallback label when set, the image node, and the lanes' labels, plus the extended shards' label and
+// the arm64 stages' ARM64_AGENT_LABEL only when the full matrix runs.
 def stageLabels() {
   def labels = [agentLabel(), dockerAgentLabel(), imageAgentLabel()]
   if (fallbackLabel()) {
     labels << fallbackLabel()
   }
-  def lanes = GATE_LANES + (env.CI_NIGHTLY == 'true' ? FULL_LANES : [])
+  def lanes = GATE_LANES
   for (int i = 0; i < lanes.size(); i++) {
     labels << laneLabel(lanes[i])
+  }
+  if (env.CI_NIGHTLY == 'true') {
+    labels << extendedLabel()
   }
   if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {
     labels << params.ARM64_AGENT_LABEL.trim()
@@ -254,6 +300,9 @@ def prepareOtherWheelhouses(Map prepared) {
 
 // What a shard stage runs: ci/jenkins-lane.sh around ci/jenkins-tier.sh shard <id>.
 def shardCommand(Map shard) {
+  if (shard.ext) {
+    return extendedCommand(shard)
+  }
   def opts = '--shard-sizing --pids-limit=4096'
   def image = imageExpr('py')
   if (shard.docker) {
@@ -262,6 +311,35 @@ def shardCommand(Map shard) {
   }
   return 'ci/jenkins-lane.sh ' + shard.id + ' ' + SHARD_MINUTES + ' ' + image + ' ' + opts +
          ' -- ci/jenkins-tier.sh shard ' + shard.id
+}
+
+// What an extended shard stage runs: the same lane wrapper around ci/jenkins-tier.sh extended <id>,
+// sized by the plan's own resources (data, not the SHARD_* parameters of the gate's shards).
+def extendedCommand(Map shard) {
+  def opts = '--cpus=' + shard.cpus + ' --memory=' + shard.memory + ' --pids-limit=' + shard.pids
+  if (shard.shm) {
+    opts += ' --shm-size=' + shard.shm
+  }
+  if (shard.docker) {
+    opts += ' -v /var/run/docker.sock:/var/run/docker.sock'
+  }
+  return 'ci/jenkins-lane.sh ' + shard.id + ' ' + shard.minutes + ' ' + imageExpr(shard.image) + ' ' + opts +
+         ' -- ci/jenkins-tier.sh extended ' + shard.id
+}
+
+// A shard stage's bound, in minutes: the gate's SHARD_MINUTES, or an extended shard's own (the plan's
+// resources.minutes).
+def shardMinutes(Map shard) {
+  return shard.ext ? shard.minutes : SHARD_MINUTES
+}
+
+// Whether a shard's stage takes the per-host L2 lock: the gate's docker shards always, an extended
+// shard only when it builds an L2 stack (the plan's l2 flag) and EXTENDED_L2_LOCK is on.
+def needsL2Lock(Map shard) {
+  if (shard.ext) {
+    return shard.l2 && params.EXTENDED_L2_LOCK != false
+  }
+  return shard.docker
 }
 
 def laneCommand(Map lane) {
@@ -303,7 +381,7 @@ def shardBranch(Map shard) {
                      'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')]) {
               def run = {
                 try {
-                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {
+                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {
                     checkout scm
                     sh 'ci/jenkins-reap.sh'
                     sh 'git clean -ffdxq'
@@ -316,7 +394,7 @@ def shardBranch(Map shard) {
                   stashLane(shard.id)
                 }
               }
-              if (shard.docker) {
+              if (needsL2Lock(shard)) {
                 lock(resource: 'ralphd-l2-' + env.NODE_NAME) {
                   run()
                 }
@@ -393,7 +471,13 @@ pipeline {
 
   parameters {
     booleanParam(name: 'EXTENDED', defaultValue: false,
-                 description: 'Full matrix: also run E2E full and Browser full, and build the arm64 image and run an arm64 worker when ARM64_AGENT_LABEL names an agent')
+                 description: 'Full matrix: also run the extended shards (every e2e and browser node the gate does not run, ci/extended-plan.json), and build the arm64 image and run an arm64 worker when ARM64_AGENT_LABEL names an agent')
+    string(name: 'ONLY_STAGES', defaultValue: '',
+           description: 'Run only these stages (Prepare always runs): comma or space separated shard ids (e2e-ext-03, unit-02), selections (unit, component, e2e-gate, e2e-ext, browser-ext), lane ids (lint, browser-gate), arm64-image, arm64-worker, or the groups gate, extended, arm64, risky. Naming an extended or arm64 stage turns the full matrix on. Empty: every stage the build runs anyway')
+    string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
+    booleanParam(name: 'EXTENDED_L2_LOCK', defaultValue: true,
+                 description: 'Serialise the extended shards that build an L2 stack (about 8 GB of sibling containers each) per node, with the gate e2e shards, on the ralphd-l2-<node> lock. Off: they run as many at a time as the node has executors, so size the workers to hold that')
     string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there and runs a worker through registration and a stub job. Empty: no arm64 checks')
     string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated',
@@ -438,7 +522,7 @@ pipeline {
       agent { label agentLabel() }
       steps {
         script {
-          def nightly = params.EXTENDED || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+          def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
           env.CI_NIGHTLY = nightly ? 'true' : 'false'
           // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
           env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
@@ -478,69 +562,116 @@ pipeline {
             planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
           }
           echo planShards.size() + ' shards in the plan'
-        }
-      }
-    }
-
-    stage('Gate') {
-      steps {
-        script {
-          def branches = [:]
-          for (int i = 0; i < GATE_LANES.size(); i++) {
-            if (GATE_LANES[i].first) {
-              branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
-            }
-          }
-          for (int i = 0; i < planShards.size(); i++) {
-            branches[planShards[i].id] = shardBranch(planShards[i])
-          }
-          for (int i = 0; i < GATE_LANES.size(); i++) {
-            if (!GATE_LANES[i].first) {
-              branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
-            }
-          }
+          // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
           if (env.CI_NIGHTLY == 'true') {
-            for (int i = 0; i < FULL_LANES.size(); i++) {
-              branches[FULL_LANES[i].name] = laneBranch(FULL_LANES[i])
+            def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
+            for (int i = 0; i < ext.size(); i++) {
+              def f = ext[i].trim().split('\t')
+              if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                error('the extended plan printed a line that is not a shard: ' + ext[i])
+              }
+              extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                                 l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
+                                 pids: f[10], minutes: f[11] as int, ext: true]
             }
+            echo extendedShards.size() + ' extended shards in the plan'
           }
-          parallel branches
+          // A selection naming nothing this build knows is a typing mistake, never a green empty build.
+          def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
+          for (int i = 0; i < GATE_LANES.size(); i++) {
+            known << GATE_LANES[i].id
+          }
+          def planned = planShards + extendedShards
+          for (int i = 0; i < planned.size(); i++) {
+            known << planned[i].id
+            known << planned[i].selection
+          }
+          def unknown = onlyStages().findAll { !known.contains(it) }
+          if (unknown) {
+            error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+          }
         }
       }
     }
 
-    // The full matrix's arm64 build of container/Dockerfile and arm64 worker (a worker that
-    // registers and finishes a stub job), ci/jenkins-arm64-image.sh and ci/jenkins-arm64-worker.sh:
-    // only when a parameter names an arm64 agent. With it empty the stage does not run. The worker
-    // takes the arm64 wheelhouse Prepare made for that label (wheelhousePath()), never builds one.
-    // Each step's bound sits inside its own catchError: an image build that fails or runs out of
-    // time fails the stage and the build, and the worker still runs and is reported.
-    stage('Arm64 image') {
-      when {
-        beforeAgent true
-        allOf {
-          environment name: 'CI_NIGHTLY', value: 'true'
-          expression { params.ARM64_AGENT_LABEL?.trim() }
-        }
-      }
-      agent { label "${params.ARM64_AGENT_LABEL}" }
-      steps {
-        sh 'ci/jenkins-reap.sh'
-        sh 'git clean -ffdxq'
-        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-          timeout(time: 30, unit: 'MINUTES') {
-            sh 'ci/jenkins-arm64-image.sh'
+    // The gate, its extended shards and the arm64 stages run side by side: the arm64 image build is
+    // the cheapest check in the matrix and fails within minutes instead of after the e2e and browser
+    // lanes. (The stage names inside are what a stage view shows.)
+    stage('Checks') {
+      parallel {
+        stage('Gate') {
+          steps {
+            script {
+              def branches = [:]
+              // The head of the map: the extended shards (the plan lists the longest first), then the
+              // gate's lanes and shards. All start together, beside the Arm64 stage.
+              for (int i = 0; i < extendedShards.size(); i++) {
+                if (stageSelected([extendedShards[i].id, extendedShards[i].selection, 'extended'])) {
+                  branches[extendedShards[i].id] = shardBranch(extendedShards[i])
+                }
+              }
+              for (int i = 0; i < GATE_LANES.size(); i++) {
+                if (GATE_LANES[i].first && stageSelected([GATE_LANES[i].id, 'gate'])) {
+                  branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+                }
+              }
+              for (int i = 0; i < planShards.size(); i++) {
+                if (stageSelected([planShards[i].id, planShards[i].selection, 'gate'])) {
+                  branches[planShards[i].id] = shardBranch(planShards[i])
+                }
+              }
+              for (int i = 0; i < GATE_LANES.size(); i++) {
+                if (!GATE_LANES[i].first && stageSelected([GATE_LANES[i].id, 'gate'])) {
+                  branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+                }
+              }
+              if (branches.isEmpty()) {
+                // ONLY_STAGES named only other stages (the arm64 ones, Risky paths); Prepare has
+                // already refused a name that matches nothing at all.
+                echo 'ONLY_STAGES selects no Gate stage'
+                return
+              }
+              parallel branches
+            }
           }
         }
-        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-          timeout(time: 60, unit: 'MINUTES') {
-            script {
-              withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
-                sh 'ci/jenkins-arm64-worker.sh'
+
+        // The full matrix's arm64 build of container/Dockerfile and arm64 worker (a worker that
+        // registers and finishes a stub job), ci/jenkins-arm64-image.sh and ci/jenkins-arm64-worker.sh:
+        // only when a parameter names an arm64 agent. With it empty the stage does not run. The worker
+        // takes the arm64 wheelhouse Prepare made for that label (wheelhousePath()), never builds one.
+        // Each step's bound sits inside its own catchError: an image build that fails or runs out of
+        // time fails the stage and the build, and the worker still runs and is reported.
+        stage('Arm64 image') {
+          when {
+            beforeAgent true
+            allOf {
+              environment name: 'CI_NIGHTLY', value: 'true'
+              expression { params.ARM64_AGENT_LABEL?.trim() }
+              expression { stageSelected(['arm64-image', 'arm64-worker', 'arm64']) }
+            }
+          }
+          agent { label "${params.ARM64_AGENT_LABEL}" }
+          steps {
+            sh 'ci/jenkins-reap.sh'
+            sh 'git clean -ffdxq'
+            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+              timeout(time: 30, unit: 'MINUTES') {
+                sh 'ci/jenkins-arm64-image.sh'
+              }
+            }
+            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+              timeout(time: 60, unit: 'MINUTES') {
+                script {
+                  withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                    sh 'ci/jenkins-arm64-worker.sh'
+                  }
+                }
               }
             }
           }
         }
+
       }
     }
 
@@ -548,6 +679,10 @@ pipeline {
     // It reports `full matrix required` or `full matrix not required` (ci/risky_paths.py) and never
     // fails the build for the answer; a stage that cannot compute it makes the build unstable.
     stage('Risky paths') {
+      when {
+        beforeAgent true
+        expression { stageSelected(['risky']) || onlyStages().isEmpty() }
+      }
       agent { label agentLabel() }
       steps {
         timeout(time: 10, unit: 'MINUTES') {
@@ -577,13 +712,21 @@ pipeline {
               echo 'no results to unstash from ' + stashNames[i]
             }
           }
+          // Gate shards plus extended shards: full proof is both, each counted once. A shard a
+          // selection left out never ran and is not counted.
           def passed = 0
-          for (int i = 0; i < planShards.size(); i++) {
-            if (shardResults[planShards[i].id] == 'passed') {
+          def total = 0
+          def every = planShards + extendedShards
+          for (int i = 0; i < every.size(); i++) {
+            if (!stageSelected([every[i].id, every[i].selection, every[i].ext ? 'extended' : 'gate'])) {
+              continue
+            }
+            total++
+            if (shardResults[every[i].id] == 'passed') {
               passed++
             }
           }
-          echo passed + '/' + planShards.size() + ' shards passed'
+          echo passed + '/' + total + ' shards passed'
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
             withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
               sh 'ci/jenkins-coverage.sh "$PY_IMAGE"'
