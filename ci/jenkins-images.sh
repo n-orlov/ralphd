@@ -8,7 +8,8 @@
 # tag is a hash of its build context and its base image's digest, so an image the agent's daemon
 # already has is never rebuilt. $IMAGE_REGISTRY, when set, is the registry ImageSet pushes to
 # (and the other stages pull from, RALPHD_L2_REGISTRY): nothing is pushed otherwise. Build output
-# goes to stderr.
+# goes to stderr. $L2_IMAGE_ROLES, when set, is a space-separated list of the roles and lane images
+# to build instead of all of them (the arm64 worker builds only those its test runs).
 #
 # It runs in a throwaway container of $PY_IMAGE with a docker CLI, the agent's socket, and a venv
 # made offline from the wheelhouse (ci/jenkins-wheelhouse.sh locate): the agent needs no python.
@@ -24,6 +25,13 @@ image=${PY_IMAGE:?"PY_IMAGE is the python image this step runs in"}
 wh=$(ci/jenkins-wheelhouse.sh locate)
 docker_cli=$(command -v docker)
 sock=${DOCKER_SOCK:-/var/run/docker.sock}
+role_opts=""
+for role in ${L2_IMAGE_ROLES:-}; do
+  case "$role" in
+    *[!a-z0-9-]*) echo "ci/jenkins-images.sh: L2_IMAGE_ROLES holds $role, not a role name" >&2; exit 2 ;;
+  esac
+  role_opts="$role_opts --role $role"
+done
 work=$(mktemp -d "$ws/.images-work.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -53,5 +61,5 @@ docker run --rm --user "$(id -u):$(id -g)" --group-add "$(stat -c %g "$sock")" -
   "${mounts[@]}" -v "$wh:$wh:ro" -v "$ws:/w" -w /w "$image" bash -euo pipefail -c '
     python ci/wheelhouse.py install --wheelhouse "'"$wh"'" --venv "/w/'"${work#"$ws"/}"'/venv" >&2
     "/w/'"${work#"$ws"/}"'/venv/bin/python" -m ralphd.testing.l2 images --repo /w \
-      --work-dir "/w/'"${work#"$ws"/}"'/ctx"
+      --work-dir "/w/'"${work#"$ws"/}"'/ctx"'"$role_opts"'
   '

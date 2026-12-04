@@ -189,14 +189,21 @@ run. `container/Dockerfile` maps BuildKit's `TARGETARCH` to the docker static
 archive's arch (`x86_64`, `aarch64`) and `ci/browser/Dockerfile` installs Google
 Chrome on amd64 and Playwright's Chromium (linked at Chrome's paths) on arm64,
 because Google ships no Linux arm64 Chrome; `container/Dockerfile` does the
-same for its own browser.
+same for its own browser. The arm64 build appends its checks to the product recipe as one last
+`RUN` (the image's dpkg architecture is `arm64`, and its `docker --version` and
+`google-chrome --version` run) and discards the result (`--output type=cacheonly`): exporting the
+image to a slow arm64 agent's daemon can outlast the step's 30 minute bound by itself, and nothing
+reads the image afterwards. A failing check fails the build. The image step and the worker step
+each sit in their own `catchError` with their own bound inside it, so an image step that fails or
+runs out of time fails the stage and the build, and the worker still runs and reports.
 
 On the same agent the stage then runs a worker (`ci/jenkins-arm64-worker.sh`). Its wheelhouse is the
 arm64 one Prepare made for `ARM64_AGENT_LABEL` (next section but three): the stage takes it through
 the same lookup as a shard (`wheelhousePath()`) and passes it as `WHEELHOUSE`, and the worker refuses
 one that is missing, incomplete, of another lock or of another architecture. It never builds one. It
-builds every L2 image natively on that agent's daemon (`ci/jenkins-images.sh`, through `ImageSet`,
-offline from that wheelhouse), then runs `tests/e2e/test_l2_arm64_worker_docker.py` in the docker-tier lane image
+builds the L2 images its test runs natively on that agent's daemon (`ci/jenkins-images.sh` with
+`L2_IMAGE_ROLES` naming the stack's roles and the docker-tier lane, through `ImageSet`, offline from
+that wheelhouse; Prepare's image step names none and builds them all), then runs `tests/e2e/test_l2_arm64_worker_docker.py` in the docker-tier lane image
 (`ci/jenkins-tier.sh arm64-worker`) with `RALPHD_EXPECT_ARCH=arm64`. The L2 stack's worker registers
 with the controller and finishes a stub job (`happy`), and the test checks the worker container's
 architecture is the daemon's and, here, arm64. The module also runs, with no expectation set, in E2E

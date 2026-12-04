@@ -6,8 +6,8 @@
 # the arm64 one Prepare built for that label: the stage finds it at the cached path or unstashes
 # wheelhouse-arm64 (wheelhousePath()) and passes it as $WHEELHOUSE. Nothing here builds a
 # wheelhouse or reaches an index: a missing, incomplete or other-architecture one fails the check.
-# It builds every L2 image natively on this agent's daemon (ci/jenkins-images.sh, through
-# ImageSet, offline from that wheelhouse), then runs tests/e2e/test_l2_arm64_worker_docker.py in
+# It builds the L2 images its test runs natively on this agent's daemon (ci/jenkins-images.sh,
+# through ImageSet, offline from that wheelhouse), then runs tests/e2e/test_l2_arm64_worker_docker.py in
 # the docker-tier lane image: the stack's worker registers with the controller and finishes a
 # stub job, with RALPHD_EXPECT_ARCH=arm64 making the test fail when this agent is not arm64.
 set -euo pipefail
@@ -30,6 +30,9 @@ export WHEELHOUSE
 export RALPHD_RUN_ID=${RALPHD_RUN_ID:-ci-arm64-worker}-arm64-worker
 export RALPHD_EXPECT_ARCH=arm64
 
+# Only the images the worker module runs (the L2 stack's roles and the docker-tier lane): an
+# export to a slow arm64 agent's daemon is costly, and the variants and browser lane are unused here.
+export L2_IMAGE_ROLES="controller worker cli git lane-docker-tier"
 refs=$(ci/jenkins-images.sh)
 image=$(printf '%s\n' "$refs" | sed -n 's/^lane-docker-tier=//p' | head -n 1)
 [ -n "$image" ] || { echo "ci/jenkins-arm64-worker.sh: ci/jenkins-images.sh printed no lane-docker-tier image" >&2; exit 3; }

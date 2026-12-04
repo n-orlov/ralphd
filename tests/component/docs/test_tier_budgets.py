@@ -1307,8 +1307,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-07 second retry (the lane's RALPHD_REQUIRE_CODEX survives the hermetic fixture): +14 nodes
     # in test_mockmodel_client_required.py, `-m fast --collect-only` -> 11153/624, `-m smoke` -> 9156/492.
     # Task 028: +11 nodes (test_report_step_containers.py), `-m fast --collect-only` -> 11164/624, `-m smoke` -> 9167/493.
-    "fast": {"tests": 11164, "modules": 624},
-    "smoke": {"tests": 9167, "modules": 493},
+    "fast": {"tests": 11186, "modules": 624},
+    "smoke": {"tests": 9181, "modules": 493},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1341,7 +1341,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-01 second retry: +7 dispatch-shadow nodes, measured `-m unit --collect-only` -> 1576/82.
     # Cure 01-02 retry: +10 arm64-worker wheelhouse nodes, measured `-m unit --collect-only` -> 1586/82.
     # Cure 01-07: +4 planted client-proof arms in the Jenkinsfile guard, measured `-m unit --collect-only` -> 1590/82.
-    "unit": {"tests": 1590, "modules": 82},
+    "unit": {"tests": 1598, "modules": 82},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1464,7 +1464,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-07 second retry: the same +14 nodes, `-m component --collect-only` -> 9587/540.
     # Task 028: +11 nodes / +1 module (tests/component/docs/test_report_step_containers.py), measured
     # `-m component --collect-only` -> 9598/541 (fast 11164/624, smoke 9167/493).
-    "component": {"tests": 9598, "modules": 541},
+    "component": {"tests": 9612, "modules": 541},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
@@ -1481,6 +1481,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m e2e --collect-only` -> 166/43.
     # Cure 01-06: +3 gate nodes in test_l2_scenarios_docker.py (scenarios at once on one stack),
     # measured `-m e2e --collect-only` -> 169/43.
+    # Cure 01-02 retry: +8 unit nodes in test_jenkinsfile_guard.py (Arm64 bounds caught, image script
+    # mutations) and +14 component nodes in test_jenkinsfile_gate_guard.py, test_wheelhouse.py and
+    # test_l2_images.py (cache-only arm64 image check, image role subset), measured `--collect-only`
+    # -> fast 11186, smoke 9181, unit 1598, component 9612.
     "e2e": {"tests": 169, "modules": 43},
 }
 

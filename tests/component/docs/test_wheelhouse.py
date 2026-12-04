@@ -7,6 +7,7 @@ from __future__ import annotations
 import glob
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -599,6 +600,61 @@ def test_the_arm64_worker_on_a_warm_agent_uses_the_cached_wheelhouse_without_a_s
     assert done.returncode == 0, done.stderr
     assert not any("wheelhouse.py build" in c for c in calls), calls
     assert lane.splitlines()[0] == f"WHEELHOUSE={located}"
+
+
+def test_the_arm64_worker_builds_only_the_images_its_test_runs(tmp_path):
+    """The worker's image step asks ImageSet for the L2 stack's own roles (what the worker module's
+    stack runs) and the docker-tier lane it runs in, nothing else: an export to a slow arm64 agent's
+    daemon is the costly step, and the install variants and the browser lane are unused there."""
+    from ralphd.testing.l2.images import STACK_ROLES
+
+    warm = Agent(tmp_path, "warm-arm64-stage", "aarch64", cached=("arm64",))
+    done, calls, _ = run_worker(warm, wheelhouse_path(warm, {}))
+    assert done.returncode == 0, done.stderr
+    images = [c for c in calls if "ralphd.testing.l2 images" in c]
+    assert len(images) == 1, calls
+    assert sorted(re.findall(r"--role (\S+)", images[0])) == sorted([*STACK_ROLES, "lane-docker-tier"])
+
+
+def run_image_step(agent: Agent, roles: str | None) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """The real ci/jenkins-images.sh alone (Prepare's image step), with L2_IMAGE_ROLES unset or set."""
+    ci = agent.workspace / "ci"
+    ci.mkdir(exist_ok=True)
+    for real in (IMAGES, DELIVERY):
+        (ci / real.name).write_text(real.read_text())
+        (ci / real.name).chmod(0o755)
+    docker = agent.bin / "docker"
+    docker.write_text(FAKE_DOCKER)
+    docker.chmod(0o755)
+    sock = agent.workspace.parent / f"{agent.workspace.name}.sock"
+    sock.touch()
+    logs = agent.workspace.parent / f"{agent.workspace.name}-docker.log"
+    env = dict(os.environ, PATH=f"{agent.bin}:{os.environ['PATH']}", WHEELHOUSE_LOCK=LOCK,
+               WHEELHOUSE_DIR=str(agent.cache), WORKSPACE=str(agent.workspace), PY_IMAGE="fake/py:1",
+               DOCKER_SOCK=str(sock), DOCKER_LOG=str(logs), HOME=str(agent.workspace.parent))
+    env.pop("L2_IMAGE_ROLES", None)
+    if roles is not None:
+        env["L2_IMAGE_ROLES"] = roles
+    done = subprocess.run([str(ci / IMAGES.name)], cwd=agent.workspace, env=env, capture_output=True, text=True)
+    return done, logs.read_text().splitlines() if logs.exists() else []
+
+
+@pytest.mark.parametrize("roles", [None, ""])
+def test_prepares_image_step_builds_every_role_when_no_roles_are_named(tmp_path, roles):
+    agent = Agent(tmp_path, "prep", "x86_64", cached=("amd64",))
+    done, calls = run_image_step(agent, roles)
+    assert done.returncode == 0, done.stderr
+    images = [c for c in calls if "ralphd.testing.l2 images" in c]
+    assert len(images) == 1 and "--role" not in images[0], calls
+
+
+@pytest.mark.parametrize("roles", ["controller;touch${IFS}/tmp/x", "Worker", "git lane_docker"])
+def test_the_image_step_refuses_a_role_list_that_is_not_role_names(tmp_path, roles):
+    agent = Agent(tmp_path, "prep", "x86_64", cached=("amd64",))
+    done, calls = run_image_step(agent, roles)
+    assert done.returncode == 2
+    assert "not a role name" in done.stderr
+    assert not [c for c in calls if "ralphd.testing.l2 images" in c]
 
 
 def test_an_arm64_stage_whose_architecture_prepare_skipped_fails_without_building(tmp_path):

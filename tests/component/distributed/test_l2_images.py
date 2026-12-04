@@ -254,6 +254,39 @@ def test_prepare_builds_every_role_and_lane_image_once_and_a_second_run_builds_n
     assert not daemon.commands("buildx") and not daemon.commands("push")
 
 
+def test_named_roles_build_only_those_images_with_the_tags_a_full_prepare_gives_them(
+        tmp_path, monkeypatch):
+    """`images --role R ...` (the arm64 worker's image step) plans and builds only the named roles
+    and lane images, and tags each exactly as the unrestricted run does, so either run's image
+    satisfies the other."""
+    from ralphd.testing.l2.__main__ import ensure_images
+    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
+    repo = lane_repo(tmp_path)
+    wanted = [*images_mod.STACK_ROLES, "lane-docker-tier"]
+    daemon = FakeDaemon(bases=ALL_BASES)
+    some = ensure_images(Placement.local(), str(repo), work_dir=str(tmp_path / "w"),
+                         docker=daemon.factory, roles=wanted)
+    assert sorted(some) == sorted(wanted)
+    assert len(daemon.commands("build")) == len(wanted)
+    every = ensure_images(Placement.local(), str(repo), work_dir=str(tmp_path / "w2"),
+                          docker=FakeDaemon(bases=ALL_BASES).factory)
+    assert {role: every[role] for role in wanted} == some
+
+
+@pytest.mark.parametrize("roles,message", [
+    (["controller", "worker-arm"], r"unknown role\(s\) \['worker-arm'\]"),
+    (["lane-docker-tier"], "names no L2 role"),
+])
+def test_named_roles_must_be_known_and_include_an_l2_role(tmp_path, monkeypatch, roles, message):
+    from ralphd.testing.l2.__main__ import ensure_images
+    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
+    daemon = FakeDaemon(bases=ALL_BASES)
+    with pytest.raises(SystemExit, match=message):
+        ensure_images(Placement.local(), str(lane_repo(tmp_path)), work_dir=str(tmp_path / "w"),
+                      docker=daemon.factory, roles=roles)
+    assert not daemon.commands("build")
+
+
 def test_prepare_pushes_only_when_a_registry_is_set(tmp_path, monkeypatch):
     from ralphd.testing.l2.__main__ import ensure_images
     monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))

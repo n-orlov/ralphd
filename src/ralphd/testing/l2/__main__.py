@@ -5,7 +5,8 @@ SIGKILLed session needs. Placement comes from RALPHD_L2_PLACEMENT (default all-l
 L2 role (the stack's and the six install variants) and the CI lane images from DIR, makes each
 present on the placement's endpoints through ``ImageSet`` (built once, tagged by content hash,
 pushed only when RALPHD_L2_REGISTRY or the placement names a registry), and prints one
-``<role>=<ref>`` line per image. Nothing else builds an image in CI."""
+``<role>=<ref>`` line per image. Nothing else builds an image in CI. ``--role R`` (repeatable)
+limits it to the named roles and lane images: the arm64 worker builds only what its test runs."""
 from __future__ import annotations
 
 import argparse
@@ -18,11 +19,21 @@ from .stack import reap, reap_stale
 
 
 def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = None,
-                  docker=None) -> dict[str, str]:
-    """Plan and ensure every L2 role and lane image of ``repo``; returns role -> ref."""
-    images = ImageSet.plan(placement, roles=list(ROLES), work_dir=work_dir, docker=docker)
+                  docker=None, roles: list[str] | None = None) -> dict[str, str]:
+    """Plan and ensure every L2 role and lane image of ``repo`` (only those named in ``roles``,
+    when given: at least one L2 role, each an L2 role or a lane image); returns role -> ref."""
+    if roles:
+        unknown = sorted(set(roles) - set(ROLES) - set(LANE_DIRS))
+        if unknown:
+            raise SystemExit(f"ralphd.testing.l2 images: unknown role(s) {unknown}; "
+                             f"known: {sorted(ROLES) + sorted(LANE_DIRS)}")
+        if not set(roles) & set(ROLES):
+            raise SystemExit("ralphd.testing.l2 images: --role names no L2 role")
+    l2_roles = [r for r in ROLES if not roles or r in roles]
+    images = ImageSet.plan(placement, roles=l2_roles, work_dir=work_dir, docker=docker)
     for role in LANE_DIRS:
-        images.plan_lane(role, repo)
+        if not roles or role in roles:
+            images.plan_lane(role, repo)
     for ep in placement.used_endpoints():
         d = images._docker(placement.endpoints[ep], ep)
         for role in images.planned:
@@ -41,10 +52,13 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("images")
     i.add_argument("--repo", default=".")
     i.add_argument("--work-dir")
+    i.add_argument("--role", action="append", dest="roles",
+                   help="build only this L2 role or lane image (repeatable); default: all of them")
     a = ap.parse_args(argv)
     placement = Placement.load()
     if a.cmd == "images":
-        for role, ref in sorted(ensure_images(placement, a.repo, work_dir=a.work_dir).items()):
+        for role, ref in sorted(ensure_images(placement, a.repo, work_dir=a.work_dir,
+                                                    roles=a.roles).items()):
             print(f"{role}={ref}")
         return 0
     if a.stale:

@@ -1997,3 +1997,75 @@ def test_a_planted_lint_lane_that_stops_invoking_the_layout_guard_fails(tmp_path
 def test_a_layout_script_that_always_passes_fails_the_lint_check(tmp_path, name, old, new):
     planted = _plant(tmp_path, LAYOUT_SCRIPT, old, new, name=name)
     assert check_lint_runs_the_layout_guard(TIER_SCRIPT, tmp_path / "run", planted, first_problem=True)
+
+
+# --- the arm64 image check builds, asserts and keeps nothing --------------------------------------
+# ci/jenkins-arm64-image.sh run as bash runs it, with uname and docker as recording shims. The arm64
+# product image is built from container/Dockerfile with the image's assertions appended as its last
+# step, and its result is discarded (--output type=cacheonly): exporting it to the agent's daemon
+# outlasted the stage's 30 minute bound on an arm64 agent, so the worker step behind it never ran.
+
+ARM64_IMAGE_SCRIPT = REPO / "ci" / "jenkins-arm64-image.sh"
+ARM64_IMAGE_CHECK = 'RUN test "$(dpkg --print-architecture)" = arm64 && docker --version && google-chrome --version'
+
+
+def run_arm64_image(tmp_path: Path, *, machine: str = "aarch64", docker_exit: int = 0):
+    """Run the real script from the repository root with shimmed uname and docker; returns the
+    completed process, the docker argv (one call per list) and the Dockerfile docker read on stdin."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "docker.calls"
+    (bin_dir / "uname").write_text(f"#!/bin/sh\necho {machine}\n")
+    (bin_dir / "docker").write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "BUILDKIT=$DOCKER_BUILDKIT" "$@" "--end--" >> "{log}"\n'
+        f'cat > "{tmp_path}/docker.stdin"\n'
+        f"exit {docker_exit}\n")
+    for shim in ("uname", "docker"):
+        (bin_dir / shim).chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "LC_ALL": "C"}
+    done = subprocess.run(["bash", str(ARM64_IMAGE_SCRIPT)], cwd=REPO, env=env, capture_output=True,
+                          text=True, timeout=60)
+    calls, current = [], []
+    for line in (log.read_text().splitlines() if log.exists() else []):
+        if line == "--end--":
+            calls.append(current)
+            current = []
+        else:
+            current.append(line)
+    stdin = tmp_path / "docker.stdin"
+    return done, calls, stdin.read_text() if stdin.exists() else None
+
+
+def test_the_arm64_image_is_built_for_arm64_from_the_product_dockerfile_and_not_exported(tmp_path):
+    done, calls, dockerfile = run_arm64_image(tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert calls == [["BUILDKIT=1", "build", "--progress=plain", "--platform", "linux/arm64", "-f", "-",
+                      "--output", "type=cacheonly", "."]]
+    for exporter in ("-t", "--tag", "--load", "--push", "-o"):
+        assert exporter not in calls[0]
+
+
+def test_the_arm64_assertions_run_as_the_last_step_of_the_unchanged_product_build(tmp_path):
+    """Same rule, a case the slow export did not show: the assertions are appended after every
+    instruction of container/Dockerfile (so they run on the finished image), and nothing of the
+    product recipe is dropped or edited on the way."""
+    done, _, dockerfile = run_arm64_image(tmp_path)
+    assert done.returncode == 0, done.stderr
+    product = (REPO / "container" / "Dockerfile").read_text()
+    assert dockerfile.startswith(product)
+    assert dockerfile[len(product):].strip() == ARM64_IMAGE_CHECK
+
+
+def test_a_failing_arm64_build_or_assertion_fails_the_script(tmp_path):
+    done, calls, _ = run_arm64_image(tmp_path, docker_exit=1)
+    assert len(calls) == 1
+    assert done.returncode != 0
+
+
+@pytest.mark.parametrize("machine", ["x86_64", "armv7l"])
+def test_the_arm64_image_check_refuses_another_agent_without_building(tmp_path, machine):
+    done, calls, _ = run_arm64_image(tmp_path, machine=machine)
+    assert done.returncode == 2
+    assert calls == []
+    assert f"this agent is {machine}, not arm64" in done.stderr

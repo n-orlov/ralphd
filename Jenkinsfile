@@ -513,6 +513,8 @@ pipeline {
     // registers and finishes a stub job), ci/jenkins-arm64-image.sh and ci/jenkins-arm64-worker.sh:
     // only when a parameter names an arm64 agent. With it empty the stage does not run. The worker
     // takes the arm64 wheelhouse Prepare made for that label (wheelhousePath()), never builds one.
+    // Each step's bound sits inside its own catchError: an image build that fails or runs out of
+    // time fails the stage and the build, and the worker still runs and is reported.
     stage('Arm64 image') {
       when {
         beforeAgent true
@@ -525,13 +527,13 @@ pipeline {
       steps {
         sh 'ci/jenkins-reap.sh'
         sh 'git clean -ffdxq'
-        timeout(time: 30, unit: 'MINUTES') {
-          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+          timeout(time: 30, unit: 'MINUTES') {
             sh 'ci/jenkins-arm64-image.sh'
           }
         }
-        timeout(time: 60, unit: 'MINUTES') {
-          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+          timeout(time: 60, unit: 'MINUTES') {
             script {
               withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
                 sh 'ci/jenkins-arm64-worker.sh'

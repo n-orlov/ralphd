@@ -319,7 +319,11 @@ def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
         if want not in stage:
             problems.append(f"the Arm64 image stage lacks {want!r}")
     script = arm64_script.read_text()
-    for want in ("--platform linux/arm64", "-f container/Dockerfile"):
+    # The build reads container/Dockerfile with the image's own assertions appended, and keeps
+    # no image (exporting one does not fit the stage's bound on a slow arm64 agent).
+    for want in ("--platform linux/arm64", "cat container/Dockerfile", "-f - --output type=cacheonly",
+                 'test "$(dpkg --print-architecture)" = arm64', "docker --version",
+                 "google-chrome --version"):
         if want not in script:
             problems.append(f"ci/jenkins-arm64-image.sh lacks {want!r}")
     return problems
@@ -644,6 +648,47 @@ def _groovy_method(code: str, name: str) -> str:
     return ""
 
 
+def check_arm64_bounds_caught(jenkinsfile: Path) -> list[str]:
+    """The Arm64 stage's two steps are independent: the image build and the worker each run inside
+    their own `catchError(buildResult: 'FAILURE', ...) { timeout(...) { ... } }`. A bound outside
+    its catchError rethrows when it fires, ends the stage, and skips the worker unreported (a slow
+    image export ran the image step out of time before the worker ever started). Read line by line:
+    each step's script must sit in a timeout whose enclosing block is a catchError."""
+    stage = _stage(_code(jenkinsfile.read_text()), "Arm64 image")
+    if "steps {" not in stage:
+        return ["the Arm64 stage has no steps block"]
+    lines = [l.strip() for l in _block(stage, stage.index("steps {")).splitlines() if l.strip()]
+    timeout_re, catch_re = ARM64_STEP_HEADERS[0], ARM64_STEP_HEADERS[1]
+    problems = []
+    for script in ("ci/jenkins-arm64-image.sh", "ci/jenkins-arm64-worker.sh"):
+        at = [i for i, l in enumerate(lines) if (m := SH_STEP_RE.fullmatch(l)) and m.group(1) == script]
+        if len(at) != 1:
+            problems.append(f"the Arm64 stage runs {script} {len(at)} times, want 1")
+            continue
+        # The innermost bound around the step, then the block that encloses that bound.
+        depth, bound = 0, None
+        for i in range(at[0] - 1, -1, -1):
+            depth += lines[i].count("}") - lines[i].count("{")
+            if depth < 0:
+                depth = 0
+                if bound is None:
+                    if timeout_re.fullmatch(lines[i][:-1].strip()):
+                        bound = i
+                else:
+                    if not catch_re.fullmatch(lines[i][:-1].strip()):
+                        bound = -1
+                    break
+        else:
+            if bound is not None:
+                bound = -1
+        if bound is None:
+            problems.append(f"the Arm64 stage runs {script} without a timeout")
+        elif bound == -1:
+            problems.append(f"the Arm64 stage's timeout around {script} is not directly inside a "
+                            "catchError, so a step that runs out of time skips the rest of the stage")
+    return problems
+
+
 def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path,
                        test_module: Path) -> list[str]:
     """The full matrix runs a worker on the arm64 agent through registration and a completed stub
@@ -676,6 +721,7 @@ def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path
     if arm64_label not in labels or labels.count("ARM64_AGENT_LABEL") != 2:
         problems.append("stageLabels() does not add ARM64_AGENT_LABEL exactly when the Arm64 stage "
                         "runs, so Prepare makes no arm64 wheelhouse for it")
+    problems += check_arm64_bounds_caught(jenkinsfile)
     problems += check_arm64_worker_script(worker_script)
     problems += check_arm64_worker_tier(tier_script)
     problems += check_arm64_worker_module(test_module)
@@ -1008,6 +1054,21 @@ def test_the_arm64_check_rejects_a_broken_stage(tmp_path, name, old, new):
     assert check_arm64_image(_mutate(tmp_path, JENKINSFILE, name, old, new), ARM64_SCRIPT), name
 
 
+@pytest.mark.parametrize("name,old,new", [
+    ("exports-the-image", "-f - --output type=cacheonly", "-f - -t ralphd:arm64-ci"),
+    ("another-dockerfile", "cat container/Dockerfile", "cat ci/browser/Dockerfile"),
+    ("architecture-unchecked", 'test "$(dpkg --print-architecture)" = arm64 && ', ""),
+    ("browser-unchecked", " && google-chrome --version", ""),
+    ("built-for-the-agents-default-platform", "--platform linux/arm64 ", ""),
+])
+def test_the_arm64_check_rejects_a_broken_image_script(tmp_path, name, old, new):
+    script = ARM64_SCRIPT.read_text()
+    assert old in script, name
+    broken = tmp_path / "jenkins-arm64-image.sh"
+    broken.write_text(script.replace(old, new))
+    assert check_arm64_image(JENKINSFILE, broken), name
+
+
 WORKER_SCRIPT = REPO / "ci" / "jenkins-arm64-worker.sh"
 TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
 WORKER_TEST = REPO / "tests" / "e2e" / "test_l2_arm64_worker_docker.py"
@@ -1046,8 +1107,19 @@ def test_the_full_matrix_runs_a_worker_on_arm64_through_registration_and_a_stub_
     ("worker-step-status-ignored", "sh 'ci/jenkins-arm64-worker.sh'",
      "sh script: 'ci/jenkins-arm64-worker.sh', returnStatus: true"),
     ("worker-failure-let-through",
-     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n            script {\n              withEnv",
-     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n            script {\n              withEnv"),
+     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n          timeout(time: 60",
+     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n          timeout(time: 60"),
+    # A step's bound outside its catchError: when it fires it ends the stage, so a slow image build
+    # skips the worker (the finding's case), and the same for the worker's own bound.
+    ("image-bound-outside-its-catcherror",
+     "        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n          timeout(time: 30, unit: 'MINUTES') {\n",
+     "        timeout(time: 30, unit: 'MINUTES') {\n          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
+    ("worker-bound-outside-its-catcherror",
+     "        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n          timeout(time: 60, unit: 'MINUTES') {\n",
+     "        timeout(time: 60, unit: 'MINUTES') {\n          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
+    ("image-step-unbounded",
+     "          timeout(time: 30, unit: 'MINUTES') {\n            sh 'ci/jenkins-arm64-image.sh'\n          }\n",
+     "          script {\n            sh 'ci/jenkins-arm64-image.sh'\n          }\n"),
     # The worker runs without the wheelhouse the shared lookup located for its architecture (the
     # second review finding's own case, then others of the same rule).
     ("worker-without-the-located-wheelhouse",
