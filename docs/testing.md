@@ -271,8 +271,8 @@ table must keep.
 
 The boundary is fail closed. It accepts a small documented set of forms it can prove and
 treats everything else as a breach: an unprovable sleep or write argument is a breach. It never
-works out what Python would do with an unusual object (no descriptor, `__index__`, `__fspath__`
-or comparison protocol is run on an object of the test's own, and no clock is measured). A refused `str` or `bytes` subclass is named with the resolved path of the text it holds, read with the base type's own methods, so a write-mode `open` or `io.FileIO` given an indexed `str` subclass fails naming `open` and that path before any byte changes. A
+works out what Python would do with an unusual object to decide a call (no descriptor, `__index__`, `__fspath__`
+or comparison protocol is run on an object of the test's own to judge it, and no clock is measured). Once a write is refused, the message names the resolved path the call would have written. `open` and `io.FileIO` take a descriptor before a path, so for them an object with `__index__` (a `str` subclass included) is asked once, after the breach is decided, and the message names the file that descriptor points to: a write-mode `open` or `io.FileIO` given an indexed `str` subclass fails naming `open` and the descriptor's file before any byte changes, whatever path its text spells. Any other call names the text a refused `str` or `bytes` subclass holds, read with the base type's own methods. A
 type is matched against a listed type by identity (`type(x) is int`), never by `==` or a hash
 lookup, so a metaclass that compares equal to a listed type does not make its instances listed.
 

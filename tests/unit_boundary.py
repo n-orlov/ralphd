@@ -92,6 +92,7 @@ import datetime
 import dis
 import functools
 import io
+import operator
 import os
 import posix
 import socket
@@ -278,19 +279,33 @@ class _Guard:
         real = self._effective(target, dir_fd, follow, fds)
         return real is not None and not self._inside(real)
 
-    @staticmethod
-    def _text_of(target) -> str:
-        """For the message only: the resolved path of the text a `str` or `bytes` subclass holds,
-        read with the base type's own methods (no `__str__`, `__index__` or `__fspath__` of the
-        test's own runs). The text is never trusted: the object is a breach whatever it says."""
+    @classmethod
+    def _resolved_of(cls, label: str, target) -> str:
+        """For the message only, after the breach is decided: the resolved path the refused call
+        would have written. `open` and `io.FileIO` take a descriptor before a path (an object
+        with `__index__`, a `str` subclass included, is opened as the descriptor it gives), so
+        for them the object's `__index__` is asked once and the file that descriptor names is
+        shown. Every other call (and an `open` whose `__index__` fails) acts on the text a `str`
+        or `bytes` subclass holds, read with the base type's own methods. The answer is never
+        consulted to decide anything: the object is a breach whatever it says, and a detail that
+        cannot be told is left out rather than replacing the breach."""
         try:
+            if label == "open" and not _type_is(target, (str, bytes)) and hasattr(type(target), "__index__"):
+                try:
+                    fd = operator.index(target)
+                except Exception:  # not a descriptor after all: `open` falls back to the text
+                    fd = None
+                if type(fd) is int:
+                    found = cls._fd_file(fd)
+                    named = os.path.realpath(found) if found is not None else "no file in a directory tree"
+                    return f" (descriptor {fd}, resolved path {named!r})"
             if isinstance(target, str):
                 text = str.__str__(target)
             elif isinstance(target, bytes):
                 text = bytes.decode(target, "utf-8", "surrogateescape")
             else:
                 return ""
-            return f" (text {os.path.realpath(text)!r})"
+            return f" (resolved path {os.path.realpath(text)!r})"
         except Exception:  # a message detail must never replace the breach
             return ""
 
@@ -305,7 +320,7 @@ class _Guard:
         if not (_type_is(target, _ACCEPTED_PATHS) or (fds and type(target) is int)):
             raise self.breach(
                 kind, f"the test passed a {type(target).__qualname__} as the {role} of "
-                      f"{label}{self._text_of(target)}, which the boundary cannot prove is inside the temp dir", advice)
+                      f"{label}{self._resolved_of(label, target)}, which the boundary cannot prove is inside the temp dir", advice)
         if dir_fd is not None and type(dir_fd) is not int:
             raise self.breach(
                 kind, f"the test passed a {type(dir_fd).__qualname__} as the dir_fd of {label}, which the "

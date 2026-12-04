@@ -268,19 +268,47 @@ def test_a_write_argument_outside_the_accepted_set_is_a_breach_before_the_target
 
 
 @pytest.mark.parametrize("statement", [
-    "open(StrLike(OUTSIDE), 'w').write('oops')",
-    "io.FileIO(StrLike(OUTSIDE), 'w').write(b'oops')",
-    "open(StrLike(OUTSIDE), 'wb').write(b'oops')",
+    "open(StrLike(INSIDE), 'w').write('oops')",
+    "io.FileIO(StrLike(INSIDE), 'w').write(b'oops')",
+    "open(StrLike(INSIDE), 'wb').write(b'oops')",
+    "open(StrLike(INSIDE), 'w', closefd=False).write('oops')",
+    "io.FileIO(StrLike(INSIDE), 'w', closefd=False).write(b'oops')",
 ])
 def test_an_indexed_str_subclass_opened_for_writing_names_open_and_the_resolved_path(pytester, statement):
+    # The text names a file inside the session's temp dir, the descriptor `__index__` gives names
+    # the outside one: open and io.FileIO write through the descriptor, so the message names the
+    # descriptor's file, and the text's path never appears.
     directory = pytester.path / "outside"
     directory.mkdir()
     target = directory / "kept.txt"
     target.write_text("kept")
     result = _run(pytester, _WRITE_PRELUDE.format(directory=str(directory), outside=str(target)) + (
-        f"def test_x():\n    {statement}\n"))
-    _breach(result, "write outside the temp dir", "StrLike as the path of open", repr(str(target.resolve())))
+        "import tempfile\n\n"
+        "def test_x():\n"
+        "    INSIDE = os.path.join(tempfile.gettempdir(), 'inside-text.txt')\n"
+        "    assert os.path.realpath(INSIDE) != os.path.realpath(OUTSIDE)\n"
+        f"    {statement}\n"))
+    _breach(result, "write outside the temp dir", "StrLike as the path of open",
+            f"resolved path {str(target.resolve())!r}")
+    text = result.stdout.str()
+    assert "inside-text.txt" not in text.split("unit boundary breach", 1)[1].split("\n", 1)[0]
     assert target.read_text() == "kept"
+
+
+def test_an_indexed_str_subclass_given_to_a_path_first_call_names_the_text_it_holds(pytester):
+    # os.truncate takes the text of a str before a descriptor, so its message names the text.
+    directory = pytester.path / "outside"
+    directory.mkdir()
+    target = directory / "kept.txt"
+    target.write_text("kept")
+    other = directory / "other.txt"
+    other.write_text("kept")
+    result = _run(pytester, _WRITE_PRELUDE.format(directory=str(directory), outside=str(target)) + (
+        "def test_x():\n"
+        f"    os.truncate(StrLike({str(other)!r}), 0)\n"))
+    _breach(result, "write outside the temp dir", "StrLike as the path of os.truncate",
+            f"resolved path {str(other.resolve())!r}")
+    assert (target.read_text(), other.read_text()) == ("kept", "kept")
 
 
 def test_the_fail_closed_table_has_a_row_for_every_form_the_criteria_name():
