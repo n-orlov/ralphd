@@ -133,9 +133,45 @@ FORBIDDEN_IN_PIPELINE = ("ghcr.io", "docker push", "docker login", "GITHUB_",
 
 # --- reading the Jenkinsfile ---------------------------------------------------
 
+AUTH_HELPERS = ("dockerAuthId", "withDockerAuth", "authNode")
+
+
+def _close_of(text: str, open_at: int) -> int:
+    """The index of the `}` closing the `{` at `open_at`."""
+    depth = 0
+    for i in range(open_at, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(text) - 1
+
+
+def _without_docker_auth(code: str) -> str:
+    """The pipeline as the structure checks read it: the Docker Hub login (withDockerAuth, authNode)
+    is a transparent wrapper, checked on its own (test_docker_hub_login_*), so the helpers' definitions
+    go, `script { withDockerAuth { body } }` is `body` and `authNode(` is `node(`."""
+    for name in AUTH_HELPERS:
+        m = re.search(r"\ndef " + name + r"\([^)]*\) \{", code)
+        if m:
+            code = code[:m.start()] + code[_close_of(code, m.end() - 1) + 1:]
+    while True:
+        m = re.search(r"[ \t]*script \{\n[ \t]*withDockerAuth \{\n", code)
+        if not m:
+            break
+        inner_close = _close_of(code, m.end() - 2)
+        outer_close = _close_of(code, m.start() + code[m.start():].index("{"))
+        body = "\n".join(l[4:] if l.startswith("    ") else l for l in code[m.end():inner_close].rstrip(" \t").split("\n"))
+        code = code[:m.start()] + body + code[outer_close + 1:].removeprefix("\n")
+    return code.replace("authNode(", "node(")
+
+
 def _code(text: str) -> str:
-    """`text` without its // comment lines."""
-    return "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
+    """`text` without its // comment lines, and with the Docker Hub login wrapper transparent."""
+    code = "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
+    return _without_docker_auth(code)
 
 
 def _block(text: str, start: int) -> str:
@@ -929,6 +965,8 @@ def test_a_lane_runs_as_uid_1000_at_its_own_host_path():
 
 def _mutate(tmp_path: Path, source: Path, name: str, old: str, new: str) -> Path:
     text = source.read_text()
+    if source.name == "Jenkinsfile":
+        text = _without_docker_auth(text)  # the anchors are the pipeline's structure, not its login wrapper
     assert old in text, f"{name}: fixture anchor {old!r} not found in {source.name}"
     out = tmp_path / f"{name}-{source.name}"
     out.write_text(text.replace(old, new, 1))
@@ -1369,3 +1407,85 @@ def test_the_readme_check_rejects_a_broken_badge_block(tmp_path, name, old, new)
 ])
 def test_the_image_check_rejects_a_registry_or_hand_built_image(tmp_path, name, old, new):
     assert check_images(_mutate(tmp_path, IMAGE_SCRIPT, name, old, new)), name
+
+
+# --- the Docker Hub login ------------------------------------------------------------------------
+# Docker Hub's anonymous pull limit is per source address, and the fleet shares a few. Every node of the
+# build logs in with a pull-only Jenkins credential into a throwaway DOCKER_CONFIG. The blanket ban on
+# `docker login` is gone; what stays banned is a login anywhere else, a push, and a leaked secret.
+
+def _raw_code(jf: str) -> str:
+    return "\n".join(l for l in jf.splitlines() if not l.strip().startswith("//"))
+
+
+def _auth_helper(jf: str) -> str:
+    code = _raw_code(jf)
+    m = re.search(r"\ndef withDockerAuth\([^)]*\) \{", code)
+    return code[m.start():_close_of(code, m.end() - 1) + 1] if m else ""
+
+
+def docker_hub_login_problems(jf: str, lane_script: str) -> list[str]:
+    problems = []
+    helper = _auth_helper(jf)
+    code = _raw_code(jf)
+    if not helper:
+        return ["the Jenkinsfile has no withDockerAuth helper"]
+    if "docker login" in code.replace(helper, ""):
+        problems.append("a docker login outside withDockerAuth")
+    if "docker push" in code:
+        problems.append("the pipeline pushes to a registry")
+    for need, why in (
+        ("withCredentials([usernamePassword(credentialsId: id,", "the login does not take the credential its id parameter names"),
+        ("--password-stdin", "the token is not given to docker login on stdin"),
+        ("pwd(tmp: true)", "the config is not a throwaway directory beside the workspace"),
+        ("finally {", "the config is not removed when the node's work ends"),
+        ("FlowInterruptedException", "an abort is swallowed as a login failure"),
+    ):
+        if need not in helper:
+            problems.append(why)
+    cleanup = helper[helper.rfind("finally {"):] if "finally {" in helper else ""
+    if "rm -rf" not in cleanup:
+        problems.append("the throwaway config is never removed")
+    if re.search(r'script: "', helper) or "${DOCKER_AUTH_PASS}" in helper or "DOCKER_AUTH_PASS +" in helper:
+        problems.append("the token is interpolated by Groovy, not read from the environment by the shell")
+    if "DOCKERHUB" in code or "dockerhub-pull" in code.replace("defaultValue: 'dockerhub-pull'", ""):
+        problems.append("a credential's name or value is spelled in the pipeline outside the parameter default")
+    if not re.search(r"string\(name: 'DOCKER_CREDENTIALS_ID', defaultValue: 'dockerhub-pull'", code):
+        problems.append("DOCKER_CREDENTIALS_ID does not default to the pull credential")
+    # every node of the build goes through the login: no bare node(), and each declarative agent stage wraps its steps
+    outside = code.replace(helper, "")
+    outside = re.sub(r"\ndef authNode\([^)]*\) \{.*?\n\}\n", "\n", outside, flags=re.S)
+    if re.search(r"(?<![A-Za-z])node\(", outside):
+        problems.append("a node() that does not log in to Docker Hub (use authNode)")
+    for m in re.finditer(r"agent \{ label [^}]*\}\s*steps \{", outside):
+        body = _block(outside, m.end() - len("steps {"))
+        if "withDockerAuth {" not in body:
+            problems.append("a declarative agent stage whose steps do not log in to Docker Hub")
+    if "DOCKER_CONFIG" not in lane_script or "-e DOCKER_CONFIG=/tmp/.docker-hub" not in lane_script:
+        problems.append("the lane container does not get the node's Docker Hub config")
+    return problems
+
+
+def test_docker_hub_login_is_a_pull_only_wrapper_every_node_goes_through():
+    assert docker_hub_login_problems(JENKINSFILE.read_text(), (REPO / "ci" / "jenkins-lane.sh").read_text()) == []
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("login-outside-the-helper", "def authNode(String label, Closure body) {",
+     "def stray() { sh 'docker login' }\ndef authNode(String label, Closure body) {"),
+    ("token-not-on-stdin", "--password-stdin", "-p x"),
+    ("config-never-removed", "rm -rf \"$DOCKER_AUTH_CFG\" || true", "true"),
+    ("abort-swallowed", "FlowInterruptedException", "SomethingElse"),
+    ("bare-node", "  authNode(imageAgentLabel()) {", "  node(imageAgentLabel()) {"),
+    ("push-added", "def authNode(String label, Closure body) {",
+     "def push() { sh 'docker push x' }\ndef authNode(String label, Closure body) {"),
+])
+def test_the_docker_hub_login_check_rejects_a_broken_jenkinsfile(name, old, new):
+    jf = JENKINSFILE.read_text()
+    assert old in jf, name
+    assert docker_hub_login_problems(jf.replace(old, new, 1), (REPO / "ci" / "jenkins-lane.sh").read_text()), name
+
+
+def test_the_lane_passes_the_docker_hub_config_only_when_the_node_made_one():
+    script = (REPO / "ci" / "jenkins-lane.sh").read_text()
+    assert 'if [ -n "${DOCKER_CONFIG:-}" ] && [ -r "$DOCKER_CONFIG/config.json" ]; then' in script

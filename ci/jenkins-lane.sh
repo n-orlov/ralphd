@@ -148,6 +148,13 @@ if [ -n "${WHEELHOUSE:-}" ]; then
   set -- -v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE "$@"
 fi
 
+# The Docker Hub login the Jenkinsfile made for this node (withDockerAuth: a throwaway DOCKER_CONFIG,
+# only when it is set), so the docker CLI inside the lane (the L2 tests' pulls and builds) is
+# authenticated too. The directory is world-writable and config.json world-readable: the lane runs as uid 1000.
+if [ -n "${DOCKER_CONFIG:-}" ] && [ -r "$DOCKER_CONFIG/config.json" ]; then
+  set -- -v "$DOCKER_CONFIG:/tmp/.docker-hub" -e DOCKER_CONFIG=/tmp/.docker-hub "$@"
+fi
+
 tag=$(printf '%s' "${BUILD_TAG:-local}" | tr -c 'A-Za-z0-9_.-' '-')
 name="ralphd-ci-$tag-$lane"
 docker_gid=""

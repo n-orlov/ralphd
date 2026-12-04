@@ -53,6 +53,69 @@ import groovy.transform.Field
   [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],
   [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
 ]
+// Docker Hub's anonymous pull limit is per source address, and a fleet of agents shares a few. Every
+// node of this build logs in to Docker Hub with the pull-only credential DOCKER_CREDENTIALS_ID names
+// (Jenkins-side, never in this repository), into a throwaway DOCKER_CONFIG beside the workspace: the
+// agent's own docker config is never touched, the file is readable by the lane uid (jenkins-images.sh
+// and jenkins-lane.sh mount it), and it is removed when the node's work ends. A missing credential or a
+// failed login is reported and the build goes on with anonymous pulls, as before. Empty parameter: off.
+def dockerAuthId() {
+  return (params.DOCKER_CREDENTIALS_ID ?: '').trim()
+}
+
+def withDockerAuth(Closure body) {
+  def id = dockerAuthId()
+  if (!id) {
+    body()
+    return
+  }
+  def cfg = pwd(tmp: true) + '/docker-config'
+  def ok = false
+  try {
+    withEnv(['DOCKER_AUTH_CFG=' + cfg]) {
+      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'DOCKER_AUTH_USER', passwordVariable: 'DOCKER_AUTH_PASS')]) {
+        ok = sh(returnStatus: true, script: '''
+          set -eu
+          rm -rf "$DOCKER_AUTH_CFG"
+          mkdir -p "$DOCKER_AUTH_CFG"
+          # a fresh config dir hides the user's CLI plugins (buildx, compose); keep them reachable
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$DOCKER_AUTH_CFG/cli-plugins"; fi
+          printf %s "$DOCKER_AUTH_PASS" | DOCKER_CONFIG="$DOCKER_AUTH_CFG" docker login -u "$DOCKER_AUTH_USER" --password-stdin >/dev/null
+          chmod 777 "$DOCKER_AUTH_CFG"
+          chmod 644 "$DOCKER_AUTH_CFG/config.json"
+          echo "docker hub: logged in as $DOCKER_AUTH_USER on $(hostname)"
+        ''') == 0
+      }
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err  // an abort or a timeout, not a missing credential
+    }
+    echo 'docker hub login unavailable (' + err + '): pulls on this node are anonymous'
+  }
+  if (!ok) {
+    echo 'docker hub login failed on ' + env.NODE_NAME + ': pulls on this node are anonymous'
+    body()
+    return
+  }
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg]) {
+      body()
+    }
+  } finally {
+    withEnv(['DOCKER_AUTH_CFG=' + cfg]) {
+      sh 'rm -rf "$DOCKER_AUTH_CFG" || true'
+    }
+  }
+}
+
+// node(), with Docker Hub login around the block (withDockerAuth).
+def authNode(String label, Closure body) {
+  node(label) {
+    withDockerAuth(body)
+  }
+}
+
 // What AGENT_LABEL means when it is empty: today's dedicated agent.
 @Field def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'
 
@@ -180,7 +243,7 @@ def onImageAgent(Closure body) {
     body()
     return
   }
-  node(imageAgentLabel()) {
+  authNode(imageAgentLabel()) {
     checkout scm
     sh 'ci/jenkins-reap.sh'
     sh 'git clean -ffdxq'
@@ -275,7 +338,7 @@ def prepareOtherWheelhouses(Map prepared) {
     def placed = false
     try {
       timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {
-        node(labels[i]) {
+        authNode(labels[i]) {
           placed = true
           checkout scm
           def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
@@ -370,7 +433,7 @@ def shardBranch(Map shard) {
         // One label per try: the node() it asks for and the event-wait scale of that class, so a
         // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
         def nodeLabel = shardAttemptLabel(shard, ++attempt)
-        node(nodeLabel) {
+        authNode(nodeLabel) {
           stage(shard.id) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
@@ -415,7 +478,7 @@ def laneBranch(Map lane) {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
       retry(count: 2, conditions: [agent(), nonresumable()]) {
         def nodeLabel = laneLabel(lane)
-        node(nodeLabel) {
+        authNode(nodeLabel) {
           stage(lane.name) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
@@ -502,6 +565,8 @@ pipeline {
            description: 'Memory (docker --memory, such as 12g or 2800m) of a shard container. Empty: 12g. Leave about 1.4 GB per xdist worker on a small node')
     string(name: 'SHARD_WORKERS', defaultValue: '',
            description: 'pytest-xdist workers (-n) of a unit or component shard. Empty: 4. Keep it at or below SHARD_CPUS')
+    string(name: 'DOCKER_CREDENTIALS_ID', defaultValue: 'dockerhub-pull',
+           description: 'Jenkins username/password credential (a pull-only Docker Hub token) every node logs in with so shared-address agents avoid the anonymous pull limit. Empty: anonymous pulls. A credential this Jenkins lacks is reported and the build goes on anonymously')
     string(name: 'IMAGE_REGISTRY', defaultValue: '',
            description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
@@ -522,74 +587,78 @@ pipeline {
       agent { label agentLabel() }
       steps {
         script {
-          def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
-          env.CI_NIGHTLY = nightly ? 'true' : 'false'
-          // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
-          env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
-          if (nightly) {
-            currentBuild.description = 'nightly'
+          withDockerAuth {
+            script {
+              def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+              env.CI_NIGHTLY = nightly ? 'true' : 'false'
+              // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
+              env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
+              if (nightly) {
+                currentBuild.description = 'nightly'
+              }
+            }
+            // The workspace persists between builds: hand back what the last
+            // one's containers wrote, then start from the checkout alone.
+            sh 'ci/jenkins-reap.sh'
+            sh 'git clean -ffdxq'
+            script {
+              // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
+              // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
+              env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+              sh 'ci/jenkins-wheelhouse.sh build'
+              sh 'ci/jenkins-wheelhouse.sh stage'
+              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+              // The same, on one node of each other stage label, so an agent of another architecture
+              // has a wheelhouse built for it.
+              def prepared = [:]
+              prepared[sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()] = true
+              prepareOtherWheelhouses(prepared)
+              // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on one node of the
+              // image label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
+              onImageAgent {
+                prepareImages()
+              }
+              // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
+              def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
+              for (int i = 0; i < lines.size(); i++) {
+                def f = lines[i].trim().split('\t')
+                if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  error('the shard plan printed a line that is not a shard: ' + lines[i])
+                }
+                planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
+              }
+              echo planShards.size() + ' shards in the plan'
+              // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
+              if (env.CI_NIGHTLY == 'true') {
+                def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
+                for (int i = 0; i < ext.size(); i++) {
+                  def f = ext[i].trim().split('\t')
+                  if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                    error('the extended plan printed a line that is not a shard: ' + ext[i])
+                  }
+                  extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                                     l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
+                                     pids: f[10], minutes: f[11] as int, ext: true]
+                }
+                echo extendedShards.size() + ' extended shards in the plan'
+              }
+              // A selection naming nothing this build knows is a typing mistake, never a green empty build.
+              def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
+              for (int i = 0; i < GATE_LANES.size(); i++) {
+                known << GATE_LANES[i].id
+              }
+              def planned = planShards + extendedShards
+              for (int i = 0; i < planned.size(); i++) {
+                known << planned[i].id
+                known << planned[i].selection
+              }
+              def unknown = onlyStages().findAll { !known.contains(it) }
+              if (unknown) {
+                error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+              }
           }
         }
-        // The workspace persists between builds: hand back what the last
-        // one's containers wrote, then start from the checkout alone.
-        sh 'ci/jenkins-reap.sh'
-        sh 'git clean -ffdxq'
-        script {
-          // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
-          // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
-          env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
-          sh 'ci/jenkins-wheelhouse.sh build'
-          sh 'ci/jenkins-wheelhouse.sh stage'
-          stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
-                includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
-          // The same, on one node of each other stage label, so an agent of another architecture
-          // has a wheelhouse built for it.
-          def prepared = [:]
-          prepared[sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()] = true
-          prepareOtherWheelhouses(prepared)
-          // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on one node of the
-          // image label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
-          onImageAgent {
-            prepareImages()
-          }
-          // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
-          def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
-          for (int i = 0; i < lines.size(); i++) {
-            def f = lines[i].trim().split('\t')
-            if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-              error('the shard plan printed a line that is not a shard: ' + lines[i])
-            }
-            planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
-          }
-          echo planShards.size() + ' shards in the plan'
-          // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
-          if (env.CI_NIGHTLY == 'true') {
-            def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
-            for (int i = 0; i < ext.size(); i++) {
-              def f = ext[i].trim().split('\t')
-              if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-                error('the extended plan printed a line that is not a shard: ' + ext[i])
-              }
-              extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
-                                 l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
-                                 pids: f[10], minutes: f[11] as int, ext: true]
-            }
-            echo extendedShards.size() + ' extended shards in the plan'
-          }
-          // A selection naming nothing this build knows is a typing mistake, never a green empty build.
-          def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
-          for (int i = 0; i < GATE_LANES.size(); i++) {
-            known << GATE_LANES[i].id
-          }
-          def planned = planShards + extendedShards
-          for (int i = 0; i < planned.size(); i++) {
-            known << planned[i].id
-            known << planned[i].selection
-          }
-          def unknown = onlyStages().findAll { !known.contains(it) }
-          if (unknown) {
-            error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
-          }
         }
       }
     }
@@ -653,18 +722,22 @@ pipeline {
           }
           agent { label "${params.ARM64_AGENT_LABEL}" }
           steps {
-            sh 'ci/jenkins-reap.sh'
-            sh 'git clean -ffdxq'
-            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-              timeout(time: 30, unit: 'MINUTES') {
-                sh 'ci/jenkins-arm64-image.sh'
-              }
-            }
-            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-              timeout(time: 60, unit: 'MINUTES') {
-                script {
-                  withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
-                    sh 'ci/jenkins-arm64-worker.sh'
+            script {
+              withDockerAuth {
+                sh 'ci/jenkins-reap.sh'
+                sh 'git clean -ffdxq'
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                  timeout(time: 30, unit: 'MINUTES') {
+                    sh 'ci/jenkins-arm64-image.sh'
+                  }
+                }
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                  timeout(time: 60, unit: 'MINUTES') {
+                    script {
+                      withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                        sh 'ci/jenkins-arm64-worker.sh'
+                      }
+                    }
                   }
                 }
               }
@@ -685,9 +758,13 @@ pipeline {
       }
       agent { label agentLabel() }
       steps {
-        timeout(time: 10, unit: 'MINUTES') {
-          catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
-            sh 'ci/jenkins-risky.sh "$PY_IMAGE"'
+        script {
+          withDockerAuth {
+            timeout(time: 10, unit: 'MINUTES') {
+              catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+                sh 'ci/jenkins-risky.sh "$PY_IMAGE"'
+              }
+            }
           }
         }
       }
@@ -699,7 +776,7 @@ pipeline {
       // The controller: a node of its own (no stage relies on another's workspace). It checks
       // out, unstashes every shard's and lane's results, and builds the reports from them.
       script {
-        node(agentLabel()) {
+        authNode(agentLabel()) {
           checkout scm
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
             sh 'ci/jenkins-reap.sh'
@@ -784,7 +861,7 @@ pipeline {
     // makes a sound; everything else arrives silently. It needs a node (curl).
     cleanup {
       script {
-        node(agentLabel()) {
+        authNode(agentLabel()) {
           def watched = env.BRANCH_NAME == 'main' || env.CI_NIGHTLY == 'true'
           notifyTelegram(notifyOn: 'ALL', silent: watched ? null : true,
                          extra: env.CI_NIGHTLY == 'true' ? 'nightly' : null)

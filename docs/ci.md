@@ -404,6 +404,15 @@ The agent's docker config (registry credentials) is passed on only when a probe 
 can read it. A pool agent runs as another user and keeps its config owner-only, and a config the CLI cannot
 open also hides its plugins (`docker build` becomes an unknown command), so an unreadable one is left out
 and the step says so on the console.
+
+Docker Hub limits anonymous pulls per source address, and the agents of a fleet share a few. Every node of
+the build (`authNode`, and `withDockerAuth` around each declarative agent stage's steps) logs in to Docker Hub
+with the Jenkins username/password credential the `DOCKER_CREDENTIALS_ID` parameter names (default
+`dockerhub-pull`; a pull-only token, kept in Jenkins and never in this repository). The login goes into a
+throwaway `DOCKER_CONFIG` beside the node's workspace, never the agent's own `~/.docker`, so the node needs no
+setup. `ci/jenkins-images.sh` and `ci/jenkins-lane.sh` pass it on to their containers, the lane's docker CLI
+included, and it is removed when the node's work ends. A credential this Jenkins lacks, or a login that fails, is
+reported on the console and the node pulls anonymously, as before. An empty parameter turns it off.
 It calls `python -m ralphd.testing.l2 images`, which plans these images through `ImageSet`
 (`src/ralphd/testing/l2/images.py`) and makes each one present on the agent's daemon:
 
