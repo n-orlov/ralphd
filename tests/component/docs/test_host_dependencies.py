@@ -36,6 +36,16 @@ SH_BUILTINS = (":", "[", "break", "cd", "command", "continue", "echo", "exit", "
 HOST_ALLOWED = frozenset((*HOST_TOOLS, *POSIX_UTILITIES, *SH_BUILTINS))
 # The wrappers that run a command inside a container: the text after their `--` is the container's.
 WRAPPERS = ("ci/jenkins-lane.sh", "ci/jenkins-step.sh")
+# A container the agent starts runs a command, so outside the two wrappers it is an offence: the
+# wrappers fix the image, the lane uid and the read-only wheelhouse, an ad-hoc `docker run` fixes
+# none of them. The docker subcommands that start one, and the one script the wrappers cannot serve
+# (with why). The subcommand is read fail-closed: a computed one, or a global option before it,
+# is an offence too.
+DOCKER_STARTS = {"run", "exec", "start"}
+DOCKER_RUN_OUTSIDE_THE_WRAPPERS = {
+    "ci/jenkins-reap.sh": "chowns the workspace back to the agent as root (--user 0:0); the "
+                          "wrappers run only as the lane uid 1000:1000",
+}
 CONTROL_KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}"}
 END_KEYWORDS = {"fi", "done", "esac"}
 
@@ -410,7 +420,9 @@ def _check_command(words: list[Word], where: str, root: Path, run: HostRun, queu
         run.offences.append(f"{where}: {word} is not on the host-allowed list")
         return
     rest = words[1:]
-    if word == "sh":
+    if word == "docker":
+        _check_docker(rest, where, run)
+    elif word == "sh":
         if rest and rest[0].literal == "-c" and len(rest) >= 2 and rest[1].literal is not None:
             _check(rest[1].literal, where, root, run, queue, depth + 1)
         elif rest and rest[0].literal is not None and not rest[0].literal.startswith("-") \
@@ -427,6 +439,21 @@ def _check_command(words: list[Word], where: str, root: Path, run: HostRun, queu
     elif word == "trap" and rest and rest[0].literal is None:
         run.offences.append(f"{where}: a trap whose text is computed cannot be read")
 
+
+
+def _check_docker(rest: list[Word], where: str, run: HostRun) -> None:
+    if not rest:
+        return
+    sub = rest[0].literal
+    if sub is None or sub.startswith("-"):
+        run.offences.append(f"{where}: docker's subcommand {rest[0].raw} cannot be read")
+        return
+    if sub == "container" and len(rest) > 1:
+        sub = rest[1].literal
+    if (sub is None or sub in DOCKER_STARTS) and where not in WRAPPERS \
+            and where not in DOCKER_RUN_OUTSIDE_THE_WRAPPERS:
+        run.offences.append(f"{where}: starts a container with docker {sub} outside "
+                            f"ci/jenkins-lane.sh and ci/jenkins-step.sh")
 
 
 # --- the Jenkinsfile's sh steps ---------------------------------------------------------------------
@@ -708,6 +735,20 @@ def test_every_command_word_the_host_runs_is_on_the_documented_list():
             word in run.funcs.get(w, ()) for w in where), (word, where)
 
 
+def test_a_container_is_started_only_by_the_wrappers_and_the_named_exception():
+    """No host-run script starts a container of its own where a wrapper can serve, and the one
+    exception still exists, still runs on the agent and still starts one (no stale entry)."""
+    assert host_run(REPO).offences == []
+    run = host_run(REPO)
+    for script in DOCKER_RUN_OUTSIDE_THE_WRAPPERS:
+        assert script in run.scripts, f"{script} is excepted but the Jenkinsfile does not reach it"
+        root_less = HostRun()
+        _check((REPO / script).read_text(), "planted-elsewhere", REPO, root_less, [])
+        assert any("starts a container" in o for o in root_less.offences), (
+            f"{script} is excepted but starts no container")
+    assert set(DOCKER_RUN_OUTSIDE_THE_WRAPPERS) == {"ci/jenkins-reap.sh"}
+
+
 def test_the_list_has_no_entry_nothing_uses():
     run = host_run(REPO)
     unused = sorted(HOST_ALLOWED - set(run.words) - {"sh"})
@@ -773,6 +814,13 @@ RED = [
     ("python-in-a-for-list", "for x in $(python3 -V); do :; done"),
     ("python-in-a-default", 'echo "${x:-$(python3 -V)}"'),
     ("an-unbalanced-quote", "echo 'x"),
+    ("python-in-an-ad-hoc-docker-run", 'docker run --rm "$PY_IMAGE" python3 -V'),
+    ("bash-in-an-ad-hoc-docker-run-as-the-agent", 'docker run --rm --user "$(id -u):$(id -g)" "$PY_IMAGE" bash -c true'),
+    ("an-ad-hoc-docker-container-run", 'docker container run --rm "$PY_IMAGE" pip install x'),
+    ("an-ad-hoc-docker-exec", 'docker exec "$cid" python3 -V'),
+    ("an-ad-hoc-docker-start", 'docker start -a "$cid"'),
+    ("a-computed-docker-subcommand", 'docker "$sub" "$PY_IMAGE" python3 -V'),
+    ("a-docker-global-option-before-run", 'docker --context x run "$PY_IMAGE" python3 -V'),
     ("python-through-a-wrapper-that-runs-it-on-the-host", "ci/jenkins-step.sh planted \"$(python3 -V)\" -- true"),
 ]
 GREEN = [
@@ -784,7 +832,7 @@ GREEN = [
     ("python-in-a-lane", 'ci/jenkins-lane.sh planted 1 "$PY_IMAGE" --cpus=2 -- python3 -c \'print(1)\''),
     ("jq-in-a-lane", 'ci/jenkins-lane.sh planted 1 "$PY_IMAGE" -- jq .a x.json'),
     ("python-in-a-step-through-here", '"$here/ci/jenkins-step.sh" planted "$PY_IMAGE" -- python3 -V'),
-    ("python-in-a-container-the-agent-starts", 'docker run --rm "$PY_IMAGE" python3 -V'),
+    ("docker-that-starts-no-container", 'docker ps -aq --filter "label=x"; docker image inspect "$PY_IMAGE"'),
     ("only-allowed-words", "printf '%s\\n' x | sed s/x/y/ | awk '{print}' | head -n 1"),
     ("a-function-of-the-script", "f() { echo x; }\nf"),
     ("a-case-statement", 'case "$1" in a|b) echo ab ;; *) echo other ;; esac'),

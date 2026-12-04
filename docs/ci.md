@@ -46,8 +46,12 @@ Everything else runs inside a throwaway container of the pinned image, as the la
 with the wheelhouse mounted read-only when the command installs from it, through the lane wrapper
 (`ci/jenkins-lane.sh`, a whole test lane) or its thin sibling (`ci/jenkins-step.sh`, one tool of a
 controller step: the wheelhouse key and build, the shard plan, the risky-path check, the image step
-and the report tools). A new step uses one of the two wrappers and adds no `docker run` pattern of its
-own. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
+and its docker CLI probe, the coverage combine and the report tools). A new step uses one of the two
+wrappers and adds no `docker run` pattern of its own: the guard counts a `docker run`, `docker exec`
+or `docker start` (or `docker container ...` of these) in a host-run script other than the two
+wrappers as an offence, and so a docker subcommand it cannot read (computed, or after a global
+option). The one named exception is `ci/jenkins-reap.sh`, which hands the workspace back to the
+agent's account as root (`--user 0:0`), an identity the wrappers never take. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
 `ci/jenkins-images.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
 `ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh` and
 `ci/jenkins-arm64-worker.sh`. The scripts that only run inside a lane's container
@@ -509,8 +513,8 @@ interpreter on the agent that happens to take the controller step cannot fail it
 UNSTABLE. The scripts the post block runs on the agent (`ci/jenkins-reap.sh`,
 `ci/jenkins-coverage.sh`, `ci/jenkins-report.sh` and its wrapper `ci/jenkins-step.sh`) are POSIX
 `#!/bin/sh` scripts. Of the agent they use docker, git, a POSIX sh and these file tools: `cp`, `mv`,
-`mkdir`, `rm`, `chmod`, `ls`, `sed`, `awk`, `grep`, `cat`, `dirname` and `id` (reap and coverage
-hand files back to the agent's own account). Each report tool runs through
+`mkdir`, `rm`, `chmod`, `ls`, `sed`, `awk`, `grep`, `cat`, `dirname` and `id` (reap hands files
+back to the agent's own account). Each report tool, and the coverage combine, runs through
 `ci/jenkins-step.sh <sub-step> <image> [docker options] -- <command>`: a throwaway container as the
 lane uid and gid 1000:1000 (`--user`, the same identity every lane container uses), with umask 0 so
 the agent's own account can archive and delete what it wrote. The workspace is mounted at its own
@@ -528,7 +532,8 @@ the other sub-steps still run so the page carries what could be built, and the s
 agent PATH that holds only those tools, a docker stub, an `id` that answers an account other than
 the lane's, and a trap for `python3`, `python`, `java` and `bash`. It asserts the trap is never hit,
 every container names the pinned image with `--user 1000:1000`, a failing sub-step is named, and
-reap and coverage finish under the same PATH.
+reap and coverage finish under the same PATH, the coverage container as `--user 1000:1000` with the
+wheelhouse mounted read-only.
 
 - **Test Result**: the shards' and lanes' JUnit files, merged into one by `ci/merge_junit.py`.
   A node that one file records as skipped and another as passed is listed once, as passed (a node
@@ -537,7 +542,9 @@ reap and coverage finish under the same PATH.
   It never marks a build unstable on its own: the stages decide.
 - **Shards line and coverage**: the controller prints `N/M shards passed` (M the plan's shards, N the
   ones whose tests passed), and `ci/jenkins-coverage.sh` combines the per-shard coverage data files
-  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived).
+  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived). The combine runs
+  through `ci/jenkins-step.sh` in `$PY_IMAGE` as the lane uid, installing `coverage` offline from the
+  read-only wheelhouse; the script makes `coverage/` writable for that uid first.
 - **Allure**: every lane's Allure results merged into one
   report by `scripts/allure_report.sh`. Its `history/` is archived as
   `allure-history/` and copied into the next build of the same branch, so

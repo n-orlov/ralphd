@@ -350,6 +350,46 @@ def test_the_post_blocks_other_agent_side_scripts_need_only_sh_and_docker(tmp_pa
         assert "combining 1 per-shard data files" in proc.stdout
 
 
+def test_the_coverage_step_runs_through_the_step_wrapper_as_the_lane_uid(tmp_path, agent):
+    """ci/jenkins-coverage.sh combines through ci/jenkins-step.sh, never an ad-hoc docker run of its
+    own: the one container it starts runs as the lane uid 1000:1000 whatever account the agent is
+    (the agent's `id` answers 2100:2200 here), with the wheelhouse mounted read-only, in the
+    pinned image, and coverage/ is left writable for that uid."""
+    bindir, traps = agent
+    workspace = tmp_path / "workspace"
+    for shard in ("unit-01", "component-02"):
+        (workspace / ".lanes" / shard / "src").mkdir(parents=True)
+        (workspace / ".lanes" / shard / "src" / f".coverage.{shard}").write_text("data")
+    log = tmp_path / "docker.log"
+    env = _agent_env(tmp_path, bindir, PY_IMAGE=PY_IMAGE, WHEELHOUSE=WHEELHOUSE,
+                     FAKE_DOCKER_LOG=str(log), FAKE_DOCKER_NOEXEC="1")
+    proc = subprocess.run([str(REPO / "ci" / "jenkins-coverage.sh"), PY_IMAGE], cwd=workspace,
+                          env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert not traps.exists(), traps.read_text()
+    assert "combining 2 per-shard data files" in proc.stdout
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    runs = [c for c in calls if c[0] == "run"]
+    assert len(runs) == 1, calls
+    call = runs[0]
+    assert call[:4] == ["run", "--rm", "--user", LANE_USER]
+    assert call.count("--user") == 1 and "2100:2200" not in " ".join(call)
+    image_at = call.index(PY_IMAGE)
+    options = call[:image_at]
+    assert f"{WHEELHOUSE}:{WHEELHOUSE}:ro" in options
+    assert options[options.index(f"{WHEELHOUSE}:{WHEELHOUSE}:ro") - 1] == "-v"
+    assert not any(o.startswith(f"{WHEELHOUSE}:") and not o.endswith(":ro") for o in options)
+    assert f"{workspace}:{workspace}" in options and options[options.index("-w") + 1] == str(workspace)
+    # the wrapper's own command form: umask 0, then the combine script under the image's sh
+    assert call[image_at + 1:image_at + 5] == ["sh", "-c", 'umask 0 && exec "$@"', "jenkins-step"]
+    assert call[image_at + 5:image_at + 7] == ["sh", "-euc"]
+    assert "coverage combine" in call[image_at + 7]
+    assert stat.S_IMODE((workspace / "coverage").stat().st_mode) & 0o007 == 0o007
+    for shard in ("unit-01", "component-02"):
+        copy = workspace / "coverage" / f".coverage.{shard}"
+        assert stat.S_IMODE(copy.stat().st_mode) & 0o004
+
+
 def test_the_post_block_runs_only_posix_sh_scripts_on_the_agent():
     """Every `sh '...'` the Jenkinsfile's post block runs on the agent is git or one of the
     POSIX sh scripts above, so it cannot fail for a missing or broken bash or python."""

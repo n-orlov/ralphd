@@ -50,8 +50,8 @@ git -C "$work/src" checkout --quiet --detach "$commit"
 # registry, the wheelhouse (ci/jenkins-step.sh mounts it read-only), the docker CLI and its config.
 set -- -v "$sock:/var/run/docker.sock" --group-add "$(ls -lnL "$sock" | awk '{print $4}')" \
   -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}"
-if docker run --rm --entrypoint /usr/local/bin/docker -v "$docker_cli:/usr/local/bin/docker:ro" \
-     "$image" --version >/dev/null 2>&1; then
+if ci/jenkins-step.sh docker-cli-probe "$image" -v "$docker_cli:/usr/local/bin/docker:ro" \
+     -- /usr/local/bin/docker --version >/dev/null 2>&1; then
   set -- "$@" -v "$docker_cli:/usr/local/bin/docker:ro"
   for plugins in /usr/libexec/docker/cli-plugins /usr/lib/docker/cli-plugins /usr/local/lib/docker/cli-plugins; do
     if [ -d "$plugins" ]; then set -- "$@" -v "$plugins:$plugins:ro"; fi

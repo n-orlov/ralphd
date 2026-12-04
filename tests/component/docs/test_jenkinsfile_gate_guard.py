@@ -1078,8 +1078,9 @@ def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path)
                      "            prepareImages()", name="prepare-builds")
     problems = check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT)
     assert any("Prepare stage builds an image outside ImageSet" in p for p in problems), problems
-    planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker run --rm --entrypoint', 'docker build -t planted ci/browser\n'
-                     'docker run --rm --entrypoint', name="images-script-builds")
+    planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker_cli=$(command -v docker)\n',
+                     'docker build -t planted ci/browser\ndocker_cli=$(command -v docker)\n',
+                     name="images-script-builds")
     problems = check_images_are_built_once_through_imageset(JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, planted)
     assert any("outside ImageSet" in p for p in problems), problems
 

@@ -710,7 +710,7 @@ def test_the_arm64_worker_refuses_a_wheelhouse_that_is_not_this_locks_complete_a
 FOREIGN_CLI_DOCKER = """#!/bin/sh
 { printf '%s' "$*" | tr '\\n' ' '; echo; } >> "$DOCKER_LOG"
 case "$*" in
-  *"--entrypoint /usr/local/bin/docker"*"--version"*) [ "$CLI_RUNS" = 1 ] && exit 0; exit 127 ;;
+  *"jenkins-step /usr/local/bin/docker --version"*) [ "$CLI_RUNS" = 1 ] && exit 0; exit 127 ;;
   create*) echo cid-static-cli ;;
   cp*) dst=$(eval "echo \\${$#}"); case "$dst" in *cli-plugins) mkdir -p "$dst" ;; *) : > "$dst" ;; esac ;;
   *"wheelhouse.py build"*) exit 42 ;;
