@@ -141,4 +141,4 @@ def test_the_command_line_queues_a_fault_and_prints_its_address(tmp_path):
         assert [_post(url, "/v1/messages", body)[0] for _ in range(2)] == [503, 200]
     finally:
         proc.terminate()
-        proc.wait(10)
+        assert proc.wait(10) == 0

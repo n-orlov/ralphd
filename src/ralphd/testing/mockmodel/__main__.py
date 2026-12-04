@@ -53,7 +53,9 @@ def main(argv: list[str]) -> int:
         with open(args.port_file, "w") as fh:
             fh.write(str(mm.port))
     print(f"mockmodel listening on {mm.url}", flush=True)
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    # Exit from the handler itself. Raising KeyboardInterrupt from it is lost when the signal lands
+    # while a finalizer runs ("Exception ignored in ..."), and the server then never stops.
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     try:
         mm.serve_forever()
     except KeyboardInterrupt:
