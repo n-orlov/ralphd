@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ci/jenkins-arm64-worker.sh -- the full matrix's arm64 worker check.
 #
 # Runs on an arm64 agent (the Jenkinsfile's `Arm64 image` stage, only when the ARM64_AGENT_LABEL
@@ -10,7 +10,10 @@
 # through ImageSet, offline from that wheelhouse), then runs tests/e2e/test_l2_arm64_worker_docker.py in
 # the docker-tier lane image: the stack's worker registers with the controller and finishes a
 # stub job, with RALPHD_EXPECT_ARCH=arm64 making the test fail when this agent is not arm64.
-set -euo pipefail
+#
+# POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md "The
+# agent contract"). The image step and the lane run their python in containers.
+set -eu
 
 arch=$(uname -m)
 case "$arch" in

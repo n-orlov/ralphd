@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ci/jenkins-arm64-image.sh -- the full matrix's arm64 build of container/Dockerfile.
 #
 # Runs on an arm64 agent (the Jenkinsfile's `Arm64 image` stage, only when the
@@ -10,7 +10,11 @@
 # one step that does not fit the stage's bound on a slow arm64 agent (its
 # `exporting layers` alone can outlast the bound), and nothing reads the image
 # afterwards. A failed assertion fails the build and this script with it.
-set -euo pipefail
+#
+# POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md "The
+# agent contract"). The Dockerfile reaches `docker build` on its standard input, so there is no
+# scratch file to clean up, and the pipeline's status is docker's.
+set -eu
 
 arch=$(uname -m)
 case "$arch" in

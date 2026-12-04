@@ -32,6 +32,56 @@ build's counts: look at the Jenkins build itself.
   whatever the previous build's containers wrote (`ci/jenkins-reap.sh`) and
   then cleans to the checkout (`git clean -ffdx`).
 
+## The agent contract
+
+A CI agent is assumed to provide a docker daemon, a docker CLI (the statically linked one the repository
+ships is enough), git and a POSIX sh, and nothing else: no python3, pip, uv, java, node, curl, jq or
+bash on the agent, and no host library a tool would link against. Which agent a stage lands on is
+whatever is free, so a step that leans on what one agent happens to have installed passes on that agent
+and fails on the next (builds 9, 10, 12 and 14 each failed on a different host tool this way).
+
+Every script the Jenkinsfile runs outside a lane container is therefore a `#!/bin/sh` script that
+parses under a POSIX shell that is not bash, and its command words come from one documented list.
+Everything else runs inside a throwaway container of the pinned image, as the lane uid (1000:1000),
+with the wheelhouse mounted read-only when the command installs from it, through the lane wrapper
+(`ci/jenkins-lane.sh`, a whole test lane) or its thin sibling (`ci/jenkins-step.sh`, one tool of a
+controller step: the wheelhouse key and build, the shard plan, the risky-path check, the image step
+and the report tools). A new step uses one of the two wrappers and adds no `docker run` pattern of its
+own. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
+`ci/jenkins-images.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
+`ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh` and
+`ci/jenkins-arm64-worker.sh`. The scripts that only run inside a lane's container
+(`ci/jenkins-lane-entry.sh`, `ci/jenkins-tier.sh`, `ci/jenkins-venv.sh`) may use bash and python.
+
+The host-allowed list (the same three lines are in `tests/component/docs/test_host_dependencies.py`,
+which fails when they differ):
+
+**Tools:** `docker`, `git`
+
+**POSIX utilities:** `awk`, `basename`, `cat`, `chmod`, `cp`, `dirname`, `grep`, `head`, `id`, `ls`, `mkdir`, `mv`, `rm`, `sed`, `tr`, `uname`
+
+**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `printf`, `pwd`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
+
+Utilities that are common but not POSIX are not on it: `stat -c`, `mktemp`, `cp -a`, `date +%s`, bash
+arrays, `[[ ]]`, `pipefail`. The lane's start time is stamped by its entry script inside the container,
+and a lane reads the docker socket's group with `ls -n`.
+
+**The guard** (`tests/component/docs/test_host_dependencies.py`). It reads the Jenkinsfile's `sh`
+steps (a string literal, a name bound once to one, or a method that returns one, joined by `+`) and
+every ci script they run, directly or through another host script, with a small shell scanner that
+understands quoting, command substitution, heredocs, `case`, functions and the control keywords. The
+text after the `--` of `ci/jenkins-lane.sh` or `ci/jenkins-step.sh` is the container's, and so is
+what `docker run` is given; the command substitutions written in that text still run on the agent, so
+they are read. It fails closed: every command word must be on the list, a function the script
+defines, or one of the host scripts, and a word the scanner cannot read (a computed word, `eval`, `.`,
+`sh` with something other than `-c <text>` or a ci script, a here-string, an unbalanced quote) is an
+offence. Planted cases put `python3`, `pip`, `uv`, `bash -c`, `jq`, `curl`, `java`, `node`, an unknown
+command, `env`, `xargs`, a computed word and an `eval` into a scratch copy of a host script, in a
+substitution, a condition, a pipe, a function, a `case` arm and a `trap`, and into a scratch
+Jenkinsfile `sh` step, and require red; the same commands behind a wrapper's `--` stay green. A second
+group requires `#!/bin/sh` and none of the bash and GNU habits above, and runs `sh -n` on every
+host-run script under dash (or busybox ash) when the host has one.
+
 ## Stages
 
 The pipeline has no agent of its own (`agent none`): its shards would wait for nodes
@@ -286,8 +336,11 @@ once per build and the stages take the results.
 
 ### The image cache
 
-`ci/jenkins-images.sh` runs in Prepare, in a throwaway container of the pinned python image with
-a docker CLI, the agent's socket and a venv made offline from the wheelhouse, so the agent needs no python.
+`ci/jenkins-images.sh` runs in Prepare, through `ci/jenkins-step.sh` in a throwaway container of the pinned
+python image as the lane uid, with a docker CLI, the agent's socket (and its group) and a venv made offline
+from the wheelhouse, so the agent needs no python. The container builds from a clean checkout of the
+commit under test (a clone in a scratch directory the script makes writable for the lane uid), never from
+the agent's own workspace.
 The CLI is the agent's own when it runs in that image. An agent whose CLI does not (one linked against
 another C library, such as a musl-based arm64 host) gets the statically linked CLI and its plugins
 copied out of a pinned multi-arch docker CLI image (`DOCKER_CLI_IMAGE` in the script), for its own
@@ -349,8 +402,11 @@ A lane that still cannot read the `.complete` marker (a tree delivered some othe
 `ci/wheelhouse.py install` exit with one line naming the marker path and the uid it runs as, not a
 traceback.
 
-Prepare builds it (`ci/jenkins-wheelhouse.sh build`, in a container of the pinned python image,
-the one step that reaches an index; a complete directory is reused) and copies it into
+Prepare builds it (`ci/jenkins-wheelhouse.sh build`, through `ci/jenkins-step.sh` in a container of the
+pinned python image as the lane uid, the one step that reaches an index; a complete directory is reused).
+The container writes into a scratch directory of the workspace; the agent's own account then copies the
+finished tree under `WHEELHOUSE_DIR` and drops the group and other write bits, so the directory the
+wheelhouses live under is never made writable. Prepare then copies it into
 `.wheelhouse-stash/` for a Jenkins stash. The wheels are built for the machine that ran the build,
 so there is one wheelhouse and one stash per architecture: the stash is named `wheelhouse-<arch>`
 (`ci/jenkins-wheelhouse.sh stash-name`) and holds only that architecture's directory

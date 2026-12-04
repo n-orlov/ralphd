@@ -1307,8 +1307,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-07 second retry (the lane's RALPHD_REQUIRE_CODEX survives the hermetic fixture): +14 nodes
     # in test_mockmodel_client_required.py, `-m fast --collect-only` -> 11153/624, `-m smoke` -> 9156/492.
     # Task 028: +11 nodes (test_report_step_containers.py), `-m fast --collect-only` -> 11164/624, `-m smoke` -> 9167/493.
-    "fast": {"tests": 11190, "modules": 624},
-    "smoke": {"tests": 9185, "modules": 493},
+    # Task 029: +94 nodes / +2 modules (tests/component/docs/test_host_dependencies.py and
+    # test_host_scripts_on_a_bare_agent.py), measured `-m fast --collect-only` -> 11284/626,
+    # `-m smoke` -> 9279/495.
+    "fast": {"tests": 11284, "modules": 626},
+    "smoke": {"tests": 9279, "modules": 495},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1464,7 +1467,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure 01-07 second retry: the same +14 nodes, `-m component --collect-only` -> 9587/540.
     # Task 028: +11 nodes / +1 module (tests/component/docs/test_report_step_containers.py), measured
     # `-m component --collect-only` -> 9598/541 (fast 11164/624, smoke 9167/493).
-    "component": {"tests": 9616, "modules": 541},
+    # Task 029: the same +94 nodes / +2 modules, measured `-m component --collect-only` -> 9710/543.
+    "component": {"tests": 9710, "modules": 543},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

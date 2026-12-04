@@ -275,9 +275,11 @@
     "tests/component/docs/test_docs_semantics.py": 6.31,
     "tests/component/docs/test_hermetic_environment.py": 4.4,
     "tests/component/docs/test_home_isolation_default.py": 9.77,
+    "tests/component/docs/test_host_dependencies.py": 3.0,
     "tests/component/docs/test_host_like_dev_layout_mechanics.py": 46.65,
     "tests/component/docs/test_host_like_dev_layout_supplemental_run.py": 47.71,
     "tests/component/docs/test_host_like_pytest_script.py": 13.2,
+    "tests/component/docs/test_host_scripts_on_a_bare_agent.py": 2.0,
     "tests/component/docs/test_jenkinsfile_gate_guard.py": 52.41,
     "tests/component/docs/test_lane_flag_guard.py": 0.03,
     "tests/component/docs/test_llm_profile_examples.py": 0.16,
@@ -1120,9 +1122,10 @@
     },
     {
      "id": "component-12",
-     "recorded_seconds": 231.5,
+     "recorded_seconds": 234.5,
      "modules": [
       "tests/component/cli/test_cli_features.py",
+      "tests/component/docs/test_host_dependencies.py",
       "tests/component/docs/test_stub_env_marker_atomic.py",
       "tests/component/engine/test_config_overlay.py",
       "tests/component/engine/test_creds_placement.py",
@@ -1152,7 +1155,7 @@
     },
     {
      "id": "component-13",
-     "recorded_seconds": 231.5,
+     "recorded_seconds": 233.5,
      "modules": [
       "tests/component/cli/test_cli_auto_resume_guard.py",
       "tests/component/cli/test_cli_llm_profiles.py",
@@ -1161,6 +1164,7 @@
       "tests/component/cli/test_cli_model_per_hat.py",
       "tests/component/docs/test_docs_semantics.py",
       "tests/component/docs/test_home_isolation_default.py",
+      "tests/component/docs/test_host_scripts_on_a_bare_agent.py",
       "tests/component/docs/test_stub_codex.py",
       "tests/component/engine/test_codex_normaliser.py",
       "tests/component/engine/test_commit_scan_boundary.py",

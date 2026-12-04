@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ci/jenkins-lane.sh <lane> <minutes> <image> [docker run options...] -- <command...>
 #
 # Run one CI lane of the Jenkinsfile in its own container on the agent.
@@ -17,7 +17,8 @@
 #   * <minutes> is the lane's Jenkins stage timeout. It is stamped as
 #     RALPHD_JOB_STARTED_AT / RALPHD_JOB_BOUND_MINUTES, so scripts/run_bounded.sh
 #     clamps every inner bound to what is left of it, and its expiry evidence
-#     lands in .lanes/<lane>/evidence (ci/jenkins-report.sh lists it).
+#     lands in .lanes/<lane>/evidence (ci/jenkins-report.sh lists it). The start is
+#     stamped by the entry script inside the container, not on the agent.
 #   * The container is labelled ralphd.ci=$BUILD_TAG; the Jenkinsfile removes
 #     whatever is left with that label when the build ends, aborts included.
 #
@@ -37,31 +38,75 @@
 # The resolved workers value is passed into the container as SHARD_WORKERS (ci/jenkins-tier.sh).
 # RALPHD_LANE_DRY_RUN=1 prints the resolved `docker run` options and the workers value and exits
 # before the lane touches git or docker (the lane script's own test drives it).
-set -euo pipefail
+#
+# POSIX sh (no bash, no arrays): the agent offers docker, git and a POSIX sh, nothing else
+# (docs/ci.md "The agent contract"). Everything the lane runs is inside the container.
 
-lane=${1:?usage}; minutes=${2:?usage}; image=${3:?usage}; shift 3
-opts=()
+set -eu
+
+usage="usage: ci/jenkins-lane.sh <lane> <minutes> <image> [docker run options...] -- <command...>"
+lane=${1:?"$usage"}
+minutes=${2:?"$usage"}
+image=${3:?"$usage"}
+shift 3
+
+# Rotate the arguments once: the options before `--` stay first (nopts of them), `--` stays as the
+# marker, the command follows, so every option and command word keeps its own quoting.
+nopts=0
+after=0
+seen=0
 shard_sizing=0
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-  if [ "$1" = "--shard-sizing" ]; then shard_sizing=1; else opts+=("$1"); fi
+n=$#
+while [ "$n" -gt 0 ]; do
+  arg=$1
   shift
+  n=$((n - 1))
+  if [ "$seen" -eq 0 ] && [ "$arg" = "--" ]; then
+    seen=1
+    set -- "$@" "$arg"
+  elif [ "$seen" -eq 0 ] && [ "$arg" = "--shard-sizing" ]; then
+    shard_sizing=1
+  else
+    if [ "$seen" -eq 0 ]; then nopts=$((nopts + 1)); else after=$((after + 1)); fi
+    set -- "$@" "$arg"
+  fi
 done
-[ "${1:-}" = "--" ] || { echo "ci/jenkins-lane.sh: missing -- before the command" >&2; exit 2; }
-shift
-[ "$#" -gt 0 ] || { echo "ci/jenkins-lane.sh: no command" >&2; exit 2; }
+[ "$seen" -eq 1 ] || { echo "ci/jenkins-lane.sh: missing -- before the command" >&2; exit 2; }
+[ "$after" -gt 0 ] || { echo "ci/jenkins-lane.sh: no command" >&2; exit 2; }
 
 if [ "$shard_sizing" = 1 ]; then
   shard_cpus=${SHARD_CPUS:-4}
   shard_memory=${SHARD_MEMORY:-12g}
   shard_workers=${SHARD_WORKERS:-4}
-  [[ "$shard_cpus" =~ ^[1-9][0-9]*$ ]] || { echo "ci/jenkins-lane.sh: SHARD_CPUS must be a positive integer, got '$shard_cpus'" >&2; exit 2; }
-  [[ "$shard_memory" =~ ^[1-9][0-9]*[bkmg]$ ]] || { echo "ci/jenkins-lane.sh: SHARD_MEMORY must be digits and one of b, k, m, g, got '$shard_memory'" >&2; exit 2; }
-  [[ "$shard_workers" =~ ^[1-9][0-9]*$ ]] || { echo "ci/jenkins-lane.sh: SHARD_WORKERS must be a positive integer, got '$shard_workers'" >&2; exit 2; }
-  opts=("--cpus=$shard_cpus" "--memory=$shard_memory" "${opts[@]}")
-  export SHARD_WORKERS="$shard_workers"
+  case "$shard_cpus" in
+    ""|*[!0-9]*|0*) echo "ci/jenkins-lane.sh: SHARD_CPUS must be a positive integer, got '$shard_cpus'" >&2; exit 2 ;;
+  esac
+  memory_digits=${shard_memory%?}
+  memory_unit=${shard_memory#"$memory_digits"}
+  case "$memory_digits" in
+    ""|*[!0-9]*|0*) memory_unit=bad ;;
+  esac
+  case "$memory_unit" in
+    b|k|m|g) ;;
+    *) echo "ci/jenkins-lane.sh: SHARD_MEMORY must be digits and one of b, k, m, g, got '$shard_memory'" >&2; exit 2 ;;
+  esac
+  case "$shard_workers" in
+    ""|*[!0-9]*|0*) echo "ci/jenkins-lane.sh: SHARD_WORKERS must be a positive integer, got '$shard_workers'" >&2; exit 2 ;;
+  esac
+  set -- "--cpus=$shard_cpus" "--memory=$shard_memory" "$@"
+  nopts=$((nopts + 2))
+  SHARD_WORKERS="$shard_workers"
+  export SHARD_WORKERS
 fi
+shown=""
+i=0
+for opt in "$@"; do
+  [ "$i" -lt "$nopts" ] || break
+  shown="${shown:+$shown }$opt"
+  i=$((i + 1))
+done
 if [ "${RALPHD_LANE_DRY_RUN:-}" = 1 ]; then
-  echo "docker-options: ${opts[*]:-}"
+  echo "docker-options: $shown"
   echo "workers: ${SHARD_WORKERS:-}"
   exit 0
 fi
@@ -87,40 +132,59 @@ if git -C "$ws" rev-parse --verify -q refs/remotes/origin/main >/dev/null; then
   git -C "$root/src" fetch --quiet --no-tags "$ws" +refs/remotes/origin/main:refs/remotes/origin/main
 fi
 
-if [[ "$image" == ralphd-l2-* || "$image" == */l2/* ]] && ! docker image inspect "$image" >/dev/null 2>&1; then
-  if [ -n "${IMAGE_REGISTRY:-}" ]; then
-    docker pull -q "$image" >/dev/null
-  else
-    echo "ci/jenkins-lane.sh: image $image is not on this agent and no IMAGE_REGISTRY is set: Prepare builds it once on its own agent, a lane never does" >&2
-    exit 3
-  fi
-fi
-wheelhouse_opts=()
+case "$image" in
+  ralphd-l2-*|*/l2/*)
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+      if [ -n "${IMAGE_REGISTRY:-}" ]; then
+        docker pull -q "$image" >/dev/null
+      else
+        echo "ci/jenkins-lane.sh: image $image is not on this agent and no IMAGE_REGISTRY is set: Prepare builds it once on its own agent, a lane never does" >&2
+        exit 3
+      fi
+    fi
+    ;;
+esac
 if [ -n "${WHEELHOUSE:-}" ]; then
-  wheelhouse_opts=(-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE)
+  set -- -v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE "$@"
 fi
 
 tag=$(printf '%s' "${BUILD_TAG:-local}" | tr -c 'A-Za-z0-9_.-' '-')
 name="ralphd-ci-$tag-$lane"
 docker_gid=""
 if [ -S /var/run/docker.sock ]; then
-  docker_gid=$(stat -c %g /var/run/docker.sock)
+  # the group of the socket (ls -n prints numeric ids; -L follows a symlink to the socket)
+  docker_gid=$(ls -lnL /var/run/docker.sock | awk '{print $4}')
 fi
+
+# The marker `--` becomes the image and the entry script inside it (bash there: the lane image's
+# own); the options stay before, the lane's command after.
+n=$#
+seen=0
+while [ "$n" -gt 0 ]; do
+  arg=$1
+  shift
+  n=$((n - 1))
+  if [ "$seen" -eq 0 ] && [ "$arg" = "--" ]; then
+    seen=1
+    set -- "$@" "$image" bash "$root/src/ci/jenkins-lane-entry.sh"
+  else
+    set -- "$@" "$arg"
+  fi
+done
 
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap 'cleanup; exit 143' TERM INT
 
-echo "lane $lane: $image, ${opts[*]:-no limits}, bound ${minutes} min, commit $commit"
+echo "lane $lane: $image, ${shown:-no limits}, bound ${minutes} min, commit $commit"
 docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   --user 0:0 \
   -v "$root:$root" -w "$root/src" \
   -e CI_UID=1000 -e CI_GID=1000 -e CI_DOCKER_GID="$docker_gid" -e CI_LANE_ROOT="$root" \
-  -e RALPHD_JOB_STARTED_AT="$(date +%s)" -e RALPHD_JOB_BOUND_MINUTES="$minutes" \
+  -e RALPHD_JOB_BOUND_MINUTES="$minutes" \
   -e RALPHD_TIMEOUT_EVIDENCE_DIR="$root/evidence" \
   -e ALLURE_RUNNER_IMAGE="$image" \
   -e GIT_COMMIT="$commit" -e BRANCH_NAME -e JOB_NAME -e BUILD_NUMBER -e BUILD_URL \
   -e RALPHD_RUN_ID -e RALPHD_EXPECT_ARCH -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT -e SHARD_WORKERS \
   -e RALPHD_L2_NO_BUILD=1 -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" \
-  "${wheelhouse_opts[@]}" "${opts[@]}" \
-  "$image" bash "$root/src/ci/jenkins-lane-entry.sh" "$@" &
+  "$@" &
 wait $!

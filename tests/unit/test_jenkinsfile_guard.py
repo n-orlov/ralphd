@@ -546,7 +546,7 @@ def check_arm64_worker_script(worker_script: Path) -> list[str]:
     code = _shell_code(script)
     problems = []
     for want in ("aarch64|arm64) ;;", "export RALPHD_EXPECT_ARCH=arm64", "refs=$(ci/jenkins-images.sh)",
-                 "set -euo pipefail", ': "${WHEELHOUSE:?', '*/"$WHEELHOUSE_LOCK-arm64") ;;',
+                 "set -eu\n", ': "${WHEELHOUSE:?', '*/"$WHEELHOUSE_LOCK-arm64") ;;',
                  '[ -f "$WHEELHOUSE/.complete" ] ||', "export WHEELHOUSE"):
         if want not in code:
             problems.append(f"ci/jenkins-arm64-worker.sh lacks {want!r}")
@@ -912,12 +912,15 @@ def test_no_github_actions_workflow_is_left():
 def test_a_lane_runs_as_uid_1000_at_its_own_host_path():
     lane = LANE_SCRIPT.read_text()
     assert '-v "$root:$root" -w "$root/src"' in lane
-    assert '-e RALPHD_JOB_STARTED_AT="$(date +%s)" -e RALPHD_JOB_BOUND_MINUTES="$minutes"' in lane
+    assert '-e RALPHD_JOB_BOUND_MINUTES="$minutes"' in lane
     assert '-e RALPHD_TIMEOUT_EVIDENCE_DIR="$root/evidence"' in lane
     assert '--label "ralphd.ci=${BUILD_TAG:-local}"' in lane
     assert '-e CI_UID=1000 -e CI_GID=1000' in lane
     entry = (REPO / "ci" / "jenkins-lane-entry.sh").read_text()
     assert 'exec setpriv --reuid="$uid" --regid="$gid"' in entry
+    # the bound's start is stamped inside the container, so the agent needs no `date +%s`
+    assert 'export RALPHD_JOB_STARTED_AT="${RALPHD_JOB_STARTED_AT:-$(date +%s)}"' in entry
+    assert "date +%s" not in lane
 
 
 # --- mutated fixtures ------------------------------------------------------------
@@ -1173,7 +1176,7 @@ DISPATCH_MUTATIONS = {"tier-removed", "shadowed-by-an-earlier-glob-arm", "shadow
     (WORKER_SCRIPT, "lane-backgrounded", "-- ci/jenkins-tier.sh arm64-worker", "-- ci/jenkins-tier.sh arm64-worker &"),
     (WORKER_SCRIPT, "lane-in-an-uncalled-function", WORKER_LANE, "never() {\n" + WORKER_LANE + "\n}"),
     (WORKER_SCRIPT, "lane-behind-if-false", WORKER_LANE, "if false; then\n" + WORKER_LANE + "\nfi"),
-    (WORKER_SCRIPT, "errexit-off", "set -euo pipefail\n", "set -euo pipefail\nset +e\n"),
+    (WORKER_SCRIPT, "errexit-off", "set -eu\n", "set -eu\nset +e\n"),
     (TIER_SCRIPT, "tier-removed", "  arm64-worker)", "  arm64-worker-gone)"),
     (TIER_SCRIPT, "tier-runs-nothing", "tests/e2e/test_l2_arm64_worker_docker.py", "tests/e2e"),
     # The arm is intact but the dispatch never reaches it (the second review finding's own case
@@ -1358,7 +1361,7 @@ def test_the_readme_check_rejects_a_broken_badge_block(tmp_path, name, old, new)
 
 @pytest.mark.parametrize("name,old,new", [
     ("not-imageset", "ralphd.testing.l2 images", "ralphd.testing.l2 reap"),
-    ("builds-itself", '"$image" bash -euo pipefail -c', 'true; docker build -t x ci/browser; "$image" bash -euo pipefail -c'),
+    ("builds-itself", 'ci/jenkins-step.sh images "$image" "$@"', 'true; docker build -t x ci/browser; ci/jenkins-step.sh images "$image" "$@"'),
     ("pushed", 'wh=$(ci/jenkins-wheelhouse.sh locate)', 'wh=$(ci/jenkins-wheelhouse.sh locate); docker push x'),
     ("registry-fixed", 'RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}"', 'RALPHD_L2_REGISTRY="registry.example"'),
 ])

@@ -514,6 +514,7 @@ def test_an_agent_with_the_cache_needs_no_stash_and_a_missing_architecture_is_no
 
 WORKER = REPO / "ci" / "jenkins-arm64-worker.sh"
 IMAGES = REPO / "ci" / "jenkins-images.sh"
+STEP = REPO / "ci" / "jenkins-step.sh"
 # The fake docker CLI: `wheelhouse.py build` (the one step of `jenkins-wheelhouse.sh build`, the
 # index-backed build) exits 42, the image step prints the lane image, everything else succeeds.
 # Every call is logged on one line. The lane is a recorder standing in for ci/jenkins-lane.sh.
@@ -528,6 +529,16 @@ exit 0
 FAKE_LANE = """#!/bin/sh
 printf 'WHEELHOUSE=%s\\n%s\\n' "$WHEELHOUSE" "$*" > "$LANE_LOG"
 """
+
+
+def commit_workspace(agent: Agent) -> None:
+    """Make the agent's workspace a git checkout of what it holds: the image step clones the commit
+    under test for the container to build from (the lane uid cannot write the agent's workspace)."""
+    git = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+           "HOME": str(agent.workspace.parent)}
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "workspace"]):
+        subprocess.run(["git", *argv], cwd=agent.workspace, env=git, check=True, capture_output=True)
 
 
 def wheelhouse_path(agent: Agent, stashes: dict[str, dict[str, bytes]]) -> str | None:
@@ -548,7 +559,7 @@ def run_worker(agent: Agent, wheelhouse: str | None) -> tuple[subprocess.Complet
     with the stage's WHEELHOUSE: (the run, the docker calls, what the lane recorder saw)."""
     ci = agent.workspace / "ci"
     ci.mkdir(exist_ok=True)
-    for real in (WORKER, IMAGES, DELIVERY):
+    for real in (WORKER, IMAGES, DELIVERY, STEP):
         (ci / real.name).write_text(real.read_text())
         (ci / real.name).chmod(0o755)
     (ci / "jenkins-lane.sh").write_text(FAKE_LANE)
@@ -556,6 +567,7 @@ def run_worker(agent: Agent, wheelhouse: str | None) -> tuple[subprocess.Complet
     docker = agent.bin / "docker"
     docker.write_text(FAKE_DOCKER)
     docker.chmod(0o755)
+    commit_workspace(agent)
     sock = agent.workspace.parent / f"{agent.workspace.name}.sock"
     sock.touch()
     logs = agent.workspace.parent / f"{agent.workspace.name}-docker.log"
@@ -564,6 +576,7 @@ def run_worker(agent: Agent, wheelhouse: str | None) -> tuple[subprocess.Complet
                WHEELHOUSE_DIR=str(agent.cache), WORKSPACE=str(agent.workspace), PY_IMAGE="fake/py:1",
                DOCKER_SOCK=str(sock), DOCKER_LOG=str(logs), LANE_LOG=str(lane), HOME=str(agent.workspace.parent))
     env.pop("WHEELHOUSE", None)
+    env.pop("GIT_COMMIT", None)  # a lane's own commit is not this scratch workspace's
     if wheelhouse is not None:
         env["WHEELHOUSE"] = wheelhouse
     done = subprocess.run([str(ci / WORKER.name)], cwd=agent.workspace, env=env, capture_output=True, text=True)
@@ -620,12 +633,13 @@ def run_image_step(agent: Agent, roles: str | None) -> tuple[subprocess.Complete
     """The real ci/jenkins-images.sh alone (Prepare's image step), with L2_IMAGE_ROLES unset or set."""
     ci = agent.workspace / "ci"
     ci.mkdir(exist_ok=True)
-    for real in (IMAGES, DELIVERY):
+    for real in (IMAGES, DELIVERY, STEP):
         (ci / real.name).write_text(real.read_text())
         (ci / real.name).chmod(0o755)
     docker = agent.bin / "docker"
     docker.write_text(FAKE_DOCKER)
     docker.chmod(0o755)
+    commit_workspace(agent)
     sock = agent.workspace.parent / f"{agent.workspace.name}.sock"
     sock.touch()
     logs = agent.workspace.parent / f"{agent.workspace.name}-docker.log"
@@ -633,6 +647,7 @@ def run_image_step(agent: Agent, roles: str | None) -> tuple[subprocess.Complete
                WHEELHOUSE_DIR=str(agent.cache), WORKSPACE=str(agent.workspace), PY_IMAGE="fake/py:1",
                DOCKER_SOCK=str(sock), DOCKER_LOG=str(logs), HOME=str(agent.workspace.parent))
     env.pop("L2_IMAGE_ROLES", None)
+    env.pop("GIT_COMMIT", None)
     if roles is not None:
         env["L2_IMAGE_ROLES"] = roles
     done = subprocess.run([str(ci / IMAGES.name)], cwd=agent.workspace, env=env, capture_output=True, text=True)
@@ -710,12 +725,13 @@ def run_images(agent: Agent, cli_runs: bool) -> tuple[subprocess.CompletedProces
     fake docker above: (the run, the docker calls)."""
     ci = agent.workspace / "ci"
     ci.mkdir(exist_ok=True)
-    for real in (IMAGES, DELIVERY):
+    for real in (IMAGES, DELIVERY, STEP):
         (ci / real.name).write_text(real.read_text())
         (ci / real.name).chmod(0o755)
     docker = agent.bin / "docker"
     docker.write_text(FOREIGN_CLI_DOCKER)
     docker.chmod(0o755)
+    commit_workspace(agent)
     sock = agent.workspace.parent / f"{agent.workspace.name}.sock"
     sock.touch()
     logs = agent.workspace.parent / f"{agent.workspace.name}-docker.log"
@@ -724,6 +740,7 @@ def run_images(agent: Agent, cli_runs: bool) -> tuple[subprocess.CompletedProces
                DOCKER_SOCK=str(sock), DOCKER_LOG=str(logs), CLI_RUNS="1" if cli_runs else "0",
                HOME=str(agent.workspace.parent))
     env.pop("DOCKER_CLI_IMAGE", None)
+    env.pop("GIT_COMMIT", None)
     done = subprocess.run([str(ci / IMAGES.name)], cwd=agent.workspace, env=env, capture_output=True, text=True)
     return done, logs.read_text().splitlines() if logs.exists() else []
 

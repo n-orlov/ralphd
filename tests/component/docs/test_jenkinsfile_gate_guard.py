@@ -472,7 +472,7 @@ def _resolve_lane_sizing(lane_script: Path, env: Mapping[str, str]) -> dict[str,
     return what it resolved: the `docker run` options and the pytest-xdist worker count. A script that
     refuses the input returns its stderr."""
     run = subprocess.run(
-        ["bash", str(lane_script), "unit-01", "30", "image:tag", "--shard-sizing", "--pids-limit=4096", "--",
+        ["sh", str(lane_script), "unit-01", "30", "image:tag", "--shard-sizing", "--pids-limit=4096", "--",
          "ci/jenkins-tier.sh", "shard", "unit-01"],
         env={"PATH": os.environ["PATH"], "RALPHD_LANE_DRY_RUN": "1", **env},
         capture_output=True, text=True, timeout=30, check=False)
@@ -1008,14 +1008,14 @@ def test_missing_f6_flags_fail(tmp_path, name, old, new):
     ("jenkinsfile-does-not-hand-the-workers-on", JENKINSFILE, "'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')",
      "'SHARD_WORKERS='"),
     ("lane-script-hard-codes-the-docker-options", LANE_SCRIPT,
-     'opts=("--cpus=$shard_cpus" "--memory=$shard_memory" "${opts[@]}")',
-     'opts=("--cpus=4" "--memory=12g" "${opts[@]}")'),
+     'set -- "--cpus=$shard_cpus" "--memory=$shard_memory" "$@"',
+     'set -- "--cpus=4" "--memory=12g" "$@"'),
     ("lane-script-ignores-the-cpus-input", LANE_SCRIPT, "shard_cpus=${SHARD_CPUS:-4}", "shard_cpus=4"),
     ("lane-script-default-memory-changes", LANE_SCRIPT, "shard_memory=${SHARD_MEMORY:-12g}",
      "shard_memory=${SHARD_MEMORY:-16g}"),
     ("lane-script-hard-codes-the-workers", LANE_SCRIPT, "shard_workers=${SHARD_WORKERS:-4}", "shard_workers=4"),
-    ("lane-script-accepts-any-memory-string", LANE_SCRIPT, '[[ "$shard_memory" =~ ^[1-9][0-9]*[bkmg]$ ]]',
-     '[[ -n "$shard_memory" ]]'),
+    ("lane-script-accepts-any-memory-string", LANE_SCRIPT, "    b|k|m|g) ;;\n    *) echo",
+     "    *) ;;\n    *) echo"),
     ("lane-script-does-not-pass-the-workers-in", LANE_SCRIPT, "-e SHARD_COUNT -e SHARD_WORKERS", "-e SHARD_COUNT"),
     ("tier-script-hard-codes-n", TIER_SCRIPT, 'workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)',
      "workers=(-n 4 --dist loadfile)"),
@@ -1078,8 +1078,8 @@ def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path)
                      "            prepareImages()", name="prepare-builds")
     problems = check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT)
     assert any("Prepare stage builds an image outside ImageSet" in p for p in problems), problems
-    planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker run --rm --user', 'docker build -t planted ci/browser\n'
-                     'docker run --rm --user', name="images-script-builds")
+    planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker run --rm --entrypoint', 'docker build -t planted ci/browser\n'
+                     'docker run --rm --entrypoint', name="images-script-builds")
     problems = check_images_are_built_once_through_imageset(JENKINSFILE, TIER_SCRIPT, LANE_SCRIPT, planted)
     assert any("outside ImageSet" in p for p in problems), problems
 
