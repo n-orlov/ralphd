@@ -448,22 +448,31 @@ Everything is on the Jenkins build page, built in `post { always }` so a red
 build has them too (`ci/jenkins-report.sh`):
 
 **The report step runs in containers and needs only docker on the agent.** Nothing in
-`ci/jenkins-report.sh` calls the agent's own python3 or java, so a broken or missing interpreter on the
-agent that happens to take the controller step cannot fail it or turn the build UNSTABLE. Each tool
-runs through `ci/jenkins-step.sh <sub-step> <image> [docker options] -- <command>`: a throwaway
-container as the agent's own uid and gid (`--user`), the workspace mounted at its own path, the
-wheelhouse mounted read-only when `WHEELHOUSE` is set, `HOME=/tmp`. The merge, the summary and
-the counts (`scripts/allure_summary.py --counts`) run in `$PY_IMAGE`, the pinned python image. Allure's
-Java runs in a digest-pinned multi-arch JRE image (amd64 and arm64; override with `ALLURE_IMAGE`),
-so no JRE is chosen by architecture. The Allure CLI archive is downloaded into `ALLURE_TOOL_CACHE`
-(a host directory; default `.allure-tool-cache` in the workspace) and checked against the checksum
-`scripts/allure_report.sh` pins. A sub-step that fails prints one console line naming it and its
-exit code (`ci/jenkins-step.sh: sub-step merge-junit failed with exit code 7`; 125 to 127 are
-docker's own), the other sub-steps still run so the page carries what could be built, and the
-script then exits 1. `tests/component/docs/test_report_step_containers.py` runs the script over
-fixture results with a trap for `python3`, `python` and `java` on PATH and a docker stub, and
-asserts the trap is never hit, every container names the pinned image with `--user`, and a failing
-sub-step is named.
+`ci/jenkins-report.sh` calls the agent's own python3, java or bash, so a broken or missing
+interpreter on the agent that happens to take the controller step cannot fail it or turn the build
+UNSTABLE. The scripts the post block runs on the agent (`ci/jenkins-reap.sh`,
+`ci/jenkins-coverage.sh`, `ci/jenkins-report.sh` and its wrapper `ci/jenkins-step.sh`) are POSIX
+`#!/bin/sh` scripts. Of the agent they use docker, git, a POSIX sh and these file tools: `cp`, `mv`,
+`mkdir`, `rm`, `chmod`, `ls`, `sed`, `awk`, `grep`, `cat`, `dirname` and `id` (reap and coverage
+hand files back to the agent's own account). Each report tool runs through
+`ci/jenkins-step.sh <sub-step> <image> [docker options] -- <command>`: a throwaway container as the
+lane uid and gid 1000:1000 (`--user`, the same identity every lane container uses), with umask 0 so
+the agent's own account can archive and delete what it wrote. The workspace is mounted at its own
+path, the wheelhouse read-only when `WHEELHOUSE` is set, and `HOME=/tmp`. The report makes only its
+output directories (`junit/`, `allure-results/`, the report's staging directory and the tool cache)
+writable for that uid. The merge, the summary and the counts (`scripts/allure_summary.py --counts`)
+run in `$PY_IMAGE`, the pinned python image. Allure's Java runs in a digest-pinned multi-arch JRE
+image (amd64 and arm64; override with `ALLURE_IMAGE`), so no JRE is chosen by architecture. The
+Allure CLI archive is downloaded into `ALLURE_TOOL_CACHE` (a host directory; default
+`.allure-tool-cache` in the workspace) and checked against the checksum `scripts/allure_report.sh`
+pins. A sub-step that fails prints one console line naming it and its exit code
+(`ci/jenkins-step.sh: sub-step merge-junit failed with exit code 7`; 125 to 127 are docker's own),
+the other sub-steps still run so the page carries what could be built, and the script then exits 1.
+`tests/component/docs/test_report_step_containers.py` runs the script over fixture results under an
+agent PATH that holds only those tools, a docker stub, an `id` that answers an account other than
+the lane's, and a trap for `python3`, `python`, `java` and `bash`. It asserts the trap is never hit,
+every container names the pinned image with `--user 1000:1000`, a failing sub-step is named, and
+reap and coverage finish under the same PATH.
 
 - **Test Result**: the shards' and lanes' JUnit files, merged into one by `ci/merge_junit.py`.
   A node that one file records as skipped and another as passed is listed once, as passed (a node

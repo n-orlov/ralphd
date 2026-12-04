@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ci/jenkins-report.sh [<previous allure-history dir>] -- the Jenkins build's
 # reports, built after every build (the Jenkinsfile's `post { always }`)
 # from whatever the lanes left in .lanes/:
@@ -18,55 +18,70 @@
 #   ci-summary/counts.txt  pass=, fail=, skip=, flaky= lines the Jenkinsfile
 #                          reads for the build page and the README badges
 #
-# Needs nothing of the agent but docker (and the POSIX tools that shuffle files): every tool runs
-# through ci/jenkins-step.sh, in a throwaway container as the agent's uid. The merge, the summary
-# and the counts run in "$PY_IMAGE" (the Jenkinsfile's pinned python, which carries no
-# dependency these scripts do not already have). Allure's Java runs in $ALLURE_IMAGE, a
-# digest-pinned multi-arch JRE image (amd64 and arm64), so the agent needs no java and no JRE
-# is picked by architecture here. The Allure CLI archive is fetched into
-# $ALLURE_TOOL_CACHE (a host directory, default .allure-tool-cache in the workspace) and checked
-# against scripts/allure_report.sh's pinned checksum.
+# Needs nothing of the agent but docker and a POSIX sh with the few file tools it uses (cp, mv,
+# mkdir, rm, chmod, ls, sed, awk, grep, cat, dirname): no bash, no python3, no java. Every tool
+# runs through ci/jenkins-step.sh, in a throwaway container as the lane uid (1000:1000). The
+# merge, the summary and the counts run in "$PY_IMAGE" (the Jenkinsfile's pinned python, which
+# carries no dependency these scripts do not already have). Allure's Java runs in $ALLURE_IMAGE,
+# a digest-pinned multi-arch JRE image (amd64 and arm64), so the agent needs no java and no JRE
+# is picked by architecture here. The Allure CLI archive is fetched into $ALLURE_TOOL_CACHE (a
+# host directory, default .allure-tool-cache in the workspace) and checked against
+# scripts/allure_report.sh's pinned checksum. The directories a container writes into (junit/,
+# allure-results/, the report's staging directory and the tool cache) are made writable for the
+# lane uid first; nothing else in the workspace is.
 #
 # Never fails because a lane left nothing: whatever exists is reported. A sub-step that fails
 # is named, with its exit code, on one console line by ci/jenkins-step.sh; the others still
 # run so the page carries what could be built, and the script then exits 1.
-set -euo pipefail
+set -eu
 
 history_dir=${1:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 : "${PY_IMAGE:?ci/jenkins-report.sh: PY_IMAGE (the pinned python image the merge, summary and counts run in) is not set}"
 ALLURE_IMAGE=${ALLURE_IMAGE:-eclipse-temurin:21.0.8_9-jre-jammy@sha256:db1689535962d757a5adabf57387584ed543d38c0b9d1fe870123ea362ad73b0}
 allure_cache=${ALLURE_TOOL_CACHE:-$PWD/.allure-tool-cache}
-failed=()
+stage=.allure-report-stage
+failed=
 # step <sub-step> <image> [docker options] -- <command...>: one containerised tool. A failure is
 # recorded (the wrapper has already named it) and the report goes on.
 step() {
-  "$here/ci/jenkins-step.sh" "$@" || failed+=("$1")
+  "$here/ci/jenkins-step.sh" "$@" || failed="${failed:+$failed }$1"
 }
 
-rm -rf allure-results allure-report allure-history junit ci-summary
-mkdir -p allure-results junit ci-summary
+rm -rf allure-results allure-report allure-history junit ci-summary "$stage"
+mkdir -p allure-results junit ci-summary "$stage"
+# the containers run as the lane uid: these are the only directories they write into
+chmod a+rwx allure-results junit "$stage"
 
-shopt -s nullglob
-sources=(.lanes/*/src/allure-results-*)
-for d in "${sources[@]}"; do
-  [ -d "$d" ] && cp -r "$d"/. allure-results/
+for d in .lanes/*/src/allure-results-*; do
+  if [ -d "$d" ]; then cp -r "$d"/. allure-results/; fi
 done
-junit_files=(.lanes/*/src/junit-*.xml)
-if [ "${#junit_files[@]}" -gt 0 ]; then
-  step merge-junit "$PY_IMAGE" -- python "$here/ci/merge_junit.py" junit/junit-merged.xml "${junit_files[@]}"
+set --
+for f in .lanes/*/src/junit-*.xml; do
+  if [ -f "$f" ]; then set -- "$@" "$f"; fi
+done
+# what the lane uid reads: the merged results and the junit files (the agent's own after reap)
+chmod -R a+rX allure-results 2>/dev/null || true
+if [ "$#" -gt 0 ]; then
+  chmod a+r "$@" 2>/dev/null || true
+  step merge-junit "$PY_IMAGE" -- python "$here/ci/merge_junit.py" junit/junit-merged.xml "$@"
 fi
 
 have_results=0
 if [ -n "$(ls -A allure-results)" ]; then
   have_results=1
   mkdir -p "$allure_cache"
+  chmod a+rwx "$allure_cache" 2>/dev/null || true
   step allure "$ALLURE_IMAGE" -v "$allure_cache:$allure_cache" -e "ALLURE_TOOL_CACHE=$allure_cache" -- \
-    bash "$here/scripts/allure_report.sh" allure-results allure-report "$history_dir"
+    bash "$here/scripts/allure_report.sh" allure-results "$stage/allure-report" "$history_dir"
+  if [ -d "$stage/allure-report" ]; then
+    mv "$stage/allure-report" allure-report
+  fi
   if [ -d allure-report/history ]; then
     cp -r allure-report/history allure-history
   fi
 fi
+rm -rf "$stage"
 
 summary=ci-summary/summary.md
 if [ "$have_results" -eq 1 ]; then
@@ -192,22 +207,24 @@ EOF
   fi
   echo '</pre></details>'
   echo '<h2>Inner bounds that ran out</h2>'
-  expired=(.lanes/*/evidence/*.expired)
-  if [ "${#expired[@]}" -eq 0 ]; then
+  any_expired=0
+  for e in .lanes/*/evidence/*.expired; do
+    [ -f "$e" ] || continue
+    [ "$any_expired" -eq 1 ] || echo '<ul>'
+    any_expired=1
+    lane=${e#.lanes/}; lane=${lane%%/*}
+    printf '<li><span class="badge bad">%s</span> %s</li>\n' "$lane" "$(html_escape < "$e")"
+  done
+  if [ "$any_expired" -eq 0 ]; then
     echo '<p class="muted">None: no lane hit a scripts/run_bounded.sh bound.</p>'
   else
-    echo '<ul>'
-    for e in "${expired[@]}"; do
-      lane=${e#.lanes/}; lane=${lane%%/*}
-      printf '<li><span class="badge bad">%s</span> %s</li>\n' "$lane" "$(html_escape < "$e")"
-    done
     echo '</ul>'
   fi
   echo '</body></html>'
 } > ci-summary/index.html
 
 cat ci-summary/counts.txt
-if [ "${#failed[@]}" -gt 0 ]; then
-  echo "ci/jenkins-report.sh: the report is incomplete, failed sub-steps: ${failed[*]}" >&2
+if [ -n "$failed" ]; then
+  echo "ci/jenkins-report.sh: the report is incomplete, failed sub-steps: $failed" >&2
   exit 1
 fi

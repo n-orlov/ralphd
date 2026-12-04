@@ -1,13 +1,18 @@
 """The controller's report step runs in containers (PRD E.6, steer 007, docs/ci.md "The report step"):
-ci/jenkins-report.sh calls no interpreter of the agent. Its merge, summary and counts run in the
-pinned python image and Allure's Java in a digest-pinned multi-arch JRE image, each through
-ci/jenkins-step.sh with `--user`.
+ci/jenkins-report.sh calls no interpreter of the agent, bash included. Its merge, summary and
+counts run in the pinned python image and Allure's Java in a digest-pinned multi-arch JRE image,
+each through ci/jenkins-step.sh as the lane uid 1000:1000 (`--user`).
 
-The script runs for real over fixture lane results. PATH holds a `python3`, `python` and `java`
-trap that records any call and exits non-zero, and a `docker` stub that records its arguments and
-runs the inner command locally (the interpreter by absolute path, so the trap never answers it).
-A copy of the script with one step planted back onto the host's python3 hits the trap, and a copy
-with a failing step names it on the console."""
+The script runs for real over fixture lane results, under an agent PATH that offers only what
+docs/ci.md says an agent provides: a POSIX sh (/bin/sh, dash on the lane image) and the file tools
+the report names, plus a `docker` stub. PATH also holds a `python3`, `python`, `java` and `bash`
+trap that records any call and exits non-zero, and an `id` that answers 2100:2200, an agent account
+that is not the lane's. The docker stub records its arguments and runs the inner command locally
+with a container PATH of its own (where `python` is this interpreter), so the trap never answers a
+containerised step. A copy of the script with one step planted back onto the host's python3 hits
+the trap, and a copy with a failing step names it on the console. The other two scripts the
+Jenkinsfile's post block runs on the agent (ci/jenkins-reap.sh, ci/jenkins-coverage.sh) run under
+the same PATH."""
 
 from __future__ import annotations
 
@@ -25,7 +30,12 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 PY_IMAGE = "python:3.12.3@sha256:" + "ab" * 32
 WHEELHOUSE = "/opt/wheelhouse-under-test"
-TRAPPED = ("python3", "python", "java")
+TRAPPED = ("python3", "python", "java", "bash")
+LANE_USER = "1000:1000"
+# What an agent offers besides docker (docs/ci.md "The report step"): a POSIX sh and these tools.
+AGENT_TOOLS = ("sh", "cp", "mv", "mkdir", "rm", "chmod", "ls", "sed", "awk", "grep", "cat",
+               "dirname")
+POST_BLOCK_SCRIPTS = ("ci/jenkins-reap.sh", "ci/jenkins-coverage.sh", "ci/jenkins-report.sh")
 
 DOCKER_STUB = f"""#!{sys.executable}
 import json, os, subprocess, sys
@@ -52,8 +62,10 @@ while i < len(args) and args[i].startswith("-"):
 image, command = args[i], args[i + 1:]
 if os.environ.get("FAKE_DOCKER_FAIL") == image:
     sys.exit(int(os.environ.get("FAKE_DOCKER_FAIL_CODE", "125")))
-if command and command[0] in ("python", "python3"):
-    command = [{sys.executable!r}] + command[1:]
+if os.environ.get("FAKE_DOCKER_NOEXEC"):
+    sys.exit(0)
+# the container's own PATH: its python (this interpreter), its sh and bash, never the agent's
+env["PATH"] = os.environ["FAKE_CONTAINER_PATH"]
 sys.exit(subprocess.run(command, env=env, cwd=cwd).returncode)
 """
 
@@ -66,14 +78,31 @@ def _executable(path: Path, text: str) -> Path:
 
 @pytest.fixture
 def agent(tmp_path):
-    """An agent that offers docker (a stub) and traps every interpreter the report must not use."""
+    """An agent that offers docker (a stub), a POSIX sh and a few file tools, answers `id` with an
+    account that is not the lane's, and traps every interpreter the report must not use."""
     bindir = tmp_path / "agent-bin"
     bindir.mkdir()
+    for name in AGENT_TOOLS:
+        real = "/bin/sh" if name == "sh" else shutil.which(name, path="/usr/bin:/bin")
+        assert real, f"this host lacks {name}"
+        (bindir / name).symlink_to(real)
     traps = tmp_path / "trap-calls.log"
     for name in TRAPPED:
         _executable(bindir / name, f'#!/bin/sh\necho "{name} $*" >> "{traps}"\nexit 97\n')
+    _executable(bindir / "id", '#!/bin/sh\ncase "$1" in -u) echo 2100 ;; -g) echo 2200 ;; '
+                               '*) echo "uid=2100 gid=2200" ;; esac\n')
     _executable(bindir / "docker", DOCKER_STUB)
+    container = tmp_path / "container-bin"
+    container.mkdir()
+    for name in ("python", "python3"):
+        (container / name).symlink_to(sys.executable)
     return bindir, traps
+
+
+def _agent_env(tmp_path, bindir: Path, **extra) -> dict:
+    return {"PATH": str(bindir), "HOME": str(tmp_path / "home"),
+            "FAKE_CONTAINER_PATH": f"{tmp_path / 'container-bin'}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            **extra}
 
 
 def _lane_results(workspace: Path) -> None:
@@ -122,12 +151,9 @@ def _run_report(tmp_path, agent, repo: Path = REPO, *, extra_env=None, args=()):
     _lane_results(workspace)
     cache = _seed_allure_cache(tmp_path / "tool-cache", repo)
     log = tmp_path / "docker-calls.log"
-    env = {
-        "PATH": f"{bindir}{os.pathsep}/usr/bin{os.pathsep}/bin",
-        "HOME": str(tmp_path / "home"), "PY_IMAGE": PY_IMAGE, "WHEELHOUSE": WHEELHOUSE,
-        "ALLURE_TOOL_CACHE": str(cache), "FAKE_DOCKER_LOG": str(log), "LINT_RESULT": "passing",
-        **(extra_env or {}),
-    }
+    env = _agent_env(tmp_path, bindir, PY_IMAGE=PY_IMAGE, WHEELHOUSE=WHEELHOUSE,
+                     ALLURE_TOOL_CACHE=str(cache), FAKE_DOCKER_LOG=str(log),
+                     LINT_RESULT="passing", **(extra_env or {}))
     proc = subprocess.run([str(repo / "ci" / "jenkins-report.sh"), *args], cwd=workspace, env=env,
                           capture_output=True, text=True, timeout=120)
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -155,6 +181,21 @@ def test_the_report_never_calls_an_interpreter_of_the_agent(tmp_path, agent):
     assert (workspace / "ci-summary" / "index.html").is_file()
     assert (workspace / "allure-report" / "index.html").is_file()
     assert proc.stdout.split()[-4:] == ["pass=2", "fail=1", "skip=0", "flaky=0"]
+    # the lane uid wrote it with umask 0, so the agent's own account can archive and delete it
+    assert (workspace / "junit" / "junit-merged.xml").stat().st_mode & 0o666 == 0o666
+    assert not (workspace / ".allure-report-stage").exists()
+
+
+def test_the_agent_offers_no_bash_and_the_report_scripts_are_posix_sh(tmp_path, agent):
+    bindir, _ = agent
+    assert shutil.which("bash", path=str(bindir)) == str(bindir / "bash"), "bash is the trap"
+    for rel in POST_BLOCK_SCRIPTS + ("ci/jenkins-step.sh",):
+        first = (REPO / rel).read_text().splitlines()[0]
+        assert first == "#!/bin/sh", f"{rel} needs more than a POSIX sh: {first}"
+        dash = shutil.which("dash")
+        if dash:
+            check = subprocess.run([dash, "-n", str(REPO / rel)], capture_output=True, text=True)
+            assert check.returncode == 0, f"{rel} is not POSIX sh: {check.stderr}"
 
 
 def test_every_tool_runs_in_the_pinned_image_as_a_user_with_the_wheelhouse_read_only(tmp_path, agent):
@@ -171,7 +212,7 @@ def test_every_tool_runs_in_the_pinned_image_as_a_user_with_the_wheelhouse_read_
     for call in runs:
         assert "--user" in call, f"a step runs as the image's own user: {call}"
         user = call[call.index("--user") + 1]
-        assert user == f"{os.getuid()}:{os.getgid()}"
+        assert user == LANE_USER, f"a step runs as the agent's account, not the lane uid: {call}"
         assert f"{WHEELHOUSE}:{WHEELHOUSE}:ro" in call, f"the wheelhouse is not read-only: {call}"
     # the pin is a multi-arch image's digest: no architecture is chosen in this script
     assert "x64" not in script and "x86_64" not in script and "aarch64" not in script
@@ -224,7 +265,7 @@ def test_the_report_without_its_image_stops_with_a_message_naming_it(tmp_path, a
     bindir, traps = agent
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    env = {"PATH": f"{bindir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp_path)}
+    env = _agent_env(tmp_path, bindir)
     proc = subprocess.run([str(REPO / "ci" / "jenkins-report.sh")], cwd=workspace, env=env,
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode != 0
@@ -251,8 +292,8 @@ def test_no_line_of_the_report_script_runs_an_interpreter_outside_a_step():
 def test_the_step_wrapper_passes_the_exit_status_through_and_names_the_sub_step(tmp_path, agent):
     bindir, _ = agent
     log = tmp_path / "docker.log"
-    env = {"PATH": f"{bindir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp_path),
-           "FAKE_DOCKER_LOG": str(log), "FAKE_DOCKER_FAIL": "img:1", "FAKE_DOCKER_FAIL_CODE": "9"}
+    env = _agent_env(tmp_path, bindir, FAKE_DOCKER_LOG=str(log), FAKE_DOCKER_FAIL="img:1",
+                     FAKE_DOCKER_FAIL_CODE="9")
     wrapper = str(REPO / "ci" / "jenkins-step.sh")
     bad = subprocess.run([wrapper, "demo", "img:1", "--", "true"], cwd=tmp_path, env=env,
                          capture_output=True, text=True, timeout=30)
@@ -262,9 +303,48 @@ def test_the_step_wrapper_passes_the_exit_status_through_and_names_the_sub_step(
                           env=env, capture_output=True, text=True, timeout=30)
     assert good.returncode == 0 and good.stderr == ""
     call = json.loads(log.read_text().splitlines()[-1])
-    assert call[:3] == ["run", "--rm", "--user"]
+    assert call[:4] == ["run", "--rm", "--user", LANE_USER]
     assert f"{tmp_path}:{tmp_path}" in call and call[call.index("-w") + 1] == str(tmp_path)
-    assert call[-2:] == ["img:2", "true"]
+    assert call[call.index("img:2"):] == ["img:2", "sh", "-c", 'umask 0 && exec "$@"',
+                                          "jenkins-step", "true"]
+    assert call[call.index("img:2") - 2:call.index("img:2")] == ["-e", "X=1"]
     usage = subprocess.run([wrapper, "demo", "img:2", "true"], cwd=tmp_path, env=env,
                            capture_output=True, text=True, timeout=30)
     assert usage.returncode == 2 and "missing --" in usage.stderr
+
+
+@pytest.mark.parametrize("script", ["ci/jenkins-reap.sh", "ci/jenkins-coverage.sh"])
+def test_the_post_blocks_other_agent_side_scripts_need_only_sh_and_docker(tmp_path, agent, script):
+    """The post block's reap and coverage steps run on the agent too: under the same PATH (no bash,
+    no python) they reach docker and finish, so a missing host tool cannot set the build UNSTABLE."""
+    bindir, traps = agent
+    workspace = tmp_path / "workspace"
+    (workspace / ".lanes" / "unit-01" / "src").mkdir(parents=True)
+    (workspace / ".lanes" / "unit-01" / "src" / ".coverage.unit-01").write_text("data")
+    log = tmp_path / "docker.log"
+    env = _agent_env(tmp_path, bindir, PY_IMAGE=PY_IMAGE, WHEELHOUSE=WHEELHOUSE,
+                     FAKE_DOCKER_LOG=str(log), FAKE_DOCKER_NOEXEC="1", BUILD_TAG="jenkins-x-1")
+    proc = subprocess.run([str(REPO / script), PY_IMAGE], cwd=workspace, env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert not traps.exists(), traps.read_text()
+    runs = [json.loads(line) for line in log.read_text().splitlines()
+            if json.loads(line)[0] == "run"]
+    assert len(runs) == 1 and _image_of(runs[0]) == PY_IMAGE
+    if script.endswith("coverage.sh"):
+        assert (workspace / "coverage" / ".coverage.unit-01").is_file()
+        assert "combining 1 per-shard data files" in proc.stdout
+
+
+def test_the_post_block_runs_only_posix_sh_scripts_on_the_agent():
+    """Every `sh '...'` the Jenkinsfile's post block runs on the agent is git or one of the
+    POSIX sh scripts above, so it cannot fail for a missing or broken bash or python."""
+    text = (REPO / "Jenkinsfile").read_text()
+    post = text[text.index("\n  post {"):]
+    post = post[:post.index("archiveArtifacts")]
+    commands = re.findall(r"\bsh\s+'([^']*)'", post)
+    assert commands, "the post block runs nothing on the agent"
+    for command in commands:
+        word = command.split()[0]
+        assert word == "git" or word in POST_BLOCK_SCRIPTS, (
+            f"the post block runs a host tool outside the POSIX sh scripts: {command}")
