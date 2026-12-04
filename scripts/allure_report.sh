@@ -30,10 +30,12 @@ set -euo pipefail
 ALLURE_VERSION="2.34.1"
 ALLURE_SHA256="df13c5883429edd5041a24d6d072a8944e65274d1d76a441fd45d2585511349a"
 JRE_VERSION="21.0.8+9"
-JRE_SHA256="968c283e104059dae86ea1d670672a80170f27a39529d815843ec9c1f0fa2a03"
+# One pinned JRE per architecture the fleet runs (sha256 as published beside each Temurin archive).
+JRE_SHA256_X64="968c283e104059dae86ea1d670672a80170f27a39529d815843ec9c1f0fa2a03"
+JRE_SHA256_ARM64="f54f6e2a907c4aef95ce6d7388474c6d5d87ae87899dd309561672bcfda9121e"
 
 ALLURE_DEFAULT_URL="https://repo.maven.apache.org/maven2/io/qameta/allure/allure-commandline/${ALLURE_VERSION}/allure-commandline-${ALLURE_VERSION}.tgz"
-JRE_DEFAULT_URL="https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.8%2B9/OpenJDK21U-jre_x64_linux_hotspot_21.0.8_9.tar.gz"
+JRE_URL_BASE="https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.8%2B9"
 
 die() { echo "allure_report.sh: $1" >&2; exit "${2:-1}"; }
 
@@ -90,11 +92,15 @@ fetch_verified "Allure CLI ${ALLURE_VERSION}" "${ALLURE_CLI_URL:-$ALLURE_DEFAULT
   "$ALLURE_SHA256" "$CACHE_BASE/allure/${ALLURE_VERSION}/x64"
 
 if ! command -v java >/dev/null 2>&1; then
-  [ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ] \
-    || die "no java on PATH and no pinned JRE for $(uname -s)-$(uname -m)" 5
-  fetch_verified "Temurin JRE ${JRE_VERSION}" "${ALLURE_JRE_URL:-$JRE_DEFAULT_URL}" \
-    "$JRE_SHA256" "$CACHE_BASE/temurin-jre/${JRE_VERSION}/x64"
-  export JAVA_HOME="$CACHE_BASE/temurin-jre/${JRE_VERSION}/x64"
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) jre_arch=x64; jre_sha=$JRE_SHA256_X64 ;;
+    Linux-aarch64|Linux-arm64) jre_arch=aarch64; jre_sha=$JRE_SHA256_ARM64 ;;
+    *) die "no java on PATH and no pinned JRE for $(uname -s)-$(uname -m)" 5 ;;
+  esac
+  jre_url="$JRE_URL_BASE/OpenJDK21U-jre_${jre_arch}_linux_hotspot_21.0.8_9.tar.gz"
+  fetch_verified "Temurin JRE ${JRE_VERSION}" "${ALLURE_JRE_URL:-$jre_url}" \
+    "$jre_sha" "$CACHE_BASE/temurin-jre/${JRE_VERSION}/$jre_arch"
+  export JAVA_HOME="$CACHE_BASE/temurin-jre/${JRE_VERSION}/$jre_arch"
   export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
