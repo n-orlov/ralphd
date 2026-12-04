@@ -25,6 +25,7 @@ import pytest
 from _pytest.mark.expression import Expression
 
 from tests import tier_layers
+from tests.jenkinsfile_text import _without_docker_auth
 
 REPO = Path(__file__).resolve().parents[3]
 JENKINSFILE = REPO / "Jenkinsfile"
@@ -45,7 +46,7 @@ RETRY = "retry(count: 2, conditions: [agent(), nonresumable()])"
 # --- reading the Jenkinsfile ---------------------------------------------------------------
 
 def _code(text: str) -> str:
-    return "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
+    return _without_docker_auth("\n".join(l for l in text.splitlines() if not l.strip().startswith("//")))
 
 
 def _braces(text: str, start: int) -> str:
@@ -937,6 +938,8 @@ def test_the_gate_pytest_selections_are_the_plans_markers_and_the_browser_gate(p
 
 def _plant(tmp_path: Path, source: Path, old: str, new: str, *, name: str = "planted") -> Path:
     text = source.read_text()
+    if source.name == "Jenkinsfile":
+        text = _without_docker_auth(text)  # the anchors are the pipeline's structure, not its login wrapper
     assert old in text, f"{name}: anchor {old!r} not found in {source.name}"
     out = tmp_path / f"{name}-{source.name}"
     out.write_text(text.replace(old, new, 1))

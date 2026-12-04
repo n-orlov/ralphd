@@ -52,7 +52,7 @@ or `docker start` (or `docker container ...` of these) in a host-run script othe
 wrappers as an offence, and so a docker subcommand it cannot read (computed, or after a global
 option). The one named exception is `ci/jenkins-reap.sh`, which hands the workspace back to the
 agent's account as root (`--user 0:0`), an identity the wrappers never take. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
-`ci/jenkins-images.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
+`ci/jenkins-images.sh`, `ci/jenkins-docker-login.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
 `ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh` and
 `ci/jenkins-arm64-worker.sh`. The scripts that only run inside a lane's container
 (`ci/jenkins-lane-entry.sh`, `ci/jenkins-tier.sh`, `ci/jenkins-venv.sh`) may use bash and python.

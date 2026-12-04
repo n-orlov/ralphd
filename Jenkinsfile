@@ -74,17 +74,7 @@ def withDockerAuth(Closure body) {
   try {
     withEnv(['DOCKER_AUTH_CFG=' + cfg]) {
       withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'DOCKER_AUTH_USER', passwordVariable: 'DOCKER_AUTH_PASS')]) {
-        ok = sh(returnStatus: true, script: '''
-          set -eu
-          rm -rf "$DOCKER_AUTH_CFG"
-          mkdir -p "$DOCKER_AUTH_CFG"
-          # a fresh config dir hides the user's CLI plugins (buildx, compose); keep them reachable
-          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$DOCKER_AUTH_CFG/cli-plugins"; fi
-          printf %s "$DOCKER_AUTH_PASS" | DOCKER_CONFIG="$DOCKER_AUTH_CFG" docker login -u "$DOCKER_AUTH_USER" --password-stdin >/dev/null
-          chmod 777 "$DOCKER_AUTH_CFG"
-          chmod 644 "$DOCKER_AUTH_CFG/config.json"
-          echo "docker hub: logged in as $DOCKER_AUTH_USER on $(hostname)"
-        ''') == 0
+        ok = sh(returnStatus: true, script: 'ci/jenkins-docker-login.sh') == 0
       }
     }
   } catch (err) {

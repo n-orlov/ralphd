@@ -1375,7 +1375,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # v0.40.2: +1 module (tests/unit/test_prd_brief.py) and the source-file nodes for
     # engine/prd_brief.py, measured `-m unit --collect-only` -> 1547/83; its review
     # fixes' retry tests, measured -> 1550/83.
-    "unit": {"tests": 1637, "modules": 83},
+    # The Docker Hub login's guard (eight tests in test_jenkinsfile_guard.py), measured -> 1645/83.
+    "unit": {"tests": 1645, "modules": 83},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch

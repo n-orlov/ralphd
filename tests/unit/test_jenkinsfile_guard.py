@@ -133,39 +133,7 @@ FORBIDDEN_IN_PIPELINE = ("ghcr.io", "docker push", "docker login", "GITHUB_",
 
 # --- reading the Jenkinsfile ---------------------------------------------------
 
-AUTH_HELPERS = ("dockerAuthId", "withDockerAuth", "authNode")
-
-
-def _close_of(text: str, open_at: int) -> int:
-    """The index of the `}` closing the `{` at `open_at`."""
-    depth = 0
-    for i in range(open_at, len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return i
-    return len(text) - 1
-
-
-def _without_docker_auth(code: str) -> str:
-    """The pipeline as the structure checks read it: the Docker Hub login (withDockerAuth, authNode)
-    is a transparent wrapper, checked on its own (test_docker_hub_login_*), so the helpers' definitions
-    go, `script { withDockerAuth { body } }` is `body` and `authNode(` is `node(`."""
-    for name in AUTH_HELPERS:
-        m = re.search(r"\ndef " + name + r"\([^)]*\) \{", code)
-        if m:
-            code = code[:m.start()] + code[_close_of(code, m.end() - 1) + 1:]
-    while True:
-        m = re.search(r"[ \t]*script \{\n[ \t]*withDockerAuth \{\n", code)
-        if not m:
-            break
-        inner_close = _close_of(code, m.end() - 2)
-        outer_close = _close_of(code, m.start() + code[m.start():].index("{"))
-        body = "\n".join(l[4:] if l.startswith("    ") else l for l in code[m.end():inner_close].rstrip(" \t").split("\n"))
-        code = code[:m.start()] + body + code[outer_close + 1:].removeprefix("\n")
-    return code.replace("authNode(", "node(")
+from tests.jenkinsfile_text import AUTH_HELPERS, _close_of, _without_docker_auth  # noqa: F401
 
 
 def _code(text: str) -> str:
@@ -1436,8 +1404,8 @@ def docker_hub_login_problems(jf: str, lane_script: str) -> list[str]:
         problems.append("the pipeline pushes to a registry")
     for need, why in (
         ("withCredentials([usernamePassword(credentialsId: id,", "the login does not take the credential its id parameter names"),
-        ("--password-stdin", "the token is not given to docker login on stdin"),
         ("pwd(tmp: true)", "the config is not a throwaway directory beside the workspace"),
+        ("ci/jenkins-docker-login.sh", "the login is not done by ci/jenkins-docker-login.sh"),
         ("finally {", "the config is not removed when the node's work ends"),
         ("FlowInterruptedException", "an abort is swallowed as a login failure"),
     ):
@@ -1461,6 +1429,11 @@ def docker_hub_login_problems(jf: str, lane_script: str) -> list[str]:
         body = _block(outside, m.end() - len("steps {"))
         if "withDockerAuth {" not in body:
             problems.append("a declarative agent stage whose steps do not log in to Docker Hub")
+    login = (REPO / "ci" / "jenkins-docker-login.sh").read_text()
+    if "--password-stdin" not in login or re.search(r"docker login[^\n]*(-p |--password )", login):
+        problems.append("the token is not given to docker login on stdin")
+    if "docker login" in lane_script:
+        problems.append("the lane script logs in itself")
     if "DOCKER_CONFIG" not in lane_script or "-e DOCKER_CONFIG=/tmp/.docker-hub" not in lane_script:
         problems.append("the lane container does not get the node's Docker Hub config")
     return problems
@@ -1473,8 +1446,8 @@ def test_docker_hub_login_is_a_pull_only_wrapper_every_node_goes_through():
 @pytest.mark.parametrize("name,old,new", [
     ("login-outside-the-helper", "def authNode(String label, Closure body) {",
      "def stray() { sh 'docker login' }\ndef authNode(String label, Closure body) {"),
-    ("token-not-on-stdin", "--password-stdin", "-p x"),
     ("config-never-removed", "rm -rf \"$DOCKER_AUTH_CFG\" || true", "true"),
+    ("login-script-dropped", "script: 'ci/jenkins-docker-login.sh'", "script: 'true'"),
     ("abort-swallowed", "FlowInterruptedException", "SomethingElse"),
     ("bare-node", "  authNode(imageAgentLabel()) {", "  node(imageAgentLabel()) {"),
     ("push-added", "def authNode(String label, Closure body) {",
