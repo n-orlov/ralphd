@@ -1877,6 +1877,19 @@ LAYOUT_BAD = {
         "tests/conftest.py": (
             "def pytest_collection_modifyitems(items):\n    for item in items:\n"
             "        if '/component/' in item.nodeid:\n            item.add_marker('unit')\n")},
+    # Two more of the same rule: a bound method reached through functools.partial in the last
+    # collection hook (pytest_collection_finish), and a Mark appended to the item's own_markers
+    # without add_marker at all.
+    "contradictory-marker-through-a-partial-in-collection-finish": {
+        "tests/unit/test_z.py": "def test_z():\n    pass\n",
+        "tests/unit/conftest.py": (
+            "import functools\n\n\ndef pytest_collection_finish(session):\n"
+            "    for item in session.items:\n        functools.partial(item.add_marker, 'e' + '2e')()\n")},
+    "contradictory-marker-appended-to-own-markers": {
+        "tests/e2e/test_z.py": "def test_z():\n    pass\n",
+        "tests/e2e/conftest.py": (
+            "import pytest\n\n\ndef pytest_itemcollected(item):\n"
+            "    item.own_markers.append(getattr(pytest.mark, 'comp' + 'onent').mark)\n")},
 }
 # The cases only the collect-only session sees: the lane must name the item (`<module>::...`) and
 # say it carries the marker at collection, not merely fail.
@@ -1885,6 +1898,8 @@ LAYOUT_BAD_AT_COLLECTION = {
     "contradictory-marker-through-operator-methodcaller",
     "contradictory-marker-named-through-a-dict-lookup",
     "contradictory-marker-from-a-conftest-outside-the-layers",
+    "contradictory-marker-through-a-partial-in-collection-finish",
+    "contradictory-marker-appended-to-own-markers",
 }
 FAKE_RUFF = "#!/usr/bin/env bash\necho \"ruff stub: ${FAKE_RUFF_STATUS:-0}\"\nexit \"${FAKE_RUFF_STATUS:-0}\"\n"
 FAKE_VENV = "#!/usr/bin/env bash\nexit 0\n"
