@@ -217,11 +217,18 @@ label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser 
 keep their own label on the retry. There is no retry around the Gate stage or a whole lane group.
 
 The gate widens with the agents that carry its labels. `AGENT_LABEL` is the label expression the
-unit and component shards ask for, and Prepare itself, lint and the controller run on it too.
-`DOCKER_AGENT_LABEL` is the label of a docker-capable agent: Prepare's image step (`onImageAgent`)
-and the e2e-gate shards ask for it (empty means `AGENT_LABEL`), while the rest of Prepare stays on
-`AGENT_LABEL`. `FALLBACK_AGENT_LABEL` is where a shard whose agent was lost asks on its one more
-try. Each is a job parameter, so widening is a change of those values on the job, never of a file in the repository: give `AGENT_LABEL` an expression that matches more
+unit and component shards ask for, and lint, the controller and Prepare's own agent run on it too:
+Prepare's reap, the wheelhouse of that agent's architecture and the shard plan run there. From inside that agent,
+Prepare also enters nodes of other labels for two pieces of work. `prepareOtherWheelhouses` visits
+one node of each other label in `stageLabels()` (`DOCKER_AGENT_LABEL`, `FALLBACK_AGENT_LABEL`
+when set, the lanes' labels, and `ARM64_AGENT_LABEL` on a nightly build) and builds a wheelhouse
+there when that node's architecture has none yet. The image step (`onImageAgent`) runs on one node of
+`DOCKER_AGENT_LABEL` when it is set and differs from `AGENT_LABEL`, and on Prepare's own agent
+otherwise. `DOCKER_AGENT_LABEL` is the label of a docker-capable agent: the image step and the
+e2e-gate shards ask for it (empty means `AGENT_LABEL`). `FALLBACK_AGENT_LABEL` is where a shard
+whose agent was lost asks on its one more try, so Prepare's wheelhouse visit reaches it too. Each
+is a job parameter, so widening is a change of those values on the job, never of a file in the
+repository: give `AGENT_LABEL` an expression that matches more
 agents or executors, and every shard stage takes a free slot of it at once. No shard takes a
 build-wide lock, and the one L2 lock a docker shard takes is per node, so shards on different nodes
 never wait on one another. With none of them set the same stages queue on the one default agent and
