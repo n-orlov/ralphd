@@ -31,6 +31,7 @@ CLAUDE_HATS = ("planning", "worker", "verify", "review", "reflect", "steer")
 # the engine's own job.yaml for an L2 scenario: short ladders, no sleeping out a backoff
 JOB = {"iterations": 12, "max_approaches": 3, "on_complete": "exit",
        "operator_input_needed_pause": False, "route_task_selection": False,
+       "prd_brief": False,
        "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0}
 DEFAULT_DEADLINE = 60.0
 FAULT_EXIT = 3

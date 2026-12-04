@@ -27,7 +27,8 @@ What it does, in order:
    for pi), `setting_sources=[]`, no persisted
    session, `skills=[]` (the CLI's bundled skills off), `bypassPermissions`,
    cwd = the workspace, exactly the six built-in tools in `BUILTIN_TOOLS`, no
-   `max_turns`, and the effort row of `EFFORT_TABLE`.
+   `max_turns`, and the effort row of `EFFORT_TABLE` (a `no_tools` call --
+   the brief hat's -- gets no tools and `max_turns=1`).
 5. For every SDK message prints one raw envelope
    (`{"type": "ralphd.claude_raw", "raw": {"kind": ..., ...}}`) and then the
    pi events `Normaliser.feed` makes of it. SDK errors end the stream with an
@@ -302,7 +303,9 @@ def build_options(cfg: dict, cli: str, stderr_cb) -> ClaudeAgentOptions:
     sp = system_prompt(list(cfg.get("skills") or []), hat_tools)
     return ClaudeAgentOptions(
         cli_path=cli,
-        tools=list(BUILTIN_TOOLS),
+        # v0.40.2: a text-only side call (the brief hat) gets no tools at
+        # all (the SDK's empty list is the CLI's `--tools ""`) and one turn.
+        tools=[] if cfg.get("no_tools") else list(BUILTIN_TOOLS),
         permission_mode="bypassPermissions",
         setting_sources=[],
         # The SDK's documented "no skills" filter (initialize `skills: []`):
@@ -314,7 +317,7 @@ def build_options(cfg: dict, cli: str, stderr_cb) -> ClaudeAgentOptions:
         extra_args={"no-session-persistence": None},
         system_prompt=sp or None,
         mcp_servers=mcp_servers,
-        max_turns=None,
+        max_turns=1 if cfg.get("no_tools") else None,
         stderr=stderr_cb,
         env={"CLAUDE_CONFIG_DIR": cfg["config_dir"]},
         **effort_options(cfg.get("thinking"), cfg.get("effort")),

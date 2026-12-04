@@ -51,9 +51,12 @@ def _template(ctl: Ctl, caps: str) -> None:
 
 
 def test_the_valid_keys_are_the_nine_model_hats_and_total():
+    # (the name predates v0.40.2's tenth hat, `brief`; it is kept so the
+    # node keeps its smoke/fast membership in tests/data/layers/)
     assert set(CAP_KEYS) == {"planning", "worker", "verify", "review", "plan_review",
-                             "reflect", "router", "steer", "verdict_gate", "total"}
-    assert len(CAP_KEYS) == 10
+                             "reflect", "router", "steer", "verdict_gate", "brief",
+                             "total"}
+    assert len(CAP_KEYS) == 11
 
 
 @pytest.mark.parametrize("flag", ["--spend-cap", "--spend-cap-approach"])

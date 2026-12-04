@@ -58,7 +58,7 @@ def test_default_run_writes_all_pi_for_every_hat(ctl):
     res = _start(ctl, "tst-h-default")
     assert res.returncode == 0, res.stderr
     assert _harnesses(ctl, "tst-h-default") == {h: "pi" for h in MODEL_HATS}
-    assert len(MODEL_HATS) == 9
+    assert len(MODEL_HATS) == 10
 
 
 def test_job_yaml_key_set_is_pre_wave_plus_harnesses(ctl):

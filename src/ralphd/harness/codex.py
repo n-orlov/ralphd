@@ -279,11 +279,15 @@ def version_gate(cli: str, version: str | None) -> dict | None:
     return None
 
 
-def build_argv(cli: str, workspace: str) -> list[str]:
+def build_argv(cli: str, workspace: str, no_tools: bool = False) -> list[str]:
     """The `codex` command line. The prompt is never an argument: the final `-`
-    makes it read the prompt from stdin."""
+    makes it read the prompt from stdin. A `no_tools` call (v0.40.2, the brief
+    hat's text-only side call) runs in codex's read-only sandbox instead of
+    bypassing it: codex has no switch that removes its shell."""
+    mode = (["--sandbox", "read-only"] if no_tools
+            else ["--dangerously-bypass-approvals-and-sandbox"])
     return [cli, "exec", "--json", "--skip-git-repo-check", "--ephemeral",
-            "-C", workspace, "--dangerously-bypass-approvals-and-sandbox", "-"]
+            "-C", workspace, *mode, "-"]
 
 
 # Environment the `codex` child must not inherit: the OpenAI credentials and
@@ -491,7 +495,7 @@ def _run(cfg: dict, prompt: str, norm: CodexNormaliser, out: _Out) -> int:
         prompt = f"{index}\n\n{prompt}"
     if mcp_servers(cfg):
         prompt = f"{hat_tool_prompt(list(cfg['hat_tools']))}\n\n{prompt}"
-    argv = build_argv(cli, cfg["workspace"])
+    argv = build_argv(cli, cfg["workspace"], bool(cfg.get("no_tools")))
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=cfg["workspace"], env=os.environ.copy(),

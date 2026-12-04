@@ -991,6 +991,12 @@ def _with_zero_backoff(job: dict, stub_env: dict | None) -> dict:
     out = dict(job)
     if "route_task_selection" not in out:
         out["route_task_selection"] = False
+    # v0.40.2: the PRD brief is on by default in production; off here for
+    # the same reason as routing just above (no scripted fake agent answers
+    # a brief side call). A module whose subject is the brief names
+    # `prd_brief: True` itself.
+    if "prd_brief" not in out:
+        out["prd_brief"] = False
     env = stub_env or {}
     named = any(key in out or _ZERO_BACKOFF_ENV_KEYS[key] in env
                 for key in _ZERO_BACKOFF_JOB_KEYS)
@@ -1342,6 +1348,13 @@ DEFAULT_SUPERVISOR_CFG = {
     # (`tests/test_router_task_selection.py`) or sets
     # `route_task_selection=True` explicitly.
     "route_task_selection": False,
+    # v0.40.2: `JobConfig.prd_brief` defaults `True` in production; every
+    # worker/verify/steer dispatch would first spend one side call on the
+    # brief hat, which no pre-existing scripted runner answers. Off here, the
+    # same precedent as `route_task_selection` just above; a module whose
+    # subject is the brief passes `cfg_defaults=False` or sets
+    # `prd_brief=True` explicitly.
+    "prd_brief": False,
 }
 
 _real_asyncio_sleep = asyncio.sleep

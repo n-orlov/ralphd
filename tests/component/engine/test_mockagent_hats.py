@@ -31,7 +31,7 @@ from tests.flowlib import events, flow_steps, status, tasks, wait_engine_exit
 REPO = Path(__file__).resolve().parents[3]
 FRONTENDS = ("pi", "claude", "codex")
 HATS = ("planning", "worker", "verify", "review", "plan_review", "verdict_gate", "steer",
-        "reflect", "router")
+        "reflect", "router", "brief")
 HARNESS = {"pi": "pi", "claude": "claude-code", "codex": "codex"}
 MODEL = {"pi": None, "claude": "anthropic/claude-sonnet-5-5", "codex": "aigw-openai/gpt-5"}
 STUB_DIRS = ("stub-pi", "stub-claude", "stub-codex")
@@ -45,6 +45,7 @@ HAT_JOB = {
     "verdict_gate": {"peer_verdict_gate": True},
     "reflect": {"reflect": True},
     "router": {"route_task_selection": True},
+    "brief": {"prd_brief": True, "vigilant": True},
 }
 
 
@@ -198,10 +199,31 @@ def _check_router(run):
     assert worker_ids[0] == "002", worker_ids          # the router's pick, not plan order
 
 
+def _check_brief(run):
+    generated = [e for e in events(run) if e.get("type") == "prd_brief.generated"]
+    assert len(generated) == 1, generated         # one PRD content, one summary
+    assert generated[0]["words"] >= 100, generated
+    assert (run.run_dir / "prd-brief.md").read_text().startswith("### Goal")
+    meta = json.loads((run.run_dir / "prd-brief.json").read_text())
+    assert meta["status"] == "ok" and meta["sha256"] == generated[0]["sha256"], meta
+    assert len(_hat_calls(run, "brief")) == 1
+    prompts = {p.parent.name: p.read_text()
+               for p in (run.run_dir / "iterations").glob("*/prompt.md")}
+    carrying = [n for n, text in prompts.items() if "## The big picture: PRD brief" in text]
+    for text in prompts.values():
+        has = "## The big picture: PRD brief" in text
+        is_worker_or_verify = "Role: Worker" in text or "Role: Verifier" in text
+        assert has == is_worker_or_verify, text[:400]
+        if has:
+            assert "#### Requirement map" in text
+            assert text.index("## The big picture") < text.index("## Job context")
+    assert carrying, sorted(prompts)
+
+
 CHECKS = {"planning": _check_planning, "worker": _check_worker, "verify": _check_verify,
           "review": _check_review, "plan_review": _check_plan_review,
           "verdict_gate": _check_verdict_gate, "steer": _check_steer,
-          "reflect": _check_reflect, "router": _check_router}
+          "reflect": _check_reflect, "router": _check_router, "brief": _check_brief}
 
 
 @pytest.mark.parametrize("hat", HATS)

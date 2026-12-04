@@ -348,9 +348,15 @@ def _migrate_legacy_model_config(raw: dict) -> dict:
 # (`tests/test_hat_model_routes.py`) covers a misconfigured ref here, per
 # requirement M's own note that an opt-in gate's unroutable model must fail
 # exactly like any other hat's, never silently degrade to "no gate".
+#
+# `brief` (v0.40.2): the side call that writes the PRD brief workers,
+# verifiers and the steer hat read (`engine/prd_brief.py`). Configured like
+# the router (`brief_model`/`models["brief"]`), and when nothing names it,
+# it resolves to whatever the router resolves to (`model_for`,
+# `harness_for`, `bundle_for`).
 MODEL_HATS: tuple[str, ...] = (
     "planning", "worker", "verify", "review", "reflect", "router", "steer",
-    "plan_review", "verdict_gate")
+    "plan_review", "verdict_gate", "brief")
 
 # The agent harnesses a hat can run on. `pi` is the default and the only one
 # every hat has always used; `claude-code` runs the hat on the Claude Code
@@ -867,6 +873,17 @@ class JobConfig:
     # override (task selection routing is a planning-time choice, not an
     # operational knob like the router's latency budget just above).
     route_task_selection: bool = True
+    # v0.40.2: the PRD brief (`engine/prd_brief.py`). `prd_brief` (on by
+    # default; `ralphctl start --no-prd-brief` or job.yaml `prd_brief: false`
+    # turns it off) makes the engine summarise the PRD once per PRD content
+    # hash on the `brief` hat and put the summary into the worker, task-verify
+    # and steer prompts. `brief_model` is that hat's own model key, resolved
+    # like `router_model` (see `model_for`), and `brief_timeout_s` bounds the
+    # one side call. Overridable with RALPHD_BRIEF_MODEL /
+    # RALPHD_BRIEF_TIMEOUT_S.
+    prd_brief: bool = True
+    brief_model: str | None = None
+    brief_timeout_s: float = 300.0
     pricing: dict = field(default_factory=dict)
     # Task 010 (#14): `none` (default) | `aws`. When `aws`, a route the
     # provider did not price (or priced with an implausible zero) is costed
@@ -1007,6 +1024,10 @@ class JobConfig:
             cfg.router_model = v
         if v := os.environ.get("RALPHD_ROUTER_TIMEOUT_S"):
             cfg.router_timeout_s = float(v)
+        if v := os.environ.get("RALPHD_BRIEF_MODEL"):
+            cfg.brief_model = v
+        if v := os.environ.get("RALPHD_BRIEF_TIMEOUT_S"):
+            cfg.brief_timeout_s = float(v)
         if v := os.environ.get("RALPHD_NOTIFIER_URL"):
             cfg.notifier_url = v
         if v := os.environ.get("RALPHD_HUB_BASE_URL"):
@@ -1041,6 +1062,8 @@ class JobConfig:
                 # a call that hangs cannot stall the loop; see
                 # `LoopSupervisor._ask_router` / `engine.router.decide`.
                 "routerTimeoutS": self.router_timeout_s,
+                # v0.40.2: the PRD brief side call's own time bound.
+                "briefTimeoutS": self.brief_timeout_s,
             },
             "flags": {
                 "vigilant": self.vigilant,
@@ -1072,6 +1095,9 @@ class JobConfig:
                 # task-selection pending step is ever routed through the
                 # router without reading job.yaml.
                 "routeTaskSelection": self.route_task_selection,
+                # v0.40.2: whether worker, task-verify and steer prompts
+                # carry the PRD brief.
+                "prdBrief": self.prd_brief,
             },
             # Task 010: the response-contract re-prompt policy (requirement
             # C). `retryMax` is re-prompts granted after the first attempt
@@ -1087,6 +1113,9 @@ class JobConfig:
                 # from -- `model_for("router")` resolves this, then `model`,
                 # unless `overrides["router"]` is set (checked first).
                 "routerModel": self.router_model,
+                # v0.40.2: the brief hat's own model key (`model_for("brief")`
+                # falls back to the router's resolution when unset).
+                "briefModel": self.brief_model,
                 "overrides": dict(self.model_overrides),
                 "thinking": self.thinking,
                 # Task 007 (requirement C): the per-hat thinking table
@@ -1133,6 +1162,14 @@ class JobConfig:
         never reaches here with one -- `load()` already translated it into
         `model_overrides` via `_migrate_legacy_model_config`.
         """
+        if phase == "brief":
+            # v0.40.2: `brief_model`, then the per-hat table's `brief`
+            # entry, then whatever the router resolves to.
+            if self.brief_model:
+                return self.brief_model
+            if override := self.model_overrides.get("brief"):
+                return override
+            return self.model_for("router")
         if phase == "router":
             if self.router_model:
                 return self.router_model
@@ -1170,6 +1207,9 @@ class JobConfig:
         `model_for` applies), `pi` when nothing is configured."""
         table = self.harnesses if isinstance(self.harnesses, dict) else {}
         key = hat if hat in MODEL_HATS else UNRECOGNISED_HAT_FALLBACK
+        if key == "brief" and not table.get("brief"):
+            # v0.40.2: an unconfigured brief hat runs where the router runs.
+            return self.harness_for("router")
         return table.get(key) or DEFAULT_HARNESS
 
     def billing_for(self, harness: str) -> tuple[str, str] | None:
@@ -1218,6 +1258,9 @@ class JobConfig:
         model = self.model_for(phase)
         harness = self.harness_for(phase)
         override = self.thinking_overrides.get(phase)
+        if override is None and phase == "brief":
+            # v0.40.2: the brief hat borrows the router's thinking entry.
+            override = self.thinking_overrides.get("router")
         if override is None:
             return HatBundle(model=model, thinking=self.thinking,
                               harness=harness)

@@ -1,8 +1,9 @@
-"""The nine hats, answered natively: which hat a prompt addresses, the default steps for it,
+"""The ten hats, answered natively: which hat a prompt addresses, the default steps for it,
 and the contract payload its ``claim`` step produces. Nothing here delegates to a stub program.
 
 The role markers are the lines the engine writes into each hat's prompt; the router's two
-questions carry no role line and are told apart by their opening sentence."""
+questions carry no role line and are told apart by their opening sentence, and so is the brief
+hat's summariser request (checked first: the PRD it carries may quote any role line)."""
 from __future__ import annotations
 
 import ast
@@ -24,6 +25,26 @@ ROLE_MARKERS = (
 )
 ROUTER_EDGE_MARKER = "has more than one legal next step"
 ROUTER_TASK_MARKER = "has more than one runnable candidate"
+BRIEF_MARKER = "You compress a software requirements document"
+# The brief hat's canned answer: the five sections the summariser prompt asks for, well over
+# the engine's 100-word floor, and no role line of any hat.
+BRIEF_TEXT = """### Goal
+The mockagent PRD asks for a small plan of two tasks to be implemented and verified, so the
+engine can walk every hat it reaches on the default path. This brief is canned by mockagent.
+### Scope and non-goals
+- In: the tasks the planner proposes, each worked once and checked once.
+- Out: anything the PRD does not name; no network, no real model.
+### Requirement map
+- R1: the first task, "task 1", meets "criteria 1".
+- R2: the second task, "task 2", meets "criteria 2".
+### Cross-cutting rules and invariants
+- Every task is done the way its requirement means it, not only its literal criterion.
+- The full PRD wins over this brief wherever the two disagree.
+- Operator steering outranks both the PRD and this brief.
+### How the pieces fit
+- R2 builds on R1: a narrow fix to the first task must not break the second one.
+- Review reads the whole PRD, so a task that passes alone can still be rejected there.
+"""
 
 DEFAULT_TASKS = [
     {"id": "001", "title": "task 1", "successCriteria": "criteria 1"},
@@ -32,6 +53,8 @@ DEFAULT_TASKS = [
 
 
 def detect_hat(prompt: str) -> str | None:
+    if BRIEF_MARKER in prompt:
+        return "brief"
     for marker, hat in ROLE_MARKERS:
         if marker in prompt:
             return hat
@@ -143,4 +166,7 @@ def claim(ctx, arg) -> tuple[str, dict | None]:
                                        **arg}
     if hat == "router":
         return _router(ctx, arg)
+    if hat == "brief":
+        # plain Markdown, no contract payload; a string arg replaces the canned brief
+        return (arg.get("verdict") or BRIEF_TEXT), None
     return "done", None     # a prompt that names no hat (a contract re-ask): no payload

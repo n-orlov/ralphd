@@ -235,7 +235,13 @@ def _killpg_not_own(pgid: int, sig: int) -> None:
 class AgentRunner(Protocol):
     """What the loop needs from a harness's runner: one iteration per
     `run(...)` call, the transcript written to `transcript`, and a way to
-    SIGINT the iteration in flight."""
+    SIGINT the iteration in flight.
+
+    `cwd` and `no_tools` (v0.40.2) are for a text-only side call (the brief
+    hat): the child runs in `cwd` instead of the workspace, with no tools
+    and no skills where the harness can switch them off (pi `--no-tools`;
+    claude-code `tools=[]` and one turn; codex a read-only sandbox, since it
+    has no switch for its shell)."""
 
     @property
     def running(self) -> bool: ...
@@ -249,7 +255,9 @@ class AgentRunner(Protocol):
                   startup_timeout_s: float | None = None,
                   extensions: list[str] | None = None,
                   hat_tools: list | None = None,
-                  spend_watch: spend_caps.SpendWatch | None = None
+                  spend_watch: spend_caps.SpendWatch | None = None,
+                  cwd: Path | None = None,
+                  no_tools: bool = False
                   ) -> IterationResult: ...
 
 
@@ -327,7 +335,8 @@ class _ChildProcessRunner:
                          transcript: Path, result: IterationResult,
                          timeout_s: float, startup_timeout_s: float | None,
                          *, model: str | None = None,
-                         spend_watch: spend_caps.SpendWatch | None = None
+                         spend_watch: spend_caps.SpendWatch | None = None,
+                         cwd: Path | None = None
                          ) -> IterationResult:
         """Run `cmd` to completion under the shared ladder and fill `result`.
 
@@ -347,7 +356,7 @@ class _ChildProcessRunner:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            cwd=str(self.workspace),
+            cwd=str(cwd or self.workspace),
             env=env,
             limit=STREAM_LIMIT,
             start_new_session=True,  # own pgid so SIGINT hits the agent, not the engine
@@ -709,6 +718,8 @@ class PiRunner(_ChildProcessRunner):
         extensions: list[str] | None = None,
         hat_tools: list | None = None,
         spend_watch: spend_caps.SpendWatch | None = None,
+        cwd: Path | None = None,
+        no_tools: bool = False,
     ) -> IterationResult:
         # `hat_tools` is the `AgentRunner` slot for a harness that wires
         # ralphd's hat tools itself; pi receives them as `extensions`
@@ -740,11 +751,13 @@ class PiRunner(_ChildProcessRunner):
             cmd += ["--thinking", thinking]
         elif effort:
             cmd += ["--thinking", effort]
+        if no_tools:
+            cmd += ["--no-tools"]
         env = self._child_env(extra_env)
         return await self._run_child(cmd, env, prompt, transcript,
                                      IterationResult(), timeout_s,
                                      startup_timeout_s, model=model,
-                                     spend_watch=spend_watch)
+                                     spend_watch=spend_watch, cwd=cwd)
 
 
 # The wrapper module `ClaudeCodeRunner` spawns, and the in-band signature of
@@ -858,6 +871,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         extensions: list[str] | None = None,
         hat_tools: list | None = None,
         spend_watch: spend_caps.SpendWatch | None = None,
+        cwd: Path | None = None,
+        no_tools: bool = False,
     ) -> IterationResult:
         # `extensions` are pi's `-e` files; this harness wires hat tools
         # from `hat_tools` instead, so it ignores them.
@@ -876,7 +891,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         config_dir = scratch / "config"
         config_dir.mkdir(parents=True, exist_ok=True)
         try:
-            skills = self._link_skills(config_dir / "skills")
+            skills = ([] if no_tools
+                      else self._link_skills(config_dir / "skills"))
             tool_names = [getattr(t, "name", t) for t in (hat_tools or ())]
             root = getattr(self._run_dir, "root", None)
             run_root = str(root) if root is not None else None
@@ -887,7 +903,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 "model": cli_model,
                 "thinking": thinking,
                 "effort": effort,
-                "workspace": os.path.abspath(self.workspace),
+                "workspace": os.path.abspath(cwd or self.workspace),
+                "no_tools": bool(no_tools),
                 "config_dir": str(config_dir),
                 "hat_tools": tool_names,
                 "run_root": run_root,
@@ -904,7 +921,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             self._raw_path = transcript.with_name(transcript.stem + ".claude.jsonl")
             return await self._run_child(cmd, env, prompt, transcript, result,
                                          timeout_s, startup_timeout_s,
-                                         model=model, spend_watch=spend_watch)
+                                         model=model, spend_watch=spend_watch,
+                                         cwd=cwd)
         finally:
             shutil.rmtree(config_dir, ignore_errors=True)
 
@@ -1209,6 +1227,8 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
         extensions: list[str] | None = None,
         hat_tools: list | None = None,
         spend_watch: spend_caps.SpendWatch | None = None,
+        cwd: Path | None = None,
+        no_tools: bool = False,
     ) -> IterationResult:
         # `extensions` are pi's `-e` files; this harness wires hat tools
         # from `hat_tools` instead, so it ignores them.
@@ -1220,7 +1240,7 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
         skills_dir = scratch / "skills"
         codex_home.mkdir(parents=True, exist_ok=True)
         try:
-            skills = self._link_skills(skills_dir)
+            skills = [] if no_tools else self._link_skills(skills_dir)
             tool_names = [getattr(t, "name", t) for t in (hat_tools or ())]
             root = getattr(self._run_dir, "root", None)
             run_root = str(root) if root is not None else None
@@ -1238,7 +1258,8 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
                 "model": model,
                 "thinking": thinking,
                 "effort": effort,
-                "workspace": os.path.abspath(self.workspace),
+                "workspace": os.path.abspath(cwd or self.workspace),
+                "no_tools": bool(no_tools),
                 "codex_home": str(codex_home),
                 "headers": header_names,
                 "hat_tools": tool_names,
@@ -1260,7 +1281,8 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
             self._stderr_log.touch(mode=0o600)
             return await self._run_child(cmd, env, prompt, transcript, result,
                                          timeout_s, startup_timeout_s,
-                                         model=model, spend_watch=spend_watch)
+                                         model=model, spend_watch=spend_watch,
+                                         cwd=cwd)
         finally:
             shutil.rmtree(codex_home, ignore_errors=True)
             shutil.rmtree(skills_dir, ignore_errors=True)

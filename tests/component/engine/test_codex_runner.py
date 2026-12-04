@@ -801,6 +801,21 @@ def test_argv_is_the_codex_exec_driver_with_no_prompt_argument(one_run):
     assert obs["cwd"] == str(tmp_path / "ws")
 
 
+
+def test_a_text_only_call_runs_read_only_in_the_given_cwd(tmp_path, monkeypatch):
+    """`no_tools` (the PRD brief's side call) swaps the sandbox bypass for
+    codex's read-only sandbox and points `-C` and the cwd at the scratch
+    directory it is handed, never the workspace."""
+    _setup(monkeypatch, tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result, obs, _ = _run(tmp_path, cwd=scratch, no_tools=True)
+    assert result.exit_code == 0
+    assert obs["argv"] == [
+        "exec", "--json", "--skip-git-repo-check", "--ephemeral",
+        "-C", str(scratch), "--sandbox", "read-only", "-"]
+    assert obs["cwd"] == str(scratch)
+
 def test_prompt_arrives_on_stdin(one_run):
     _, obs, _, _ = one_run
     assert obs["stdin"] == "the prompt"

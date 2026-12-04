@@ -1322,7 +1322,10 @@ _supervisor_split_flow = supervisor_with_runner(
     run_id="task020-split-flow", cfg_defaults=False, workspace="ws",
     prd="# task 020 fixture PRD\n\nDo the thing.\n",
     status={"state": "running"}, max_approaches=3, vigilant=False,
-    iterations=12)
+    iterations=12,
+    # `_flow_step` numbers the runner's calls; a PRD brief side call
+    # (v0.40.2, on by default) would take the first of them
+    prd_brief=False)
 
 
 def _flow_step(sup, i):
