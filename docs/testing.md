@@ -9,7 +9,7 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 |---|---|---|---|
 | smoke | `smoke` | a developer who wants every in-process test in one run, and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers. A task is not verified on it: the per-task check is [`ci/verify-task`](#verifying-a-task-civerify-task) | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
 | fast | `fast` | a developer, locally. CI does not select it by marker: the plain build's gate runs the unit, component and e2e-gate shards of [the shard plan](ci.md#the-shard-plan) | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
-| nightly | `docker`, `browser` | the full matrix only (an `EXTENDED=true` build, and the sweep): its E2E full lane (`-m "e2e and not browser"`) and Browser full lane (`-m browser`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
+| nightly | `docker`, `browser` | the full matrix only (an `EXTENDED=true` build, and the sweep): its extended shards (`ci/extended-plan.json`: `e2e and not gate and not browser`, `browser and not gate`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
 
 ## Recipes
 
@@ -36,7 +36,7 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 
 `-n 8 --dist loadfile` is the parallel recipe: `loadfile` keeps a module's tests
 on one worker, which is what the module-scoped fixtures in this suite assume.
-The nightly tiers are run by the full matrix's two lanes, E2E full and Browser full, which
+The nightly tiers are run by the full matrix's extended shards, which
 `ci/jenkins-tier.sh` runs through pytest directly ([CI](ci.md#stages)). `scripts/host_like_pytest.sh` and
 `scripts/host_like_dev_layout.sh` are a developer's own host-layout runs: no lane runs either.
 

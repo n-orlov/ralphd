@@ -124,14 +124,12 @@ checkouts combine without a path map) and `COVERAGE_CORE=sysmon`. The stage's bo
 `SHARD_MINUTES` (30) around checkout and run, inside the node: time spent queued for a node is not
 the shard's.
 
-**Lanes** have the same shape with a fixed list (`GATE_LANES`, and `FULL_LANES` for the full matrix):
+**Lanes** have the same shape with a fixed list (`GATE_LANES`):
 
 | lane | stage timeout | image | limits | command |
 |---|---|---|---|---|
 | Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs | `ruff check . --select E9,F63,F7,F821`, then `ci/check_layout.py` and `ci/check_layout.py --collect` (the layout guard's source and collect-only checks) |
 | Browser gate | 30 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m "e2e and browser and gate"`, then the engine-client Responses proof (below) |
-| E2E full (full matrix) | 120 min | docker-tier | 4 CPUs, 12 GB, 4096 pids, host docker socket | `pytest -m "e2e and not browser"` |
-| Browser full (full matrix) | 60 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m browser` |
 
 A shard's limits are `--cpus=4 --memory=12g --pids-limit=4096` by default, on the pinned python image
 (`python:3.12.3`), with the host docker socket added for an e2e-gate shard (docker-tier
@@ -182,9 +180,12 @@ Agent labels come from parameters, never from a literal in a `node()`:
 
 | parameter | default | what it labels |
 |---|---|---|
-| `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate and Browser full when `IMAGE_REGISTRY` is set; empty means the default |
-| `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards and E2E full (they drive a docker host), the one node Prepare builds the images on, and Browser gate and Browser full while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
+| `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate when `IMAGE_REGISTRY` is set; empty means the default |
+| `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards (they drive a docker host), the one node Prepare builds the images on, and Browser gate while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
 | `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its agent was lost (below); empty means the retry asks for the shard's own label again |
+| `EXTENDED_AGENT_LABEL` | empty | the extended shards (below); empty means `DOCKER_AGENT_LABEL`, so a site that sets nothing keeps the old placement |
+| `EXTENDED_L2_LOCK` | on | whether an extended shard whose modules build an L2 stack takes the per-node `ralphd-l2-<node>` lock; off lets such shards share a node, which only a node with the memory for it should do |
+| `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
 | `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
 | `DOCKER_AGENT_WAIT_SCALE` | empty | the same scale for the agents `DOCKER_AGENT_LABEL` selects; empty means `AGENT_WAIT_SCALE` |
@@ -195,15 +196,15 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent; empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
-selection: `AGENT_LABEL`, and `DOCKER_AGENT_LABEL` for `e2e-gate`); nothing about a site is in the
+selection: `AGENT_LABEL`, `DOCKER_AGENT_LABEL` for `e2e-gate`, and `EXTENDED_AGENT_LABEL` for the extended plan); nothing about a site is in the
 repository. `ci/jenkins-plan.sh` and each shard's own command resolve the plan with the same
 `SHARD_*` values (`ci/jenkins-lane.sh` passes them into the container), so every stage agrees on
 what `component-07` is.
 
 **The lock.** The global `lock('ralphd-ci')` is gone. The stages that drive a docker host (the
-e2e-gate shards, E2E full) take `lock(resource: 'ralphd-l2-<node name>')` inside their node, one lock per docker
+e2e-gate shards, and the extended shards whose modules build an L2 stack) take `lock(resource: 'ralphd-l2-<node name>')` inside their node, one lock per docker
 host, so two L2 sessions never share one host's daemon and nothing else waits on it. Unit and
-component shards, lint and the browser lanes take no lock.
+component shards, lint, the browser lanes and the extended shards that build no stack take no lock.
 
 **Retry.** Each shard and lane wraps its node block, and nothing else, in `retry(count: 2, conditions:
 [agent(), nonresumable()])`: an agent lost mid-stage runs that one stage once more on a node the label
@@ -213,7 +214,7 @@ when that parameter is set, so a shard whose agent was lost is not queued behind
 again, and for its own label once more when it is empty (the retry count stays at one more try
 either way). A fallback label has to name agents that carry what the shard needs, a docker host for
 the e2e-gate shards, and agents of an architecture Prepare builds a wheelhouse for: the fallback
-label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser lanes, E2E full)
+label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser lanes)
 keep their own label on the retry. There is no retry around the Gate stage or a whole lane group.
 
 The gate widens with the agents that carry its labels. `AGENT_LABEL` is the label expression the
@@ -246,13 +247,13 @@ stages ran at the same time. `tests/component/docs/test_gate_concurrency.py` run
 timeline of two labels with two executors each and over a planted serial one, and asserts that the
 checked-in plan has at least 15 gate shards at the default target.
 
-An e2e-gate shard's and E2E full's sibling containers are started on the agent's Docker, which
+An e2e-gate shard's and an extended shard's sibling containers are started on the agent's Docker, which
 is why the checkout sits at the same path inside and outside the lane's container. They tag their
 images `ralphd:test-<RALPHD_RUN_ID>` (unique per build and stage) and remove them when they exit.
 
 **Nightly lane:** `main` is built every day at 02:23 (`cron`, on `main` only),
 and any build started with the `EXTENDED` parameter (off by default) runs the
-same way, plus the full-matrix lanes (E2E full, Browser full) and the Arm64 image stage below. The build description says
+same way, plus the extended shards and the Arm64 image stage below. The build description says
 "nightly". The six dev-layout cells that once ran here are gone
 (`ci/jenkins-devlayout.sh`, its stage and its test module): the install-variant
 workers in the Docker lane check what they did (`docs/testing.md`), and a guard
@@ -324,12 +325,38 @@ keyed on what a real value looks like, such as `ci-jenkins-*`. The wrapper also 
 environment beyond its inputs (`PY_IMAGE`, `WHEELHOUSE_LOCK`, `WHEELHOUSE`, `RALPHD_RUN_ID`), so a bypass gated on a
 value none of the three runs gives, such as a node label, fails too.
 
-The full matrix runs every `e2e` and `browser` test in full: E2E full is `-m "e2e and not browser"`, which
-holds the two gate install variants and the four others (`tests/e2e/test_l2_install_variants_docker.py` and
-`test_l2_install_variants_matrix_docker.py`: pipx, `uv tool`, `pip --user` under a hostile `$HOME`, a plain venv,
-the job image, the self-dev host shape), and Browser full is `-m browser`. The gate's selections plus the full
-matrix's cover every collected node (a guard checks the union, below). Their bounds are the ones the old Docker
-and Browser lanes had; they are not gate lanes.
+The full matrix runs every `e2e` and `browser` test in full. The gate is a subset of it, so the extra
+work is the **extended plan**, `ci/extended-plan.json`: the complement of the gate, cut into whole-module
+shards from recorded durations, `e2e and not gate and not browser` (`e2e-ext-NN`, which holds the install
+variants the gate does not run: `tests/e2e/test_l2_install_variants_docker.py` and
+`test_l2_install_variants_matrix_docker.py`) and `browser and not gate` (`browser-ext-NN`). The old serial E2E full and
+Browser full lanes are retired (build #61 ran them for about 87 minutes end to end). Extended shards run
+in the Gate's one parallel map beside the gate shards, through the same lane wrapper, each in its own container
+with the cpus, memory, shm, pids and minutes its selection records in the plan, so a node class changes
+them in data. `ci/extended_plan.py` generates the plan (`--build-url` reads a build's JUnit XML for durations)
+and prints the shard a stage runs (`--shard <id>`); Prepare reads it through `ci/jenkins-plan.sh "$PY_IMAGE" extended`.
+A shard's `l2` flag (its modules build an L2 stack, about 8 to 9 GB of sibling containers) decides whether it takes the
+per-node lock. `tests/component/docs/test_extended_plan.py` guards the plan: every e2e and browser node is in
+exactly one of the gate and the extended plan and in exactly one shard of it, no module is in both, and a
+module that builds a stack is in an `l2` shard. The "N/M shards passed" line, Risky paths and the coverage
+merge count the gate and extended shards each once. The extended shards ask for `EXTENDED_AGENT_LABEL`.
+Concurrent shards on one node are bounded by its executors: with the plan's 3 CPUs and 6 GB per shard, 4
+executors of 12 cores and 64 GB, or 2 of 8 cores and 16 GB, stay inside the node; the container limits
+do not bound sibling containers or `docker build`, which run in the host daemon, hence the lock.
+
+Two limits when the extended shards span several workers. Prepare builds the images on one node, so
+workers on other docker daemons need `IMAGE_REGISTRY`, or their shards fail to find an unregistered tag.
+And a wheelhouse is per architecture: `prepareOtherWheelhouses` visits one node per label expression, so a
+worker of another architecture needs its own prepared wheelhouse (name its label as a stage label).
+
+Shared-daemon safety, as found: a shard's images are tagged `ralphd:test-<RALPHD_RUN_ID>` (unique per build and
+stage), so parallel shards never collide on a tag, and each shard removes only its own tags on exit (`trap` in
+`ci/jenkins-tier.sh`); `ci/jenkins-reap.sh` runs once at the head of the build, so a shard never reaps a sibling's
+containers; L2 stacks take fixed names and ports, so they hold the per-node lock; and a sibling container is
+outside the lane container's `--memory`, so the plan's `l2` shards are the memory bound.
+
+`ONLY_STAGES` runs chosen stages alone after Prepare (a shard, a selection, a group); it is how the one
+slow shard is re-run without the matrix. Their bounds are the ones the old Docker and Browser lanes had.
 
 **Lane safeguards.** Every pytest lane passes `--max-worker-restart=2` (a
 crashing xdist worker is restarted at most twice, then the controller stops
@@ -413,7 +440,7 @@ its images on its agent's daemon (or pulls them with `IMAGE_REGISTRY`) and never
 The step runs once per build, on one node: Prepare calls it once, through `onImageAgent`, which
 runs it on Prepare's own agent when `DOCKER_AGENT_LABEL` is empty or equal to `AGENT_LABEL`, and
 otherwise on one node of `DOCKER_AGENT_LABEL` (checked out and cleaned first) and not on Prepare's
-agent. That label is where the docker shards and E2E full run the images. Without a registry the
+agent. That label is where the docker shards run the images. Without a registry the
 browser lanes queue there too, because the images exist only in that one daemon. With
 `IMAGE_REGISTRY` set they stay on `AGENT_LABEL` and pull. A label that matches more than one docker
 host needs `IMAGE_REGISTRY`: an unregistered tag on another daemon fails its stage, it is never built
@@ -622,7 +649,7 @@ in the lane's `RALPHD_TIMEOUT_EVIDENCE_DIR` -- then sends TERM, KILL after a
 grace period, and exits 1: an ordinary failure, with the reason in the log.
 
 The inner bounds per lane (seconds) are pinned and never raised: lint 300 +
-60 + 60 + 180 (ruff, then the layout guard's source check, then its collect-only check: the two layout guard bounds are paid for by ruff's and the source check's, which were lowered, so the sum is unchanged), a shard 300 + 1200, the browser gate 300 + 600 + 600 (the gate selection, then the Responses client proof), E2E full 600 + 6000, Browser full 600 + 2400.
+60 + 60 + 180 (ruff, then the layout guard's source check, then its collect-only check: the two layout guard bounds are paid for by ruff's and the source check's, which were lowered, so the sum is unchanged), a shard 300 + 1200, the browser gate 300 + 600 + 600 (the gate selection, then the Responses client proof), an extended shard 600 + 2400 (its stage timeout is the plan's `minutes`, 55).
 Each lane's sum stays under its stage timeout less a 300 s reserve (a shard's and the browser gate's
 stage timeout is 30 minutes, lint's 15).
 
@@ -688,7 +715,7 @@ markers and the lanes' `-m` expressions must equal the node set of `pytest --col
 
 ## Changing CI
 
-- A new tier or lane: an entry in `GATE_LANES` or `FULL_LANES`, an arm in `ci/jenkins-tier.sh`, the
+- A new tier or lane: an entry in `GATE_LANES`, an arm in `ci/jenkins-tier.sh`, the
   guards' tables, this page and `docs/testing.md`. A new test module needs no entry, but the shard plan
   must hold it (regenerate it, above).
 - A lane image: edit `ci/browser/` or `ci/docker-tier/`; the next build sees
