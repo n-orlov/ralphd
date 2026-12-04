@@ -373,6 +373,10 @@ The CLI is the agent's own when it runs in that image. An agent whose CLI does n
 another C library, such as a musl-based arm64 host) gets the statically linked CLI and its plugins
 copied out of a pinned multi-arch docker CLI image (`DOCKER_CLI_IMAGE` in the script), for its own
 architecture, by one container that is removed by its id. The Arm64 stage's worker runs the same script.
+The agent's docker config (registry credentials) is passed on only when a probe container, as the lane uid,
+can read it. A pool agent runs as another user and keeps its config owner-only, and a config the CLI cannot
+open also hides its plugins (`docker build` becomes an unknown command), so an unreadable one is left out
+and the step says so on the console.
 It calls `python -m ralphd.testing.l2 images`, which plans these images through `ImageSet`
 (`src/ralphd/testing/l2/images.py`) and makes each one present on the agent's daemon:
 

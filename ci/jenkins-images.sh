@@ -75,8 +75,19 @@ else
   set -- "$@" -v "$work/cli/docker:/usr/local/bin/docker:ro" \
     -v "$work/cli/cli-plugins:/usr/local/libexec/docker/cli-plugins:ro"
 fi
+# The agent's docker config (registry credentials), only when the lane uid can read it. A pool agent
+# runs as another user and keeps its config owner-only: mounted as it is, the CLI warns that it
+# cannot open config.json and then finds none of its plugins, so `docker build` is an unknown command.
 cfg=${DOCKER_CONFIG:-$HOME/.docker}
-if [ -d "$cfg" ]; then set -- "$@" -v "$cfg:/tmp/.docker" -e DOCKER_CONFIG=/tmp/.docker; fi
+if [ -d "$cfg" ]; then
+  if ci/jenkins-step.sh docker-config-probe "$image" -v "$cfg:/tmp/.docker:ro" \
+       -- sh -c 'ls /tmp/.docker >/dev/null && { [ ! -e /tmp/.docker/config.json ] || cat /tmp/.docker/config.json >/dev/null; }' \
+       >/dev/null 2>&1; then
+    set -- "$@" -v "$cfg:/tmp/.docker" -e DOCKER_CONFIG=/tmp/.docker
+  else
+    echo "ci/jenkins-images.sh: $cfg is not readable by the lane uid; the images build without the agent's docker config (no registry credentials)" >&2
+  fi
+fi
 # the container writes the venv and the build contexts here, and the wheel's build next to its source
 chmod -R a+rwX "$work"
 

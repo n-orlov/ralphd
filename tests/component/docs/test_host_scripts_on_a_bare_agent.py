@@ -82,6 +82,8 @@ if "ralphd.testing.l2 images" in text:
     print("lane-docker-tier=fake/docker-tier:1")
     sys.exit(0)
 env["PATH"] = os.environ["FAKE_CONTAINER_PATH"]
+if "/tmp/.docker" in mounts:
+    command = [w.replace("/tmp/.docker", mounts["/tmp/.docker"]) for w in command]
 sys.exit(subprocess.run(command, env=env, cwd=cwd).returncode)
 """
 
@@ -288,6 +290,38 @@ def test_the_image_step_runs_imageset_in_the_pinned_image_as_the_lane_uid(agent,
     scratch = call[call.index("images") + 1]
     assert scratch.startswith(f"{agent.workspace}/.images-work."), call
     assert not (agent.workspace / Path(scratch).name).exists(), "the scratch directory is removed"
+    agent.assert_no_trap_was_hit()
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_the_image_step_mounts_the_agents_docker_config_only_when_the_lane_uid_can_read_it(agent, tmp_path, readable):
+    """A pool agent keeps its docker config owner-only. Mounted anyway, the CLI in the container
+    cannot open config.json, warns, and then finds none of its plugins, so `docker build` is an
+    unknown command (the full matrix's arm64 worker hit this). The config is passed on only when a
+    probe in the pinned image, as the lane uid, reads it; otherwise the step says so and goes on."""
+    wheelhouse = tmp_path / "wheelhouses" / "fixed-lock-amd64"
+    wheelhouse.mkdir(parents=True)
+    (wheelhouse / ".complete").touch()
+    sock = tmp_path / "docker.sock"
+    sock.touch()
+    config = tmp_path / "agent-docker-config"
+    config.mkdir()
+    (config / "config.json").write_text("{}\n")
+    if not readable:
+        (config / "config.json").chmod(0)
+        assert not os.access(config / "config.json", os.R_OK), "this test needs a user that cannot read mode 0"
+    try:
+        done = agent.run("jenkins-images.sh", WHEELHOUSE_LOCK="fixed-lock", WHEELHOUSE_DIR=str(wheelhouse.parent),
+                         DOCKER_SOCK=str(sock), L2_IMAGE_ROLES="controller", DOCKER_CONFIG=str(config))
+    finally:
+        (config / "config.json").chmod(0o600)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "lane-docker-tier=fake/docker-tier:1"
+    [call] = [c for c in agent.runs() if any("ralphd.testing.l2 images" in w for w in c)]
+    passed_on = f"{config}:/tmp/.docker" in call
+    assert passed_on is readable, call
+    assert ("DOCKER_CONFIG=/tmp/.docker" in call) is readable
+    assert ("not readable by the lane uid" in done.stderr) is (not readable), done.stderr
     agent.assert_no_trap_was_hit()
 
 
