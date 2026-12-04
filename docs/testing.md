@@ -272,7 +272,7 @@ table must keep.
 The boundary is fail closed. It accepts a small documented set of forms it can prove and
 treats everything else as a breach: an unprovable sleep or write argument is a breach. It never
 works out what Python would do with an unusual object (no descriptor, `__index__`, `__fspath__`
-or comparison protocol is run on an object of the test's own, and no clock is measured). A
+or comparison protocol is run on an object of the test's own, and no clock is measured). A refused `str` or `bytes` subclass is named with the resolved path of the text it holds, read with the base type's own methods, so a write-mode `open` or `io.FileIO` given an indexed `str` subclass fails naming `open` and that path before any byte changes. A
 type is matched against a listed type by identity (`type(x) is int`), never by `==` or a hash
 lookup, so a metaclass that compares equal to a listed type does not make its instances listed.
 
@@ -289,7 +289,7 @@ lookup, so a metaclass that compares equal to a listed type does not make its in
    fixed-tick clock that is not registered are real. A subclass of a registered type is not
    matched.
 
-Any other `asyncio.sleep` raises `UnitBoundaryBreach` naming `asyncio.sleep`, including a delay
+Any other `asyncio.sleep` raises `UnitBoundaryBreach` naming `asyncio.sleep` (a positive sleep delegated through a coroutine on a loop whose clock ticks off `time.monotonic()` included), including a delay
 whose comparison raises. A sleep awaited by the standard library or an installed package is not
 the test's.
 

@@ -278,6 +278,22 @@ class _Guard:
         real = self._effective(target, dir_fd, follow, fds)
         return real is not None and not self._inside(real)
 
+    @staticmethod
+    def _text_of(target) -> str:
+        """For the message only: the resolved path of the text a `str` or `bytes` subclass holds,
+        read with the base type's own methods (no `__str__`, `__index__` or `__fspath__` of the
+        test's own runs). The text is never trusted: the object is a breach whatever it says."""
+        try:
+            if isinstance(target, str):
+                text = str.__str__(target)
+            elif isinstance(target, bytes):
+                text = bytes.decode(target, "utf-8", "surrogateescape")
+            else:
+                return ""
+            return f" (text {os.path.realpath(text)!r})"
+        except Exception:  # a message detail must never replace the breach
+            return ""
+
     def require_provable(self, label: str, target, dir_fd, fds: bool, role: str = "path") -> None:
         """Raise a breach unless `target` and `dir_fd` are in the accepted set (see the module
         docstring): nothing about an unusual object is ever worked out, and nothing of the
@@ -288,8 +304,8 @@ class _Guard:
             raise self.breach(kind, f"the test called {label} without a {role} the boundary can prove", advice)
         if not (_type_is(target, _ACCEPTED_PATHS) or (fds and type(target) is int)):
             raise self.breach(
-                kind, f"the test passed a {type(target).__qualname__} as the {role} of {label}, which the "
-                      "boundary cannot prove is inside the temp dir", advice)
+                kind, f"the test passed a {type(target).__qualname__} as the {role} of "
+                      f"{label}{self._text_of(target)}, which the boundary cannot prove is inside the temp dir", advice)
         if dir_fd is not None and type(dir_fd) is not int:
             raise self.breach(
                 kind, f"the test passed a {type(dir_fd).__qualname__} as the dir_fd of {label}, which the "

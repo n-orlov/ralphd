@@ -140,12 +140,23 @@ _SLEEP_PRELUDE = (
     "    def time(self):\n"
     "        self.now += 0.025\n"
     "        return self.now\n\n"
+    "class MonotonicTickLoop(asyncio.SelectorEventLoop):\n"
+    "    def time(self):\n"
+    "        return int(time.monotonic() / 0.025) * 0.025\n\n"
     "class OffsetLoop(asyncio.SelectorEventLoop):\n"
     "    def time(self):\n"
     "        return time.monotonic() + 1000.0\n\n"
     "class DelegatingLoop(asyncio.SelectorEventLoop):\n"
     "    def call_later(self, delay, callback, *args, context=None):\n"
     "        return self.call_at(self.time() + delay, callback, *args, context=context)\n\n"
+    "async def delegate():\n"
+    "    await asyncio.sleep(0.005)\n\n"
+    "def delegated_on(loop_type):\n"
+    "    loop = loop_type()\n"
+    "    try:\n"
+    "        loop.run_until_complete(delegate())\n"
+    "    finally:\n"
+    "        loop.close()\n\n"
     "def on(loop_type):\n"
     "    loop = loop_type()\n"
     "    try:\n"
@@ -167,6 +178,9 @@ SLEEP_ROWS = {
     "a metaclass-equal float subclass whose comparison raises": (
         "asyncio.run(asyncio.sleep(MetaRaising(0.0)))", "asyncio.sleep(<MetaRaising>)"),
     "an unregistered 25 ms tick loop clock": ("on(TickLoop)", "asyncio.sleep(0.001)"),
+    "a delegated positive sleep on a 25 ms tick monotonic clock": (
+        "delegated_on(MonotonicTickLoop)", "asyncio.sleep(0.005)"),
+    "a delegated positive sleep on a counting tick clock": ("delegated_on(TickLoop)", "asyncio.sleep(0.005)"),
     "an offset loop clock": ("on(OffsetLoop)", "asyncio.sleep(0.001)"),
     "a delegating loop clock": ("on(DelegatingLoop)", "asyncio.sleep(0.001)"),
 }
@@ -210,6 +224,10 @@ _WRITE_PRELUDE = (
 
 WRITE_ROWS = {
     "a str subclass with __index__": ("os.truncate(StrLike(OUTSIDE), 0)", "StrLike as the path of os.truncate"),
+    "a write-mode builtins.open on a str subclass with __index__": (
+        "open(StrLike(OUTSIDE), 'w').write('oops')", "StrLike as the path of open"),
+    "a write-mode io.FileIO on a str subclass with __index__": (
+        "io.FileIO(StrLike(OUTSIDE), 'w').write(b'oops')", "StrLike as the path of open"),
     "an int subclass": ("os.ftruncate(IntLike(OUTSIDE_FD), 0)", "IntLike as the path of os.ftruncate"),
     "a bool descriptor": ("os.ftruncate(True, 0)", "bool as the path of os.ftruncate"),
     "an __index__ object": ("os.ftruncate(Index(), 0)", "Index as the path of os.ftruncate"),
@@ -249,13 +267,33 @@ def test_a_write_argument_outside_the_accepted_set_is_a_breach_before_the_target
     assert target.read_text() == "kept"
 
 
+@pytest.mark.parametrize("statement", [
+    "open(StrLike(OUTSIDE), 'w').write('oops')",
+    "io.FileIO(StrLike(OUTSIDE), 'w').write(b'oops')",
+    "open(StrLike(OUTSIDE), 'wb').write(b'oops')",
+])
+def test_an_indexed_str_subclass_opened_for_writing_names_open_and_the_resolved_path(pytester, statement):
+    directory = pytester.path / "outside"
+    directory.mkdir()
+    target = directory / "kept.txt"
+    target.write_text("kept")
+    result = _run(pytester, _WRITE_PRELUDE.format(directory=str(directory), outside=str(target)) + (
+        f"def test_x():\n    {statement}\n"))
+    _breach(result, "write outside the temp dir", "StrLike as the path of open", repr(str(target.resolve())))
+    assert target.read_text() == "kept"
+
+
 def test_the_fail_closed_table_has_a_row_for_every_form_the_criteria_name():
     assert set(SLEEP_ROWS) >= {
         "a bool delay", "an int subclass", "a float subclass", "a Decimal", "a Fraction", "a custom number",
         "an unregistered 25 ms tick loop clock", "an offset loop clock", "a delegating loop clock",
+        "a delegated positive sleep on a 25 ms tick monotonic clock",
+        "a delegated positive sleep on a counting tick clock",
         "a delay whose comparison raises"}
     assert set(WRITE_ROWS) >= {
         "a str subclass with __index__", "an int subclass", "an __index__ object", "an __fspath__ object",
+        "a write-mode builtins.open on a str subclass with __index__",
+        "a write-mode io.FileIO on a str subclass with __index__",
         "an object with __index__ and __fspath__", "a bytes subclass", "a write-mode open with an opener",
         "an io.FileIO with an opener", "a non-int dir_fd",
         "a str subclass whose metaclass compares equal to str", "an __fspath__ symlink source",
