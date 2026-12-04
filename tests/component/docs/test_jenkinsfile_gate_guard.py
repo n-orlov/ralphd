@@ -1653,40 +1653,52 @@ def _wrapper_reads(wrapper: Path, names) -> list[str]:
     return sorted(n for n in names if re.search(rf"(?<![A-Za-z0-9_]){n}(?![A-Za-z0-9_])", code))
 
 
+ARM64_MACHINES = ("aarch64", "arm64")
+
+
 def check_arm64_wrapper_invokes_the_lane(wrapper: Path, root: Path, jenkinsfile: Path = JENKINSFILE) -> list[str]:
+    """Every case runs under each machine name the wrapper accepts (``uname -m`` prints aarch64 on Linux
+    arm64 hosts and arm64 on others), so a bypass gated on either spelling is run too."""
     problems = []
     want_tail = ["--", "ci/jenkins-tier.sh", "arm64-worker"]
-    for run, wheelhouse, registry in [(None, "", ""), *ARM64_VARIANTS]:
-        if run:
-            where = (f"in the {run} run's environment ({wheelhouse} wheelhouse, "
-                     f"{'registry ' + registry if registry else 'no registry'})")
-            image = lane_image_refs(registry)["lane-docker-tier"]
-        else:
-            where, image = "in a bare environment", "docker-tier:shim"
-        tag = f"{run}-{wheelhouse}-{'reg' if registry else 'local'}" if run else "bare"
-        opts = {"run": run, "wheelhouse": wheelhouse or "cached", "registry": registry, "jenkinsfile": jenkinsfile}
-        want_head = ["arm64-worker", "40", image]
-        status, calls = run_arm64_wrapper(wrapper, root / f"ok-{tag}", **opts)
-        if status != 0:
-            problems.append(f"the arm64 wrapper exits {status} on an arm64 agent with a complete wheelhouse {where}")
-        if len(calls) != 1:
-            problems.append(f"the arm64 wrapper called the Docker lane {len(calls)} times, want 1, {where}")
-        else:
-            argv, expect = calls[0]
-            if argv[:3] != want_head or argv[-3:] != want_tail or argv.count("--") != 1:
-                problems.append(f"the arm64 wrapper ran the lane with the arguments {argv!r} {where}, not as "
-                                "arm64-worker 40 <docker-tier image> ... -- ci/jenkins-tier.sh arm64-worker")
-            if expect != "arm64":
-                problems.append(f"the arm64 wrapper gave the lane RALPHD_EXPECT_ARCH={expect} {where}, want arm64")
-        status, _ = run_arm64_wrapper(wrapper, root / f"failing-{tag}", lane_status=7, **opts)
-        if status == 0:
-            problems.append(f"the arm64 wrapper exits 0 when the Docker lane fails {where}")
-        for what, kwargs in (("an agent that is not arm64", {"uname": "x86_64"}),
-                             ("a wheelhouse that is not complete", {"complete": False})):
-            status, calls = run_arm64_wrapper(wrapper, root / f"{what.replace(' ', '-')}-{tag}", **opts, **kwargs)
-            if status == 0 or calls:
-                problems.append(f"the arm64 wrapper does not refuse {what} before the lane {where} "
-                                f"(exit {status}, {len(calls)} lane calls)")
+    for machine in ARM64_MACHINES:
+        for run, wheelhouse, registry in [(None, "", ""), *ARM64_VARIANTS]:
+            if run:
+                where = (f"in the {run} run's environment ({wheelhouse} wheelhouse, "
+                         f"{'registry ' + registry if registry else 'no registry'})")
+                image = lane_image_refs(registry)["lane-docker-tier"]
+            else:
+                where, image = "in a bare environment", "docker-tier:shim"
+            if machine != ARM64_MACHINES[0]:
+                where += f" with uname -m {machine}"
+            tag = f"{machine}-" + (f"{run}-{wheelhouse}-{'reg' if registry else 'local'}" if run else "bare")
+            opts = {"run": run, "wheelhouse": wheelhouse or "cached", "registry": registry,
+                    "jenkinsfile": jenkinsfile, "uname": machine}
+            want_head = ["arm64-worker", "40", image]
+            status, calls = run_arm64_wrapper(wrapper, root / f"ok-{tag}", **opts)
+            if status != 0:
+                problems.append(f"the arm64 wrapper exits {status} on an arm64 agent with a complete wheelhouse {where}")
+            if len(calls) != 1:
+                problems.append(f"the arm64 wrapper called the Docker lane {len(calls)} times, want 1, {where}")
+            else:
+                argv, expect = calls[0]
+                if argv[:3] != want_head or argv[-3:] != want_tail or argv.count("--") != 1:
+                    problems.append(f"the arm64 wrapper ran the lane with the arguments {argv!r} {where}, not as "
+                                    "arm64-worker 40 <docker-tier image> ... -- ci/jenkins-tier.sh arm64-worker")
+                if expect != "arm64":
+                    problems.append(f"the arm64 wrapper gave the lane RALPHD_EXPECT_ARCH={expect} {where}, want arm64")
+            status, _ = run_arm64_wrapper(wrapper, root / f"failing-{tag}", lane_status=7, **opts)
+            if status == 0:
+                problems.append(f"the arm64 wrapper exits 0 when the Docker lane fails {where}")
+            refusals = [("a wheelhouse that is not complete", {"complete": False})]
+            if machine == ARM64_MACHINES[0]:  # the machine name is what this case replaces
+                refusals.insert(0, ("an agent that is not arm64", {"uname": "x86_64"}))
+            for what, kwargs in refusals:
+                status, calls = run_arm64_wrapper(wrapper, root / f"{what.replace(' ', '-')}-{tag}",
+                                                  **{**opts, **kwargs})
+                if status == 0 or calls:
+                    problems.append(f"the arm64 wrapper does not refuse {what} before the lane {where} "
+                                    f"(exit {status}, {len(calls)} lane calls)")
     # A value no run here gives (a node label, a build number) can still gate a bypass, so the wrapper
     # may read no variable of the stage's environment beyond its documented inputs.
     stage_names = set().union(*(jenkins_arm64_stage_env(jenkinsfile, run) for run in ARM64_RUNS))
@@ -1840,8 +1852,56 @@ def test_a_bypass_gated_on_the_jenkins_run_id_is_reported_in_every_full_matrix_v
                      'case "$RALPHD_RUN_ID" in ci-jenkins-*) exec true ;; esac\n' + ARM64_LANE_CALL)
     problems = check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "run")
     missing = [p for p in problems if p.startswith("the arm64 wrapper called the Docker lane 0 times")]
-    assert len(missing) == len(ARM64_VARIANTS)
+    assert len(missing) == len(ARM64_VARIANTS) * len(ARM64_MACHINES)
     assert not any("in a bare environment" in p for p in problems)
+
+
+@pytest.mark.parametrize("machine", ARM64_MACHINES)
+@pytest.mark.parametrize("run", sorted(ARM64_RUNS))
+def test_the_stock_wrapper_passes_the_lane_assertion_for_each_machine_name_and_full_matrix_run(tmp_path, run, machine):
+    # The same lane-argv and architecture assertion, with the Jenkins-format run id of the run.
+    env = jenkins_arm64_stage_env(JENKINSFILE, run)
+    assert re.fullmatch(r"ci-jenkins-ralphd-ci-[a-z0-9-]+-17", env["RALPHD_RUN_ID"])
+    status, calls = run_arm64_wrapper(ARM64_WRAPPER, tmp_path, run=run, uname=machine)
+    assert status == 0
+    assert len(calls) == 1
+    argv, expect = calls[0]
+    assert argv[:2] == ["arm64-worker", "40"]
+    assert argv[-3:] == ["--", "ci/jenkins-tier.sh", "arm64-worker"]
+    assert argv.count("--") == 1
+    assert expect == "arm64"
+
+
+ARM64_ALIAS_BYPASSES = {
+    "arm64": '[[ "$arch" == arm64 && "$RALPHD_RUN_ID" == ci-jenkins-* ]] && exec true\n',
+    "aarch64": '[[ "$arch" == aarch64 && "$RALPHD_RUN_ID" == ci-jenkins-* ]] && exec true\n',
+}
+
+
+@pytest.mark.parametrize("machine", ARM64_MACHINES)
+@pytest.mark.parametrize("run", sorted(ARM64_RUNS))
+def test_an_alias_gated_successful_early_exit_records_no_lane_call_and_fails_the_assertion(tmp_path, run, machine):
+    planted = _plant(tmp_path, ARM64_WRAPPER, ARM64_LANE_CALL, ARM64_ALIAS_BYPASSES[machine] + ARM64_LANE_CALL)
+    status, calls = run_arm64_wrapper(planted, tmp_path / "run", run=run, uname=machine)
+    assert (status, calls) == (0, [])
+    problems = check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "check")
+    where = f"in the {run} run's environment"
+    suffix = "" if machine == ARM64_MACHINES[0] else f" with uname -m {machine}"
+    missing = [p for p in problems if p.startswith("the arm64 wrapper called the Docker lane 0 times")
+               and where in p and p.endswith(suffix) and (suffix or "uname -m" not in p)]
+    assert len(missing) == len([v for v in ARM64_VARIANTS if v[0] == run])
+
+
+def test_the_machine_name_a_bypass_is_gated_on_never_hides_it_from_the_assertion(tmp_path):
+    # Only the spelling the planted early exit tests is bypassed, and both spellings are run.
+    for n, machine in enumerate(ARM64_MACHINES):
+        (tmp_path / str(n)).mkdir()
+        planted = _plant(tmp_path / str(n), ARM64_WRAPPER, ARM64_LANE_CALL,
+                         ARM64_ALIAS_BYPASSES[machine] + ARM64_LANE_CALL, name=machine)
+        other = [m for m in ARM64_MACHINES if m != machine][0]
+        assert len(run_arm64_wrapper(planted, tmp_path / f"{n}-other", run="main-nightly", uname=other)[1]) == 1
+        assert run_arm64_wrapper(planted, tmp_path / f"{n}-same", run="main-nightly", uname=machine)[1] == []
+        assert check_arm64_wrapper_invokes_the_lane(planted, tmp_path / f"{n}-check"), machine
 
 
 @pytest.mark.parametrize("run,want", [("extended-branch", "ci-jenkins-ralphd-ci-t1-feature-17"),
@@ -1879,7 +1939,7 @@ def test_the_wrapper_runs_in_the_agent_workspace_with_the_wheelhouse_locate_find
 def test_collapsed_tier_arguments_are_reported_as_they_were_passed(tmp_path):
     planted = _plant(tmp_path, ARM64_WRAPPER, ARM64_TIER_WORDS, '-- "ci/jenkins-tier.sh arm64-worker"')
     problems = check_arm64_wrapper_invokes_the_lane(planted, tmp_path / "run")
-    assert len(problems) == 1 + len(ARM64_VARIANTS)
+    assert len(problems) == (1 + len(ARM64_VARIANTS)) * len(ARM64_MACHINES)
     assert all("'--', 'ci/jenkins-tier.sh arm64-worker']" in p for p in problems)
 
 
