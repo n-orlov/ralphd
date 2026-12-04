@@ -1,0 +1,109 @@
+{
+ "id": "7",
+ "name": "#7",
+ "status": "SUCCESS",
+ "startTimeMillis": 1700000000000,
+ "endTimeMillis": 1700000536000,
+ "durationMillis": 536000,
+ "stages": [
+  {
+   "id": "10",
+   "name": "Prepare",
+   "execNode": "",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000000000,
+   "durationMillis": 60000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "20",
+   "name": "Gate",
+   "execNode": "",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000060000,
+   "durationMillis": 2000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "30",
+   "name": "unit-01",
+   "execNode": "agent-a1",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000062500,
+   "durationMillis": 210000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "32",
+   "name": "component-01",
+   "execNode": "agent-a2",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000062800,
+   "durationMillis": 180000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "34",
+   "name": "component-02",
+   "execNode": "agent-b1",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000063100,
+   "durationMillis": 240000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "36",
+   "name": "component-03",
+   "execNode": "agent-b2",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000063400,
+   "durationMillis": 150000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "38",
+   "name": "component-04",
+   "execNode": "agent-b2",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000214900,
+   "durationMillis": 200000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "40",
+   "name": "component-05",
+   "execNode": "agent-a2",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000244300,
+   "durationMillis": 170000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "42",
+   "name": "component-06",
+   "execNode": "agent-a1",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000274000,
+   "durationMillis": 230000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "44",
+   "name": "e2e-gate-01",
+   "execNode": "agent-b1",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000304600,
+   "durationMillis": 120000,
+   "pauseDurationMillis": 0
+  },
+  {
+   "id": "99",
+   "name": "Declarative: Post Actions",
+   "execNode": "",
+   "status": "SUCCESS",
+   "startTimeMillis": 1700000506000,
+   "durationMillis": 30000,
+   "pauseDurationMillis": 0
+  }
+ ]
+}

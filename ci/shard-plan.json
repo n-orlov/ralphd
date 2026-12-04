@@ -737,7 +737,8 @@
     "tests/component/spend/test_spend_warning.py": 2.6,
     "tests/component/spend/test_subscription_cost.py": 3.18,
     "tests/component/spend/test_tier_cost_breakdown.py": 1.08,
-    "tests/component/spend/test_usage_accounting.py": 26.53
+    "tests/component/spend/test_usage_accounting.py": 26.53,
+    "tests/component/docs/test_gate_concurrency.py": 1.0
    },
    "shards": [
     {
@@ -1370,11 +1371,12 @@
     },
     {
      "id": "component-19",
-     "recorded_seconds": 231.5,
+     "recorded_seconds": 232.5,
      "modules": [
       "tests/component/cli/test_cli_config.py",
       "tests/component/cli/test_cli_status_finishing.py",
       "tests/component/distributed/test_l2_placement_records.py",
+      "tests/component/docs/test_gate_concurrency.py",
       "tests/component/docs/test_spec_cli_surface.py",
       "tests/component/docs/test_spec_stop_states.py",
       "tests/component/engine/test_approach_start_head_persistence.py",

@@ -334,6 +334,47 @@ def check_locks(jenkinsfile: Path) -> list[str]:
     return problems
 
 
+L2_LOCK_RESOURCE = "'ralphd-l2-' + env.NODE_NAME"
+
+
+def _call_args(code: str, start: int) -> str:
+    """The text between the parentheses of the call whose `(` is at ``start``, balanced."""
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] == "(":
+            depth += 1
+        elif code[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return code[start + 1:i]
+    return code[start + 1:]
+
+
+def check_shard_closure_locks(jenkinsfile: Path) -> list[str]:
+    """Inside the shard closure (``def shardBranch``) the only `lock(` is the L2 lock named per
+    node: its resource is exactly ``'ralphd-l2-' + env.NODE_NAME``, so shards on different nodes
+    never wait on one another and nothing is build-wide or constant."""
+    code = _code(jenkinsfile.read_text())
+    start = code.find("def shardBranch(")
+    if start < 0:
+        return ["no shardBranch closure in the Jenkinsfile"]
+    body = _braces(code, start)
+    problems = []
+    words = list(re.finditer(r"\block\b", body))
+    calls = list(re.finditer(r"\block\s*\(", body))
+    if len(words) != len(calls):
+        problems.append("a `lock` in a shard closure that is not a plain `lock(...)` call")
+    for m in calls:
+        args = " ".join(_call_args(body, m.end() - 1).split())
+        named = re.fullmatch(r"resource:\s*(.*)", args)
+        resource = named.group(1).strip() if named else args
+        if resource != L2_LOCK_RESOURCE:
+            problems.append(f"a lock in a shard closure whose resource is {resource!r}, not {L2_LOCK_RESOURCE}")
+    if len(calls) != 1:
+        problems.append(f"{len(calls)} lock calls in the shard closure, the one L2 lock is allowed")
+    return problems
+
+
 def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
     """A lost agent retries that one stage once (the agent condition, around its node block);
     nothing else retries, so a test failure never does."""
@@ -950,6 +991,33 @@ def test_an_event_wait_scale_not_set_per_agent_class_fails(tmp_path, name, old, 
 def test_the_global_lock_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
     assert check_locks(planted), name
+
+
+def test_the_shard_closure_holds_only_the_per_node_l2_lock():
+    assert check_shard_closure_locks(JENKINSFILE) == []
+
+
+_RUN_AND_LOCK = ("              if (shard.docker) {\n                lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n"
+                 "                  run()\n                }\n              } else {\n                run()\n              }")
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("build-wide-lock-around-every-shard", _RUN_AND_LOCK,
+     "              lock(resource: 'ralphd-build-' + env.BUILD_TAG) {\n" + _RUN_AND_LOCK + "\n              }"),
+    ("constant-lock-around-every-shard", _RUN_AND_LOCK,
+     "              lock('ralphd-gate') {\n" + _RUN_AND_LOCK + "\n              }"),
+    ("l2-lock-renamed-build-wide", "lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()",
+     "lock(resource: 'ralphd-l2-' + env.BUILD_TAG) {\n                  run()"),
+    ("second-lock-with-a-constant-resource", "                try {\n                  timeout(time: SHARD_MINUTES",
+     "                lock(resource: 'ralphd-checkout') { sh 'true' }\n                try {\n                  timeout(time: SHARD_MINUTES"),
+    ("lock-by-label", "lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()",
+     "lock(label: 'l2', quantity: 1) {\n                  run()"),
+    ("no-lock-at-all-for-the-docker-shards", "lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\n                  run()\n                }",
+     "run()"),
+])
+def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_shard_closure_locks(planted), name
 
 
 @pytest.mark.parametrize("name,old,new", [

@@ -216,11 +216,27 @@ the e2e-gate shards, and agents of an architecture Prepare builds a wheelhouse f
 label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser lanes, E2E full)
 keep their own label on the retry. There is no retry around the Gate stage or a whole lane group.
 
-The dedicated node has one executor, so its stages run one at a time and none contends with another
-for CPUs: a stage has the node's 8 CPUs to itself and takes `--cpus=4`. Several unit and component tests
-hold millisecond-scale deadlines that miss when stages contend, so a site that gives a node more than
-one executor should keep to a CPU budget of 4 per executor (set `--cpuset-cpus` per executor in
-`ci/jenkins-lane.sh`'s caller if it needs the pinning).
+The gate widens with the agents that carry its labels. `AGENT_LABEL` is the label expression the
+unit and component shards ask for, `DOCKER_AGENT_LABEL` is the label of a docker-capable agent that
+Prepare, the image step and the e2e-gate shards ask for (empty means `AGENT_LABEL`), and `FALLBACK_AGENT_LABEL` is where a shard whose agent
+was lost asks on its one more try. Each is a job parameter, so widening is a change of those values
+on the job, never of a file in the repository: give `AGENT_LABEL` an expression that matches more
+agents or executors, and every shard stage takes a free slot of it at once. No shard takes a
+build-wide lock, and the one L2 lock a docker shard takes is per node, so shards on different nodes
+never wait on one another. With none of them set the same stages queue on the one default agent and
+run as its executors allow.
+
+A shard that gets a slot to itself runs with the CPU and memory budget `--shard-sizing` derives from
+the node (see the sizing inputs above), and several unit and component tests hold millisecond-scale
+deadlines that miss when stages contend for CPUs, so a node with more than one executor should keep to
+a CPU budget of 4 per executor (set `--cpuset-cpus` per executor in `ci/jenkins-lane.sh`'s caller if it
+needs the pinning).
+
+`ci/stage_timeline.py <wfapi describe json>` reads the stage timeline of a build
+(`<build>/wfapi/describe`), prints each shard stage's start offset, and exits 1 when no two shard
+stages ran at the same time. `tests/component/docs/test_gate_concurrency.py` runs it over a checked-in
+timeline of two labels with two executors each and over a planted serial one, and asserts that the
+checked-in plan has at least 15 gate shards at the default target.
 
 An e2e-gate shard's and E2E full's sibling containers are started on the agent's Docker, which
 is why the checkout sits at the same path inside and outside the lane's container. They tag their
