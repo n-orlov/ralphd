@@ -961,7 +961,11 @@ the node skips, and the wire node beside it still reads the responses stream eve
 lane that carries the client by design sets `RALPHD_REQUIRE_CODEX=1` (the Browser gate lane does,
 `docs/ci.md`): there a missing executable fails the node, and `ci/junit_require.py` fails the lane
 on any skipped node of the module, so the engine-client proof of the Responses shape never turns
-into a silent skip in CI.
+into a silent skip in CI. The value is the one the pytest process started with:
+`tests/mockmodel_clients.py` reads it at import, and the root conftest imports it before any test
+runs, because the hermetic fixture hides every `RALPHD_*` name from the test body. A value a test
+sets itself still wins, so `RALPHD_REQUIRE_CODEX=1 pytest <the codex node>` on a host without
+`codex` fails, and with the variable unset (or `0`) it skips.
 
 ### Faults
 

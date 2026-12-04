@@ -33,6 +33,16 @@ CLAUDE_SHAPES = ("anthropic", "bedrock")
 
 REQUIRE_CODEX_ENV = "RALPHD_REQUIRE_CODEX"
 
+# The lane's own declaration, read when this module is first imported. The root conftest imports
+# it at start-up, before any test runs, because the hermetic fixture (tests/conftest.py) drops
+# every RALPHD_* name from os.environ before each test body: a live read inside the node would
+# never see the value the lane set, and the proof would turn into a skip. A reload keeps the
+# first value, since by then the name may already be hidden.
+try:
+    LANE_REQUIRES_CODEX  # noqa: B018  (defined: this is a reload)
+except NameError:
+    LANE_REQUIRES_CODEX = os.environ.get(REQUIRE_CODEX_ENV)
+
 
 def codex_cli() -> str | None:
     return shutil.which("codex")
@@ -42,9 +52,13 @@ def codex_required() -> bool:
     """True in a lane that carries the codex CLI by design (``RALPHD_REQUIRE_CODEX`` set).
 
     There a missing executable is a failed proof, never a skipped one: an image that lost the
-    client must turn the lane red, not turn the engine-client node into a silent skip.
+    client must turn the lane red, not turn the engine-client node into a silent skip. A value a
+    test sets itself wins, otherwise the value the process started with (``LANE_REQUIRES_CODEX``).
     """
-    return os.environ.get(REQUIRE_CODEX_ENV, "").strip().lower() not in ("", "0", "false", "no")
+    value = os.environ.get(REQUIRE_CODEX_ENV)
+    if value is None:
+        value = LANE_REQUIRES_CODEX
+    return (value or "").strip().lower() not in ("", "0", "false", "no")
 
 
 def missing_codex_outcome() -> str:

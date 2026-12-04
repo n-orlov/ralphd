@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from tests import event_wait as _event_wait  # noqa: F401  (reads RALPHD_TEST_WAIT_SCALE at import, before the hermetic fixture drops it)
+from tests import mockmodel_clients as _mockmodel_clients  # noqa: F401  (reads RALPHD_REQUIRE_CODEX at import, before the hermetic fixture drops it)
 from tests import tier_layers as _tier_layers
 
 # The unit boundary (PRD A.3): the plugin's `pytest_runtest_call` wrapper, registered by being a hook

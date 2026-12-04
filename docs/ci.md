@@ -99,7 +99,8 @@ The same lane runs the **engine-client Responses proof**: `tests/component/engin
 service). The shard images (`python:3.12.3`) carry no `codex` executable, so that node skips in the
 component shard that runs it. The browser image installs the CLI (`ci/browser/Dockerfile`, pinned to
 the version `container/Dockerfile` ships), and the lane runs the module with `RALPHD_REQUIRE_CODEX=1`,
-which turns a missing executable into a failure of the node. Then `ci/junit_require.py` reads
+which turns a missing executable into a failure of the node (the suite reads the value at start-up,
+before the hermetic fixture hides `RALPHD_*` names, see `docs/testing.md`). Then `ci/junit_require.py` reads
 `junit-client-proof.xml` and fails the lane unless every node of the module ran and passed, a skip
 included. The report of a build therefore holds the passing client node, and a lane image that loses
 the client goes red instead of skipping.
