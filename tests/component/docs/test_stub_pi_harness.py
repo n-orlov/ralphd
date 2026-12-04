@@ -25,6 +25,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 STUB_PI = REPO / "tests" / "stub-pi" / "pi"
 
@@ -50,7 +52,26 @@ def _run_stub(run_dir: Path, env_extra: dict) -> tuple[float, subprocess.Complet
     return wall, proc
 
 
-def test_hold_releases_promptly_when_the_test_touches_the_file(tmp_path):
+@pytest.fixture(scope="module")
+def startup_s(tmp_path_factory) -> float:
+    """Wall-clock cost of one stub invocation that holds nothing, measured on
+    this host right now.
+
+    `_run_stub`'s wall time includes interpreter start-up and the stub's own
+    imports, which a CPU-starved CI agent stretches to seconds. The hold's own
+    duration is measured INSIDE the stub (so it excludes start-up) and is
+    asserted separately against the unscaled bound; this fixture only lets the
+    outer wall-clock check absorb that host-dependent start-up, instead of
+    reading it as a regression of the hold.
+    """
+    run_dir = tmp_path_factory.mktemp("startup") / "run"
+    run_dir.mkdir()
+    wall, proc = _run_stub(run_dir, {})
+    assert proc.returncode == 0, proc.stderr
+    return wall
+
+
+def test_hold_releases_promptly_when_the_test_touches_the_file(tmp_path, startup_s):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     hold_file = tmp_path / "hold-release"
@@ -79,10 +100,10 @@ def test_hold_releases_promptly_when_the_test_touches_the_file(tmp_path):
 
     # Released around 0.2s in -- nowhere near the 5s fallback bound.
     assert duration < 1.0, f"released hold should return promptly, got {duration}s"
-    assert wall < 1.0 + MARGIN_S
+    assert wall < 1.0 + MARGIN_S + startup_s
 
 
-def test_hold_never_released_fails_on_the_bound_not_by_hanging(tmp_path):
+def test_hold_never_released_fails_on_the_bound_not_by_hanging(tmp_path, startup_s):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     hold_file = tmp_path / "hold-never-released"
@@ -108,7 +129,7 @@ def test_hold_never_released_fails_on_the_bound_not_by_hanging(tmp_path):
     assert duration <= bound + MARGIN_S, (
         f"a never-released hold must fail fast on the bound ({bound}s) plus "
         f"a stated margin ({MARGIN_S}s), took {duration}s")
-    assert wall <= bound + MARGIN_S
+    assert wall <= bound + MARGIN_S + startup_s
 
 
 INNER_TEST = '''
@@ -161,12 +182,12 @@ def test_a_test_that_never_releases_the_hold_goes_red_on_the_bound(tmp_path):
     assert wall <= 1.0 + MARGIN_S + 30.0, f"nested run took {wall}s"
 
 
-def test_hold_is_a_noop_when_unset(tmp_path):
+def test_hold_is_a_noop_when_unset(tmp_path, startup_s):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     wall, proc = _run_stub(run_dir, {})
     assert proc.returncode == 0, proc.stderr
-    assert wall < MARGIN_S
+    assert wall < MARGIN_S + startup_s
 
 
 STUB_PI_BODY = REPO / "src" / "ralphd" / "testing" / "mockagent" / "legacy" / "pi.py"
