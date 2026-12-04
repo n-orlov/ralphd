@@ -217,10 +217,11 @@ label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser 
 keep their own label on the retry. There is no retry around the Gate stage or a whole lane group.
 
 The gate widens with the agents that carry its labels. `AGENT_LABEL` is the label expression the
-unit and component shards ask for, `DOCKER_AGENT_LABEL` is the label of a docker-capable agent that
-Prepare, the image step and the e2e-gate shards ask for (empty means `AGENT_LABEL`), and `FALLBACK_AGENT_LABEL` is where a shard whose agent
-was lost asks on its one more try. Each is a job parameter, so widening is a change of those values
-on the job, never of a file in the repository: give `AGENT_LABEL` an expression that matches more
+unit and component shards ask for, and Prepare itself, lint and the controller run on it too.
+`DOCKER_AGENT_LABEL` is the label of a docker-capable agent: Prepare's image step (`onImageAgent`)
+and the e2e-gate shards ask for it (empty means `AGENT_LABEL`), while the rest of Prepare stays on
+`AGENT_LABEL`. `FALLBACK_AGENT_LABEL` is where a shard whose agent was lost asks on its one more
+try. Each is a job parameter, so widening is a change of those values on the job, never of a file in the repository: give `AGENT_LABEL` an expression that matches more
 agents or executors, and every shard stage takes a free slot of it at once. No shard takes a
 build-wide lock, and the one L2 lock a docker shard takes is per node, so shards on different nodes
 never wait on one another. With none of them set the same stages queue on the one default agent and
