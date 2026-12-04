@@ -6,20 +6,24 @@ L2 role (the stack's and the six install variants) and the CI lane images from D
 present on the placement's endpoints through ``ImageSet`` (built once, tagged by content hash,
 pushed only when RALPHD_L2_REGISTRY or the placement names a registry), and prints one
 ``<role>=<ref>`` line per image. Nothing else builds an image in CI. ``--role R`` (repeatable)
-limits it to the named roles and lane images: the arm64 worker builds only what its test runs."""
+limits it to the named roles and lane images: the arm64 worker builds only what its test runs.
+``--platform P`` (repeatable, else RALPHD_L2_PLATFORMS) is a platform the registry must serve
+every image for, besides the endpoint's own: Prepare publishes for the shards of every
+architecture, so a cold agent of either pulls and never builds. It needs a registry."""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
 
-from .images import LANE_DIRS, ROLES, ImageSet
+from .images import LANE_DIRS, ROLES, ImageSet, publish_platforms
 from .placement import Placement
 from .stack import reap, reap_stale
 
 
 def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = None,
-                  docker=None, roles: list[str] | None = None) -> dict[str, str]:
+                  docker=None, roles: list[str] | None = None,
+                  platforms: frozenset[str] | None = None) -> dict[str, str]:
     """Plan and ensure every L2 role and lane image of ``repo`` (only those named in ``roles``,
     when given: at least one L2 role, each an L2 role or a lane image); returns role -> ref."""
     if roles:
@@ -30,7 +34,8 @@ def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = Non
         if not set(roles) & set(ROLES):
             raise SystemExit("ralphd.testing.l2 images: --role names no L2 role")
     l2_roles = [r for r in ROLES if not roles or r in roles]
-    images = ImageSet.plan(placement, roles=l2_roles, work_dir=work_dir, docker=docker)
+    images = ImageSet.plan(placement, roles=l2_roles, work_dir=work_dir, docker=docker,
+                           platforms=platforms)
     for role in LANE_DIRS:
         if not roles or role in roles:
             images.plan_lane(role, repo)
@@ -54,11 +59,15 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--work-dir")
     i.add_argument("--role", action="append", dest="roles",
                    help="build only this L2 role or lane image (repeatable); default: all of them")
+    i.add_argument("--platform", action="append", dest="platforms",
+                   help="a platform the registry must serve each image for, besides the "
+                        "endpoint's (repeatable); default: RALPHD_L2_PLATFORMS")
     a = ap.parse_args(argv)
     placement = Placement.load()
     if a.cmd == "images":
+        platforms = publish_platforms(",".join(a.platforms)) if a.platforms else None
         for role, ref in sorted(ensure_images(placement, a.repo, work_dir=a.work_dir,
-                                                    roles=a.roles).items()):
+                                              roles=a.roles, platforms=platforms).items()):
             print(f"{role}={ref}")
         return 0
     if a.stale:

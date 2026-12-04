@@ -8,7 +8,10 @@
 # tag is a hash of its build context and its base image's digest, so an image the agent's daemon
 # already has is never rebuilt. $IMAGE_REGISTRY, when set, is the registry ImageSet pushes to
 # (and the other stages pull from, RALPHD_L2_REGISTRY): nothing is pushed otherwise. Build output
-# goes to stderr. $L2_IMAGE_ROLES, when set, is a space-separated list of the roles and lane images
+# goes to stderr. With a registry, every image is published for linux/amd64 and linux/arm64
+# ($IMAGE_PLATFORMS, comma-separated, overrides the pair; RALPHD_L2_PLATFORMS carries it into
+# ImageSet), so a cold agent of either architecture pulls each tag and no shard builds one: the
+# image agent's buildx must build both (a multi-platform builder). $L2_IMAGE_ROLES, when set, is a space-separated list of the roles and lane images
 # to build instead of all of them (the arm64 worker builds only those its test runs).
 #
 # It runs through ci/jenkins-step.sh in a throwaway container of $PY_IMAGE as the lane uid, with a
@@ -52,6 +55,9 @@ git -C "$work/src" checkout --quiet --detach "$commit"
 # registry, the wheelhouse (ci/jenkins-step.sh mounts it read-only), the docker CLI and its config.
 set -- -v "$sock:/var/run/docker.sock" --group-add "$(ls -lnL "$sock" | awk '{print $4}')" \
   -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" -e PY_IMAGE="$image"
+if [ -n "${IMAGE_REGISTRY:-}" ]; then
+  set -- "$@" -e RALPHD_L2_PLATFORMS="${IMAGE_PLATFORMS:-linux/amd64,linux/arm64}"
+fi
 if ci/jenkins-step.sh docker-cli-probe "$image" -v "$docker_cli:/usr/local/bin/docker:ro" \
      -- /usr/local/bin/docker --version >/dev/null 2>&1; then
   set -- "$@" -v "$docker_cli:/usr/local/bin/docker:ro"

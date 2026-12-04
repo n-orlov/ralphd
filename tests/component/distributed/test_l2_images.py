@@ -328,3 +328,86 @@ def test_the_registry_parameter_reaches_a_session_through_the_environment(monkey
     assert Placement.load(env=env).registry == "registry.invalid:5000"
     assert Placement.load(env={"RALPHD_L2_REGISTRY": ""}).registry is None
     assert Placement.load(env={}).registry is None
+
+
+# --- publish platforms: Prepare builds on one agent for the shards of both architectures ----------
+
+BOTH = frozenset({"linux/amd64", "linux/arm64"})
+
+
+@pytest.mark.parametrize("prepare_arch,cold_arch", [("x86_64", "aarch64"), ("aarch64", "x86_64")])
+def test_a_cold_agent_of_the_other_architecture_pulls_every_image_prepare_published(
+        tmp_path, monkeypatch, prepare_arch, cold_arch):
+    """Prepare's real path (`ensure_images`, what `python -m ralphd.testing.l2 images` runs) on one
+    architecture, with a registry and the publish platforms the image step passes, then a cold
+    daemon of the other architecture that must not build: it pulls every role and lane image,
+    among them the controller, the worker and the docker-tier lane the e2e-gate shards run."""
+    from ralphd.testing.l2.__main__ import ensure_images
+    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
+    monkeypatch.setenv(images_mod.PLATFORMS_ENV, "linux/amd64,linux/arm64")
+    prepare = FakeDaemon(arch={"": prepare_arch}, bases=ALL_BASES)
+    refs = ensure_images(registry_placement(), str(lane_repo(tmp_path)),
+                         work_dir=str(tmp_path / "w"), docker=prepare.factory)
+    assert {"controller", "worker", "lane-docker-tier"} <= set(refs)
+    assert {prepare.registry[ref] == set(BOTH) for ref in refs.values()} == {True}
+
+    monkeypatch.delenv(images_mod.PLATFORMS_ENV)
+    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
+    cold = FakeDaemon(arch={"": cold_arch}, bases=ALL_BASES)
+    cold.registry = prepare.registry                     # the one registry both agents reach
+    s = ImageSet.plan(registry_placement(), roles=list(images_mod.ROLES),
+                      work_dir=tmp_path / "cold", docker=cold.factory)
+    for role in images_mod.LANE_DIRS:
+        s.plan_lane(role, lane_repo(tmp_path))
+    assert s.refs() == refs, "the cold agent computes the tags Prepare pushed"
+    d = cold.factory("", "local")
+    recs = [s.ensure_role(d, role) for role in s.planned]
+    assert {r["path"] for r in recs} == {"pulled"}
+    assert not cold.commands("build") and not cold.commands("buildx", "build")
+
+
+def test_publish_platforms_rebuild_a_local_tag_the_registry_serves_for_one_platform_only(tmp_path):
+    daemon = FakeDaemon(bases=BASES)                    # an amd64 endpoint
+    s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
+                      docker=daemon.factory, platforms=BOTH)
+    daemon.state.setdefault("", {"containers": {}, "networks": {}, "volumes": {},
+                                 "images": set()})["images"].update(s.refs().values())
+    for ref in s.refs().values():
+        daemon.registry[ref] = {"linux/amd64"}
+    recs = s.ensure()
+    assert {r["path"] for r in recs} == {"built"}
+    for _, args in daemon.commands("buildx", "build"):
+        assert args[args.index("--platform") + 1] == "linux/amd64,linux/arm64"
+        assert "--push" in args
+    # served for both now: the next ensure neither builds nor pulls
+    assert {r["path"] for r in s.ensure()} == {"local"}
+    assert len(daemon.commands("buildx", "build")) == len(recs)
+    assert not daemon.commands("pull")
+
+
+def test_publish_platforms_need_a_registry(tmp_path):
+    with pytest.raises(ValueError, match="need a registry"):
+        ImageSet.plan(Placement.local(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
+                      docker=FakeDaemon(bases=BASES).factory, platforms=BOTH)
+
+
+def test_publish_platforms_come_from_the_environment_and_refuse_a_malformed_member(monkeypatch):
+    monkeypatch.setenv(images_mod.PLATFORMS_ENV, " linux/amd64, linux/aarch64 ,")
+    s = ImageSet(registry_placement(), {}, docker=FakeDaemon(bases=BASES).factory)
+    assert s.platforms == BOTH
+    monkeypatch.setenv(images_mod.PLATFORMS_ENV, "linux/amd64,arm64")
+    with pytest.raises(ValueError, match="'arm64' is not an <os>/<arch> platform"):
+        ImageSet(registry_placement(), {}, docker=FakeDaemon(bases=BASES).factory)
+    monkeypatch.setenv(images_mod.PLATFORMS_ENV, "")
+    assert ImageSet(Placement.local(), {}).platforms == frozenset()
+
+
+def test_a_stage_that_must_not_build_ignores_the_publish_platforms(tmp_path, monkeypatch):
+    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
+    daemon = FakeDaemon(arch={"": "aarch64"}, bases=BASES)
+    s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
+                      docker=daemon.factory, platforms=BOTH)
+    for ref in s.refs().values():
+        daemon.registry[ref] = {"linux/arm64"}
+    assert {r["path"] for r in s.ensure()} == {"pulled"}
+    assert not daemon.commands("buildx", "build")

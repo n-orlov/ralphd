@@ -11,9 +11,18 @@ new one. The hash is platform-free on purpose, so one tag can serve every archit
 2. a registry is configured and its manifest list for the tag has the endpoint's platform: pull
    it (``pulled``). A tag that exists for other platforms only is not enough, and an
    amd64-only tag would make an arm64 pull fail;
-3. otherwise build it: for the union of the platforms the registry already serves and the
-   endpoint's, and push, when a registry is configured, or on the endpoint's own daemon when
-   none is (``built``).
+3. otherwise build it: for the union of the platforms the registry already serves, the
+   endpoint's and the publish platforms, and push, when a registry is configured, or on the
+   endpoint's own daemon when none is (``built``).
+
+The publish platforms (``platforms=``, else ``RALPHD_L2_PLATFORMS``, comma-separated, such as
+``linux/amd64,linux/arm64``) are what the registry must serve once ``ensure`` returns, besides the
+endpoint's own: the CI Prepare stage builds on one agent for the shards of every architecture, so
+a cold agent of either pulls a tag and none builds it. With them set, a tag the daemon has, or
+one the registry serves for fewer platforms, is not enough: it is built for the union and pushed.
+They need a registry (no other daemon can reach an image the endpoint built), so without one they
+are refused rather than silently dropped. A stage that must not build pulls its own platform and
+ignores them.
 
 Images carry no attempt label: they are shared by attempts, and teardown never touches them.
 """
@@ -43,6 +52,8 @@ WHEEL_ENV = "RALPHD_L2_WHEEL"
 # A stage that must not build (a CI shard or lane: the Prepare stage builds every image once)
 # sets this: `ensure_role` then refuses to build and says which tag is missing.
 NO_BUILD_ENV = "RALPHD_L2_NO_BUILD"
+# The platforms a registry-backed ImageSet publishes every image for, besides the endpoint's own.
+PLATFORMS_ENV = "RALPHD_L2_PLATFORMS"
 # The CI lanes' own images, built from a directory of the checkout (its Dockerfile pins its
 # base by digest): role -> directory. They are planned and ensured like any other role.
 LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
@@ -173,6 +184,21 @@ def manifest_platforms(d: Docker, ref: str) -> set[str] | None:
                                                                                          "unknown")}
 
 
+def publish_platforms(value: str | None) -> frozenset[str]:
+    """``linux/amd64,linux/arm64`` -> the set of those platforms; empty or unset -> none. A
+    member that is not ``<os>/<arch>`` is refused (a typo must not publish fewer platforms)."""
+    out = set()
+    for item in (value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        os_, _, arch = item.partition("/")
+        if not os_ or not arch or "/" in arch:
+            raise ValueError(f"{PLATFORMS_ENV}: {item!r} is not an <os>/<arch> platform")
+        out.add(f"{os_}/{ARCH.get(arch, arch)}")
+    return frozenset(out)
+
+
 @dataclass
 class Planned:
     role: str
@@ -183,9 +209,15 @@ class Planned:
 
 class ImageSet:
     def __init__(self, placement: Placement, planned: dict[str, Planned], *,
-                 docker: DockerFactory | None = None, records: Records | None = None):
+                 docker: DockerFactory | None = None, records: Records | None = None,
+                 platforms: frozenset[str] | set[str] | None = None):
         self.placement = placement
         self.planned = planned
+        self.platforms = frozenset(publish_platforms(os.environ.get(PLATFORMS_ENV))
+                                   if platforms is None else platforms)
+        if self.platforms and not placement.registry:
+            raise ValueError(f"publish platforms {sorted(self.platforms)} need a registry: "
+                             f"without one an image lives on the daemon that built it")
         self.records = records or Records(placement.redact)
         self._docker = docker or self._default_docker
         self._wheel: Path | None = None
@@ -195,9 +227,10 @@ class ImageSet:
     @classmethod
     def plan(cls, placement: Placement, *, wheel: str | Path | None = None,
              work_dir: str | Path | None = None, docker: DockerFactory | None = None,
-             records: Records | None = None, roles: list[str] | None = None) -> ImageSet:
+             records: Records | None = None, roles: list[str] | None = None,
+             platforms: frozenset[str] | set[str] | None = None) -> ImageSet:
         records = records or Records(placement.redact)
-        self = cls(placement, {}, docker=docker, records=records)
+        self = cls(placement, {}, docker=docker, records=records, platforms=platforms)
         work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="ralphd-l2-ctx-"))
         wheel = wheel or os.environ.get(WHEEL_ENV) or None
         if wheel is None and any("wheels" in ROLES[r]["copy"] for r in (roles or STACK_ROLES)):
@@ -282,11 +315,14 @@ class ImageSet:
             self.records.emit("images.ensure", **r)
             return r
 
-        if d.ok("image", "inspect", ref):
+        no_build = bool(os.environ.get(NO_BUILD_ENV))
+        publish = set() if no_build else set(self.platforms)
+        local = d.ok("image", "inspect", ref)
+        if local and not publish:
             return done("local")
         want = endpoint_platform(d)
         reg = self.placement.registry
-        if os.environ.get(NO_BUILD_ENV):
+        if no_build:
             # a stage that must not build may still pull what the Prepare stage pushed
             have = manifest_platforms(d, ref) if reg else None
             if have is not None and want in have:
@@ -300,10 +336,13 @@ class ImageSet:
                   "-t", ref, str(item.ctx), timeout=3600)
             return done("built", platforms=want)
         have = manifest_platforms(d, ref)
-        if have is not None and want in have:
+        need = publish | {want}
+        if have is not None and need <= have:
+            if local:
+                return done("local", platforms=sorted(have))
             d.run("pull", "-q", ref)
             return done("pulled", platforms=sorted(have))
-        platforms = sorted((have or set()) | {want})
+        platforms = sorted((have or set()) | need)
         b = builder() if builder else d
         b.run("buildx", "build", "-q", "--platform", ",".join(platforms),
               "--build-arg", f"BASE={item.base}", "-t", ref, "--push", str(item.ctx),

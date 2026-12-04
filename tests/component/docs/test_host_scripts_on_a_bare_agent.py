@@ -291,6 +291,26 @@ def test_the_image_step_runs_imageset_in_the_pinned_image_as_the_lane_uid(agent,
     agent.assert_no_trap_was_hit()
 
 
+@pytest.mark.parametrize("registry", ["", "registry.invalid:5000"])
+def test_the_image_step_publishes_both_architectures_exactly_when_a_registry_is_set(agent, tmp_path, registry):
+    """With IMAGE_REGISTRY the image step asks ImageSet to publish every image for linux/amd64 and
+    linux/arm64 (RALPHD_L2_PLATFORMS), so a cold shard agent of either architecture pulls it.
+    Without one nothing is pushed and the publish platforms are not passed (ImageSet refuses them)."""
+    wheelhouse = tmp_path / "wheelhouses" / "fixed-lock-amd64"
+    wheelhouse.mkdir(parents=True)
+    (wheelhouse / ".complete").touch()
+    sock = tmp_path / "docker.sock"
+    sock.touch()
+    done = agent.run("jenkins-images.sh", WHEELHOUSE_LOCK="fixed-lock", WHEELHOUSE_DIR=str(wheelhouse.parent),
+                     DOCKER_SOCK=str(sock), L2_IMAGE_ROLES="controller worker", IMAGE_REGISTRY=registry)
+    assert done.returncode == 0, done.stderr
+    [call] = [c for c in agent.runs() if any("ralphd.testing.l2 images" in w for w in c)]
+    published = [w for w in call if w.startswith("RALPHD_L2_PLATFORMS=")]
+    assert f"RALPHD_L2_REGISTRY={registry}" in call
+    assert published == (["RALPHD_L2_PLATFORMS=linux/amd64,linux/arm64"] if registry else [])
+    agent.assert_no_trap_was_hit()
+
+
 def test_the_arm64_image_step_needs_only_docker_and_uname(agent):
     done = agent.run("jenkins-arm64-image.sh", FAKE_MACHINE="aarch64")
     assert done.returncode == 0, done.stderr

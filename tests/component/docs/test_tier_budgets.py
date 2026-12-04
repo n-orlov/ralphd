@@ -1315,8 +1315,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m smoke` -> 9288/495.
     # Task 023: +21 nodes / +1 module (tests/component/docs/test_py_image_index.py), `-m fast --collect-only`
     # -> 11314/627, `-m smoke` -> 9309/496.
-    "fast": {"tests": 11314, "modules": 627},
-    "smoke": {"tests": 9309, "modules": 496},
+    # Task 023 retry: +8 nodes (publish platforms in tests/component/distributed/test_l2_images.py and
+    # tests/component/docs/test_host_scripts_on_a_bare_agent.py), `-m fast --collect-only` -> 11322/627,
+    # `-m smoke` -> 9317/496.
+    "fast": {"tests": 11322, "modules": 627},
+    "smoke": {"tests": 9317, "modules": 496},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1475,7 +1478,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 029: the same +94 nodes / +2 modules, measured `-m component --collect-only` -> 9710/543.
     # Task 029 retry: the same +9 nodes, measured `-m component --collect-only` -> 9719/543.
     # Task 023: the same +21 nodes / +1 module, `-m component --collect-only` -> 9740/544.
-    "component": {"tests": 9740, "modules": 544},
+    # Task 023 retry: the same +8 nodes, `-m component --collect-only` -> 9748/544.
+    "component": {"tests": 9748, "modules": 544},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

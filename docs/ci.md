@@ -362,9 +362,16 @@ A tag is `l2/<role>:<hash>`, the hash of the whole build context (files and exec
 wheel by its members, so a rebuild with new zip timestamps keeps its tag) and the base image's
 digest. The same inputs give the same tag on any host and one changed byte a new one, so an image the
 agent's daemon already has is never rebuilt. Without a registry the images live in that daemon and
-nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` builds for the agent's platform and the
-registry's, pushes, and an agent without the tag pulls it (`RALPHD_L2_REGISTRY` carries the value
-into the stages). The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
+nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` publishes every image for `linux/amd64` and
+`linux/arm64` (and any platform the registry already serves for the tag), pushes, and an agent without
+the tag pulls it (`RALPHD_L2_REGISTRY` carries the value into the stages). A tag the image agent has, or
+one the registry serves for fewer platforms, is built again for the union, so a cold agent of either
+architecture always finds its own platform in the tag's manifest list and no shard builds. The step
+passes the pair as `RALPHD_L2_PLATFORMS` (`--platform` of `python -m ralphd.testing.l2 images`), only
+with a registry: without one an image cannot leave the daemon that built it, and `ImageSet` refuses
+publish platforms. An `IMAGE_PLATFORMS` environment value on the job (comma-separated) replaces the pair.
+The image agent's `docker buildx` must build both platforms (a multi-platform builder, with emulation or
+a native node per platform). The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
 and a stage reaches an image only by that tag.
 
 Before it builds, the step requires the pinned python image (`PY_IMAGE`, the unit, component and lint
