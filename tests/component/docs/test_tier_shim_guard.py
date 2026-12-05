@@ -458,3 +458,91 @@ def test_a_pre_move_node_in_no_list_that_was_never_collected_again_stays_free(py
             "def test_one():\n    pass\n\ndef test_two():\n    pass\n\ndef test_three():\n    pass\n")}))
     assert _OLD + "test_three" in _selected(pytester, "fast")
     _run_guard(pytester).assert_outcomes(passed=1)
+
+
+# --- a module that reaches the whole-tree collection states that collection's bound ------------
+# `collect_membership` runs one `--collect-only` session of the whole tree, cached per process, so
+# the first test of a worker to reach it pays the collection inside its own per-test timeout. The
+# global 120 s (`timeout_method = "thread"`, which ends the worker) is too short for that on a
+# contended agent; every module that reaches it carries a module `pytestmark` timeout of at least
+# the session's own bound (tier_layers.COLLECT_TEST_TIMEOUT_S).
+_COLLECTION_ENTRY_POINTS = {"collect_membership", "_collect_membership"}
+
+
+def _timeout_of(node, bound: int) -> int | None:
+    """The seconds a `pytest.mark.timeout(...)` call states: an integer literal, or the
+    tier_layers constant (which is the bound itself)."""
+    import ast
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "timeout" and node.args):
+        return None
+    arg = node.args[0]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, int):
+        return arg.value
+    name = arg.attr if isinstance(arg, ast.Attribute) else getattr(arg, "id", None)
+    return bound if name == "COLLECT_TEST_TIMEOUT_S" else None
+
+
+def collection_timeout_problems(sources, bound: int) -> list[str]:
+    """One line per test module (path -> source) that reaches the whole-tree collection without
+    a module `pytestmark` timeout of at least `bound` seconds."""
+    import ast
+    problems = []
+    for rel, text in sorted(sources.items()):
+        tree = ast.parse(text)
+        reaches = any((isinstance(n, ast.Attribute) and n.attr in _COLLECTION_ENTRY_POINTS)
+                      or (isinstance(n, ast.Name) and n.id in _COLLECTION_ENTRY_POINTS)
+                      or (isinstance(n, ast.alias) and n.name in _COLLECTION_ENTRY_POINTS)
+                      for n in ast.walk(tree))
+        if not reaches:
+            continue
+        stated = []
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets):
+                marks = stmt.value.elts if isinstance(stmt.value, (ast.List, ast.Tuple)) else [stmt.value]
+                stated += [s for s in (_timeout_of(m, bound) for m in marks) if s is not None]
+        if not stated:
+            problems.append(f"{rel}: reaches collect_membership with no module pytestmark timeout")
+        elif max(stated) < bound:
+            problems.append(f"{rel}: reaches collect_membership under a {max(stated)} s timeout, "
+                            f"below the collection's {bound} s")
+    return problems
+
+
+def _test_module_sources() -> dict[str, str]:
+    return {rel: (REPO / rel).read_text(encoding="utf-8")
+            for rel in tier_layers.list_test_modules(REPO)}
+
+
+def test_every_module_reaching_the_whole_tree_collection_states_its_bound():
+    assert tier_layers.COLLECT_TEST_TIMEOUT_S > tier_layers.COLLECT_TIMEOUT_S
+    sources = _test_module_sources()
+    reaching = [rel for rel in sources if "collect_membership" in sources[rel]]
+    assert len(reaching) >= 6, reaching
+    assert collection_timeout_problems(sources, tier_layers.COLLECT_TEST_TIMEOUT_S) == []
+
+
+_REACHING = ("from tests import tier_layers\n\n{mark}\n"
+             "def test_x():\n    assert tier_layers.collect_membership('.')\n")
+
+
+@pytest.mark.parametrize("name,mark,flagged", [
+    ("no-timeout", "", True),
+    ("global-sized-timeout", "pytestmark = pytest.mark.timeout(120)", True),
+    ("other-marks-only", "pytestmark = [pytest.mark.slow]", True),
+    ("per-test-only", "", True),
+    ("literal-bound", "pytestmark = pytest.mark.timeout(660)", False),
+    ("the-constant", "pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)", False),
+    ("in-a-list", "pytestmark = [pytest.mark.slow, pytest.mark.timeout(900)]", False),
+])
+def test_the_collection_timeout_guard_judges_a_module(name, mark, flagged):
+    source = "import pytest\n" + _REACHING.format(mark=mark)
+    if name == "per-test-only":
+        source = source.replace("def test_x", "@pytest.mark.timeout(660)\ndef test_x")
+    problems = collection_timeout_problems({"tests/component/docs/test_m.py": source}, 660)
+    assert bool(problems) is flagged, (name, problems)
+
+
+def test_a_module_that_never_reaches_the_collection_needs_no_timeout():
+    assert collection_timeout_problems({"tests/unit/test_m.py": "def test_x():\n    pass\n"}, 660) == []

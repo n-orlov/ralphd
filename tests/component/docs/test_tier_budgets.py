@@ -36,6 +36,10 @@ import pytest
 
 from tests import tier_layers
 
+# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
+# tests carry that session's own bound, not the global 120 s per-test timeout.
+pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TESTING_DOC = REPO_ROOT / "docs" / "testing.md"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -1343,8 +1347,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # tests/component/distributed/test_l2_images.py and +4 in tests/component/engine/test_docker_image_share.py -> fast, smoke +7.
     # The native-arch image split (one node at a time in Prepare and the images job, ralphd/ci never pushes): planted
     # guard cases in test_jenkinsfile_guard.py and test_jenkinsfile_gate_guard.py, measured `-m fast --collect-only`
-    # -> 11494/632, `-m smoke` -> 9469/501; the five job-base pin, no-build pull and Check cases -> 11499 and 9474; the AGENT_LABEL resolution-order cases -> 11501 and 9476; the job-base fallback wiring cases -> 11507 and 9482.
-    "fast": {"tests": 11507, "modules": 632},
+    # -> 11494/632, `-m smoke` -> 9469/501; the five job-base pin, no-build pull and Check cases -> 11499 and 9474; the AGENT_LABEL resolution-order cases -> 11501 and 9476; the job-base fallback wiring cases -> 11507 and 9482; the collection-timeout guard cases (test_tier_shim_guard, outside smoke) -> 11516.
+    "fast": {"tests": 11516, "modules": 632},
     "smoke": {"tests": 9482, "modules": 501},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1520,8 +1524,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # loop, fault and runner tests, measured -> 8725/541.
     # +27 nodes and +1 module for the extended plan, ci/extended_plan.py (see above).
     # +7 nodes for the docker tier's prebuilt job base (see above).
-    # The native-arch image split's planted gate-guard cases, measured `-m component --collect-only` -> 9865/548; the five job-base pin, no-build pull and Check cases -> 9870; the AGENT_LABEL resolution-order cases -> 9872; the job-base fallback wiring cases -> 9878.
-    "component": {"tests": 9878, "modules": 548},
+    # The native-arch image split's planted gate-guard cases, measured `-m component --collect-only` -> 9865/548; the five job-base pin, no-build pull and Check cases -> 9870; the AGENT_LABEL resolution-order cases -> 9872; the job-base fallback wiring cases -> 9878; the collection-timeout guard cases -> 9887.
+    "component": {"tests": 9887, "modules": 548},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

@@ -449,7 +449,7 @@ whole tier (a whole tier is the gate's job in CI):
 
 The recipe maps each changed path to an area and runs the unit modules and the touched areas'
 component modules in one `pytest -n 8 --dist loadfile` session with the gate's flags
-(`--max-worker-restart=2 --timeout=120`). A `src/ralphd/` path reaches its area through the
+(`--max-worker-restart=2 --timeout=120`). The 120 s is per test, and it covers the test's fixture setup too. A test module that reaches `tests/tier_layers.collect_membership`, the whole-tree `--collect-only` session that is cached per worker and bounded by `COLLECT_TIMEOUT_S`, states that bound itself with `pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)`. The first test of a worker to reach the session pays for the whole collection, and on a contended agent that collection crosses 120 s. `test_tier_shim_guard.py` fails any such module that has no timeout. A `src/ralphd/` path reaches its area through the
 [area table](#the-area-table). A `tests/component/<area>/` path is that area. The files outside the
 package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `README.md`, `examples/`,
 `ci/`, `Jenkinsfile` and `scripts/` to `docs` (the guards over them live there), `container/` to
