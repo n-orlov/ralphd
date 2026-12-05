@@ -714,8 +714,8 @@ pipeline {
           // from the plans' empty lists, so the retry never doubles a shard.
           retry(count: 2, conditions: [agent(), nonresumable()]) {
             authNode(agentLabel()) {
-              planShards.clear()
-              extendedShards.clear()
+              planShards = []
+              extendedShards = []
               env.GIT_COMMIT = checkout(scm).GIT_COMMIT
               def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
               env.CI_NIGHTLY = nightly ? 'true' : 'false'

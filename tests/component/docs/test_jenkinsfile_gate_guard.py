@@ -428,8 +428,10 @@ def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
         if not retry_body.lstrip().startswith(node + " {") \
                 or retry_body.strip() != node + " {" + _braces(retry_body, retry_body.index(node)) + "}":
             problems.append(f"{name}: the retry does not wrap {node} alone")
-    if "planShards.clear()" not in _stage_body(code, "Prepare") or "extendedShards.clear()" not in _stage_body(code, "Prepare"):
+    if "planShards = []" not in _stage_body(code, "Prepare") or "extendedShards = []" not in _stage_body(code, "Prepare"):
         problems.append("Prepare's retried node does not start from empty plans (a retry would double every shard)")
+    if ".clear()" in code:
+        problems.append("Collection.clear() is not on the Jenkins sandbox whitelist (the build fails at Prepare); assign a new list")
     if len(re.findall(r"\bretry\(", code)) != 2 + len(prepare_sites):
         problems.append("a retry other than the per-stage and per-Prepare-node ones (the whole lane would rerun)")
     if "--reruns" in code or "flaky_infra" in code:
