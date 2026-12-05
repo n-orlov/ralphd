@@ -1,0 +1,253 @@
+// The heavy images of ralphd CI, built natively once per architecture and published to the registry:
+// the pipeline of the Jenkins job ralphd/build-dev-images (see docs/ci.md "The image job").
+//
+// Every image is a heavy BASE (the OS, the dependencies, the browser; tagged by a hash of its own
+// inputs, never by the wheel or the source) under a thin TOP (the wheel and a copy, built on the node
+// that needs it in seconds and never pushed). This job publishes the bases, the git image and the lane
+// images; the main pipeline's Prepare only checks the registry and, when something is missing, runs
+// this job and waits for it. Nothing here emulates an architecture.
+//
+//   Check    one node: which heavy images the registry does not serve for PLATFORMS yet
+//   Build    PARALLEL: one stage per architecture, each on any node of its architecture label,
+//            building that architecture's half of every missing image natively and pushing it
+//   Merge    one node: `buildx imagetools create` makes each tag serve both halves
+//
+// Triggers: the nightly timer (builds from main, skips what the registry already serves), a run by
+// hand (FORCE rebuilds what is served, ROLES limits it, REF picks the commit), and the main
+// pipeline's Prepare when a base is missing. The agents provide only the docker daemon, the docker
+// CLI, git and a POSIX sh. The two architecture labels and the registry are site settings (Jenkins
+// environment, set by the site's configuration as code), never node names here.
+import groovy.transform.Field
+
+@Field def toBuild = [:]
+
+def amd64Label() {
+  return (params.AMD64_AGENT_LABEL ?: env.RALPHD_CI_AMD64_LABEL ?: '').trim() ?: 'amd64 && docker'
+}
+
+def arm64Label() {
+  return (params.ARM64_AGENT_LABEL ?: env.RALPHD_CI_ARM64_IMAGE_AGENT_LABEL ?: env.RALPHD_CI_ARM64_LABEL ?: '').trim() ?: 'arm64 && docker'
+}
+
+def imageRegistry() {
+  return (params.IMAGE_REGISTRY ?: env.RALPHD_CI_IMAGE_REGISTRY ?: '').trim()
+}
+
+def registryAuthId() {
+  return (params.REGISTRY_CREDENTIALS_ID ?: env.RALPHD_CI_REGISTRY_CREDENTIALS_ID ?: '').trim()
+}
+
+def platforms() {
+  return (params.PLATFORMS ?: 'linux/amd64,linux/arm64').trim()
+}
+
+def wants(String platform) {
+  return platforms().tokenize(', ').contains(platform)
+}
+
+// Docker Hub pull login (the pull-only credential, a throwaway DOCKER_CONFIG), as the main pipeline does.
+def withDockerAuth(Closure body) {
+  def id = (params.DOCKER_CREDENTIALS_ID ?: '').trim()
+  if (!id) {
+    body()
+    return
+  }
+  def cfg = pwd(tmp: true) + '/docker-config'
+  def ok = false
+  try {
+    withEnv(['DOCKER_AUTH_CFG=' + cfg]) {
+      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'DOCKER_AUTH_USER', passwordVariable: 'DOCKER_AUTH_PASS')]) {
+        ok = sh(returnStatus: true, script: 'ci/jenkins-docker-login.sh') == 0
+      }
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err
+    }
+    echo 'docker hub login unavailable (' + err + '): pulls on this node are anonymous'
+  }
+  if (!ok) {
+    body()
+    return
+  }
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg]) {
+      body()
+    }
+  } finally {
+    sh 'rm -rf "' + cfg + '" || true'
+  }
+}
+
+// The registry login for the push, around the block; the login is removed afterwards.
+def withRegistryPush(Closure body) {
+  def id = registryAuthId()
+  if (!imageRegistry() || !id) {
+    return body()
+  }
+  def cfg = env.DOCKER_CONFIG ?: (pwd(tmp: true) + '/docker-config')
+  def fresh = !env.DOCKER_CONFIG
+  def ok = false
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
+      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'REGISTRY_AUTH_USER', passwordVariable: 'REGISTRY_AUTH_PASS')]) {
+        ok = sh(returnStatus: true, script: 'ci/jenkins-registry-login.sh login') == 0
+      }
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err
+    }
+    echo 'registry login unavailable (' + err + '): the push is anonymous'
+  }
+  if (!ok) {
+    return body()
+  }
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg]) {
+      body()
+    }
+  } finally {
+    withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
+      sh 'ci/jenkins-registry-login.sh logout'
+      if (fresh) {
+        sh 'rm -rf "$DOCKER_CONFIG" || true'
+      }
+    }
+  }
+}
+
+// A node of `label`, logged in to Docker Hub, on a clean checkout of REF, with this node's wheelhouse.
+def onNode(String label, Closure body) {
+  node(label) {
+    withDockerAuth {
+      checkout([$class: 'GitSCM', branches: [[name: (params.REF ?: 'main').trim()]],
+                userRemoteConfigs: scm.userRemoteConfigs])
+      sh 'ci/jenkins-reap.sh'
+      sh 'git clean -ffdxq'
+      env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+      sh 'ci/jenkins-wheelhouse.sh build'
+      body()
+    }
+  }
+}
+
+// One run of ci/jenkins-images.sh on this node (IMAGES_MODE, see the script), heavy images only.
+def runImages(Map o) {
+  def out = ''
+  withRegistryPush {
+    withEnv(['IMAGE_REGISTRY=' + imageRegistry(), 'IMAGE_PLATFORMS=' + (o.platforms ?: ''),
+             'IMAGES_MODE=' + (o.mode ?: ''), 'IMAGES_PLATFORM=' + (o.platform ?: ''),
+             'IMAGES_HEAVY=1', 'IMAGES_FORCE=' + (params.FORCE ? '1' : ''),
+             'L2_IMAGE_ROLES=' + (params.ROLES ?: '').trim()]) {
+      out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
+    }
+  }
+  return out
+}
+
+pipeline {
+  agent none
+
+  options {
+    ansiColor('xterm')
+    timestamps()
+    buildDiscarder(logRotator(numToKeepStr: '30'))
+    disableConcurrentBuilds()
+    timeout(time: 120, unit: 'MINUTES')
+  }
+
+  parameters {
+    string(name: 'REF', defaultValue: 'main',
+           description: 'The commit or branch the images are built from (their inputs are Dockerfiles and requirements files, so main is right for the nightly run)')
+    string(name: 'ROLES', defaultValue: '',
+           description: 'Space separated roles or lane images to build (base-worker, git, lane-browser). Empty: all of them')
+    booleanParam(name: 'FORCE', defaultValue: false,
+                 description: 'Rebuild and republish images the registry already serves for the platform')
+    string(name: 'PLATFORMS', defaultValue: 'linux/amd64,linux/arm64',
+           description: 'The platforms to publish. A run that needs only amd64 (the gate) names linux/amd64 and pays nothing for arm64')
+    string(name: 'AMD64_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label of the amd64 build stage. Empty: the site default (RALPHD_CI_AMD64_LABEL in the Jenkins environment)')
+    string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label of the arm64 build stage. Empty: the site default (RALPHD_CI_ARM64_IMAGE_AGENT_LABEL in the Jenkins environment)')
+    string(name: 'IMAGE_REGISTRY', defaultValue: '',
+           description: 'Registry the images are pushed to. Empty: the site default (RALPHD_CI_IMAGE_REGISTRY)')
+    string(name: 'REGISTRY_CREDENTIALS_ID', defaultValue: '',
+           description: 'Jenkins username/password credential for the push. Empty: the site default (RALPHD_CI_REGISTRY_CREDENTIALS_ID)')
+    string(name: 'DOCKER_CREDENTIALS_ID', defaultValue: 'dockerhub-pull',
+           description: 'Jenkins username/password credential (a pull-only Docker Hub token) every node logs in with. Empty: anonymous pulls')
+    string(name: 'WHEELHOUSE_DIR', defaultValue: '',
+           description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
+  }
+
+  triggers {
+    // before the main pipeline's nightly (23 2 * * *): the bases are fresh when it runs
+    cron('H 2 * * *')
+  }
+
+  environment {
+    PY_IMAGE = 'python:3.12.3@sha256:3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6'
+  }
+
+  stages {
+    stage('Check') {
+      steps {
+        script {
+          if (!imageRegistry()) {
+            error('no image registry: set IMAGE_REGISTRY or RALPHD_CI_IMAGE_REGISTRY, there is nothing to publish to')
+          }
+          currentBuild.description = (params.FORCE ? 'force ' : '') + platforms() + ' from ' + (params.REF ?: 'main')
+          onNode(amd64Label()) {
+            def out = runImages([mode: 'check', platforms: platforms()])
+            def missing = []
+            def lines = out.trim().split('\n')
+            for (int i = 0; i < lines.size(); i++) {
+              if (lines[i].startsWith('missing=')) {
+                missing << lines[i].substring(8).trim()
+              }
+            }
+            echo missing ? ('missing: ' + missing.join(' ')) : 'the registry serves every heavy image'
+            toBuild.amd64 = (params.FORCE || missing) && wants('linux/amd64')
+            toBuild.arm64 = (params.FORCE || missing) && wants('linux/arm64')
+          }
+        }
+      }
+    }
+
+    stage('Build') {
+      parallel {
+        stage('amd64') {
+          when { beforeAgent true; expression { toBuild.amd64 } }
+          steps {
+            script {
+              onNode(amd64Label()) {
+                runImages([mode: 'half', platform: 'linux/amd64', platforms: platforms()])
+              }
+            }
+          }
+        }
+        stage('arm64') {
+          when { beforeAgent true; expression { toBuild.arm64 } }
+          steps {
+            script {
+              onNode(arm64Label()) {
+                runImages([mode: 'half', platform: 'linux/arm64', platforms: platforms()])
+              }
+            }
+          }
+        }
+      }
+    }
+
+    stage('Merge') {
+      when { beforeAgent true; expression { toBuild.amd64 || toBuild.arm64 } }
+      steps {
+        script {
+          onNode(amd64Label()) {
+            runImages([mode: 'merge', platforms: platforms()])
+          }
+        }
+      }
+    }
+  }
+}

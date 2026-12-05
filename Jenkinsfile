@@ -233,17 +233,10 @@ def arm64Consumers() {
   return false
 }
 
-// The label of the node that builds the arm64 half of every image natively (the image node builds the
-// amd64 half): a parameter-free site setting, RALPHD_CI_ARM64_IMAGE_AGENT_LABEL (Jenkins environment), else
-// any docker agent of arm64. Never a node name here.
-def arm64ImageLabel() {
-  return (env.RALPHD_CI_ARM64_IMAGE_AGENT_LABEL ?: '').trim() ?: 'arm64 && docker'
-}
-
-// Prepare builds each architecture natively on a node of its own and merges the halves, instead of
-// one node emulating the other, when a registry is configured and some stage needs arm64.
-def splitImages() {
-  return imageRegistry() && arm64Consumers()
+// The Jenkins job that builds and publishes the heavy images (ci/images.Jenkinsfile): an absolute job path, a
+// site setting (RALPHD_CI_IMAGES_JOB) so a fork or another folder names its own.
+def imagesJob() {
+  return (env.RALPHD_CI_IMAGES_JOB ?: '/ralphd/build-dev-images').trim()
 }
 
 // The Jenkins credential (username/password) Prepare's image node pushes with. Same precedence.
@@ -335,7 +328,7 @@ def runImages(Map o) {
   withRegistryPush {
     withEnv(['IMAGE_REGISTRY=' + imageRegistry(), 'IMAGE_PLATFORMS=' + (o.platforms ?: ''),
              'IMAGES_MODE=' + (o.mode ?: ''), 'IMAGES_PLATFORM=' + (o.platform ?: ''),
-             'IMAGES_PINNED=' + (o.pinned ?: '')]) {
+             'IMAGES_PINNED=' + (o.pinned ?: ''), 'IMAGES_HEAVY=' + (o.heavy ? '1' : '')]) {
       out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
     }
   }
@@ -359,34 +352,53 @@ def setImageRefs(String out) {
   }
 }
 
-// Prepare's image step, on the image node (onImageAgent): every L2 role, install variant and lane image, once,
-// through ImageSet. Sets the lane image tags the stages read.
-// When some stage needs arm64 (splitImages) each architecture is built natively on its own node, the
-// two halves side by side after one node planned the tags (every node pins that plan's bases, so the
-// tags agree), and a last step merges them into the one multi-platform tag. Otherwise the image node
-// builds and publishes its own architecture only: a gate-only build pays nothing for arm64.
+// Prepare's image step, on the image node (onImageAgent): what every L2 role, install variant and lane image
+// needs, through ImageSet; sets the lane image tags the stages read. Normal builds never build a heavy image
+// (an OS, the dependencies, a browser): Prepare asks the registry which it lacks and, when some are missing,
+// runs the images job (imagesJob, native on each architecture) and waits for it. It then pulls the bases and
+// builds each top (the wheel and a copy) on this node in seconds. Without a registry the one node builds all.
 def prepareImages() {
-  if (!splitImages()) {
+  if (!imageRegistry()) {
     setImageRefs(runImages([platforms: '']))
     return
   }
-  def pinned = runImages([mode: 'plan', platforms: 'linux/amd64,linux/arm64']).trim()
-  echo 'image plan: ' + pinned.length() + ' bytes, halves build natively'
-  parallel(
-    'images amd64': {
-      runImages([mode: 'half', platform: 'linux/amd64', pinned: pinned])
-    },
-    'images arm64': {
-      authNode(arm64ImageLabel()) {
-        checkout scm
-        sh 'ci/jenkins-reap.sh'
-        sh 'git clean -ffdxq'
-        runImages([mode: 'half', platform: 'linux/arm64', pinned: pinned])
-      }
-    },
-    failFast: true
-  )
-  setImageRefs(runImages([mode: 'merge', platforms: 'linux/amd64,linux/arm64', pinned: pinned]))
+  def plats = arm64Consumers() ? 'linux/amd64,linux/arm64' : ''
+  def missing = missingImages(plats)
+  if (missing) {
+    echo 'heavy images missing from the registry: ' + missing.join(' ') + '; running ' + imagesJob()
+    def both = arm64Consumers() ? 'linux/amd64,linux/arm64' : missingPlatform()
+    build job: imagesJob(), wait: true, propagate: true,
+          parameters: [string(name: 'REF', value: env.GIT_COMMIT ?: (env.BRANCH_NAME ?: 'main')),
+                       string(name: 'PLATFORMS', value: both),
+                       string(name: 'IMAGE_REGISTRY', value: imageRegistry())]
+    missing = missingImages(plats)
+    if (missing) {
+      error('the images job ran but the registry still lacks: ' + missing.join(' '))
+    }
+  }
+  withEnv(['RALPHD_L2_NO_BUILD=1']) {
+    setImageRefs(runImages([platforms: plats]))
+  }
+}
+
+// The heavy roles the registry does not serve yet (for this node's platform and `plats`); also
+// remembers this node's platform (missingPlatform).
+@Field def checkedPlatform = ''
+def missingImages(String plats) {
+  def out = runImages([mode: 'check', platforms: plats, heavy: true]).trim().split('\n')
+  def missing = []
+  for (int i = 0; i < out.size(); i++) {
+    if (out[i].startsWith('missing=')) {
+      missing << out[i].substring(8).trim()
+    } else if (out[i].startsWith('platform=')) {
+      checkedPlatform = out[i].substring(9).trim()
+    }
+  }
+  return missing
+}
+
+def missingPlatform() {
+  return checkedPlatform ?: 'linux/amd64'
 }
 
 // The wheelhouse a stage installs its venv from: the cached path when it is complete on this
@@ -425,10 +437,6 @@ def stageLabels() {
   }
   if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {
     labels << params.ARM64_AGENT_LABEL.trim()
-  }
-  if (env.CI_NIGHTLY == 'true' && imageRegistry() && (params.ARM64_AGENT_LABEL?.trim() ||
-      (extendedLabel() ==~ /(?s).*\b(arm64|aarch64)\b.*/))) {
-    labels << arm64ImageLabel()
   }
   def distinct = []
   for (int i = 0; i < labels.size(); i++) {

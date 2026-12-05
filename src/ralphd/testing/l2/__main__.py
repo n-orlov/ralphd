@@ -16,7 +16,7 @@ import argparse
 import json
 import sys
 
-from .images import LANE_DIRS, ROLES, ImageSet, is_heavy, publish_platforms
+from .images import LANE_DIRS, ROLES, ImageSet, endpoint_platform, is_heavy, publish_platforms
 from .placement import Placement
 from .stack import reap, reap_stale
 
@@ -46,7 +46,8 @@ def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = Non
         # the heavy roles the registry does not serve yet: what the images job has to build
         ep = placement.endpoint_name("controller")
         d = images._docker(placement.endpoint_of("controller"), ep)
-        return {"missing": images.missing(d, platforms or frozenset()), "refs": images.refs()}
+        return {"missing": images.missing(d, platforms or frozenset()), "platform": endpoint_platform(d),
+                "refs": images.refs()}
     for ep in placement.used_endpoints():
         d = images._docker(placement.endpoints[ep], ep)
         for role in images.planned:
@@ -87,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="only the heavy images the images job publishes (the bases, git, the lane "
                         "images): no wheel is built, no source is read")
     i.add_argument("--check", action="store_true",
-                   help="print the heavy roles the registry does not serve yet, and every ref, as JSON")
+                   help="print the endpoint's platform and a missing=<role> line for each heavy role the registry does not serve yet")
     i.add_argument("--pinned", metavar="FILE",
                    help="the JSON --plan printed: plan these bases and refuse any other tag")
     a = ap.parse_args(argv)
@@ -97,7 +98,14 @@ def main(argv: list[str] | None = None) -> int:
         pinned = json.loads(open(a.pinned).read()) if a.pinned else None
         mode = ("plan" if a.plan else "check" if a.check else "merge" if a.merge
                 else "half" if a.half else "ensure")
-        if mode in ("plan", "check"):
+        if mode == "check":
+            out = ensure_images(placement, a.repo, work_dir=a.work_dir, roles=a.roles,
+                                platforms=platforms, mode=mode, heavy_only=a.heavy, pinned=pinned)
+            print(f"platform={out['platform']}")
+            for role in out["missing"]:
+                print(f"missing={role}")
+            return 0
+        if mode == "plan":
             print(json.dumps(ensure_images(placement, a.repo, work_dir=a.work_dir, roles=a.roles,
                                            platforms=platforms, mode=mode, heavy_only=a.heavy,
                                            pinned=pinned), sort_keys=True))

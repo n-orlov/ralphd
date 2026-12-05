@@ -482,3 +482,14 @@ def test_the_missing_heavy_roles_are_what_the_registry_does_not_serve(tmp_path):
     assert plan(tmp_path, "two").missing(d) == [], "without a registry nothing is published"
 
 
+
+
+def test_force_rebuilds_a_base_the_registry_already_serves(tmp_path, monkeypatch):
+    daemon = FakeDaemon(bases=BASES)
+    s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
+    d = daemon.factory("", "local")
+    s.ensure_half(d, "base-controller", "linux/amd64")
+    daemon.registry[s.ref("base-controller")] = {"linux/amd64"}
+    assert s.ensure_half(d, "base-controller", "linux/amd64")["path"] == "registry"
+    monkeypatch.setenv(images_mod.FORCE_ENV, "1")
+    assert s.ensure_half(d, "base-controller", "linux/amd64")["path"] == "built"

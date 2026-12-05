@@ -54,7 +54,7 @@ git -C "$work/src" checkout --quiet --detach "$commit"
 # The docker options of the container, in one positional list: the socket and its group, the
 # registry, the wheelhouse (ci/jenkins-step.sh mounts it read-only), the docker CLI and its config.
 set -- -v "$sock:/var/run/docker.sock" --group-add "$(ls -lnL "$sock" | awk '{print $4}')" \
-  -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" -e PY_IMAGE="$image"
+  -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" -e PY_IMAGE="$image" -e RALPHD_L2_FORCE="${IMAGES_FORCE:-}"
 if [ -n "${IMAGE_REGISTRY:-}" ]; then
   # --network host: the registry is named by the host's resolver (a tailnet name does not resolve
   # through the container's default one), and without it ImageSet would find every tag absent
@@ -107,16 +107,20 @@ for role in $roles; do
   set -- "$@" --role "$role"
 done
 # $IMAGES_MODE selects one step of a build split by architecture (the default builds everything here):
-# plan prints each tag and pinned base as JSON, half builds $IMAGES_PLATFORM natively on this node
+# plan prints each tag and pinned base as JSON, check prints the heavy roles the registry lacks, half builds $IMAGES_PLATFORM natively on this node
 # and pushes its half, merge makes each tag serve $IMAGE_PLATFORMS out of the halves.
 # $IMAGES_PINNED, the JSON plan printed, makes the half and merge steps plan the same tags.
 case "${IMAGES_MODE:-}" in
   "") ;;
   plan) set -- "$@" --plan ;;
+  check) set -- "$@" --check ;;
   half) set -- "$@" --half "${IMAGES_PLATFORM:?"IMAGES_PLATFORM is the platform a half builds"}" ;;
   merge) set -- "$@" --merge ;;
-  *) echo "ci/jenkins-images.sh: IMAGES_MODE is plan, half or merge, not $IMAGES_MODE" >&2; exit 2 ;;
+  *) echo "ci/jenkins-images.sh: IMAGES_MODE is plan, check, half or merge, not $IMAGES_MODE" >&2; exit 2 ;;
 esac
+# $IMAGES_HEAVY: only the heavy images the images job publishes (the bases, git, the lane images): no
+# wheel is built and none of the source is read. $IMAGES_FORCE: rebuild what the registry already serves.
+if [ -n "${IMAGES_HEAVY:-}" ]; then set -- "$@" --heavy; fi
 if [ -n "${IMAGES_PINNED:-}" ]; then
   printf '%s' "$IMAGES_PINNED" > "$work/pinned.json"
   chmod a+r "$work/pinned.json"

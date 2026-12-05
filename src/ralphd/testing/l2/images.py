@@ -56,6 +56,8 @@ NO_BUILD_ENV = "RALPHD_L2_NO_BUILD"
 PLATFORMS_ENV = "RALPHD_L2_PLATFORMS"
 # set, ImageSet builds without the registry layer cache
 NO_CACHE_ENV = "RALPHD_L2_NO_CACHE"
+# set, the images job's half and merge steps rebuild a heavy image the registry already serves
+FORCE_ENV = "RALPHD_L2_FORCE"
 # The CI lanes' own images, built from a directory of the checkout (its Dockerfile pins its
 # base by digest): role -> directory. They are planned and ensured like any other role.
 LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
@@ -495,10 +497,11 @@ class ImageSet:
             self.records.emit("images.ensure", **r)
             return r
 
-        if platform in (manifest_platforms(d, self.ref(role)) or set()):
+        force = bool(os.environ.get(FORCE_ENV))
+        if not force and platform in (manifest_platforms(d, self.ref(role)) or set()):
             return done("registry")
         half = self.half_ref(role, platform)
-        if platform in (manifest_platforms(d, half) or set()):
+        if not force and platform in (manifest_platforms(d, half) or set()):
             return done("half-registry")
         self._buildx_push(d, role, [platform], half)
         return done("built")
@@ -510,11 +513,12 @@ class ImageSet:
         ref = self.ref(role)
         need = set(self.platforms if platforms is None else platforms)
         rec = {"role": role, "endpoint": f"endpoint:{d.key}", "tag": self.tag(role)}
+        force = bool(os.environ.get(FORCE_ENV))
         have = manifest_platforms(d, ref)
-        if have is not None and need <= have:
+        if not force and have is not None and need <= have:
             path = "registry"
         else:
-            existing = platform_digests(d, ref) or {}
+            existing = {} if force else (platform_digests(d, ref) or {})
             sources = []
             for p in sorted(need):
                 if p in (manifest_platforms(d, self.half_ref(role, p)) or set()):
