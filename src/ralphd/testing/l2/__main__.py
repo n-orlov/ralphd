@@ -23,7 +23,8 @@ from .stack import reap, reap_stale
 
 def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = None,
                   docker=None, roles: list[str] | None = None,
-                  platforms: frozenset[str] | None = None) -> dict[str, str]:
+                  platforms: frozenset[str] | None = None, mode: str = "ensure",
+                  half: str | None = None, pinned: dict | None = None):
     """Plan and ensure every L2 role and lane image of ``repo`` (only those named in ``roles``,
     when given: at least one L2 role, each an L2 role or a lane image); returns role -> ref."""
     if roles:
@@ -35,14 +36,21 @@ def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = Non
             raise SystemExit("ralphd.testing.l2 images: --role names no L2 role")
     l2_roles = [r for r in ROLES if not roles or r in roles]
     images = ImageSet.plan(placement, roles=l2_roles, work_dir=work_dir, docker=docker,
-                           platforms=platforms)
+                           platforms=platforms, pinned=pinned)
     for role in LANE_DIRS:
         if not roles or role in roles:
             images.plan_lane(role, repo)
+    if mode == "plan":
+        return images.plan_record()
     for ep in placement.used_endpoints():
         d = images._docker(placement.endpoints[ep], ep)
         for role in images.planned:
-            images.ensure_role(d, role)
+            if mode == "half":
+                images.ensure_half(d, role, half)
+            elif mode == "merge":
+                images.merge_role(d, role)
+            else:
+                images.ensure_role(d, role)
     return images.refs()
 
 
@@ -62,12 +70,29 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--platform", action="append", dest="platforms",
                    help="a platform the registry must serve each image for, besides the "
                         "endpoint's (repeatable); default: RALPHD_L2_PLATFORMS")
+    i.add_argument("--plan", action="store_true",
+                   help="print each role's pinned base and tag as JSON; build nothing")
+    i.add_argument("--half", metavar="PLATFORM",
+                   help="build only this platform natively and push its half (<tag>-<arch>)")
+    i.add_argument("--merge", action="store_true",
+                   help="make each tag serve the publish platforms out of the pushed halves")
+    i.add_argument("--pinned", metavar="FILE",
+                   help="the JSON --plan printed: plan these bases and refuse any other tag")
     a = ap.parse_args(argv)
     placement = Placement.load()
     if a.cmd == "images":
         platforms = publish_platforms(",".join(a.platforms)) if a.platforms else None
+        pinned = json.loads(open(a.pinned).read()) if a.pinned else None
+        mode = "plan" if a.plan else "merge" if a.merge else "half" if a.half else "ensure"
+        if mode == "plan":
+            print(json.dumps(ensure_images(placement, a.repo, work_dir=a.work_dir, roles=a.roles,
+                                           platforms=platforms, mode="plan"), sort_keys=True))
+            return 0
+        half = publish_platforms(a.half) if a.half else None
         for role, ref in sorted(ensure_images(placement, a.repo, work_dir=a.work_dir,
-                                              roles=a.roles, platforms=platforms).items()):
+                                              roles=a.roles, platforms=platforms, mode=mode,
+                                              half=next(iter(half)) if half else None,
+                                              pinned=pinned).items()):
             print(f"{role}={ref}")
         return 0
     if a.stale:

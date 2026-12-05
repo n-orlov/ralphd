@@ -85,8 +85,19 @@ class FakeDaemon:
             if plats is None:
                 return Result(1, "", "not found")
             return Result(0, json.dumps({"manifests": [
-                {"platform": {"os": p.split("/")[0], "architecture": p.split("/")[1]}}
+                {"platform": {"os": p.split("/")[0], "architecture": p.split("/")[1]},
+                 "digest": f"sha256:{p.replace('/', '-')}-{a[-1]}"}
                 for p in sorted(plats)]}))
+        if a[:3] == ["buildx", "imagetools", "create"]:
+            plats = set()
+            for src in a[a.index("-t") + 2:]:
+                if "@" in src:
+                    plats.add(src.partition("@sha256:")[2].partition("-")[0] + "/"
+                              + src.partition("@sha256:")[2].partition("-")[2].partition("-")[0])
+                else:
+                    plats |= self.registry.get(src, set())
+            self.registry[a[a.index("-t") + 1]] = plats
+            return Result(0)
         if a[:2] == ["manifest", "inspect"]:
             return Result(1, "", "no such manifest")
         if a[:2] == ["buildx", "build"]:

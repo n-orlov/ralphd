@@ -220,6 +220,32 @@ def imageRegistry() {
   return (params.IMAGE_REGISTRY ?: env.RALPHD_CI_IMAGE_REGISTRY ?: '').trim()
 }
 
+// Whether this build schedules a stage that runs on arm64 nodes: the arm64 stages' ARM64_AGENT_LABEL, or a
+// stage label that names arm64 (the full matrix's extended label, a shard label). Only then are the images
+// published for arm64 too, so the gate alone never pays for an arm64 build.
+def arm64Consumers() {
+  def labels = stageLabels()
+  for (int i = 0; i < labels.size(); i++) {
+    if (labels[i] ==~ /(?s).*\b(arm64|aarch64)\b.*/) {
+      return true
+    }
+  }
+  return false
+}
+
+// The label of the node that builds the arm64 half of every image natively (the image node builds the
+// amd64 half): a parameter-free site setting, RALPHD_CI_ARM64_IMAGE_AGENT_LABEL (Jenkins environment), else
+// any docker agent of arm64. Never a node name here.
+def arm64ImageLabel() {
+  return (env.RALPHD_CI_ARM64_IMAGE_AGENT_LABEL ?: '').trim() ?: 'arm64 && docker'
+}
+
+// Prepare builds each architecture natively on a node of its own and merges the halves, instead of
+// one node emulating the other, when a registry is configured and some stage needs arm64.
+def splitImages() {
+  return imageRegistry() && arm64Consumers()
+}
+
 // The Jenkins credential (username/password) Prepare's image node pushes with. Same precedence.
 def registryAuthId() {
   return (params.REGISTRY_CREDENTIALS_ID ?: env.RALPHD_CI_REGISTRY_CREDENTIALS_ID ?: '').trim()
@@ -301,17 +327,24 @@ def imageExpr(String image) {
   return image == 'py' ? '"$PY_IMAGE"' : (image == 'browser' ? '"$BROWSER_IMAGE"' : '"$DOCKER_TIER_IMAGE"')
 }
 
-// Prepare's image step on the current node: every L2 role, install variant and lane image, once,
-// through ImageSet. Sets the lane image tags the stages read.
-def prepareImages() {
+// One run of ci/jenkins-images.sh on the current node (IMAGES_MODE, see the script), logged in to the
+// registry for the push. Returns what it printed.
+def runImages(Map o) {
   wheelhousePath()
-  def refs = [:]
   def out = ''
   withRegistryPush {
-    withEnv(['IMAGE_REGISTRY=' + imageRegistry()]) {
+    withEnv(['IMAGE_REGISTRY=' + imageRegistry(), 'IMAGE_PLATFORMS=' + (o.platforms ?: ''),
+             'IMAGES_MODE=' + (o.mode ?: ''), 'IMAGES_PLATFORM=' + (o.platform ?: ''),
+             'IMAGES_PINNED=' + (o.pinned ?: '')]) {
       out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
     }
   }
+  return out
+}
+
+// Reads the `<role>=<ref>` lines the image step printed and sets the lane image tags the stages read.
+def setImageRefs(String out) {
+  def refs = [:]
   def lines = out.trim().split('\n')
   for (int i = 0; i < lines.size(); i++) {
     def at = lines[i].indexOf('=')
@@ -324,6 +357,36 @@ def prepareImages() {
   if (!env.BROWSER_IMAGE || !env.DOCKER_TIER_IMAGE) {
     error('ci/jenkins-images.sh printed no lane image tags: ' + refs)
   }
+}
+
+// Prepare's image step, on the image node (onImageAgent): every L2 role, install variant and lane image, once,
+// through ImageSet. Sets the lane image tags the stages read.
+// When some stage needs arm64 (splitImages) each architecture is built natively on its own node, the
+// two halves side by side after one node planned the tags (every node pins that plan's bases, so the
+// tags agree), and a last step merges them into the one multi-platform tag. Otherwise the image node
+// builds and publishes its own architecture only: a gate-only build pays nothing for arm64.
+def prepareImages() {
+  if (!splitImages()) {
+    setImageRefs(runImages([platforms: '']))
+    return
+  }
+  def pinned = runImages([mode: 'plan', platforms: 'linux/amd64,linux/arm64']).trim()
+  echo 'image plan: ' + pinned.length() + ' bytes, halves build natively'
+  parallel(
+    'images amd64': {
+      runImages([mode: 'half', platform: 'linux/amd64', pinned: pinned])
+    },
+    'images arm64': {
+      authNode(arm64ImageLabel()) {
+        checkout scm
+        sh 'ci/jenkins-reap.sh'
+        sh 'git clean -ffdxq'
+        runImages([mode: 'half', platform: 'linux/arm64', pinned: pinned])
+      }
+    },
+    failFast: true
+  )
+  setImageRefs(runImages([mode: 'merge', platforms: 'linux/amd64,linux/arm64', pinned: pinned]))
 }
 
 // The wheelhouse a stage installs its venv from: the cached path when it is complete on this
@@ -362,6 +425,10 @@ def stageLabels() {
   }
   if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {
     labels << params.ARM64_AGENT_LABEL.trim()
+  }
+  if (env.CI_NIGHTLY == 'true' && imageRegistry() && (params.ARM64_AGENT_LABEL?.trim() ||
+      (extendedLabel() ==~ /(?s).*\b(arm64|aarch64)\b.*/))) {
+    labels << arm64ImageLabel()
   }
   def distinct = []
   for (int i = 0; i < labels.size(); i++) {

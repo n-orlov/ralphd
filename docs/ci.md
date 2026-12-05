@@ -421,9 +421,12 @@ always wins:
 - `RALPHD_CI_DOCKER_AGENT_LABEL` and `RALPHD_CI_EXTENDED_AGENT_LABEL`: the defaults of `DOCKER_AGENT_LABEL` and
   `EXTENDED_AGENT_LABEL`.
 - `RALPHD_CI_IMAGE_REGISTRY`: the default of `IMAGE_REGISTRY`. With a registry, Prepare publishes every image once
-  for both architectures and every agent pulls what it lacks, which is what lets the shards run on other daemons.
+  for the architectures the build's stages need and every agent pulls what it lacks, which is what lets the shards run
+  on other daemons.
 - `RALPHD_CI_IMAGE_AGENT_LABEL`: the node Prepare builds the images on, when only some of the docker agents can
-  build both architectures; used unless a `DOCKER_AGENT_LABEL` parameter is given.
+  build images; used unless a `DOCKER_AGENT_LABEL` parameter is given.
+- `RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`: the node that builds the arm64 half of each image natively when a build
+  needs arm64 (default `arm64 && docker`).
 - `RALPHD_CI_REGISTRY_CREDENTIALS_ID`: the default of `REGISTRY_CREDENTIALS_ID`, the username/password credential
   the image node pushes with (`withRegistryPush`, `ci/jenkins-registry-login.sh`). Only that node and step sees it;
   every other node pulls anonymously.
@@ -440,16 +443,29 @@ A tag is `l2/<role>:<hash>`, the hash of the whole build context (files and exec
 wheel by its members, so a rebuild with new zip timestamps keeps its tag) and the base image's
 digest. The same inputs give the same tag on any host and one changed byte a new one, so an image the
 agent's daemon already has is never rebuilt. Without a registry the images live in that daemon and
-nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` publishes every image for `linux/amd64` and
-`linux/arm64` (and any platform the registry already serves for the tag), pushes, and an agent without
-the tag pulls it (`RALPHD_L2_REGISTRY` carries the value into the stages). A tag the image agent has, or
-one the registry serves for fewer platforms, is built again for the union, so a cold agent of either
-architecture always finds its own platform in the tag's manifest list and no shard builds. The step
-passes the pair as `RALPHD_L2_PLATFORMS` (`--platform` of `python -m ralphd.testing.l2 images`), only
-with a registry: without one an image cannot leave the daemon that built it, and `ImageSet` refuses
-publish platforms. An `IMAGE_PLATFORMS` environment value on the job (comma-separated) replaces the pair.
-The image agent's `docker buildx` must build both platforms (a multi-platform builder, with emulation or
-a native node per platform). The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
+nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` pushes and an agent without the tag pulls it
+(`RALPHD_L2_REGISTRY` carries the value into the stages); the step runs the container with `--network host`, so the
+registry's name resolves as it does for the agent (without it the step could not see what the registry already
+serves and rebuilt every tag).
+
+Which architectures are published follows the build. A build with no arm64 consumer (no stage label naming arm64,
+no `ARM64_AGENT_LABEL`: the gate alone) builds and pushes the image node's own architecture only, natively, and pays
+nothing for arm64. A build that has one (the full matrix on a mixed fleet) splits by architecture and never
+emulates: one node plans every tag (`python -m ralphd.testing.l2 images --plan`: each role's pinned base digest and
+hash), the amd64 half is built on the image node and the arm64 half on a node of `arm64 && docker` (or
+`RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`) side by side (`--half <platform>`, pushed as `<tag>-<arch>`), each pinning
+that plan so the tags agree (a node that plans another tag fails), and a last step makes `<tag>` out of the halves
+(`--merge`, `docker buildx imagetools create`; no layer moves). A half the registry already serves is not built. A
+cold agent of either architecture finds its platform in the tag's manifest list and no shard builds. The step
+reads `IMAGES_MODE`, `IMAGES_PLATFORM`, `IMAGES_PINNED` and `IMAGE_PLATFORMS` for this (`IMAGE_PLATFORMS`, empty:
+the node's own architecture; unset: both).
+
+Every build pushes its layers' cache per role and architecture (`<registry>/l2/cache-<role>-<arch>`,
+`--cache-to type=registry,mode=max`, best effort: a build that fails with it is run again without). The Dockerfiles
+install the wheel's dependencies (`requirements-ralphd.txt`, kept equal to pyproject by a test) in layers before the
+wheel and the wheel with `--no-deps` last, so a commit that changes only source rebuilds the wheel's layers and
+reuses the rest. Every commit still makes new tags (the wheel is in the context).
+The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
 and a stage reaches an image only by that tag.
 
 Before it builds, the step requires the pinned python image (`PY_IMAGE`, the unit, component and lint

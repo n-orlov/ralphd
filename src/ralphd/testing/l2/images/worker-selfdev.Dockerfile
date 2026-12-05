@@ -9,14 +9,15 @@ ARG BASE
 FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends git python3 python3-pip python3-venv \
  && rm -rf /var/lib/apt/lists/*
-COPY requirements-proto.txt /tmp/
+COPY requirements-proto.txt requirements-ralphd.txt /tmp/
 RUN python3 -m venv /opt/l2 && /opt/l2/bin/pip install --no-cache-dir -q -r /tmp/requirements-proto.txt \
  && useradd -u 1000 -m l2 && mkdir /state /opt/mockagent && chown l2 /state /opt/mockagent
-COPY wheels/ /tmp/wheels/
-COPY l2control /app/l2control
 USER l2
 ENV HOME=/home/l2 PYTHONUSERBASE=/home/l2/.local
-RUN /usr/bin/python3 -m pip install --user --break-system-packages --no-cache-dir -q /tmp/wheels/ralphd-*.whl \
+RUN /usr/bin/python3 -m pip install --user --break-system-packages --no-cache-dir -q -r /tmp/requirements-ralphd.txt
+COPY wheels/ /tmp/wheels/
+COPY l2control /app/l2control
+RUN /usr/bin/python3 -m pip install --user --break-system-packages --no-cache-dir -q --no-deps /tmp/wheels/ralphd-*.whl \
  && /usr/bin/python3 -m ralphd.testing.mockagent launchers /opt/mockagent/bin
 WORKDIR /app
 ENV PATH=/home/l2/.local/bin:$PATH PYTHONUNBUFFERED=1 L2_VARIANT=selfdev \

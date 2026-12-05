@@ -56,7 +56,9 @@ git -C "$work/src" checkout --quiet --detach "$commit"
 set -- -v "$sock:/var/run/docker.sock" --group-add "$(ls -lnL "$sock" | awk '{print $4}')" \
   -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" -e PY_IMAGE="$image"
 if [ -n "${IMAGE_REGISTRY:-}" ]; then
-  set -- "$@" -e RALPHD_L2_PLATFORMS="${IMAGE_PLATFORMS:-linux/amd64,linux/arm64}"
+  # --network host: the registry is named by the host's resolver (a tailnet name does not resolve
+  # through the container's default one), and without it ImageSet would find every tag absent
+  set -- "$@" --network host -e RALPHD_L2_PLATFORMS="${IMAGE_PLATFORMS-linux/amd64,linux/arm64}"
 fi
 if ci/jenkins-step.sh docker-cli-probe "$image" -v "$docker_cli:/usr/local/bin/docker:ro" \
      -- /usr/local/bin/docker --version >/dev/null 2>&1; then
@@ -104,6 +106,22 @@ set -- "$@" -- sh -c '
 for role in $roles; do
   set -- "$@" --role "$role"
 done
+# $IMAGES_MODE selects one step of a build split by architecture (the default builds everything here):
+# plan prints each tag and pinned base as JSON, half builds $IMAGES_PLATFORM natively on this node
+# and pushes its half, merge makes each tag serve $IMAGE_PLATFORMS out of the halves.
+# $IMAGES_PINNED, the JSON plan printed, makes the half and merge steps plan the same tags.
+case "${IMAGES_MODE:-}" in
+  "") ;;
+  plan) set -- "$@" --plan ;;
+  half) set -- "$@" --half "${IMAGES_PLATFORM:?"IMAGES_PLATFORM is the platform a half builds"}" ;;
+  merge) set -- "$@" --merge ;;
+  *) echo "ci/jenkins-images.sh: IMAGES_MODE is plan, half or merge, not $IMAGES_MODE" >&2; exit 2 ;;
+esac
+if [ -n "${IMAGES_PINNED:-}" ]; then
+  printf '%s' "$IMAGES_PINNED" > "$work/pinned.json"
+  chmod a+r "$work/pinned.json"
+  set -- "$@" --pinned "$work/pinned.json"
+fi
 WHEELHOUSE="$wh"
 export WHEELHOUSE
 ci/jenkins-step.sh images "$image" "$@"

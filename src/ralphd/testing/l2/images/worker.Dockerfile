@@ -4,10 +4,11 @@ ARG BASE
 FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
-COPY requirements-proto.txt /tmp/
-RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt
+COPY requirements-proto.txt requirements-ralphd.txt /tmp/
+RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt \
+ && python -m venv /opt/ralphd && /opt/ralphd/bin/pip install --no-cache-dir -q -r /tmp/requirements-ralphd.txt
 COPY wheels/ /tmp/wheels/
-RUN python -m venv /opt/ralphd && /opt/ralphd/bin/pip install --no-cache-dir -q /tmp/wheels/ralphd-*.whl \
+RUN /opt/ralphd/bin/pip install --no-cache-dir -q --no-deps /tmp/wheels/ralphd-*.whl \
  && mkdir -p /opt/mockagent/bin && /opt/ralphd/bin/python -m ralphd.testing.mockagent launchers /opt/mockagent/bin \
  && useradd -u 1000 -m l2 && mkdir /state && chown l2 /state
 COPY l2control /app/l2control

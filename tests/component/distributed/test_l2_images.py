@@ -411,3 +411,97 @@ def test_a_stage_that_must_not_build_ignores_the_publish_platforms(tmp_path, mon
         daemon.registry[ref] = {"linux/arm64"}
     assert {r["path"] for r in s.ensure()} == {"pulled"}
     assert not daemon.commands("buildx", "build")
+
+
+def test_a_half_builds_one_platform_natively_and_merge_makes_the_tag_out_of_the_halves(tmp_path):
+    """The split build: each architecture is built on its own node, with no emulation, and
+    pushed as `<tag>-<arch>`; merge then serves both from `<tag>` and moves no layer."""
+    amd, arm = FakeDaemon(bases=BASES), FakeDaemon(arch={"": "aarch64"}, bases=BASES)
+    arm.registry = amd.registry
+    roles = ["controller", "worker"]
+    sets = []
+    for d, name in ((amd, "a"), (arm, "b")):
+        sets.append(ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / name,
+                                  docker=d.factory, roles=roles, platforms=BOTH))
+    (s_amd, s_arm) = sets
+    for role in roles:
+        s_amd.ensure_half(amd.factory("", "local"), role, "linux/amd64")
+        s_arm.ensure_half(arm.factory("", "local"), role, "linux/arm64")
+    for d in (amd, arm):
+        for _, args in d.commands("buildx", "build"):
+            plat = args[args.index("--platform") + 1]
+            assert plat in ("linux/amd64", "linux/arm64"), "never a platform list"
+    assert amd.registry[s_amd.half_ref("worker", "linux/arm64")] == {"linux/arm64"}
+    assert s_amd.ref("worker") not in amd.registry
+    for role in roles:
+        assert s_amd.merge_role(amd.factory("", "local"), role)["path"] == "merged"
+        assert amd.registry[s_amd.ref(role)] == set(BOTH)
+        assert s_amd.merge_role(amd.factory("", "local"), role)["path"] == "registry"
+    # a half the registry already has, or whose tag already serves it, is not built again
+    n = len(amd.commands("buildx", "build")) + len(arm.commands("buildx", "build"))
+    assert s_amd.ensure_half(amd.factory("", "local"), "worker", "linux/amd64")["path"] == "registry"
+    assert len(amd.commands("buildx", "build")) + len(arm.commands("buildx", "build")) == n
+
+
+def test_a_half_refuses_the_other_architecture_instead_of_emulating_it(tmp_path):
+    daemon = FakeDaemon(bases=BASES)
+    s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
+                      docker=daemon.factory, roles=["controller"], platforms=BOTH)
+    with pytest.raises(RuntimeError, match="built natively"):
+        s.ensure_half(daemon.factory("", "local"), "controller", "linux/arm64")
+
+
+def test_merge_keeps_the_manifest_an_earlier_amd64_only_build_pushed(tmp_path):
+    daemon = FakeDaemon(bases=BASES)
+    s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
+                      docker=daemon.factory, roles=["controller"], platforms=BOTH)
+    d = daemon.factory("", "local")
+    daemon.registry[s.ref("controller")] = {"linux/amd64"}
+    daemon.registry[s.half_ref("controller", "linux/arm64")] = {"linux/arm64"}
+    assert s.merge_role(d, "controller")["path"] == "merged"
+    assert daemon.registry[s.ref("controller")] == set(BOTH)
+    daemon.registry.pop(s.half_ref("controller", "linux/arm64"))
+    daemon.registry[s.ref("controller")] = {"linux/amd64"}
+    with pytest.raises(RuntimeError, match="no linux/arm64 half"):
+        s.merge_role(d, "controller")
+
+
+def test_a_pinned_plan_fixes_the_base_and_refuses_a_tag_that_differs(tmp_path):
+    first = plan(tmp_path, "one")
+    moved = FakeDaemon(bases={**BASES, "python:3.12-slim": "sha256:" + "c" * 64})
+    again = ImageSet.plan(Placement.local(), wheel=wheel(tmp_path), work_dir=tmp_path / "two",
+                          docker=moved.factory, pinned=first.plan_record())
+    assert hashes(again) == hashes(first), "the pinned base wins over the node's own pull"
+    with pytest.raises(RuntimeError, match="differs between the nodes"):
+        ImageSet.plan(Placement.local(), wheel=wheel(tmp_path, b"other"), work_dir=tmp_path / "three",
+                      docker=moved.factory, pinned=first.plan_record())
+
+
+def test_a_single_platform_build_pushes_with_the_registry_layer_cache(tmp_path):
+    daemon = FakeDaemon(bases=BASES)
+    s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
+                      docker=daemon.factory, roles=["controller"])
+    d = daemon.factory("", "local")
+    s.ensure_half(d, "controller", "linux/amd64")
+    (_, args), = daemon.commands("buildx", "build")
+    assert "registry.invalid:5000/l2/cache-controller-amd64" in " ".join(args)
+    assert "--cache-to" in args and "--cache-from" in args
+
+
+def test_the_dependency_layer_file_equals_pyprojects_dependencies():
+    import tomllib
+    repo = Path(__file__).resolve().parents[3]
+    deps = tomllib.loads((repo / "pyproject.toml").read_text())["project"]["dependencies"]
+    lines = [ln for ln in (images_mod.IMAGES / "requirements-ralphd.txt").read_text().splitlines()
+             if ln.strip() and not ln.startswith("#")]
+    assert lines == deps
+
+
+def test_every_image_that_carries_the_wheel_installs_it_last_without_dependencies():
+    for role, spec in images_mod.ROLES.items():
+        if "wheels" not in spec["copy"]:
+            continue
+        text = (images_mod.IMAGES / f"{role}.Dockerfile").read_text()
+        assert "requirements-ralphd.txt" in spec["copy"]
+        assert text.index("requirements-ralphd.txt") < text.index("COPY wheels/"), role
+        assert "--no-deps" in text or "--find-links /tmp/deps" in text, role

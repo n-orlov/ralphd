@@ -6,14 +6,15 @@ ARG BASE
 FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
-COPY requirements-proto.txt /tmp/
+COPY requirements-proto.txt requirements-ralphd.txt /tmp/
 RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt \
  && useradd -u 1000 -m l2 && mkdir /state /opt/mockagent && chown l2 /state /opt/mockagent
-COPY wheels/ /tmp/wheels/
-COPY l2control /app/l2control
 USER l2
 RUN python -m venv /home/l2/ralphd-venv \
- && /home/l2/ralphd-venv/bin/pip install --no-cache-dir -q /tmp/wheels/ralphd-*.whl \
+ && /home/l2/ralphd-venv/bin/pip install --no-cache-dir -q -r /tmp/requirements-ralphd.txt
+COPY wheels/ /tmp/wheels/
+COPY l2control /app/l2control
+RUN /home/l2/ralphd-venv/bin/pip install --no-cache-dir -q --no-deps /tmp/wheels/ralphd-*.whl \
  && /home/l2/ralphd-venv/bin/python -m ralphd.testing.mockagent launchers /opt/mockagent/bin
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 L2_VARIANT=venv L2_ENGINE_BIN=/home/l2/ralphd-venv/bin/ralphd-engine \

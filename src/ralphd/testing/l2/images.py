@@ -54,6 +54,8 @@ WHEEL_ENV = "RALPHD_L2_WHEEL"
 NO_BUILD_ENV = "RALPHD_L2_NO_BUILD"
 # The platforms a registry-backed ImageSet publishes every image for, besides the endpoint's own.
 PLATFORMS_ENV = "RALPHD_L2_PLATFORMS"
+# set, ImageSet builds without the registry layer cache
+NO_CACHE_ENV = "RALPHD_L2_NO_CACHE"
 # The CI lanes' own images, built from a directory of the checkout (its Dockerfile pins its
 # base by digest): role -> directory. They are planned and ensured like any other role.
 LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
@@ -61,8 +63,8 @@ LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
 PY_BASE = "python:3.12-slim"
 ROLES: dict[str, dict] = {
     "controller": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control"]},
-    "worker": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control", "wheels"]},
-    "cli": {"base": PY_BASE, "copy": ["wheels", "l2client.py", "faultproxy.py"]},
+    "worker": {"base": PY_BASE, "copy": ["requirements-proto.txt", "requirements-ralphd.txt", "l2control", "wheels"]},
+    "cli": {"base": PY_BASE, "copy": ["requirements-ralphd.txt", "wheels", "l2client.py", "faultproxy.py"]},
     "git": {"base": "alpine:3.21", "copy": []},
     # install variants of the worker (PRD E.1), each built from the tree's wheel. Not part of the
     # stack's roles: Stack.variant_worker ensures one when a test asks for it.
@@ -75,7 +77,7 @@ VARIANT_BASES = {"pipx": PY_BASE, "pipuser": "python:3.11-slim", "uvtool": "pyth
 VARIANTS = tuple(VARIANT_BASES)
 for _v, _base in VARIANT_BASES.items():
     ROLES[f"worker-{_v}"] = {"base": _base,
-                             "copy": ["requirements-proto.txt", "l2control", "wheels"]}
+                             "copy": ["requirements-proto.txt", "requirements-ralphd.txt", "l2control", "wheels"]}
 # the roles of the stack itself: planned and ensured with it. A variant is planned when asked for.
 STACK_ROLES = tuple(r for r in ROLES if not r.startswith("worker-"))
 # the image each placement role runs
@@ -170,6 +172,13 @@ def endpoint_platform(d: Docker) -> str:
 def manifest_platforms(d: Docker, ref: str) -> set[str] | None:
     """The platforms the registry's manifest list for ``ref`` serves, or None when the tag is
     absent."""
+    found = platform_digests(d, ref)
+    return None if found is None else set(found)
+
+
+def platform_digests(d: Docker, ref: str) -> dict[str, str] | None:
+    """platform -> manifest digest of the registry's manifest list for ``ref``, or None when the
+    tag is absent."""
     r = d.run("buildx", "imagetools", "inspect", "--raw", ref, check=False)
     if r.returncode != 0:
         r = d.run("manifest", "inspect", ref, check=False)
@@ -179,7 +188,7 @@ def manifest_platforms(d: Docker, ref: str) -> set[str] | None:
         doc = json.loads(r.stdout)
     except ValueError:
         return None
-    return {f"{m['platform']['os']}/{m['platform']['architecture']}"
+    return {f"{m['platform']['os']}/{m['platform']['architecture']}": m.get("digest", "")
             for m in doc.get("manifests", []) if m.get("platform", {}).get("os") not in (None,
                                                                                          "unknown")}
 
@@ -222,15 +231,21 @@ class ImageSet:
         self._docker = docker or self._default_docker
         self._wheel: Path | None = None
         self._work: Path | None = None
+        self._pinned: dict[str, dict[str, str]] = {}
 
     # ---- planning -----------------------------------------------------------------------
     @classmethod
     def plan(cls, placement: Placement, *, wheel: str | Path | None = None,
              work_dir: str | Path | None = None, docker: DockerFactory | None = None,
              records: Records | None = None, roles: list[str] | None = None,
-             platforms: frozenset[str] | set[str] | None = None) -> ImageSet:
+             platforms: frozenset[str] | set[str] | None = None,
+             pinned: dict[str, dict[str, str]] | None = None) -> ImageSet:
+        """``pinned`` (role -> {"base", "hash"}, what ``plan_record`` returned on another node)
+        fixes each role's base image and demands the same tag: the halves of a split build, planned
+        on nodes that pulled their bases at different times, must agree on every tag."""
         records = records or Records(placement.redact)
         self = cls(placement, {}, docker=docker, records=records, platforms=platforms)
+        self._pinned = pinned or {}
         work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="ralphd-l2-ctx-"))
         wheel = wheel or os.environ.get(WHEEL_ENV) or None
         if wheel is None and any("wheels" in ROLES[r]["copy"] for r in (roles or STACK_ROLES)):
@@ -245,9 +260,22 @@ class ImageSet:
         probe = self._docker(self.placement.endpoint_of("controller"),
                              self.placement.endpoint_name("controller"))
         ctx = assemble(role, self._work / "ctx", wheel=self._wheel)
-        base = f"{ROLES[role]['base']}@{base_digest(probe, ROLES[role]['base'])}"
+        pin = self._pinned.get(role)
+        base = pin["base"] if pin else f"{ROLES[role]['base']}@{base_digest(probe, ROLES[role]['base'])}"
         self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
+        self._check_pin(role)
         return self.planned[role]
+
+    def _check_pin(self, role: str) -> None:
+        pin = self._pinned.get(role)
+        if pin and pin.get("hash") != self.planned[role].hash:
+            raise RuntimeError(f"image {role}: this node plans tag {self.planned[role].hash} from the "
+                               f"pinned base {pin['base']}, the plan says {pin.get('hash')}: the build "
+                               f"context differs between the nodes of a split build")
+
+    def plan_record(self) -> dict[str, dict[str, str]]:
+        """role -> {"base": ref@digest, "hash"}: what another node pins to plan the same tags."""
+        return {r: {"base": p.base, "hash": p.hash} for r, p in self.planned.items()}
 
     def plan_lane(self, role: str, repo: str | Path) -> Planned:
         """Plan one CI lane image (a ``LANE_DIRS`` role) from its directory of ``repo``. The
@@ -266,6 +294,7 @@ class ImageSet:
             shutil.rmtree(ctx)
         shutil.copytree(src, ctx, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
+        self._check_pin(role)
         self.records.emit("images.plan", tags={role: self.planned[role].hash})
         return self.planned[role]
 
@@ -344,10 +373,87 @@ class ImageSet:
             return done("pulled", platforms=sorted(have))
         platforms = sorted((have or set()) | need)
         b = builder() if builder else d
-        b.run("buildx", "build", "-q", "--platform", ",".join(platforms),
-              "--build-arg", f"BASE={item.base}", "-t", ref, "--push", str(item.ctx),
-              timeout=3600)
+        self._buildx_push(b, role, platforms, ref)
         if not d.ok("image", "inspect", ref):
             d.run("pull", "-q", ref)
         more = {"widened_from": sorted(have)} if have else {}
         return done("built", platforms=platforms, **more)
+
+    # ---- native halves ------------------------------------------------------------------
+    # A build for several architectures, split: each architecture is built natively on its own
+    # node (``ensure_half``, no emulation) and pushed under ``<ref>-<arch>``; ``merge_role`` then
+    # makes the one multi-platform ``<ref>`` out of the halves.
+    def half_ref(self, role: str, platform: str) -> str:
+        return f"{self.ref(role)}-{platform.partition('/')[2]}"
+
+    def _cache_ref(self, role: str, platform: str) -> str:
+        return f"{self.placement.registry}/l2/cache-{role}-{platform.partition('/')[2]}"
+
+    def _buildx_push(self, b: Docker, role: str, platforms: list[str], target: str) -> None:
+        """buildx build + push of ``platforms`` to ``target`` with a per-role, per-architecture
+        registry layer cache, so a commit that changes only the wheel rebuilds the wheel's layers.
+        The cache is best effort: a build that fails with it is run again without."""
+        item = self.planned[role]
+        base = ["buildx", "build", "-q", "--platform", ",".join(platforms),
+                "--build-arg", f"BASE={item.base}", "-t", target, "--push"]
+        if self.placement.registry and not os.environ.get(NO_CACHE_ENV):
+            caches = [self._cache_ref(role, p) for p in platforms]
+            cached = base + [a for c in caches[:1] for a in ("--cache-from", f"type=registry,ref={c}")]
+            cached += ["--cache-to", f"type=registry,ref={caches[0]},mode=max,ignore-error=true"]
+            if len(platforms) == 1:
+                r = b.run(*cached, str(item.ctx), check=False, timeout=3600)
+                if r.returncode == 0:
+                    return
+                self.records.emit("images.cache_failed", role=role, platform=platforms[0])
+        b.run(*base, str(item.ctx), timeout=3600)
+
+    def ensure_half(self, d: Docker, role: str, platform: str) -> dict:
+        """Build ``role`` natively for ``platform`` (this daemon's own) and push its half. Nothing
+        is built when the final tag already serves the platform or the half is already pushed."""
+        if endpoint_platform(d) != platform:
+            raise RuntimeError(f"{platform} is built natively: endpoint {d.key} is "
+                               f"{endpoint_platform(d)}")
+        if not self.placement.registry:
+            raise ValueError("a half build pushes to a registry")
+        t0 = time.monotonic()
+        rec = {"role": role, "endpoint": f"endpoint:{d.key}", "tag": self.tag(role),
+               "half": platform}
+
+        def done(path: str) -> dict:
+            r = {**rec, "path": path, "s": round(time.monotonic() - t0, 3)}
+            self.records.emit("images.ensure", **r)
+            return r
+
+        if platform in (manifest_platforms(d, self.ref(role)) or set()):
+            return done("registry")
+        half = self.half_ref(role, platform)
+        if platform in (manifest_platforms(d, half) or set()):
+            return done("half-registry")
+        self._buildx_push(d, role, [platform], half)
+        return done("built")
+
+    def merge_role(self, d: Docker, role: str) -> dict:
+        """Make ``<ref>`` serve every publish platform out of the halves (no layer moves)."""
+        t0 = time.monotonic()
+        ref = self.ref(role)
+        need = set(self.platforms)
+        rec = {"role": role, "endpoint": f"endpoint:{d.key}", "tag": self.tag(role)}
+        have = manifest_platforms(d, ref)
+        if have is not None and need <= have:
+            path = "registry"
+        else:
+            existing = platform_digests(d, ref) or {}
+            sources = []
+            for p in sorted(need):
+                if p in (manifest_platforms(d, self.half_ref(role, p)) or set()):
+                    sources.append(self.half_ref(role, p))
+                elif existing.get(p):
+                    # the tag already serves it (an earlier amd64-only build): keep that manifest
+                    sources.append(f"{ref.rpartition(':')[0]}@{existing[p]}")
+                else:
+                    raise RuntimeError(f"no {p} half for {ref}: build it before merging")
+            d.run("buildx", "imagetools", "create", "-t", ref, *sources, timeout=600)
+            path = "merged"
+        r = {**rec, "path": path, "platforms": sorted(need), "s": round(time.monotonic() - t0, 3)}
+        self.records.emit("images.ensure", **r)
+        return r

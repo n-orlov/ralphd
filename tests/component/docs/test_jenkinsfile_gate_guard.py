@@ -627,7 +627,7 @@ def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script:
         problems.append("a lane's node() does not take laneLabel(lane)")
     if "return dockerAgentLabel()" not in _method(code, "imageAgentLabel"):
         problems.append("the images are not built on the docker agent label, where the docker shards run them")
-    if "ci/jenkins-images.sh" not in _method(code, "prepareImages"):
+    if "ci/jenkins-images.sh" not in _method(code, "runImages") or "runImages(" not in _method(code, "prepareImages"):
         problems.append("prepareImages does not run ci/jenkins-images.sh")
     if "ralphd.testing.l2 images" not in images_script.read_text():
         problems.append("ci/jenkins-images.sh does not build through ImageSet")

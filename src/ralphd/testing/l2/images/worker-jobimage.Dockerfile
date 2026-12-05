@@ -8,10 +8,10 @@ ARG BASE
 FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
-COPY requirements-proto.txt /tmp/
-RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt
+COPY requirements-proto.txt requirements-ralphd.txt /tmp/
+RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt -r /tmp/requirements-ralphd.txt
 COPY wheels/ /tmp/wheels/
-RUN pip install --no-cache-dir -q /tmp/wheels/ralphd-*.whl \
+RUN pip install --no-cache-dir -q --no-deps /tmp/wheels/ralphd-*.whl \
  && useradd -m -u 1000 -s /bin/bash agent \
  && mkdir -p /state /workspace /run/ralphd /config /opt/mockagent \
  && chown -R agent:agent /state /workspace /run/ralphd /home/agent /opt/mockagent \
