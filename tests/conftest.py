@@ -1213,7 +1213,7 @@ class LiveRun:
                               capture_output=True, text=True, timeout=60)
 
     def wait_api(self, timeout=15):
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         while time.time() < deadline:
             try:
                 self.api("GET", "/healthz")

@@ -85,7 +85,7 @@ class UiServer:
 
 
     def wait_ready(self, timeout=60):
-        deadline = time.time() + timeout
+        deadline = time.time() + scaled(timeout)
         while time.time() < deadline:
             if self.port is None:
                 try:

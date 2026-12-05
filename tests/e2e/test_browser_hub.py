@@ -39,6 +39,7 @@ from tests.component.hub.test_cli_ui import (
     _write_dead_run,
     _write_run_with_api,
 )
+from tests.event_wait import scaled
 
 PLAYWRIGHT_CLI = shutil.which("playwright-cli")
 
@@ -100,7 +101,7 @@ class Pw:
 
     def run(self, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
         cmd = ["playwright-cli", f"-s={self.session}", *args]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=scaled(timeout))
 
     def _run(self, *args: str, timeout: int = 30, _retry: bool = True) -> subprocess.CompletedProcess:
         """`run()` plus the bounded, one-shot session-health reopen above."""
