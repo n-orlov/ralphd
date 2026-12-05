@@ -16,7 +16,7 @@ import argparse
 import json
 import sys
 
-from .images import LANE_DIRS, ROLES, ImageSet, publish_platforms
+from .images import LANE_DIRS, ROLES, ImageSet, is_heavy, publish_platforms
 from .placement import Placement
 from .stack import reap, reap_stale
 
@@ -24,7 +24,7 @@ from .stack import reap, reap_stale
 def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = None,
                   docker=None, roles: list[str] | None = None,
                   platforms: frozenset[str] | None = None, mode: str = "ensure",
-                  half: str | None = None, pinned: dict | None = None):
+                  half: str | None = None, pinned: dict | None = None, heavy_only: bool = False):
     """Plan and ensure every L2 role and lane image of ``repo`` (only those named in ``roles``,
     when given: at least one L2 role, each an L2 role or a lane image); returns role -> ref."""
     if roles:
@@ -34,7 +34,7 @@ def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = Non
                              f"known: {sorted(ROLES) + sorted(LANE_DIRS)}")
         if not set(roles) & set(ROLES):
             raise SystemExit("ralphd.testing.l2 images: --role names no L2 role")
-    l2_roles = [r for r in ROLES if not roles or r in roles]
+    l2_roles = [r for r in ROLES if (not roles or r in roles) and (not heavy_only or is_heavy(r))]
     images = ImageSet.plan(placement, roles=l2_roles, work_dir=work_dir, docker=docker,
                            platforms=platforms, pinned=pinned)
     for role in LANE_DIRS:
@@ -42,9 +42,16 @@ def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = Non
             images.plan_lane(role, repo)
     if mode == "plan":
         return images.plan_record()
+    if mode == "check":
+        # the heavy roles the registry does not serve yet: what the images job has to build
+        ep = placement.endpoint_name("controller")
+        d = images._docker(placement.endpoint_of("controller"), ep)
+        return {"missing": images.missing(d, platforms or frozenset()), "refs": images.refs()}
     for ep in placement.used_endpoints():
         d = images._docker(placement.endpoints[ep], ep)
         for role in images.planned:
+            if mode in ("half", "merge") and not is_heavy(role):
+                continue
             if mode == "half":
                 images.ensure_half(d, role, half)
             elif mode == "merge":
@@ -76,6 +83,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="build only this platform natively and push its half (<tag>-<arch>)")
     i.add_argument("--merge", action="store_true",
                    help="make each tag serve the publish platforms out of the pushed halves")
+    i.add_argument("--heavy", action="store_true",
+                   help="only the heavy images the images job publishes (the bases, git, the lane "
+                        "images): no wheel is built, no source is read")
+    i.add_argument("--check", action="store_true",
+                   help="print the heavy roles the registry does not serve yet, and every ref, as JSON")
     i.add_argument("--pinned", metavar="FILE",
                    help="the JSON --plan printed: plan these bases and refuse any other tag")
     a = ap.parse_args(argv)
@@ -83,16 +95,18 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "images":
         platforms = publish_platforms(",".join(a.platforms)) if a.platforms else None
         pinned = json.loads(open(a.pinned).read()) if a.pinned else None
-        mode = "plan" if a.plan else "merge" if a.merge else "half" if a.half else "ensure"
-        if mode == "plan":
+        mode = ("plan" if a.plan else "check" if a.check else "merge" if a.merge
+                else "half" if a.half else "ensure")
+        if mode in ("plan", "check"):
             print(json.dumps(ensure_images(placement, a.repo, work_dir=a.work_dir, roles=a.roles,
-                                           platforms=platforms, mode="plan"), sort_keys=True))
+                                           platforms=platforms, mode=mode, heavy_only=a.heavy,
+                                           pinned=pinned), sort_keys=True))
             return 0
         half = publish_platforms(a.half) if a.half else None
         for role, ref in sorted(ensure_images(placement, a.repo, work_dir=a.work_dir,
                                               roles=a.roles, platforms=platforms, mode=mode,
                                               half=next(iter(half)) if half else None,
-                                              pinned=pinned).items()):
+                                              pinned=pinned, heavy_only=a.heavy).items()):
             print(f"{role}={ref}")
         return 0
     if a.stale:

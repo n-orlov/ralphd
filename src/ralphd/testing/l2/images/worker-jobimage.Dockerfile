@@ -4,17 +4,11 @@
 # ``agent`` with ``HOME=/home/agent`` and ``PI_OFFLINE=1``. The worker runs as that account, the way
 # ``docker run --user 1000`` runs the job image. The image's node, pi, codex, docker CLI and browser
 # are not part of the install shape and are left out (mockagent stands in for the agent).
+# On l2/base-worker-jobimage (worker-jobimage.base.Dockerfile); this top is the wheel and a copy, seconds on any node.
 ARG BASE
 FROM ${BASE}
-RUN apt-get update && apt-get install -y --no-install-recommends git \
- && rm -rf /var/lib/apt/lists/*
-COPY requirements-proto.txt requirements-ralphd.txt /tmp/
-RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt -r /tmp/requirements-ralphd.txt
 COPY wheels/ /tmp/wheels/
 RUN pip install --no-cache-dir -q --no-deps /tmp/wheels/ralphd-*.whl \
- && useradd -m -u 1000 -s /bin/bash agent \
- && mkdir -p /state /workspace /run/ralphd /config /opt/mockagent \
- && chown -R agent:agent /state /workspace /run/ralphd /home/agent /opt/mockagent \
  && python -m ralphd.testing.mockagent launchers /opt/mockagent/bin
 COPY l2control /app/l2control
 WORKDIR /app

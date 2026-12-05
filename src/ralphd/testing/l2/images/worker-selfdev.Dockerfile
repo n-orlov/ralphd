@@ -5,16 +5,9 @@
 # ``PYTHONUSERBASE`` is exported (the dev-layout cells' "exported" mode; the ``pipuser`` variant is
 # their "unset" mode). The worker process runs from a separate venv (``/opt/l2``), so the proto
 # requirements never land in the user site beside ralphd.
+# On l2/base-worker-selfdev (worker-selfdev.base.Dockerfile); this top is the wheel and a copy, seconds on any node.
 ARG BASE
 FROM ${BASE}
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 python3-pip python3-venv \
- && rm -rf /var/lib/apt/lists/*
-COPY requirements-proto.txt requirements-ralphd.txt /tmp/
-RUN python3 -m venv /opt/l2 && /opt/l2/bin/pip install --no-cache-dir -q -r /tmp/requirements-proto.txt \
- && useradd -u 1000 -m l2 && mkdir /state /opt/mockagent && chown l2 /state /opt/mockagent
-USER l2
-ENV HOME=/home/l2 PYTHONUSERBASE=/home/l2/.local
-RUN /usr/bin/python3 -m pip install --user --break-system-packages --no-cache-dir -q -r /tmp/requirements-ralphd.txt
 COPY wheels/ /tmp/wheels/
 COPY l2control /app/l2control
 RUN /usr/bin/python3 -m pip install --user --break-system-packages --no-cache-dir -q --no-deps /tmp/wheels/ralphd-*.whl \

@@ -60,26 +60,44 @@ NO_CACHE_ENV = "RALPHD_L2_NO_CACHE"
 # base by digest): role -> directory. They are planned and ensured like any other role.
 LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
 
-PY_BASE = "python:3.12-slim"
-ROLES: dict[str, dict] = {
-    "controller": {"base": PY_BASE, "copy": ["requirements-proto.txt", "l2control"]},
-    "worker": {"base": PY_BASE, "copy": ["requirements-proto.txt", "requirements-ralphd.txt", "l2control", "wheels"]},
-    "cli": {"base": PY_BASE, "copy": ["requirements-ralphd.txt", "wheels", "l2client.py", "faultproxy.py"]},
-    "git": {"base": "alpine:3.21", "copy": []},
-    # install variants of the worker (PRD E.1), each built from the tree's wheel. Not part of the
-    # stack's roles: Stack.variant_worker ensures one when a test asks for it.
-}
+# Every base is pinned by its index digest, here, so a role's tag is the same on every node and a base
+# that moves upstream changes no tag until someone moves the pin on purpose (nothing here follows a tag).
+PY_BASE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+ALPINE_BASE = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 # variant -> the base image its worker is built on. Together they cover Python 3.11 (the floor,
 # ``pipuser``) up to 3.14 (the newest supported, ``uvtool``).
-VARIANT_BASES = {"pipx": PY_BASE, "pipuser": "python:3.11-slim", "uvtool": "python:3.14-slim",
-                 "venv": "python:3.13-slim", "jobimage": "python:3.12-slim-bookworm",
-                 "selfdev": "debian:trixie-slim"}
+VARIANT_BASES = {
+    "pipx": PY_BASE,
+    "pipuser": "python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34",
+    "uvtool": "python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604",
+    "venv": "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7",
+    "jobimage": "python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64",
+    "selfdev": "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+}
 VARIANTS = tuple(VARIANT_BASES)
+# A role that carries the ralphd wheel is two images. Its ``base-<role>`` is the heavy part (the OS
+# packages, the dependencies, the account): built once natively per architecture by the images job,
+# tagged by a hash of its Dockerfile, requirements and pinned base alone (never the wheel or a
+# source), and published to the registry. The role itself is the thin top, ``FROM`` that base: the
+# wheel installed without dependencies and a copy, built locally in seconds on whichever node needs
+# it and never pushed. A role without a wheel (git, the lane images) is its own heavy image.
+_PROTO, _RALPHD = "requirements-proto.txt", "requirements-ralphd.txt"
+_WORKER_TOP = ["l2control", "wheels"]
+ROLES: dict[str, dict] = {
+    "controller": {"base": PY_BASE, "copy": ["l2control"], "base_copy": [_PROTO]},
+    "worker": {"base": PY_BASE, "copy": _WORKER_TOP, "base_copy": [_PROTO, _RALPHD]},
+    "cli": {"base": PY_BASE, "copy": ["wheels", "l2client.py", "faultproxy.py"], "base_copy": [_RALPHD]},
+    "git": {"base": ALPINE_BASE, "copy": []},
+}
+# install variants of the worker (PRD E.1), each built from the tree's wheel. Not part of the
+# stack's roles: Stack.variant_worker ensures one when a test asks for it.
 for _v, _base in VARIANT_BASES.items():
-    ROLES[f"worker-{_v}"] = {"base": _base,
-                             "copy": ["requirements-proto.txt", "requirements-ralphd.txt", "l2control", "wheels"]}
+    ROLES[f"worker-{_v}"] = {"base": _base, "copy": _WORKER_TOP, "base_copy": [_PROTO, _RALPHD]}
+for _r in [r for r, spec in ROLES.items() if "base_copy" in spec]:
+    ROLES[f"base-{_r}"] = {"base": ROLES[_r]["base"], "copy": ROLES[_r].pop("base_copy")}
+    ROLES[_r]["onbase"] = f"base-{_r}"
 # the roles of the stack itself: planned and ensured with it. A variant is planned when asked for.
-STACK_ROLES = tuple(r for r in ROLES if not r.startswith("worker-"))
+STACK_ROLES = ("controller", "worker", "cli", "git")
 # the image each placement role runs
 ROLE_IMAGE = {"controller": "controller", "cli": "cli", "git": "git",
               "worker-1": "worker", "worker-2": "worker",
@@ -118,7 +136,8 @@ def assemble(role: str, out_dir: str | Path, *, wheel: str | Path | None) -> Pat
     if ctx.exists():
         shutil.rmtree(ctx)
     ctx.mkdir(parents=True)
-    shutil.copy(IMAGES / f"{role}.Dockerfile", ctx / "Dockerfile")
+    dockerfile = f"{role[5:]}.base.Dockerfile" if role.startswith("base-") else f"{role}.Dockerfile"
+    shutil.copy(IMAGES / dockerfile, ctx / "Dockerfile")
     for item in ROLES[role]["copy"]:
         dst = ctx / item
         if item == "l2control":
@@ -208,6 +227,12 @@ def publish_platforms(value: str | None) -> frozenset[str]:
     return frozenset(out)
 
 
+def is_heavy(role: str) -> bool:
+    """Whether ``role`` is published to the registry by the images job: a base, git or a lane image.
+    The thin tops are built locally from them."""
+    return not ROLES.get(role, {}).get("onbase")
+
+
 @dataclass
 class Planned:
     role: str
@@ -252,16 +277,25 @@ class ImageSet:
             wheel = build_wheel(work / "wheel")
         self._wheel, self._work = wheel, work
         for role in roles or STACK_ROLES:
-            self._plan_role(role)
+            if role not in self.planned:
+                self._plan_role(role)
         records.emit("images.plan", tags={r: p.hash for r, p in self.planned.items()})
         return self
 
     def _plan_role(self, role: str) -> Planned:
-        probe = self._docker(self.placement.endpoint_of("controller"),
-                             self.placement.endpoint_name("controller"))
         ctx = assemble(role, self._work / "ctx", wheel=self._wheel)
         pin = self._pinned.get(role)
-        base = pin["base"] if pin else f"{ROLES[role]['base']}@{base_digest(probe, ROLES[role]['base'])}"
+        if ROLES[role].get("onbase"):
+            # the thin top builds FROM its heavy base, named by the tag its content hash makes
+            base = self.ref(self.plan_role(ROLES[role]["onbase"]).role)
+        elif pin:
+            base = pin["base"]
+        elif "@" in ROLES[role]["base"]:
+            base = ROLES[role]["base"]
+        else:
+            probe = self._docker(self.placement.endpoint_of("controller"),
+                                 self.placement.endpoint_name("controller"))
+            base = f"{ROLES[role]['base']}@{base_digest(probe, ROLES[role]['base'])}"
         self.planned[role] = Planned(role, ctx, base, tree_hash(ctx, base))
         self._check_pin(role)
         return self.planned[role]
@@ -275,7 +309,7 @@ class ImageSet:
 
     def plan_record(self) -> dict[str, dict[str, str]]:
         """role -> {"base": ref@digest, "hash"}: what another node pins to plan the same tags."""
-        return {r: {"base": p.base, "hash": p.hash} for r, p in self.planned.items()}
+        return {r: {"base": p.base, "hash": p.hash} for r, p in self.planned.items() if is_heavy(r)}
 
     def plan_lane(self, role: str, repo: str | Path) -> Planned:
         """Plan one CI lane image (a ``LANE_DIRS`` role) from its directory of ``repo``. The
@@ -344,6 +378,8 @@ class ImageSet:
             self.records.emit("images.ensure", **r)
             return r
 
+        if not is_heavy(role):
+            return self._ensure_top(d, role, done, builder)
         no_build = bool(os.environ.get(NO_BUILD_ENV))
         publish = set() if no_build else set(self.platforms)
         local = d.ok("image", "inspect", ref)
@@ -358,8 +394,8 @@ class ImageSet:
                 d.run("pull", "-q", ref)
                 return done("pulled", platforms=sorted(have))
             raise RuntimeError(f"image {self.tag(role)} is not on endpoint {d.key} and "
-                               f"{NO_BUILD_ENV} is set: the Prepare stage builds every image "
-                               f"once, a shard or lane never does")
+                               f"{NO_BUILD_ENV} is set: the images job (build-dev-images) builds "
+                               f"every base image, a build, shard or lane never does")
         if not reg:
             d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
                   "-t", ref, str(item.ctx), timeout=3600)
@@ -371,13 +407,46 @@ class ImageSet:
                 return done("local", platforms=sorted(have))
             d.run("pull", "-q", ref)
             return done("pulled", platforms=sorted(have))
-        platforms = sorted((have or set()) | need)
-        b = builder() if builder else d
-        self._buildx_push(b, role, platforms, ref)
+        if need - {want}:
+            raise RuntimeError(f"image {self.tag(role)} is not served for {sorted(need - {want})}: "
+                               f"another architecture is built natively on a node of its own "
+                               f"(the images job: ensure_half, merge_role), never emulated here")
+        more = {}
+        if have:
+            # the tag serves other platforms only: build this one natively as a half and merge it in,
+            # so what the tag serves is never rebuilt (and never emulated)
+            self.ensure_half(d, role, want)
+            self.merge_role(d, role, platforms=have | need)
+            more = {"widened_from": sorted(have)}
+            platforms = sorted(have | need)
+        else:
+            platforms = sorted(need)
+            self._buildx_push(builder() if builder else d, role, platforms, ref)
         if not d.ok("image", "inspect", ref):
             d.run("pull", "-q", ref)
-        more = {"widened_from": sorted(have)} if have else {}
         return done("built", platforms=platforms, **more)
+
+    def _ensure_top(self, d: Docker, role: str, done: Callable[..., dict],
+                    builder: Callable[[], Docker] | None) -> dict:
+        """A thin top: built on this daemon from its heavy base (pulled from the registry, or built
+        and kept here without one), natively, in seconds. Never pushed."""
+        item, ref = self.planned[role], self.ref(role)
+        if d.ok("image", "inspect", ref):
+            return done("local")
+        self.ensure_role(d, ROLES[role]["onbase"], builder=builder)
+        want = endpoint_platform(d)
+        d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
+              "-t", ref, str(item.ctx), timeout=3600)
+        return done("built", platforms=want)
+
+    def missing(self, d: Docker, platforms: frozenset[str] | set[str] = frozenset()) -> list[str]:
+        """The planned heavy roles whose registry tag does not serve this daemon's platform and
+        ``platforms``: what the images job has to build (a build with no registry keeps its own)."""
+        if not self.placement.registry:
+            return []
+        need = set(platforms) | {endpoint_platform(d)}
+        return sorted(r for r in self.planned if is_heavy(r)
+                      and not need <= (manifest_platforms(d, self.ref(r)) or set()))
 
     # ---- native halves ------------------------------------------------------------------
     # A build for several architectures, split: each architecture is built natively on its own
@@ -410,6 +479,8 @@ class ImageSet:
     def ensure_half(self, d: Docker, role: str, platform: str) -> dict:
         """Build ``role`` natively for ``platform`` (this daemon's own) and push its half. Nothing
         is built when the final tag already serves the platform or the half is already pushed."""
+        if not is_heavy(role):
+            raise ValueError(f"{role} is a thin top, built on the node that needs it: only a base is a half")
         if endpoint_platform(d) != platform:
             raise RuntimeError(f"{platform} is built natively: endpoint {d.key} is "
                                f"{endpoint_platform(d)}")
@@ -432,11 +503,12 @@ class ImageSet:
         self._buildx_push(d, role, [platform], half)
         return done("built")
 
-    def merge_role(self, d: Docker, role: str) -> dict:
-        """Make ``<ref>`` serve every publish platform out of the halves (no layer moves)."""
+    def merge_role(self, d: Docker, role: str, platforms: set[str] | None = None) -> dict:
+        """Make ``<ref>`` serve every publish platform (``platforms``, else the set's) out of the
+        halves (no layer moves)."""
         t0 = time.monotonic()
         ref = self.ref(role)
-        need = set(self.platforms)
+        need = set(self.platforms if platforms is None else platforms)
         rec = {"role": role, "endpoint": f"endpoint:{d.key}", "tag": self.tag(role)}
         have = manifest_platforms(d, ref)
         if have is not None and need <= have:

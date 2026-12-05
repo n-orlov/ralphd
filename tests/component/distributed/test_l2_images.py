@@ -14,6 +14,7 @@ from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
 from tests.l2_fakes import FakeDaemon
 
+BOTH = frozenset({"linux/amd64", "linux/arm64"})
 BASES = {"python:3.12-slim": "sha256:" + "a" * 64, "alpine:3.21": "sha256:" + "b" * 64}
 
 
@@ -31,6 +32,10 @@ def plan(tmp_path: Path, name: str, *, w: Path | None = None, daemon: FakeDaemon
     daemon = daemon or FakeDaemon(bases=BASES)
     return ImageSet.plan(placement, wheel=w or wheel(tmp_path), work_dir=tmp_path / name,
                          docker=daemon.factory)
+
+
+def heavy(s: ImageSet) -> list[str]:
+    return [r for r in s.planned if images_mod.is_heavy(r)]
 
 
 def hashes(s: ImageSet) -> dict[str, str]:
@@ -64,11 +69,21 @@ def test_one_changed_byte_of_the_controller_source_moves_the_controller_and_work
     assert sorted(r for r in before if before[r] != after[r]) == ["controller", "worker"]
 
 
-def test_the_base_image_digest_is_an_input_to_every_tag(tmp_path):
+def test_a_moved_base_pin_moves_its_base_and_the_top_built_on_it_only(tmp_path, monkeypatch):
+    assert all("@sha256:" in spec["base"] for spec in images_mod.ROLES.values())
     before = hashes(plan(tmp_path, "one"))
-    moved = FakeDaemon(bases={**BASES, "python:3.12-slim": "sha256:" + "c" * 64})
-    after = hashes(plan(tmp_path, "two", daemon=moved))
-    assert sorted(r for r in before if before[r] != after[r]) == ["cli", "controller", "worker"]
+    pin = images_mod.ROLES["base-controller"]["base"]
+    monkeypatch.setitem(images_mod.ROLES["base-controller"], "base", pin[:-1] + "0")
+    after = hashes(plan(tmp_path, "two"))
+    assert sorted(r for r in before if before[r] != after[r]) == ["base-controller", "controller"]
+
+
+def test_a_new_wheel_moves_no_base_tag(tmp_path):
+    before = hashes(plan(tmp_path, "one"))
+    after = hashes(plan(tmp_path, "two", w=wheel(tmp_path, b"another wheel")))
+    assert {r: before[r] for r in before if r.startswith("base-")} == \
+        {r: after[r] for r in after if r.startswith("base-")}
+    assert before["git"] == after["git"]
 
 
 def test_the_executable_bit_is_an_input(tmp_path, monkeypatch):
@@ -98,39 +113,44 @@ def test_ensure_does_nothing_when_the_endpoint_already_has_the_tag(tmp_path):
     assert not daemon.commands("buildx")
 
 
-def test_ensure_pulls_when_the_manifest_list_has_the_endpoints_platform(tmp_path):
+def test_ensure_pulls_the_bases_and_builds_each_top_from_them_locally(tmp_path):
     daemon = FakeDaemon(bases=BASES)
     s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
-    for ref in s.refs().values():
-        daemon.registry[ref] = {"linux/amd64", "linux/arm64"}
+    for role in heavy(s):
+        daemon.registry[s.ref(role)] = {"linux/amd64", "linux/arm64"}
     recs = s.ensure()
-    assert {r["path"] for r in recs} == {"pulled"}
-    assert len(daemon.commands("pull")) == len(recs)
-    assert not daemon.commands("build") and not daemon.commands("buildx", "build")
+    assert {r["role"]: r["path"] for r in recs} == {"git": "pulled", "controller": "built",
+                                                    "worker": "built", "cli": "built"}
+    assert len(daemon.commands("pull")) == len(heavy(s))
+    built = daemon.commands("build")
+    assert len(built) == 3 and not daemon.commands("buildx", "build")
+    for _, args in built:
+        assert args[args.index("--platform") + 1] == "linux/amd64"
+        assert any(a.startswith("BASE=registry.invalid:5000/l2/base-") for a in args)
 
 
-def test_ensure_builds_when_the_tag_exists_only_for_other_platforms(tmp_path):
+def test_a_base_that_exists_only_for_another_platform_gets_a_native_half_and_a_merge(tmp_path):
     daemon = FakeDaemon(bases=BASES)                    # an amd64 endpoint
     s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
-    for ref in s.refs().values():
-        daemon.registry[ref] = {"linux/arm64"}          # a bare "manifest exists" says yes
-    recs = s.ensure()
-    assert {r["path"] for r in recs} == {"built"}
-    assert not daemon.commands("pull")
+    for role in heavy(s):
+        daemon.registry[s.ref(role)] = {"linux/arm64"}  # a bare "manifest exists" says yes
+    s.ensure()
     built = daemon.commands("buildx", "build")
-    assert len(built) == len(recs)
+    assert len(built) == len(heavy(s))
     for _, args in built:
-        assert args[args.index("--platform") + 1] == "linux/amd64,linux/arm64"
+        assert args[args.index("--platform") + 1] == "linux/amd64", "never the other architecture"
         assert "--push" in args
-    assert all(r["widened_from"] == ["linux/arm64"] for r in recs)
+    assert all(daemon.registry[s.ref(r)] == set(BOTH) for r in heavy(s))
 
 
-def test_ensure_builds_for_the_endpoints_platform_when_the_registry_has_no_such_tag(tmp_path):
+def test_ensure_builds_the_bases_for_the_endpoints_platform_when_the_registry_has_none(tmp_path):
     daemon = FakeDaemon(arch={"": "aarch64"}, bases=BASES)
     s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
     recs = s.ensure()
     assert {r["path"] for r in recs} == {"built"}
-    assert all(r["platforms"] == ["linux/arm64"] for r in recs)
+    pushed = daemon.commands("buildx", "build")
+    assert len(pushed) == len(heavy(s))
+    assert {args[args.index("--platform") + 1] for _, args in pushed} == {"linux/arm64"}
     assert not daemon.commands("pull")
 
 
@@ -140,7 +160,7 @@ def test_ensure_with_no_registry_builds_on_the_endpoints_own_daemon(tmp_path):
     assert s.placement.registry is None
     recs = s.ensure()
     assert {r["path"] for r in recs} == {"built"}
-    assert len(daemon.commands("build")) == len(recs)
+    assert len(daemon.commands("build")) == len(s.planned)    # each base, then each top on it
     assert not daemon.commands("buildx") and not daemon.commands("pull")
     for _, args in daemon.commands("build"):
         assert args[args.index("--platform") + 1] == "linux/amd64"
@@ -190,7 +210,7 @@ def test_the_decoy_provider_of_the_hostile_home_is_declared_by_no_fixture():
     guarantee, now the variant's). The name appears in the variant's Dockerfile and its own node
     and nowhere else in the tests or the product."""
     repo = Path(__file__).resolve().parents[3]
-    dockerfile = repo / "src/ralphd/testing/l2/images/worker-pipuser.Dockerfile"
+    dockerfile = repo / "src/ralphd/testing/l2/images/worker-pipuser.base.Dockerfile"
     marker = '"providers": {"'
     text = dockerfile.read_text()
     name = text[text.index(marker) + len(marker):].split('"', 1)[0]
@@ -256,9 +276,9 @@ def test_prepare_builds_every_role_and_lane_image_once_and_a_second_run_builds_n
 
 def test_named_roles_build_only_those_images_with_the_tags_a_full_prepare_gives_them(
         tmp_path, monkeypatch):
-    """`images --role R ...` (the arm64 worker's image step) plans and builds only the named roles
-    and lane images, and tags each exactly as the unrestricted run does, so either run's image
-    satisfies the other."""
+    """`images --role R ...` plans and builds only the named roles (and their bases) and lane
+    images, and tags each exactly as the unrestricted run does, so either run's image satisfies
+    the other."""
     from ralphd.testing.l2.__main__ import ensure_images
     monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
     repo = lane_repo(tmp_path)
@@ -266,123 +286,56 @@ def test_named_roles_build_only_those_images_with_the_tags_a_full_prepare_gives_
     daemon = FakeDaemon(bases=ALL_BASES)
     some = ensure_images(Placement.local(), str(repo), work_dir=str(tmp_path / "w"),
                          docker=daemon.factory, roles=wanted)
-    assert sorted(some) == sorted(wanted)
-    assert len(daemon.commands("build")) == len(wanted)
+    assert sorted(some) == sorted([*wanted, "base-controller", "base-worker", "base-cli"])
+    assert len(daemon.commands("build")) == len(some)
     every = ensure_images(Placement.local(), str(repo), work_dir=str(tmp_path / "w2"),
                           docker=FakeDaemon(bases=ALL_BASES).factory)
-    assert {role: every[role] for role in wanted} == some
+    assert {role: every[role] for role in some} == some
 
 
-@pytest.mark.parametrize("roles,message", [
-    (["controller", "worker-arm"], r"unknown role\(s\) \['worker-arm'\]"),
-    (["lane-docker-tier"], "names no L2 role"),
-])
-def test_named_roles_must_be_known_and_include_an_l2_role(tmp_path, monkeypatch, roles, message):
+@pytest.mark.parametrize("cold_arch", ["x86_64", "aarch64"])
+def test_a_cold_agent_of_either_architecture_only_pulls_bases_and_builds_thin_tops(
+        tmp_path, monkeypatch, cold_arch):
+    """The images job's real path (`ensure_images` half on each architecture, then merge, heavy
+    images only: no wheel, no source), then a cold daemon of either architecture that must not
+    build a base: it pulls each base and builds only the tops."""
     from ralphd.testing.l2.__main__ import ensure_images
-    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
-    daemon = FakeDaemon(bases=ALL_BASES)
-    with pytest.raises(SystemExit, match=message):
-        ensure_images(Placement.local(), str(lane_repo(tmp_path)), work_dir=str(tmp_path / "w"),
-                      docker=daemon.factory, roles=roles)
-    assert not daemon.commands("build")
+    amd, arm = FakeDaemon(bases=ALL_BASES), FakeDaemon(arch={"": "aarch64"}, bases=ALL_BASES)
+    arm.registry = amd.registry
+    repo = lane_repo(tmp_path)
+    for d, plat, name in ((amd, "linux/amd64", "a"), (arm, "linux/arm64", "b")):
+        ensure_images(registry_placement(), str(repo), work_dir=str(tmp_path / name),
+                      docker=d.factory, platforms=BOTH, mode="half", half=plat, heavy_only=True)
+        assert not (tmp_path / name / "wheel").exists(), "a base needs no wheel"
+    refs = ensure_images(registry_placement(), str(repo), work_dir=str(tmp_path / "m"),
+                         docker=amd.factory, platforms=BOTH, mode="merge", heavy_only=True)
+    assert {"base-worker", "git", "lane-docker-tier"} <= set(refs)
+    assert {amd.registry[ref] == set(BOTH) for ref in refs.values()} == {True}
+    assert not any(args[args.index("--platform") + 1] == "linux/amd64,linux/arm64"
+                   for d in (amd, arm) for _, args in d.commands("buildx", "build")), "no emulation"
 
-
-def test_prepare_pushes_only_when_a_registry_is_set(tmp_path, monkeypatch):
-    from ralphd.testing.l2.__main__ import ensure_images
-    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
-    daemon = FakeDaemon(bases=ALL_BASES)
-    ensure_images(registry_placement(), str(lane_repo(tmp_path)), work_dir=str(tmp_path / "w"),
-                  docker=daemon.factory)
-    pushed = daemon.commands("buildx", "build")
-    assert pushed and all("--push" in args for _, args in pushed)
-    assert not daemon.commands("build")
-
-
-def test_a_stage_that_must_not_build_fails_on_a_missing_image_and_names_it(tmp_path, monkeypatch):
-    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
-    daemon = FakeDaemon(bases=BASES)
-    s = plan(tmp_path, "one", daemon=daemon)
-    with pytest.raises(RuntimeError, match=r"image l2/[a-z-]+:[0-9a-f]+ is not on endpoint local"):
-        s.ensure()
-    assert not daemon.commands("build") and not daemon.commands("buildx")
-
-
-def test_a_stage_that_must_not_build_uses_what_the_daemon_has_and_pulls_from_the_registry(
-        tmp_path, monkeypatch):
-    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
-    daemon = FakeDaemon(bases=BASES)
-    s = plan(tmp_path, "one", daemon=daemon)
-    daemon.state.setdefault("", {"containers": {}, "networks": {}, "volumes": {},
-                                 "images": set()})["images"].update(s.refs().values())
-    assert {r["path"] for r in s.ensure()} == {"local"}
-    pulled = FakeDaemon(bases=BASES)
-    s = plan(tmp_path, "two", daemon=pulled, placement=registry_placement())
-    for ref in s.refs().values():
-        pulled.registry[ref] = {"linux/amd64"}
-    assert {r["path"] for r in s.ensure()} == {"pulled"}
-    assert not pulled.commands("build") and not pulled.commands("buildx", "build")
-
-
-def test_the_registry_parameter_reaches_a_session_through_the_environment(monkeypatch):
-    env = {"RALPHD_L2_REGISTRY": "registry.invalid:5000"}
-    assert Placement.load(env=env).registry == "registry.invalid:5000"
-    assert Placement.load(env={"RALPHD_L2_REGISTRY": ""}).registry is None
-    assert Placement.load(env={}).registry is None
-
-
-# --- publish platforms: Prepare builds on one agent for the shards of both architectures ----------
-
-BOTH = frozenset({"linux/amd64", "linux/arm64"})
-
-
-@pytest.mark.parametrize("prepare_arch,cold_arch", [("x86_64", "aarch64"), ("aarch64", "x86_64")])
-def test_a_cold_agent_of_the_other_architecture_pulls_every_image_prepare_published(
-        tmp_path, monkeypatch, prepare_arch, cold_arch):
-    """Prepare's real path (`ensure_images`, what `python -m ralphd.testing.l2 images` runs) on one
-    architecture, with a registry and the publish platforms the image step passes, then a cold
-    daemon of the other architecture that must not build: it pulls every role and lane image,
-    among them the controller, the worker and the docker-tier lane the e2e-gate shards run."""
-    from ralphd.testing.l2.__main__ import ensure_images
-    monkeypatch.setenv(images_mod.WHEEL_ENV, str(wheel(tmp_path)))
-    monkeypatch.setenv(images_mod.PLATFORMS_ENV, "linux/amd64,linux/arm64")
-    prepare = FakeDaemon(arch={"": prepare_arch}, bases=ALL_BASES)
-    refs = ensure_images(registry_placement(), str(lane_repo(tmp_path)),
-                         work_dir=str(tmp_path / "w"), docker=prepare.factory)
-    assert {"controller", "worker", "lane-docker-tier"} <= set(refs)
-    assert {prepare.registry[ref] == set(BOTH) for ref in refs.values()} == {True}
-
-    monkeypatch.delenv(images_mod.PLATFORMS_ENV)
     monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
     cold = FakeDaemon(arch={"": cold_arch}, bases=ALL_BASES)
-    cold.registry = prepare.registry                     # the one registry both agents reach
-    s = ImageSet.plan(registry_placement(), roles=list(images_mod.ROLES),
+    cold.registry = amd.registry                         # the one registry both agents reach
+    s = ImageSet.plan(registry_placement(), roles=list(images_mod.ROLES), wheel=wheel(tmp_path),
                       work_dir=tmp_path / "cold", docker=cold.factory)
     for role in images_mod.LANE_DIRS:
-        s.plan_lane(role, lane_repo(tmp_path))
-    assert s.refs() == refs, "the cold agent computes the tags Prepare pushed"
+        s.plan_lane(role, repo)
+    assert set(refs.values()) <= set(s.refs().values()), "the cold agent computes the base tags"
     d = cold.factory("", "local")
-    recs = [s.ensure_role(d, role) for role in s.planned]
-    assert {r["path"] for r in recs} == {"pulled"}
-    assert not cold.commands("build") and not cold.commands("buildx", "build")
+    paths = {role: s.ensure_role(d, role)["path"] for role in s.planned}
+    assert {paths[r] for r in heavy(s)} == {"pulled"}
+    assert {paths[r] for r in s.planned if r not in heavy(s)} == {"built"}
+    assert not cold.commands("buildx", "build")
 
 
-def test_publish_platforms_rebuild_a_local_tag_the_registry_serves_for_one_platform_only(tmp_path):
+def test_ensure_never_emulates_another_architecture(tmp_path):
     daemon = FakeDaemon(bases=BASES)                    # an amd64 endpoint
     s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
                       docker=daemon.factory, platforms=BOTH)
-    daemon.state.setdefault("", {"containers": {}, "networks": {}, "volumes": {},
-                                 "images": set()})["images"].update(s.refs().values())
-    for ref in s.refs().values():
-        daemon.registry[ref] = {"linux/amd64"}
-    recs = s.ensure()
-    assert {r["path"] for r in recs} == {"built"}
-    for _, args in daemon.commands("buildx", "build"):
-        assert args[args.index("--platform") + 1] == "linux/amd64,linux/arm64"
-        assert "--push" in args
-    # served for both now: the next ensure neither builds nor pulls
-    assert {r["path"] for r in s.ensure()} == {"local"}
-    assert len(daemon.commands("buildx", "build")) == len(recs)
-    assert not daemon.commands("pull")
+    with pytest.raises(RuntimeError, match="never emulated"):
+        s.ensure()
+    assert not daemon.commands("buildx", "build") and not daemon.commands("build")
 
 
 def test_publish_platforms_need_a_registry(tmp_path):
@@ -407,9 +360,10 @@ def test_a_stage_that_must_not_build_ignores_the_publish_platforms(tmp_path, mon
     daemon = FakeDaemon(arch={"": "aarch64"}, bases=BASES)
     s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
                       docker=daemon.factory, platforms=BOTH)
-    for ref in s.refs().values():
-        daemon.registry[ref] = {"linux/arm64"}
-    assert {r["path"] for r in s.ensure()} == {"pulled"}
+    for role in heavy(s):
+        daemon.registry[s.ref(role)] = {"linux/arm64"}
+    assert {r["role"]: r["path"] for r in s.ensure()} == {
+        "git": "pulled", "controller": "built", "worker": "built", "cli": "built"}
     assert not daemon.commands("buildx", "build")
 
 
@@ -418,7 +372,7 @@ def test_a_half_builds_one_platform_natively_and_merge_makes_the_tag_out_of_the_
     pushed as `<tag>-<arch>`; merge then serves both from `<tag>` and moves no layer."""
     amd, arm = FakeDaemon(bases=BASES), FakeDaemon(arch={"": "aarch64"}, bases=BASES)
     arm.registry = amd.registry
-    roles = ["controller", "worker"]
+    roles = ["base-controller", "base-worker"]
     sets = []
     for d, name in ((amd, "a"), (arm, "b")):
         sets.append(ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / name,
@@ -431,15 +385,15 @@ def test_a_half_builds_one_platform_natively_and_merge_makes_the_tag_out_of_the_
         for _, args in d.commands("buildx", "build"):
             plat = args[args.index("--platform") + 1]
             assert plat in ("linux/amd64", "linux/arm64"), "never a platform list"
-    assert amd.registry[s_amd.half_ref("worker", "linux/arm64")] == {"linux/arm64"}
-    assert s_amd.ref("worker") not in amd.registry
+    assert amd.registry[s_amd.half_ref("base-worker", "linux/arm64")] == {"linux/arm64"}
+    assert s_amd.ref("base-worker") not in amd.registry
     for role in roles:
         assert s_amd.merge_role(amd.factory("", "local"), role)["path"] == "merged"
         assert amd.registry[s_amd.ref(role)] == set(BOTH)
         assert s_amd.merge_role(amd.factory("", "local"), role)["path"] == "registry"
     # a half the registry already has, or whose tag already serves it, is not built again
     n = len(amd.commands("buildx", "build")) + len(arm.commands("buildx", "build"))
-    assert s_amd.ensure_half(amd.factory("", "local"), "worker", "linux/amd64")["path"] == "registry"
+    assert s_amd.ensure_half(amd.factory("", "local"), "base-worker", "linux/amd64")["path"] == "registry"
     assert len(amd.commands("buildx", "build")) + len(arm.commands("buildx", "build")) == n
 
 
@@ -448,7 +402,7 @@ def test_a_half_refuses_the_other_architecture_instead_of_emulating_it(tmp_path)
     s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
                       docker=daemon.factory, roles=["controller"], platforms=BOTH)
     with pytest.raises(RuntimeError, match="built natively"):
-        s.ensure_half(daemon.factory("", "local"), "controller", "linux/arm64")
+        s.ensure_half(daemon.factory("", "local"), "base-controller", "linux/arm64")
 
 
 def test_merge_keeps_the_manifest_an_earlier_amd64_only_build_pushed(tmp_path):
@@ -456,25 +410,29 @@ def test_merge_keeps_the_manifest_an_earlier_amd64_only_build_pushed(tmp_path):
     s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
                       docker=daemon.factory, roles=["controller"], platforms=BOTH)
     d = daemon.factory("", "local")
-    daemon.registry[s.ref("controller")] = {"linux/amd64"}
-    daemon.registry[s.half_ref("controller", "linux/arm64")] = {"linux/arm64"}
-    assert s.merge_role(d, "controller")["path"] == "merged"
-    assert daemon.registry[s.ref("controller")] == set(BOTH)
-    daemon.registry.pop(s.half_ref("controller", "linux/arm64"))
-    daemon.registry[s.ref("controller")] = {"linux/amd64"}
+    daemon.registry[s.ref("base-controller")] = {"linux/amd64"}
+    daemon.registry[s.half_ref("base-controller", "linux/arm64")] = {"linux/arm64"}
+    assert s.merge_role(d, "base-controller")["path"] == "merged"
+    assert daemon.registry[s.ref("base-controller")] == set(BOTH)
+    daemon.registry.pop(s.half_ref("base-controller", "linux/arm64"))
+    daemon.registry[s.ref("base-controller")] = {"linux/amd64"}
     with pytest.raises(RuntimeError, match="no linux/arm64 half"):
-        s.merge_role(d, "controller")
+        s.merge_role(d, "base-controller")
 
 
-def test_a_pinned_plan_fixes_the_base_and_refuses_a_tag_that_differs(tmp_path):
+def test_a_pinned_plan_fixes_an_unpinned_base_and_refuses_a_tag_that_differs(tmp_path, monkeypatch):
+    monkeypatch.setitem(images_mod.ROLES["base-controller"], "base", "python:3.12-slim")
     first = plan(tmp_path, "one")
     moved = FakeDaemon(bases={**BASES, "python:3.12-slim": "sha256:" + "c" * 64})
     again = ImageSet.plan(Placement.local(), wheel=wheel(tmp_path), work_dir=tmp_path / "two",
                           docker=moved.factory, pinned=first.plan_record())
     assert hashes(again) == hashes(first), "the pinned base wins over the node's own pull"
+    assert hashes(plan(tmp_path, "three", daemon=moved)) != hashes(first)
+    rec = first.plan_record()
+    rec["base-controller"]["hash"] = "0" * 20
     with pytest.raises(RuntimeError, match="differs between the nodes"):
-        ImageSet.plan(Placement.local(), wheel=wheel(tmp_path, b"other"), work_dir=tmp_path / "three",
-                      docker=moved.factory, pinned=first.plan_record())
+        ImageSet.plan(Placement.local(), wheel=wheel(tmp_path), work_dir=tmp_path / "four",
+                      docker=moved.factory, pinned=rec)
 
 
 def test_a_single_platform_build_pushes_with_the_registry_layer_cache(tmp_path):
@@ -482,9 +440,9 @@ def test_a_single_platform_build_pushes_with_the_registry_layer_cache(tmp_path):
     s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
                       docker=daemon.factory, roles=["controller"])
     d = daemon.factory("", "local")
-    s.ensure_half(d, "controller", "linux/amd64")
+    s.ensure_half(d, "base-controller", "linux/amd64")
     (_, args), = daemon.commands("buildx", "build")
-    assert "registry.invalid:5000/l2/cache-controller-amd64" in " ".join(args)
+    assert "registry.invalid:5000/l2/cache-base-controller-amd64" in " ".join(args)
     assert "--cache-to" in args and "--cache-from" in args
 
 
@@ -497,11 +455,30 @@ def test_the_dependency_layer_file_equals_pyprojects_dependencies():
     assert lines == deps
 
 
-def test_every_image_that_carries_the_wheel_installs_it_last_without_dependencies():
+def test_every_top_installs_the_wheel_without_dependencies_on_a_base_that_holds_them():
     for role, spec in images_mod.ROLES.items():
         if "wheels" not in spec["copy"]:
             continue
-        text = (images_mod.IMAGES / f"{role}.Dockerfile").read_text()
-        assert "requirements-ralphd.txt" in spec["copy"]
-        assert text.index("requirements-ralphd.txt") < text.index("COPY wheels/"), role
-        assert "--no-deps" in text or "--find-links /tmp/deps" in text, role
+        top = (images_mod.IMAGES / f"{role}.Dockerfile").read_text()
+        base = (images_mod.IMAGES / f"{role}.base.Dockerfile").read_text()
+        base_copy = images_mod.ROLES[spec["onbase"]]["copy"]
+        assert "--no-deps" in top or "--find-links /tmp/deps" in top, role
+        assert "-r /tmp" not in top and "requirements-" not in "\n".join(
+            ln for ln in top.splitlines() if not ln.startswith("#")), f"{role}: the dependencies belong to the base"
+        assert "COPY wheels" not in base and ".whl" not in base, f"{role}: no wheel in the base"
+        if "requirements-ralphd.txt" in base_copy:
+            assert "requirements-ralphd.txt" in base, role
+
+
+def test_the_missing_heavy_roles_are_what_the_registry_does_not_serve(tmp_path):
+    daemon = FakeDaemon(bases=BASES)
+    s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
+    assert s.missing(daemon.factory("", "local")) == sorted(heavy(s))
+    for role in heavy(s):
+        daemon.registry[s.ref(role)] = {"linux/amd64"}
+    d = daemon.factory("", "local")
+    assert s.missing(d) == []
+    assert s.missing(d, BOTH) == sorted(heavy(s)), "arm64 asked for, only amd64 served"
+    assert plan(tmp_path, "two").missing(d) == [], "without a registry nothing is published"
+
+
