@@ -52,7 +52,7 @@ or `docker start` (or `docker container ...` of these) in a host-run script othe
 wrappers as an offence, and so a docker subcommand it cannot read (computed, or after a global
 option). The one named exception is `ci/jenkins-reap.sh`, which hands the workspace back to the
 agent's account as root (`--user 0:0`), an identity the wrappers never take. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
-`ci/jenkins-images.sh`, `ci/jenkins-docker-login.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
+`ci/jenkins-images.sh`, `ci/jenkins-docker-login.sh`, `ci/jenkins-registry-login.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
 `ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh` and
 `ci/jenkins-arm64-worker.sh`. The scripts that only run inside a lane's container
 (`ci/jenkins-lane-entry.sh`, `ci/jenkins-tier.sh`, `ci/jenkins-venv.sh`) may use bash and python.
@@ -413,6 +413,20 @@ throwaway `DOCKER_CONFIG` beside the node's workspace, never the agent's own `~/
 setup. `ci/jenkins-images.sh` and `ci/jenkins-lane.sh` pass it on to their containers, the lane's docker CLI
 included, and it is removed when the node's work ends. A credential this Jenkins lacks, or a login that fails, is
 reported on the console and the node pulls anonymously, as before. An empty parameter turns it off.
+
+Site defaults. A Jenkins that runs more than one docker daemon sets these in its global environment (never in this
+repository), so a plain build and an `EXTENDED` build distribute with no parameters; a parameter, when given,
+always wins:
+
+- `RALPHD_CI_DOCKER_AGENT_LABEL` and `RALPHD_CI_EXTENDED_AGENT_LABEL`: the defaults of `DOCKER_AGENT_LABEL` and
+  `EXTENDED_AGENT_LABEL`.
+- `RALPHD_CI_IMAGE_REGISTRY`: the default of `IMAGE_REGISTRY`. With a registry, Prepare publishes every image once
+  for both architectures and every agent pulls what it lacks, which is what lets the shards run on other daemons.
+- `RALPHD_CI_IMAGE_AGENT_LABEL`: the node Prepare builds the images on, when only some of the docker agents can
+  build both architectures; used unless a `DOCKER_AGENT_LABEL` parameter is given.
+- `RALPHD_CI_REGISTRY_CREDENTIALS_ID`: the default of `REGISTRY_CREDENTIALS_ID`, the username/password credential
+  the image node pushes with (`withRegistryPush`, `ci/jenkins-registry-login.sh`). Only that node and step sees it;
+  every other node pulls anonymously.
 It calls `python -m ralphd.testing.l2 images`, which plans these images through `ImageSet`
 (`src/ralphd/testing/l2/images.py`) and makes each one present on the agent's daemon:
 

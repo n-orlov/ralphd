@@ -116,13 +116,13 @@ def agentLabel() {
 }
 
 def dockerAgentLabel() {
-  return (params.DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel()
+  return (params.DOCKER_AGENT_LABEL ?: env.RALPHD_CI_DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel()
 }
 
 // Where the extended shards run: EXTENDED_AGENT_LABEL (a label or a label expression naming several
 // workers), else the docker agents. Never a literal here: the value is supplied at dispatch.
 def extendedLabel() {
-  return (params.EXTENDED_AGENT_LABEL ?: '').trim() ?: dockerAgentLabel()
+  return (params.EXTENDED_AGENT_LABEL ?: env.RALPHD_CI_EXTENDED_AGENT_LABEL ?: '').trim() ?: dockerAgentLabel()
 }
 
 // ONLY_STAGES: the stage names a build is limited to, comma or space separated. Each names a shard
@@ -203,13 +203,67 @@ def shardAttemptLabel(Map shard, int attempt) {
 }
 
 // The one label Prepare builds the images on: the docker agents, where the docker shards and the
-// l2 lanes run them.
+// l2 lanes run them. A site whose docker agents are not all able to build both architectures names the
+// ones that are in RALPHD_CI_IMAGE_AGENT_LABEL (Jenkins environment); a DOCKER_AGENT_LABEL parameter
+// given on purpose wins over it.
 def imageAgentLabel() {
+  def site = (env.RALPHD_CI_IMAGE_AGENT_LABEL ?: '').trim()
+  if (site && !(params.DOCKER_AGENT_LABEL ?: '').trim()) {
+    return site
+  }
   return dockerAgentLabel()
 }
 
+// The registry the images are pushed to. A parameter wins; else the site's RALPHD_CI_IMAGE_REGISTRY, set in
+// the Jenkins global environment, so a site with more than one docker daemon distributes by default.
 def imageRegistry() {
-  return (params.IMAGE_REGISTRY ?: '').trim()
+  return (params.IMAGE_REGISTRY ?: env.RALPHD_CI_IMAGE_REGISTRY ?: '').trim()
+}
+
+// The Jenkins credential (username/password) Prepare's image node pushes with. Same precedence.
+def registryAuthId() {
+  return (params.REGISTRY_CREDENTIALS_ID ?: env.RALPHD_CI_REGISTRY_CREDENTIALS_ID ?: '').trim()
+}
+
+// Prepare's image step, logged in to the registry for the push when there is one and a credential.
+// A missing credential or a failed login is reported and the step goes on: ImageSet then fails on its
+// own push with the registry's message.
+def withRegistryPush(Closure body) {
+  def id = registryAuthId()
+  if (!imageRegistry() || !id) {
+    return body()
+  }
+  def cfg = env.DOCKER_CONFIG ?: (pwd(tmp: true) + '/docker-config')
+  def fresh = !env.DOCKER_CONFIG
+  def ok = false
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
+      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'REGISTRY_AUTH_USER', passwordVariable: 'REGISTRY_AUTH_PASS')]) {
+        ok = sh(returnStatus: true, script: 'ci/jenkins-registry-login.sh login') == 0
+      }
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err
+    }
+    echo 'registry login unavailable (' + err + '): the push is anonymous'
+  }
+  if (!ok) {
+    echo 'registry login failed on ' + env.NODE_NAME + ': the push is anonymous'
+    return body()
+  }
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg]) {
+      body()
+    }
+  } finally {
+    withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
+      sh 'ci/jenkins-registry-login.sh logout'
+      if (fresh) {
+        sh 'rm -rf "$DOCKER_CONFIG" || true'
+      }
+    }
+  }
 }
 
 // The label a fixed lane's node() takes. A lane that runs a Prepare-built image (browser,
@@ -252,7 +306,13 @@ def imageExpr(String image) {
 def prepareImages() {
   wheelhousePath()
   def refs = [:]
-  def lines = sh(returnStdout: true, script: 'ci/jenkins-images.sh').trim().split('\n')
+  def out = ''
+  withRegistryPush {
+    withEnv(['IMAGE_REGISTRY=' + imageRegistry()]) {
+      out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
+    }
+  }
+  def lines = out.trim().split('\n')
   for (int i = 0; i < lines.size(); i++) {
     def at = lines[i].indexOf('=')
     if (at > 0) {
@@ -559,6 +619,8 @@ pipeline {
            description: 'Jenkins username/password credential (a pull-only Docker Hub token) every node logs in with so shared-address agents avoid the anonymous pull limit. Empty: anonymous pulls. A credential this Jenkins lacks is reported and the build goes on anonymously')
     string(name: 'IMAGE_REGISTRY', defaultValue: '',
            description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
+    string(name: 'REGISTRY_CREDENTIALS_ID', defaultValue: '',
+           description: 'Jenkins username/password credential Prepare logs in to IMAGE_REGISTRY with, to push the images. Empty: the site default (RALPHD_CI_REGISTRY_CREDENTIALS_ID in the Jenkins environment), else an anonymous push')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
            description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
   }
@@ -581,6 +643,8 @@ pipeline {
             script {
               def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
               env.CI_NIGHTLY = nightly ? 'true' : 'false'
+              // The scripts read the registry from the environment: the site default reaches them as the parameter does.
+              env.IMAGE_REGISTRY = imageRegistry()
               // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
               env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
               if (nightly) {
