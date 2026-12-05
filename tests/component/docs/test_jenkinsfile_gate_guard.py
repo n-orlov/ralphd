@@ -380,6 +380,9 @@ IO_LATENCY_LOCK = "lock(resource: slot + 0, extra: rest) {"
 IO_ALL_SLOTS = "for (int i = 1; i < IO_SLOTS; i++) {\n      rest << [resource: slot + i]"
 IO_WIRING = ("              def work = run\n              run = { ioExclusion(shard, work) }\n"
              "              if (needsL2Lock(shard)) {")
+IO_LANE_WIRING = ("              def work = run\n              run = { ioExclusion(lane, work) }\n"
+                  "              if (lane.l2) {")
+IO_GATE_DOCKER = "io: f[3] == 'true' ? 'heavy-io' : ''"
 
 
 def check_io_exclusion(jenkinsfile: Path) -> list[str]:
@@ -408,6 +411,48 @@ def check_io_exclusion(jenkinsfile: Path) -> list[str]:
         problems.append("the shard stage does not run through ioExclusion inside the L2 lock")
     if "io: f[13]" not in code or "f.size() < 14" not in code:
         problems.append("the extended plan's io class (field 14) does not reach the shard map")
+    if IO_LANE_WIRING not in _method(code, "laneBranch"):
+        problems.append("a lane stage does not run through ioExclusion inside the L2 lock")
+    if IO_GATE_DOCKER not in code:
+        problems.append("a docker gate shard is not heavy-io")
+    lanes = {m.group(1): m.group(2) for m in re.finditer(r"id: '([a-z0-9-]+)'[^\]]*\bio: '([a-z-]*)'", code)}
+    if lanes.get("browser-gate") != "latency-sensitive":
+        problems.append("the Browser gate lane is not latency-sensitive")
+    if lanes.get("lint", "missing") != "":
+        problems.append("the Lint lane declares an IO class (or none at all)")
+    return problems
+
+
+def check_gate_workers(jenkinsfile: Path) -> list[str]:
+    """GATE_WORKER_LABEL widens only the gate's stages: a gate shard and a lane ask for
+    `(own label) || (gate workers)`, an extended shard placed on the gate's class keeps the gate's own label,
+    Prepare, the image node and the controller never take the workers, and Prepare visits the workers (and
+    each architecture they span) so every architecture a gate label spans has a wheelhouse."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    if "(params.GATE_WORKER_LABEL ?: env.RALPHD_CI_GATE_WORKER_LABEL ?: '').trim()" not in _method(code, "gateWorkerLabel"):
+        problems.append("gateWorkerLabel() does not resolve the parameter, then the site's RALPHD_CI_GATE_WORKER_LABEL")
+    if "return workers ? '(' + own + ') || (' + workers + ')' : own" not in _method(code, "gateLabel"):
+        problems.append("gateLabel(own) is not (own) || (gate workers), or own when none is set")
+    shard = _method(code, "shardLabel")
+    if "return shard.ext ? own : gateLabel(own)" not in shard:
+        problems.append("a gate shard does not take the gate workers, or a gate-placed extended shard does")
+    lane = _method(code, "laneLabel")
+    if lane.count("gateLabel(") != 2 or "return imageAgentLabel()" not in lane:
+        problems.append("a lane does not take the gate workers, or one queued on the image node does")
+    for name in ("agentLabel", "dockerAgentLabel", "imageAgentLabel", "onImageAgent", "prepareImages",
+                 "extendedLabel"):
+        if "gateLabel(" in _method(code, name) or "gateWorkerLabel(" in _method(code, name):
+            problems.append(f"{name} takes the gate workers")
+    if "if (label == gateLabel(dockerAgentLabel())) {\n    label = dockerAgentLabel()" not in _method(code, "waitScaleFor"):
+        problems.append("a docker gate shard on (its label) || (gate workers) loses DOCKER_AGENT_WAIT_SCALE")
+    labels = _method(code, "stageLabels")
+    if "labels << gateWorkerLabel()" not in labels or \
+            "labels << '(' + gateWorkerLabel() + ') && ' + workerArches[i]" not in labels:
+        problems.append("Prepare does not visit the gate workers and each architecture they span")
+    for want in ("string(name: 'GATE_WORKER_LABEL', defaultValue: ''", "string(name: 'GATE_WORKER_ARCHES', defaultValue: ''"):
+        if want not in code:
+            problems.append(f"the Jenkinsfile lacks {want!r}")
     return problems
 
 
@@ -1127,6 +1172,34 @@ def test_a_latency_sensitive_shard_never_shares_a_node_with_a_heavy_io_one():
 def test_an_io_exclusion_that_lets_a_browser_beside_a_docker_host_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
     assert check_io_exclusion(planted), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("lane-skips-the-exclusion", "              run = { ioExclusion(lane, work) }\n", ""),
+    ("gate-docker-shard-unclassed", IO_GATE_DOCKER, "io: ''"),
+    ("browser-gate-unclassed", "first: false, l2: false, io: 'latency-sensitive'", "first: false, l2: false, io: ''"),
+])
+def test_a_gate_stage_outside_the_io_exclusion_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_io_exclusion(planted), name
+
+
+def test_the_gate_workers_widen_only_the_gate_stages():
+    assert check_gate_workers(JENKINSFILE) == []
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("gate-shard-without-workers", "return shard.ext ? own : gateLabel(own)", "return own"),
+    ("gate-placed-extended-on-workers", "return shard.ext ? own : gateLabel(own)", "return gateLabel(own)"),
+    ("lane-without-workers", "  return gateLabel(agentLabel())\n}", "  return agentLabel()\n}"),
+    ("image-node-on-workers", "    return imageAgentLabel()\n  }\n  return gateLabel(", "    return gateLabel(imageAgentLabel())\n  }\n  return gateLabel("),
+    ("workers-replace-own", "return workers ? '(' + own + ') || (' + workers + ')' : own", "return workers ?: own"),
+    ("workers-not-visited", "    labels << gateWorkerLabel()\n", ""),
+    ("docker-gate-shard-loses-its-scale", "  if (label == gateLabel(dockerAgentLabel())) {\n", "  if (false) {\n"),
+])
+def test_gate_workers_that_leak_or_lack_a_wheelhouse_fail(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_gate_workers(planted), name
 
 
 def test_the_shard_closure_holds_only_the_per_node_l2_lock():

@@ -210,6 +210,8 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards (they drive a docker host), the one node Prepare builds the images on, and Browser gate while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
 | `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its agent was lost (below); empty means the retry asks for the shard's own label again |
 | `EXTENDED_AGENT_LABEL` | empty | the extended shards (below); empty means `DOCKER_AGENT_LABEL`, so a site that sets nothing keeps the old placement |
+| `GATE_WORKER_LABEL` | empty (`RALPHD_CI_GATE_WORKER_LABEL`) | extra workers, of any architecture, the gate's stages may also run on: each unit, component and e2e-gate shard, Lint and Browser gate asks for `(<its own label>) \|\| (<workers>)`, so a gate stage takes whichever is free first. Prepare, the controller, the image node, Browser gate on the image node (no registry) and the extended shards placed on `gate` keep their own labels. Prepare prepares a wheelhouse on the workers (and on `(<workers>) && <arch>` for each of `GATE_WORKER_ARCHES`), and with a registry the images are published for every architecture that wheelhouse names, so every architecture a gate label spans has both; empty means none |
+| `GATE_WORKER_ARCHES` | empty (`RALPHD_CI_GATE_WORKER_ARCHES`) | the architecture agent labels `GATE_WORKER_LABEL` spans when it names agents of several, as `EXTENDED_ARCHES` is for the extended label; empty means the workers are one architecture |
 | `EXTENDED_ARCHES` | empty (`RALPHD_CI_EXTENDED_ARCHES`) | the architecture agent labels `EXTENDED_AGENT_LABEL` spans, when it names agents of several (`amd64 arm64`): Prepare prepares a wheelhouse on `(<label>) && <arch>` for each, so a shard on either finds its own; empty means the label names one architecture |
 | `EXTENDED_L2_LOCK` | on | whether an extended shard whose modules build an L2 stack takes the per-node `ralphd-l2-<node>` lock; off lets such shards share a node, which only a node with the memory for it should do |
 | `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
@@ -244,7 +246,9 @@ and unit work, which take no slot). A latency-sensitive shard takes every slot a
 for the heavy-io shards already on its node, holds new ones off until it is done, and runs one at a
 time with other latency-sensitive shards on that node. The slots are taken inside the L2 lock when a
 shard has both, never the other way round. A shard waiting on a slot keeps its executor, as with the
-L2 lock. The gate's shards and lanes declare no class and take no slot.
+L2 lock. The gate's stages are classed by kind, wherever they land (gate workers included): a docker e2e-gate
+shard is heavy-io and the Browser gate lane latency-sensitive, through the same slots; the unit and
+component shards and Lint declare no class and take no slot.
 
 **Retry.** Each shard and lane wraps its node block, and nothing else, in `retry(count: 2, conditions:
 [agent(), nonresumable()])`: an agent lost mid-stage runs that one stage once more on a node the label
@@ -479,6 +483,9 @@ always wins:
 
 - `RALPHD_CI_AGENT_LABEL`, `RALPHD_CI_DOCKER_AGENT_LABEL` and `RALPHD_CI_EXTENDED_AGENT_LABEL`: the defaults of
   `AGENT_LABEL`, `DOCKER_AGENT_LABEL` and `EXTENDED_AGENT_LABEL`.
+- `RALPHD_CI_GATE_WORKER_LABEL` and `RALPHD_CI_GATE_WORKER_ARCHES`: the defaults of `GATE_WORKER_LABEL` and
+  `GATE_WORKER_ARCHES`, the extra workers the gate's stages may also run on (with a registry when they are other
+  daemons, like the extended label).
 - `RALPHD_CI_IMAGE_REGISTRY`: the default of `IMAGE_REGISTRY`. With a registry, Prepare publishes every image once
   for the architectures the build's stages need and every agent pulls what it lacks, which is what lets the shards run
   on other daemons.

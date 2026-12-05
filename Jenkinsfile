@@ -50,8 +50,8 @@ import groovy.transform.Field
 // The fixed gate lanes. `first` lanes queue before the shards. image: py (the pinned
 // python image), browser or docker-tier (the tags ci/jenkins-images.sh printed).
 @Field def GATE_LANES = [
-  [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],
-  [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
+  [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false, io: ''],
+  [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false, io: 'latency-sensitive'],
 ]
 // Docker Hub's anonymous pull limit is per source address, and a fleet of agents shares a few. Every
 // node of this build logs in to Docker Hub with the pull-only credential DOCKER_CREDENTIALS_ID names
@@ -134,6 +134,27 @@ def extendedArches() {
   return v ? v.split(/[\s,]+/).findAll { it } : []
 }
 
+// Extra workers the gate's stages may also run on (GATE_WORKER_LABEL, else the site's
+// RALPHD_CI_GATE_WORKER_LABEL): a label or expression, possibly of another architecture than AGENT_LABEL.
+// Empty: the gate runs on its own labels only. Prepare, the controller, the image node and the
+// extended shards placed on the gate's class never take it.
+def gateWorkerLabel() {
+  return (params.GATE_WORKER_LABEL ?: env.RALPHD_CI_GATE_WORKER_LABEL ?: '').trim()
+}
+
+// The architectures GATE_WORKER_LABEL spans when it names agents of several (GATE_WORKER_ARCHES, else the
+// site's RALPHD_CI_GATE_WORKER_ARCHES), as EXTENDED_ARCHES is for the extended label. Empty: one.
+def gateWorkerArches() {
+  def v = (params.GATE_WORKER_ARCHES ?: env.RALPHD_CI_GATE_WORKER_ARCHES ?: '').trim()
+  return v ? v.split(/[\s,]+/).findAll { it } : []
+}
+
+// A gate stage's label: its own label, or that or the gate workers when GATE_WORKER_LABEL is set.
+def gateLabel(String own) {
+  def workers = gateWorkerLabel()
+  return workers ? '(' + own + ') || (' + workers + ')' : own
+}
+
 // ONLY_STAGES: the stage names a build is limited to, comma or space separated. Each names a shard
 // id, a selection (unit, component, e2e-gate, e2e-ext, browser-ext), a lane id (lint,
 // browser-gate), an arm64 stage id, or a group (gate, extended, arm64, risky). Empty: every stage
@@ -179,6 +200,10 @@ def waitScaleFor(String label) {
   def raw = (params.AGENT_WAIT_SCALE ?: '').trim()
   def docker = (params.DOCKER_AGENT_WAIT_SCALE ?: '').trim()
   def fallback = (params.FALLBACK_AGENT_WAIT_SCALE ?: '').trim()
+  // a docker gate shard that may also take the gate workers still waits as a docker shard
+  if (label == gateLabel(dockerAgentLabel())) {
+    label = dockerAgentLabel()
+  }
   if (docker && label == dockerAgentLabel()) {
     raw = docker
   } else if (fallback && fallbackLabel() && label == fallbackLabel()) {
@@ -187,13 +212,15 @@ def waitScaleFor(String label) {
   return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
 }
 
-// The label a plan shard's node() takes: the plan names the parameter. An extended shard whose
-// plan placement is `gate` (a worker class, never a node) takes the gate's label of its kind.
+// The label a plan shard's node() takes: the plan names the parameter, and a gate shard may also take
+// the gate workers (gateLabel). An extended shard whose plan placement is `gate` (a worker class, never
+// a node) takes the gate's own label of its kind, never the gate workers.
 def shardLabel(Map shard) {
   if (shard.ext && shard.placement != 'gate') {
     return extendedLabel()
   }
-  return shard.docker ? dockerAgentLabel() : agentLabel()
+  def own = shard.docker ? dockerAgentLabel() : agentLabel()
+  return shard.ext ? own : gateLabel(own)
 }
 
 // What FALLBACK_AGENT_LABEL names, empty when it is not set: where a shard whose agent was lost
@@ -258,12 +285,12 @@ def imagesJob() {
 // images live only in the daemon Prepare built them in, and nothing builds them a second time.
 def laneLabel(Map lane) {
   if (lane.l2) {
-    return dockerAgentLabel()
+    return gateLabel(dockerAgentLabel())
   }
   if (lane.image != 'py' && !imageRegistry()) {
     return imageAgentLabel()
   }
-  return agentLabel()
+  return gateLabel(agentLabel())
 }
 
 // One node of the image label, checked out and cleaned, for a part of Prepare's image step. Prepare calls
@@ -401,7 +428,7 @@ def wheelhousePath() {
     try {
       unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim()
     } catch (err) {
-      error('no ' + arch + ' wheelhouse was prepared for this node (' + env.NODE_NAME + '): a stage label must name agents of one architecture, or EXTENDED_ARCHES list the ones the extended label spans')
+      error('no ' + arch + ' wheelhouse was prepared for this node (' + env.NODE_NAME + '): every architecture a stage label spans needs a wheelhouse: a label naming agents of several lists them in EXTENDED_ARCHES or GATE_WORKER_ARCHES')
     }
     path = sh(returnStdout: true, script: locate).trim()
   }
@@ -415,6 +442,15 @@ def stageLabels() {
   def labels = [agentLabel(), dockerAgentLabel(), imageAgentLabel()]
   if (fallbackLabel()) {
     labels << fallbackLabel()
+  }
+  // The gate workers (and each architecture they span): with AGENT_LABEL's own architecture, Prepare's,
+  // that is every architecture a gate stage's label spans.
+  if (gateWorkerLabel()) {
+    labels << gateWorkerLabel()
+    def workerArches = gateWorkerArches()
+    for (int i = 0; i < workerArches.size(); i++) {
+      labels << '(' + gateWorkerLabel() + ') && ' + workerArches[i]
+    }
   }
   def lanes = GATE_LANES
   for (int i = 0; i < lanes.size(); i++) {
@@ -539,12 +575,13 @@ def needsL2Lock(Map shard) {
   return shard.docker
 }
 
-// The per-node IO exclusion of the extended shards (the plan's io class). A heavy-io shard (it drives a
+// The per-node IO exclusion of the stages that declare an IO class (the extended plan's io, a docker gate
+// shard's heavy-io, the Browser gate lane's latency-sensitive), wherever they land. A heavy-io shard (it drives a
 // docker host: sibling containers whose disk traffic no lane cgroup caps) holds one slot of its node,
 // the one its executor names, so heavy-io shards still share a node; a latency-sensitive shard (a
 // browser) holds every slot of its node at once, so it never runs beside a heavy-io shard there and
 // waits for the ones already running. Slots are ephemeral lockable resources, one set per node, never
-// build-wide: builds and jobs alike see them. A shard with no class (the gate's) takes nothing.
+// build-wide: builds and jobs alike see them. A stage with no class (unit, component, lint) takes nothing.
 @Field def IO_SLOTS = 16
 
 def ioExclusion(Map shard, Closure body) {
@@ -667,6 +704,9 @@ def laneBranch(Map lane) {
                   stashLane(lane.id)
                 }
               }
+              // Inside the L2 lock when there is one: the L2 lock first, then the IO slots, always.
+              def work = run
+              run = { ioExclusion(lane, work) }
               if (lane.l2) {
                 lock(resource: 'ralphd-l2-' + env.NODE_NAME) {
                   run()
@@ -702,6 +742,10 @@ pipeline {
            description: 'Run only these stages (Prepare always runs): comma or space separated shard ids (e2e-ext-03, unit-02), selections (unit, component, e2e-gate, e2e-ext, browser-ext), lane ids (lint, browser-gate), arm64-image, arm64-worker, or the groups gate, extended, arm64, risky. Naming an extended or arm64 stage turns the full matrix on. Empty: every stage the build runs anyway')
     string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
            description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
+    string(name: 'GATE_WORKER_LABEL', defaultValue: '',
+           description: 'Extra workers the gate stages (unit, component, lint, e2e-gate, Browser gate) may also run on, a label or expression of any architecture; each stage asks for (its own label) || (this). Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
+    string(name: 'GATE_WORKER_ARCHES', defaultValue: '',
+           description: 'The architecture agent labels GATE_WORKER_LABEL spans when it names agents of several: Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_GATE_WORKER_ARCHES), else one architecture')
     string(name: 'EXTENDED_ARCHES', defaultValue: '',
            description: 'The architecture agent labels EXTENDED_AGENT_LABEL spans when it names agents of several (for example amd64 arm64): Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_EXTENDED_ARCHES), else one architecture')
     booleanParam(name: 'EXTENDED_L2_LOCK', defaultValue: true,
@@ -789,7 +833,9 @@ pipeline {
                 if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
                   error('the shard plan printed a line that is not a shard: ' + lines[i])
                 }
-                planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
+                // a docker gate shard drives a docker host wherever it lands: heavy-io (ioExclusion)
+                planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                               io: f[3] == 'true' ? 'heavy-io' : '']
               }
               echo planShards.size() + ' shards in the plan'
               // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
