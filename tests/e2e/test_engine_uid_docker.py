@@ -65,6 +65,7 @@ import time
 
 import pytest
 
+from tests.docker_run_report import assert_run_verified
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures are used by name)
     REAL_DOCKER,
     Ctl,
@@ -145,8 +146,8 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
     # 1. the run survived every attempt and reached its normal verdict
     status = _wait_status(meta["apiUrl"], lambda s: s.get("state") in
                           ("succeeded", "failed", "aborted"))
-    assert status["state"] == "succeeded", status
-    assert status["verdict"] == "verified", status
+    assert_run_verified(status, ctl.registry / "runs" / run_id, container=container,
+                        docker=REAL_DOCKER)
     assert _container_running(container) is True
 
     rdir = ctl.registry / "runs" / run_id

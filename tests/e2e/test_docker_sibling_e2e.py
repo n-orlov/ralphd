@@ -105,6 +105,7 @@ import pytest
 
 from tests import docker_image_share
 from tests.conftest import RALPHCTL
+from tests.docker_run_report import assert_run_verified
 
 REPO = Path(__file__).parent.parent.parent
 WRAPPER = REPO / "tests" / "docker-hostpath-wrapper" / "docker"
@@ -485,7 +486,8 @@ def test_creds_placed_skills_symlinked_api_reachable_rundir_files_appear(ctl, wo
 
     status = _wait_status(api_url, lambda s: s.get("state") in
                           ("succeeded", "failed", "aborted"))
-    assert status["verdict"] == "verified", status
+    assert_run_verified(status, ctl.registry / "runs" / run_id, container=container,
+                        require_succeeded=False, docker=REAL_DOCKER)
 
     # creds: engine places *.env content verbatim under ~/.creds (task 006)
     cat = _docker_exec(container, "cat", "/home/agent/.creds/testcred.env")
@@ -586,7 +588,8 @@ def test_resume_continues_after_container_stop(ctl, work_root):
 
     final = _wait_status(meta2["apiUrl"], lambda s: s.get("state") in
                          ("succeeded", "failed", "aborted"), timeout=90)
-    assert final["verdict"] == "verified", final
+    assert_run_verified(final, rdir, container=f"ralphd-{run_id}", require_succeeded=False,
+                        docker=REAL_DOCKER)
     tasks_doc = json.loads((rdir / "tasks.json").read_text())
     assert len(tasks_doc["tasks"]) == 2
     assert all(t["status"] == "completed" for t in tasks_doc["tasks"])

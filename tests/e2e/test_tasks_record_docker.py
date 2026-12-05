@@ -95,6 +95,7 @@ import urllib.request
 
 import pytest
 
+from tests.docker_run_report import assert_run_verified
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by name)
     REAL_DOCKER,
     Ctl,
@@ -739,7 +740,8 @@ def test_a_resumed_container_still_reads_the_protected_record(ctl, work_root):
 
     final = _wait_status(meta2["apiUrl"], lambda s: s.get("state") in
                          ("succeeded", "failed", "aborted"), timeout=90)
-    assert final["verdict"] == "verified", final
+    assert_run_verified(final, rdir, container=container2, require_succeeded=False,
+                        docker=REAL_DOCKER)
 
     # the resumed container's own engine re-established protection on its
     # first write, and the AUTHORITATIVE copy inside it carries the real,

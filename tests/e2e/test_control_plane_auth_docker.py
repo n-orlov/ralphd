@@ -107,6 +107,7 @@ import urllib.request
 
 import pytest
 
+from tests.docker_run_report import assert_run_verified
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by name)
     REAL_DOCKER,
     RALPHD_RUN_ID,
@@ -833,7 +834,8 @@ def test_mutating_ralphctl_commands_still_work_and_the_raw_control_gate_holds(
 
     final = _wait_status(api_url, lambda s: s.get("state") in
                          ("succeeded", "failed", "aborted"), timeout=60)
-    assert final["verdict"] == "verified", final
+    assert_run_verified(final, ctl.registry / "runs" / run_id, container=container,
+                        require_succeeded=False, docker=REAL_DOCKER)
 
     # task 004 (#202): planning above wrote the authoritative task record
     # into the root-owned, bind-mounted record directory -- `--on-complete idle` otherwise leaves the
@@ -897,7 +899,8 @@ def test_dropped_agent_child_cannot_read_the_optional_api_token_either(ctl, work
     final = _wait_status(meta["apiUrl"], lambda s: s.get("state") in
                          ("succeeded", "failed", "aborted"), timeout=60,
                          headers={"Authorization": f"Bearer {api_token}"})
-    assert final["verdict"] == "verified", final
+    assert_run_verified(final, ctl.registry / "runs" / run_id, container=f"ralphd-{run_id}",
+                        require_succeeded=False, docker=REAL_DOCKER)
 
     # same litter hygiene as the test above -- see its own comment.
     stop_res = ctl.stop(run_id, force=True)

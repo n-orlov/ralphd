@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.docker_run_report import assert_run_verified
 from ralphd.engine import findings as findings_mod
 
 from ralphd.engine import hat_tools, state
@@ -236,8 +237,8 @@ def test_a_malformed_spool_request_is_refused_without_ending_the_run(spool_run):
     assert answer["ok"] is False, answer
     assert "unreadable" in answer["error"], answer
 
-    assert spool_run.status["state"] == "succeeded", spool_run.status
-    assert spool_run.status["verdict"] == "verified", spool_run.status
+    assert_run_verified(spool_run.status, spool_run.rdir, container=spool_run.container,
+                        docker=REAL_DOCKER)
     assert _container_running(spool_run.container) is True
 
     consumed = json.loads(

@@ -378,6 +378,7 @@
     "tests/component/engine/test_dependency_edge_validation_task001.py": 0.07,
     "tests/component/engine/test_dispatch_meta_no_verdict_task028.py": 0.04,
     "tests/component/engine/test_docker_image_share.py": 0.31,
+    "tests/component/engine/test_docker_run_report.py": 0.5,
     "tests/component/engine/test_e2e.py": 131.35,
     "tests/component/engine/test_end_write_preserves_dispatch_task029.py": 0.07,
     "tests/component/engine/test_engine_child_import_path.py": 7.73,
@@ -1307,7 +1308,7 @@
     },
     {
      "id": "component-17",
-     "recorded_seconds": 231.5,
+     "recorded_seconds": 232.0,
      "modules": [
       "tests/component/cli/test_cli_creds.py",
       "tests/component/cli/test_cli_logs_resumed_run.py",
@@ -1319,6 +1320,7 @@
       "tests/component/docs/test_area_table.py",
       "tests/component/docs/test_host_like_pytest_script.py",
       "tests/component/engine/test_compat_035_run_dirs.py",
+      "tests/component/engine/test_docker_run_report.py",
       "tests/component/engine/test_exhausted_hold.py",
       "tests/component/engine/test_infra_retry_all_phases.py",
       "tests/component/engine/test_infra_retry_schedule.py",

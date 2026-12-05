@@ -66,6 +66,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.docker_run_report import assert_run_verified
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures/consts used by name)
     REAL_DOCKER,
     _first_json_object,
@@ -247,8 +248,7 @@ def test_engine_binds_its_api_when_the_config_dir_owner_is_not_the_agent_uid(
         # below confirm.
         status = _wait_status(api_url, lambda s: s.get("state") in
                               ("succeeded", "failed", "aborted"), timeout=90)
-        assert status["state"] == "succeeded", status
-        assert status["verdict"] == "verified", status
+        assert_run_verified(status, rdir, container=container, docker=REAL_DOCKER)
 
         logs = subprocess.run([REAL_DOCKER, "logs", container],
                               capture_output=True, text=True, timeout=30)
