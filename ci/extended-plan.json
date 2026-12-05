@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "target_seconds": 900.0,
- "seconds_source": "estimate from EXTENDED build 61 stage totals (E2E full 57 min over ~10 docker modules, Browser full 22 min over 98 nodes); refresh with ci/extended_plan.py --build-url <first extended build>; browser modules: the mean junit seconds of four main builds' browser lane, the hub's three modules summed per test",
+ "seconds_source": "estimate from EXTENDED build 61 stage totals (E2E full 57 min over ~10 docker modules, Browser full 22 min over 98 nodes); refresh with ci/extended_plan.py --build-url <first extended build>; browser modules: the mean junit seconds of four main builds' browser lane, the hub's three modules summed per test; test_image_real_build: 560 s, its derived-image build measured on an arm64 node (EXTENDED builds 13 and 16), and it is a shard of its own: its build cannot be shortened, so it shares a node with nothing else",
  "module_seconds": {
   "tests/e2e/test_allure_report_script_docker.py": 300.0,
   "tests/e2e/test_browser_hub.py": 414.8,
@@ -31,7 +31,7 @@
   "tests/e2e/test_hub_path_prefix_browser.py": 13.0,
   "tests/e2e/test_hub_rule_browser.py": 13.0,
   "tests/e2e/test_hub_run_page_version_035.py": 16.9,
-  "tests/e2e/test_image_real_build.py": 154.0,
+  "tests/e2e/test_image_real_build.py": 560.0,
   "tests/e2e/test_l2_arm64_worker_docker.py": 300.0,
   "tests/e2e/test_l2_cleanup_docker.py": 300.0,
   "tests/e2e/test_l2_concurrency_docker.py": 300.0,
@@ -122,12 +122,19 @@
     {
      "id": "e2e-ext-07",
      "l2": false,
-     "recorded_seconds": 844.0,
+     "recorded_seconds": 560.0,
+     "modules": [
+      "tests/e2e/test_image_real_build.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-08",
+     "l2": false,
+     "recorded_seconds": 690.0,
      "modules": [
       "tests/e2e/test_cli_logs_pty_termios.py",
       "tests/e2e/test_cli_logs_signal.py",
       "tests/e2e/test_docker_sibling_e2e.py",
-      "tests/e2e/test_image_real_build.py",
       "tests/e2e/test_root_owned_record_operability_docker.py",
       "tests/e2e/test_sibling_cleanup_job_safe.py"
      ]
