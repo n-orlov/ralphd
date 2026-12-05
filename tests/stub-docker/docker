@@ -22,15 +22,7 @@ just enough behavior for ralphctl to proceed. Knobs:
                               supervisor SIGKILLs the engine the instant its
                               status.json reaches a terminal state, so tests
                               can deterministically reproduce the API
-                              dying right at job completion. The
-                              container id it prints encodes the
-                              supervisor's pid, and `docker inspect --format
-                              {{.State.Running}}` (and `{{.State.ExitCode}}`,
-                              always "0") answers for that id from the
-                              process itself: running while the supervisor
-                              lives, exited once it is gone -- so the CLI's
-                              liveness checks see the container a real
-                              `docker run -d` would.
+                              dying right at job completion.
   STUB_DOCKER_IMAGES          comma-separated image refs that `docker image
                               inspect` finds. Set (even to empty) to make the
                               image cache answer honestly; unset means every
@@ -175,9 +167,9 @@ if cmd == "run" and os.environ.get("STUB_DOCKER_LIVE_ENGINE"):
     sup_env = {**os.environ, **extra_env}
     log_path = os.path.join(run_dir, ".stub-live-engine.log")
     with open(log_path, "ab") as logf:
-        sup = subprocess.Popen(sup_cmd, env=sup_env, stdout=logf, stderr=logf,
-                               start_new_session=True)
-    print(f"{sup.pid:064x}")  # the container id: the supervisor's pid
+        subprocess.Popen(sup_cmd, env=sup_env, stdout=logf, stderr=logf,
+                          start_new_session=True)
+    print("f" * 64)  # fake container id
     sys.exit(0)
 
 # `docker run` options that take a value (as their own argv item) -- what
@@ -213,26 +205,6 @@ if cmd == "run" and os.environ.get("STUB_DOCKER_RUN_EXEC") and "-d" not in argv:
         exec_env = {**os.environ, **run_env}
         sys.stdout.flush()
         os.execvpe(entrypoint, [entrypoint, *run_args], exec_env)
-def _live_container_state(cid):
-    """"running"/"exited" for a STUB_DOCKER_LIVE_ENGINE container id (its
-    supervisor's pid, zero-padded hex), else None. A zombie counts as exited:
-    the supervisor's parent (this stub) exits at once, and nothing may reap it
-    in a container without an init."""
-    if not os.environ.get("STUB_DOCKER_LIVE_ENGINE") or len(cid) != 64:
-        return None
-    try:
-        pid = int(cid, 16)
-    except ValueError:
-        return None
-    if not 0 < pid < 1 << 32:
-        return None
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            state = f.read().rsplit(")", 1)[1].split()[0]
-    except (OSError, IndexError):
-        return "exited"
-    return "exited" if state in ("Z", "X") else "running"
-
 
 if cmd == "run":
     print("f" * 64)  # fake container id
@@ -240,16 +212,6 @@ elif cmd == "ps":
     ids = os.environ.get("STUB_DOCKER_PS_IDS", "")
     if ids:
         print("\n".join(ids.split(",")))
-elif cmd == "inspect" and "--format" in argv and _live_container_state(argv[-1]):
-    fmt = argv[argv.index("--format") + 1]
-    if fmt == "{{.State.Running}}":
-        print("true" if _live_container_state(argv[-1]) == "running" else "false")
-    elif fmt == "{{.State.ExitCode}}":
-        print("0")
-    elif fmt == "{{.Image}}" and _last_run_image() is not None:
-        print(_fake_image_id(_last_run_image()))
-    else:
-        sys.exit(1)
 elif cmd == "inspect":
     if "--format" in argv:
         fmt = argv[argv.index("--format") + 1]

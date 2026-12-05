@@ -29,9 +29,16 @@ def ctl(tmp_path, capsys):
     return Ctl(tmp_path, capsys)
 
 
+_LIVE_CID = "f" * 64  # the id the stub's live `docker run` prints
+
+
 def _live_env() -> dict:
+    # The container reads as running for `docker inspect`, as a real one does while its engine
+    # starts: a slow engine bind then keeps the follower retrying instead of falling through.
     return {
         "STUB_DOCKER_LIVE_ENGINE": "1",
+        "STUB_DOCKER_CONTAINERS": _LIVE_CID,
+        "STUB_DOCKER_RUNNING": _LIVE_CID,
         "PATH": f"{STUB_PI}:{os.environ['PATH']}",
     }
 
