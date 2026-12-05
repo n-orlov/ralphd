@@ -261,6 +261,8 @@ def platform_digests(d: Docker, ref: str) -> dict[str, str] | None:
     """platform -> manifest digest of the registry's manifest list for ``ref``, or None when the
     tag is absent."""
     r = d.run("buildx", "imagetools", "inspect", "--raw", ref, check=False)
+    if r.returncode != 0 and "not found" in (r.stderr or "").lower():
+        return None                     # the registry answered: no such tag (no second round trip)
     if r.returncode != 0:
         r = d.run("manifest", "inspect", ref, check=False)
         if r.returncode != 0:
@@ -548,8 +550,12 @@ class ImageSet:
         if not self.placement.registry:
             return []
         need = set(platforms) | {endpoint_platform(d)}
-        return sorted(r for r in self.planned if is_heavy(r)
-                      and not need <= (manifest_platforms(d, self.ref(r)) or set()))
+        heavy = [r for r in self.planned if is_heavy(r)]
+        # one registry round trip per role, in parallel: Check and Prepare ask for every heavy role
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, min(8, len(heavy)))) as pool:
+            served = dict(zip(heavy, pool.map(lambda r: manifest_platforms(d, self.ref(r)), heavy)))
+        return sorted(r for r in heavy if not need <= (served[r] or set()))
 
     # ---- native halves ------------------------------------------------------------------
     # A build for several architectures, split: each architecture is built natively on its own

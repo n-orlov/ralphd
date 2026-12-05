@@ -578,3 +578,17 @@ def test_a_registry_build_refuses_a_job_base_from_an_unpinned_tag(tmp_path):
     s._work = tmp_path / "w"
     with pytest.raises(ValueError, match="JOB_BASE_FROM_PINS does not pin"):
         s.plan_job_base(lane_repo(tmp_path))
+
+
+def test_a_tag_the_registry_says_is_not_found_costs_one_round_trip():
+    """Check and Prepare ask for every heavy role: a definite "not found" must not be asked again
+    through the slower `docker manifest inspect` fallback."""
+    from ralphd.testing.l2.docker import Result
+    calls = []
+
+    class Stub:
+        def run(self, *args, check=True):
+            calls.append(args[0])
+            return Result(1, "", "ERROR: registry.invalid:5000/l2/git:x: not found\n")
+    assert images_mod.platform_digests(Stub(), "registry.invalid:5000/l2/git:x") is None
+    assert calls == ["buildx"]
