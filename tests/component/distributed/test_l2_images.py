@@ -232,6 +232,8 @@ ALL_BASES = {**BASES, **{b: "sha256:" + f"{i:x}" * 64 for i, b in enumerate(
 JOB_RECIPE = ("FROM python:3.12-slim\n# system packages\nRUN apt-get update \\\n"
               "    && apt-get install -y git\n\nCOPY . /opt/ralphd\nRUN pip install /opt/ralphd\n"
               "ARG SDK=1.0\nRUN pip install --no-cache-dir \"sdk==${SDK}\"\nWORKDIR /workspace\n")
+# the real recipe's FROM, which JOB_BASE_FROM_PINS pins: what a registry build needs
+PINNED_JOB_RECIPE = JOB_RECIPE.replace("FROM python:3.12-slim\n", "FROM python:3.12-slim-bookworm\n")
 PYPROJECT = '[project]\nname = "ralphd"\ndependencies = ["fastapi>=0.110", "pyyaml>=6.0"]\n'
 
 
@@ -363,7 +365,7 @@ def test_a_cold_agent_of_either_architecture_only_pulls_bases_and_builds_thin_to
     from ralphd.testing.l2.__main__ import ensure_images
     amd, arm = FakeDaemon(bases=ALL_BASES), FakeDaemon(arch={"": "aarch64"}, bases=ALL_BASES)
     arm.registry = amd.registry
-    repo = lane_repo(tmp_path)
+    repo = lane_repo(tmp_path, job=PINNED_JOB_RECIPE)
     for d, plat, name in ((amd, "linux/amd64", "a"), (arm, "linux/arm64", "b")):
         ensure_images(registry_placement(), str(repo), work_dir=str(tmp_path / name),
                       docker=d.factory, platforms=BOTH, mode="half", half=plat, heavy_only=True)
@@ -555,3 +557,24 @@ def test_force_rebuilds_a_base_the_registry_already_serves(tmp_path, monkeypatch
     assert s.ensure_half(d, "base-controller", "linux/amd64")["path"] == "registry"
     monkeypatch.setenv(images_mod.FORCE_ENV, "1")
     assert s.ensure_half(d, "base-controller", "linux/amd64")["path"] == "built"
+
+
+def test_the_published_job_base_tag_never_depends_on_what_a_node_last_pulled(tmp_path):
+    """The images job's halves and its merge run on different nodes, whose daemons may hold
+    different digests for container/Dockerfile's FROM tag: the job base must hash the pinned digest
+    on each, or the merge looks for a half no node pushed."""
+    tag_ref = "python:3.12-slim-bookworm"
+    def tag(digit: str) -> str:
+        daemon = FakeDaemon(bases={**ALL_BASES, tag_ref: "sha256:" + digit * 64})
+        s = ImageSet(registry_placement(), {}, docker=daemon.factory)
+        s._work = tmp_path / digit
+        s.plan_job_base(lane_repo(tmp_path, job=PINNED_JOB_RECIPE))
+        return s.planned[images_mod.JOB_BASE_ROLE].base
+    assert tag("c") == tag("d") == images_mod.JOB_BASE_FROM_PINS[tag_ref]
+
+
+def test_a_registry_build_refuses_a_job_base_from_an_unpinned_tag(tmp_path):
+    s = ImageSet(registry_placement(), {}, docker=FakeDaemon(bases=BASES).factory)
+    s._work = tmp_path / "w"
+    with pytest.raises(ValueError, match="JOB_BASE_FROM_PINS does not pin"):
+        s.plan_job_base(lane_repo(tmp_path))

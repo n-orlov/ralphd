@@ -83,6 +83,13 @@ VARIANT_BASES = {
     "selfdev": "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
 }
 VARIANTS = tuple(VARIANT_BASES)
+# The job base's FROM (container/Dockerfile names a tag, never a digest) -> the index digest the job base is
+# built on. Without the pin each node would hash the digest its own daemon last pulled for the tag, so the
+# images job's halves and its Merge (and Prepare's check) would name different job-base tags. The same
+# digest as the jobimage variant's base, so the two share their layers. Move it with that pin, on purpose.
+JOB_BASE_FROM_PINS = {
+    "python:3.12-slim-bookworm": VARIANT_BASES["jobimage"],
+}
 # A role that carries the ralphd wheel is two images. Its ``base-<role>`` is the heavy part (the OS
 # packages, the dependencies, the account): built once natively per architecture by the images job,
 # tagged by a hash of its Dockerfile, requirements and pinned base alone (never the wheel or a
@@ -390,8 +397,9 @@ class ImageSet:
     def plan_job_base(self, repo: str | Path) -> Planned:
         """Plan the job base (``JOB_BASE_ROLE``) from ``repo``'s ``container/Dockerfile`` and the
         ``[project] dependencies`` of its ``pyproject.toml``. The context holds only the derived
-        recipe and the dependency list; the base is the recipe's FROM image at its digest (the pinned
-        one, on a node given the plan). A heavy role: the images job publishes it per architecture."""
+        recipe and the dependency list; the base is the recipe's FROM image at the digest
+        JOB_BASE_FROM_PINS gives it (or the plan's, on a node given one; a build with no registry may
+        resolve an unpinned FROM through its own daemon). A heavy role: the images job publishes it per architecture."""
         import tomllib
         src = Path(repo)
         dockerfile = src / JOB_DOCKERFILE
@@ -405,6 +413,12 @@ class ImageSet:
         if pin:
             # a split build's other nodes take the digest the planning node resolved
             base = pin["base"]
+        elif "@" not in base and base in JOB_BASE_FROM_PINS:
+            base = JOB_BASE_FROM_PINS[base]
+        elif "@" not in base and self.placement.registry:
+            # published images must hash the same on every node: a tag resolved by this daemon would not
+            raise ValueError(f"{JOB_DOCKERFILE} builds FROM {base}, which JOB_BASE_FROM_PINS does not pin: "
+                             f"pin its index digest there before the images job publishes {JOB_BASE_ROLE}")
         elif "@" not in base:
             probe = self._docker(self.placement.endpoint_of("controller"),
                                  self.placement.endpoint_name("controller"))

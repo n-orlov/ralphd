@@ -484,7 +484,10 @@ browser, the JRE) and a thin TOP (`FROM` the base: the wheel with `pip install -
 tagged by a hash of its own inputs and its pinned base digest, never by the wheel or the source, so it changes
 only when a Dockerfile, a requirements file or a pin does. The pinned bases (`PY_BASE` and the variant bases in
 `ralphd/testing/l2/images.py`) are digests of the registry's index: nothing moves them automatically, bump a pin
-by editing the digest. A top is built on the node that needs it, from the pulled base, in seconds (it is never
+by editing the digest. `container/Dockerfile` names its `FROM` by tag, so `JOB_BASE_FROM_PINS` there gives
+`job-base` its digest (the `jobimage` variant's): the images job's halves and its merge run on different
+nodes, and a tag each daemon resolved for itself would hash to different `job-base` tags. A build with a
+registry refuses an unpinned `FROM`; change the Dockerfile's `FROM` and that pin together. A top is built on the node that needs it, from the pulled base, in seconds (it is never
 pushed). The heavy images, which only the images job publishes: every `base-*` role, `git`, the two lane images
 and `job-base` (the heavy part of `container/Dockerfile`).
 
