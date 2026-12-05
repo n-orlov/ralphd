@@ -18,7 +18,7 @@ build's counts: look at the Jenkins build itself.
   request's branch is built as a branch). There is no fork trust gate: only
   branches of this repository are ever built.
 - **Agents:** every stage that takes a node takes its label from a Jenkins parameter
-  (below). They default to `ralphd-dedicated`, one dedicated 8-CPU node reserved for
+  (below), else from the site's `RALPHD_CI_*` globals, and fall back to `ralphd-dedicated`, one dedicated 8-CPU node reserved for
   this project's builds, where the agent user can run Docker (root-equivalent
   on that host, which is fine only because every build is trusted code). With no
   parameter set, the gate runs green on that one agent: a node with one executor
@@ -180,7 +180,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 
 | parameter | default | what it labels |
 |---|---|---|
-| `AGENT_LABEL` | `ralphd-dedicated` (`RALPHD_CI_AGENT_LABEL`) | the unit and component shards, lint, Prepare and the controller, and Browser gate when `IMAGE_REGISTRY` is set; empty means the default |
+| `AGENT_LABEL` | empty (`RALPHD_CI_AGENT_LABEL`) | the unit and component shards, lint, Prepare and the controller, and Browser gate when `IMAGE_REGISTRY` is set; empty means the site's `RALPHD_CI_AGENT_LABEL`, else `ralphd-dedicated` |
 | `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards (they drive a docker host), the one node Prepare builds the images on, and Browser gate while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
 | `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its agent was lost (below); empty means the retry asks for the shard's own label again |
 | `EXTENDED_AGENT_LABEL` | empty | the extended shards (below); empty means `DOCKER_AGENT_LABEL`, so a site that sets nothing keeps the old placement |

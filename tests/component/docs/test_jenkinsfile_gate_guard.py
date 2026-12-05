@@ -153,7 +153,8 @@ def _node_label(body: str) -> str:
 
 def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
     """No `node()` or `agent { label }` names a literal label, and the label parameters exist
-    with today's dedicated label as the default."""
+    empty by default, so a label resolves from the parameter, then the site's global, then the dedicated
+    label as the last resort."""
     text = jenkinsfile.read_text()
     code = _code(text)
     problems = []
@@ -161,7 +162,7 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
         problems.append(f"node({m.group(1)}{m.group(2)}{m.group(1)}) names a literal agent label")
     for m in re.finditer(r"\blabel\s+(['\"])(?!\$\{)([^'\"]*)\1", code):
         problems.append(f"agent label {m.group(2)!r} is a literal")
-    for want in ("string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated'",
+    for want in ("string(name: 'AGENT_LABEL', defaultValue: ''",
                  "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''",
                  "string(name: 'SHARD_TARGET_SECONDS', defaultValue: ''",
                  "string(name: 'SHARD_COUNT', defaultValue: ''",
@@ -170,8 +171,12 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
             problems.append(f"the Jenkinsfile lacks {want!r}")
     if _node_label(_method(code, "shardBranch")) != "shardAttemptLabel(shard, ++attempt)":
         problems.append("a shard's node() does not take the label of its plan selection and attempt")
-    if "params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: ''" not in _method(code, "agentLabel"):
-        problems.append("agentLabel() does not fall back to the site's RALPHD_CI_AGENT_LABEL before the default")
+    if "string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated'" in code:
+        problems.append("AGENT_LABEL defaults to the dedicated label, so the site's RALPHD_CI_AGENT_LABEL never applies")
+    if ("(params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: '').trim() ?: DEFAULT_AGENT_LABEL"
+            not in _method(code, "agentLabel")):
+        problems.append("agentLabel() does not resolve the parameter, then the site's RALPHD_CI_AGENT_LABEL, "
+                        "then the dedicated label")
     if "shard.docker ? dockerAgentLabel() : agentLabel()" not in _method(code, "shardLabel"):
         problems.append("the docker shards do not take the docker label parameter")
     return problems
@@ -1007,7 +1012,9 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
     ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
-    ("dedicated-label-not-the-default", "string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated'", "string(name: 'AGENT_LABEL', defaultValue: ''"),
+    ("parameter-default-hides-the-site-label", "string(name: 'AGENT_LABEL', defaultValue: ''", "string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated'"),
+    ("site-label-before-the-parameter", "(params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: '')", "(env.RALPHD_CI_AGENT_LABEL ?: params.AGENT_LABEL ?: '')"),
+    ("no-last-resort-label", "(params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: '').trim() ?: DEFAULT_AGENT_LABEL", "(params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: '').trim()"),
 ])
 def test_a_literal_agent_label_in_a_node_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)

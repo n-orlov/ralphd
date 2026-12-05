@@ -106,7 +106,8 @@ def authNode(String label, Closure body) {
   }
 }
 
-// What AGENT_LABEL means when it is empty: today's dedicated agent.
+// What AGENT_LABEL means when neither it nor the site's RALPHD_CI_AGENT_LABEL is set: the dedicated agent.
+// The parameter itself defaults to empty, so the site's global applies.
 @Field def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'
 
 // Agent labels come from parameters, then the site's RALPHD_CI_* globals, defaulting to the
@@ -664,8 +665,8 @@ pipeline {
                  description: 'Serialise the extended shards that build an L2 stack (about 8 GB of sibling containers each) per node, with the gate e2e shards, on the ralphd-l2-<node> lock. Off: they run as many at a time as the node has executors, so size the workers to hold that')
     string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there and runs a worker through registration and a stub job. Empty: no arm64 checks')
-    string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated',
-           description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the default dedicated label')
+    string(name: 'AGENT_LABEL', defaultValue: '',
+           description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the site default (RALPHD_CI_AGENT_LABEL), else the dedicated label')
     string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full, and of the one node Prepare builds the images on (the browser lanes queue there too while IMAGE_REGISTRY is empty). Empty: the same as AGENT_LABEL')
     string(name: 'FALLBACK_AGENT_LABEL', defaultValue: '',
