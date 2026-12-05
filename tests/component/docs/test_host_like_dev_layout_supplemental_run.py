@@ -22,6 +22,10 @@ import pytest
 
 from tests import tier_dump, tier_layers
 
+# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
+# tests carry that session's own bound, not the global 120 s per-test timeout.
+pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
+
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 SCRIPT = REPO / "scripts" / "host_like_dev_layout.sh"
 CI_PIPELINE = REPO / "Jenkinsfile"

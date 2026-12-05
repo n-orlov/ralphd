@@ -52,6 +52,17 @@ AREA_TABLE_FILE = "area-table.json"
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 
+# The bound of the whole-tree `--collect-only` child session `collect_membership` runs, and the
+# per-test timeout every test module that reaches it must state (a module `pytestmark` of
+# `pytest.mark.timeout(COLLECT_TEST_TIMEOUT_S)`). The session is cached per process, so the first
+# test of an xdist worker to ask for it pays the whole collection inside its own per-test bound;
+# under pyproject's global 120 s (`timeout_method = "thread"`, which ends the worker) a contended
+# agent crossed that and the worker crashed (proof build 19: component-01 and component-04, four
+# lanes of four cpus on one eight-core agent, where an uncontended build measured 55-65 s).
+# tests/component/docs/test_tier_shim_guard.py checks every such module carries it.
+COLLECT_TIMEOUT_S = 600
+COLLECT_TEST_TIMEOUT_S = COLLECT_TIMEOUT_S + 60
+
 
 # --- layers, from the directory alone -------------------------------------
 
@@ -271,7 +282,7 @@ def _collect_membership(root: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
              "-p", "no:cacheprovider", "-p", "no:randomly"],
-            cwd=root, capture_output=True, text=True, env=env, timeout=600)
+            cwd=root, capture_output=True, text=True, env=env, timeout=COLLECT_TIMEOUT_S)
         if proc.returncode not in (0, 5) or not out.stat().st_size:
             raise AssertionError(
                 f"collect-only in {root} failed ({proc.returncode}):\n"

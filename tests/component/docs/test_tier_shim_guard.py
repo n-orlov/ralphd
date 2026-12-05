@@ -25,6 +25,10 @@ import pytest
 from tests import tier_layers
 from tests.tier_layers import map_id, reference_ids
 
+# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
+# tests carry that session's own bound, not the global 120 s per-test timeout.
+pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
+
 pytest_plugins = ["pytester"]
 
 REPO = Path(__file__).resolve().parents[3]
