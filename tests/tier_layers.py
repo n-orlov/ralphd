@@ -52,8 +52,9 @@ AREA_TABLE_FILE = "area-table.json"
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 
-# The bound of the whole-tree `--collect-only` child session `collect_membership` runs, and the
-# per-test timeout every test module that reaches it must state (a module `pytestmark` of
+# The bound of the whole-tree `--collect-only` child sessions this module runs (`collect_membership`,
+# and `_collect_dump` behind the layout and ambient-marker guards), and the
+# per-test timeout every test module that reaches one must state (a module `pytestmark` of
 # `pytest.mark.timeout(COLLECT_TEST_TIMEOUT_S)`). The session is cached per process, so the first
 # test of an xdist worker to ask for it pays the whole collection inside its own per-test bound;
 # under pyproject's global 120 s (`timeout_method = "thread"`, which ends the worker) a contended
@@ -555,7 +556,7 @@ def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[in
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
              "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist",
              f"--rootdir={root}", *sorted(modules)],
-            cwd=str(root), capture_output=True, text=True, env=env, timeout=600)
+            cwd=str(root), capture_output=True, text=True, env=env, timeout=COLLECT_TIMEOUT_S)
         dump = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
         return proc.returncode, dump, f"{proc.stdout[-3000:]}\n{proc.stderr[-2000:]}"
     finally:

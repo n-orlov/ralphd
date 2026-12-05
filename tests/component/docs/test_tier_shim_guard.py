@@ -461,12 +461,40 @@ def test_a_pre_move_node_in_no_list_that_was_never_collected_again_stays_free(py
 
 
 # --- a module that reaches the whole-tree collection states that collection's bound ------------
-# `collect_membership` runs one `--collect-only` session of the whole tree, cached per process, so
-# the first test of a worker to reach it pays the collection inside its own per-test timeout. The
-# global 120 s (`timeout_method = "thread"`, which ends the worker) is too short for that on a
-# contended agent; every module that reaches it carries a module `pytestmark` timeout of at least
-# the session's own bound (tier_layers.COLLECT_TEST_TIMEOUT_S).
-_COLLECTION_ENTRY_POINTS = {"collect_membership", "_collect_membership"}
+# tier_layers runs whole-tree `--collect-only` child sessions (`collect_membership`, cached per
+# process, and `_collect_dump` behind the layout and ambient-marker guards). The test that reaches
+# one pays the collection inside its own per-test timeout, and the global 120 s
+# (`timeout_method = "thread"`, which ends the worker) is too short for that on a contended agent;
+# every module that reaches one carries a module `pytestmark` timeout of at least the session's
+# own bound (tier_layers.COLLECT_TEST_TIMEOUT_S). The entry points are read from tier_layers
+# itself: every function that runs a `--collect-only` subprocess, and every function that calls
+# one of those, so a new wrapper is covered the day it is written.
+
+
+def collection_entry_points(source: str) -> set[str]:
+    """The functions of a module (its source) that run a `--collect-only` subprocess, directly or
+    through another function of the same module."""
+    import ast
+    tree = ast.parse(source)
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    def calls(fn):
+        return {c.func.id for c in ast.walk(fn)
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+
+    reaching = {name for name, fn in funcs.items()
+                if any(isinstance(c, ast.Constant) and c.value == "--collect-only" for c in ast.walk(fn))
+                and "subprocess" in ast.unparse(fn)}
+    grown = True
+    while grown:
+        more = {name for name, fn in funcs.items() if name not in reaching and calls(fn) & reaching}
+        reaching |= more
+        grown = bool(more)
+    return reaching
+
+
+_COLLECTION_ENTRY_POINTS = frozenset(
+    collection_entry_points((REPO / "tests" / "tier_layers.py").read_text(encoding="utf-8")))
 
 
 def _timeout_of(node, bound: int) -> int | None:
@@ -483,17 +511,18 @@ def _timeout_of(node, bound: int) -> int | None:
     return bound if name == "COLLECT_TEST_TIMEOUT_S" else None
 
 
-def collection_timeout_problems(sources, bound: int) -> list[str]:
+def collection_timeout_problems(sources, bound: int, entry_points=_COLLECTION_ENTRY_POINTS) -> list[str]:
     """One line per test module (path -> source) that reaches the whole-tree collection without
     a module `pytestmark` timeout of at least `bound` seconds."""
     import ast
     problems = []
     for rel, text in sorted(sources.items()):
         tree = ast.parse(text)
-        reaches = any((isinstance(n, ast.Attribute) and n.attr in _COLLECTION_ENTRY_POINTS)
-                      or (isinstance(n, ast.Name) and n.id in _COLLECTION_ENTRY_POINTS)
-                      or (isinstance(n, ast.alias) and n.name in _COLLECTION_ENTRY_POINTS)
-                      for n in ast.walk(tree))
+        reached = sorted({name for n in ast.walk(tree)
+                          for name in (getattr(n, "attr", None), getattr(n, "id", None),
+                                       n.name if isinstance(n, ast.alias) else None)
+                          if name in entry_points})
+        reaches = bool(reached)
         if not reaches:
             continue
         stated = []
@@ -503,9 +532,9 @@ def collection_timeout_problems(sources, bound: int) -> list[str]:
                 marks = stmt.value.elts if isinstance(stmt.value, (ast.List, ast.Tuple)) else [stmt.value]
                 stated += [s for s in (_timeout_of(m, bound) for m in marks) if s is not None]
         if not stated:
-            problems.append(f"{rel}: reaches collect_membership with no module pytestmark timeout")
+            problems.append(f"{rel}: reaches {', '.join(reached)} with no module pytestmark timeout")
         elif max(stated) < bound:
-            problems.append(f"{rel}: reaches collect_membership under a {max(stated)} s timeout, "
+            problems.append(f"{rel}: reaches {', '.join(reached)} under a {max(stated)} s timeout, "
                             f"below the collection's {bound} s")
     return problems
 
@@ -518,8 +547,11 @@ def _test_module_sources() -> dict[str, str]:
 def test_every_module_reaching_the_whole_tree_collection_states_its_bound():
     assert tier_layers.COLLECT_TEST_TIMEOUT_S > tier_layers.COLLECT_TIMEOUT_S
     sources = _test_module_sources()
-    reaching = [rel for rel in sources if "collect_membership" in sources[rel]]
-    assert len(reaching) >= 6, reaching
+    assert {"collect_membership", "_collect_dump", "collected_layer_contradictions",
+            "ambient_marker_problems"} <= _COLLECTION_ENTRY_POINTS, sorted(_COLLECTION_ENTRY_POINTS)
+    reaching = [rel for rel in sources
+                if any(name in sources[rel] for name in _COLLECTION_ENTRY_POINTS)]
+    assert len(reaching) >= 7, reaching
     assert collection_timeout_problems(sources, tier_layers.COLLECT_TEST_TIMEOUT_S) == []
 
 
@@ -546,3 +578,20 @@ def test_the_collection_timeout_guard_judges_a_module(name, mark, flagged):
 
 def test_a_module_that_never_reaches_the_collection_needs_no_timeout():
     assert collection_timeout_problems({"tests/unit/test_m.py": "def test_x():\n    pass\n"}, 660) == []
+
+
+def test_the_entry_points_follow_a_wrapper_of_a_collect_only_subprocess():
+    source = (
+        "import subprocess\n"
+        "def _run(root):\n    return subprocess.run(['pytest', '--collect-only', root])\n"
+        "def guard(root):\n    return _run(root)\n"
+        "def outer(root):\n    return guard(root)\n"
+        "def unrelated(root):\n    return subprocess.run(['git', 'status'])\n")
+    assert collection_entry_points(source) == {"_run", "guard", "outer"}
+
+
+def test_a_module_reaching_the_ambient_marker_guard_needs_the_bound():
+    source = ("import pytest\nfrom tests import tier_layers\n\n"
+              "def test_x():\n    assert tier_layers.ambient_marker_problems('.') == []\n")
+    problems = collection_timeout_problems({"tests/component/docs/test_m.py": source}, 660)
+    assert problems and "ambient_marker_problems" in problems[0], problems
