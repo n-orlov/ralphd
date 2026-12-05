@@ -120,6 +120,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by
     test_image,
     work_root,
 )
+from tests.event_wait import scaled
 
 
 def _read_control_token(ctl_obj: Ctl, run_id: str) -> str:
@@ -806,18 +807,18 @@ def test_mutating_ralphctl_commands_still_work_and_the_raw_control_gate_holds(
     # refused on a mutating route.
     req = urllib.request.Request(api_url + "/pause", method="POST", data=b"")
     with pytest.raises(urllib.error.HTTPError) as exc:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=scaled(10))
     assert exc.value.code == 401, exc.value.read()
 
     # The observation half is untouched by the same tokenless client.
     req = urllib.request.Request(api_url + "/status")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         assert resp.status == 200
 
     # The correct header passes the same route.
     req = urllib.request.Request(api_url + "/pause", method="POST", data=b"")
     req.add_header("X-Ralphd-Control-Token", control_token)
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         assert resp.status == 200
 
     # -- 2. the operator's own front door: ralphctl still does everything --
@@ -955,7 +956,7 @@ def test_dropped_agent_child_cannot_reach_the_control_credential_after_resume(ct
     # above.
     req = urllib.request.Request(meta2["apiUrl"] + "/pause", method="POST", data=b"")
     req.add_header("X-Ralphd-Control-Token", control_token)
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         assert resp.status == 200
 
     res = ctl.run("abort", run_id, timeout=30)

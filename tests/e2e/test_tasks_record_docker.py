@@ -109,6 +109,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by
     work_root,
 )
 from tests.conftest import wait_hold_entered
+from tests.event_wait import scaled
 
 # `privsep.DEFAULT_TASK_RECORD_DIR`, spelled out rather than imported: this
 # is the path a real `ralphctl start` bind-mounts inside a real container,
@@ -858,7 +859,7 @@ def test_resume_reprotects_the_record_before_plan_review_child_runs(ctl, work_ro
         assert doc["resuid"] == [1000, 1000, 1000], (
             "the attack child was not fully dropped -- a half-dropped child "
             f"proves nothing: {doc}")
-        with urllib.request.urlopen(meta2["apiUrl"] + "/tasks", timeout=10) as response:
+        with urllib.request.urlopen(meta2["apiUrl"] + "/tasks", timeout=scaled(10)) as response:
             api = json.load(response)
         assert doc["replaceSucceeded"] is False, doc
         assert doc["engineTitle"] != "SUBSTITUTED-BY-RESUMED-AGENT", doc

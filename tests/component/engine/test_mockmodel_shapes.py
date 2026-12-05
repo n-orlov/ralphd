@@ -27,6 +27,7 @@ from ralphd.testing.mockmodel import shapes
 from ralphd.testing.mockmodel.answers import Answerer
 from ralphd.testing.mockmodel.server import MockModel
 from tests import mockmodel_clients as mc
+from tests.event_wait import scaled
 
 CANDIDATES = [{"id": "001", "title": "first", "successCriteria": "c1"},
               {"id": "002", "title": "second", "successCriteria": "c2"}]
@@ -39,7 +40,7 @@ def _router_prompt() -> str:
 def _post(url: str, path: str, body: dict) -> tuple[int, dict, bytes]:
     req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(20)) as resp:
         return resp.status, dict(resp.headers), resp.read()
 
 

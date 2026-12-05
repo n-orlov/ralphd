@@ -17,6 +17,7 @@ from tests import event_wait
 from tests.event_wait import (
     BASE_BOUND_S,
     SCALE_ENV,
+    scaled,
     wait_bound,
     wait_for_event,
 )
@@ -94,6 +95,12 @@ def test_the_default_bound_is_at_most_sixty_seconds_on_a_fast_agent():
 def test_the_bound_scales_from_the_one_environment_value():
     assert wait_bound({SCALE_ENV: "2.5"}) == pytest.approx(150.0)
     assert wait_bound({SCALE_ENV: "0.5"}) == pytest.approx(30.0)
+
+
+def test_a_client_timeout_scales_and_is_unchanged_on_a_fast_agent():
+    assert scaled(5, {SCALE_ENV: "3"}) == pytest.approx(15.0)
+    assert scaled(5, {}) == 5.0
+    assert scaled(5, {SCALE_ENV: "fast"}) == 5.0
 
 
 @pytest.mark.parametrize("raw", ["", "fast", "0", "-3", "nan-ish"])

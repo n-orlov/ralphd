@@ -20,6 +20,7 @@ import pytest
 from tests.conftest import LiveRun
 
 from ralphd.engine import skills
+from tests.event_wait import scaled
 
 
 @pytest.fixture
@@ -61,7 +62,7 @@ def _put(port: int, path: str, body: bytes) -> tuple[int, bytes]:
         f"http://127.0.0.1:{port}{path}", method="PUT", data=body,
         headers={"Content-Type": "application/x-tar"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -69,7 +70,7 @@ def _put(port: int, path: str, body: bytes) -> tuple[int, bytes]:
 
 def _get(port: int, path: str) -> tuple[int, bytes]:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=scaled(10)) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -78,7 +79,7 @@ def _get(port: int, path: str) -> tuple[int, bytes]:
 def _delete(port: int, path: str) -> int:
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="DELETE")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status
     except urllib.error.HTTPError as exc:
         return exc.code

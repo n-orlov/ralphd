@@ -18,6 +18,7 @@ import urllib.request
 
 import pytest
 from tests.conftest import LiveRun
+from tests.event_wait import scaled
 
 SECRET_VALUE = "sekret-llm-key-do-not-leak-abc123"
 
@@ -76,7 +77,7 @@ def _put(port: int, path: str, body: bytes) -> tuple[int, bytes]:
         f"http://127.0.0.1:{port}{path}", method="PUT", data=body,
         headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()

@@ -106,6 +106,7 @@ import pytest
 from tests import docker_image_share
 from tests.conftest import RALPHCTL
 from tests.docker_run_report import assert_run_verified
+from tests.event_wait import scaled
 
 REPO = Path(__file__).parent.parent.parent
 WRAPPER = REPO / "tests" / "docker-hostpath-wrapper" / "docker"
@@ -444,7 +445,7 @@ def _wait_status(api_url: str, predicate, timeout: float = 90,
             req = urllib.request.Request(api_url + "/status")
             for name, value in (headers or {}).items():
                 req.add_header(name, value)
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=scaled(5)) as resp:
                 last = json.loads(resp.read())
             if predicate(last):
                 return last

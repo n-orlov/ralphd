@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import LiveRun
+from tests.event_wait import scaled
 
 SECRET_CRED_VALUE = "sekret-config-api-do-not-leak-abc123"
 SECRET_LLM_VALUE = "sekret-llm-env-do-not-leak-xyz789"
@@ -73,7 +74,7 @@ def test_get_config_shows_effective_config_no_secrets(config_engine, tmp_path):
     req = urllib.request.Request(
         f"http://127.0.0.1:{e.port}/config/skills/api-skill",
         method="PUT", data=_skill_tar("api-skill"))
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         assert resp.status == 204
 
     llm_status, _ = e.api("PUT", "/config/llm",
@@ -84,7 +85,7 @@ def test_get_config_shows_effective_config_no_secrets(config_engine, tmp_path):
         f"http://127.0.0.1:{e.port}/config/prompts/worker",
         method="PUT", data=b"# Role: Worker\n\noverride\n",
         headers={"Content-Type": "text/markdown"})
-    with urllib.request.urlopen(prompt_req, timeout=10) as resp:
+    with urllib.request.urlopen(prompt_req, timeout=scaled(10)) as resp:
         assert resp.status == 204
 
     status_code, doc = e.api("GET", "/config")

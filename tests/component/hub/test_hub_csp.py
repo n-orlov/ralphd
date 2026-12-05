@@ -22,6 +22,7 @@ from pathlib import Path
 
 from ralphd.cli import ui_server
 from ralphd.cli.ui_server import HUB_CSP
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.hub.test_cli_ui import UiServer, ui  # noqa: E402
@@ -36,7 +37,7 @@ def _headers(server, path):
     `test_cli_ui._get_raw`, this keeps the full header set so a test can
     assert on `Content-Security-Policy` specifically."""
     try:
-        with urllib.request.urlopen(f"{server.base}{path}", timeout=5) as resp:
+        with urllib.request.urlopen(f"{server.base}{path}", timeout=scaled(5)) as resp:
             return resp.status, resp.headers, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read()

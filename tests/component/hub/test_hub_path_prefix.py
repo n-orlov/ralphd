@@ -33,9 +33,11 @@ from pathlib import Path
 
 import pytest
 
+from tests.event_wait import scaled
+
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from tests.e2e.test_browser_hub import Pw  # noqa: E402  (its own pytestmark stays there)
 from tests.component.hub.test_cli_ui import UiServer, _write_dead_run  # noqa: E402
+from tests.e2e.test_browser_hub import Pw  # noqa: E402  (its own pytestmark stays there)
 
 APP_JS = (Path(__file__).resolve().parents[3]
           / "src" / "ralphd" / "cli" / "web" / "app.js").read_text()
@@ -76,7 +78,7 @@ class _StripPrefixProxy:
                 req.add_header("X-Forwarded-Host", self.headers.get("Host", ""))
                 req.add_header("X-Forwarded-Proto", "https")
                 try:
-                    with urllib.request.urlopen(req, timeout=10) as resp:
+                    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
                         status, headers, body = (
                             resp.status, resp.headers, resp.read())
                 except urllib.error.HTTPError as e:
@@ -117,7 +119,7 @@ class _StripPrefixProxy:
 
     def get(self, path: str) -> tuple[int, str, bytes]:
         try:
-            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+            with urllib.request.urlopen(self.base + path, timeout=scaled(10)) as r:
                 return r.status, r.headers.get("Content-Type", ""), r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", ""), e.read()

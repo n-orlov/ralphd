@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import RALPHCTL, call_ralphctl_in_process, wait_hold_entered
+from tests.event_wait import scaled
 
 
 class UiServer:
@@ -104,7 +105,7 @@ class UiServer:
                     continue
                 raise RuntimeError(f"ralphctl ui exited early: {out}")
             try:
-                with urllib.request.urlopen(f"{self.base}/api/runs", timeout=2):
+                with urllib.request.urlopen(f"{self.base}/api/runs", timeout=scaled(2)):
                     return
             except (urllib.error.URLError, ConnectionError, TimeoutError):
                 time.sleep(0.2)
@@ -112,7 +113,7 @@ class UiServer:
 
     def get(self, path: str) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(f"{self.base}{path}", timeout=5) as resp:
+            with urllib.request.urlopen(f"{self.base}{path}", timeout=scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -122,7 +123,7 @@ class UiServer:
         req = urllib.request.Request(f"{self.base}{path}", method="POST", data=data)
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -131,7 +132,7 @@ class UiServer:
         """Task 030 (#19): the hub's DELETE endpoint."""
         req = urllib.request.Request(f"{self.base}{path}", method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=scaled(30)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -797,7 +798,7 @@ def test_retry_proxy_unknown_run_404(tmp_path, ui):
 def _get_raw(server, path):
     """Fetch a (possibly non-JSON) path, returning (status, content-type, body bytes)."""
     try:
-        with urllib.request.urlopen(f"{server.base}{path}", timeout=5) as resp:
+        with urllib.request.urlopen(f"{server.base}{path}", timeout=scaled(5)) as resp:
             return resp.status, resp.headers.get("Content-Type", ""), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers.get("Content-Type", ""), e.read()

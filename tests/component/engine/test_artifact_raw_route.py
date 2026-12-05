@@ -28,6 +28,7 @@ from ralphd.engine.state import (
     ARTIFACT_INLINE_MAX_BYTES,
     artifact_raw,
 )
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.hub.test_cli_ui import UiServer, _get_raw, ui  # noqa: E402
@@ -211,7 +212,7 @@ def test_hub_raw_route_always_sends_nosniff_header(tmp_path, ui):
                  "/api/runs/raw-run/artifacts-raw/dump.tar.gz",
                  "/api/runs/nope/artifacts-raw/ok.png"):
         try:
-            with urllib.request.urlopen(f"{server.base}{path}", timeout=5) as resp:
+            with urllib.request.urlopen(f"{server.base}{path}", timeout=scaled(5)) as resp:
                 headers = resp.headers
         except urllib.error.HTTPError as e:
             headers = e.headers

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import LiveRun
+from tests.event_wait import scaled
 
 
 def _put_text(port: int, path: str, text: str) -> int:
@@ -21,7 +22,7 @@ def _put_text(port: int, path: str, text: str) -> int:
         f"http://127.0.0.1:{port}{path}", method="PUT", data=text.encode(),
         headers={"Content-Type": "text/markdown"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status
     except urllib.error.HTTPError as exc:
         return exc.code

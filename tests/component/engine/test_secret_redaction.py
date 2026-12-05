@@ -33,6 +33,7 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import LiveRun
+from tests.event_wait import scaled
 
 SECRET_CRED = "sekret-cred-value-do-not-leak-redact-001"
 SECRET_LLM = "sekret-llm-value-do-not-leak-redact-002"
@@ -60,7 +61,7 @@ def _put(port: int, path: str, body: bytes) -> tuple[int, bytes]:
         f"http://127.0.0.1:{port}{path}", method="PUT", data=body,
         headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -169,7 +170,7 @@ def test_secrets_redacted_from_output_events_and_logs(redact_engine, tmp_path):
 
     # -- GET /logs?follow=true: replays the same content, same guarantees --
     req = urllib.request.Request(f"http://127.0.0.1:{e.port}/logs?follow=true")
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(30)) as resp:
         logs_follow = resp.read().decode()
     assert SECRET_CRED not in logs_follow
     assert SECRET_LLM not in logs_follow

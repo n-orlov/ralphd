@@ -34,6 +34,7 @@ import pytest
 from ralphd.engine import router
 from ralphd.testing.mockagent import observe
 from ralphd.testing.mockmodel.server import MockModel
+from tests.event_wait import scaled
 
 REPO = Path(__file__).resolve().parents[3]
 NO_ROUTE = [sys.executable, str(REPO / "tests" / "no_route.py")]
@@ -140,7 +141,7 @@ def _run_mockagent(tmp: Path, name: str, scenario: str, frontend: str, argv: lis
 
 def _post(url: str, path: str, body: dict) -> dict:
     req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST")
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(20)) as resp:
         return json.loads(resp.read())
 
 

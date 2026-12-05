@@ -33,6 +33,7 @@ from ralphd.engine.state import (
     ARTIFACT_PREVIEW_MAX_BYTES,
     artifact_listing,
 )
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.hub.test_cli_ui import UiServer, ui  # noqa: E402
@@ -72,7 +73,7 @@ def _many(tmp_path: Path, n: int = 1500) -> Path:
 
 def _fetch(server, path):
     try:
-        with urllib.request.urlopen(f"{server.base}{path}", timeout=10) as r:
+        with urllib.request.urlopen(f"{server.base}{path}", timeout=scaled(10)) as r:
             return r.status, r.headers, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read()

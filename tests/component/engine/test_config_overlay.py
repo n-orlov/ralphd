@@ -25,6 +25,7 @@ from tests.conftest import STUB_PI, LiveRun, _with_zero_backoff
 
 from tests.conftest import RALPHD_ENGINE, with_ralphd_importable
 from tests.flowlib import wait_engine_exit
+from tests.event_wait import scaled
 
 
 def _chmod_tree_ro(root: Path) -> None:
@@ -112,7 +113,7 @@ def put_raw(port: int, path: str, body: bytes) -> int:
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}", method="PUT", data=body,
         headers={"Content-Type": "text/markdown"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         return resp.status
 
 
@@ -202,7 +203,7 @@ def test_prompt_override_rejects_empty_body(overlay_engine, tmp_path):
     req = urllib.request.Request(
         f"http://127.0.0.1:{e.port}/config/prompts/worker", method="PUT", data=b"")
     try:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=scaled(10))
         raised = False
     except urllib.error.HTTPError as exc:
         raised = True

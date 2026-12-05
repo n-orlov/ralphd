@@ -21,6 +21,7 @@ from pathlib import Path
 
 import ralphd
 from ralphd.cli import ui_server
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.hub.test_cli_ui import UiServer, ui  # noqa: E402
@@ -79,6 +80,6 @@ def test_app_js_fetches_the_hub_version_and_renders_it_in_that_slot():
 def test_the_live_page_html_still_serves_the_header_slot_over_http(tmp_path, ui):
     registry = tmp_path / "registry"
     server = ui(registry)
-    with urllib.request.urlopen(f"{server.base}/", timeout=5) as resp:
+    with urllib.request.urlopen(f"{server.base}/", timeout=scaled(5)) as resp:
         page = resp.read().decode()
     assert '<span id="hub-version" class="muted"></span>' in page

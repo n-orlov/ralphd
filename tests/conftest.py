@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from tests import event_wait as _event_wait  # noqa: F401  (reads RALPHD_TEST_WAIT_SCALE at import, before the hermetic fixture drops it)
+from tests import event_wait as _event_wait  # (reads RALPHD_TEST_WAIT_SCALE at import, before the hermetic fixture drops it)
 from tests import mockmodel_clients as _mockmodel_clients  # noqa: F401  (reads RALPHD_REQUIRE_CODEX at import, before the hermetic fixture drops it)
 from tests import tier_layers as _tier_layers
 
@@ -601,7 +601,7 @@ class InProcessHub:
 
     def get(self, path: str) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(f"{self.base}{path}", timeout=5) as resp:
+            with urllib.request.urlopen(f"{self.base}{path}", timeout=_event_wait.scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -612,7 +612,7 @@ class InProcessHub:
                                      data=data)
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -620,7 +620,7 @@ class InProcessHub:
     def delete(self, path: str) -> tuple[int, dict]:
         req = urllib.request.Request(f"{self.base}{path}", method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.scaled(30)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -1163,7 +1163,7 @@ class LiveRun:
             req.add_header("Content-Type", "application/json")
             req.data = json.dumps(body).encode()
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.scaled(10)) as resp:
                 data = resp.read()
                 return resp.status, (json.loads(data) if data else None)
         except urllib.error.HTTPError as e:
@@ -1174,7 +1174,7 @@ class LiveRun:
     def api_raw(self, path: str) -> str:
         """GET a non-JSON (e.g. NDJSON) route and return the decoded body."""
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=_event_wait.scaled(10)) as resp:
             return resp.read().decode()
 
     def wait_state(self, states: tuple[str, ...], timeout=60) -> dict:

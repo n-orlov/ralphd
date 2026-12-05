@@ -63,6 +63,16 @@ def wait_bound(env: Mapping[str, str] | None = None) -> float:
     return BASE_BOUND_S * wait_scale(env)
 
 
+def scaled(seconds: float, env: Mapping[str, str] | None = None) -> float:
+    """A test's own client timeout (an HTTP request's, a socket's) at the agent class's scale.
+
+    A literal timeout the test hands a client is a wait like any other: on a slow agent the
+    subject answers slower, so it scales with `RALPHD_TEST_WAIT_SCALE` (1 on a fast agent:
+    the literal is unchanged there).
+    """
+    return seconds * wait_scale(env)
+
+
 def wait_for_event(
     check: Callable[[], T | None],
     *,

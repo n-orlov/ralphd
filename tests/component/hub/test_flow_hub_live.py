@@ -39,6 +39,7 @@ from ralphd.engine.state import format_task_fraction, task_counts
 
 from tests.conftest import wait_hold_entered
 from tests.flowlib import assert_steps_include, flow_steps
+from tests.event_wait import scaled
 
 pytestmark = pytest.mark.usefixtures("require_stub_pi")
 
@@ -89,7 +90,7 @@ class _InProcessHub:
             f"http://127.0.0.1:{self.port}{path}", method="POST", data=data)
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
