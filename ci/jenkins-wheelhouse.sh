@@ -1,5 +1,5 @@
 #!/bin/sh
-# ci/jenkins-wheelhouse.sh lock|arch|build|stage|stash-name|stash-includes|locate -- the CI wheelhouse on an agent (ci/wheelhouse.py,
+# ci/jenkins-wheelhouse.sh lock|arch|build|publish|stage|stash-name|stash-includes|locate -- the CI wheelhouse on an agent (ci/wheelhouse.py,
 # docs/ci.md "The wheelhouse").
 #
 #   lock    Prepare: print the dependency-lock hash of this checkout (WHEELHOUSE_LOCK).
@@ -9,6 +9,9 @@
 #           The container runs as the lane uid (ci/jenkins-step.sh) and writes only into a
 #           scratch directory of the workspace; the agent's own account then publishes the result
 #           under $WHEELHOUSE_DIR, so that directory's own modes never change.
+#   publish DIR  Copy a finished wheelhouse DIR into $WHEELHOUSE_DIR by an atomic rename, safely
+#           against a concurrent build publishing the same name (build uses it; see publish()).
+#           Prints its path.
 #   arch    Print this machine's architecture as the wheelhouse names it (amd64 or arm64).
 #   stage   Prepare: copy this machine's built wheelhouse into .wheelhouse-stash/ of the workspace,
 #           for the Jenkinsfile to stash, so a stage on an agent without the cached path can
@@ -55,7 +58,41 @@ locate() {
   return 1
 }
 
-cmd=${1:?"usage: ci/jenkins-wheelhouse.sh lock|arch|build|stage|stash-name|stash-includes|locate"}
+# publish DIR: copy the finished wheelhouse DIR (named <lock>-<arch>) to $base/<name>. Builds may
+# run at the same time, on one agent or sharing $WHEELHOUSE_DIR, and may publish the same name at
+# once: each copies into a temp directory of its own (node name and pid in it) and renames that onto
+# the name. rename(2) of a directory onto a missing name is atomic, so the name only ever holds a
+# whole copy; when a neighbour won the race, rename(2) refuses or mv moves the copy inside the
+# neighbour's, which is taken straight back out. A complete wheelhouse is never removed or
+# replaced (a neighbour may be installing from it). Only the agent contract's tools (no lock
+# utility, no sleep), so nothing ever waits on a neighbour.
+publish() {
+  src=$1
+  name=$(basename "$src")
+  mkdir -p "$base"
+  tmp="$base/.$name.new.$(uname -n).$$"
+  rm -rf "$tmp" "$tmp.stale"
+  cp -RPp "$src" "$tmp"
+  # umask 0 in the build container left group and other write bits: a wheelhouse is read-only
+  chmod -R go-w "$tmp"
+  if [ ! -f "$base/$name/.complete" ]; then
+    if [ -e "$base/$name" ] && [ ! -f "$base/$name/.complete" ]; then
+      # an incomplete leftover (no .complete): nobody installs from it; a neighbour may move it first
+      mv "$base/$name" "$tmp.stale" 2>/dev/null || true
+    fi
+    # a neighbour's rename can land between the test and ours: then rename(2) refuses (the name
+    # is a non-empty directory) or mv nests the copy inside; either way the neighbour's copy stands
+    mv "$tmp" "$base/$name" 2>/dev/null || true
+    rm -rf "$base/$name/$(basename "$tmp")"
+  fi
+  rm -rf "$tmp" "$tmp.stale"
+  if [ ! -f "$base/$name/.complete" ]; then
+    echo "ci/jenkins-wheelhouse.sh: could not publish $base/$name" >&2
+    return 1
+  fi
+}
+
+cmd=${1:?"usage: ci/jenkins-wheelhouse.sh lock|arch|build|publish|stage|stash-name|stash-includes|locate"}
 case "$cmd" in
   lock)
     image=${PY_IMAGE:?"PY_IMAGE is the python image the lock hash is computed in"}
@@ -74,17 +111,15 @@ case "$cmd" in
       chmod a+rwx "$work"
       ci/jenkins-step.sh wheelhouse-build "$image" -v "$work:/out" -- \
         python ci/wheelhouse.py build --root . --out /out >/dev/null
-      mkdir -p "$base"
-      rm -rf "$base/.$name.new"
-      cp -RPp "$work/$name" "$base/.$name.new"
-      # umask 0 in the build container left group and other write bits: a wheelhouse is read-only
-      chmod -R go-w "$base/.$name.new"
-      rm -rf "$base/$name"
-      mv "$base/.$name.new" "$base/$name"
+      publish "$work/$name"
     else
       echo "wheelhouse $name: already built" >&2
     fi
     echo "$base/$name"
+    ;;
+  publish)
+    publish "${2:?"usage: ci/jenkins-wheelhouse.sh publish DIR"}"
+    echo "$base/$(basename "$2")"
     ;;
   arch)
     echo "$arch"

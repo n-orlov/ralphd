@@ -779,3 +779,61 @@ def test_the_image_step_keeps_the_agents_own_cli_when_it_runs_in_the_python_imag
     images = [c for c in calls if "ralphd.testing.l2 images" in c]
     assert len(images) == 1 and f"{agent.bin / 'docker'}:/usr/local/bin/docker:ro" in images[0], calls
     assert "/cli/docker:" not in images[0]
+
+
+# --- concurrent builds publish one wheelhouse name at once (docs/ci.md "Concurrent builds") ---------
+
+def _finished(root: Path, tag: str, files: int = 40) -> Path:
+    """A finished wheelhouse as one build's scratch directory holds it: named <lock>-<arch>."""
+    directory = root / tag / f"{LOCK}-amd64"
+    directory.mkdir(parents=True)
+    for i in range(files):
+        (directory / f"pkg_{i}-1.0-py3-none-any.whl").write_text(f"{i}\n" * 2000)
+    (directory / ".complete").touch()
+    return directory
+
+
+def test_builds_publishing_the_same_wheelhouse_at_once_leave_one_complete_copy_and_no_debris(tmp_path):
+    agent = Agent(tmp_path, "a", "x86_64")
+    sources = [_finished(tmp_path, f"build-{i}") for i in range(6)]
+    env = dict(os.environ, PATH=f"{agent.bin}:{os.environ['PATH']}", WHEELHOUSE_LOCK=LOCK,
+               WHEELHOUSE_DIR=str(agent.cache), WORKSPACE=str(agent.workspace))
+    procs = [subprocess.Popen([str(DELIVERY), "publish", str(s)], env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) for s in sources]
+    results = [p.communicate(timeout=120) + (p.returncode,) for p in procs]
+    assert all(rc == 0 for _, _, rc in results), results
+    final = agent.cache / f"{LOCK}-amd64"
+    assert {out.strip() for out, _, _ in results} == {str(final)}
+    assert sorted(p.name for p in agent.cache.iterdir()) == [final.name], "temp copy left behind"
+    assert sorted(p.name for p in final.iterdir()) == sorted(p.name for p in sources[0].iterdir())
+    assert all((final / p.name).read_text() == p.read_text() for p in sources[0].iterdir())
+
+
+def test_publishing_never_removes_or_replaces_a_complete_wheelhouse(tmp_path):
+    """A neighbour build may be installing from it: the late publisher discards its own copy."""
+    agent = Agent(tmp_path, "a", "x86_64", cached=("amd64",))
+    final = agent.cache / f"{LOCK}-amd64"
+    marker = final / "wheel.whl"
+    inode = marker.stat().st_ino
+    assert agent.out("publish", str(_finished(tmp_path, "late"))) == str(final)
+    assert marker.stat().st_ino == inode and marker.read_text() == final.name
+    assert not (final / "pkg_0-1.0-py3-none-any.whl").exists()
+    assert sorted(p.name for p in agent.cache.iterdir()) == [final.name]
+
+
+def test_an_incomplete_leftover_is_replaced_by_the_published_copy(tmp_path):
+    agent = Agent(tmp_path, "a", "x86_64")
+    leftover = agent.cache / f"{LOCK}-amd64"
+    leftover.mkdir(parents=True)
+    (leftover / "half.whl").write_text("x")
+    agent.out("publish", str(_finished(tmp_path, "b")))
+    assert (leftover / ".complete").exists() and not (leftover / "half.whl").exists()
+    assert sorted(p.name for p in agent.cache.iterdir()) == [leftover.name]
+
+
+def test_build_publishes_through_the_atomic_rename_and_never_removes_the_final_directory():
+    text = DELIVERY.read_text()
+    build = text[text.index("\n  build)"):text.index("\n  publish)")]
+    assert 'publish "$work/$name"' in build
+    assert 'rm -rf "$base/$name"' not in text, "a complete wheelhouse must never be removed"
+    assert '.$name.new"' not in text, "a temp path shared by every build races"

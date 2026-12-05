@@ -293,6 +293,7 @@
     "tests/component/docs/test_no_rerun_policy.py": 21.99,
     "tests/component/docs/test_product_unchanged.py": 0.46,
     "tests/component/docs/test_py_image_index.py": 1.0,
+    "tests/component/docs/test_reap_scope.py": 0.3,
     "tests/component/docs/test_report_step_containers.py": 2.2,
     "tests/component/docs/test_risky_paths.py": 5.99,
     "tests/component/docs/test_rm_force_finishing_docs.py": 2.89,
@@ -1345,11 +1346,12 @@
     },
     {
      "id": "component-18",
-     "recorded_seconds": 231.5,
+     "recorded_seconds": 231.8,
      "modules": [
       "tests/component/cli/test_cli_docker_integration.py",
       "tests/component/cli/test_cli_doctor_fix.py",
       "tests/component/distributed/test_l2_scenario.py",
+      "tests/component/docs/test_reap_scope.py",
       "tests/component/engine/test_aborted_stream_fault_class.py",
       "tests/component/engine/test_compat_037_run_dirs.py",
       "tests/component/engine/test_creds_guidance.py",
