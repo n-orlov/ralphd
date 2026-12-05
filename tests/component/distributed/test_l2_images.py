@@ -12,6 +12,7 @@ import pytest
 from ralphd.testing.l2 import images as images_mod
 from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
+from ralphd.testing.l2.docker import Result
 from tests.l2_fakes import FakeDaemon
 
 BOTH = frozenset({"linux/amd64", "linux/arm64"})
@@ -583,7 +584,6 @@ def test_a_registry_build_refuses_a_job_base_from_an_unpinned_tag(tmp_path):
 def test_a_tag_the_registry_says_is_not_found_costs_one_round_trip():
     """Check and Prepare ask for every heavy role: a definite "not found" must not be asked again
     through the slower `docker manifest inspect` fallback."""
-    from ralphd.testing.l2.docker import Result
     calls = []
 
     class Stub:
@@ -592,3 +592,28 @@ def test_a_tag_the_registry_says_is_not_found_costs_one_round_trip():
             return Result(1, "", "ERROR: registry.invalid:5000/l2/git:x: not found\n")
     assert images_mod.platform_digests(Stub(), "registry.invalid:5000/l2/git:x") is None
     assert calls == ["buildx"]
+
+
+def test_a_no_build_stage_pulls_through_the_daemon_when_its_own_container_cannot_resolve_the_registry(
+        tmp_path, monkeypatch):
+    """A lane container has no host network: a client-side `imagetools inspect` of a tailnet
+    registry fails to resolve, while the daemon (on the host's resolver) pulls fine. The stage
+    must take the pull, not report the published image missing."""
+    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
+    daemon = FakeDaemon(bases=BASES)
+    daemon.fail.append(lambda host, args: Result(1, "", "dial tcp: lookup registry.invalid: no such host")
+                       if args[:2] in (["buildx", "imagetools"], ["manifest", "inspect"]) else None)
+    s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
+    for role in heavy(s):
+        daemon.registry[s.ref(role)] = {"linux/amd64", "linux/arm64"}
+    assert {r["path"] for r in s.ensure() if r["role"] in heavy(s)} == {"pulled"}
+
+
+def test_a_no_build_stage_still_refuses_a_tag_without_its_platform(tmp_path, monkeypatch):
+    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
+    daemon = FakeDaemon(bases=BASES)
+    s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
+    for role in heavy(s):
+        daemon.registry[s.ref(role)] = {"linux/arm64"}
+    with pytest.raises(RuntimeError, match="is not on endpoint"):
+        s.ensure()

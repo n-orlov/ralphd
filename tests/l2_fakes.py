@@ -75,7 +75,13 @@ class FakeDaemon:
                 return Result(1, "", "No such image")
             return Result(0) if ref in st["images"] else Result(1, "", "No such image")
         if a[0] == "pull":
-            st["images"].add(a[-1])
+            ref = a[-1]
+            if "/l2/" in ref:                    # a registry image: the tag must serve the platform
+                plats = self.registry.get(ref)
+                want = a[a.index("--platform") + 1] if "--platform" in a else None
+                if plats is None or (want and want not in plats):
+                    return Result(1, "", f"{ref}: not found")
+            st["images"].add(ref)
             return Result(0)
         if a[0] == "build":
             st["images"].add(a[a.index("-t") + 1])

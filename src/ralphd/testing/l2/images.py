@@ -493,11 +493,12 @@ class ImageSet:
         want = endpoint_platform(d)
         reg = self.placement.registry
         if no_build:
-            # a stage that must not build may still pull what the Prepare stage pushed
-            have = manifest_platforms(d, ref) if reg else None
-            if have is not None and want in have:
-                d.run("pull", "-q", ref)
-                return done("pulled", platforms=sorted(have))
+            # a stage that must not build may still pull what the Prepare stage pushed. The daemon
+            # pulls (its host's resolver names the registry); a client-side manifest inspect from a
+            # lane container, which has no host network, may not even resolve it. A multi-platform
+            # tag without this daemon's platform fails the pull too.
+            if reg and d.run("pull", "-q", "--platform", want, ref, check=False).returncode == 0:
+                return done("pulled", platforms=[want])
             raise RuntimeError(f"image {self.tag(role)} is not on endpoint {d.key} and "
                                f"{NO_BUILD_ENV} is set: the images job (build-dev-images) builds "
                                f"every base image, a build, shard or lane never does")
