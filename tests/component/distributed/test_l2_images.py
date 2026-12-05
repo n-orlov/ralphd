@@ -229,12 +229,72 @@ ALL_BASES = {**BASES, **{b: "sha256:" + f"{i:x}" * 64 for i, b in enumerate(
     sorted(set(images_mod.VARIANT_BASES.values()) - set(BASES)), start=1)}}
 
 
-def lane_repo(tmp_path: Path, browser: str = "FROM scratch\n", tier: str = "FROM scratch\n") -> Path:
+JOB_RECIPE = ("FROM python:3.12-slim\n# system packages\nRUN apt-get update \\\n"
+              "    && apt-get install -y git\n\nCOPY . /opt/ralphd\nRUN pip install /opt/ralphd\n"
+              "ARG SDK=1.0\nRUN pip install --no-cache-dir \"sdk==${SDK}\"\nWORKDIR /workspace\n")
+PYPROJECT = '[project]\nname = "ralphd"\ndependencies = ["fastapi>=0.110", "pyyaml>=6.0"]\n'
+
+
+def lane_repo(tmp_path: Path, browser: str = "FROM scratch\n", tier: str = "FROM scratch\n",
+              job: str = JOB_RECIPE) -> Path:
     repo = tmp_path / "repo"
     for name, text in (("browser", browser), ("docker-tier", tier)):
         (repo / "ci" / name).mkdir(parents=True, exist_ok=True)
         (repo / "ci" / name / "Dockerfile").write_text(text)
+    (repo / "container").mkdir(parents=True, exist_ok=True)
+    (repo / "container" / "Dockerfile").write_text(job)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "engine.py").write_text("ENGINE = 1\n")
+    (repo / "pyproject.toml").write_text(PYPROJECT)
     return repo
+
+
+def test_the_job_base_is_tagged_by_the_recipes_head_and_the_pins_never_the_sources(tmp_path):
+    """The docker tier's job base (container/Dockerfile up to its copy of the checkout, plus the
+    pyproject dependencies and the tail's pinned installs) is one more role: its tag moves with
+    the head, a dependency pin and the base digest, never with a source file or the tail."""
+    def tag(repo: Path, work: str, bases=BASES) -> str:
+        s = ImageSet(Placement.local(), {}, docker=FakeDaemon(bases=bases).factory)
+        s._work = tmp_path / work
+        s.plan_job_base(repo)
+        return s.tag(images_mod.JOB_BASE_ROLE)
+    repo = lane_repo(tmp_path)
+    base = tag(repo, "one")
+    assert base == tag(repo, "two")
+    (repo / "src" / "engine.py").write_text("ENGINE = 2\n")
+    (repo / "container" / "Dockerfile").write_text(JOB_RECIPE + "EXPOSE 7777\n")
+    assert tag(repo, "three") == base
+    (repo / "pyproject.toml").write_text(PYPROJECT.replace("fastapi>=0.110", "fastapi>=0.111"))
+    assert tag(repo, "four") != base
+    (repo / "pyproject.toml").write_text(PYPROJECT)
+    (repo / "container" / "Dockerfile").write_text(
+        JOB_RECIPE.replace("ARG SDK=1.0", "ARG SDK=1.1"))
+    assert tag(repo, "five") != base
+    (repo / "container" / "Dockerfile").write_text(JOB_RECIPE)
+    assert tag(repo, "six", {**BASES, "python:3.12-slim": "sha256:" + "c" * 64}) != base
+
+
+def test_the_job_base_recipe_is_the_head_plus_the_dependency_installs():
+    head, tail = images_mod.split_job_recipe(JOB_RECIPE)
+    assert head == "FROM python:3.12-slim\nRUN apt-get update \\\n    && apt-get install -y git\n"
+    assert tail.startswith("COPY . /opt/ralphd\n")
+    recipe = images_mod.job_base_recipe(JOB_RECIPE, ["fastapi>=0.110"])
+    assert recipe == head + (
+        "COPY requirements-job.txt /tmp/requirements-job.txt\n"
+        "RUN pip install --no-cache-dir -r /tmp/requirements-job.txt\n"
+        "ARG SDK=1.0\nRUN pip install --no-cache-dir \"sdk==${SDK}\"\n")
+    with pytest.raises(ValueError, match="no COPY"):
+        images_mod.split_job_recipe("FROM python:3.12-slim\nRUN true\n")
+
+
+def test_the_real_job_recipe_splits_with_nothing_copied_into_its_head():
+    """container/Dockerfile's head builds without a context: the job base's context holds only
+    the derived recipe and the dependency list."""
+    repo = Path(__file__).resolve().parents[3]
+    head, tail = images_mod.split_job_recipe((repo / images_mod.JOB_DOCKERFILE).read_text())
+    assert not any(st.split(None, 1)[0].upper() in ("COPY", "ADD")
+                   for st in images_mod._instructions(head))
+    assert tail.split(None, 1)[0] == "COPY" and "/opt/ralphd" in tail.splitlines()[0]
 
 
 def test_a_lane_image_is_tagged_by_the_hash_of_its_directory_and_base(tmp_path):
@@ -266,8 +326,9 @@ def test_prepare_builds_every_role_and_lane_image_once_and_a_second_run_builds_n
     first = len(daemon.commands("build"))
     again = ensure_images(Placement.local(), str(repo), work_dir=str(tmp_path / "w2"),
                           docker=daemon.factory)
-    assert set(refs) == set(images_mod.ROLES) | set(images_mod.LANE_DIRS)
-    assert {"worker-pipx", "worker-selfdev", "lane-browser", "lane-docker-tier"} <= set(refs)
+    assert set(refs) == set(images_mod.ROLES) | set(images_mod.LANE_DIRS) | {images_mod.JOB_BASE_ROLE}
+    assert {"worker-pipx", "worker-selfdev", "lane-browser", "lane-docker-tier",
+            "job-base"} <= set(refs)
     assert first == len(refs)
     assert again == refs
     assert len(daemon.commands("build")) == first      # nothing built the second time
@@ -321,6 +382,7 @@ def test_a_cold_agent_of_either_architecture_only_pulls_bases_and_builds_thin_to
                       work_dir=tmp_path / "cold", docker=cold.factory)
     for role in images_mod.LANE_DIRS:
         s.plan_lane(role, repo)
+    s.plan_job_base(repo)
     assert set(refs.values()) <= set(s.refs().values()), "the cold agent computes the base tags"
     d = cold.factory("", "local")
     paths = {role: s.ensure_role(d, role)["path"] for role in s.planned}

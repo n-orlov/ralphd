@@ -27,6 +27,9 @@
 # is set, and fails the lane otherwise. The lane's venv is made offline from $WHEELHOUSE
 # (ci/jenkins-venv.sh), which is mounted read-only at its own path. RALPHD_L2_NO_BUILD makes the
 # tests' own ImageSet refuse a build too (RALPHD_L2_REGISTRY: the registry to pull from).
+# RALPHD_TEST_JOB_BASE, when the Jenkinsfile set it, is the prebuilt heavy head of the job image:
+# the docker tier's modules pull it and build only container/Dockerfile's thin tail on it, once
+# per shard (tests/docker_image_share.py), instead of the whole recipe each.
 #
 # Extra options before `--` go to `docker run` as they are (CPU, memory and
 # pid limits, the docker socket). The one exception is the token --shard-sizing: a shard stage
@@ -193,5 +196,6 @@ docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   -e GIT_COMMIT="$commit" -e BRANCH_NAME -e JOB_NAME -e BUILD_NUMBER -e BUILD_URL \
   -e RALPHD_RUN_ID -e RALPHD_EXPECT_ARCH -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT -e SHARD_WORKERS \
   -e RALPHD_L2_NO_BUILD=1 -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" \
+  -e RALPHD_TEST_JOB_BASE \
   "$@" &
 wait $!

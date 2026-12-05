@@ -114,6 +114,9 @@ REAL_DOCKER = shutil.which("docker")
 RALPHD_RUN_ID = os.environ.get("RALPHD_RUN_ID", "local-dev")
 IMAGE_TAG = f"ralphd:test-{RALPHD_RUN_ID}"
 BASE_IMAGE_TAG = f"ralphd:test-{RALPHD_RUN_ID}-base"
+# the run's job image built on CI's prebuilt base (tests/docker_image_share.py), shared by the
+# modules of the run; the CI tier script removes it when the shard ends
+JOB_TAG = f"ralphd:test-{RALPHD_RUN_ID}-job"
 OVERLAY_DOCKERFILE = REPO / "tests" / "docker-hostpath-wrapper" / "Dockerfile.stub-overlay"
 
 
@@ -290,11 +293,16 @@ def test_image():
     _reap_stale_litter()
 
     def build() -> None:
-        res = subprocess.run(
-            [REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile"),
-             "-t", BASE_IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}", str(REPO)],
-            capture_output=True, text=True, timeout=1800)
-        assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
+        # CI built the heavy head of container/Dockerfile once per architecture
+        # (RALPHD_TEST_JOB_BASE): build only its tail. Otherwise build it all here, as before.
+        if not docker_image_share.job_image_from_base(
+                REAL_DOCKER, BASE_IMAGE_TAG, run_tag=JOB_TAG, repo=REPO,
+                labels=["--label", f"ralphd.run={RALPHD_RUN_ID}"]):
+            res = subprocess.run(
+                [REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile"),
+                 "-t", BASE_IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}", str(REPO)],
+                capture_output=True, text=True, timeout=1800)
+            assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
         res = subprocess.run(
             [REAL_DOCKER, "build", "-f", str(OVERLAY_DOCKERFILE),
              "--build-arg", f"BASE_IMAGE={BASE_IMAGE_TAG}",

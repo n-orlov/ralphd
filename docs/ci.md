@@ -249,7 +249,8 @@ checked-in plan has at least 15 gate shards at the default target.
 
 An e2e-gate shard's and an extended shard's sibling containers are started on the agent's Docker, which
 is why the checkout sits at the same path inside and outside the lane's container. They tag their
-images `ralphd:test-<RALPHD_RUN_ID>` (unique per build and stage) and remove them when they exit.
+images `ralphd:test-<RALPHD_RUN_ID>` (unique per build and stage) and remove them when they exit; the
+job image they build their siblings from starts from the prebuilt `job-base` (see "The image cache").
 
 **Nightly lane:** `main` is built every day at 02:23 (`cron`, on `main` only),
 and any build started with the `EXTENDED` parameter (off by default) runs the
@@ -437,7 +438,25 @@ It calls `python -m ralphd.testing.l2 images`, which plans these images through 
   (`worker-pipx`, `-pipuser`, `-uvtool`, `-venv`, `-jobimage`, `-selfdev`), each built from the
   tree's wheel;
 - the two lane images, `lane-browser` (`ci/browser/Dockerfile`) and `lane-docker-tier`
-  (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI), the directory being the build context.
+  (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI), the directory being the build context;
+- the job base, `job-base`: `container/Dockerfile` up to its copy of the checkout (system packages,
+  node, the agents, the browser), then the `[project] dependencies` of `pyproject.toml` and the tail's
+  pinned `pip install`s with their ARGs (`job_base_recipe`). Its context is that derived recipe and the
+  dependency list only, so its tag moves with the recipe's head, a pin or the base digest, never with a
+  source change: most builds pull it.
+
+The docker tier's modules build the product image `ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`.
+With `RALPHD_TEST_JOB_BASE` set (Prepare sets it to the `job-base` ref, `ci/jenkins-lane.sh` passes it on)
+the first module of a shard pulls the base and builds only the recipe's tail on it (the copy of the
+checkout, the ralphd install and what follows, natively on the shard's node) into
+`ralphd:test-<RALPHD_RUN_ID>-job`; every module of the shard tags that as its own base
+(`tests/docker_image_share.py`). Before, each of the fourteen modules built the whole recipe: 640 to 1050
+seconds of setup per module on an arm64 phone against seconds of test calls. The shard's exit trap removes
+the `-job` tag with the others; the pulled base stays on the node for the next build. Without the variable
+(a developer's machine) every module builds the whole recipe as before. Two modules still build an image of
+their own because the build is their subject: `tests/e2e/test_image_real_build.py` (the derived job image
+from a fresh minimal base, the production recipe generator under test) and the L2 install-variant workers
+(`ImageSet` roles already, pulled like the rest).
 
 A tag is `l2/<role>:<hash>`, the hash of the whole build context (files and executable bits, a
 wheel by its members, so a rebuild with new zip timestamps keeps its tag) and the base image's
@@ -492,8 +511,9 @@ Jenkinsfile guard (`tests/component/docs/test_jenkinsfile_gate_guard.py`) fails 
 docker build of its own or runs the image step more than once or on more than one node, a browser
 lane off the image label without a registry, a shard stage, lane script or tier arm that builds an image, and a lane that
 drops the no-build setting. What the docker-marked tests build as their subject (the product image
-`ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`) is theirs: they remove it when they exit,
-and the shard stage's script builds nothing.
+`ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`, on the prebuilt `job-base` when
+`RALPHD_TEST_JOB_BASE` names one) is theirs: they remove it when they exit, and the shard stage's script
+builds nothing.
 
 ### The wheelhouse
 

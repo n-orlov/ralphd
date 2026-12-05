@@ -2,7 +2,8 @@
 SIGKILLed session needs. Placement comes from RALPHD_L2_PLACEMENT (default all-local).
 
 ``python -m ralphd.testing.l2 images --repo DIR``: what the CI Prepare stage runs. It plans every
-L2 role (the stack's and the six install variants) and the CI lane images from DIR, makes each
+L2 role (the stack's and the six install variants), the CI lane images and the job base
+(container/Dockerfile's heavy head, which the docker tier's modules build on) from DIR, makes each
 present on the placement's endpoints through ``ImageSet`` (built once, tagged by content hash,
 pushed only when RALPHD_L2_REGISTRY or the placement names a registry), and prints one
 ``<role>=<ref>`` line per image. Nothing else builds an image in CI. ``--role R`` (repeatable)
@@ -16,7 +17,8 @@ import argparse
 import json
 import sys
 
-from .images import LANE_DIRS, ROLES, ImageSet, endpoint_platform, is_heavy, publish_platforms
+from .images import (JOB_BASE_ROLE, LANE_DIRS, ROLES, ImageSet, endpoint_platform, is_heavy,
+                     publish_platforms)
 from .placement import Placement
 from .stack import reap, reap_stale
 
@@ -25,13 +27,14 @@ def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = Non
                   docker=None, roles: list[str] | None = None,
                   platforms: frozenset[str] | None = None, mode: str = "ensure",
                   half: str | None = None, pinned: dict | None = None, heavy_only: bool = False):
-    """Plan and ensure every L2 role and lane image of ``repo`` (only those named in ``roles``,
-    when given: at least one L2 role, each an L2 role or a lane image); returns role -> ref."""
+    """Plan and ensure every L2 role, lane image and the job base of ``repo`` (only those named
+    in ``roles``, when given: at least one L2 role, each an L2 role, a lane image or the job
+    base); returns role -> ref."""
     if roles:
-        unknown = sorted(set(roles) - set(ROLES) - set(LANE_DIRS))
+        unknown = sorted(set(roles) - set(ROLES) - set(LANE_DIRS) - {JOB_BASE_ROLE})
         if unknown:
             raise SystemExit(f"ralphd.testing.l2 images: unknown role(s) {unknown}; "
-                             f"known: {sorted(ROLES) + sorted(LANE_DIRS)}")
+                             f"known: {sorted(ROLES) + sorted(LANE_DIRS) + [JOB_BASE_ROLE]}")
         if not set(roles) & set(ROLES):
             raise SystemExit("ralphd.testing.l2 images: --role names no L2 role")
     l2_roles = [r for r in ROLES if (not roles or r in roles) and (not heavy_only or is_heavy(r))]
@@ -40,6 +43,8 @@ def ensure_images(placement: Placement, repo: str, *, work_dir: str | None = Non
     for role in LANE_DIRS:
         if not roles or role in roles:
             images.plan_lane(role, repo)
+    if not roles or JOB_BASE_ROLE in roles:
+        images.plan_job_base(repo)
     if mode == "plan":
         return images.plan_record()
     if mode == "check":

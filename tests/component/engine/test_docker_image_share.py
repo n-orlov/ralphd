@@ -133,3 +133,82 @@ def test_concurrent_users_build_once(tmp_path, live_pids):
     assert rec.builds == 1
     assert max(overlap) == 1
     assert sorted(share.users(state)) == sorted(pids)
+
+
+
+# --- the prebuilt job base (RALPHD_TEST_JOB_BASE) ---------------------------------------------
+
+BASE_REF = "registry.invalid/l2/job-base:0123abcd"
+
+
+def _stub_docker(tmp_path, *, have: set[str], pull_ok: bool = True):
+    """A docker CLI that records its argv (and the recipe a build was given) and answers
+    `image inspect` for the refs in `have`."""
+    log = tmp_path / "argv.log"
+    stub = tmp_path / "docker"
+    cases = "".join(f'  "image inspect {ref}") exit 0;;\n' for ref in sorted(have))
+    stub.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        f'case "$1 $2 $3" in\n{cases}  "image inspect "*) exit 1;;\nesac\n'
+        f'case "$1" in pull) exit {0 if pull_ok else 1};;\n'
+        f'  build) cp "$4" "{tmp_path}/recipe";;\nesac\n'
+        "exit 0\n")
+    stub.chmod(0o755)
+    return str(stub), log
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    (r / "container").mkdir(parents=True)
+    (r / "container" / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nRUN apt-get update \\\n    && true\n"
+        "COPY . /opt/ralphd\nRUN pip install /opt/ralphd\nENTRYPOINT [\"x\"]\n")
+    return r
+
+
+def test_without_the_variable_nothing_runs_and_the_caller_builds(tmp_path, monkeypatch, repo):
+    monkeypatch.delenv(share.JOB_BASE_ENV, raising=False)
+    docker, log = _stub_docker(tmp_path, have=set())
+    assert share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
+                                     repo=repo) is False
+    assert not log.exists()
+
+
+def test_the_base_is_pulled_and_only_the_recipes_tail_is_built_on_it(tmp_path, monkeypatch,
+                                                                      repo):
+    monkeypatch.setenv(share.JOB_BASE_ENV, BASE_REF)
+    monkeypatch.setattr(share.tempfile, "gettempdir", lambda: str(tmp_path))
+    docker, log = _stub_docker(tmp_path, have=set())
+    assert share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
+                                     repo=repo, labels=["--label", "ralphd.run=x"]) is True
+    calls = log.read_text().splitlines()
+    assert calls[:3] == ["image inspect ralphd:test-x-job", f"image inspect {BASE_REF}",
+                         f"pull -q {BASE_REF}"]
+    assert calls[3].startswith("build -q -f ") and calls[3].endswith(
+        f"-t ralphd:test-x-job --label ralphd.run=x {repo}")
+    assert calls[4:] == ["tag ralphd:test-x-job ralphd:test-x-base"]
+    assert (tmp_path / "recipe").read_text() == (
+        f"FROM {BASE_REF}\nCOPY . /opt/ralphd\nRUN pip install /opt/ralphd\n"
+        "ENTRYPOINT [\"x\"]\n")
+
+
+def test_the_next_module_of_the_run_only_tags_the_runs_image(tmp_path, monkeypatch, repo):
+    monkeypatch.setenv(share.JOB_BASE_ENV, BASE_REF)
+    monkeypatch.setattr(share.tempfile, "gettempdir", lambda: str(tmp_path))
+    docker, log = _stub_docker(tmp_path, have={"ralphd:test-x-job"})
+    assert share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
+                                     repo=repo) is True
+    assert log.read_text().splitlines() == ["image inspect ralphd:test-x-job",
+                                            "tag ralphd:test-x-job ralphd:test-x-base"]
+
+
+def test_a_base_that_cannot_be_pulled_fails_instead_of_building(tmp_path, monkeypatch, repo):
+    monkeypatch.setenv(share.JOB_BASE_ENV, BASE_REF)
+    monkeypatch.setattr(share.tempfile, "gettempdir", lambda: str(tmp_path))
+    docker, log = _stub_docker(tmp_path, have=set(), pull_ok=False)
+    with pytest.raises(AssertionError, match="could not be pulled"):
+        share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
+                                  repo=repo)
+    assert "build" not in log.read_text()

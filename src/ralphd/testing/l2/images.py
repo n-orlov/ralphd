@@ -61,6 +61,12 @@ FORCE_ENV = "RALPHD_L2_FORCE"
 # The CI lanes' own images, built from a directory of the checkout (its Dockerfile pins its
 # base by digest): role -> directory. They are planned and ensured like any other role.
 LANE_DIRS = {"lane-browser": "ci/browser", "lane-docker-tier": "ci/docker-tier"}
+# The heavy part of the job image (container/Dockerfile up to its copy of the checkout, plus the
+# runtime dependencies): the docker tier's modules build only the thin rest on top of it, on their
+# own node (tests/docker_image_share.py, RALPHD_TEST_JOB_BASE), instead of the whole recipe each.
+# Its tag hashes the recipe's head and the dependency pins, never the sources or the wheel.
+JOB_BASE_ROLE = "job-base"
+JOB_DOCKERFILE = "container/Dockerfile"
 
 # Every base is pinned by its index digest, here, so a role's tag is the same on every node and a base
 # that moves upstream changes no tag until someone moves the pin on purpose (nothing here follows a tag).
@@ -130,6 +136,53 @@ def _content_digest(path: str) -> bytes:
         return h.digest()
     with open(path, "rb") as fh:
         return hashlib.sha256(fh.read()).digest()
+
+
+def _instructions(text: str) -> list[str]:
+    """``text``'s Dockerfile instructions, each with its continuation lines joined in (comments
+    and blank lines dropped)."""
+    out: list[str] = []
+    cur = ""
+    for line in text.splitlines():
+        if not cur and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        cur += line + "\n"
+        if not line.rstrip().endswith("\\"):
+            out.append(cur)
+            cur = ""
+    if cur:
+        out.append(cur)
+    return out
+
+
+def split_job_recipe(text: str) -> tuple[str, str]:
+    """``container/Dockerfile`` split at its copy of the checkout: (head, tail). The head (FROM,
+    system packages, node, the agents, the browser) needs no build context; the tail (the copy, the
+    ralphd install and everything after) is what a source change rebuilds. ``FROM <head image>``
+    plus the tail builds the same image the whole recipe does."""
+    steps = _instructions(text)
+    at = next((i for i, st in enumerate(steps)
+               if st.split(None, 1)[0].upper() in ("COPY", "ADD")), None)
+    if at is None:
+        raise ValueError(f"{JOB_DOCKERFILE} has no COPY of the checkout to split the recipe at")
+    if not steps or steps[0].split(None, 1)[0].upper() != "FROM":
+        raise ValueError(f"{JOB_DOCKERFILE} does not start with FROM")
+    return "".join(steps[:at]), "".join(steps[at:])
+
+
+def job_base_recipe(text: str, dependencies: list[str]) -> str:
+    """The job base's Dockerfile: the recipe's head, then the ralphd runtime ``dependencies``
+    (pyproject) and every pinned ``pip install`` of the tail that installs no checkout (with the
+    ARGs it reads), so the tail's own installs find them satisfied and only ralphd itself is
+    installed per build."""
+    head, tail = split_job_recipe(text)
+    pins = [st for st in _instructions(tail)
+            if st.split(None, 1)[0].upper() == "ARG"
+            or (st.upper().startswith("RUN PIP INSTALL") and "/opt/ralphd" not in st)]
+    reqs = "".join(f"{d}\n" for d in dependencies)
+    return (head + "COPY requirements-job.txt /tmp/requirements-job.txt\n"
+            + "RUN pip install --no-cache-dir -r /tmp/requirements-job.txt\n"
+            + "".join(pins)) if reqs else head + "".join(pins)
 
 
 def assemble(role: str, out_dir: str | Path, *, wheel: str | Path | None) -> Path:
@@ -333,6 +386,40 @@ class ImageSet:
         self._check_pin(role)
         self.records.emit("images.plan", tags={role: self.planned[role].hash})
         return self.planned[role]
+
+    def plan_job_base(self, repo: str | Path) -> Planned:
+        """Plan the job base (``JOB_BASE_ROLE``) from ``repo``'s ``container/Dockerfile`` and the
+        ``[project] dependencies`` of its ``pyproject.toml``. The context holds only the derived
+        recipe and the dependency list; the base is the recipe's FROM image at its digest (the pinned
+        one, on a node given the plan). A heavy role: the images job publishes it per architecture."""
+        import tomllib
+        src = Path(repo)
+        dockerfile = src / JOB_DOCKERFILE
+        if not dockerfile.is_file():
+            raise ValueError(f"no {dockerfile} to build the {JOB_BASE_ROLE} image from")
+        deps = tomllib.loads((src / "pyproject.toml").read_text())["project"].get(
+            "dependencies", [])
+        recipe = job_base_recipe(dockerfile.read_text(), deps)
+        base = recipe.split(None, 2)[1]
+        pin = self._pinned.get(JOB_BASE_ROLE)
+        if pin:
+            # a split build's other nodes take the digest the planning node resolved
+            base = pin["base"]
+        elif "@" not in base:
+            probe = self._docker(self.placement.endpoint_of("controller"),
+                                 self.placement.endpoint_name("controller"))
+            base = f"{base}@{base_digest(probe, base)}"
+        work = self._work or Path(tempfile.mkdtemp(prefix="ralphd-l2-ctx-"))
+        ctx = work / "ctx" / JOB_BASE_ROLE
+        if ctx.exists():
+            shutil.rmtree(ctx)
+        ctx.mkdir(parents=True)
+        (ctx / "Dockerfile").write_text(recipe)
+        (ctx / "requirements-job.txt").write_text("".join(f"{d}\n" for d in deps))
+        self.planned[JOB_BASE_ROLE] = Planned(JOB_BASE_ROLE, ctx, base, tree_hash(ctx, base))
+        self._check_pin(JOB_BASE_ROLE)
+        self.records.emit("images.plan", tags={JOB_BASE_ROLE: self.planned[JOB_BASE_ROLE].hash})
+        return self.planned[JOB_BASE_ROLE]
 
     def plan_role(self, role: str) -> Planned:
         """Plan one more role (an install variant) from the wheel and work directory this set

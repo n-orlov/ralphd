@@ -61,7 +61,7 @@ case "$tier" in
     echo "shard $id: -m \"$marker\", ${#modules[@]} modules, docker host: $docker_shard"
     if [ "$docker_shard" = true ]; then
       : "${RALPHD_RUN_ID:?a docker shard tags its images with RALPHD_RUN_ID}"
-      trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
+      trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" "ralphd:test-${RALPHD_RUN_ID}-job" >/dev/null 2>&1 || true' EXIT
       workers=()
     else
       workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)
@@ -116,7 +116,7 @@ case "$tier" in
     # The full matrix's arm64 worker (ci/jenkins-arm64-worker.sh): the L2 stack's worker registers
     # with the controller and finishes a stub job on this agent's daemon, which must be arm64.
     result_name=arm64-worker
-    trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
+    trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" "ralphd:test-${RALPHD_RUN_ID}-job" >/dev/null 2>&1 || true' EXIT
     : "${RALPHD_RUN_ID:?the arm64 worker lane tags its images with RALPHD_RUN_ID}"
     : "${RALPHD_EXPECT_ARCH:?the arm64 worker lane names the architecture it expects}"
     scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh
@@ -133,7 +133,8 @@ case "$tier" in
     # --shard): the e2e and browser nodes the gate does not run, whole modules. Like a gate shard,
     # its results and coverage file carry its id, so shards run on different nodes never write the
     # same name. A docker shard tags its images ralphd:test-<RALPHD_RUN_ID> (per shard, set by the
-    # Jenkinsfile) and removes them on exit; a browser shard writes the playwright config and
+    # Jenkinsfile; -job is the job image its modules build on the prebuilt base,
+    # RALPHD_TEST_JOB_BASE) and removes them on exit; a browser shard writes the playwright config and
     # checks the toolchain the image carries (ci/browser/Dockerfile). One pytest process, no xdist:
     # these tests hold a stack or a browser each.
     id=${2:?"usage: ci/jenkins-tier.sh extended <shard id>"}
@@ -149,7 +150,7 @@ case "$tier" in
     echo "extended shard $id: -m \"$marker\", ${#modules[@]} modules, docker host: $docker_shard, browser: $browser_shard"
     if [ "$docker_shard" = true ]; then
       : "${RALPHD_RUN_ID:?a docker shard tags its images with RALPHD_RUN_ID}"
-      trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" >/dev/null 2>&1 || true' EXIT
+      trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" "ralphd:test-${RALPHD_RUN_ID}-job" >/dev/null 2>&1 || true' EXIT
     fi
     scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh
     export PATH="$PWD/.venv/bin:$PATH"

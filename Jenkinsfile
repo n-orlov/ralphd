@@ -347,6 +347,9 @@ def setImageRefs(String out) {
   }
   env.BROWSER_IMAGE = refs['lane-browser']
   env.DOCKER_TIER_IMAGE = refs['lane-docker-tier']
+  // the heavy head of the job image, which the docker tier's modules build only the thin tail on
+  // (tests/docker_image_share.py); jenkins-lane.sh hands it to the lane as RALPHD_TEST_JOB_BASE
+  env.RALPHD_TEST_JOB_BASE = refs['job-base'] ?: ''
   if (!env.BROWSER_IMAGE || !env.DOCKER_TIER_IMAGE) {
     error('ci/jenkins-images.sh printed no lane image tags: ' + refs)
   }

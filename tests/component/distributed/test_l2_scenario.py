@@ -423,14 +423,15 @@ def test_an_unknown_variant_is_refused(tmp_path):
 
 def test_the_variants_are_built_from_the_wheel_and_not_planned_with_the_stack(tmp_path):
     daemon, stack = make_stack(tmp_path)
-    assert set(stack.images.planned) == {"controller", "worker", "cli", "git"}
+    assert set(stack.images.planned) == {"controller", "worker", "cli", "git",
+                                         "base-controller", "base-worker", "base-cli"}
     stack.images.plan_role("worker-pipx")
     stack.images.plan_role("worker-pipuser")
     for role in ("worker-pipx", "worker-pipuser"):
         ctx = stack.images.planned[role].ctx
         assert list((ctx / "wheels").glob("ralphd-*.whl")), role
         assert (ctx / "Dockerfile").read_text().count("/tmp/wheels/ralphd-") >= 1
-    base = {r: stack.images.planned[r].base for r in ("worker-pipx", "worker-pipuser")}
+    base = {r: stack.images.planned[f"base-{r}"].base for r in ("worker-pipx", "worker-pipuser")}
     assert base["worker-pipx"].startswith("python:3.12-slim@")
     assert base["worker-pipuser"].startswith("python:3.11-slim@"), "the Python floor"
 

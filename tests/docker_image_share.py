@@ -16,6 +16,19 @@ A pid that is no longer alive (a worker killed mid-module) is dropped
 whenever the state is read, so a crashed session never pins the image or
 blocks a rebuild. A serial run has one user at a time, so it builds and
 removes the image exactly as before.
+
+`job_image_from_base` spares most of the build itself. CI builds the heavy
+head of `container/Dockerfile` (system packages, node, the agents, the
+browser, the pinned dependencies: `ralphd.testing.l2.images.job_base_recipe`)
+once per architecture, tagged by those inputs alone, and a stage that runs the
+docker tier names it in `RALPHD_TEST_JOB_BASE`. The first module on a node
+pulls it (nothing at all once the node has it) and builds only the recipe's
+tail on top (the copy of the checkout and the ralphd install), natively, into
+a per-run tag the next modules of the run reuse; each module then tags that as
+its own base. Teardown is unchanged: removing a module's tags leaves the
+per-run image and the pulled base on the node; the CI tier script removes the
+per-run tag when the shard ends. Without the variable every module builds the
+whole recipe as before.
 """
 
 from __future__ import annotations
@@ -24,10 +37,52 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+
+JOB_BASE_ENV = "RALPHD_TEST_JOB_BASE"
+
+
+def _ok(docker: str, *args: str, timeout: int = 60) -> bool:
+    return subprocess.run([docker, *args], capture_output=True, timeout=timeout).returncode == 0
+
+
+def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
+                        labels: list[str] | None = None) -> bool:
+    """Make `tag` the job image built from the prebuilt base `RALPHD_TEST_JOB_BASE` names: the
+    run's `run_tag` (`container/Dockerfile`'s tail over `repo`, on top of the base) is built
+    once, under a lock, when this daemon lacks it, and `tag` is pointed at it. False (nothing
+    done) when the variable is unset, so the caller builds the whole recipe itself. A base that
+    cannot be pulled fails loudly: CI set it, and a silent fallback to a full build would hide a
+    broken image pipeline behind a slow shard."""
+    from ralphd.testing.l2.images import JOB_DOCKERFILE, split_job_recipe
+    base = os.environ.get(JOB_BASE_ENV, "").strip()
+    if not base:
+        return False
+    with _locked(state_path(run_tag)):
+        if not _ok(docker, "image", "inspect", run_tag):
+            if not _ok(docker, "image", "inspect", base):
+                res = subprocess.run([docker, "pull", "-q", base], capture_output=True,
+                                     text=True, timeout=1800)
+                assert res.returncode == 0, (f"{JOB_BASE_ENV}={base} could not be pulled: "
+                                             + res.stderr[-2000:])
+            _, tail = split_job_recipe((repo / JOB_DOCKERFILE).read_text())
+            with tempfile.TemporaryDirectory(prefix="ralphd-job-tail-") as d:
+                recipe = Path(d) / "Dockerfile"
+                recipe.write_text(f"FROM {base}\n{tail}")
+                res = subprocess.run(
+                    [docker, "build", "-q", "-f", str(recipe), "-t", run_tag,
+                     *(labels or []), str(repo)],
+                    capture_output=True, text=True, timeout=1800)
+            assert res.returncode == 0, (f"the job image's tail on {base}: "
+                                         + res.stdout[-2000:] + res.stderr[-2000:])
+    res = subprocess.run([docker, "tag", run_tag, tag], capture_output=True, text=True,
+                         timeout=60)
+    assert res.returncode == 0, f"docker tag {run_tag} {tag}: {res.stderr[-2000:]}"
+    return True
 
 
 def state_path(tag: str, root: Path | None = None) -> Path:

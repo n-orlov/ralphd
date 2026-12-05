@@ -1339,8 +1339,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure for the EXTENDED sweep build (the arm64 worker's image step on a pool agent whose docker config is owner-only): +2 nodes in tests/component/docs/test_host_scripts_on_a_bare_agent.py, measured `-m fast --collect-only` -> 11434/631, `-m smoke` -> 9425/500, `-m component` -> 9821/547.
     # Extended shard plan (ci/extended_plan.py): +27 nodes in tests/component/docs/test_extended_plan.py (+1 module) -> fast +27, smoke +27, component +27 over the ceilings above.
     # The Docker Hub login's guard adds eight unit tests (fast and smoke +8): 11469 and 9460.
-    "fast": {"tests": 11469, "modules": 632},
-    "smoke": {"tests": 9460, "modules": 501},
+    # The docker tier's prebuilt job base (job-base role, tests/docker_image_share.py): +3 nodes in
+    # tests/component/distributed/test_l2_images.py and +4 in tests/component/engine/test_docker_image_share.py -> fast, smoke +7.
+    "fast": {"tests": 11476, "modules": 632},
+    "smoke": {"tests": 9467, "modules": 501},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1513,7 +1515,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # nodes, measured `-m component --collect-only` -> 8713/541; its review fixes'
     # loop, fault and runner tests, measured -> 8725/541.
     # +27 nodes and +1 module for the extended plan, ci/extended_plan.py (see above).
-    "component": {"tests": 9856, "modules": 548},
+    # +7 nodes for the docker tier's prebuilt job base (see above).
+    "component": {"tests": 9863, "modules": 548},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

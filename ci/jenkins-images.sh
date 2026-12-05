@@ -4,7 +4,9 @@
 # on stdout (the Jenkinsfile reads lane-browser and lane-docker-tier).
 #
 # What it builds: the L2 stack roles (controller, worker, cli, git), the six install-variant
-# workers, and the browser and docker-tier lane images from ci/browser and ci/docker-tier. Each
+# workers, the browser and docker-tier lane images from ci/browser and ci/docker-tier, and the job
+# base (container/Dockerfile's heavy head and the pinned dependencies, printed as job-base: the
+# docker tier's modules build only the recipe's thin tail on it, RALPHD_TEST_JOB_BASE). Each
 # tag is a hash of its build context and its base image's digest, so an image the agent's daemon
 # already has is never rebuilt. $IMAGE_REGISTRY, when set, is the registry ImageSet pushes to
 # (and the other stages pull from, RALPHD_L2_REGISTRY): nothing is pushed otherwise. Build output
