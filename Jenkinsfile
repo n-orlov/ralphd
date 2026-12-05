@@ -724,6 +724,8 @@ def shardBranch(Map shard) {
                      'SHARD_CPUS=' + (params.SHARD_CPUS ?: ''),
                      'SHARD_MEMORY=' + (params.SHARD_MEMORY ?: ''),
                      'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')]) {
+              // One line per try, so the scale a site or param sets is readable off the log.
+              echo "ralphd: wait scale ${env.RALPHD_TEST_WAIT_SCALE} on ${env.NODE_NAME} (label ${nodeLabel})"
               def run = {
                 try {
                   timeout(time: shardMinutes(shard), unit: 'MINUTES') {
@@ -768,6 +770,7 @@ def laneBranch(Map lane) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
                      'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)]) {
+              echo "ralphd: wait scale ${env.RALPHD_TEST_WAIT_SCALE} on ${env.NODE_NAME} (label ${nodeLabel})"
               def run = {
                 try {
                   timeout(time: lane.minutes, unit: 'MINUTES') {

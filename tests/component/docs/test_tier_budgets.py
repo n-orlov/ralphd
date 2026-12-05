@@ -1353,9 +1353,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Concurrent builds: 4 wheelhouse-publish cases and test_reap_scope.py's 3 (one new module) -> fast 11536/634, smoke 9500/503.
     # Per-node IO exclusion: 10 Jenkinsfile guard cases and 4 extended-plan io cases -> fast 11550, smoke 9514;
     # the gate workers' label and gate IO guard cases (22) -> fast 11572, smoke 9536;
-    # the scaled client-timeout helper case -> fast 11573, smoke 9537.
-    "fast": {"tests": 11573, "modules": 634},
-    "smoke": {"tests": 9537, "modules": 503},
+    # the scaled client-timeout helper case -> fast 11573, smoke 9537; +1 for the stage-scale-unlogged gate-guard case -> fast 11574, smoke 9538.
+    "fast": {"tests": 11574, "modules": 634},
+    "smoke": {"tests": 9538, "modules": 503},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1534,8 +1534,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The docker e2e run report's five cases -> 9894; the extended plan's six placement cases -> 9900;
     # concurrent builds' wheelhouse-publish and reaper-scope cases -> 9907.
     # the per-node IO exclusion's guard and plan cases -> 9921; the gate workers' guard cases -> 9943; the scaled
-    # client-timeout helper case -> 9944.
-    "component": {"tests": 9944, "modules": 550},
+    # client-timeout helper case -> 9944; +1 stage-scale-unlogged gate-guard case -> 9945.
+    "component": {"tests": 9945, "modules": 550},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

@@ -434,6 +434,10 @@ def check_io_exclusion(jenkinsfile: Path) -> list[str]:
     return problems
 
 
+# Each shard and lane try logs the scale it exports, so a site default is verifiable off the console.
+WAIT_SCALE_ECHO = 'echo "ralphd: wait scale ${env.RALPHD_TEST_WAIT_SCALE} on ${env.NODE_NAME} (label ${nodeLabel})"'
+
+
 def check_gate_workers(jenkinsfile: Path) -> list[str]:
     """GATE_WORKER_LABEL widens only the gate's stages: a gate shard and a lane ask for
     `(own label) || (gate workers)`, an extended shard placed on the gate's class keeps the gate's own label,
@@ -470,6 +474,8 @@ def check_gate_workers(jenkinsfile: Path) -> list[str]:
             problems.append(f"stageWaitScale lacks {want!r}: a gate stage on a worker must run at the workers' scale")
     if code.count("'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)") != 2:
         problems.append("the shard and lane stages do not export stageWaitScale(nodeLabel)")
+    if code.count(WAIT_SCALE_ECHO) != 2:
+        problems.append("the shard and lane stages do not echo their effective wait scale")
     for want in ("string(name: 'GATE_WORKER_LABEL', defaultValue: ''", "string(name: 'GATE_WORKER_ARCHES', defaultValue: ''",
                  "string(name: 'GATE_WORKER_WAIT_SCALE', defaultValue: ''"):
         if want not in code:
@@ -1232,6 +1238,7 @@ def test_the_gate_workers_widen_only_the_gate_stages():
     ("worker-stage-keeps-the-label-scale", ": waitScaleFor(extendedLabel())", ": waitScaleFor(label)"),
     ("worker-scale-ignores-the-node", ") && onGateWorker()) {", ")) {"),
     ("worker-scale-unread", "(params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()", "''"),
+    ("stage-scale-unlogged", WAIT_SCALE_ECHO, "// unlogged"),
 ])
 def test_gate_workers_that_leak_or_lack_a_wheelhouse_fail(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
