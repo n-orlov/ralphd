@@ -659,7 +659,6 @@ pipeline {
     ansiColor('xterm')
     timestamps()
     buildDiscarder(logRotator(numToKeepStr: '30'))
-    disableConcurrentBuilds()
     timeout(time: 420, unit: 'MINUTES')   // ceiling; shards and lanes carry their own
     // This job's next build of a branch reads allure-history/ (the pattern
     // matches the copier's absolute name).

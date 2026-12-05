@@ -24,13 +24,37 @@ build's counts: look at the Jenkins build itself.
   parameter set, the gate runs green on that one agent: a node with one executor
   runs its shard stages one after the other. Every shard and lane runs in its own
   container through that Docker.
-- Builds of one branch never overlap (`disableConcurrentBuilds`); a build is
-  never cancelled by a newer push, it finishes and the next one starts.
+- Builds may run at the same time, of one branch too: a newer push starts its
+  own build beside the running one, which is never cancelled. Fleet capacity is
+  the throttle; stages queue for executors (see [Concurrent builds](#concurrent-builds)).
 - There is no lock across builds. The one lock is per resource and only the L2
   stages take it (see [Placement](#placement-labels-lock-and-retry)).
 - The workspace persists between builds, so the Prepare stage first hands back
-  whatever the previous build's containers wrote (`ci/jenkins-reap.sh`) and
+  whatever this workspace's earlier containers wrote (`ci/jenkins-reap.sh`) and
   then cleans to the checkout (`git clean -ffdx`).
+
+### Concurrent builds
+
+Two builds of one branch on one agent get two workspaces (`<job>` and `<job>@2`), and nothing a
+build creates is shared with a neighbour except where it is safe to share:
+
+- `ci/jenkins-reap.sh` removes only the containers labelled with this build's own `BUILD_TAG` or
+  `RALPHD_RUN_ID` (both carry the build number and the shard), never by name, never node-wide and
+  never by prune, and chowns only `$WORKSPACE` (`tests/component/docs/test_reap_scope.py`).
+- Lane containers are named `ralphd-ci-<BUILD_TAG>-<lane>`; a docker shard's images are tagged
+  `ralphd:test-<RALPHD_RUN_ID>`; the L2 stacks label every container, network and volume with their
+  own attempt id and remove by that label. The one published host port (an L2 stack's)
+  is docker's ephemeral pick (`-p <ip>::<port>`), never a fixed number.
+- The wheelhouse cache under `.ralphd-wheelhouse/` is shared by every workspace of the agent. Two
+  builds may publish the same `<hash>-<arch>` at once: each copies into a temp directory of its own
+  and renames it onto the name, an atomic `rename(2)`, so the name only ever holds a whole copy (the
+  loser's copy, moved inside the winner's, is taken back out); a complete wheelhouse is never
+  removed or replaced (`tests/component/docs/test_wheelhouse.py`).
+- Registry tags are content hashes (the image step's plan), so two builds pushing one tag push the
+  same image.
+- The L2 lock is per node (`ralphd-l2-<node>`) and is taken across builds and jobs alike.
+- The report reads the Allure history of the last *completed* build (`lastCompleted()`, optional):
+  a neighbour still running is skipped, and none at all starts a fresh history.
 
 ## The agent contract
 
