@@ -107,6 +107,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by
     work_root,
 )
 from tests.e2e.test_tasks_record_docker import _start_idle_job  # noqa: F401
+from tests.event_wait import scaled
 
 _HOOKS_DIR_IN_CONTAINER = "/var/lib/ralphd/commit-scan-hooks"
 _GRANDPARENT_IN_CONTAINER = "/var/lib/ralphd"
@@ -369,7 +370,7 @@ def _run_setup(container: str, workspace: str, run_root: str) -> dict:
     res = subprocess.run(
         [REAL_DOCKER, "exec", container, "python3", "-c", _SETUP_DRIVER,
          workspace, run_root],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     assert doc["separated"] is True and doc["resuid"] == [0, 1000, 0], doc
@@ -382,7 +383,7 @@ def _run_hook_probe(container: str, hooks_dir: str, hook_path: str,
         [REAL_DOCKER, "exec", container, "python3", "-c",
          "CHILD = " + repr(_HOOK_PROBE) + "\n" + _HOOK_PROBE_DRIVER,
          hooks_dir, _GRANDPARENT_IN_CONTAINER, hook_path, scratch],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     assert doc["childResuid"] == [1000, 1000, 1000], (
@@ -405,7 +406,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
         f"printf '#!/bin/sh\\nexit 0\\n' > {hole_hook}; "
         f"chmod 555 {hole_hook}; chown -R 1000:1000 {hole_root}")
     res = subprocess.run([REAL_DOCKER, "exec", container, "sh", "-c", setup],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stdout + res.stderr
 
     doc = _run_hook_probe(container, hole_dir, hole_hook,
@@ -437,7 +438,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
             f"permission is, and this probe cannot see the difference: {attempts}")
     subprocess.run([REAL_DOCKER, "exec", container, "sh", "-c",
                     f"rm -rf {hole_root} {hole_dir}-moved"],
-                   capture_output=True, timeout=30)
+                   capture_output=True, timeout=scaled(30))
 
 
 def test_a_dropped_child_cannot_rewrite_the_installed_hook_or_its_directory(ctl):
@@ -550,7 +551,7 @@ print("OK")
     res = subprocess.run(
         [REAL_DOCKER, "exec", "--user", "1000:1000", container,
          "python3", "-c", driver],
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, timeout=scaled(60))
     assert res.returncode == 0, res.stdout + res.stderr
     assert "OK" in res.stdout, res.stdout + res.stderr
 

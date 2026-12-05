@@ -561,6 +561,24 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.smoke)
     for item in items:
         _label_for_allure(item)
+        _scale_test_timeout(config, item)
+
+
+def _scale_test_timeout(config, item) -> None:
+    """Every test's pytest-timeout bound (its own marker, the nightly lane's, else `--timeout`) at the
+    agent class's wait scale: on a slow agent a test takes longer for the same work, as every wait in it
+    does. Nothing changes at scale 1; a bound of 0 (none) stays none."""
+    if _event_wait.wait_scale() == 1.0:
+        return
+    marker = item.get_closest_marker("timeout")
+    if marker is not None:
+        bound = marker.args[0] if marker.args else marker.kwargs.get("timeout")
+        kwargs = {k: v for k, v in marker.kwargs.items() if k != "timeout"}
+        args = marker.args[1:]
+    else:
+        bound, args, kwargs = config.getoption("timeout", None), (), {}
+    if bound:
+        item.add_marker(pytest.mark.timeout(_event_wait.scaled(float(bound)), *args, **kwargs), append=False)
 
 
 class InProcessHub:
@@ -1032,7 +1050,7 @@ def wait_hold_entered(hold_file, timeout: float = 30.0) -> str:
     assertion.
     """
     marker = Path(f"{hold_file}.stub-hold-entered")
-    deadline = time.time() + timeout
+    deadline = time.time() + _event_wait.scaled(timeout)
     while time.time() < deadline:
         if marker.exists():
             return marker.read_text()
@@ -1147,7 +1165,7 @@ class LiveRun:
         self._port = value
 
     def _read_bound_port(self, timeout: float = 30) -> int:
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         f = self.run_dir / "api.port"
         while time.time() < deadline:
             try:
@@ -1185,7 +1203,7 @@ class LiveRun:
             return resp.read().decode()
 
     def wait_state(self, states: tuple[str, ...], timeout=60) -> dict:
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         status: dict = {}
         while time.time() < deadline:
             status = json.loads((self.run_dir / "status.json").read_text()) \
@@ -1196,7 +1214,7 @@ class LiveRun:
         raise TimeoutError(f"never reached {states}; last: {status}")
 
     def wait_terminal(self, timeout=60) -> dict:
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         status = {}
         while time.time() < deadline:
             sf = self.run_dir / "status.json"
@@ -1217,7 +1235,7 @@ class LiveRun:
         env = with_ralphd_importable(
             {**_without_notifier_env(os.environ), "RALPHD_REGISTRY": str(self.registry)})
         return subprocess.run([str(RALPHCTL), *argv], env=env,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=_event_wait.scaled(60))
 
     def wait_api(self, timeout=15):
         deadline = time.time() + _event_wait.scaled(timeout)
@@ -1252,13 +1270,13 @@ class LiveRun:
             if paused:
                 self.proc.kill()
                 try:
-                    self.proc.wait(timeout=2)
+                    self.proc.wait(timeout=_event_wait.scaled(2))
                 except subprocess.TimeoutExpired:
                     pass
                 return
             self.proc.terminate()
             try:
-                self.proc.wait(timeout=10)
+                self.proc.wait(timeout=_event_wait.scaled(10))
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 

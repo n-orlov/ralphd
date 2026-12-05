@@ -217,7 +217,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
 | `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
-| `GATE_WORKER_WAIT_SCALE` | empty | the same scale for a gate stage the gate workers took (its node matches `GATE_WORKER_LABEL`); empty means the site's `RALPHD_CI_GATE_WORKER_WAIT_SCALE`, else the scale the extended agents' class gets |
+| `GATE_WORKER_WAIT_SCALE` | empty | the same scale for any shard or lane, gate or extended, whose node matches `GATE_WORKER_LABEL` (the scale belongs to the agent, not the stage); empty means the site's `RALPHD_CI_GATE_WORKER_WAIT_SCALE`, else the scale the extended agents' class gets |
 | `DOCKER_AGENT_WAIT_SCALE` | empty | the same scale for the agents `DOCKER_AGENT_LABEL` selects; empty means `AGENT_WAIT_SCALE` |
 | `FALLBACK_AGENT_WAIT_SCALE` | empty | the same scale for the agents `FALLBACK_AGENT_LABEL` selects, which a shard retried there takes; empty means `AGENT_WAIT_SCALE`, and a label `DOCKER_AGENT_LABEL` also names keeps `DOCKER_AGENT_WAIT_SCALE` |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
@@ -470,6 +470,11 @@ The agent's docker config (registry credentials) is passed on only when a probe 
 can read it. A pool agent runs as another user and keeps its config owner-only, and a config the CLI cannot
 open also hides its plugins (`docker build` becomes an unknown command), so an unreadable one is left out
 and the step says so on the console.
+
+A newly added agent pays one cold pull: the first build that lands a lane or extended shard on it pulls
+the lane images, the job base and the browser image from scratch, which on a slow agent can take most of
+a stage. That is a first-build cost, not a statement about the commit or the agent; pre-pull the current
+tags onto a new agent (or let one build warm it) before timing anything on it.
 
 Docker Hub limits anonymous pulls per source address, and the agents of a fleet share a few. Every node of
 the build (`authNode`, and `withDockerAuth` around each declarative agent stage's steps) logs in to Docker Hub
@@ -796,6 +801,12 @@ The inner bounds per lane (seconds) are pinned and never raised: lint 300 +
 60 + 60 + 180 (ruff, then the layout guard's source check, then its collect-only check: the two layout guard bounds are paid for by ruff's and the source check's, which were lowered, so the sum is unchanged), a shard 300 + 1200, the browser gate 300 + 600 + 600 (the gate selection, then the Responses client proof), an extended shard 600 + 2400 (its stage timeout is the plan's `minutes`, 55).
 Each lane's sum stays under its stage timeout less a 300 s reserve (a shard's and the browser gate's
 stage timeout is 30 minutes, lint's 15).
+
+Inside a tier, every test bound scales with the stage's `RALPHD_TEST_WAIT_SCALE` (1 by default, so nothing
+changes on a fast agent): each test's pytest-timeout bound (its own marker, else `--timeout`), and on the
+extended path every subprocess timeout, every `deadline = now + N` loop and playwright's own action and
+navigation timeouts. A slow agent does the same work more slowly, so it gets proportionally longer for
+it, never a retry. `tests/component/docs/test_scaled_timeouts.py` pins that no literal bypasses the scale.
 
 So a red lane is one of three things, and the build tells which:
 

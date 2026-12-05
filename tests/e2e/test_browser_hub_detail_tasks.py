@@ -33,6 +33,7 @@ from tests.e2e.test_browser_hub import (
     _wait_for_count_ge,
     pw,
 )
+from tests.event_wait import scaled
 
 pytestmark = [pytest.mark.browser, pytest.mark.ambient,
               pytest.mark.skipif(_skip_reason() is not None, reason=_skip_reason() or "")]
@@ -86,7 +87,7 @@ def test_run_detail_opens_the_prd_in_a_dialog(tmp_path, pw):
 
         # closing removes it (no stale copies piling up behind the 4s refresh)
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline:
             if pw.eval_js("document.querySelectorAll('dialog.text-dialog').length") == "0":
                 break
@@ -156,7 +157,7 @@ def test_run_detail_opens_a_task_in_a_dialog(tmp_path, pw):
         pw.screenshot(SCREENSHOTS_DIR / "14-task-dialog.png")
 
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline:
             if pw.eval_js("document.querySelectorAll('dialog.text-dialog').length") == "0":
                 break
@@ -341,7 +342,7 @@ def test_run_detail_labels_a_stale_task_read_and_never_blinks_empty(tmp_path, pw
 
         # -- phase 1: the rewrite loop, sampled far faster than the poll ---
         row_counts = set()
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         flip = 0
         while time.time() < deadline:
             tasks_path.write_text(
@@ -372,7 +373,7 @@ def test_run_detail_labels_a_stale_task_read_and_never_blinks_empty(tmp_path, pw
         # -- phase 3: a finished write clears the label -------------------
         tasks_path.write_text(json.dumps(STALE_TASKS_PLAN))
         cleared = False
-        deadline = time.time() + 20
+        deadline = time.time() + scaled(20)
         while time.time() < deadline:
             assert int(pw.eval_js(_STALE_ROWS)) == 3
             if int(pw.eval_js(_STALE_LABEL_COUNT)) == 0:
@@ -550,7 +551,7 @@ def test_run_list_and_detail_render_the_approach_denominator(tmp_path, pw):
         # 10 before 2, which a sort of the cell TEXT would get wrong.
         pw.click('th[data-sort-key="approach"]')
         desc = ["ddd-none", "aaa-ten", "bbb-two", "ccc-bare"]
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != desc:
             time.sleep(0.2)
         assert _run_list_order(pw) == desc, _run_list_order(pw)
@@ -558,7 +559,7 @@ def test_run_list_and_detail_render_the_approach_denominator(tmp_path, pw):
         # ...and reversibly, with the run that never entered the ladder last
         pw.click('th[data-sort-key="approach"]')
         asc = ["bbb-two", "ccc-bare", "aaa-ten", "ddd-none"]
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != asc:
             time.sleep(0.2)
         assert _run_list_order(pw) == asc, _run_list_order(pw)
@@ -674,7 +675,7 @@ def test_run_list_tasks_column_renders_flags_and_sorts_on_progress(tmp_path, pw)
         # first click = ascending: least-complete first, plan-less LAST
         pw.click('th[data-sort-key="tasks"]')
         asc = ["bbb-stuck", "eee-big", "aaa-mid", "ccc-done", "ddd-planless"]
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != asc:
             time.sleep(0.2)
         assert _run_list_order(pw) == asc, _run_list_order(pw)
@@ -683,7 +684,7 @@ def test_run_list_tasks_column_renders_flags_and_sorts_on_progress(tmp_path, pw)
         # ...and reversibly
         pw.click('th[data-sort-key="tasks"]')
         desc = ["ddd-planless", "ccc-done", "aaa-mid", "eee-big", "bbb-stuck"]
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != desc:
             time.sleep(0.2)
         assert _run_list_order(pw) == desc, _run_list_order(pw)
@@ -791,7 +792,7 @@ def test_run_detail_lists_steering_history_from_the_on_disk_snapshot(tmp_path, p
         assert pw.eval_js("document.querySelector('dialog.text-dialog').open") == "true"
 
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOGS) != "0":
             time.sleep(0.2)
         assert int(pw.eval_js(_DIALOGS)) == 0
@@ -1012,7 +1013,7 @@ def test_timeline_row_opens_the_iteration_dialog(tmp_path, pw):
         assert pw.eval_js("document.querySelector('dialog.text-dialog').open") == "true"
 
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOGS) != "0":
             time.sleep(0.2)
         assert int(pw.eval_js(_DIALOGS)) == 0
@@ -1032,7 +1033,7 @@ def test_timeline_row_opens_the_iteration_dialog(tmp_path, pw):
             "(() => { const el = document.querySelector('.timeline-item"
             "[data-iteration=\"1\"]'); if (!el) return 'missing';"
             " el.focus(); return document.activeElement === el ? 'focused' : 'lost'; })()")
-        deadline = time.time() + 40
+        deadline = time.time() + scaled(40)
         body = ""
         while time.time() < deadline and "iteration: 1" not in body:
             if pw.eval_js(focus_js).strip('"') != "focused":
@@ -1571,7 +1572,7 @@ def test_run_detail_opens_the_state_document_dialogs(tmp_path, pw):
         assert pw.eval_js("document.querySelector('dialog.text-dialog').open") == "true"
 
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOGS) != "0":
             time.sleep(0.2)
         assert int(pw.eval_js(_DIALOGS)) == 0
@@ -1587,7 +1588,7 @@ def test_run_detail_opens_the_state_document_dialogs(tmp_path, pw):
             "(() => { const el = document.querySelector('button.document-item"
             "[data-document=\"job\"]'); el.focus();"
             " return document.activeElement === el ? 'focused' : 'lost'; })()")
-        deadline = time.time() + 40
+        deadline = time.time() + scaled(40)
         body = ""
         while time.time() < deadline and "document:  job" not in body:
             if pw.eval_js(focus_js).strip('"') != "focused":

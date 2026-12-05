@@ -253,7 +253,7 @@ def _run_record_probe(container: str, record_dir: str, scratch: str) -> dict:
         [REAL_DOCKER, "exec", container, "python3", "-c",
          "CHILD = " + repr(_RECORD_PROBE) + "\n" + _RECORD_PROBE_DRIVER,
          record_dir, scratch, _VALID_SUBSTITUTE],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     assert doc["childResuid"] == [1000, 1000, 1000], (
@@ -286,7 +286,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
         # directory and file are root-owned, exactly attempt 1's layout
         f"chown 1000:1000 {hole_parent}")
     res = subprocess.run([REAL_DOCKER, "exec", container, "sh", "-c", setup],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stdout + res.stderr
 
     doc = _run_record_probe(container, hole_dir, "/tmp/a202-negative-scratch")
@@ -303,7 +303,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
         f"directory proves nothing: {attempts}")
     subprocess.run([REAL_DOCKER, "exec", container, "sh", "-c",
                     f"rm -rf {hole_parent} {hole_dir}-moved"],
-                   capture_output=True, timeout=30)
+                   capture_output=True, timeout=scaled(30))
 
 
 def _read_record_as_root(container: str) -> dict:
@@ -314,7 +314,7 @@ def _read_record_as_root(container: str) -> dict:
     EACCES."""
     res = subprocess.run(
         [REAL_DOCKER, "exec", container, "cat", _RECORD_IN_CONTAINER],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert res.returncode == 0, res.stdout + res.stderr
     return json.loads(res.stdout)
 
@@ -502,7 +502,7 @@ def test_the_ancestor_attack_that_falsified_attempt_1_no_longer_reaches_the_reco
          "CHILD = " + repr(_ANCESTOR_ATTACK_CHILD) + "\n"
          + _ANCESTOR_ATTACK_DRIVER,
          "/run/ralphd", _VALID_SUBSTITUTE],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     assert doc["childResuid"] == [1000, 1000, 1000], doc
@@ -595,7 +595,7 @@ def _run_self_heal_driver(container: str, scratch: str, plant: str) -> dict:
         setup.append(f"chown 1000:1000 {decoy}")
     res = subprocess.run(
         [REAL_DOCKER, "exec", container, "sh", "-c", " && ".join(setup)],
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stdout + res.stderr
 
     # the plant itself is done AS THE AGENT UID (`docker exec --user
@@ -609,23 +609,23 @@ def _run_self_heal_driver(container: str, scratch: str, plant: str) -> dict:
         raise AssertionError(plant)
     plant_res = subprocess.run(
         [REAL_DOCKER, "exec", "--user", "1000:1000", container, "sh", "-c", plant_cmd],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert plant_res.returncode == 0, plant_res.stdout + plant_res.stderr
 
     driver_res = subprocess.run(
         [REAL_DOCKER, "exec", container, "python3", "-c", _SELF_HEAL_DRIVER,
          protected_path, view_path],
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, timeout=scaled(30))
     assert driver_res.returncode == 0, driver_res.stdout + driver_res.stderr
     out = json.loads(driver_res.stdout)
 
     if plant == "symlink":
         decoy_res = subprocess.run(
             [REAL_DOCKER, "exec", container, "cat", decoy],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=scaled(15))
         out["decoyContent"] = decoy_res.stdout
     subprocess.run([REAL_DOCKER, "exec", container, "rm", "-rf", scratch],
-                   capture_output=True, timeout=30)
+                   capture_output=True, timeout=scaled(30))
     return out
 
 
@@ -692,7 +692,7 @@ def test_a_resumed_container_still_reads_the_protected_record(ctl, work_root):
     # (set at the very top of `_run_job_core`, before planning has run at
     # all) or the first readable `/status` (same problem, one layer up).
     rdir = ctl.registry / "runs" / run_id
-    deadline = time.time() + 30
+    deadline = time.time() + scaled(30)
     tasks_doc = None
     while time.time() < deadline:
         try:
@@ -715,7 +715,7 @@ def test_a_resumed_container_still_reads_the_protected_record(ctl, work_root):
          f"stat -c '%U %a' {_RECORD_IN_CONTAINER} && "
          "stat -c '%U %a' /var/lib/ralphd && "
          "ls -a /run/ralphd | grep -c tasks-protected || true"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert check.returncode == 0, check.stdout + check.stderr
     lines = check.stdout.splitlines()
     assert lines[0] == "root 700", lines
@@ -727,7 +727,7 @@ def test_a_resumed_container_still_reads_the_protected_record(ctl, work_root):
         f"the run dir still carries a protected record directory: {lines}")
 
     res = subprocess.run([REAL_DOCKER, "stop", "-t", "5", container],
-                        capture_output=True, text=True, timeout=30)
+                        capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stderr
     assert _container_running(container) is False
 
@@ -751,7 +751,7 @@ def test_a_resumed_container_still_reads_the_protected_record(ctl, work_root):
         [REAL_DOCKER, "exec", container2, "sh", "-c",
          f"stat -c '%U %a' {_RECORD_DIR_IN_CONTAINER} && "
          f"cat {_RECORD_IN_CONTAINER}"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert check2.returncode == 0, check2.stdout + check2.stderr
     first_line, _, rest = check2.stdout.partition("\n")
     assert first_line == "root 700", first_line
@@ -853,7 +853,7 @@ def test_resume_reprotects_the_record_before_plan_review_child_runs(ctl, work_ro
         driver = "CHILD = " + repr(_RESUME_BOUNDARY_CHILD) + "\n" + _RESUME_BOUNDARY_DRIVER
         probe = subprocess.run(
             [REAL_DOCKER, "exec", f"ralphd-{rid}", "python3", "-c", driver],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=scaled(30))
         assert probe.returncode == 0, probe.stderr
         doc = json.loads(probe.stdout)
         assert doc["resuid"] == [1000, 1000, 1000], (

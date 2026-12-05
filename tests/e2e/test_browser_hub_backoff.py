@@ -45,6 +45,7 @@ from tests.e2e.test_browser_hub import (  # noqa: F401
     pw,
 )
 from tests.component.hub.test_cli_ui import UiServer, _write_dead_run
+from tests.event_wait import scaled
 
 SCREENSHOTS_DIR = ARTIFACTS_DIR / "screenshots" / "hub"
 
@@ -54,7 +55,7 @@ _POLL_MS = "Number(window.__hubDetailPollIntervalMs())"
 
 
 def _wait_for_poll_ms(session: Pw, expected: int, timeout: float) -> int:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     last = None
     while time.time() < deadline:
         raw = session.eval_js(_POLL_MS)

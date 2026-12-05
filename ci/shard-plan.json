@@ -297,6 +297,7 @@
     "tests/component/docs/test_report_step_containers.py": 2.2,
     "tests/component/docs/test_risky_paths.py": 5.99,
     "tests/component/docs/test_rm_force_finishing_docs.py": 2.89,
+    "tests/component/docs/test_scaled_timeouts.py": 1.0,
     "tests/component/docs/test_shard_plan.py": 49.44,
     "tests/component/docs/test_skills_discoverability_survives_suite.py": 45.99,
     "tests/component/docs/test_spec_cli_surface.py": 6.55,
@@ -786,13 +787,14 @@
     },
     {
      "id": "component-02",
-     "recorded_seconds": 231.6,
+     "recorded_seconds": 232.6,
      "modules": [
       "tests/component/cli/test_cli_resume_env_wiring.py",
       "tests/component/cli/test_cli_rm_force.py",
       "tests/component/cli/test_cli_status_gate_rejection_ending.py",
       "tests/component/docs/test_below_e2e_ratchets.py",
       "tests/component/docs/test_hermetic_environment.py",
+      "tests/component/docs/test_scaled_timeouts.py",
       "tests/component/docs/test_stub_claude.py",
       "tests/component/docs/test_stub_env_ratchet.py",
       "tests/component/engine/test_claude_code_runner.py",

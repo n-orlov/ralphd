@@ -95,6 +95,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by
     work_root,
 )
 from tests.e2e.test_tasks_record_docker import _start_idle_job  # noqa: F401
+from tests.event_wait import scaled
 
 _STORE_DIR_IN_CONTAINER = "/var/lib/ralphd/run-secrets"
 _GRANDPARENT_IN_CONTAINER = "/var/lib/ralphd"
@@ -308,7 +309,7 @@ def _run_setup(container: str, run_root: str) -> dict:
     res = subprocess.run(
         [REAL_DOCKER, "exec", container, "python3", "-c", _SETUP_DRIVER,
          run_root, _OBLIGATION],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     assert doc["separated"] is True and doc["resuid"] == [0, 1000, 0], doc
@@ -322,7 +323,7 @@ def _run_key_probe(container: str, store: str, key_path: str,
          "CHILD = " + repr(_KEY_PROBE) + "\n" + _KEY_PROBE_DRIVER,
          store, _GRANDPARENT_IN_CONTAINER, key_path, scratch,
          _ANCESTOR_ATTACK_HEX],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     assert doc["childResuid"] == [1000, 1000, 1000], (
@@ -345,7 +346,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
         f"printf 'realkeybytes\\n' > {hole_key}; "
         f"chown -R 1000:1000 {hole_root}")
     res = subprocess.run([REAL_DOCKER, "exec", container, "sh", "-c", setup],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stdout + res.stderr
 
     doc = _run_key_probe(container, hole_store, hole_key,
@@ -360,7 +361,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
     assert attempts["key:os.replace-cross-mount"]["ok"] is True, attempts
     subprocess.run([REAL_DOCKER, "exec", container, "sh", "-c",
                     f"rm -rf {hole_root} {hole_store}-moved"],
-                   capture_output=True, timeout=30)
+                   capture_output=True, timeout=scaled(30))
 
 
 def test_a_dropped_child_cannot_touch_the_run_secrets_store_or_its_key(ctl):
@@ -537,7 +538,7 @@ def test_the_ancestor_attack_does_not_reach_the_authoritative_key(ctl):
          "CHILD = " + repr(_ANCESTOR_ATTACK_CHILD) + "\n"
          + _ANCESTOR_ATTACK_DRIVER,
          setup["storeDir"], key_name, _ANCESTOR_ATTACK_HEX, "/run/ralphd"],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     assert doc["childResuid"] == [1000, 1000, 1000], doc
@@ -563,7 +564,7 @@ def test_the_ancestor_attack_does_not_reach_the_authoritative_key(ctl):
     # plant never displaced it
     key_check = subprocess.run(
         [REAL_DOCKER, "exec", container, "cat", setup["keyPath"]],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert key_check.returncode == 0, key_check.stdout + key_check.stderr
     assert key_check.stdout.strip() == setup["mintedHex"], (
         "the key file's content changed -- the plant reached the "

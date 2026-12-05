@@ -76,6 +76,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures/consts 
     pytestmark,
     test_image,
 )
+from tests.event_wait import scaled
 
 REPO = Path(__file__).parent.parent.parent
 LAUNCHER_UID = 4321  # deliberately not 1000 -- the whole point of E.2
@@ -121,7 +122,7 @@ def work_root():
          "--label", "ralphd.role=sibling",
          "-v", f"{_host_path(root)}:/target",
          "busybox", "sh", "-c", "rm -rf /target/*"],
-        capture_output=True, timeout=30)
+        capture_output=True, timeout=scaled(30))
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -184,7 +185,7 @@ def test_engine_binds_its_api_when_the_config_dir_owner_is_not_the_agent_uid(
         "--env", "STUB_TASKS=1",
     ]
     try:
-        res = subprocess.run(launcher_cmd, capture_output=True, text=True, timeout=120)
+        res = subprocess.run(launcher_cmd, capture_output=True, text=True, timeout=scaled(120))
         assert res.returncode == 0, (res.stdout, res.stderr)
         meta = _first_json_object(res.stdout)
         assert meta["runId"] == run_id, meta
@@ -234,7 +235,7 @@ def test_engine_binds_its_api_when_the_config_dir_owner_is_not_the_agent_uid(
              "-v", f"{_host_path(cdir)}:/target:ro", test_image,
              "-c", ("import os; s = os.stat('/target/job.yaml'); "
                     "print(s.st_uid); assert __import__('stat').S_ISREG(s.st_mode)")],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=scaled(30))
         assert peek.returncode == 0, (peek.stdout, peek.stderr)
         assert peek.stdout.strip() == str(LAUNCHER_UID), peek.stdout
 
@@ -251,7 +252,7 @@ def test_engine_binds_its_api_when_the_config_dir_owner_is_not_the_agent_uid(
         assert_run_verified(status, rdir, container=container, docker=REAL_DOCKER)
 
         logs = subprocess.run([REAL_DOCKER, "logs", container],
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=scaled(30))
         assert logs.returncode == 0, logs.stderr
         combined = logs.stdout + logs.stderr
         assert "uid boundary active" in combined, combined

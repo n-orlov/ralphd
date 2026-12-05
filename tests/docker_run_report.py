@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.event_wait import scaled
+
 EVENTS_TAIL_LINES = 40
 LOG_TAIL_LINES = 60
 DOCKER = shutil.which("docker") or "docker"
@@ -58,7 +60,7 @@ def run_report(status: Mapping | None, run_dir: Path | None, *, container: str |
     if container:
         try:
             res = subprocess.run([docker, "logs", "--tail", str(LOG_TAIL_LINES), container],
-                                 capture_output=True, text=True, timeout=30)
+                                 capture_output=True, text=True, timeout=scaled(30))
             logs = (res.stdout + res.stderr) if res.returncode == 0 else f"<docker logs: {res.stderr.strip()}>"
         except (OSError, subprocess.TimeoutExpired) as exc:
             logs = f"<docker logs: {exc}>"

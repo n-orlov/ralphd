@@ -37,6 +37,7 @@ import pytest
 from ralphd.engine import petitions, privsep
 
 from ralphd.engine.state import RunDir
+from tests.event_wait import scaled
 
 # A root-only file cannot be modelled at all when the tests themselves run
 # as root: mode 0o000 would still be readable and the "unreadable at my own
@@ -122,7 +123,7 @@ def test_the_real_privsep_engine_reads_back_its_own_root_owned_key():
          "--label", "ralphd.role=sibling",
          "-v", f"{HOST_WORKSPACE}/src:/src:ro",
          PY_IMAGE, "bash", "-s"],
-        input=REAL_PRIVSEP_SCRIPT, capture_output=True, text=True, timeout=600)
+        input=REAL_PRIVSEP_SCRIPT, capture_output=True, text=True, timeout=scaled(600))
     assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
     line = [ln for ln in res.stdout.splitlines() if ln.startswith("VERDICT ")]
     assert line, res.stdout[-4000:] + res.stderr[-4000:]

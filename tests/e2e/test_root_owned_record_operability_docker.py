@@ -58,6 +58,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by
     work_root,
 )
 from tests.component.hub.test_cli_ui import ui  # noqa: F401  (fixture used by name)
+from tests.event_wait import scaled
 
 
 def _run_to_terminal_with_container_exited(ctl_: Ctl, prefix: str) -> tuple[str, "object"]:
@@ -85,7 +86,7 @@ def _run_to_terminal_with_container_exited(ctl_: Ctl, prefix: str) -> tuple[str,
     assert_run_verified(status, rdir, container=f"ralphd-{run_id}", docker=REAL_DOCKER)
 
     container = f"ralphd-{run_id}"
-    deadline = time.time() + 30
+    deadline = time.time() + scaled(30)
     while time.time() < deadline and _container_running(container) is not False:
         time.sleep(0.5)
     assert _container_running(container) is False, (

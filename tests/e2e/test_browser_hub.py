@@ -43,6 +43,20 @@ from tests.event_wait import scaled
 
 PLAYWRIGHT_CLI = shutil.which("playwright-cli")
 
+# playwright-cli's own action and navigation deadlines (its defaults: 5 s and 60 s), which bound every
+# click, fill, eval and screenshot inside the browser, beneath the command timeout above it.
+PLAYWRIGHT_TIMEOUTS_MS = {"PLAYWRIGHT_MCP_TIMEOUT_ACTION": 5000, "PLAYWRIGHT_MCP_TIMEOUT_NAVIGATION": 60000}
+
+
+def playwright_env(env=None) -> dict[str, str]:
+    """The environment a playwright-cli command runs with: its action and navigation deadlines at the
+    agent class's wait scale (its own defaults at scale 1), unless that environment already names one.
+    The scale is the process's (tests.event_wait reads it at import, before the hermetic fixture drops it)."""
+    env = dict(os.environ if env is None else env)
+    for name, ms in PLAYWRIGHT_TIMEOUTS_MS.items():
+        env.setdefault(name, str(round(scaled(ms))))
+    return env
+
 
 def _default_artifacts_dir() -> Path:
     """Where screenshots go when `RALPHD_ARTIFACTS_DIR` is unset.
@@ -101,7 +115,8 @@ class Pw:
 
     def run(self, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
         cmd = ["playwright-cli", f"-s={self.session}", *args]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=scaled(timeout))
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=scaled(timeout),
+                              env=playwright_env())
 
     def _run(self, *args: str, timeout: int = 30, _retry: bool = True) -> subprocess.CompletedProcess:
         """`run()` plus the bounded, one-shot session-health reopen above."""
@@ -172,7 +187,7 @@ def pw():
 
 
 def _wait_for(session: Pw, expr: str, expected_substr: str, timeout=15):
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     last = ""
     while time.time() < deadline:
         last = session.eval_js(expr)
@@ -217,7 +232,7 @@ class _KeepRunDirMoving:
 
 
 def _wait_for_count_ge(session: Pw, expr: str, minimum: int, timeout=15):
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     last = 0
     while time.time() < deadline:
         raw = session.eval_js(expr)
@@ -555,7 +570,7 @@ def test_degraded_card_offers_a_retry_now_button_with_a_ticking_countdown(tmp_pa
         assert second != first, (first, second)
 
         pw.click("button.retry-now")
-        deadline = time.time() + 15
+        deadline = time.time() + scaled(15)
         posts = []
         while time.time() < deadline:
             posts = [(m, p) for m, p, _t in degraded_engine.requests if m == "POST"]
@@ -1285,7 +1300,7 @@ def test_run_list_is_sortable_and_defaults_to_newest_first(tmp_path, pw):
         # STATE / VERDICT sort in lifecycle order, not alphabetically
         pw.click('th[data-sort-key="state"]')
         lifecycle = ["aaa-newest", "bbb-oldest", "ccc-offset", "ddd-mid"]
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != lifecycle:
             time.sleep(0.2)
         assert _run_list_order(pw) == lifecycle, _run_list_order(pw)
@@ -1293,7 +1308,7 @@ def test_run_list_is_sortable_and_defaults_to_newest_first(tmp_path, pw):
 
         pw.click('th[data-sort-key="verdict"]')
         verdict_order = ["aaa-newest", "ccc-offset", "ddd-mid", "bbb-oldest"]
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != verdict_order:
             time.sleep(0.2)
         assert _run_list_order(pw) == verdict_order, _run_list_order(pw)
@@ -1301,12 +1316,12 @@ def test_run_list_is_sortable_and_defaults_to_newest_first(tmp_path, pw):
         # RUN column: plain alphabetical, reversible
         pw.click('th[data-sort-key="runId"]')
         alphabetical = ["aaa-newest", "bbb-oldest", "ccc-offset", "ddd-mid"]
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != alphabetical:
             time.sleep(0.2)
         assert _run_list_order(pw) == alphabetical, _run_list_order(pw)
         pw.click('th[data-sort-key="runId"]')
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and _run_list_order(pw) != list(reversed(alphabetical)):
             time.sleep(0.2)
         assert _run_list_order(pw) == list(reversed(alphabetical)), _run_list_order(pw)

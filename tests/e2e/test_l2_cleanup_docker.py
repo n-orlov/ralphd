@@ -20,6 +20,7 @@ import pytest
 
 from ralphd.testing import l2
 from ralphd.testing.l2.images import build_wheel
+from tests.event_wait import scaled
 
 pytestmark = [
     pytest.mark.docker,
@@ -39,7 +40,7 @@ def labelled(attempt: str) -> dict[str, list[str]]:
     out = {}
     for q in QUERIES:
         r = subprocess.run(["docker", *q, "--filter", f"label=ralphd.ci={attempt}"],
-                           capture_output=True, text=True, timeout=60, check=True)
+                           capture_output=True, text=True, timeout=scaled(60), check=True)
         out[q[0]] = r.stdout.split()
     return out
 
@@ -115,7 +116,7 @@ def test_a_sigkilled_session_is_reaped_by_the_next_session_start(placement, imag
         assert labelled(attempt)["ps"], "the killed session's containers should be running"
     finally:
         child.kill()          # SIGKILL: no finally, no teardown
-        child.wait(timeout=30)
+        child.wait(timeout=scaled(30))
     assert child.returncode == -signal.SIGKILL
     left = labelled(attempt)
     assert left["ps"] and left["network"] and left["volume"], \

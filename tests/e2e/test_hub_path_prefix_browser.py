@@ -139,7 +139,7 @@ def test_browser_renders_the_run_list_under_the_mount(proxied):
     pw = Pw(f"hub-prefix-{time.time_ns()}")
     try:
         pw.open(proxied.base + MOUNT + "/")
-        deadline = time.time() + 20
+        deadline = time.time() + scaled(20)
         rows = "0"
         while time.time() < deadline:
             rows = pw.eval_js("document.querySelectorAll('tbody tr').length")

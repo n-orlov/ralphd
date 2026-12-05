@@ -341,7 +341,7 @@ def _run_dropped_child_probe(container: str, names: list[str],
         argv.append(scratch)
     res = subprocess.run(
         [REAL_DOCKER, "exec", container, "python3", "-c", driver, *argv],
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=scaled(90))
     assert res.returncode == 0, res.stdout + res.stderr
     doc = json.loads(res.stdout)
     # the child really was fully dropped: real, effective AND saved uid the
@@ -382,7 +382,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
         f"chmod 700 {_NEGATIVE_CONTROL_DIR}; "
         f"chown -R 1000:1000 {_NEGATIVE_CONTROL_DIR}")
     res = subprocess.run([REAL_DOCKER, "exec", container, "sh", "-c", setup],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stdout + res.stderr
     try:
         doc = _run_dropped_child_probe(
@@ -405,7 +405,7 @@ def _assert_the_probe_can_actually_see_a_hole(container: str) -> None:
     finally:
         subprocess.run(
             [REAL_DOCKER, "exec", container, "rm", "-rf",
-             _NEGATIVE_CONTROL_DIR], capture_output=True, timeout=30)
+             _NEGATIVE_CONTROL_DIR], capture_output=True, timeout=scaled(30))
 
 
 def _assert_the_control_dir_parent_is_runtime_created_root_owned(
@@ -445,7 +445,7 @@ def _assert_the_control_dir_parent_is_runtime_created_root_owned(
         [REAL_DOCKER, "run", "--rm", "--label", f"ralphd.run={RALPHD_RUN_ID}",
          "--label", "ralphd.role=sibling", "--entrypoint", "stat", image,
          "-c", "%u:%g:%a", "/var/lib/ralphd"],
-        capture_output=True, text=True, timeout=120)
+        capture_output=True, text=True, timeout=scaled(120))
     assert absent.returncode != 0 and "No such file" in absent.stderr, (
         "/var/lib/ralphd exists in the job image itself -- the provenance "
         "this module and privsep's docstring record (runtime-created, not a "
@@ -458,7 +458,7 @@ def _assert_the_control_dir_parent_is_runtime_created_root_owned(
         [REAL_DOCKER, "exec", container, "stat", "-c", "%n %u:%g:%a",
          "/var/lib/ralphd", "/var/lib/ralphd/record",
          "/var/lib/ralphd/run-secrets"],
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, timeout=scaled(30))
     assert live.returncode == 0, live.stderr
     lines = dict(line.split(" ", 1) for line in live.stdout.strip().splitlines())
     assert lines["/var/lib/ralphd"] == "0:0:755", lines
@@ -470,7 +470,7 @@ def _assert_the_control_dir_parent_is_runtime_created_root_owned(
     umask = subprocess.run(
         [REAL_DOCKER, "exec", container, "sh", "-c",
          "grep ^Umask /proc/1/status"],
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, timeout=scaled(30))
     assert umask.returncode == 0, umask.stderr
     assert umask.stdout.split()[1] == "0022", umask.stdout
     out["engine-umask"] = umask.stdout.split()[1]
@@ -488,7 +488,7 @@ def _assert_the_control_dir_parent_is_runtime_created_root_owned(
              f"umask {umask_arg}; python -c 'from ralphd.engine import "
              "privsep; privsep.provision_control_credentials()' && "
              "stat -c %u:%g:%a /var/lib/ralphd"],
-            capture_output=True, text=True, timeout=180)
+            capture_output=True, text=True, timeout=scaled(180))
         assert made.returncode == 0, made.stderr
         got = made.stdout.strip()
         assert got.startswith("0:0:"), (
@@ -567,7 +567,7 @@ def _assert_dropped_child_cannot_reach_control_credential(
     def probe(*cmd: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [REAL_DOCKER, "exec", "--user", "1000:1000", container, *cmd],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=scaled(15))
 
     # (a) no readable process environ mentions either token value. Checked
     # against the REAL running iteration process specifically (`pgrep -f
@@ -707,7 +707,7 @@ def _assert_dropped_child_cannot_reach_control_credential(
                                     ("/var", "755"), ("/", "755")):
         stat = subprocess.run(
             [REAL_DOCKER, "exec", container, "stat", "-c", "%u:%g:%a",
-             anc_path], capture_output=True, text=True, timeout=15)
+             anc_path], capture_output=True, text=True, timeout=scaled(15))
         assert stat.returncode == 0, stat.stderr
         uid, gid, mode = stat.stdout.strip().split(":")
         assert uid == "0", (
@@ -746,7 +746,7 @@ def _assert_root_owned_credential_copy_matches_and_survived(
         stat = subprocess.run(
             [REAL_DOCKER, "exec", container, "stat", "-c", "%u:%g:%a",
              f"/var/lib/ralphd/control/{name}"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=scaled(15))
         assert stat.returncode == 0, stat.stderr
         # still root-owned and still 0600: the dropped child's unlink/
         # rename/link attempts left the entry exactly as provisioned
@@ -756,7 +756,7 @@ def _assert_root_owned_credential_copy_matches_and_survived(
         res = subprocess.run(
             [REAL_DOCKER, "exec", container, "cat",
              f"/var/lib/ralphd/control/{name}"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=scaled(15))
         assert res.returncode == 0, res.stderr
         assert res.stdout == expected, (
             f"the in-container {name} copy does not match the real "
@@ -928,7 +928,7 @@ def test_dropped_agent_child_cannot_reach_the_control_credential_after_resume(ct
     _wait_status(meta["apiUrl"], lambda s: s.get("state") == "running", timeout=30)
 
     res = subprocess.run([REAL_DOCKER, "stop", "-t", "5", container],
-                        capture_output=True, text=True, timeout=30)
+                        capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stderr
 
     # Deliberately NOT releasing the hold before resume this time (unlike

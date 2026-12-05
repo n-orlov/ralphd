@@ -11,12 +11,13 @@ import pytest
 
 from ralphd.testing import l2
 from ralphd.testing.l2.images import build_wheel
+from tests.event_wait import scaled
 
 
 def docker_up() -> bool:
     try:
         return subprocess.run(["docker", "version"], capture_output=True,
-                              timeout=60).returncode == 0
+                              timeout=scaled(60)).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

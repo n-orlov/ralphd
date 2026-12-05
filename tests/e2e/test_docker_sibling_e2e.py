@@ -132,7 +132,7 @@ def _docker_available() -> bool:
     if not REAL_DOCKER or not Path(DOCKER_SOCK).is_socket():
         return False
     return subprocess.run([REAL_DOCKER, "version"],
-                          capture_output=True, timeout=10).returncode == 0
+                          capture_output=True, timeout=scaled(10)).returncode == 0
 
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient,
@@ -199,7 +199,7 @@ def _reap_root_owned(target: Path) -> None:
          "--label", "ralphd.role=sibling",
          "-v", f"{_host_path(REPO)}:/reap", image,
          "sh", "-c", f"rm -rf /reap/{target.name}"],
-        capture_output=True, timeout=120)
+        capture_output=True, timeout=scaled(120))
 
 
 SESSION_MARKER = ".session-pid"
@@ -249,14 +249,14 @@ def _reap_stale_litter() -> None:
          "-v", f"{_host_path(REPO)}:/reap", base,
          "sh", "-c", "cd /reap && rm -rf " + " ".join(
              f"./{name}" for name in stale)],
-        capture_output=True, timeout=300)
+        capture_output=True, timeout=scaled(300))
 
 
 def _bridge_gateway() -> str:
     res = subprocess.run(
         [REAL_DOCKER, "network", "inspect", "bridge", "--format",
          "{{(index .IPAM.Config 0).Gateway}}"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert res.returncode == 0, res.stderr
     ip = res.stdout.strip()
     assert ip, "could not determine the docker0 bridge gateway address"
@@ -303,19 +303,19 @@ def test_image():
             res = subprocess.run(
                 [REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile"),
                  "-t", BASE_IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}", str(REPO)],
-                capture_output=True, text=True, timeout=1800)
+                capture_output=True, text=True, timeout=scaled(1800))
             assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
         res = subprocess.run(
             [REAL_DOCKER, "build", "-f", str(OVERLAY_DOCKERFILE),
              "--build-arg", f"BASE_IMAGE={BASE_IMAGE_TAG}",
              "-t", IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}",
              str(REPO / "tests")],
-            capture_output=True, text=True, timeout=300)
+            capture_output=True, text=True, timeout=scaled(300))
         assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
 
     def present() -> bool:
         return subprocess.run([REAL_DOCKER, "image", "inspect", IMAGE_TAG],
-                              capture_output=True, timeout=60).returncode == 0
+                              capture_output=True, timeout=scaled(60)).returncode == 0
 
     def remove() -> None:
         subprocess.run([REAL_DOCKER, "rmi", "-f", IMAGE_TAG], capture_output=True)
@@ -385,7 +385,7 @@ class Ctl:
             env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([str(RALPHCTL), "--json", *argv],
                               env=env or self.env,
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, timeout=scaled(timeout))
 
     def start(self, run_id: str, *, extra_env: dict | None = None,
                extra: tuple = (), timeout: int = 90) -> subprocess.CompletedProcess:
@@ -437,7 +437,7 @@ def ctl(work_root, gateway_ip, test_image):
 
 def _wait_status(api_url: str, predicate, timeout: float = 90,
                   interval: float = 0.4, headers: dict | None = None) -> dict:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     last: dict | None = None
     last_err = None
     while time.time() < deadline:
@@ -458,12 +458,12 @@ def _wait_status(api_url: str, predicate, timeout: float = 90,
 
 def _docker_exec(name: str, *cmd: str, timeout: int = 15) -> subprocess.CompletedProcess:
     return subprocess.run([REAL_DOCKER, "exec", name, *cmd],
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=scaled(timeout))
 
 
 def _container_running(name: str) -> bool | None:
     res = subprocess.run([REAL_DOCKER, "inspect", "--format", "{{.State.Running}}",
-                          name], capture_output=True, text=True, timeout=15)
+                          name], capture_output=True, text=True, timeout=scaled(15))
     if res.returncode != 0:
         return None
     return res.stdout.strip() == "true"
@@ -570,7 +570,7 @@ def test_resume_continues_after_container_stop(ctl, work_root):
         "job reached a terminal state before it could be stopped mid-run")
 
     res = subprocess.run([REAL_DOCKER, "stop", "-t", "5", container],
-                        capture_output=True, text=True, timeout=30)
+                        capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stderr
     assert _container_running(container) is False  # stopped, not removed
 

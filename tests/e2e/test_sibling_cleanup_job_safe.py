@@ -36,6 +36,7 @@ import pytest
 
 from ralphd.engine.loop import LoopSupervisor
 from tests.conftest import RALPHCTL
+from tests.event_wait import scaled
 
 REPO = Path(__file__).parent.parent.parent
 SKILL_MD = REPO / "examples" / "skills" / "toolchain-sibling" / "SKILL.md"
@@ -51,13 +52,13 @@ def _docker_available() -> bool:
     if not REAL_DOCKER or not Path(DOCKER_SOCK).is_socket():
         return False
     return subprocess.run([REAL_DOCKER, "version"],
-                          capture_output=True, timeout=10).returncode == 0
+                          capture_output=True, timeout=scaled(10)).returncode == 0
 
 
 def _local_image() -> str | None:
     for image in CANDIDATE_IMAGES:
         if subprocess.run([REAL_DOCKER, "image", "inspect", image],
-                          capture_output=True, timeout=30).returncode == 0:
+                          capture_output=True, timeout=scaled(30)).returncode == 0:
             return image
     return None
 
@@ -69,7 +70,7 @@ pytestmark = [pytest.mark.docker, pytest.mark.ambient,
 
 def d(*argv: str) -> subprocess.CompletedProcess:
     return subprocess.run([REAL_DOCKER, *argv], capture_output=True,
-                          text=True, timeout=120)
+                          text=True, timeout=scaled(120))
 
 
 def _exists(name: str) -> bool:
@@ -206,7 +207,7 @@ def test_documented_cleanup_removes_siblings_and_spares_the_job(
     assert "label=ralphd.role=sibling" in snippet
 
     res = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True,
-                         timeout=180,
+                         timeout=scaled(180),
                          env={**os.environ, "RALPHD_RUN_ID": fleet.run_id,
                               "PATH": os.environ["PATH"]})
     assert res.returncode == 0, res.stdout + res.stderr
@@ -229,7 +230,7 @@ def test_the_forbidden_form_really_does_delete_the_job_container(fleet):
     assert "ralphd.role" not in snippet
 
     res = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True,
-                         timeout=180,
+                         timeout=scaled(180),
                          env={**os.environ, "RALPHD_RUN_ID": fleet.run_id})
     assert res.returncode == 0, res.stdout + res.stderr
     assert not _exists(fleet.job), "the forbidden form spared the job container"
@@ -247,7 +248,7 @@ def test_ralphctl_stop_and_rm_still_reap_everything(fleet, tmp_path):
     env["RALPHD_REGISTRY"] = str(registry)
 
     res = subprocess.run([str(RALPHCTL), "stop", fleet.run_id], env=env,
-                         capture_output=True, text=True, timeout=180)
+                         capture_output=True, text=True, timeout=scaled(180))
     assert res.returncode == 0, res.stdout + res.stderr
     assert not _exists(fleet.job), "stop left the job container behind"
     for name in fleet.siblings:
@@ -257,7 +258,7 @@ def test_ralphctl_stop_and_rm_still_reap_everything(fleet, tmp_path):
     # `rm` reaps siblings created after the container went away, and the dir.
     late = fleet.add_sibling("late")
     res = subprocess.run([str(RALPHCTL), "rm", fleet.run_id, "--yes"], env=env,
-                         capture_output=True, text=True, timeout=180)
+                         capture_output=True, text=True, timeout=scaled(180))
     assert res.returncode == 0, res.stdout + res.stderr
     assert not _exists(late), "rm left a labeled sibling behind"
     assert not run_dir.exists()

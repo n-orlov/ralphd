@@ -43,11 +43,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from tests.event_wait import scaled
+
 JOB_BASE_ENV = "RALPHD_TEST_JOB_BASE"
 
 
 def _ok(docker: str, *args: str, timeout: int = 60) -> bool:
-    return subprocess.run([docker, *args], capture_output=True, timeout=timeout).returncode == 0
+    return subprocess.run([docker, *args], capture_output=True, timeout=scaled(timeout)).returncode == 0
 
 
 def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
@@ -66,7 +68,7 @@ def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
         if not _ok(docker, "image", "inspect", run_tag):
             if not _ok(docker, "image", "inspect", base):
                 res = subprocess.run([docker, "pull", "-q", base], capture_output=True,
-                                     text=True, timeout=1800)
+                                     text=True, timeout=scaled(1800))
                 assert res.returncode == 0, (f"{JOB_BASE_ENV}={base} could not be pulled: "
                                              + res.stderr[-2000:])
             _, tail = split_job_recipe((repo / JOB_DOCKERFILE).read_text())
@@ -76,11 +78,11 @@ def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
                 res = subprocess.run(
                     [docker, "build", "-q", "-f", str(recipe), "-t", run_tag,
                      *(labels or []), str(repo)],
-                    capture_output=True, text=True, timeout=1800)
+                    capture_output=True, text=True, timeout=scaled(1800))
             assert res.returncode == 0, (f"the job image's tail on {base}: "
                                          + res.stdout[-2000:] + res.stderr[-2000:])
     res = subprocess.run([docker, "tag", run_tag, tag], capture_output=True, text=True,
-                         timeout=60)
+                         timeout=scaled(60))
     assert res.returncode == 0, f"docker tag {run_tag} {tag}: {res.stderr[-2000:]}"
     return True
 

@@ -31,6 +31,7 @@ from tests.e2e.test_browser_hub import (
     _wait_for_count_ge,
     pw,
 )
+from tests.event_wait import scaled
 
 pytestmark = [pytest.mark.browser, pytest.mark.ambient,
               pytest.mark.skipif(_skip_reason() is not None, reason=_skip_reason() or "")]
@@ -130,7 +131,7 @@ def test_run_detail_browses_artifacts_and_opens_the_reflect_report(tmp_path, pw)
         assert pw.eval_js("document.querySelector('dialog.text-dialog').open") == "true"
 
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOGS) != "0":
             time.sleep(0.2)
         assert int(pw.eval_js(_DIALOGS)) == 0
@@ -144,7 +145,7 @@ def test_run_detail_browses_artifacts_and_opens_the_reflect_report(tmp_path, pw)
             "[data-artifact-key=\"suggestions\"]'); if (!el) return 'missing';"
             " el.focus();"
             " return document.activeElement === el ? 'focused' : 'lost'; })()")
-        deadline = time.time() + 40
+        deadline = time.time() + scaled(40)
         body = ""
         while time.time() < deadline and "suggestions.diff" not in body:
             if pw.eval_js(focus_js).strip('"') != "focused":
@@ -510,7 +511,7 @@ def test_run_detail_approach_history_expands_a_previous_approach(tmp_path, pw):
         assert dialog_body == approach_view(
             registry, "run-approach-hist", 1)["findings"]["text"]
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOGS) != "0":
             time.sleep(0.2)
 
@@ -602,7 +603,7 @@ def test_run_detail_opens_the_fault_dialog_from_the_badge(tmp_path, pw):
         assert int(pw.eval_js(_DIALOGS)) == 1             # ...behind ONE dialog
         assert pw.eval_js("document.querySelector('dialog.text-dialog').open") == "true"
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOGS) != "0":
             time.sleep(0.2)
         assert int(pw.eval_js(_DIALOGS)) == 0
@@ -618,7 +619,7 @@ def test_run_detail_opens_the_fault_dialog_from_the_badge(tmp_path, pw):
             "(() => { const el = document.querySelector('button.fault-badge"
             "[data-fault-badge=\"infra-wait\"]'); el.focus();"
             " return document.activeElement === el ? 'focused' : 'lost'; })()")
-        deadline = time.time() + 40
+        deadline = time.time() + scaled(40)
         body = ""
         while time.time() < deadline and "signature: dns" not in body:
             if pw.eval_js(focus_js).strip('"') != "focused":
@@ -775,7 +776,7 @@ def test_run_detail_opens_the_cost_dialog_from_the_cost_cell(tmp_path, pw):
         assert int(pw.eval_js(_DIALOGS)) == 1             # ...behind ONE dialog
         assert pw.eval_js("document.querySelector('dialog.text-dialog').open") == "true"
         pw.click(".text-dialog .dialog-close button")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOGS) != "0":
             time.sleep(0.2)
         assert int(pw.eval_js(_DIALOGS)) == 0
@@ -791,7 +792,7 @@ def test_run_detail_opens_the_cost_dialog_from_the_cost_cell(tmp_path, pw):
             "(() => { const el = document.querySelector('button.cost-cell');"
             " el.focus();"
             " return document.activeElement === el ? 'focused' : 'lost'; })()")
-        deadline = time.time() + 40
+        deadline = time.time() + scaled(40)
         body = ""
         while time.time() < deadline and "505,628" not in body:
             if pw.eval_js(focus_js).strip('"') != "focused":
@@ -847,7 +848,7 @@ def _row_run_ids(session: Pw) -> list[str]:
 
 
 def _wait_until_gone(session: Pw, run_id: str, timeout=20):
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     ids: list[str] = []
     while time.time() < deadline:
         ids = _row_run_ids(session)
@@ -913,7 +914,7 @@ def test_run_list_and_detail_delete_a_run_behind_a_confirm_dialog(tmp_path, pw):
         assert int(pw.eval_js(_DIALOG_COUNT)) == 1
         pw.screenshot(SCREENSHOTS_DIR / "30-delete-confirm.png")
         pw.click("#delete-cancel")
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         while time.time() < deadline and pw.eval_js(_DIALOG_COUNT) != "0":
             time.sleep(0.2)
         assert int(pw.eval_js(_DIALOG_COUNT)) == 0
