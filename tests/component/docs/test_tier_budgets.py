@@ -1341,8 +1341,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The Docker Hub login's guard adds eight unit tests (fast and smoke +8): 11469 and 9460.
     # The docker tier's prebuilt job base (job-base role, tests/docker_image_share.py): +3 nodes in
     # tests/component/distributed/test_l2_images.py and +4 in tests/component/engine/test_docker_image_share.py -> fast, smoke +7.
-    "fast": {"tests": 11476, "modules": 632},
-    "smoke": {"tests": 9467, "modules": 501},
+    # The native-arch image split (one node at a time in Prepare and the images job, ralphd/ci never pushes): planted
+    # guard cases in test_jenkinsfile_guard.py and test_jenkinsfile_gate_guard.py, measured `-m fast --collect-only`
+    # -> 11494/632, `-m smoke` -> 9469/501.
+    "fast": {"tests": 11494, "modules": 632},
+    "smoke": {"tests": 9469, "modules": 501},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1379,7 +1382,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # engine/prd_brief.py, measured `-m unit --collect-only` -> 1547/83; its review
     # fixes' retry tests, measured -> 1550/83.
     # The Docker Hub login's guard (eight tests in test_jenkinsfile_guard.py), measured -> 1645/83.
-    "unit": {"tests": 1645, "modules": 83},
+    # The native-arch image split's unit guards (Prepare one node at a time, no push from ralphd/ci), measured -> 1653/83.
+    "unit": {"tests": 1653, "modules": 83},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1516,7 +1520,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # loop, fault and runner tests, measured -> 8725/541.
     # +27 nodes and +1 module for the extended plan, ci/extended_plan.py (see above).
     # +7 nodes for the docker tier's prebuilt job base (see above).
-    "component": {"tests": 9863, "modules": 548},
+    # The native-arch image split's planted gate-guard cases, measured `-m component --collect-only` -> 9865/548.
+    "component": {"tests": 9865, "modules": 548},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
