@@ -488,7 +488,10 @@ def test_doctor_on_a_checkout_says_so(tmp_path):
     v = json.loads(res.stdout)["imageStaleness"]
     assert v["inputs"] == image.INPUTS_CHECKOUT
     assert v["sourceRoot"] == str(REPO)
-    assert image.PACKAGED_DIR_NAME not in res.stdout
+    # no path in the record names the packaged directory (as a path segment: a checkout under a
+    # workspace such as ``..._proof_images2`` merely contains the letters)
+    paths = [x for x in v.values() if isinstance(x, str) and os.sep in x]
+    assert not any(image.PACKAGED_DIR_NAME in Path(x).parts for x in paths), paths
 
 
 # ------------------------------------------------------- the real wheel build
