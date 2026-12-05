@@ -1113,6 +1113,13 @@ class LiveRun:
             "RALPHD_PORT": str(port),
             **_resolved_home_env(self.home, stub_env),
         })
+        # The startup watchdog a test shortens to provoke an infra hang is a
+        # deadline the engine's own first LLM call must also beat: on a slow
+        # agent a healthy attempt missed a literal 1 s and was retried as a
+        # third hang. It scales with the agent class (1 on a fast agent:
+        # unchanged there).
+        if v := env.get("RALPHD_INFRA_STARTUP_TIMEOUT"):
+            env["RALPHD_INFRA_STARTUP_TIMEOUT"] = repr(_event_wait.scaled(float(v)))
         self.proc = subprocess.Popen([str(RALPHD_ENGINE)], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True)
