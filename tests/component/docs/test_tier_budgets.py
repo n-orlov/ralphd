@@ -1339,7 +1339,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Cure for the EXTENDED sweep build (the arm64 worker's image step on a pool agent whose docker config is owner-only): +2 nodes in tests/component/docs/test_host_scripts_on_a_bare_agent.py, measured `-m fast --collect-only` -> 11434/631, `-m smoke` -> 9425/500, `-m component` -> 9821/547.
     # Extended shard plan (ci/extended_plan.py): +27 nodes in tests/component/docs/test_extended_plan.py (+1 module) -> fast +27, smoke +27, component +27 over the ceilings above.
     # The Docker Hub login's guard adds eight unit tests (fast and smoke +8): 11469 and 9460.
-    "fast": {"tests": 11469, "modules": 631},
+    "fast": {"tests": 11469, "modules": 632},
     "smoke": {"tests": 9460, "modules": 501},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,

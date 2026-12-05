@@ -922,7 +922,7 @@ def test_the_full_matrix_runs_only_when_extended_or_nightly():
     assert "shardBranch(extendedShards[i])" in gate
     # extendedShards is read from the plan only when CI_NIGHTLY is true (the full matrix).
     start = code.index("planShards.size() + ' shards in the plan'")
-    assert 0 < code.index("if (nightly) {", start) - start < code.index("extendedShards << [") - start
+    assert 0 < code.index("if (env.CI_NIGHTLY == 'true') {", start) - start < code.index("extendedShards << [") - start
     assert "params.EXTENDED ||" in code
 
 
