@@ -99,7 +99,8 @@ def test_the_scan_covers_the_layers_below_e2e_and_leaves_e2e_out():
         tier_layers.map_id(node, rename_map).split("::", 1)[0]
         for marker in ("docker", "browser")
         for node in tier_layers.reference_ids(REPO)[marker]}
-    assert len(reference) == 35
+    # 37: the hub's browser tests are three modules since the extended shard split
+    assert len(reference) == 37
     assert {tier_layers.layer_of(m) for m in reference} == {"e2e"}
     scanned = set(ratchets.scanned_modules(REPO))
     assert not {m for m in scanned if tier_layers.layer_of(m) == "e2e"}

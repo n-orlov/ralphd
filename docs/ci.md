@@ -335,7 +335,13 @@ variants the gate does not run: `tests/e2e/test_l2_install_variants_docker.py` a
 Browser full lanes are retired (build #61 ran them for about 87 minutes end to end). Extended shards run
 in the Gate's one parallel map beside the gate shards, through the same lane wrapper, each in its own container
 with the cpus, memory, shm, pids and minutes its selection records in the plan, so a node class changes
-them in data. `ci/extended_plan.py` generates the plan (`--build-url` reads a build's JUnit XML for durations)
+them in data. A selection may also record its own `target_seconds`: `browser-ext` cuts at 500 seconds against
+the plan's 900, so its modules run side by side. The hub's browser tests are three modules for the same
+reason, `tests/e2e/test_browser_hub.py` (the run list and run states; it also holds the harness the other
+browser modules import), `test_browser_hub_detail_tasks.py` (tasks, steering, the timeline, the state
+documents) and `test_browser_hub_detail_dialogs.py` (artifacts, faults, cost, deleting a run, the
+collapsible history), each about 420 to 480 recorded seconds; as one module they were the browser
+selection's floor at about 1300. `ci/extended_plan.py` generates the plan (`--build-url` reads a build's JUnit XML for durations)
 and prints the shard a stage runs (`--shard <id>`); Prepare reads it through `ci/jenkins-plan.sh "$PY_IMAGE" extended`.
 A shard's `l2` flag (its modules build an L2 stack, about 8 to 9 GB of sibling containers) decides whether it takes the
 per-node lock. `tests/component/docs/test_extended_plan.py` guards the plan: every e2e and browser node is in

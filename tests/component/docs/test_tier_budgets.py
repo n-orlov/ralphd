@@ -1540,7 +1540,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 028 retry: +4 component nodes in test_report_step_containers.py (no bash on the agent,
     # reap and coverage under the agent PATH, the post block's sh steps), measured `--collect-only`
     # -> fast 11190, smoke 9185, component 9616.
-    "e2e": {"tests": 169, "modules": 43},
+    # The browser hub split (tests/e2e/test_browser_hub.py into three modules by theme, so the
+    # extended browser shards run them side by side): +0 nodes / +2 modules -> 169/45.
+    "e2e": {"tests": 169, "modules": 45},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

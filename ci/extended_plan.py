@@ -13,7 +13,8 @@ worker the label parameter names. Full proof is the gate's shards plus these.
     ci/extended_plan.py --junit <dir-or-file> ...   # the same, from local junit XML
 
 A selection is one marker expression, the image and label parameter its shards use, and the
-resources of a shard (cpus, memory, shm, pids, minutes). Resources are data: a bigger or smaller
+resources of a shard (cpus, memory, shm, pids, minutes), and optionally its own `target_seconds`
+(else the plan's). Resources are data: a bigger or smaller
 worker is a plan edit (or a re-cut), never a Jenkinsfile edit. The label itself is never in the
 plan, only the NAME of the Jenkins parameter that carries it (EXTENDED_AGENT_LABEL).
 
@@ -56,6 +57,9 @@ SELECTIONS: dict[str, dict] = {
         "docker": False,
         "image": "browser",
         "resources": {"cpus": 3, "memory": "6g", "shm": "1g", "pids": 4096, "minutes": 55},
+        # a browser module's tests are short and its setup is a page, not an image: cut finer, so
+        # the hub's modules run side by side instead of one long shard
+        "target_seconds": 500.0,
     },
 }
 
@@ -108,7 +112,7 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], seconds: Mapping[str
         for l2 in (True, False):
             group = {m: seconds.get(m, sp.DEFAULT_NODE_SECONDS) for m in modules
                      if uses_l2_stack(m, root) is l2}
-            for shard in sp.cut(group, target=target, count=None):
+            for shard in sp.cut(group, target=spec.get("target_seconds", target), count=None):
                 shards.append({"l2": l2, "recorded_seconds": round(sum(t for _, t in shard), 1),
                                "modules": [m for m, _ in shard]})
         width = max(2, len(str(len(shards))))
