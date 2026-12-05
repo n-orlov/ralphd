@@ -187,9 +187,10 @@ def waitScaleFor(String label) {
   return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
 }
 
-// The label a plan shard's node() takes: the plan names the parameter.
+// The label a plan shard's node() takes: the plan names the parameter. An extended shard whose
+// plan placement is `gate` (a worker class, never a node) takes the gate's label of its kind.
 def shardLabel(Map shard) {
-  if (shard.ext) {
+  if (shard.ext && shard.placement != 'gate') {
     return extendedLabel()
   }
   return shard.docker ? dockerAgentLabel() : agentLabel()
@@ -419,7 +420,7 @@ def stageLabels() {
   for (int i = 0; i < lanes.size(); i++) {
     labels << laneLabel(lanes[i])
   }
-  if (env.CI_NIGHTLY == 'true') {
+  if (env.CI_NIGHTLY == 'true' && extendedPlacementInUse()) {
     labels << extendedLabel()
     def arches = extendedArches()
     for (int i = 0; i < arches.size(); i++) {
@@ -436,6 +437,19 @@ def stageLabels() {
     }
   }
   return distinct
+}
+
+// Whether a selected extended shard asks for the `extended` placement class. When every selected one
+// is placed on the gate's labels, the extended label (and its EXTENDED_ARCHES) is not a stage label,
+// so the wheelhouses follow from the placement classes in use.
+def extendedPlacementInUse() {
+  for (int i = 0; i < extendedShards.size(); i++) {
+    def s = extendedShards[i]
+    if (s.placement != 'gate' && stageSelected([s.id, s.selection, 'extended'])) {
+      return true
+    }
+  }
+  return false
 }
 
 // The wheelhouse of each architecture the other stage labels run on, one node of each label
@@ -754,12 +768,12 @@ pipeline {
                 def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
                 for (int i = 0; i < ext.size(); i++) {
                   def f = ext[i].trim().split('\t')
-                  if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  if (f.size() < 13 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
                     error('the extended plan printed a line that is not a shard: ' + ext[i])
                   }
                   extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
                                      l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
-                                     pids: f[10], minutes: f[11] as int, ext: true]
+                                     pids: f[10], minutes: f[11] as int, placement: f[12], ext: true]
                 }
                 echo extendedShards.size() + ' extended shards in the plan'
               }

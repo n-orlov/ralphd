@@ -23,6 +23,13 @@ A shard with `l2: true` holds a module that builds an L2 stack (the harness name
 rest so the Jenkinsfile can serialise them per node (the `ralphd-l2-<node>` lock) while the
 job-container-only shards run free. A module is never split between shards.
 
+A shard's `placement` is the class of worker it asks for, never a node: `extended` (the default,
+the selection's label parameter) or `gate` (the gate's own label of the same kind, DOCKER_AGENT_LABEL
+for a docker shard, AGENT_LABEL otherwise). The plan's top-level `placement` maps a module to a
+class other than `extended`; a re-cut keeps that map and cuts each class apart, so a shard never
+mixes classes. The Jenkinsfile prepares a wheelhouse for each class in use, so the architectures
+follow from the classes and EXTENDED_ARCHES stays empty.
+
 Stdlib only. The guard (`plan_problems`) is run on the real tree by
 tests/component/docs/test_extended_plan.py.
 """
@@ -70,6 +77,10 @@ GATE_EXPRESSIONS = ("e2e and gate", "e2e and browser and gate")
 FULL_MARKERS = ("e2e", "browser")
 
 
+# The worker classes a shard can ask for. `extended` is the selection's label parameter.
+PLACEMENTS = ("extended", "gate")
+DEFAULT_PLACEMENT = "extended"
+
 # A module whose source names one of these builds an L2 stack (the session fixture or the harness).
 L2_SOURCE_MARKERS = ("l2_stack", "ralphd.testing.l2", "ralphd.testing import l2")
 
@@ -103,31 +114,46 @@ def uses_l2_stack(module: str, root: Path = REPO_ROOT) -> bool:
     return any(marker in text for marker in L2_SOURCE_MARKERS)
 
 
+def placement_of(plan: Mapping, module: str) -> str:
+    """The worker class the plan's `placement` map gives a module (`extended` when unmapped)."""
+    return plan.get("placement", {}).get(module, DEFAULT_PLACEMENT)
+
+
 def build_plan(nodes_by_selection: Mapping[str, list[str]], seconds: Mapping[str, float], *,
-               target: float = DEFAULT_TARGET_SECONDS, source: str, root: Path = REPO_ROOT) -> dict:
+               target: float = DEFAULT_TARGET_SECONDS, source: str, root: Path = REPO_ROOT,
+               placement: Mapping[str, str] | None = None) -> dict:
+    placement = dict(placement or {})
     selections: dict = {}
     for name, spec in SELECTIONS.items():
         modules = sorted({sp.module_of(n) for n in nodes_by_selection[name]})
         shards: list[dict] = []
         for l2 in (True, False):
-            group = {m: seconds.get(m, sp.DEFAULT_NODE_SECONDS) for m in modules
-                     if uses_l2_stack(m, root) is l2}
-            for shard in sp.cut(group, target=spec.get("target_seconds", target), count=None):
-                shards.append({"l2": l2, "recorded_seconds": round(sum(t for _, t in shard), 1),
-                               "modules": [m for m, _ in shard]})
+            for where in PLACEMENTS:
+                group = {m: seconds.get(m, sp.DEFAULT_NODE_SECONDS) for m in modules
+                         if uses_l2_stack(m, root) is l2
+                         and placement.get(m, DEFAULT_PLACEMENT) == where}
+                for shard in sp.cut(group, target=spec.get("target_seconds", target), count=None):
+                    shards.append({"l2": l2, "placement": where,
+                                   "recorded_seconds": round(sum(t for _, t in shard), 1),
+                                   "modules": [m for m, _ in shard]})
         width = max(2, len(str(len(shards))))
         for i, shard in enumerate(shards, 1):
             shard["id"] = f"{name}-{i:0{width}d}"
         selections[name] = {**spec, "shards": [
-            {"id": s["id"], "l2": s["l2"], "recorded_seconds": s["recorded_seconds"],
-             "modules": s["modules"]} for s in shards]}
-    return {"schema": SCHEMA, "target_seconds": target, "seconds_source": source,
-            "module_seconds": {m: round(t, 1) for m, t in sorted(seconds.items())},
-            "selections": selections}
+            {"id": s["id"], "l2": s["l2"],
+             **({"placement": s["placement"]} if s["placement"] != DEFAULT_PLACEMENT else {}),
+             "recorded_seconds": s["recorded_seconds"], "modules": s["modules"]} for s in shards]}
+    plan = {"schema": SCHEMA, "target_seconds": target, "seconds_source": source,
+            "module_seconds": {m: round(t, 1) for m, t in sorted(seconds.items())}}
+    if placement:
+        plan["placement"] = dict(sorted(placement.items()))
+    plan["selections"] = selections
+    return plan
 
 
 def emit_lines(plan: Mapping) -> list[str]:
-    """id, selection, label parameter, docker, seconds, l2, image, cpus, memory, shm, pids, minutes."""
+    """id, selection, label parameter, docker, seconds, l2, image, cpus, memory, shm, pids, minutes,
+    placement (the worker class: `extended` or `gate`)."""
     out = []
     for name, sel in plan["selections"].items():
         r = sel["resources"]
@@ -136,7 +162,7 @@ def emit_lines(plan: Mapping) -> list[str]:
                 s["id"], name, sel["label_parameter"], "true" if sel["docker"] else "false",
                 str(s["recorded_seconds"]), "true" if s["l2"] else "false", sel["image"],
                 str(r["cpus"]), str(r["memory"]), str(r.get("shm") or "-"), str(r["pids"]),
-                str(r["minutes"])]))
+                str(r["minutes"]), s.get("placement", DEFAULT_PLACEMENT)]))
     return out
 
 
@@ -156,7 +182,9 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
       * a full node (e2e or browser) that no gate shard and no extended shard runs, or that both run;
       * an extended module that is in two shards, or collects nothing in its selection;
       * a gate-plan module whose shard marker picks a node the extended plan also picks;
-      * a shard whose `l2` flag disagrees with its modules (an L2 module outside the lock)."""
+      * a shard whose `l2` flag disagrees with its modules (an L2 module outside the lock);
+      * a placement that is not a known worker class, a shard whose placement disagrees with the
+        plan's `placement` map for one of its modules, or a mapped module that is in no shard."""
     problems: list[str] = []
     selections = plan.get("selections", {})
     homes: dict[str, dict[str, list[str]]] = {}
@@ -173,11 +201,27 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
                     problems.append(f"{name}: shard {s['id']} has l2={s['l2']} but module "
                                     f"{module} {'uses' if uses_l2_stack(module, root) else 'does not use'} "
                                     "an L2 stack")
+        for s in selections[name]["shards"]:
+            where = s.get("placement", DEFAULT_PLACEMENT)
+            if where not in PLACEMENTS:
+                problems.append(f"{name}: shard {s['id']} asks for placement {where!r}, "
+                                f"not one of {', '.join(PLACEMENTS)}")
+            for module in s["modules"]:
+                if placement_of(plan, module) != where:
+                    problems.append(f"{name}: shard {s['id']} has placement {where!r} but the "
+                                    f"plan places module {module} on {placement_of(plan, module)!r}")
         if selections[name].get("marker") != SELECTIONS[name]["marker"]:
             problems.append(f"{name}: marker is {selections[name].get('marker')!r}, "
                             f"want {SELECTIONS[name]['marker']!r}")
     if problems and any("no such selection" in p for p in problems):
         return problems
+    planned = {m for sel in selections.values() for s in sel["shards"] for m in s["modules"]}
+    for module, where in sorted(plan.get("placement", {}).items()):
+        if where not in PLACEMENTS:
+            problems.append(f"placement: module {module} is placed on {where!r}, "
+                            f"not one of {', '.join(PLACEMENTS)}")
+        if module not in planned:
+            problems.append(f"placement: module {module} is in no extended shard")
     gate_modules = {m for sel in gate_plan["selections"].values() if sel["marker"] == "e2e and gate"
                     for s in sel["shards"] for m in s["modules"]}
     seen: dict[str, set[str]] = {name: set() for name in SELECTIONS}
@@ -261,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
             seconds.update(per_module)
             source = args.build_url or "local junit"
         plan = build_plan(nodes, seconds, target=args.target_seconds or DEFAULT_TARGET_SECONDS,
-                          source=source)
+                          source=source, placement=old.get("placement", {}))
         args.out.write_text(dump_plan(plan), encoding="utf-8")
         print(f"wrote {args.out}: " + ", ".join(
             f"{n} {len(s['shards'])} shards" for n, s in plan["selections"].items()))

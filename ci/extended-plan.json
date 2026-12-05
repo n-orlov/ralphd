@@ -47,6 +47,14 @@
   "tests/e2e/test_task_failure_kind_surfaces_browser.py": 13.0,
   "tests/e2e/test_tasks_record_docker.py": 300.0
  },
+ "placement": {
+  "tests/e2e/test_cli_dead_container_report_docker.py": "gate",
+  "tests/e2e/test_commit_scan_hooks_docker.py": "gate",
+  "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py": "gate",
+  "tests/e2e/test_engine_uid_docker.py": "gate",
+  "tests/e2e/test_run_secrets_key_store_docker.py": "gate",
+  "tests/e2e/test_steer_docker.py": "gate"
+ },
  "selections": {
   "e2e-ext": {
    "marker": "e2e and not gate and not browser",
@@ -92,6 +100,7 @@
     {
      "id": "e2e-ext-04",
      "l2": false,
+     "placement": "gate",
      "recorded_seconds": 900.0,
      "modules": [
       "tests/e2e/test_cli_dead_container_report_docker.py",
@@ -102,6 +111,7 @@
     {
      "id": "e2e-ext-05",
      "l2": false,
+     "placement": "gate",
      "recorded_seconds": 900.0,
      "modules": [
       "tests/e2e/test_commit_scan_hooks_docker.py",

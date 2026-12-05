@@ -351,7 +351,15 @@ A shard's `l2` flag (its modules build an L2 stack, about 8 to 9 GB of sibling c
 per-node lock. `tests/component/docs/test_extended_plan.py` guards the plan: every e2e and browser node is in
 exactly one of the gate and the extended plan and in exactly one shard of it, no module is in both, and a
 module that builds a stack is in an `l2` shard. The "N/M shards passed" line, Risky paths and the coverage
-merge count the gate and extended shards each once. The extended shards ask for `EXTENDED_AGENT_LABEL`.
+merge count the gate and extended shards each once. The extended shards ask for `EXTENDED_AGENT_LABEL`,
+unless the plan places them otherwise: a shard's `placement` is a worker class, never a node, either
+`extended` (the default) or `gate`, the gate's own label of its kind (`DOCKER_AGENT_LABEL` for a docker shard,
+`AGENT_LABEL` otherwise). The plan's top-level `placement` maps a module to its class, a re-cut keeps the map and
+never mixes classes in a shard, and the guard rejects an unknown class, a shard that disagrees with its modules'
+class and a mapped module in no shard. The docker shards whose modules each build the stub overlay on the job
+base are placed on `gate`, where that base is already warm. Prepare prepares the extended label's wheelhouses
+(and `EXTENDED_ARCHES`) only while a selected shard still asks for `extended`, so the architectures follow from
+the classes in use.
 Concurrent shards on one node are bounded by its executors: with the plan's 3 CPUs and 6 GB per shard, 4
 executors of 12 cores and 64 GB, or 2 of 8 cores and 16 GB, stay inside the node; the container limits
 do not bound sibling containers or `docker build`, which run in the host daemon, hence the lock.

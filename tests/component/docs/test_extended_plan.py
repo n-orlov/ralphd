@@ -102,14 +102,26 @@ def test_a_shards_resources_are_the_selections_and_hold_a_node_of_sixteen_gigaby
 
 # --- the emitted lines the Jenkinsfile reads -------------------------------------------------
 
-def test_emit_prints_one_tab_separated_line_per_shard_with_twelve_fields(plan):
+def test_emit_prints_one_tab_separated_line_per_shard_with_thirteen_fields(plan):
     lines = ep.emit_lines(plan)
     shards = [s for sel in plan["selections"].values() for s in sel["shards"]]
     assert len(lines) == len(shards)
     for line in lines:
         f = line.split("\t")
-        assert len(f) == 12
+        assert len(f) == 13
         assert f[2] == "EXTENDED_AGENT_LABEL" and f[3] in ("true", "false") and f[5] in ("true", "false")
+        assert f[12] in ep.PLACEMENTS
+
+
+def test_the_placement_names_a_worker_class_never_a_node(plan):
+    """A shard asks for a class (`extended`, or `gate`: the gate's own label of its kind); the plan
+    maps modules to classes and each shard's placement agrees with its modules."""
+    assert set(plan.get("placement", {}).values()) <= set(ep.PLACEMENTS)
+    by_id = {l.split("\t")[0]: l.split("\t")[12] for l in ep.emit_lines(plan)}
+    for sel in plan["selections"].values():
+        for s in sel["shards"]:
+            assert {ep.placement_of(plan, m) for m in s["modules"]} == {by_id[s["id"]]}, s["id"]
+    assert "gate" in by_id.values(), "the plan places the stub-image docker shards on the gate's label"
 
 
 def test_emit_marks_the_browser_shards_without_docker_and_with_a_shared_memory_size(plan):
@@ -214,6 +226,38 @@ def test_a_plan_without_a_selection_fails_the_guard(plan, membership, gate_plan)
     assert any("no such selection" in p for p in ep.plan_problems(planted, membership, gate_plan))
 
 
+def test_an_unknown_placement_class_fails_the_guard(plan, membership, gate_plan):
+    planted = copy.deepcopy(plan)
+    shard = _first_shard(planted, "e2e-ext")
+    shard["placement"] = "some-node"
+    for m in shard["modules"]:
+        planted.setdefault("placement", {})[m] = "some-node"
+    problems = ep.plan_problems(planted, membership, gate_plan)
+    assert any("not one of extended, gate" in p for p in problems), problems[:3]
+
+
+def test_a_shard_whose_placement_disagrees_with_its_modules_fails_the_guard(plan, membership, gate_plan):
+    planted = copy.deepcopy(plan)
+    _first_shard(planted, "browser-ext")["placement"] = "gate"
+    problems = ep.plan_problems(planted, membership, gate_plan)
+    assert any("has placement 'gate' but the plan places module" in p for p in problems), problems[:3]
+
+
+def test_a_placed_module_in_no_shard_fails_the_guard(plan, membership, gate_plan):
+    planted = copy.deepcopy(plan)
+    planted.setdefault("placement", {})["tests/e2e/test_gone_docker.py"] = "gate"
+    problems = ep.plan_problems(planted, membership, gate_plan)
+    assert any("module tests/e2e/test_gone_docker.py is in no extended shard" in p
+               for p in problems), problems[:3]
+
+
+def test_a_recut_keeps_each_placement_class_in_its_own_shards(plan, membership, gate_plan):
+    nodes = ep.select_nodes(membership)
+    built = ep.build_plan(nodes, {}, target=300, source="test", placement=plan.get("placement", {}))
+    assert built.get("placement") == plan.get("placement")
+    assert ep.plan_problems(built, membership, gate_plan) == []
+
+
 def test_a_plan_built_from_a_collection_passes_its_own_guard(membership, gate_plan):
     nodes = ep.select_nodes(membership)
     built = ep.build_plan(nodes, {}, target=300, source="test")
@@ -247,7 +291,7 @@ def test_the_stage_and_worker_parameters_default_to_nothing_changed():
 
 def test_the_jenkinsfile_names_no_node_literal_for_the_extended_shards():
     text = JENKINSFILE.read_text()
-    for name in ("extendedLabel", "shardLabel", "stageLabels"):
+    for name in ("extendedLabel", "shardLabel", "stageLabels", "extendedPlacementInUse"):
         body = re.search(r"\ndef " + name + r"\(.*?\n}\n", text, re.S).group(0)
         assert not re.search(r"""(?:label|node)\s*\(?\s*['"][^'"]+['"]""", body.replace("DEFAULT_AGENT_LABEL", "")), name
     assert "pixel" not in text.lower()
@@ -259,6 +303,20 @@ def test_the_extended_shards_fall_back_to_the_docker_label_when_the_worker_label
     text = JENKINSFILE.read_text()
     body = re.search(r"\ndef extendedLabel\(.*?\n}\n", text, re.S).group(0)
     assert "params.EXTENDED_AGENT_LABEL" in body and "dockerAgentLabel()" in body
+
+
+def test_a_gate_placed_extended_shard_takes_the_gates_label_and_drops_the_extended_wheelhouses():
+    """The plan's placement class picks the label; Prepare visits the extended label (and its
+    EXTENDED_ARCHES) only while a selected extended shard still asks for it."""
+    text = JENKINSFILE.read_text()
+    label = re.search(r"\ndef shardLabel\(.*?\n}\n", text, re.S).group(0)
+    assert "shard.ext && shard.placement != 'gate'" in label
+    assert "shard.docker ? dockerAgentLabel() : agentLabel()" in label
+    labels = re.search(r"\ndef stageLabels\(.*?\n}\n", text, re.S).group(0)
+    assert "env.CI_NIGHTLY == 'true' && extendedPlacementInUse()" in labels
+    in_use = re.search(r"\ndef extendedPlacementInUse\(.*?\n}\n", text, re.S).group(0)
+    assert "s.placement != 'gate' && stageSelected([s.id, s.selection, 'extended'])" in in_use
+    assert "f.size() < 13" in text and "placement: f[12]" in text
 
 
 def test_the_l2_lock_is_taken_by_an_l2_extended_shard_only_while_the_parameter_is_on():
