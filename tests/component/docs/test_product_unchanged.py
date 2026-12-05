@@ -16,11 +16,14 @@ REPO = Path(__file__).resolve().parents[3]
 
 # The non-test src/ files the branch may change, and why. A new entry needs a reason that is not a
 # new behaviour: the product's only behaviour changes are F.1 (runner.py cleanup) and F.2 (the
-# engine API's port reporting), plus the version.
+# engine API's port reporting), plus the version and E.3's `--no-detach` follower fix.
 ALLOWLIST: dict[str, str] = {
     "src/ralphd/__init__.py": "the version file (G)",
     "src/ralphd/engine/runner.py": "F.1: the cleanup never signals the caller's own process group",
     "src/ralphd/engine/main.py": "F.2: the API binds port 0 on request and writes `api.port`",
+    "src/ralphd/cli/main.py": ("E.3: `start --no-detach` keeps retrying the event stream while "
+                               "the job container runs, so a slow API bind no longer ends it "
+                               "with exit 1 on a job that later verifies"),
     "src/ralphd/ambient_home_allowlist.py": ("two reasoned entries for the scripted pi body that "
                                              "moved under src/ralphd/testing/: a table a guard "
                                              "reads, not behaviour"),
@@ -105,7 +108,7 @@ def test_allowlisted_testing_docs_and_test_paths_are_not_flagged():
 
 @pytest.mark.parametrize("extra", [
     "src/ralphd/engine/loop.py",
-    "src/ralphd/cli/main.py",
+    "src/ralphd/cli/hub.py",
     "src/ralphd/new_module.py",
     "src/ralphd/testing_not/x.py",
 ])

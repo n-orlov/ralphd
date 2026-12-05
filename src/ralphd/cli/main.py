@@ -3063,8 +3063,17 @@ def _follow_events(args, run_id: str, fatal: bool = True):
     # sibling — burns tens of seconds retrying a connection that will never
     # succeed, instead of falling straight through to the already-correct
     # status.json fallback.
-    max_attempts = 30 if fatal else 12
-    for attempt in range(max_attempts):
+    #
+    # That short window must not end the wait for a job that is still
+    # starting, though: an engine that takes longer than ~4 s to bind its API
+    # (a slow host) left the CLI falling through to a status.json that holds
+    # no verdict yet, so `--no-detach` exited 1 for a job that went on to
+    # verify. Past the short window the non-fatal follower keeps retrying,
+    # on a growing backoff and up to the fatal attempt budget, for as long as the
+    # run's container is still running; a container that is gone or exited
+    # (the job already finished) still falls straight through.
+    short_attempts = 12
+    for attempt in range(30):
         try:
             with urllib.request.urlopen(req, timeout=3600) as resp:
                 connected = True
@@ -3098,8 +3107,13 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                 time.sleep(0.2)
             elif fatal:
                 time.sleep(1 + attempt * 0.5)
-            else:
+            elif attempt + 1 < short_attempts:
                 time.sleep(0.3)
+            elif (meta.get("container")
+                  and _container_liveness(meta["container"]) == CONTAINER_RUNNING):
+                time.sleep(1 + (attempt + 1 - short_attempts) * 0.5)
+            else:
+                break
     if fatal:
         die(4, "could not connect to event stream")
 
