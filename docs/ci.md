@@ -217,6 +217,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
 | `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
+| `GATE_WORKER_WAIT_SCALE` | empty | the same scale for a gate stage the gate workers took (its node matches `GATE_WORKER_LABEL`); empty means the site's `RALPHD_CI_GATE_WORKER_WAIT_SCALE`, else the scale the extended agents' class gets |
 | `DOCKER_AGENT_WAIT_SCALE` | empty | the same scale for the agents `DOCKER_AGENT_LABEL` selects; empty means `AGENT_WAIT_SCALE` |
 | `FALLBACK_AGENT_WAIT_SCALE` | empty | the same scale for the agents `FALLBACK_AGENT_LABEL` selects, which a shard retried there takes; empty means `AGENT_WAIT_SCALE`, and a label `DOCKER_AGENT_LABEL` also names keeps `DOCKER_AGENT_WAIT_SCALE` |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
@@ -246,8 +247,11 @@ and unit work, which take no slot). A latency-sensitive shard takes every slot a
 for the heavy-io shards already on its node, holds new ones off until it is done, and runs one at a
 time with other latency-sensitive shards on that node. The slots are taken inside the L2 lock when a
 shard has both, never the other way round. A shard waiting on a slot keeps its executor, as with the
-L2 lock. The gate's stages are classed by kind: a docker e2e-gate shard is heavy-io and the Browser gate lane latency-sensitive, through the same slots; the unit and
-component shards and Lint declare no class and take no slot.
+L2 lock. The gate's stages are classed by kind: a docker e2e-gate shard is heavy-io and the Browser gate lane latency-sensitive, through the same slots. The unit and
+component shards and Lint are `busy` (CPU-heavy): on a gate worker (a node `GATE_WORKER_LABEL` matches, read
+from its labels; an expression with other than names, `!`, `&&`, `||` and parentheses counts as a match) a
+busy stage holds one slot like a heavy-io one, so an extended browser shard never shares a worker with
+gate work; on the gate's own nodes it takes none, so Browser gate still runs beside it there.
 
 **Retry.** Each shard and lane wraps its node block, and nothing else, in `retry(count: 2, conditions:
 [agent(), nonresumable()])`: an agent lost mid-stage runs that one stage once more on a node the label

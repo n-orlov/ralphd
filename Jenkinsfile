@@ -50,7 +50,7 @@ import groovy.transform.Field
 // The fixed gate lanes. `first` lanes queue before the shards. image: py (the pinned
 // python image), browser or docker-tier (the tags ci/jenkins-images.sh printed).
 @Field def GATE_LANES = [
-  [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false, io: ''],
+  [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false, io: 'busy'],
   [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false, io: 'latency-sensitive'],
 ]
 // Docker Hub's anonymous pull limit is per source address, and a fleet of agents shares a few. Every
@@ -207,6 +207,19 @@ def waitScaleFor(String label) {
     raw = fallback
   }
   return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
+}
+
+// The scale for the node a stage landed on: a gate stage the gate workers took (its label is gateLabel's
+// and onGateWorker holds) runs at the workers' scale, GATE_WORKER_WAIT_SCALE (env
+// RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale an extended shard's class gets (the workers are that
+// kind of agent); every other stage keeps waitScaleFor its label.
+def stageWaitScale(String label) {
+  def workers = gateWorkerLabel()
+  if (workers && label.endsWith(') || (' + workers + ')') && onGateWorker()) {
+    def raw = (params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()
+    return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : waitScaleFor(extendedLabel())
+  }
+  return waitScaleFor(label)
 }
 
 // The label a plan shard's node() takes: the plan names the parameter, and a gate shard that needs no
@@ -582,12 +595,14 @@ def needsL2Lock(Map shard) {
 // the one its executor names, so heavy-io shards still share a node; a latency-sensitive shard (a
 // browser) holds every slot of its node at once, so it never runs beside a heavy-io shard there and
 // waits for the ones already running. Slots are ephemeral lockable resources, one set per node, never
-// build-wide: builds and jobs alike see them. A stage with no class (unit, component, lint) takes nothing.
+// build-wide: builds and jobs alike see them. A busy stage (a gate unit or component shard, Lint: CPU-heavy)
+// holds one slot like a heavy-io one, but only on a gate worker (onGateWorker), so a browser shard never
+// shares a worker with gate work (proof build 38) while the gate's own nodes keep Browser gate beside it.
 @Field def IO_SLOTS = 16
 
 def ioExclusion(Map shard, Closure body) {
   def slot = 'ralphd-io-' + env.NODE_NAME + '-'
-  if (shard.io == 'heavy-io') {
+  if (shard.io == 'heavy-io' || (shard.io == 'busy' && onGateWorker())) {
     lock(resource: slot + (((env.EXECUTOR_NUMBER ?: '0') as int) % IO_SLOTS)) {
       body()
     }
@@ -602,6 +617,74 @@ def ioExclusion(Map shard, Closure body) {
   } else {
     body()
   }
+}
+
+// Whether this stage's node is one of the gate workers: GATE_WORKER_LABEL evaluated against the node's
+// labels (NODE_LABELS). A gate worker that is also one of the gate's own nodes counts as a worker.
+def onGateWorker() {
+  def workers = gateWorkerLabel()
+  return workers ? labelMatches(workers, (env.NODE_LABELS ?: '').trim().split(/\s+/) as List) : false
+}
+
+// A label expression's truth for a node carrying `have`: names, !, &&, || and parentheses. An expression
+// with anything else (->, <->, a quoted name) counts as a match, so the stage takes the slot.
+@NonCPS
+def labelMatches(String expr, List have) {
+  def s = ' ' + expr + ' '
+  for (op in ['(', ')', '&&', '||', '!']) {
+    s = s.replace(op, ' ' + op + ' ')
+  }
+  def toks = s.trim().split(/\s+/) as List
+  def pos = [0]
+  def v = labelOr(toks, pos, have)
+  return (v == null || pos[0] != toks.size()) ? true : v
+}
+
+@NonCPS
+def labelOr(List toks, List pos, List have) {
+  def v = labelAnd(toks, pos, have)
+  while (v != null && pos[0] < toks.size() && toks[pos[0]] == '||') {
+    pos[0] = pos[0] + 1
+    def w = labelAnd(toks, pos, have)
+    v = (w == null) ? null : (v || w)
+  }
+  return v
+}
+
+@NonCPS
+def labelAnd(List toks, List pos, List have) {
+  def v = labelNot(toks, pos, have)
+  while (v != null && pos[0] < toks.size() && toks[pos[0]] == '&&') {
+    pos[0] = pos[0] + 1
+    def w = labelNot(toks, pos, have)
+    v = (w == null) ? null : (v && w)
+  }
+  return v
+}
+
+@NonCPS
+def labelNot(List toks, List pos, List have) {
+  if (pos[0] >= toks.size()) {
+    return null
+  }
+  def t = toks[pos[0]]
+  pos[0] = pos[0] + 1
+  if (t == '!') {
+    def v = labelNot(toks, pos, have)
+    return v == null ? null : !v
+  }
+  if (t == '(') {
+    def v = labelOr(toks, pos, have)
+    if (v == null || pos[0] >= toks.size() || toks[pos[0]] != ')') {
+      return null
+    }
+    pos[0] = pos[0] + 1
+    return v
+  }
+  if (t in [')', '&&', '||'] || t.contains('->') || t.contains('"')) {
+    return null
+  }
+  return have.contains(t)
 }
 
 def laneCommand(Map lane) {
@@ -637,7 +720,7 @@ def shardBranch(Map shard) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id,
-                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel),
+                     'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel),
                      'SHARD_CPUS=' + (params.SHARD_CPUS ?: ''),
                      'SHARD_MEMORY=' + (params.SHARD_MEMORY ?: ''),
                      'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')]) {
@@ -684,7 +767,7 @@ def laneBranch(Map lane) {
           stage(lane.name) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
-                     'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel)]) {
+                     'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)]) {
               def run = {
                 try {
                   timeout(time: lane.minutes, unit: 'MINUTES') {
@@ -747,6 +830,8 @@ pipeline {
            description: 'Extra workers the gate unit and component shards and lint may also run on, a label or expression of any architecture; each asks for (its own label) || (this). The e2e-gate shards and Browser gate keep their own labels. Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
     string(name: 'GATE_WORKER_ARCHES', defaultValue: '',
            description: 'The architecture agent labels GATE_WORKER_LABEL spans when it names agents of several: Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_GATE_WORKER_ARCHES), else one architecture')
+    string(name: 'GATE_WORKER_WAIT_SCALE', defaultValue: '',
+           description: 'The event-wait scale (AGENT_WAIT_SCALE) of a gate stage the gate workers took. Empty: the site default (RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale of the extended agents class')
     string(name: 'EXTENDED_ARCHES', defaultValue: '',
            description: 'The architecture agent labels EXTENDED_AGENT_LABEL spans when it names agents of several (for example amd64 arm64): Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_EXTENDED_ARCHES), else one architecture')
     booleanParam(name: 'EXTENDED_L2_LOCK', defaultValue: true,
@@ -834,9 +919,10 @@ pipeline {
                 if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
                   error('the shard plan printed a line that is not a shard: ' + lines[i])
                 }
-                // a docker gate shard drives a docker host wherever it lands: heavy-io (ioExclusion)
+                // a docker gate shard drives a docker host: heavy-io; a unit or component shard is CPU-heavy:
+                // busy, a slot only on a gate worker (ioExclusion)
                 planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
-                               io: f[3] == 'true' ? 'heavy-io' : '']
+                               io: f[3] == 'true' ? 'heavy-io' : 'busy']
               }
               echo planShards.size() + ' shards in the plan'
               // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.

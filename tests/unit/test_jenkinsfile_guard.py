@@ -47,7 +47,7 @@ STAGES = ["Prepare", "Checks", "Gate", "Arm64 image", "Risky paths"]
 # The fixed gate lanes, as the Jenkinsfile's GATE_LANES lists them:
 # name -> the map literal, verbatim.
 LANE_LINES = {
-    "Lint": "[name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false, io: ''],",
+    "Lint": "[name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false, io: 'busy'],",
     "Browser gate": "[name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', "
                     "opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false, "
                     "io: 'latency-sensitive'],",

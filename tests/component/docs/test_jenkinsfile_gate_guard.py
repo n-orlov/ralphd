@@ -223,7 +223,7 @@ def stage_tries(jenkinsfile: Path, method: str, params: Mapping[str, str], *, do
     body = _method(_code(jenkinsfile.read_text()), method)
     inside = body[body.find(RETRY):] if RETRY in body else ""
     node = re.search(r"\bnode\(([^()]*(?:\([^()]*\))?[^()]*)\)\s*\{", inside)
-    scale = re.search(r"'RALPHD_TEST_WAIT_SCALE=' \+ waitScaleFor\(([^()]*(?:\([^()]*\))?[^()]*)\)", inside)
+    scale = re.search(r"'RALPHD_TEST_WAIT_SCALE=' \+ (?:waitScaleFor|stageWaitScale)\(([^()]*(?:\([^()]*\))?[^()]*)\)", inside)
     if not node or not scale:
         return []
     binds = [(b.group(1), b.group(2).strip())
@@ -382,7 +382,9 @@ IO_WIRING = ("              def work = run\n              run = { ioExclusion(sh
              "              if (needsL2Lock(shard)) {")
 IO_LANE_WIRING = ("              def work = run\n              run = { ioExclusion(lane, work) }\n"
                   "              if (lane.l2) {")
-IO_GATE_DOCKER = "io: f[3] == 'true' ? 'heavy-io' : ''"
+IO_GATE_DOCKER = "io: f[3] == 'true' ? 'heavy-io' : 'busy'"
+IO_ONE_SLOT = "if (shard.io == 'heavy-io' || (shard.io == 'busy' && onGateWorker())) {"
+IO_ON_WORKER = "return workers ? labelMatches(workers, (env.NODE_LABELS ?: '').trim().split(/\\s+/) as List) : false"
 
 
 def check_io_exclusion(jenkinsfile: Path) -> list[str]:
@@ -397,7 +399,7 @@ def check_io_exclusion(jenkinsfile: Path) -> list[str]:
     problems = []
     if IO_SLOT_PREFIX not in body:
         problems.append("the IO slots are not named per node ('ralphd-io-' + env.NODE_NAME + '-')")
-    heavy = re.search(r"if \(shard\.io == 'heavy-io'\) \{(.*?)\n  \}", body, re.S)
+    heavy = re.search(re.escape(IO_ONE_SLOT) + r"(.*?)\n  \}", body, re.S)
     latency = re.search(r"else if \(shard\.io == 'latency-sensitive'\) \{(.*?)\n  \}", body, re.S)
     if not heavy or IO_HEAVY_LOCK not in heavy.group(1) or "extra:" in heavy.group(1):
         problems.append("a heavy-io shard does not hold exactly the one slot its executor names")
@@ -414,12 +416,21 @@ def check_io_exclusion(jenkinsfile: Path) -> list[str]:
     if IO_LANE_WIRING not in _method(code, "laneBranch"):
         problems.append("a lane stage does not run through ioExclusion inside the L2 lock")
     if IO_GATE_DOCKER not in code:
-        problems.append("a docker gate shard is not heavy-io")
+        problems.append("a docker gate shard is not heavy-io, or a unit or component shard not busy")
+    if IO_ONE_SLOT not in body:
+        problems.append("a busy stage does not hold one slot like a heavy-io one on a gate worker")
+    if IO_ON_WORKER not in _method(code, "onGateWorker"):
+        problems.append("onGateWorker() does not match GATE_WORKER_LABEL against the node's labels")
+    for name in ("labelMatches", "labelOr", "labelAnd", "labelNot"):
+        if "@NonCPS\ndef " + name + "(" not in code:
+            problems.append(f"the label evaluator {name} is missing or not @NonCPS")
+    if "return (v == null || pos[0] != toks.size()) ? true : v" not in _method(code, "labelMatches"):
+        problems.append("an expression the evaluator cannot read does not count as a match (fail toward the slot)")
     lanes = {m.group(1): m.group(2) for m in re.finditer(r"id: '([a-z0-9-]+)'[^\]]*\bio: '([a-z-]*)'", code)}
     if lanes.get("browser-gate") != "latency-sensitive":
         problems.append("the Browser gate lane is not latency-sensitive")
-    if lanes.get("lint", "missing") != "":
-        problems.append("the Lint lane declares an IO class (or none at all)")
+    if lanes.get("lint") != "busy":
+        problems.append("the Lint lane is not busy")
     return problems
 
 
@@ -451,7 +462,16 @@ def check_gate_workers(jenkinsfile: Path) -> list[str]:
     if "labels << gateWorkerLabel()" not in labels or \
             "labels << '(' + gateWorkerLabel() + ') && ' + workerArches[i]" not in labels:
         problems.append("Prepare does not visit the gate workers and each architecture they span")
-    for want in ("string(name: 'GATE_WORKER_LABEL', defaultValue: ''", "string(name: 'GATE_WORKER_ARCHES', defaultValue: ''"):
+    wait = _method(code, "stageWaitScale")
+    for want in ("if (workers && label.endsWith(') || (' + workers + ')') && onGateWorker()) {",
+                 "(params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()",
+                 ": waitScaleFor(extendedLabel())", "return waitScaleFor(label)"):
+        if want not in wait:
+            problems.append(f"stageWaitScale lacks {want!r}: a gate stage on a worker must run at the workers' scale")
+    if code.count("'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)") != 2:
+        problems.append("the shard and lane stages do not export stageWaitScale(nodeLabel)")
+    for want in ("string(name: 'GATE_WORKER_LABEL', defaultValue: ''", "string(name: 'GATE_WORKER_ARCHES', defaultValue: ''",
+                 "string(name: 'GATE_WORKER_WAIT_SCALE', defaultValue: ''"):
         if want not in code:
             problems.append(f"the Jenkinsfile lacks {want!r}")
     return problems
@@ -1121,13 +1141,13 @@ def test_a_literal_agent_label_in_a_node_fails(tmp_path, name, old, new):
 
 @pytest.mark.parametrize("name,old,new", [
     ("global-scale-back", "  environment {\n", "  environment {\n    RALPHD_TEST_WAIT_SCALE = '1'\n"),
-    ("shard-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel),", "'X=1',"),
-    ("lane-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + waitScaleFor(nodeLabel)]", "'X=1']"),
-    ("lane-scale-from-the-wrong-label", "waitScaleFor(nodeLabel)]", "waitScaleFor(agentLabel())]"),
+    ("shard-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel),", "'X=1',"),
+    ("lane-without-the-scale", "'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)]", "'X=1']"),
+    ("lane-scale-from-the-wrong-label", "stageWaitScale(nodeLabel)]", "stageWaitScale(agentLabel())]"),
     # The rejected shape: the retry's node() takes the fallback label, its scale the first try's class.
-    ("shard-scale-from-the-first-try-label", "waitScaleFor(nodeLabel),", "waitScaleFor(shardLabel(shard)),"),
-    ("shard-scale-asks-for-another-attempt", "waitScaleFor(nodeLabel),", "waitScaleFor(shardAttemptLabel(shard, ++attempt)),"),
-    ("shard-scale-from-the-agent-class", "waitScaleFor(nodeLabel),", "waitScaleFor(agentLabel()),"),
+    ("shard-scale-from-the-first-try-label", "stageWaitScale(nodeLabel),", "stageWaitScale(shardLabel(shard)),"),
+    ("shard-scale-asks-for-another-attempt", "stageWaitScale(nodeLabel),", "stageWaitScale(shardAttemptLabel(shard, ++attempt)),"),
+    ("shard-scale-from-the-agent-class", "stageWaitScale(nodeLabel),", "stageWaitScale(agentLabel()),"),
     ("shard-label-made-once-outside-the-retry",
      "      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        // One label per try: the node() it asks for and the event-wait scale of that class, so a\n        // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.\n        def nodeLabel = shardAttemptLabel(shard, ++attempt)\n",
      "      def nodeLabel = shardAttemptLabel(shard, ++attempt)\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n"),
@@ -1178,6 +1198,13 @@ def test_an_io_exclusion_that_lets_a_browser_beside_a_docker_host_fails(tmp_path
 @pytest.mark.parametrize("name,old,new", [
     ("lane-skips-the-exclusion", "              run = { ioExclusion(lane, work) }\n", ""),
     ("gate-docker-shard-unclassed", IO_GATE_DOCKER, "io: ''"),
+    ("busy-never-takes-a-slot", IO_ONE_SLOT, "if (shard.io == 'heavy-io') {"),
+    ("busy-everywhere", IO_ONE_SLOT, "if (shard.io == 'heavy-io' || shard.io == 'busy') {"),
+    ("component-shard-unclassed", IO_GATE_DOCKER, "io: f[3] == 'true' ? 'heavy-io' : ''"),
+    ("lint-unclassed", "first: true, l2: false, io: 'busy'", "first: true, l2: false, io: ''"),
+    ("unreadable-label-skips-the-slot", "return (v == null || pos[0] != toks.size()) ? true : v",
+     "return (v == null || pos[0] != toks.size()) ? false : v"),
+    ("worker-test-ignores-the-node", IO_ON_WORKER, "return workers ? true : false"),
     ("browser-gate-unclassed", "first: false, l2: false, io: 'latency-sensitive'", "first: false, l2: false, io: ''"),
 ])
 def test_a_gate_stage_outside_the_io_exclusion_fails(tmp_path, name, old, new):
@@ -1202,6 +1229,9 @@ def test_the_gate_workers_widen_only_the_gate_stages():
     ("image-node-on-workers", "    return imageAgentLabel()\n  }\n  return lane.image", "    return gateLabel(imageAgentLabel())\n  }\n  return lane.image"),
     ("workers-replace-own", "return workers ? '(' + own + ') || (' + workers + ')' : own", "return workers ?: own"),
     ("workers-not-visited", "    labels << gateWorkerLabel()\n", ""),
+    ("worker-stage-keeps-the-label-scale", ": waitScaleFor(extendedLabel())", ": waitScaleFor(label)"),
+    ("worker-scale-ignores-the-node", ") && onGateWorker()) {", ")) {"),
+    ("worker-scale-unread", "(params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()", "''"),
 ])
 def test_gate_workers_that_leak_or_lack_a_wheelhouse_fail(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
