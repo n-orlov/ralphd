@@ -176,6 +176,10 @@ def _write_iteration_with_ignored_head(run_root: pathlib.Path, n: int,
     (d / OUTPUT_FILENAME).write_text("\n".join(ignored + real_lines) + "\n")
 
 
+# Five scenarios over files of up to 100,000 lines through every surface: 67-111 s measured on an
+# uncontended agent, so the global 120 s per-test timeout (`timeout_method = "thread"`, which ends
+# the worker) fired on a contended one (proof build 19, component-03). It states its own bound.
+@pytest.mark.timeout(360)
 async def test_growing_ignored_older_entries_inside_the_newest_iteration_does_not_grow_bytes_read(
         tmp_path, monkeypatch):
     """PRD E's own observed defect: two real on-disk runs with an

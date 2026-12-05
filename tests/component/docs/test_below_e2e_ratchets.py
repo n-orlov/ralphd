@@ -66,6 +66,9 @@ def _problems(root: Path, ratchet: str) -> list[str]:
 
 # --- the real tree ---------------------------------------------------------
 
+# A scan of every module below e2e: 80 s measured on a contended agent (proof build 19), too close
+# to the global 120 s per-test timeout, so it states its own bound.
+@pytest.mark.timeout(360)
 @pytest.mark.parametrize("ratchet", NAMES)
 def test_the_repository_obeys_the_ratchet(ratchet):
     assert _problems(REPO, ratchet) == []
