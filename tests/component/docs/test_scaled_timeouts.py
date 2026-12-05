@@ -66,7 +66,7 @@ def test_no_extended_path_bound_bypasses_the_wait_scale():
 @pytest.mark.parametrize("source", [
     "subprocess.run(['x'], timeout=30)",
     "proc.communicate(timeout=t)",
-    "proc.wait(timeout_s=5)",
+    "child.wait(timeout_s=5)",
     "deadline = time.monotonic() + 60",
     "deadline = time.time() + timeout",
 ])
@@ -77,7 +77,7 @@ def test_the_guard_catches_an_unscaled_bound(source):
 @pytest.mark.parametrize("source", [
     "subprocess.run(['x'], timeout=scaled(30))",
     "proc.communicate(timeout=_event_wait.scaled(t))",
-    "proc.wait(timeout=None)",
+    "child.wait(timeout=None)",
     "deadline = time.monotonic() + scaled(60)",
     "self.run(timeout=timeout)",  # a forwarding helper: scaled once, at its leaf
     "resets_at = time.time() + 1800",  # not a polling deadline

@@ -110,9 +110,9 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "test, never the engine"),
     ],
     "conftest.py": [
-        (re.compile(r"self\.proc\.wait\(timeout=(2|10)\)\s*$"),
+        (re.compile(r"self\.proc\.wait\(timeout=_event_wait\.scaled\((2|10)\)\)\s*$"),
          "LiveRun.stop()'s own teardown escalation (terminate() then a "
-         "bounded wait before kill()) -- it already swallows "
+         "bounded wait, at the agent class's wait scale, before kill()) -- it already swallows "
          "TimeoutExpired itself on purpose and must keep doing so; wiring "
          "the assertion-raising helper in here would break clean teardown "
          "of a hung child"),
