@@ -439,9 +439,10 @@ def check_gate_workers(jenkinsfile: Path) -> list[str]:
         problems.append("a unit or component shard does not take the gate workers, or a docker gate shard or "
                         "gate-placed extended shard does")
     lane = _method(code, "laneLabel")
-    if lane.count("gateLabel(") != 1 or "return gateLabel(agentLabel())" not in lane or \
+    if lane.count("gateLabel(") != 1 or "return lane.image == 'py' ? gateLabel(agentLabel()) : agentLabel()" not in lane or \
             "return imageAgentLabel()" not in lane:
-        problems.append("a py lane does not take the gate workers, or an L2 lane or one queued on the image node does")
+        problems.append("Lint does not take the gate workers, or Browser gate, an L2 lane or one queued on the "
+                        "image node does")
     for name in ("agentLabel", "dockerAgentLabel", "imageAgentLabel", "onImageAgent", "prepareImages",
                  "extendedLabel"):
         if "gateLabel(" in _method(code, name) or "gateWorkerLabel(" in _method(code, name):
@@ -1195,8 +1196,10 @@ def test_the_gate_workers_widen_only_the_gate_stages():
     ("docker-gate-shard-on-workers", "return (shard.ext || shard.docker) ? own : gateLabel(own)",
      "return shard.ext ? own : gateLabel(own)"),
     ("l2-lane-on-workers", "  if (lane.l2) {\n    return dockerAgentLabel()", "  if (lane.l2) {\n    return gateLabel(dockerAgentLabel())"),
-    ("lane-without-workers", "  return gateLabel(agentLabel())\n}", "  return agentLabel()\n}"),
-    ("image-node-on-workers", "    return imageAgentLabel()\n  }\n  return gateLabel(", "    return gateLabel(imageAgentLabel())\n  }\n  return gateLabel("),
+    ("lane-without-workers", "return lane.image == 'py' ? gateLabel(agentLabel()) : agentLabel()", "return agentLabel()"),
+    ("browser-gate-on-workers", "return lane.image == 'py' ? gateLabel(agentLabel()) : agentLabel()",
+     "return gateLabel(agentLabel())"),
+    ("image-node-on-workers", "    return imageAgentLabel()\n  }\n  return lane.image", "    return gateLabel(imageAgentLabel())\n  }\n  return lane.image"),
     ("workers-replace-own", "return workers ? '(' + own + ') || (' + workers + ')' : own", "return workers ?: own"),
     ("workers-not-visited", "    labels << gateWorkerLabel()\n", ""),
 ])

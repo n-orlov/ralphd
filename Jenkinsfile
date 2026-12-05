@@ -134,7 +134,7 @@ def extendedArches() {
   return v ? v.split(/[\s,]+/).findAll { it } : []
 }
 
-// Extra workers the gate's stages that need no docker host of their own may also run on (GATE_WORKER_LABEL, else the site's
+// Extra workers the gate's unit and component shards and Lint may also run on (GATE_WORKER_LABEL, else the site's
 // RALPHD_CI_GATE_WORKER_LABEL): a label or expression, possibly of another architecture than AGENT_LABEL.
 // Empty: the gate runs on its own labels only. Prepare, the controller, the image node and the
 // extended shards placed on the gate's class never take it.
@@ -150,7 +150,7 @@ def gateWorkerArches() {
 }
 
 // A gate stage's label: its own label, or that or the gate workers when GATE_WORKER_LABEL is set. Only
-// stages that need no docker host of their own take it (unit, component, Lint, Browser gate).
+// the unit and component shards and Lint take it.
 def gateLabel(String own) {
   def workers = gateWorkerLabel()
   return workers ? '(' + own + ') || (' + workers + ')' : own
@@ -281,7 +281,9 @@ def imagesJob() {
 
 // The label a fixed lane's node() takes. A lane that runs a Prepare-built image (browser,
 // docker-tier) queues on the image agents unless IMAGE_REGISTRY is set: without a registry the
-// images live only in the daemon Prepare built them in, and nothing builds them a second time.
+// images live only in the daemon Prepare built them in, and nothing builds them a second time. Only a py
+// lane (Lint) may also take the gate workers: Browser gate took 510 s on an arm64 worker against about
+// 70 s (proof build 38), so it keeps AGENT_LABEL.
 def laneLabel(Map lane) {
   if (lane.l2) {
     return dockerAgentLabel()
@@ -289,7 +291,7 @@ def laneLabel(Map lane) {
   if (lane.image != 'py' && !imageRegistry()) {
     return imageAgentLabel()
   }
-  return gateLabel(agentLabel())
+  return lane.image == 'py' ? gateLabel(agentLabel()) : agentLabel()
 }
 
 // One node of the image label, checked out and cleaned, for a part of Prepare's image step. Prepare calls
@@ -742,7 +744,7 @@ pipeline {
     string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
            description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
     string(name: 'GATE_WORKER_LABEL', defaultValue: '',
-           description: 'Extra workers the gate stages that need no docker host of their own (unit, component, lint, Browser gate) may also run on, a label or expression of any architecture; each asks for (its own label) || (this). The e2e-gate shards keep DOCKER_AGENT_LABEL. Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
+           description: 'Extra workers the gate unit and component shards and lint may also run on, a label or expression of any architecture; each asks for (its own label) || (this). The e2e-gate shards and Browser gate keep their own labels. Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
     string(name: 'GATE_WORKER_ARCHES', defaultValue: '',
            description: 'The architecture agent labels GATE_WORKER_LABEL spans when it names agents of several: Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_GATE_WORKER_ARCHES), else one architecture')
     string(name: 'EXTENDED_ARCHES', defaultValue: '',
