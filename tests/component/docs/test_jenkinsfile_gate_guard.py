@@ -467,11 +467,12 @@ def check_gate_workers(jenkinsfile: Path) -> list[str]:
             "labels << '(' + gateWorkerLabel() + ') && ' + workerArches[i]" not in labels:
         problems.append("Prepare does not visit the gate workers and each architecture they span")
     wait = _method(code, "stageWaitScale")
-    for want in ("if (workers && label.endsWith(') || (' + workers + ')') && onGateWorker()) {",
+    for want in ("if (workers && onGateWorker()) {",
                  "(params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()",
                  ": waitScaleFor(extendedLabel())", "return waitScaleFor(label)"):
         if want not in wait:
-            problems.append(f"stageWaitScale lacks {want!r}: a gate stage on a worker must run at the workers' scale")
+            problems.append(f"stageWaitScale lacks {want!r}: any stage on a worker (gate or extended) must run at "
+                            "the workers' scale")
     if code.count("'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)") != 2:
         problems.append("the shard and lane stages do not export stageWaitScale(nodeLabel)")
     if code.count(WAIT_SCALE_ECHO) != 2:
@@ -1236,7 +1237,9 @@ def test_the_gate_workers_widen_only_the_gate_stages():
     ("workers-replace-own", "return workers ? '(' + own + ') || (' + workers + ')' : own", "return workers ?: own"),
     ("workers-not-visited", "    labels << gateWorkerLabel()\n", ""),
     ("worker-stage-keeps-the-label-scale", ": waitScaleFor(extendedLabel())", ": waitScaleFor(label)"),
-    ("worker-scale-ignores-the-node", ") && onGateWorker()) {", ")) {"),
+    ("worker-scale-ignores-the-node", "if (workers && onGateWorker()) {", "if (workers) {"),
+    ("worker-scale-only-for-gate-stages", "if (workers && onGateWorker()) {",
+     "if (workers && label.endsWith(') || (' + workers + ')') && onGateWorker()) {"),
     ("worker-scale-unread", "(params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()", "''"),
     ("stage-scale-unlogged", WAIT_SCALE_ECHO, "// unlogged"),
 ])

@@ -209,13 +209,14 @@ def waitScaleFor(String label) {
   return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
 }
 
-// The scale for the node a stage landed on: a gate stage the gate workers took (its label is gateLabel's
-// and onGateWorker holds) runs at the workers' scale, GATE_WORKER_WAIT_SCALE (env
-// RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale an extended shard's class gets (the workers are that
-// kind of agent); every other stage keeps waitScaleFor its label.
+// The scale for the node a stage landed on: any shard or lane on a node GATE_WORKER_LABEL matches -- a gate
+// stage the workers took, or an extended one whose own label also spans those agents -- runs at the workers'
+// scale, GATE_WORKER_WAIT_SCALE (env RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale an extended shard's
+// class gets; the scale belongs to the agent, not to the stage that reached it. Every other stage keeps
+// waitScaleFor its label.
 def stageWaitScale(String label) {
   def workers = gateWorkerLabel()
-  if (workers && label.endsWith(') || (' + workers + ')') && onGateWorker()) {
+  if (workers && onGateWorker()) {
     def raw = (params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()
     return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : waitScaleFor(extendedLabel())
   }
@@ -834,7 +835,7 @@ pipeline {
     string(name: 'GATE_WORKER_ARCHES', defaultValue: '',
            description: 'The architecture agent labels GATE_WORKER_LABEL spans when it names agents of several: Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_GATE_WORKER_ARCHES), else one architecture')
     string(name: 'GATE_WORKER_WAIT_SCALE', defaultValue: '',
-           description: 'The event-wait scale (AGENT_WAIT_SCALE) of a gate stage the gate workers took. Empty: the site default (RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale of the extended agents class')
+           description: 'The event-wait scale (AGENT_WAIT_SCALE) of any shard or lane on a node GATE_WORKER_LABEL matches, gate or extended. Empty: the site default (RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale of the extended agents class')
     string(name: 'EXTENDED_ARCHES', defaultValue: '',
            description: 'The architecture agent labels EXTENDED_AGENT_LABEL spans when it names agents of several (for example amd64 arm64): Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_EXTENDED_ARCHES), else one architecture')
     booleanParam(name: 'EXTENDED_L2_LOCK', defaultValue: true,
