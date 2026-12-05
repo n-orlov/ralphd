@@ -7,10 +7,10 @@
 // images; the main pipeline's Prepare only checks the registry and, when something is missing, runs
 // this job and waits for it. Nothing here emulates an architecture.
 //
-//   Check    one node: which heavy images the registry does not serve for PLATFORMS yet
+//   Check    any amd64 node: which heavy images the registry does not serve for PLATFORMS yet
 //   Build    PARALLEL: one stage per architecture, each on any node of its architecture label,
 //            building that architecture's half of every missing image natively and pushing it
-//   Merge    one node: `buildx imagetools create` makes each tag serve both halves
+//   Merge    any amd64 node: `buildx imagetools create` makes each tag serve both halves
 //
 // Triggers: the nightly timer (builds from main, skips what the registry already serves), a run by
 // hand (FORCE rebuilds what is served, ROLES limits it, REF picks the commit), and the main
@@ -117,12 +117,15 @@ def withRegistryPush(Closure body) {
   }
 }
 
-// A node of `label`, logged in to Docker Hub, on a clean checkout of REF, with this node's wheelhouse.
+// A node of `label`, on a clean checkout of REF (first: the login script is part of it, and a node new to
+// this job has no workspace yet), logged in to Docker Hub, with this node's wheelhouse. Every stage takes
+// one node at a time and releases it before the next stage asks for one: no stage waits for an executor
+// while it holds another, so two-executor nodes never deadlock the job (or the build that started it).
 def onNode(String label, Closure body) {
   node(label) {
+    checkout([$class: 'GitSCM', branches: [[name: (params.REF ?: 'main').trim()]],
+              userRemoteConfigs: scm.userRemoteConfigs])
     withDockerAuth {
-      checkout([$class: 'GitSCM', branches: [[name: (params.REF ?: 'main').trim()]],
-                userRemoteConfigs: scm.userRemoteConfigs])
       sh 'ci/jenkins-reap.sh'
       sh 'git clean -ffdxq'
       env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()

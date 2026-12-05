@@ -41,3 +41,14 @@ def _without_docker_auth(code: str) -> str:
         body = "\n".join(l[4:] if l.startswith("    ") else l for l in code[m.end():inner_close].rstrip(" \t").split("\n"))
         code = code[:m.start()] + body + code[outer_close + 1:].removeprefix("\n")
     return code.replace("authNode(", "node(")
+
+
+def outside_nodes(code: str) -> str:
+    """What `code` runs holding no executor: the text without every block that takes a node (`node(…) {`,
+    `authNode(…) {`, `onImageAgent {`, `onNode(…) {`). A step here that waits on another build or a
+    node of its own waits without keeping one this build already holds."""
+    while True:
+        m = re.search(r"\b(?:node|authNode|onNode)\((?:[^()]|\([^()]*\))*\)\s*\{|\bonImageAgent\s*\{", code)
+        if not m:
+            return code
+        code = code[:m.start()] + code[_close_of(code, m.end() - 1) + 1:]

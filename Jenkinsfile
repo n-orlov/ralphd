@@ -298,14 +298,9 @@ def laneLabel(Map lane) {
   return agentLabel()
 }
 
-// Runs Prepare's image step exactly once per build, on one node: Prepare's own agent when the
-// image label is its label, else one node of the image label, checked out and cleaned first.
-// Never both.
+// One node of the image label, checked out and cleaned, for a part of Prepare's image step. Prepare calls
+// it outside any node of its own, so the build holds this one executor and no other while the body runs.
 def onImageAgent(Closure body) {
-  if (imageAgentLabel() == agentLabel()) {
-    body()
-    return
-  }
   authNode(imageAgentLabel()) {
     checkout scm
     sh 'ci/jenkins-reap.sh'
@@ -355,30 +350,48 @@ def setImageRefs(String out) {
   }
 }
 
-// Prepare's image step, on the image node (onImageAgent): what every L2 role, install variant and lane image
-// needs, through ImageSet; sets the lane image tags the stages read. Normal builds never build a heavy image
-// (an OS, the dependencies, a browser): Prepare asks the registry which it lacks and, when some are missing,
-// runs the images job (imagesJob, native on each architecture) and waits for it. It then pulls the bases and
-// builds each top (the wheel and a copy) on this node in seconds. Without a registry the one node builds all.
+// Prepare's image step: what every L2 role, install variant and lane image needs, through ImageSet; sets
+// the lane image tags the stages read. Normal builds never build a heavy image (an OS, the dependencies, a
+// browser): on a node of the image label Prepare asks the registry which it lacks; when none is missing it
+// pulls the bases and builds each top (the wheel and a copy) there in seconds. When some are missing it
+// leaves that node, runs the images job (imagesJob, native on each architecture) and waits for it holding
+// no executor (the job needs nodes of the same labels), then takes a node again to pull. Without a
+// registry the one node builds everything.
 def prepareImages() {
   if (!imageRegistry()) {
-    setImageRefs(runImages([platforms: '']))
+    onImageAgent {
+      setImageRefs(runImages([platforms: '']))
+    }
     return
   }
   def plats = arm64Consumers() ? 'linux/amd64,linux/arm64' : ''
-  def missing = missingImages(plats)
-  if (missing) {
-    echo 'heavy images missing from the registry: ' + missing.join(' ') + '; running ' + imagesJob()
-    def both = arm64Consumers() ? 'linux/amd64,linux/arm64' : missingPlatform()
-    build job: imagesJob(), wait: true, propagate: true,
-          parameters: [string(name: 'REF', value: env.GIT_COMMIT ?: (env.BRANCH_NAME ?: 'main')),
-                       string(name: 'PLATFORMS', value: both),
-                       string(name: 'IMAGE_REGISTRY', value: imageRegistry())]
+  def missing = []
+  onImageAgent {
+    missing = missingImages(plats)
+    if (!missing) {
+      pullImages(plats)
+    }
+  }
+  if (!missing) {
+    return
+  }
+  echo 'heavy images missing from the registry: ' + missing.join(' ') + '; running ' + imagesJob()
+  def both = arm64Consumers() ? 'linux/amd64,linux/arm64' : missingPlatform()
+  build job: imagesJob(), wait: true, propagate: true,
+        parameters: [string(name: 'REF', value: env.GIT_COMMIT ?: (env.BRANCH_NAME ?: 'main')),
+                     string(name: 'PLATFORMS', value: both),
+                     string(name: 'IMAGE_REGISTRY', value: imageRegistry())]
+  onImageAgent {
     missing = missingImages(plats)
     if (missing) {
       error('the images job ran but the registry still lacks: ' + missing.join(' '))
     }
+    pullImages(plats)
   }
+}
+
+// Pulls the heavy images from the registry (never building one) and builds the tops on this node.
+def pullImages(String plats) {
   withEnv(['RALPHD_L2_NO_BUILD=1']) {
     setImageRefs(runImages([platforms: plats]))
   }
@@ -714,83 +727,82 @@ pipeline {
 
   stages {
     stage('Prepare') {
-      agent { label agentLabel() }
+      // No stage agent: Prepare takes a node for each step and gives it back before the next, so the
+      // images job it may wait on (prepareImages) never waits for an executor this build is holding.
+      agent none
       steps {
         script {
-          withDockerAuth {
-            script {
-              def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
-              env.CI_NIGHTLY = nightly ? 'true' : 'false'
-              // The scripts read the registry from the environment: the site default reaches them as the parameter does.
-              env.IMAGE_REGISTRY = imageRegistry()
-              // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
-              env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
-              if (nightly) {
-                currentBuild.description = 'nightly'
-              }
+          authNode(agentLabel()) {
+            env.GIT_COMMIT = checkout(scm).GIT_COMMIT
+            def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+            env.CI_NIGHTLY = nightly ? 'true' : 'false'
+            // The scripts read the registry from the environment: the site default reaches them as the parameter does.
+            env.IMAGE_REGISTRY = imageRegistry()
+            // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
+            env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
+            if (nightly) {
+              currentBuild.description = 'nightly'
             }
             // The workspace persists between builds: hand back what the last
             // one's containers wrote, then start from the checkout alone.
             sh 'ci/jenkins-reap.sh'
             sh 'git clean -ffdxq'
-            script {
-              // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
-              // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
-              env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
-              sh 'ci/jenkins-wheelhouse.sh build'
-              sh 'ci/jenkins-wheelhouse.sh stage'
-              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
-                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
-              // The same, on one node of each other stage label, so an agent of another architecture
-              // has a wheelhouse built for it.
-              def prepared = [:]
-              prepared[sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()] = true
-              prepareOtherWheelhouses(prepared)
-              // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on one node of the
-              // image label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
-              onImageAgent {
-                prepareImages()
+            // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
+            // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
+            env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+            sh 'ci/jenkins-wheelhouse.sh build'
+            sh 'ci/jenkins-wheelhouse.sh stage'
+            stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                  includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+            env.PREPARE_ARCH = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+            // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
+            def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
+            for (int i = 0; i < lines.size(); i++) {
+              def f = lines[i].trim().split('\t')
+              if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                error('the shard plan printed a line that is not a shard: ' + lines[i])
               }
-              // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
-              def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
-              for (int i = 0; i < lines.size(); i++) {
-                def f = lines[i].trim().split('\t')
-                if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-                  error('the shard plan printed a line that is not a shard: ' + lines[i])
+              planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
+            }
+            echo planShards.size() + ' shards in the plan'
+            // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
+            if (env.CI_NIGHTLY == 'true') {
+              def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
+              for (int i = 0; i < ext.size(); i++) {
+                def f = ext[i].trim().split('\t')
+                if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  error('the extended plan printed a line that is not a shard: ' + ext[i])
                 }
-                planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
+                extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                                   l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
+                                   pids: f[10], minutes: f[11] as int, ext: true]
               }
-              echo planShards.size() + ' shards in the plan'
-              // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
-              if (env.CI_NIGHTLY == 'true') {
-                def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
-                for (int i = 0; i < ext.size(); i++) {
-                  def f = ext[i].trim().split('\t')
-                  if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-                    error('the extended plan printed a line that is not a shard: ' + ext[i])
-                  }
-                  extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
-                                     l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
-                                     pids: f[10], minutes: f[11] as int, ext: true]
-                }
-                echo extendedShards.size() + ' extended shards in the plan'
-              }
-              // A selection naming nothing this build knows is a typing mistake, never a green empty build.
-              def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
-              for (int i = 0; i < GATE_LANES.size(); i++) {
-                known << GATE_LANES[i].id
-              }
-              def planned = planShards + extendedShards
-              for (int i = 0; i < planned.size(); i++) {
-                known << planned[i].id
-                known << planned[i].selection
-              }
-              def unknown = onlyStages().findAll { !known.contains(it) }
-              if (unknown) {
-                error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
-              }
+              echo extendedShards.size() + ' extended shards in the plan'
+            }
+            // A selection naming nothing this build knows is a typing mistake, never a green empty build.
+            def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
+            for (int i = 0; i < GATE_LANES.size(); i++) {
+              known << GATE_LANES[i].id
+            }
+            def planned = planShards + extendedShards
+            for (int i = 0; i < planned.size(); i++) {
+              known << planned[i].id
+              known << planned[i].selection
+            }
+            def unknown = onlyStages().findAll { !known.contains(it) }
+            if (unknown) {
+              error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+            }
           }
-        }
+          // Outside any node from here: each step takes a node of its own label and releases it.
+          // The same wheelhouse, on one node of each other stage label, so an agent of another
+          // architecture has a wheelhouse built for it.
+          def prepared = [:]
+          prepared[env.PREPARE_ARCH] = true
+          prepareOtherWheelhouses(prepared)
+          // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on nodes of the image
+          // label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
+          prepareImages()
         }
       }
     }

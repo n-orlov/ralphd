@@ -133,7 +133,7 @@ FORBIDDEN_IN_PIPELINE = ("ghcr.io", "docker push", "docker login", "GITHUB_",
 
 # --- reading the Jenkinsfile ---------------------------------------------------
 
-from tests.jenkinsfile_text import AUTH_HELPERS, _close_of, _without_docker_auth  # noqa: F401
+from tests.jenkinsfile_text import AUTH_HELPERS, _close_of, _without_docker_auth, outside_nodes  # noqa: F401
 
 
 def _code(text: str) -> str:
@@ -211,8 +211,10 @@ def check_stages(jenkinsfile: Path) -> list[str]:
                  "ci/jenkins-plan.sh \"$PY_IMAGE\"'", "ci/jenkins-plan.sh \"$PY_IMAGE\" extended'"):
         if want not in prepare:
             problems.append(f"the Prepare stage lacks {want!r}")
-    if "onImageAgent {" not in prepare or prepare.count("prepareImages()") != 1:
-        problems.append("the Prepare stage does not build its images once, through onImageAgent")
+    if prepare.count("prepareImages()") != 1:
+        problems.append("the Prepare stage does not build its images once")
+    if not re.search(r"\bagent none\b", prepare) or "prepareImages()" not in outside_nodes(prepare):
+        problems.append("the Prepare stage holds a node while its image step may wait on the images job")
     if prepare.find("ci/jenkins-reap.sh") > prepare.find("git clean"):
         problems.append("the workspace is cleaned before it is handed back to the agent")
     for bad in FORBIDDEN_IN_PIPELINE:
@@ -955,11 +957,14 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
 @pytest.mark.parametrize("name,old,new", [
     ("lanes-in-series", "          parallel branches\n", "          echo 'no parallel'\n"),
     ("gate-renamed", "stage('Gate')", "stage('Tiers')"),
-    ("no-reap", "        sh 'ci/jenkins-reap.sh'\n        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse",
-     "        sh 'git clean -ffdxq'\n        script {\n          // The wheelhouse"),
-    ("no-images", "onImageAgent {\n            prepareImages()", "onImageAgent {\n            echo 'no images'"),
+    ("no-reap", "            sh 'ci/jenkins-reap.sh'\n            sh 'git clean -ffdxq'\n            // The wheelhouse",
+     "            sh 'git clean -ffdxq'\n            // The wheelhouse"),
+    ("no-images", "          prepareImages()\n", "          echo 'no images'\n"),
+    ("images-inside-a-node", "          prepareImages()\n", "          node(agentLabel()) {\n            prepareImages()\n          }\n"),
+    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          node(agentLabel())",
+     "      agent { label agentLabel() }\n      steps {\n        script {\n          node(agentLabel())"),
     ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"'", "cat ci/shard-plan.json'"),
-    ("ghcr-pull", "onImageAgent {\n            prepareImages()", "onImageAgent {\n            sh 'docker pull ghcr.io/n-orlov/x'"),
+    ("ghcr-pull", "          prepareImages()\n", "          sh 'docker pull ghcr.io/n-orlov/x'\n"),
     ("unpinned-python", PY_IMAGE, "python:3.12"),
     ("pipeline-agent", "pipeline {\n  agent none\n", "pipeline {\n  agent { label 'x' }\n"),
     ("extended-shards-dropped", "for (int i = 0; i < extendedShards.size(); i++) {\n                if (stageSelected",

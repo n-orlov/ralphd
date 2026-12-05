@@ -25,7 +25,7 @@ import pytest
 from _pytest.mark.expression import Expression
 
 from tests import tier_layers
-from tests.jenkinsfile_text import _without_docker_auth
+from tests.jenkinsfile_text import _without_docker_auth, outside_nodes
 
 REPO = Path(__file__).resolve().parents[3]
 JENKINSFILE = REPO / "Jenkinsfile"
@@ -599,8 +599,8 @@ def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script:
                                                  lane_script: Path, images_script: Path) -> list[str]:
     """Prepare builds every image through ImageSet (ci/jenkins-images.sh, python -m
     ralphd.testing.l2 images) and never with a docker build of its own, once per build on one
-    node (a single prepareImages() call, run by onImageAgent on Prepare's agent or on one node of
-    the image label, never both), the lanes that run those images queue on the image label unless
+    node at a time (a single prepareImages() call, made holding no node, whose parts each take one node
+    of the image label through onImageAgent and which waits on the images job between them), the lanes that run those images queue on the image label unless
     a registry is set, a shard stage or a lane builds none (no build command in the shard and lane
     closures, the tier arms or the lane script) and refuses an ImageSet build in the tests' own
     session (RALPHD_L2_NO_BUILD)."""
@@ -612,14 +612,20 @@ def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script:
     calls = len(re.findall(r"(?<!def )\bprepareImages\(\)", code))
     if calls != 1:
         problems.append(f"prepareImages() is called {calls} times: the images are built more than once per build")
-    if not re.search(r"\bonImageAgent\s*\{\s*prepareImages\(\)\s*\}", prepare):
-        problems.append("Prepare does not run its one image step through onImageAgent (one node per build)")
+    # The image step may wait on the images job, whose stages need executors of the same labels: it runs
+    # holding none (Prepare has no stage agent and calls it outside its node), takes a node of the image
+    # label for each part (onImageAgent) and waits on the job between them, never inside one.
+    if not re.search(r"\bagent none\b", prepare) or "prepareImages()" not in outside_nodes(prepare):
+        problems.append("Prepare runs its image step holding a node (a stage agent or a node block)")
     once = _method(code, "onImageAgent")
-    if (once.count("body()") != 2 or "node(imageAgentLabel())" not in once
-            or not 0 <= once.find("return") < once.find("node(imageAgentLabel())")
-            or once.find("body()") > once.find("return")):
-        problems.append("onImageAgent does not run the image step on exactly one node "
-                        "(Prepare's agent, else one node of the image label)")
+    if (once.count("body()") != 1 or "node(imageAgentLabel())" not in once or "return" in once
+            or len(re.findall(r"\bnode\(", once)) != 1):
+        problems.append("onImageAgent does not run its part of the image step on one node of the image label")
+    images = _method(code, "prepareImages")
+    if re.search(r"\bnode\(", images):
+        problems.append("prepareImages takes a node other than through onImageAgent")
+    if images.count("build job:") != outside_nodes(images).count("build job:"):
+        problems.append("prepareImages waits on the images job holding a node")
     if "lane.image != 'py' && !imageRegistry()" not in _method(code, "laneLabel") or \
             "return imageAgentLabel()" not in _method(code, "laneLabel"):
         problems.append("a lane that runs a Prepare-built image does not queue on the image label without a registry")
@@ -1171,9 +1177,8 @@ IMAGES_SCRIPT = REPO / "ci" / "jenkins-images.sh"
 
 
 def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path):
-    planted = _plant(tmp_path, JENKINSFILE, "          onImageAgent {\n            prepareImages()",
-                     "          sh 'docker build -t planted ci/browser'\n          onImageAgent {\n"
-                     "            prepareImages()", name="prepare-builds")
+    planted = _plant(tmp_path, JENKINSFILE, "          prepareImages()\n",
+                     "          sh 'docker build -t planted ci/browser'\n          prepareImages()\n", name="prepare-builds")
     problems = check_images_are_built_once_through_imageset(planted, TIER_SCRIPT, LANE_SCRIPT, IMAGES_SCRIPT)
     assert any("Prepare stage builds an image outside ImageSet" in p for p in problems), problems
     planted = _plant(tmp_path, IMAGES_SCRIPT, 'docker_cli=$(command -v docker)\n',
@@ -1184,14 +1189,19 @@ def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path)
 
 
 @pytest.mark.parametrize("name,old,new", [
-    # The rejected shape: Prepare's own agent and then a node of the docker label, each building.
-    ("prepare-builds-on-two-nodes", "          onImageAgent {\n            prepareImages()\n          }\n",
+    # The rejected shapes: the image step run twice, or holding a node while it may wait on the images job.
+    ("prepare-builds-on-two-nodes", "          prepareImages()\n",
      "          prepareImages()\n          if (dockerAgentLabel() != agentLabel()) {\n"
      "            node(dockerAgentLabel()) {\n              checkout scm\n              prepareImages()\n"
      "            }\n          }\n"),
-    ("image-step-on-both-nodes", "    body()\n    return\n  }", "    body()\n  }"),
-    ("image-step-outside-onimageagent", "          onImageAgent {\n            prepareImages()\n          }\n",
-     "          prepareImages()\n"),
+    ("image-step-inside-a-node", "          prepareImages()\n",
+     "          node(agentLabel()) {\n            prepareImages()\n          }\n"),
+    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          node(agentLabel())",
+     "      agent { label agentLabel() }\n      steps {\n        script {\n          node(agentLabel())"),
+    ("images-job-awaited-in-a-node", "  onImageAgent {\n    missing = missingImages(plats)\n    if (missing) {",
+     "  onImageAgent {\n    build job: imagesJob(), wait: true\n    missing = missingImages(plats)\n    if (missing) {"),
+    ("image-step-on-two-nodes-at-once", "    checkout scm\n    sh 'ci/jenkins-reap.sh'\n    sh 'git clean -ffdxq'\n    body()\n",
+     "    checkout scm\n    sh 'ci/jenkins-reap.sh'\n    sh 'git clean -ffdxq'\n    node(agentLabel()) {\n      body()\n    }\n"),
     ("browser-lane-off-the-image-agent", "  if (lane.image != 'py' && !imageRegistry()) {\n    return imageAgentLabel()\n  }\n", ""),
     ("lane-label-bypassed", "def nodeLabel = laneLabel(lane)", "def nodeLabel = agentLabel()"),
 ])
@@ -1236,7 +1246,7 @@ def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source
     ("shard-without-a-wheelhouse", JENKINSFILE, "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)",
      "withEnv(['WHEELHOUSE=']) {\n                      sh shardCommand(shard)"),
     ("lane-does-not-mount-it", LANE_SCRIPT, '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE', '-e WHEELHOUSE'),
-    ("prepare-does-not-build-it", JENKINSFILE, "\n          sh 'ci/jenkins-wheelhouse.sh build'\n          sh 'ci/jenkins-wheelhouse.sh stage'\n          stash", "\n          sh 'ci/jenkins-wheelhouse.sh stage'\n          stash"),
+    ("prepare-does-not-build-it", JENKINSFILE, "lock').trim()\n            sh 'ci/jenkins-wheelhouse.sh build'\n", "lock').trim()\n"),
 ])
 def test_a_planted_shard_stage_or_lane_that_installs_without_the_offline_wheelhouse_fails(
         tmp_path, name, source, old, new):
@@ -1257,8 +1267,8 @@ def test_the_wheelhouse_is_delivered_per_architecture():
 @pytest.mark.parametrize("name,source,old,new", [
     ("prepare-skips-the-other-labels", JENKINSFILE, "          prepareOtherWheelhouses(prepared)\n", ""),
     ("one-stash-for-every-architecture", JENKINSFILE,
-     "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                includes",
-     "stash name: 'wheelhouse',\n                includes"),
+     "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                  includes",
+     "stash name: 'wheelhouse',\n                  includes"),
     ("other-labels-never-visited", JENKINSFILE, "        node(labels[i]) {\n          placed = true", "        node(agentLabel()) {\n          placed = true"),
     ("every-arch-assumed-prepared", JENKINSFILE, "      if (!prepared[arch]) {", "      if (true) {"),
     ("docker-label-not-a-stage-label", JENKINSFILE, "[agentLabel(), dockerAgentLabel(), imageAgentLabel()]", "[agentLabel()]"),
