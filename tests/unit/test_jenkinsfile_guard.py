@@ -1157,7 +1157,7 @@ def test_the_arm64_worker_check_rejects_a_broken_jenkinsfile(tmp_path, name, old
 WORKER_LANE = WORKER_SCRIPT.read_text()[WORKER_SCRIPT.read_text().index("ci/jenkins-lane.sh arm64-worker"):].rstrip("\n")
 ARM64_PYTEST = "-m pytest -q tests/e2e/test_l2_arm64_worker_docker.py"
 ARM64_REQUIRE = ".venv/bin/python ci/junit_require.py junit-arm64-worker.xml tests/e2e/test_l2_arm64_worker_docker.py"
-ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-base\" >/dev/null 2>&1 || true' EXIT\n    : \"${RALPHD_RUN_ID:?the arm64"
+ARM64_TRAP_END = "\"ralphd:test-${RALPHD_RUN_ID}-job\" >/dev/null 2>&1 || true' EXIT\n    : \"${RALPHD_RUN_ID:?the arm64"
 
 
 DISPATCH_MUTATIONS = {"tier-removed", "shadowed-by-an-earlier-glob-arm", "shadowed-by-an-alternation",

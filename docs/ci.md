@@ -467,23 +467,31 @@ nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` pushes and an agent wit
 registry's name resolves as it does for the agent (without it the step could not see what the registry already
 serves and rebuilt every tag).
 
-Which architectures are published follows the build. A build with no arm64 consumer (no stage label naming arm64,
-no `ARM64_AGENT_LABEL`: the gate alone) builds and pushes the image node's own architecture only, natively, and pays
-nothing for arm64. A build that has one (the full matrix on a mixed fleet) splits by architecture and never
-emulates: one node plans every tag (`python -m ralphd.testing.l2 images --plan`: each role's pinned base digest and
-hash), the amd64 half is built on the image node and the arm64 half on a node of `arm64 && docker` (or
-`RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`) side by side (`--half <platform>`, pushed as `<tag>-<arch>`), each pinning
-that plan so the tags agree (a node that plans another tag fails), and a last step makes `<tag>` out of the halves
-(`--merge`, `docker buildx imagetools create`; no layer moves). A half the registry already serves is not built. A
-cold agent of either architecture finds its platform in the tag's manifest list and no shard builds. The step
-reads `IMAGES_MODE`, `IMAGES_PLATFORM`, `IMAGES_PINNED` and `IMAGE_PLATFORMS` for this (`IMAGE_PLATFORMS`, empty:
-the node's own architecture; unset: both).
+### The image job
 
-Every build pushes its layers' cache per role and architecture (`<registry>/l2/cache-<role>-<arch>`,
-`--cache-to type=registry,mode=max`, best effort: a build that fails with it is run again without). The Dockerfiles
-install the wheel's dependencies (`requirements-ralphd.txt`, kept equal to pyproject by a test) in layers before the
-wheel and the wheel with `--no-deps` last, so a commit that changes only source rebuilds the wheel's layers and
-reuses the rest. Every commit still makes new tags (the wheel is in the context).
+Every wheel-carrying image is two images: a heavy BASE (the OS, the dependencies from `requirements-*.txt`, the
+browser, the JRE) and a thin TOP (`FROM` the base: the wheel with `pip install --no-deps`, and a copy). A base is
+tagged by a hash of its own inputs and its pinned base digest, never by the wheel or the source, so it changes
+only when a Dockerfile, a requirements file or a pin does. The pinned bases (`PY_BASE` and the variant bases in
+`ralphd/testing/l2/images.py`) are digests of the registry's index: nothing moves them automatically, bump a pin
+by editing the digest. A top is built on the node that needs it, from the pulled base, in seconds (it is never
+pushed). The heavy images, which only the images job publishes: every `base-*` role, `git`, the two lane images
+and `job-base` (the heavy part of `container/Dockerfile`).
+
+`ci/images.Jenkinsfile` is the Jenkins job `ralphd/build-dev-images`: Check (which heavy images the registry lacks
+for `PLATFORMS`), then a Build stage with two PARALLEL stages, amd64 and arm64, each on any node matching its
+label and each building its half natively (`--half <platform>`, pushed as `<tag>-<arch>`, never emulated), then
+Merge (`buildx imagetools create`, no layer moves). Parameters: `REF` (the commit), `ROLES`, `FORCE` (rebuild what
+is served), `PLATFORMS`. Triggers: the nightly timer (`H 2 * * *`, from main, skipping what the registry serves),
+a run by hand, and Prepare. The labels are site settings (`RALPHD_CI_AMD64_LABEL`,
+`RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`, Jenkins environment), never node names in the repository.
+
+Prepare never builds a base. It asks the registry (`images --heavy --check`: `platform=` and a `missing=<role>`
+line per heavy image not served for the node's platform and, when an arm64 stage exists, arm64), runs the job
+(`RALPHD_CI_IMAGES_JOB`, default `/ralphd/build-dev-images`) and waits when something is missing, then pulls the
+bases and builds the tops. A build with no arm64 consumer asks the job for its own architecture only: the gate
+pays nothing for arm64. Without a registry the one node builds everything locally.
+
 The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
 and a stage reaches an image only by that tag.
 
