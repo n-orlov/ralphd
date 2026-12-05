@@ -180,7 +180,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 
 | parameter | default | what it labels |
 |---|---|---|
-| `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate when `IMAGE_REGISTRY` is set; empty means the default |
+| `AGENT_LABEL` | `ralphd-dedicated` (`RALPHD_CI_AGENT_LABEL`) | the unit and component shards, lint, Prepare and the controller, and Browser gate when `IMAGE_REGISTRY` is set; empty means the default |
 | `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards (they drive a docker host), the one node Prepare builds the images on, and Browser gate while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
 | `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its agent was lost (below); empty means the retry asks for the shard's own label again |
 | `EXTENDED_AGENT_LABEL` | empty | the extended shards (below); empty means `DOCKER_AGENT_LABEL`, so a site that sets nothing keeps the old placement |
@@ -427,8 +427,8 @@ Site defaults. A Jenkins that runs more than one docker daemon sets these in its
 repository), so a plain build and an `EXTENDED` build distribute with no parameters; a parameter, when given,
 always wins:
 
-- `RALPHD_CI_DOCKER_AGENT_LABEL` and `RALPHD_CI_EXTENDED_AGENT_LABEL`: the defaults of `DOCKER_AGENT_LABEL` and
-  `EXTENDED_AGENT_LABEL`.
+- `RALPHD_CI_AGENT_LABEL`, `RALPHD_CI_DOCKER_AGENT_LABEL` and `RALPHD_CI_EXTENDED_AGENT_LABEL`: the defaults of
+  `AGENT_LABEL`, `DOCKER_AGENT_LABEL` and `EXTENDED_AGENT_LABEL`.
 - `RALPHD_CI_IMAGE_REGISTRY`: the default of `IMAGE_REGISTRY`. With a registry, Prepare publishes every image once
   for the architectures the build's stages need and every agent pulls what it lacks, which is what lets the shards run
   on other daemons.

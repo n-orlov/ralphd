@@ -109,10 +109,10 @@ def authNode(String label, Closure body) {
 // What AGENT_LABEL means when it is empty: today's dedicated agent.
 @Field def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'
 
-// Agent labels come from parameters, defaulting to the dedicated agent. Without site
-// configuration everything runs on that one agent.
+// Agent labels come from parameters, then the site's RALPHD_CI_* globals, defaulting to the
+// dedicated agent. Without site configuration everything runs on that one agent.
 def agentLabel() {
-  return (params.AGENT_LABEL ?: '').trim() ?: DEFAULT_AGENT_LABEL
+  return (params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: '').trim() ?: DEFAULT_AGENT_LABEL
 }
 
 def dockerAgentLabel() {

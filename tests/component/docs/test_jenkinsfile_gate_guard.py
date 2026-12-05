@@ -170,6 +170,8 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
             problems.append(f"the Jenkinsfile lacks {want!r}")
     if _node_label(_method(code, "shardBranch")) != "shardAttemptLabel(shard, ++attempt)":
         problems.append("a shard's node() does not take the label of its plan selection and attempt")
+    if "params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: ''" not in _method(code, "agentLabel"):
+        problems.append("agentLabel() does not fall back to the site's RALPHD_CI_AGENT_LABEL before the default")
     if "shard.docker ? dockerAgentLabel() : agentLabel()" not in _method(code, "shardLabel"):
         problems.append("the docker shards do not take the docker label parameter")
     return problems
