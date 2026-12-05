@@ -539,6 +539,33 @@ def needsL2Lock(Map shard) {
   return shard.docker
 }
 
+// The per-node IO exclusion of the extended shards (the plan's io class). A heavy-io shard (it drives a
+// docker host: sibling containers whose disk traffic no lane cgroup caps) holds one slot of its node,
+// the one its executor names, so heavy-io shards still share a node; a latency-sensitive shard (a
+// browser) holds every slot of its node at once, so it never runs beside a heavy-io shard there and
+// waits for the ones already running. Slots are ephemeral lockable resources, one set per node, never
+// build-wide: builds and jobs alike see them. A shard with no class (the gate's) takes nothing.
+@Field def IO_SLOTS = 16
+
+def ioExclusion(Map shard, Closure body) {
+  def slot = 'ralphd-io-' + env.NODE_NAME + '-'
+  if (shard.io == 'heavy-io') {
+    lock(resource: slot + (((env.EXECUTOR_NUMBER ?: '0') as int) % IO_SLOTS)) {
+      body()
+    }
+  } else if (shard.io == 'latency-sensitive') {
+    def rest = []
+    for (int i = 1; i < IO_SLOTS; i++) {
+      rest << [resource: slot + i]
+    }
+    lock(resource: slot + 0, extra: rest) {
+      body()
+    }
+  } else {
+    body()
+  }
+}
+
 def laneCommand(Map lane) {
   return 'ci/jenkins-lane.sh ' + lane.id + ' ' + lane.minutes + ' ' + imageExpr(lane.image) + ' ' + lane.opts +
          ' -- ci/jenkins-tier.sh ' + lane.id
@@ -591,6 +618,9 @@ def shardBranch(Map shard) {
                   stashLane(shard.id)
                 }
               }
+              // Inside the L2 lock when there is one: the L2 lock first, then the IO slots, always.
+              def work = run
+              run = { ioExclusion(shard, work) }
               if (needsL2Lock(shard)) {
                 lock(resource: 'ralphd-l2-' + env.NODE_NAME) {
                   run()
@@ -767,12 +797,12 @@ pipeline {
                 def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
                 for (int i = 0; i < ext.size(); i++) {
                   def f = ext[i].trim().split('\t')
-                  if (f.size() < 13 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  if (f.size() < 14 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
                     error('the extended plan printed a line that is not a shard: ' + ext[i])
                   }
                   extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
                                      l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
-                                     pids: f[10], minutes: f[11] as int, placement: f[12], ext: true]
+                                     pids: f[10], minutes: f[11] as int, placement: f[12], io: f[13], ext: true]
                 }
                 echo extendedShards.size() + ' extended shards in the plan'
               }

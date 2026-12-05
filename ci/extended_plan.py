@@ -56,6 +56,7 @@ SELECTIONS: dict[str, dict] = {
         "label_parameter": "EXTENDED_AGENT_LABEL",
         "docker": True,
         "image": "docker-tier",
+        "io": "heavy-io",
         "resources": {"cpus": 3, "memory": "6g", "shm": "", "pids": 4096, "minutes": 55},
     },
     "browser-ext": {
@@ -63,6 +64,7 @@ SELECTIONS: dict[str, dict] = {
         "label_parameter": "EXTENDED_AGENT_LABEL",
         "docker": False,
         "image": "browser",
+        "io": "latency-sensitive",
         "resources": {"cpus": 3, "memory": "6g", "shm": "1g", "pids": 4096, "minutes": 55},
         # a browser module's tests are short and its setup is a page, not an image: cut finer, so
         # the hub's modules run side by side instead of one long shard
@@ -76,6 +78,12 @@ GATE_EXPRESSIONS = ("e2e and gate", "e2e and browser and gate")
 # Nodes the full matrix is responsible for: anything the e2e or browser markers name.
 FULL_MARKERS = ("e2e", "browser")
 
+
+# A selection's IO class, never a node: `heavy-io` shards drive a docker host (they build or run
+# sibling containers whose disk traffic no lane cgroup caps), `latency-sensitive` shards drive a
+# browser whose waits break under IO stalls. On any node the Jenkinsfile never runs the two side by
+# side (the per-node `ralphd-io-<node>-<slot>` locks); heavy-io shards still share a node freely.
+IO_CLASSES = ("heavy-io", "latency-sensitive")
 
 # The worker classes a shard can ask for. `extended` is the selection's label parameter.
 PLACEMENTS = ("extended", "gate")
@@ -153,7 +161,7 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], seconds: Mapping[str
 
 def emit_lines(plan: Mapping) -> list[str]:
     """id, selection, label parameter, docker, seconds, l2, image, cpus, memory, shm, pids, minutes,
-    placement (the worker class: `extended` or `gate`)."""
+    placement (the worker class: `extended` or `gate`), io (the selection's IO class)."""
     out = []
     for name, sel in plan["selections"].items():
         r = sel["resources"]
@@ -162,7 +170,7 @@ def emit_lines(plan: Mapping) -> list[str]:
                 s["id"], name, sel["label_parameter"], "true" if sel["docker"] else "false",
                 str(s["recorded_seconds"]), "true" if s["l2"] else "false", sel["image"],
                 str(r["cpus"]), str(r["memory"]), str(r.get("shm") or "-"), str(r["pids"]),
-                str(r["minutes"]), s.get("placement", DEFAULT_PLACEMENT)]))
+                str(r["minutes"]), s.get("placement", DEFAULT_PLACEMENT), sel["io"]]))
     return out
 
 
@@ -184,7 +192,9 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
       * a gate-plan module whose shard marker picks a node the extended plan also picks;
       * a shard whose `l2` flag disagrees with its modules (an L2 module outside the lock);
       * a placement that is not a known worker class, a shard whose placement disagrees with the
-        plan's `placement` map for one of its modules, or a mapped module that is in no shard."""
+        plan's `placement` map for one of its modules, or a mapped module that is in no shard;
+      * an IO class that is not known or disagrees with the selection's (a docker selection is
+        heavy-io, a browser one latency-sensitive)."""
     problems: list[str] = []
     selections = plan.get("selections", {})
     homes: dict[str, dict[str, list[str]]] = {}
@@ -210,6 +220,12 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
                 if placement_of(plan, module) != where:
                     problems.append(f"{name}: shard {s['id']} has placement {where!r} but the "
                                     f"plan places module {module} on {placement_of(plan, module)!r}")
+        io = selections[name].get("io")
+        if io not in IO_CLASSES:
+            problems.append(f"{name}: io class {io!r} is not one of {', '.join(IO_CLASSES)}")
+        elif io != SELECTIONS[name]["io"]:
+            problems.append(f"{name}: io class is {io!r}, want {SELECTIONS[name]['io']!r} "
+                            "(docker shards are heavy-io, browser shards latency-sensitive)")
         if selections[name].get("marker") != SELECTIONS[name]["marker"]:
             problems.append(f"{name}: marker is {selections[name].get('marker')!r}, "
                             f"want {SELECTIONS[name]['marker']!r}")

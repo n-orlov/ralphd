@@ -61,6 +61,7 @@
    "label_parameter": "EXTENDED_AGENT_LABEL",
    "docker": true,
    "image": "docker-tier",
+   "io": "heavy-io",
    "resources": {
     "cpus": 3,
     "memory": "6g",
@@ -156,6 +157,7 @@
    "label_parameter": "EXTENDED_AGENT_LABEL",
    "docker": false,
    "image": "browser",
+   "io": "latency-sensitive",
    "resources": {
     "cpus": 3,
     "memory": "6g",

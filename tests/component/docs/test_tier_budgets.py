@@ -1351,8 +1351,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The docker e2e run report (tests/docker_run_report.py): +5 nodes in tests/component/engine/test_docker_run_report.py -> fast 11523, smoke 9487.
     # The extended plan's placement classes: +6 nodes in tests/component/docs/test_extended_plan.py -> fast 11529, smoke 9493.
     # Concurrent builds: 4 wheelhouse-publish cases and test_reap_scope.py's 3 (one new module) -> fast 11536/634, smoke 9500/503.
-    "fast": {"tests": 11536, "modules": 634},
-    "smoke": {"tests": 9500, "modules": 503},
+    # Per-node IO exclusion: 10 Jenkinsfile guard cases and 4 extended-plan io cases -> fast 11550, smoke 9514.
+    "fast": {"tests": 11550, "modules": 634},
+    "smoke": {"tests": 9514, "modules": 503},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1530,7 +1531,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The native-arch image split's planted gate-guard cases, measured `-m component --collect-only` -> 9865/548; the five job-base pin, no-build pull and Check cases -> 9870; the AGENT_LABEL resolution-order cases -> 9872; the job-base fallback wiring cases -> 9878; the collection-timeout guard cases -> 9887; the derived entry points and their two cases -> 9889.
     # The docker e2e run report's five cases -> 9894; the extended plan's six placement cases -> 9900;
     # concurrent builds' wheelhouse-publish and reaper-scope cases -> 9907.
-    "component": {"tests": 9907, "modules": 550},
+    # the per-node IO exclusion's guard and plan cases -> 9921.
+    "component": {"tests": 9921, "modules": 550},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

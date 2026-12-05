@@ -52,7 +52,9 @@ build creates is shared with a neighbour except where it is safe to share:
   removed or replaced (`tests/component/docs/test_wheelhouse.py`).
 - Registry tags are content hashes (the image step's plan), so two builds pushing one tag push the
   same image.
-- The L2 lock is per node (`ralphd-l2-<node>`) and is taken across builds and jobs alike.
+- The L2 lock is per node (`ralphd-l2-<node>`) and is taken across builds and jobs alike, and so
+  are the IO slots (`ralphd-io-<node>-<n>`, see "The IO exclusion"): a browser shard of one build
+  never runs beside a docker-host shard of another on the same node.
 - The report reads the Allure history of the last *completed* build (`lastCompleted()`, optional):
   a neighbour still running is skipped, and none at all starts a fresh history.
 
@@ -230,6 +232,19 @@ what `component-07` is.
 e2e-gate shards, and the extended shards whose modules build an L2 stack) take `lock(resource: 'ralphd-l2-<node name>')` inside their node, one lock per docker
 host, so two L2 sessions never share one host's daemon and nothing else waits on it. Unit and
 component shards, lint, the browser lanes and the extended shards that build no stack take no lock.
+
+**The IO exclusion.** Each extended selection declares an IO class in `ci/extended-plan.json` (`io`,
+checked by `ci/extended_plan.py --check`): `heavy-io` for the docker-host shards, whose sibling
+containers and image builds write to the node's disk outside any lane cgroup, and
+`latency-sensitive` for the browser shards, whose actionability and font waits time out when the disk
+stalls. On any node the two never run side by side, across builds and jobs alike. Each node has
+`IO_SLOTS` ephemeral lockable resources, `ralphd-io-<node name>-<n>`. A heavy-io shard takes the one
+slot its executor number names, so heavy-io shards still share a node with each other (and with gate
+and unit work, which take no slot). A latency-sensitive shard takes every slot at once, so it waits
+for the heavy-io shards already on its node, holds new ones off until it is done, and runs one at a
+time with other latency-sensitive shards on that node. The slots are taken inside the L2 lock when a
+shard has both, never the other way round. A shard waiting on a slot keeps its executor, as with the
+L2 lock. The gate's shards and lanes declare no class and take no slot.
 
 **Retry.** Each shard and lane wraps its node block, and nothing else, in `retry(count: 2, conditions:
 [agent(), nonresumable()])`: an agent lost mid-stage runs that one stage once more on a node the label

@@ -341,9 +341,21 @@ def check_wait_scale_is_per_agent_class(jenkinsfile: Path) -> list[str]:
     return problems
 
 
+def _without_io_exclusion(code: str) -> str:
+    """The code with the ``ioExclusion`` method cut out (its slot locks are checked by
+    ``check_io_exclusion``)."""
+    m = re.search(r"\ndef ioExclusion\(", code)
+    if not m:
+        return code
+    body = _braces(code, m.start())
+    end = code.index(body, m.start()) + len(body) + 1
+    return code[:m.start()] + code[end:]
+
+
 def check_locks(jenkinsfile: Path) -> list[str]:
-    """No global lock, and a `lock(` only around the L2 stages (the docker shards, the lanes marked l2)."""
-    code = _code(jenkinsfile.read_text())
+    """No global lock, and a `lock(` only around the L2 stages (the docker shards, the lanes marked l2)
+    and in the per-node IO exclusion."""
+    code = _without_io_exclusion(_code(jenkinsfile.read_text()))
     problems = []
     if "ralphd-ci" in code:
         problems.append("the global lock('ralphd-ci') is back")
@@ -361,6 +373,42 @@ def check_locks(jenkinsfile: Path) -> list[str]:
 
 
 L2_LOCK_RESOURCE = "'ralphd-l2-' + env.NODE_NAME"
+
+IO_SLOT_PREFIX = "def slot = 'ralphd-io-' + env.NODE_NAME + '-'"
+IO_HEAVY_LOCK = "lock(resource: slot + (((env.EXECUTOR_NUMBER ?: '0') as int) % IO_SLOTS)) {"
+IO_LATENCY_LOCK = "lock(resource: slot + 0, extra: rest) {"
+IO_ALL_SLOTS = "for (int i = 1; i < IO_SLOTS; i++) {\n      rest << [resource: slot + i]"
+IO_WIRING = ("              def work = run\n              run = { ioExclusion(shard, work) }\n"
+             "              if (needsL2Lock(shard)) {")
+
+
+def check_io_exclusion(jenkinsfile: Path) -> list[str]:
+    """On any node a latency-sensitive extended shard never runs beside a heavy-io one, and heavy-io
+    shards still share a node: the slots are named per node (never per build), a heavy-io shard holds
+    the one slot its executor names, a latency-sensitive shard holds every slot at once, every shard
+    stage goes through the exclusion, and the plan's io class reaches the shard map."""
+    code = _code(jenkinsfile.read_text())
+    body = _method(code, "ioExclusion")
+    if not body:
+        return ["no ioExclusion method in the Jenkinsfile"]
+    problems = []
+    if IO_SLOT_PREFIX not in body:
+        problems.append("the IO slots are not named per node ('ralphd-io-' + env.NODE_NAME + '-')")
+    heavy = re.search(r"if \(shard\.io == 'heavy-io'\) \{(.*?)\n  \}", body, re.S)
+    latency = re.search(r"else if \(shard\.io == 'latency-sensitive'\) \{(.*?)\n  \}", body, re.S)
+    if not heavy or IO_HEAVY_LOCK not in heavy.group(1) or "extra:" in heavy.group(1):
+        problems.append("a heavy-io shard does not hold exactly the one slot its executor names")
+    if not latency or IO_LATENCY_LOCK not in latency.group(1) or IO_ALL_SLOTS not in latency.group(1):
+        problems.append("a latency-sensitive shard does not hold every slot of its node at once")
+    if len(re.findall(r"\block\(", body)) != 2:
+        problems.append("the IO exclusion takes other locks than the heavy-io slot and the latency-sensitive set")
+    if not re.search(r"@Field def IO_SLOTS = (\d+)\n", code) or int(re.search(r"@Field def IO_SLOTS = (\d+)", code).group(1)) < 8:
+        problems.append("IO_SLOTS is missing or fewer than 8 (heavy-io shards past it would share a slot)")
+    if IO_WIRING not in _method(code, "shardBranch"):
+        problems.append("the shard stage does not run through ioExclusion inside the L2 lock")
+    if "io: f[13]" not in code or "f.size() < 14" not in code:
+        problems.append("the extended plan's io class (field 14) does not reach the shard map")
+    return problems
 
 
 def _call_args(code: str, start: int) -> str:
@@ -1059,6 +1107,26 @@ def test_an_event_wait_scale_not_set_per_agent_class_fails(tmp_path, name, old, 
 def test_the_global_lock_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
     assert check_locks(planted), name
+
+
+def test_a_latency_sensitive_shard_never_shares_a_node_with_a_heavy_io_one():
+    assert check_io_exclusion(JENKINSFILE) == []
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("slots-named-per-build", IO_SLOT_PREFIX, "def slot = 'ralphd-io-' + env.BUILD_TAG + '-'"),
+    ("slots-one-constant", IO_SLOT_PREFIX, "def slot = 'ralphd-io-'"),
+    ("heavy-io-serialised", IO_HEAVY_LOCK, "lock(resource: slot + 0) {"),
+    ("heavy-io-takes-every-slot", IO_HEAVY_LOCK, "lock(resource: slot + 0, extra: rest) {"),
+    ("latency-takes-one-slot", IO_LATENCY_LOCK, "lock(resource: slot + 0) {"),
+    ("latency-misses-slots", "for (int i = 1; i < IO_SLOTS; i++) {", "for (int i = 1; i < 2; i++) {"),
+    ("too-few-slots", "@Field def IO_SLOTS = 16", "@Field def IO_SLOTS = 2"),
+    ("shard-skips-the-exclusion", "              run = { ioExclusion(shard, work) }\n", ""),
+    ("io-class-dropped", "io: f[13], ", ""),
+])
+def test_an_io_exclusion_that_lets_a_browser_beside_a_docker_host_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
+    assert check_io_exclusion(planted), name
 
 
 def test_the_shard_closure_holds_only_the_per_node_l2_lock():
