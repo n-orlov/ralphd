@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -212,3 +213,76 @@ def test_a_base_that_cannot_be_pulled_fails_instead_of_building(tmp_path, monkey
         share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
                                   repo=repo)
     assert "build" not in log.read_text()
+
+
+# --- which docker-tier fixtures take the prebuilt base, and that they still build without it -------
+# The two modules below need a genuine job container, not proof of how it was built, so on CI they
+# take the job image Prepare published (job-base plus the recipe's thin tail) and build the whole
+# `container/Dockerfile` only when `job_image_from_base` declines (no RALPHD_TEST_JOB_BASE: local dev,
+# a site without CI images). `test_image_real_build` exists to prove a real build, so it never does.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_TAKES_THE_BASE = {
+    "tests/e2e/test_docker_sibling_e2e.py": "test_image",   # test_control_plane_auth_docker's image
+    "tests/e2e/test_engine_uid_boundary_docker.py": "pytest_image",
+}
+
+
+def _fixture_source(module: str, name: str) -> str:
+    import ast
+    text = (_REPO_ROOT / module).read_text()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.get_source_segment(text, node) or ""
+    return ""
+
+
+def fallback_problems(module: str, source: str) -> list[str]:
+    """The fixture builds `container/Dockerfile` in full only inside the branch where
+    `job_image_from_base` returned False."""
+    gate = "if not docker_image_share.job_image_from_base("
+    full = 'str(REPO / "container" / "Dockerfile")'
+    if gate not in source:
+        return [f"{module}: the fixture does not try the prebuilt job base first"]
+    if full not in source:
+        return [f"{module}: the fixture has no full container/Dockerfile build to fall back to"]
+    before, after = source.split(gate, 1)
+    if full in before:
+        return [f"{module}: the fixture builds container/Dockerfile before trying the prebuilt base"]
+    head_indent = len(before.rsplit("\n", 1)[-1])
+    body = []
+    for line in after.split("\n")[1:]:   # the branch: every line indented past the `if`
+        if line.strip() and len(line) - len(line.lstrip()) <= head_indent:
+            break
+        body.append(line)
+    if full not in "\n".join(body):
+        return [f"{module}: the full container/Dockerfile build is not the fallback branch"]
+    return []
+
+
+@pytest.mark.parametrize("module", sorted(_TAKES_THE_BASE))
+def test_a_job_container_fixture_takes_the_base_and_builds_in_full_without_it(module):
+    assert fallback_problems(module, _fixture_source(module, _TAKES_THE_BASE[module])) == []
+
+
+def test_control_plane_auth_takes_its_image_from_the_sibling_fixture():
+    text = (_REPO_ROOT / "tests/e2e/test_control_plane_auth_docker.py").read_text()
+    assert "from tests.e2e.test_docker_sibling_e2e import" in text and "    test_image," in text
+    assert "container/Dockerfile\"" not in text and '"container" / "Dockerfile"' not in text
+
+
+def test_the_real_build_module_never_takes_the_prebuilt_base():
+    text = (_REPO_ROOT / "tests/e2e/test_image_real_build.py").read_text()
+    assert "job_image_from_base" not in text and share.JOB_BASE_ENV not in text
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("no-base-attempt", "if not docker_image_share.job_image_from_base(", "if not False and ("),
+    ("full-build-first", "if not docker_image_share.job_image_from_base(",
+     ('subprocess.run([REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile")])\n'
+      "    if not docker_image_share.job_image_from_base(")),
+])
+def test_a_fixture_that_skips_the_base_or_builds_first_fails_the_guard(name, old, new):
+    module = "tests/e2e/test_engine_uid_boundary_docker.py"
+    source = _fixture_source(module, "pytest_image")
+    assert old in source
+    assert fallback_problems(module, source.replace(old, new, 1)), name
