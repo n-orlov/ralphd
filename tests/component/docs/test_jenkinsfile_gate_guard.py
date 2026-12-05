@@ -435,17 +435,17 @@ def check_gate_workers(jenkinsfile: Path) -> list[str]:
     if "return workers ? '(' + own + ') || (' + workers + ')' : own" not in _method(code, "gateLabel"):
         problems.append("gateLabel(own) is not (own) || (gate workers), or own when none is set")
     shard = _method(code, "shardLabel")
-    if "return shard.ext ? own : gateLabel(own)" not in shard:
-        problems.append("a gate shard does not take the gate workers, or a gate-placed extended shard does")
+    if "return (shard.ext || shard.docker) ? own : gateLabel(own)" not in shard:
+        problems.append("a unit or component shard does not take the gate workers, or a docker gate shard or "
+                        "gate-placed extended shard does")
     lane = _method(code, "laneLabel")
-    if lane.count("gateLabel(") != 2 or "return imageAgentLabel()" not in lane:
-        problems.append("a lane does not take the gate workers, or one queued on the image node does")
+    if lane.count("gateLabel(") != 1 or "return gateLabel(agentLabel())" not in lane or \
+            "return imageAgentLabel()" not in lane:
+        problems.append("a py lane does not take the gate workers, or an L2 lane or one queued on the image node does")
     for name in ("agentLabel", "dockerAgentLabel", "imageAgentLabel", "onImageAgent", "prepareImages",
                  "extendedLabel"):
         if "gateLabel(" in _method(code, name) or "gateWorkerLabel(" in _method(code, name):
             problems.append(f"{name} takes the gate workers")
-    if "if (label == gateLabel(dockerAgentLabel())) {\n    label = dockerAgentLabel()" not in _method(code, "waitScaleFor"):
-        problems.append("a docker gate shard on (its label) || (gate workers) loses DOCKER_AGENT_WAIT_SCALE")
     labels = _method(code, "stageLabels")
     if "labels << gateWorkerLabel()" not in labels or \
             "labels << '(' + gateWorkerLabel() + ') && ' + workerArches[i]" not in labels:
@@ -1189,13 +1189,16 @@ def test_the_gate_workers_widen_only_the_gate_stages():
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("gate-shard-without-workers", "return shard.ext ? own : gateLabel(own)", "return own"),
-    ("gate-placed-extended-on-workers", "return shard.ext ? own : gateLabel(own)", "return gateLabel(own)"),
+    ("gate-shard-without-workers", "return (shard.ext || shard.docker) ? own : gateLabel(own)", "return own"),
+    ("gate-placed-extended-on-workers", "return (shard.ext || shard.docker) ? own : gateLabel(own)",
+     "return shard.docker ? own : gateLabel(own)"),
+    ("docker-gate-shard-on-workers", "return (shard.ext || shard.docker) ? own : gateLabel(own)",
+     "return shard.ext ? own : gateLabel(own)"),
+    ("l2-lane-on-workers", "  if (lane.l2) {\n    return dockerAgentLabel()", "  if (lane.l2) {\n    return gateLabel(dockerAgentLabel())"),
     ("lane-without-workers", "  return gateLabel(agentLabel())\n}", "  return agentLabel()\n}"),
     ("image-node-on-workers", "    return imageAgentLabel()\n  }\n  return gateLabel(", "    return gateLabel(imageAgentLabel())\n  }\n  return gateLabel("),
     ("workers-replace-own", "return workers ? '(' + own + ') || (' + workers + ')' : own", "return workers ?: own"),
     ("workers-not-visited", "    labels << gateWorkerLabel()\n", ""),
-    ("docker-gate-shard-loses-its-scale", "  if (label == gateLabel(dockerAgentLabel())) {\n", "  if (false) {\n"),
 ])
 def test_gate_workers_that_leak_or_lack_a_wheelhouse_fail(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)

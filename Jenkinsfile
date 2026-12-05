@@ -134,7 +134,7 @@ def extendedArches() {
   return v ? v.split(/[\s,]+/).findAll { it } : []
 }
 
-// Extra workers the gate's stages may also run on (GATE_WORKER_LABEL, else the site's
+// Extra workers the gate's stages that need no docker host of their own may also run on (GATE_WORKER_LABEL, else the site's
 // RALPHD_CI_GATE_WORKER_LABEL): a label or expression, possibly of another architecture than AGENT_LABEL.
 // Empty: the gate runs on its own labels only. Prepare, the controller, the image node and the
 // extended shards placed on the gate's class never take it.
@@ -149,7 +149,8 @@ def gateWorkerArches() {
   return v ? v.split(/[\s,]+/).findAll { it } : []
 }
 
-// A gate stage's label: its own label, or that or the gate workers when GATE_WORKER_LABEL is set.
+// A gate stage's label: its own label, or that or the gate workers when GATE_WORKER_LABEL is set. Only
+// stages that need no docker host of their own take it (unit, component, Lint, Browser gate).
 def gateLabel(String own) {
   def workers = gateWorkerLabel()
   return workers ? '(' + own + ') || (' + workers + ')' : own
@@ -200,10 +201,6 @@ def waitScaleFor(String label) {
   def raw = (params.AGENT_WAIT_SCALE ?: '').trim()
   def docker = (params.DOCKER_AGENT_WAIT_SCALE ?: '').trim()
   def fallback = (params.FALLBACK_AGENT_WAIT_SCALE ?: '').trim()
-  // a docker gate shard that may also take the gate workers still waits as a docker shard
-  if (label == gateLabel(dockerAgentLabel())) {
-    label = dockerAgentLabel()
-  }
   if (docker && label == dockerAgentLabel()) {
     raw = docker
   } else if (fallback && fallbackLabel() && label == fallbackLabel()) {
@@ -212,15 +209,17 @@ def waitScaleFor(String label) {
   return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
 }
 
-// The label a plan shard's node() takes: the plan names the parameter, and a gate shard may also take
-// the gate workers (gateLabel). An extended shard whose plan placement is `gate` (a worker class, never
-// a node) takes the gate's own label of its kind, never the gate workers.
+// The label a plan shard's node() takes: the plan names the parameter, and a gate shard that needs no
+// docker host of its own (unit, component) may also take the gate workers (gateLabel). A docker gate shard
+// keeps DOCKER_AGENT_LABEL: its L2 scenarios ran six times slower on an arm64 worker and timed out a route
+// (proof build 39). An extended shard whose plan placement is `gate` (a worker class, never a node) takes
+// the gate's own label of its kind, never the gate workers.
 def shardLabel(Map shard) {
   if (shard.ext && shard.placement != 'gate') {
     return extendedLabel()
   }
   def own = shard.docker ? dockerAgentLabel() : agentLabel()
-  return shard.ext ? own : gateLabel(own)
+  return (shard.ext || shard.docker) ? own : gateLabel(own)
 }
 
 // What FALLBACK_AGENT_LABEL names, empty when it is not set: where a shard whose agent was lost
@@ -285,7 +284,7 @@ def imagesJob() {
 // images live only in the daemon Prepare built them in, and nothing builds them a second time.
 def laneLabel(Map lane) {
   if (lane.l2) {
-    return gateLabel(dockerAgentLabel())
+    return dockerAgentLabel()
   }
   if (lane.image != 'py' && !imageRegistry()) {
     return imageAgentLabel()
@@ -743,7 +742,7 @@ pipeline {
     string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
            description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
     string(name: 'GATE_WORKER_LABEL', defaultValue: '',
-           description: 'Extra workers the gate stages (unit, component, lint, e2e-gate, Browser gate) may also run on, a label or expression of any architecture; each stage asks for (its own label) || (this). Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
+           description: 'Extra workers the gate stages that need no docker host of their own (unit, component, lint, Browser gate) may also run on, a label or expression of any architecture; each asks for (its own label) || (this). The e2e-gate shards keep DOCKER_AGENT_LABEL. Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
     string(name: 'GATE_WORKER_ARCHES', defaultValue: '',
            description: 'The architecture agent labels GATE_WORKER_LABEL spans when it names agents of several: Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_GATE_WORKER_ARCHES), else one architecture')
     string(name: 'EXTENDED_ARCHES', defaultValue: '',
