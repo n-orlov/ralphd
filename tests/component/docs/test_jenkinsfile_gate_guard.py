@@ -393,8 +393,8 @@ def check_shard_closure_locks(jenkinsfile: Path) -> list[str]:
 
 
 def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
-    """A lost agent retries that one stage once (the agent condition, around its node block);
-    nothing else retries, so a test failure never does."""
+    """A lost agent retries that one stage, or that one Prepare node block, once (the agent condition,
+    around its node block); nothing else retries, so a test failure never does."""
     code = _code(jenkinsfile.read_text())
     problems = []
     for name in ("shardBranch", "laneBranch"):
@@ -414,8 +414,24 @@ def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
             problems.append(f"{name}: the retry does not wrap the node block alone")
         if body.index("node(") < at:
             problems.append(f"{name}: the node block is outside the retry")
-    if len(re.findall(r"\bretry\(", code)) != 2:
-        problems.append("a retry other than the two per-stage ones (the whole lane would rerun)")
+    # Prepare's own node blocks (its first node, the image steps' node, each other label's wheelhouse visit)
+    # retry the same way: the retry wraps that one node block, nothing before or after it.
+    prepare_sites = (("Prepare", _stage_body(code, "Prepare"), "node(agentLabel())"),
+                     ("onImageAgent", _method(code, "onImageAgent"), "node(imageAgentLabel())"),
+                     ("prepareOtherWheelhouses", _method(code, "prepareOtherWheelhouses"), "node(labels[i])"))
+    for name, body, node in prepare_sites:
+        if RETRY not in body:
+            problems.append(f"{name} lacks {RETRY} around {node}")
+            continue
+        at = body.index(RETRY)
+        retry_body = _braces(body, at)
+        if not retry_body.lstrip().startswith(node + " {") \
+                or retry_body.strip() != node + " {" + _braces(retry_body, retry_body.index(node)) + "}":
+            problems.append(f"{name}: the retry does not wrap {node} alone")
+    if "planShards.clear()" not in _stage_body(code, "Prepare") or "extendedShards.clear()" not in _stage_body(code, "Prepare"):
+        problems.append("Prepare's retried node does not start from empty plans (a retry would double every shard)")
+    if len(re.findall(r"\bretry\(", code)) != 2 + len(prepare_sites):
+        problems.append("a retry other than the per-stage and per-Prepare-node ones (the whole lane would rerun)")
     if "--reruns" in code or "flaky_infra" in code:
         problems.append("a test rerun is back in the Jenkinsfile")
     return problems
@@ -688,7 +704,8 @@ def check_wheelhouse_is_delivered_per_architecture(jenkinsfile: Path, wheelhouse
             problems.append(f"prepareOtherWheelhouses lacks {want!r}")
     # A node of another label that is never scheduled must not hold Prepare (and its node) forever:
     # the visit sits inside a bounded timeout, and its failure is an error that names the label.
-    bounded = re.search(r"timeout\(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES'\) \{\s*node\(labels\[i\]\)", others)
+    bounded = re.search(r"timeout\(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES'\) \{\s*"
+                        r"(?:retry\(count: 2, conditions: \[agent\(\), nonresumable\(\)\]\) \{\s*)?node\(labels\[i\]\)", others)
     bound = re.search(r"@Field def OTHER_WHEELHOUSE_MINUTES = (\d+)\n", code)
     if not bounded or not bound or not 0 < int(bound.group(1)) <= 30:
         problems.append("prepareOtherWheelhouses waits for a node of another label without a bound of 30 minutes or less")
@@ -1198,12 +1215,12 @@ def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path)
      "            }\n          }\n"),
     ("image-step-inside-a-node", "          prepareImages()\n",
      "          node(agentLabel()) {\n            prepareImages()\n          }\n"),
-    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          node(agentLabel())",
-     "      agent { label agentLabel() }\n      steps {\n        script {\n          node(agentLabel())"),
+    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A lost agent runs this step",
+     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A lost agent runs this step"),
     ("images-job-awaited-in-a-node", "  onImageAgent {\n    missing = missingImages(plats)\n    if (missing) {",
      "  onImageAgent {\n    build job: imagesJob(), wait: true\n    missing = missingImages(plats)\n    if (missing) {"),
-    ("image-step-on-two-nodes-at-once", "    checkout scm\n    sh 'ci/jenkins-reap.sh'\n    sh 'git clean -ffdxq'\n    body()\n",
-     "    checkout scm\n    sh 'ci/jenkins-reap.sh'\n    sh 'git clean -ffdxq'\n    node(agentLabel()) {\n      body()\n    }\n"),
+    ("image-step-on-two-nodes-at-once", "      checkout scm\n      sh 'ci/jenkins-reap.sh'\n      sh 'git clean -ffdxq'\n      body()\n",
+     "      checkout scm\n      sh 'ci/jenkins-reap.sh'\n      sh 'git clean -ffdxq'\n      node(agentLabel()) {\n        body()\n      }\n"),
     ("browser-lane-off-the-image-agent", "  if (lane.image != 'py' && !imageRegistry()) {\n    return imageAgentLabel()\n  }\n", ""),
     ("lane-label-bypassed", "def nodeLabel = laneLabel(lane)", "def nodeLabel = agentLabel()"),
 ])
@@ -1248,7 +1265,7 @@ def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source
     ("shard-without-a-wheelhouse", JENKINSFILE, "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)",
      "withEnv(['WHEELHOUSE=']) {\n                      sh shardCommand(shard)"),
     ("lane-does-not-mount-it", LANE_SCRIPT, '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE', '-e WHEELHOUSE'),
-    ("prepare-does-not-build-it", JENKINSFILE, "lock').trim()\n            sh 'ci/jenkins-wheelhouse.sh build'\n", "lock').trim()\n"),
+    ("prepare-does-not-build-it", JENKINSFILE, "lock').trim()\n              sh 'ci/jenkins-wheelhouse.sh build'\n", "lock').trim()\n"),
 ])
 def test_a_planted_shard_stage_or_lane_that_installs_without_the_offline_wheelhouse_fails(
         tmp_path, name, source, old, new):
@@ -1269,9 +1286,9 @@ def test_the_wheelhouse_is_delivered_per_architecture():
 @pytest.mark.parametrize("name,source,old,new", [
     ("prepare-skips-the-other-labels", JENKINSFILE, "          prepareOtherWheelhouses(prepared)\n", ""),
     ("one-stash-for-every-architecture", JENKINSFILE,
-     "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                  includes",
-     "stash name: 'wheelhouse',\n                  includes"),
-    ("other-labels-never-visited", JENKINSFILE, "        node(labels[i]) {\n          placed = true", "        node(agentLabel()) {\n          placed = true"),
+     "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                    includes",
+     "stash name: 'wheelhouse',\n                    includes"),
+    ("other-labels-never-visited", JENKINSFILE, "          node(labels[i]) {\n            placed = true", "          node(agentLabel()) {\n            placed = true"),
     ("every-arch-assumed-prepared", JENKINSFILE, "      if (!prepared[arch]) {", "      if (true) {"),
     ("docker-label-not-a-stage-label", JENKINSFILE, "[agentLabel(), dockerAgentLabel(), imageAgentLabel()]", "[agentLabel()]"),
     ("arm64-label-not-a-stage-label", JENKINSFILE, "    labels << params.ARM64_AGENT_LABEL.trim()\n", ""),
@@ -1281,8 +1298,8 @@ def test_the_wheelhouse_is_delivered_per_architecture():
     # scheduled fails Prepare by name instead of holding it with no wheelhouse delivered.
     ("fallback-label-not-a-stage-label", JENKINSFILE, "    labels << fallbackLabel()\n", ""),
     ("other-label-visit-unbounded", JENKINSFILE,
-     "      timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {\n        node(labels[i]) {",
-     "      if (true) {\n        node(labels[i]) {"),
+     "      timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {\n",
+     "      if (true) {\n"),
     ("other-label-bound-above-30-minutes", JENKINSFILE,
      "@Field def OTHER_WHEELHOUSE_MINUTES = 30\n", "@Field def OTHER_WHEELHOUSE_MINUTES = 240\n"),
     ("other-label-failure-unnamed", JENKINSFILE,

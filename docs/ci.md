@@ -216,7 +216,10 @@ again, and for its own label once more when it is empty (the retry count stays a
 either way). A fallback label has to name agents that carry what the shard needs, a docker host for
 the e2e-gate shards, and agents of an architecture Prepare builds a wheelhouse for: the fallback
 label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser lanes)
-keep their own label on the retry. There is no retry around the Gate stage or a whole lane group.
+keep their own label on the retry. Prepare's node blocks retry the same way, each on its own label: its first
+node (which starts again from empty shard plans), each image step's node (`onImageAgent`) and each other label's
+wheelhouse visit (inside that visit's bound), so one agent that drops off mid-Prepare does not fail the build.
+There is no retry around the Gate stage or a whole lane group.
 
 The gate widens with the agents that carry its labels. `AGENT_LABEL` is the label expression the
 unit and component shards ask for, and lint, the controller and Prepare's first node run on it too:

@@ -10,7 +10,7 @@
 //   Browser gate                         pytest -m "e2e and browser and gate"
 // Every gate shard and lane is a stage with a bound of 30 minutes or less. A shard that
 // loses its agent runs once more (retry with the agent condition, around that one
-// node block); a test failure is never retried. Shards that need a docker host take
+// node block), and so does each of Prepare's node blocks; a test failure is never retried. Shards that need a docker host take
 // the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main) adds the
 // extended shards, the COMPLEMENT of the gate (the gate is a subset of full): every e2e and
 // browser node the gate does not run, as whole-module shards generated from
@@ -267,11 +267,15 @@ def laneLabel(Map lane) {
 // One node of the image label, checked out and cleaned, for a part of Prepare's image step. Prepare calls
 // it outside any node of its own, so the build holds this one executor and no other while the body runs.
 def onImageAgent(Closure body) {
-  authNode(imageAgentLabel()) {
-    checkout scm
-    sh 'ci/jenkins-reap.sh'
-    sh 'git clean -ffdxq'
-    body()
+  // A lost agent runs the step once more on another node of the label, as a shard does; the body is
+  // idempotent (it asks the registry, pulls and tags again).
+  retry(count: 2, conditions: [agent(), nonresumable()]) {
+    authNode(imageAgentLabel()) {
+      checkout scm
+      sh 'ci/jenkins-reap.sh'
+      sh 'git clean -ffdxq'
+      body()
+    }
   }
 }
 
@@ -450,18 +454,21 @@ def prepareOtherWheelhouses(Map prepared) {
     def placed = false
     try {
       timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {
-        authNode(labels[i]) {
-          placed = true
-          checkout scm
-          def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
-          if (!prepared[arch]) {
-            sh 'ci/jenkins-reap.sh'
-            sh 'git clean -ffdxq'
-            sh 'ci/jenkins-wheelhouse.sh build'
-            sh 'ci/jenkins-wheelhouse.sh stage'
-            stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
-                  includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
-            prepared[arch] = true
+        // A lost agent visits another node of the label once more (as a shard retries), within the same bound.
+        retry(count: 2, conditions: [agent(), nonresumable()]) {
+          authNode(labels[i]) {
+            placed = true
+            checkout scm
+            def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+            if (!prepared[arch]) {
+              sh 'ci/jenkins-reap.sh'
+              sh 'git clean -ffdxq'
+              sh 'ci/jenkins-wheelhouse.sh build'
+              sh 'ci/jenkins-wheelhouse.sh stage'
+              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+              prepared[arch] = true
+            }
           }
         }
       }
@@ -703,66 +710,72 @@ pipeline {
       agent none
       steps {
         script {
-          authNode(agentLabel()) {
-            env.GIT_COMMIT = checkout(scm).GIT_COMMIT
-            def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
-            env.CI_NIGHTLY = nightly ? 'true' : 'false'
-            // The scripts read the registry from the environment: the site default reaches them as the parameter does.
-            env.IMAGE_REGISTRY = imageRegistry()
-            // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
-            env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
-            if (nightly) {
-              currentBuild.description = 'nightly'
-            }
-            // The workspace persists between builds: hand back what the last
-            // one's containers wrote, then start from the checkout alone.
-            sh 'ci/jenkins-reap.sh'
-            sh 'git clean -ffdxq'
-            // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
-            // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
-            env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
-            sh 'ci/jenkins-wheelhouse.sh build'
-            sh 'ci/jenkins-wheelhouse.sh stage'
-            stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
-                  includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
-            env.PREPARE_ARCH = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
-            // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
-            def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
-            for (int i = 0; i < lines.size(); i++) {
-              def f = lines[i].trim().split('\t')
-              if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-                error('the shard plan printed a line that is not a shard: ' + lines[i])
+          // A lost agent runs this step once more on another node of the label, as a shard does; it starts
+          // from the plans' empty lists, so the retry never doubles a shard.
+          retry(count: 2, conditions: [agent(), nonresumable()]) {
+            authNode(agentLabel()) {
+              planShards.clear()
+              extendedShards.clear()
+              env.GIT_COMMIT = checkout(scm).GIT_COMMIT
+              def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+              env.CI_NIGHTLY = nightly ? 'true' : 'false'
+              // The scripts read the registry from the environment: the site default reaches them as the parameter does.
+              env.IMAGE_REGISTRY = imageRegistry()
+              // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
+              env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
+              if (nightly) {
+                currentBuild.description = 'nightly'
               }
-              planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
-            }
-            echo planShards.size() + ' shards in the plan'
-            // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
-            if (env.CI_NIGHTLY == 'true') {
-              def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
-              for (int i = 0; i < ext.size(); i++) {
-                def f = ext[i].trim().split('\t')
-                if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-                  error('the extended plan printed a line that is not a shard: ' + ext[i])
+              // The workspace persists between builds: hand back what the last
+              // one's containers wrote, then start from the checkout alone.
+              sh 'ci/jenkins-reap.sh'
+              sh 'git clean -ffdxq'
+              // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
+              // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
+              env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+              sh 'ci/jenkins-wheelhouse.sh build'
+              sh 'ci/jenkins-wheelhouse.sh stage'
+              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+              env.PREPARE_ARCH = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+              // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
+              def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
+              for (int i = 0; i < lines.size(); i++) {
+                def f = lines[i].trim().split('\t')
+                if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  error('the shard plan printed a line that is not a shard: ' + lines[i])
                 }
-                extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
-                                   l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
-                                   pids: f[10], minutes: f[11] as int, ext: true]
+                planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
               }
-              echo extendedShards.size() + ' extended shards in the plan'
-            }
-            // A selection naming nothing this build knows is a typing mistake, never a green empty build.
-            def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
-            for (int i = 0; i < GATE_LANES.size(); i++) {
-              known << GATE_LANES[i].id
-            }
-            def planned = planShards + extendedShards
-            for (int i = 0; i < planned.size(); i++) {
-              known << planned[i].id
-              known << planned[i].selection
-            }
-            def unknown = onlyStages().findAll { !known.contains(it) }
-            if (unknown) {
-              error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+              echo planShards.size() + ' shards in the plan'
+              // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
+              if (env.CI_NIGHTLY == 'true') {
+                def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
+                for (int i = 0; i < ext.size(); i++) {
+                  def f = ext[i].trim().split('\t')
+                  if (f.size() < 12 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                    error('the extended plan printed a line that is not a shard: ' + ext[i])
+                  }
+                  extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                                     l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
+                                     pids: f[10], minutes: f[11] as int, ext: true]
+                }
+                echo extendedShards.size() + ' extended shards in the plan'
+              }
+              // A selection naming nothing this build knows is a typing mistake, never a green empty build.
+              def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
+              for (int i = 0; i < GATE_LANES.size(); i++) {
+                known << GATE_LANES[i].id
+              }
+              def planned = planShards + extendedShards
+              for (int i = 0; i < planned.size(); i++) {
+                known << planned[i].id
+                known << planned[i].selection
+              }
+              def unknown = onlyStages().findAll { !known.contains(it) }
+              if (unknown) {
+                error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+              }
             }
           }
           // Outside any node from here: each step takes a node of its own label and releases it.
