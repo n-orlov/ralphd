@@ -125,6 +125,14 @@ def extendedLabel() {
   return (params.EXTENDED_AGENT_LABEL ?: env.RALPHD_CI_EXTENDED_AGENT_LABEL ?: '').trim() ?: dockerAgentLabel()
 }
 
+// The architectures the extended label's agents span (EXTENDED_ARCHES, space or comma separated
+// agent labels such as `amd64 arm64`). A label naming agents of several architectures needs each
+// one's wheelhouse: Prepare visits `(<extended label>) && <arch>` for each. Empty: one architecture.
+def extendedArches() {
+  def v = (params.EXTENDED_ARCHES ?: env.RALPHD_CI_EXTENDED_ARCHES ?: '').trim()
+  return v ? v.split(/[\s,]+/).findAll { it } : []
+}
+
 // ONLY_STAGES: the stage names a build is limited to, comma or space separated. Each names a shard
 // id, a selection (unit, component, e2e-gate, e2e-ext, browser-ext), a lane id (lint,
 // browser-gate), an arm64 stage id, or a group (gate, extended, arm64, risky). Empty: every stage
@@ -387,7 +395,7 @@ def wheelhousePath() {
     try {
       unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim()
     } catch (err) {
-      error('no ' + arch + ' wheelhouse was prepared for this node (' + env.NODE_NAME + '): a stage label must name agents of one architecture')
+      error('no ' + arch + ' wheelhouse was prepared for this node (' + env.NODE_NAME + '): a stage label must name agents of one architecture, or EXTENDED_ARCHES list the ones the extended label spans')
     }
     path = sh(returnStdout: true, script: locate).trim()
   }
@@ -408,6 +416,10 @@ def stageLabels() {
   }
   if (env.CI_NIGHTLY == 'true') {
     labels << extendedLabel()
+    def arches = extendedArches()
+    for (int i = 0; i < arches.size(); i++) {
+      labels << '(' + extendedLabel() + ') && ' + arches[i]
+    }
   }
   if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {
     labels << params.ARM64_AGENT_LABEL.trim()
@@ -425,6 +437,7 @@ def stageLabels() {
 // (Prepare's own node did its own). A wheelhouse is built where it runs, in a container of
 // PY_IMAGE for that architecture, so each architecture is prepared once, on a node of it, and
 // stashed under its own name: a cold agent of any prepared architecture unstashes its own.
+// A label spanning several architectures is visited once per EXTENDED_ARCHES entry as well.
 // Each visit is bounded (OTHER_WHEELHOUSE_MINUTES): a label whose node is never scheduled, or
 // whose wheelhouse does not arrive in time, fails Prepare with an error naming that label.
 def prepareOtherWheelhouses(Map prepared) {
@@ -638,6 +651,8 @@ pipeline {
            description: 'Run only these stages (Prepare always runs): comma or space separated shard ids (e2e-ext-03, unit-02), selections (unit, component, e2e-gate, e2e-ext, browser-ext), lane ids (lint, browser-gate), arm64-image, arm64-worker, or the groups gate, extended, arm64, risky. Naming an extended or arm64 stage turns the full matrix on. Empty: every stage the build runs anyway')
     string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
            description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
+    string(name: 'EXTENDED_ARCHES', defaultValue: '',
+           description: 'The architecture agent labels EXTENDED_AGENT_LABEL spans when it names agents of several (for example amd64 arm64): Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_EXTENDED_ARCHES), else one architecture')
     booleanParam(name: 'EXTENDED_L2_LOCK', defaultValue: true,
                  description: 'Serialise the extended shards that build an L2 stack (about 8 GB of sibling containers each) per node, with the gate e2e shards, on the ralphd-l2-<node> lock. Off: they run as many at a time as the node has executors, so size the workers to hold that')
     string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
