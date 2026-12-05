@@ -47,9 +47,10 @@ STAGES = ["Prepare", "Checks", "Gate", "Arm64 image", "Risky paths"]
 # The fixed gate lanes, as the Jenkinsfile's GATE_LANES lists them:
 # name -> the map literal, verbatim.
 LANE_LINES = {
-    "Lint": "[name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],",
+    "Lint": "[name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false, io: ''],",
     "Browser gate": "[name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', "
-                    "opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],",
+                    "opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false, "
+                    "io: 'latency-sensitive'],",
 }
 # lane name -> (tier arm, stage timeout minutes)
 LANES = {"Lint": ("lint", 15), "Browser gate": ("browser-gate", 30)}
@@ -978,8 +979,8 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
 @pytest.mark.parametrize("name,old,new", [
     ("lint-timeout-raised", "minutes: 15, image: 'py'", "minutes: 45, image: 'py'"),
     ("lint-uncapped", "opts: '--cpus=4', first: true", "opts: '', first: true"),
-    ("browser-gate-no-shm", "--pids-limit=4096 --shm-size=1g', first: false, l2: false],",
-     "--pids-limit=4096', first: false, l2: false],"),
+    ("browser-gate-no-shm", "--pids-limit=4096 --shm-size=1g', first: false, l2: false, io: 'latency-sensitive'],",
+     "--pids-limit=4096', first: false, l2: false, io: 'latency-sensitive'],"),
     ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
     ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
     ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        def nodeLabel = laneLabel",
