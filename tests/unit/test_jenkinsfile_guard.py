@@ -1467,3 +1467,64 @@ def test_the_docker_hub_login_check_rejects_a_broken_jenkinsfile(name, old, new)
 def test_the_lane_passes_the_docker_hub_config_only_when_the_node_made_one():
     script = (REPO / "ci" / "jenkins-lane.sh").read_text()
     assert 'if [ -n "${DOCKER_CONFIG:-}" ] && [ -r "$DOCKER_CONFIG/config.json" ]; then' in script
+
+
+IMAGES_JENKINSFILE = REPO / "ci" / "images.Jenkinsfile"
+
+
+def registry_push_problems(jf: str, images_jf: str) -> list[str]:
+    """ralphd/ci builds every branch, so its Jenkinsfile must never push or log in to push (the push
+    credential lives where only the images job reads it), and it names the images job only through
+    RALPHD_CI_IMAGES_JOB. The images job logs in for its pushes and stops when it cannot."""
+    problems = []
+    code = _raw_code(jf)
+    for bad, why in (
+        ("jenkins-registry-login.sh", "the pipeline logs in to the registry"),
+        ("REGISTRY_CREDENTIALS_ID", "the pipeline names a registry push credential"),
+        ("withRegistryPush", "the pipeline wraps a step in a registry push login"),
+        ("--push", "the pipeline pushes an image"),
+        ("build-dev-images", "the images job is named by a hardcoded path, not RALPHD_CI_IMAGES_JOB"),
+    ):
+        if bad in code:
+            problems.append(why)
+    helper = re.search(r"\ndef imagesJob\(\) \{.*?\n\}\n", code, flags=re.S)
+    if not helper or "env.RALPHD_CI_IMAGES_JOB" not in helper.group(0) or "error(" not in helper.group(0):
+        problems.append("imagesJob() does not read RALPHD_CI_IMAGES_JOB and stop when it is unset")
+    images = _raw_code(images_jf)
+    push = re.search(r"\ndef withRegistryPush\(Closure body\) \{.*?\n\}\n", images, flags=re.S)
+    if not push:
+        problems.append("the images job has no withRegistryPush")
+    else:
+        body = push.group(0)
+        if "error(" not in body:
+            problems.append("the images job pushes anonymously when it has no credential")
+        if "returnStatus" in body or "catch (" in body:
+            problems.append("the images job goes on after a failed registry login")
+    return problems
+
+
+def test_the_pipeline_never_pushes_and_the_images_job_always_logs_in():
+    assert registry_push_problems(JENKINSFILE.read_text(), IMAGES_JENKINSFILE.read_text()) == []
+
+
+@pytest.mark.parametrize("name,target,old,new", [
+    ("ci-logs-in", "jf", "def runImages(Map o) {\n", "def runImages(Map o) {\n  sh 'ci/jenkins-registry-login.sh login'\n"),
+    ("ci-hardcodes-the-job", "jf", "def job = (env.RALPHD_CI_IMAGES_JOB ?: '').trim()",
+     "def job = (env.RALPHD_CI_IMAGES_JOB ?: '/ralphd/build-dev-images').trim()"),
+    ("job-unset-goes-on", "jf",
+     "    error('RALPHD_CI_IMAGES_JOB (the absolute path of the job that publishes the heavy images) is not set')\n", ""),
+    ("images-anonymous", "images",
+     "    error('no registry credential: set REGISTRY_CREDENTIALS_ID or RALPHD_CI_REGISTRY_CREDENTIALS_ID; the registry refuses anonymous pushes')\n",
+     "    return body()\n"),
+    ("images-login-failure-swallowed", "images", "      sh 'ci/jenkins-registry-login.sh login'\n",
+     "      sh(returnStatus: true, script: 'ci/jenkins-registry-login.sh login')\n"),
+])
+def test_the_registry_push_check_rejects_a_broken_pipeline(name, target, old, new):
+    jf, images = JENKINSFILE.read_text(), IMAGES_JENKINSFILE.read_text()
+    if target == "jf":
+        assert old in jf, name
+        jf = jf.replace(old, new, 1)
+    else:
+        assert old in images, name
+        images = images.replace(old, new, 1)
+    assert registry_push_problems(jf, images), name

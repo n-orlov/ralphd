@@ -234,55 +234,13 @@ def arm64Consumers() {
 }
 
 // The Jenkins job that builds and publishes the heavy images (ci/images.Jenkinsfile): an absolute job path, a
-// site setting (RALPHD_CI_IMAGES_JOB) so a fork or another folder names its own.
+// site setting (RALPHD_CI_IMAGES_JOB) so a fork or another folder names its own; there is no default.
 def imagesJob() {
-  return (env.RALPHD_CI_IMAGES_JOB ?: '/ralphd/build-dev-images').trim()
-}
-
-// The Jenkins credential (username/password) Prepare's image node pushes with. Same precedence.
-def registryAuthId() {
-  return (params.REGISTRY_CREDENTIALS_ID ?: env.RALPHD_CI_REGISTRY_CREDENTIALS_ID ?: '').trim()
-}
-
-// Prepare's image step, logged in to the registry for the push when there is one and a credential.
-// A missing credential or a failed login is reported and the step goes on: ImageSet then fails on its
-// own push with the registry's message.
-def withRegistryPush(Closure body) {
-  def id = registryAuthId()
-  if (!imageRegistry() || !id) {
-    return body()
+  def job = (env.RALPHD_CI_IMAGES_JOB ?: '').trim()
+  if (!job) {
+    error('RALPHD_CI_IMAGES_JOB (the absolute path of the job that publishes the heavy images) is not set')
   }
-  def cfg = env.DOCKER_CONFIG ?: (pwd(tmp: true) + '/docker-config')
-  def fresh = !env.DOCKER_CONFIG
-  def ok = false
-  try {
-    withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
-      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'REGISTRY_AUTH_USER', passwordVariable: 'REGISTRY_AUTH_PASS')]) {
-        ok = sh(returnStatus: true, script: 'ci/jenkins-registry-login.sh login') == 0
-      }
-    }
-  } catch (err) {
-    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
-      throw err
-    }
-    echo 'registry login unavailable (' + err + '): the push is anonymous'
-  }
-  if (!ok) {
-    echo 'registry login failed on ' + env.NODE_NAME + ': the push is anonymous'
-    return body()
-  }
-  try {
-    withEnv(['DOCKER_CONFIG=' + cfg]) {
-      body()
-    }
-  } finally {
-    withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
-      sh 'ci/jenkins-registry-login.sh logout'
-      if (fresh) {
-        sh 'rm -rf "$DOCKER_CONFIG" || true'
-      }
-    }
-  }
+  return job
 }
 
 // The label a fixed lane's node() takes. A lane that runs a Prepare-built image (browser,
@@ -315,17 +273,17 @@ def imageExpr(String image) {
   return image == 'py' ? '"$PY_IMAGE"' : (image == 'browser' ? '"$BROWSER_IMAGE"' : '"$DOCKER_TIER_IMAGE"')
 }
 
-// One run of ci/jenkins-images.sh on the current node (IMAGES_MODE, see the script), logged in to the
-// registry for the push. Returns what it printed.
+// One run of ci/jenkins-images.sh on the current node (IMAGES_MODE, see the script). This pipeline never
+// pushes and never logs in to push: with a registry it only pulls (anonymously) what the images job
+// published and builds the thin tops locally; without one it builds everything in this node's daemon.
+// Returns what it printed.
 def runImages(Map o) {
   wheelhousePath()
   def out = ''
-  withRegistryPush {
-    withEnv(['IMAGE_REGISTRY=' + imageRegistry(), 'IMAGE_PLATFORMS=' + (o.platforms ?: ''),
-             'IMAGES_MODE=' + (o.mode ?: ''), 'IMAGES_PLATFORM=' + (o.platform ?: ''),
-             'IMAGES_PINNED=' + (o.pinned ?: ''), 'IMAGES_HEAVY=' + (o.heavy ? '1' : '')]) {
-      out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
-    }
+  withEnv(['IMAGE_REGISTRY=' + imageRegistry(), 'IMAGE_PLATFORMS=' + (o.platforms ?: ''),
+           'IMAGES_MODE=' + (o.mode ?: ''), 'IMAGES_PLATFORM=' + (o.platform ?: ''),
+           'IMAGES_PINNED=' + (o.pinned ?: ''), 'IMAGES_HEAVY=' + (o.heavy ? '1' : '')]) {
+    out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
   }
   return out
 }
@@ -710,8 +668,6 @@ pipeline {
            description: 'Jenkins username/password credential (a pull-only Docker Hub token) every node logs in with so shared-address agents avoid the anonymous pull limit. Empty: anonymous pulls. A credential this Jenkins lacks is reported and the build goes on anonymously')
     string(name: 'IMAGE_REGISTRY', defaultValue: '',
            description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
-    string(name: 'REGISTRY_CREDENTIALS_ID', defaultValue: '',
-           description: 'Jenkins username/password credential Prepare logs in to IMAGE_REGISTRY with, to push the images. Empty: the site default (RALPHD_CI_REGISTRY_CREDENTIALS_ID in the Jenkins environment), else an anonymous push')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
            description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
   }

@@ -1,5 +1,5 @@
 // The heavy images of ralphd CI, built natively once per architecture and published to the registry:
-// the pipeline of the Jenkins job ralphd/build-dev-images (see docs/ci.md "The image job").
+// the pipeline of the site's images job (RALPHD_CI_IMAGES_JOB; see docs/ci.md "The image job").
 //
 // Every image is a heavy BASE (the OS, the dependencies, the browser; tagged by a hash of its own
 // inputs, never by the wheel or the source) under a thin TOP (the wheel and a copy, built on the node
@@ -79,29 +79,20 @@ def withDockerAuth(Closure body) {
   }
 }
 
-// The registry login for the push, around the block; the login is removed afterwards.
+// The registry login for the push, around the block; the login is removed afterwards. Only this job pushes
+// (the main pipeline only pulls, anonymously), and the credential lives only where this job can read it, so
+// a missing credential or a failed login stops the build here instead of an anonymous push failing later.
 def withRegistryPush(Closure body) {
   def id = registryAuthId()
-  if (!imageRegistry() || !id) {
-    return body()
+  if (!id) {
+    error('no registry credential: set REGISTRY_CREDENTIALS_ID or RALPHD_CI_REGISTRY_CREDENTIALS_ID; the registry refuses anonymous pushes')
   }
   def cfg = env.DOCKER_CONFIG ?: (pwd(tmp: true) + '/docker-config')
   def fresh = !env.DOCKER_CONFIG
-  def ok = false
-  try {
-    withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
-      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'REGISTRY_AUTH_USER', passwordVariable: 'REGISTRY_AUTH_PASS')]) {
-        ok = sh(returnStatus: true, script: 'ci/jenkins-registry-login.sh login') == 0
-      }
+  withEnv(['DOCKER_CONFIG=' + cfg, 'IMAGE_REGISTRY=' + imageRegistry()]) {
+    withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'REGISTRY_AUTH_USER', passwordVariable: 'REGISTRY_AUTH_PASS')]) {
+      sh 'ci/jenkins-registry-login.sh login'
     }
-  } catch (err) {
-    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
-      throw err
-    }
-    echo 'registry login unavailable (' + err + '): the push is anonymous'
-  }
-  if (!ok) {
-    return body()
   }
   try {
     withEnv(['DOCKER_CONFIG=' + cfg]) {
@@ -135,16 +126,22 @@ def onNode(String label, Closure body) {
   }
 }
 
-// One run of ci/jenkins-images.sh on this node (IMAGES_MODE, see the script), heavy images only.
+// One run of ci/jenkins-images.sh on this node (IMAGES_MODE, see the script), heavy images only. Check reads
+// the registry anonymously; the half and merge steps push, logged in.
 def runImages(Map o) {
   def out = ''
-  withRegistryPush {
+  def run = {
     withEnv(['IMAGE_REGISTRY=' + imageRegistry(), 'IMAGE_PLATFORMS=' + (o.platforms ?: ''),
              'IMAGES_MODE=' + (o.mode ?: ''), 'IMAGES_PLATFORM=' + (o.platform ?: ''),
              'IMAGES_HEAVY=1', 'IMAGES_FORCE=' + (params.FORCE ? '1' : ''),
              'L2_IMAGE_ROLES=' + (params.ROLES ?: '').trim()]) {
       out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
     }
+  }
+  if (o.mode == 'check') {
+    run()
+  } else {
+    withRegistryPush(run)
   }
   return out
 }

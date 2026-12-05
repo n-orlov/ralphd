@@ -192,7 +192,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `FALLBACK_AGENT_WAIT_SCALE` | empty | the same scale for the agents `FALLBACK_AGENT_LABEL` selects, which a shard retried there takes; empty means `AGENT_WAIT_SCALE`, and a label `DOCKER_AGENT_LABEL` also names keeps `DOCKER_AGENT_WAIT_SCALE` |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
-| `IMAGE_REGISTRY` | empty | a registry Prepare pushes its images to and other agents pull them from; empty means nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
+| `IMAGE_REGISTRY` | empty | the registry the images job publishes the heavy images to and every agent pulls them from (anonymously: this pipeline never pushes); empty means Prepare builds everything on one node, nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
 | `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent; empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
@@ -429,9 +429,12 @@ always wins:
   build images; used unless a `DOCKER_AGENT_LABEL` parameter is given.
 - `RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`: the node that builds the arm64 half of each image natively when a build
   needs arm64 (default `arm64 && docker`).
-- `RALPHD_CI_REGISTRY_CREDENTIALS_ID`: the default of `REGISTRY_CREDENTIALS_ID`, the username/password credential
-  the image node pushes with (`withRegistryPush`, `ci/jenkins-registry-login.sh`). Only that node and step sees it;
-  every other node pulls anonymously.
+- `RALPHD_CI_IMAGES_JOB`: the absolute path of the images job (below). Required with a registry; no default.
+- `RALPHD_CI_REGISTRY_CREDENTIALS_ID`: the username/password credential the images job pushes with
+  (`withRegistryPush`, `ci/jenkins-registry-login.sh`), in the half and Merge steps only. Keep it in a credential
+  store only the images job can read (its own folder), never one this multibranch pipeline sees: a branch's
+  Jenkinsfile could read it. This pipeline never pushes and never logs in to push; every node pulls anonymously.
+  The images job stops when the credential is missing or the login fails, instead of pushing anonymously.
 It calls `python -m ralphd.testing.l2 images`, which plans these images through `ImageSet`
 (`src/ralphd/testing/l2/images.py`) and makes each one present on the agent's daemon:
 
@@ -463,7 +466,7 @@ A tag is `l2/<role>:<hash>`, the hash of the whole build context (files and exec
 wheel by its members, so a rebuild with new zip timestamps keeps its tag) and the base image's
 digest. The same inputs give the same tag on any host and one changed byte a new one, so an image the
 agent's daemon already has is never rebuilt. Without a registry the images live in that daemon and
-nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` pushes and an agent without the tag pulls it
+nothing is pushed. With `IMAGE_REGISTRY` set, only the images job pushes (the heavy images) and an agent without a tag pulls it
 (`RALPHD_L2_REGISTRY` carries the value into the stages); the step runs the container with `--network host`, so the
 registry's name resolves as it does for the agent (without it the step could not see what the registry already
 serves and rebuilt every tag).
@@ -479,7 +482,7 @@ by editing the digest. A top is built on the node that needs it, from the pulled
 pushed). The heavy images, which only the images job publishes: every `base-*` role, `git`, the two lane images
 and `job-base` (the heavy part of `container/Dockerfile`).
 
-`ci/images.Jenkinsfile` is the Jenkins job `ralphd/build-dev-images`: Check (which heavy images the registry lacks
+`ci/images.Jenkinsfile` is the site's images job (`RALPHD_CI_IMAGES_JOB`, in a folder of its own so only it reads the push credential): Check (which heavy images the registry lacks
 for `PLATFORMS`), then a Build stage with two PARALLEL stages, amd64 and arm64, each on any node matching its
 label and each building its half natively (`--half <platform>`, pushed as `<tag>-<arch>`, never emulated), then
 Merge (`buildx imagetools create`, no layer moves). Parameters: `REF` (the commit), `ROLES`, `FORCE` (rebuild what
@@ -489,7 +492,7 @@ a run by hand, and Prepare. The labels are site settings (`RALPHD_CI_AMD64_LABEL
 
 Prepare never builds a base. It asks the registry (`images --heavy --check`: `platform=` and a `missing=<role>`
 line per heavy image not served for the node's platform and, when an arm64 stage exists, arm64), runs the job
-(`RALPHD_CI_IMAGES_JOB`, default `/ralphd/build-dev-images`) and waits when something is missing, holding no
+(`RALPHD_CI_IMAGES_JOB`, an absolute job path, no default) and waits when something is missing, holding no
 executor, then pulls the bases and builds the tops. The job's stages likewise take one node each and release it
 before the next, so neither pipeline waits for an executor it, or the build that started it, already holds. A build with no arm64 consumer asks the job for its own architecture only: the gate
 pays nothing for arm64. Without a registry the one node builds everything locally.
