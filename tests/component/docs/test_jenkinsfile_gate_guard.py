@@ -26,9 +26,6 @@ from _pytest.mark.expression import Expression
 
 from tests import tier_layers
 
-# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
-# tests carry that session's own bound, not the global 120 s per-test timeout.
-pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
 from tests.jenkinsfile_text import _without_docker_auth, outside_nodes
 
 REPO = Path(__file__).resolve().parents[3]

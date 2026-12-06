@@ -53,16 +53,12 @@ TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 
 # The bound of the whole-tree `--collect-only` child sessions this module runs (`collect_membership`,
-# and `_collect_dump` behind the layout and ambient-marker guards), and the
-# per-test timeout every test module that reaches one must state (a module `pytestmark` of
-# `pytest.mark.timeout(COLLECT_TEST_TIMEOUT_S)`). The session is cached per process, so the first
-# test of an xdist worker to ask for it pays the whole collection inside its own per-test bound;
-# under pyproject's global 120 s (`timeout_method = "thread"`, which ends the worker) a contended
-# agent crossed that and the worker crashed (proof build 19: component-01 and component-04, four
-# lanes of four cpus on one eight-core agent, where an uncontended build measured 55-65 s).
-# tests/component/docs/test_tier_shim_guard.py checks every such module carries it.
+# and `_collect_dump` behind the layout and ambient-marker guards). It bounds the child process only.
+# The test that reaches one keeps the per-test bound it always had (pyproject's global 120 s at wait
+# scale 1): a slower agent gets more time through `RALPHD_TEST_WAIT_SCALE`, which tests/conftest.py
+# applies to every test's bound, never through a larger absolute bound stated on the module.
+# tests/component/docs/test_tier_shim_guard.py fails a module below e2e that states one.
 COLLECT_TIMEOUT_S = 600
-COLLECT_TEST_TIMEOUT_S = COLLECT_TIMEOUT_S + 60
 
 
 # --- layers, from the directory alone -------------------------------------

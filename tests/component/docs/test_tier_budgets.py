@@ -36,9 +36,6 @@ import pytest
 
 from tests import tier_layers
 
-# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
-# tests carry that session's own bound, not the global 120 s per-test timeout.
-pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TESTING_DOC = REPO_ROOT / "docs" / "testing.md"
@@ -1357,8 +1354,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +16 for the scaled-timeouts guard module (15) and the worker-scale-only-for-gate-stages gate-guard case -> fast 11590, smoke 9554.
     # +2 for the --no-detach slow-API-bind follower cases (E.3) -> fast 11592, smoke 9556.
     # +2 for the docker-config tree-walk probe cases (E.3, E.6) -> fast 11594, smoke 9558.
-    "fast": {"tests": 11594, "modules": 635},
-    "smoke": {"tests": 9558, "modules": 504},
+    # +3 guard cases for the no-absolute-timeout-above-the-global rule and +1 for the scale-only effective-bound case (F.3 cure) -> fast 11598, smoke 9559.
+    "fast": {"tests": 11598, "modules": 635},
+    "smoke": {"tests": 9559, "modules": 504},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1541,7 +1539,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +16 scaled-timeouts guard module (15) and worker-scale-only-for-gate-stages gate-guard case -> 9961.
     # +2 --no-detach slow-API-bind follower cases (E.3) -> 9963.
     # +2 docker-config tree-walk probe cases (E.3, E.6) -> 9965.
-    "component": {"tests": 9965, "modules": 551},
+    # +3 guard cases and +1 scale-only effective-bound case (F.3 cure) -> 9969.
+    "component": {"tests": 9969, "modules": 551},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

@@ -67,8 +67,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 
 
@@ -281,9 +279,6 @@ def test_bare_top_level_import_style_still_resolves():
         assert spec.origin == str(REPO / "tests" / f"{bare_name}.py"), spec.origin
 
 
-# A whole-tree `--collect-only` child, bounded by `_run_pytest`'s own 300 s rather than the global
-# 120 s per-test timeout, which a contended agent's collection can cross.
-@pytest.mark.timeout(360)
 def test_full_collection_under_the_strongest_decoy_has_no_errors(tmp_path):
     """End-to-end counterpart to the two constraints above: collect the
     whole suite (both import styles, all 200+ modules) with a

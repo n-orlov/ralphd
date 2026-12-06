@@ -106,6 +106,28 @@ def test_the_browser_driver_runs_playwright_under_the_scaled_environment():
     assert "env=playwright_env()" in source, "Pw.run must hand playwright-cli playwright_env()"
 
 
+def test_the_effective_pytest_timeout_is_the_global_bound_at_one_and_that_bound_times_the_scale_above():
+    """The only way a test's deadline grows is the agent class's scale: at scale 1 a node with no mark of
+    its own keeps the global bound unchanged (no marker is added) and a node with its own mark keeps that
+    mark, and at a scale above 1 each is that bound times the scale."""
+    code = (
+        "import types\n"
+        "from tests.conftest import _scale_test_timeout\n"
+        "import pytest\n"
+        "class Item:\n"
+        "    def __init__(self, own): self.own, self.added = own, []\n"
+        "    def get_closest_marker(self, name):\n"
+        "        return None if self.own is None else pytest.mark.timeout(self.own).mark\n"
+        "    def add_marker(self, m, append=True): self.added.append(m.args[0])\n"
+        "cfg = types.SimpleNamespace(getoption=lambda name, default=None: 120)\n"
+        "out = []\n"
+        "for own in (None, 30):\n"
+        "    item = Item(own); _scale_test_timeout(cfg, item); out.append(item.added)\n"
+        "print(out)")
+    assert _in_child(code, "1") == "[[], []]"
+    assert _in_child(code, "2.5") == "[[300.0], [75.0]]"
+
+
 def test_the_pytest_timeout_bound_follows_the_scale():
     hook = (REPO / "tests/conftest.py").read_text()
     assert "_scale_test_timeout(config, item)" in hook and \
