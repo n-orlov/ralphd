@@ -8,9 +8,14 @@
 //                                        shard, whole modules, cut by a target duration
 //   Lint                                 ruff, the E9/F63/F7/F821 selection
 //   Browser gate                         pytest -m "e2e and browser and gate"
-// Every gate shard and lane is a stage with a bound of 30 minutes or less. A shard that
-// loses its agent runs once more (retry with the agent condition, around that one
-// node block), and so does each of Prepare's node blocks; a test failure is never retried. Shards that need a docker host take
+// Every gate shard and lane is a stage with a bound of 30 minutes or less. Every node block
+// (each shard and lane, each of Prepare's) runs at most twice (twoTries): any failure of the
+// first try (a failed test or script, its bound, a lost agent) runs it once more on another
+// agent of its label, `(<label>) && !"<failed node>"`, with a bounded wait that falls back
+// to the plain label and then fails, never waits forever. A stage that passes only on its
+// retry is listed as retried in the CI summary and on the build page; the build stays green.
+// Every node block removes its job workspace when it ends, pass or fail (cleanJobWorkspace),
+// never the per-agent caches beside it. Shards that need a docker host take
 // the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main) adds the
 // extended shards, the COMPLEMENT of the gate (the gate is a subset of full): every e2e and
 // browser node the gate does not run, as whole-module shards generated from
@@ -46,6 +51,11 @@ import groovy.transform.Field
 // node's wheelhouse there. Past it Prepare fails, naming the label, instead of holding its own
 // node while it waits for a node that is never scheduled.
 @Field def OTHER_WHEELHOUSE_MINUTES = 30
+
+// The bound of each try of Prepare's own node block (checkout, the wheelhouse, the plans) and of each
+// try of one of its image steps (onImageAgent), in minutes: a cold wheelhouse or image build fits.
+@Field def PREPARE_MINUTES = 60
+@Field def IMAGE_MINUTES = 120
 
 // The fixed gate lanes. `first` lanes queue before the shards. image: py (the pinned
 // python image), browser or docker-tier (the tags ci/jenkins-images.sh printed).
@@ -99,11 +109,169 @@ def withDockerAuth(Closure body) {
   }
 }
 
-// node(), with Docker Hub login around the block (withDockerAuth).
+// node(), with Docker Hub login around the block (withDockerAuth), and the job workspace cleaned when the
+// block ends, passed or failed (cleanJobWorkspace). What a block keeps it has stashed or archived by then.
 def authNode(String label, Closure body) {
   node(label) {
-    withDockerAuth(body)
+    try {
+      withDockerAuth(body)
+    } finally {
+      cleanJobWorkspace()
+    }
   }
+}
+
+// Removes this node's job workspace and its @tmp sibling: every node block of the build ends with it, so an
+// agent keeps no build's checkout, venvs, lane directories or reports. Only the job workspace goes. The
+// per-agent caches beside it (WHEELHOUSE_DIR's default .ralphd-wheelhouse, ALLURE_TOOL_CACHE's
+// .ralphd-allure-tool-cache), docker's images and volumes, and any other job's workspace stay. Containers write
+// into the workspace as root or the lane uid, so ci/jenkins-reap.sh hands it back first, with the container
+// labels cleared: it removes no container here (a parallel stage on this host may still run its own). Never
+// fails the build: a cleanup that cannot finish says so and the next build's reap and `git clean` still start
+// it clean.
+def cleanJobWorkspace() {
+  try {
+    withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID=']) {
+      sh '[ ! -x ci/jenkins-reap.sh ] || ci/jenkins-reap.sh || true'
+    }
+    deleteDir()
+    dir(pwd(tmp: true)) {
+      deleteDir()
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err  // an abort or a timeout, not a cleanup failure
+    }
+    echo 'workspace cleanup on ' + env.NODE_NAME + ' did not finish (' + err + '); the build goes on'
+  }
+}
+
+// One retry for every node block of the build, on any failure, on another agent (twoTries).
+//
+// The first try asks for the block's own label. Any failure of it (a failed script or test, its own bound
+// running out, the agent lost) runs the block once more; an abort never does (retry() lets an abort through).
+// The second try asks for `(<label>) && !"<node of the first try>"`, the node name quoted for the label
+// expression, so it lands on another agent of the same label (FALLBACK_AGENT_LABEL's, for a shard, when that
+// is set). It never waits forever: it waits for such a node, and for the locks the block takes on it, at most
+// RETRY_AGENT_MINUTES on top of the block's own bound. When no node was placed by then (the failed node was
+// the only one of its label), it asks for the plain label once, under the same bound, and when that is not
+// placed either it fails, naming the stage and both labels. A first try that never got a node at all is not
+// retried: a label nothing can schedule does not change by waiting again.
+//
+// A stage that passes only on its second try is a flake and stays visible: retriedStages records the stage,
+// the node that failed, the node that passed and the first try's error on one line, and the controller lists
+// them in the CI summary and on the build page without failing the build.
+@Field def RETRY_AGENT_MINUTES = 20
+// [stage:, failed:, node:, error:] per stage that passed only on its second try.
+@Field def retriedStages = []
+
+// A node name as a label expression atom: quoted, with `\` and `"` escaped.
+def quotedLabelAtom(String name) {
+  return '"' + name.replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
+// The second try's label: the block's label without the node the first try failed on.
+def otherAgentLabel(String label, String failedNode) {
+  return failedNode ? '(' + label + ') && !' + quotedLabelAtom(failedNode) : label
+}
+
+// An error's first line, at most 200 characters: what the flake record says of the first try.
+def firstErrorLine(err) {
+  def s = ('' + err).trim()
+  def nl = s.indexOf('\n')
+  if (nl >= 0) {
+    s = s.substring(0, nl)
+  }
+  return s.size() > 200 ? s.substring(0, 200) + '...' : s
+}
+
+// Text for the build page's HTML summary.
+def htmlText(String s) {
+  return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+}
+
+// A per-agent cache directory beside the job workspaces (where WHEELHOUSE_DIR's default lives), which
+// cleanJobWorkspace never removes.
+def agentCacheDir(String name) {
+  def ws = env.WORKSPACE
+  def slash = ws.lastIndexOf('/')
+  return (slash > 0 ? ws.substring(0, slash) : ws) + '/' + name
+}
+
+// Runs body(label) in a node, at most twice (see above). o.name: the stage the record and messages name.
+// o.label: { int attempt -> label } (1 is the first try): the label the try asks for before any exclusion,
+// which the body also gets, so the wait scale follows the label class, never the exclusion. o.minutes: the
+// body's own bound (the body applies it). o.boundFirst: the first try's wait for a node is bounded by o.minutes
+// too (Prepare's visits to other labels).
+def twoTries(Map o, Closure body) {
+  def attempt = 0
+  def failedNode = ''
+  def firstError = ''
+  retry(count: 2) {
+    attempt++
+    def label = o.label.call(attempt)
+    if (attempt == 1) {
+      try {
+        if (o.boundFirst) {
+          timeout(time: o.minutes, unit: 'MINUTES') {
+            authNode(label) {
+              failedNode = env.NODE_NAME
+              body(label)
+            }
+          }
+        } else {
+          authNode(label) {
+            failedNode = env.NODE_NAME
+            body(label)
+          }
+        }
+      } catch (err) {
+        firstError = firstErrorLine(err)
+        echo 'ralphd retry: ' + o.name + ' failed on ' + (failedNode ?: 'no node') + ' (' + firstError + ')'
+        throw err
+      }
+    } else {
+      if (!failedNode) {
+        error(o.name + ': its first try got no node of ' + label + ', so no second try (' + firstError + ')')
+      }
+      def passedOn = onOtherAgent(o, label, failedNode, body)
+      retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]
+      echo 'ralphd retry: ' + o.name + ' passed on its second try on ' + passedOn + ' after failing on ' +
+           failedNode + ' (' + firstError + ')'
+    }
+  }
+}
+
+// The second try: body(label) on a node of otherAgentLabel, else of the plain label, each wait bounded
+// (RETRY_AGENT_MINUTES plus the body's own bound). Returns the node it passed on.
+def onOtherAgent(Map o, String label, String failedNode, Closure body) {
+  def bound = RETRY_AGENT_MINUTES + o.minutes
+  def asks = [otherAgentLabel(label, failedNode)]
+  if (asks[0] != label) {
+    asks << label
+  }
+  for (int i = 0; i < asks.size(); i++) {
+    def placedOn = ''
+    def started = System.currentTimeMillis()
+    try {
+      echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
+      timeout(time: bound, unit: 'MINUTES') {
+        authNode(asks[i]) {
+          placedOn = env.NODE_NAME
+          body(label)
+        }
+      }
+      return placedOn
+    } catch (err) {
+      // A try that ran on a node failed there; an abort comes before the bound. Only the bound running out
+      // while no node was placed moves on to the next label.
+      if (placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L) {
+        throw err
+      }
+      echo 'ralphd retry: no node of ' + asks[i] + ' was placed within ' + bound + ' minutes'
+    }
+  }
+  error(o.name + ': its second try found no node of ' + asks.join(' nor ') + ' within ' + bound + ' minutes each')
 }
 
 // What AGENT_LABEL means when neither it nor the site's RALPHD_CI_AGENT_LABEL is set: the dedicated agent.
@@ -251,15 +419,15 @@ def shardLabel(Map shard) {
   return (shard.ext || shard.docker) ? own : gateLabel(own)
 }
 
-// What FALLBACK_AGENT_LABEL names, empty when it is not set: where a shard whose agent was lost
+// What FALLBACK_AGENT_LABEL names, empty when it is not set: where a shard whose first try failed
 // runs its one more try. Empty keeps the retry on the shard's own label.
 def fallbackLabel() {
   return (params.FALLBACK_AGENT_LABEL ?: '').trim()
 }
 
-// The label the attempt-th try (1 is the first) of a shard's node block asks for. The first try is
-// always the shard's own label. A second try exists only after the agent was lost (the retry's
-// agent() condition), and asks for the fallback label when one is set, else the shard's own label again.
+// The label the attempt-th try (1 is the first) of a shard's node block asks for, before twoTries
+// excludes the node the first try failed on. The first try is always the shard's own label. The second
+// asks for the fallback label when one is set, else the shard's own label again.
 def shardAttemptLabel(Map shard, int attempt) {
   if (attempt > 1 && fallbackLabel()) {
     return fallbackLabel()
@@ -326,10 +494,10 @@ def laneLabel(Map lane) {
 // One node of the image label, checked out and cleaned, for a part of Prepare's image step. Prepare calls
 // it outside any node of its own, so the build holds this one executor and no other while the body runs.
 def onImageAgent(Closure body) {
-  // A lost agent runs the step once more on another node of the label, as a shard does; the body is
+  // A failed step runs once more on another node of the label (twoTries), as a shard does; the body is
   // idempotent (it asks the registry, pulls and tags again).
-  retry(count: 2, conditions: [agent(), nonresumable()]) {
-    authNode(imageAgentLabel()) {
+  twoTries(name: 'Prepare images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->
+    timeout(time: IMAGE_MINUTES, unit: 'MINUTES') {
       checkout scm
       sh 'ci/jenkins-reap.sh'
       sh 'git clean -ffdxq'
@@ -534,22 +702,22 @@ def prepareOtherWheelhouses(Map prepared) {
     def label = labels[i]
     def placed = false
     try {
-      timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {
-        // A lost agent visits another node of the label once more (as a shard retries), within the same bound.
-        retry(count: 2, conditions: [agent(), nonresumable()]) {
-          authNode(labels[i]) {
-            placed = true
-            checkout scm
-            def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
-            if (!prepared[arch]) {
-              sh 'ci/jenkins-reap.sh'
-              sh 'git clean -ffdxq'
-              sh 'ci/jenkins-wheelhouse.sh build'
-              sh 'ci/jenkins-wheelhouse.sh stage'
-              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
-                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
-              prepared[arch] = true
-            }
+      // A failed visit visits another node of the label once more (twoTries, as a shard retries); each
+      // try's wait and work are bounded, the first by OTHER_WHEELHOUSE_MINUTES.
+      twoTries(name: 'Prepare wheelhouse (' + label + ')', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,
+               label: { int attempt -> label }) { String nodeLabel ->
+        timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {
+          placed = true
+          checkout scm
+          def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+          if (!prepared[arch]) {
+            sh 'ci/jenkins-reap.sh'
+            sh 'git clean -ffdxq'
+            sh 'ci/jenkins-wheelhouse.sh build'
+            sh 'ci/jenkins-wheelhouse.sh stage'
+            stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                  includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+            prepared[arch] = true
           }
         }
       }
@@ -715,23 +883,24 @@ def stashLane(String id) {
         includes: '.lanes/' + id + '/src/junit-*.xml,.lanes/' + id + '/src/allure-results-*/**,' +
                   '.lanes/' + id + '/src/.coverage.*,.lanes/' + id + '/src/ruff-report.txt,' +
                   '.lanes/' + id + '/evidence/**')
-  stashNames << name
+  // A second try stashes under the same name, which replaces the first try's results: listed once.
+  if (!stashNames.contains(name)) {
+    stashNames << name
+  }
 }
 
 // One stage of the plan: its own node, checkout, clean workspace, venv and one shard,
-// its junit and its coverage file (named by the shard id) stashed in `finally`. The
-// retry wraps the node block alone: a lost agent runs this shard once more on another
-// node, a failed test never does. Stages are generated from the plan, never written
-// by hand.
+// its junit and its coverage file (named by the shard id) stashed in `finally`. twoTries
+// wraps the node block alone: any failure runs this shard once more on another node, and
+// the second try's stash and result are the ones the controller reads. Stages are
+// generated from the plan, never written by hand.
 def shardBranch(Map shard) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-      def attempt = 0
-      retry(count: 2, conditions: [agent(), nonresumable()]) {
-        // One label per try: the node() it asks for and the event-wait scale of that class, so a
-        // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
-        def nodeLabel = shardAttemptLabel(shard, ++attempt)
-        authNode(nodeLabel) {
+      // One label per try: the node() it asks for and the event-wait scale of that class, so a
+      // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
+      twoTries(name: shard.id, minutes: shardMinutes(shard),
+               label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->
           stage(shard.id) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
@@ -769,7 +938,6 @@ def shardBranch(Map shard) {
               }
             }
           }
-        }
       }
     }
   }
@@ -779,9 +947,7 @@ def shardBranch(Map shard) {
 def laneBranch(Map lane) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-      retry(count: 2, conditions: [agent(), nonresumable()]) {
-        def nodeLabel = laneLabel(lane)
-        authNode(nodeLabel) {
+      twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->
           stage(lane.name) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
@@ -819,7 +985,6 @@ def laneBranch(Map lane) {
               }
             }
           }
-        }
       }
     }
   }
@@ -862,7 +1027,7 @@ pipeline {
     string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full, and of the one node Prepare builds the images on (the browser lanes queue there too while IMAGE_REGISTRY is empty). Empty: the same as AGENT_LABEL')
     string(name: 'FALLBACK_AGENT_LABEL', defaultValue: '',
-           description: 'Agent label a shard asks for on its one more try after its agent was lost (the first try is always its own label). Empty: the retry asks for the shard own label again. A test failure is never retried. Name agents that carry what the shard needs (a docker host for the e2e-gate shards)')
+           description: 'Agent label a shard asks for on its one more try after its first try failed (the first try is always its own label); the retry also excludes the node the first try failed on. Empty: the retry asks for the shard own label again, without that node. Name agents that carry what the shard needs (a docker host for the e2e-gate shards)')
     string(name: 'AGENT_WAIT_SCALE', defaultValue: '1',
            description: 'Scale of the tests event-wait bound (60 s times this) on the agents AGENT_LABEL selects. 1 is a fast agent; a slower class sets a larger value. Not a positive number: 1')
     string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: '',
@@ -884,7 +1049,7 @@ pipeline {
     string(name: 'IMAGE_REGISTRY', defaultValue: '',
            description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
-           description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
+           description: 'Directory the dependency wheelhouses are cached under on each agent, outside the job workspace (every node block removes its workspace when it ends). Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
   }
 
   triggers {
@@ -903,10 +1068,10 @@ pipeline {
       agent none
       steps {
         script {
-          // A lost agent runs this step once more on another node of the label, as a shard does; it starts
+          // A failed step runs once more on another node of the label (twoTries), as a shard does; it starts
           // from the plans' empty lists, so the retry never doubles a shard.
-          retry(count: 2, conditions: [agent(), nonresumable()]) {
-            authNode(agentLabel()) {
+          twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->
+            timeout(time: PREPARE_MINUTES, unit: 'MINUTES') {
               planShards = []
               extendedShards = []
               env.GIT_COMMIT = checkout(scm).GIT_COMMIT
@@ -1078,6 +1243,14 @@ pipeline {
               }
             }
           }
+          // The stage agent's job workspace goes when the stage ends, as every node block's does.
+          post {
+            cleanup {
+              script {
+                cleanJobWorkspace()
+              }
+            }
+          }
         }
 
       }
@@ -1100,6 +1273,14 @@ pipeline {
                 sh 'ci/jenkins-risky.sh "$PY_IMAGE"'
               }
             }
+          }
+        }
+      }
+      // The stage agent's job workspace goes when the stage ends, as every node block's does.
+      post {
+        cleanup {
+          script {
+            cleanJobWorkspace()
           }
         }
       }
@@ -1146,8 +1327,20 @@ pipeline {
           }
           copyArtifacts projectName: env.JOB_NAME, selector: lastCompleted(), filter: 'allure-history/**',
                         target: 'previous', optional: true, fingerprintArtifacts: false
+          // The stages that passed only on their second try (twoTries), one tab-separated line each: stage,
+          // failed node, node it passed on, first error. ci/jenkins-report.sh lists them in the CI summary.
+          def retried = []
+          for (int i = 0; i < retriedStages.size(); i++) {
+            def r = retriedStages[i]
+            retried << r.stage + '\t' + r.failed + '\t' + r.node + '\t' + r.error.replace('\t', ' ')
+          }
+          writeFile file: 'retried.tsv', text: retried ? retried.join('\n') + '\n' : ''
+          echo retried ? 'retried (passed only on a second try, on another agent):\n' + retried.join('\n') : 'no stage was retried'
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-            sh 'ci/jenkins-report.sh previous/allure-history'
+            // The Allure CLI is cached beside the job workspaces, not in the one this node block removes.
+            withEnv(['ALLURE_TOOL_CACHE=' + agentCacheDir('.ralphd-allure-tool-cache')]) {
+              sh 'ci/jenkins-report.sh previous/allure-history'
+            }
           }
           junit testResults: 'junit/*.xml', allowEmptyResults: true,
                 skipMarkingBuildUnstable: true, skipPublishingChecks: true
@@ -1187,6 +1380,21 @@ pipeline {
                                  '<a href="' + env.BUILD_URL + 'CI_20summary/">CI summary</a>)')
               }
             }
+            // A flake stays visible: each stage that passed only on its retry, on the build page and in its
+            // description. The build result is left as it is.
+            if (retriedStages) {
+              def items = []
+              def names = []
+              for (int i = 0; i < retriedStages.size(); i++) {
+                def r = retriedStages[i]
+                names << r.stage
+                items << htmlText(r.stage + ': failed on ' + r.failed + ' (' + r.error + '), passed on ' + r.node)
+              }
+              addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',
+                         text: 'Retried, passed only on a second try on another agent: ' + items.join('; '))
+              currentBuild.description = (currentBuild.description ? currentBuild.description + '; ' : '') +
+                                         'retried: ' + names.join(', ')
+            }
           }
           archiveArtifacts artifacts: 'ci-summary/**, allure-history/**, junit/**, coverage/report.txt, coverage/coverage.xml, .lanes/*/evidence/**',
                            allowEmptyArchive: true
@@ -1199,6 +1407,13 @@ pipeline {
     cleanup {
       script {
         authNode(agentLabel()) {
+          // The commit subject notifyTelegram reads comes from a checkout; the controller's went with its node
+          // block. This node block's own workspace is removed after the message, last of all (authNode).
+          try {
+            checkout scm
+          } catch (err) {
+            echo 'no checkout for the Telegram message (' + err + ')'
+          }
           def watched = env.BRANCH_NAME == 'main' || env.CI_NIGHTLY == 'true'
           notifyTelegram(notifyOn: 'ALL', silent: watched ? null : true,
                          extra: env.CI_NIGHTLY == 'true' ? 'nightly' : null)

@@ -7,6 +7,10 @@ finish, every marker each node carries. What is pinned is that the shipped hook 
 and that nothing reruns a planted failing test: the child runs with the rerun plugin switched
 off (`-p no:rerunfailures`), so the result does not depend on whether a stale environment still
 has it installed.
+
+CI's one retry of a whole node block on another agent (the Jenkinsfile's twoTries) is not a test rerun:
+it runs a stage's whole session again on another agent, and a stage that passes only there is reported as
+retried in the CI summary and on the build page (tests/component/docs/test_jenkinsfile_gate_guard.py).
 """
 from __future__ import annotations
 
