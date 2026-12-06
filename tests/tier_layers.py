@@ -943,3 +943,29 @@ def ambient_marker_runtime_problem(nodeid: str, has_marker: bool) -> str | None:
     module = nodeid.split("::", 1)[0]
     return (f"{module}: carries the `{AMBIENT_MARKER}` marker, which is for tests under "
             f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
+
+
+def timeout_widening_runtime_problem(nodeid: str, timeout: float | None, func_only: bool | None,
+                                     allowed: float) -> str | None:
+    """The setup report hook's check (tests/conftest.py, F.3): a test outside tests/e2e/ whose
+    effective pytest-timeout settings -- the ones pytest-timeout itself resolves for the item from
+    its closest `timeout` marker, the session's `--timeout` and pyproject.toml, so the spelling
+    that applied the marker plays no part -- give it a longer deadline than `allowed` (its lane's
+    bound, pyproject's global `timeout` or the nightly lane's, times the agent class's wait scale)
+    fails, naming its module. No bound (0 or
+    None) and `func_only=True` (fixture time outside the bound) are both longer deadlines."""
+    if layer_of(nodeid) == "e2e":
+        return None
+    module = nodeid.split("::", 1)[0]
+    if not timeout:
+        stated = "no pytest-timeout bound"
+    elif float(timeout) > allowed + 1e-6:
+        stated = f"a {float(timeout):g} s pytest-timeout bound"
+    elif func_only:
+        stated = "a pytest-timeout bound with func_only=True (fixture time outside it)"
+    else:
+        return None
+    return (f"{module}: {nodeid.split('::', 1)[-1]} runs with {stated}, above the {allowed:g} s "
+            f"its lane allows (pyproject `timeout`, or the nightly lane's bound, times "
+            f"RALPHD_TEST_WAIT_SCALE) below tests/e2e/: remove the mark, a slower agent gets its "
+            f"time from the scale")

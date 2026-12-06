@@ -429,8 +429,15 @@ def _apply_nightly_lane_timeout(item) -> None:
     wins: a test that has already stated its own bound has said something more
     specific than this default, in either direction.
     """
+    item.stash[_LANE_BOUND_KEY] = _NIGHTLY_LANE_TIMEOUT_S
     if item.get_closest_marker("timeout") is None:
         item.add_marker(pytest.mark.timeout(_NIGHTLY_LANE_TIMEOUT_S))
+
+
+# The unscaled per-test bound of the lane a node is in, for `_timeout_widening_problem`: set only
+# for a node `_apply_nightly_lane_timeout` puts in the nightly lane (its bound predates the layer
+# move); every other node's lane bound is pyproject's global `timeout`.
+_LANE_BOUND_KEY = pytest.StashKey[float]()
 
 
 @functools.lru_cache(maxsize=None)
@@ -936,6 +943,11 @@ def pytest_runtest_makereport(item, call):
     teardown, because a test skipped before its fixtures run (`skipif`, a platform skip) never
     reaches that teardown, but its teardown report is always made."""
     report = yield
+    if call.when == "setup" and not report.failed:
+        problem = _timeout_widening_problem(item)
+        if problem:
+            report.outcome = "failed"
+            report.longrepr = problem
     if call.when == "teardown" and not report.failed:
         problem = _tier_layers.ambient_marker_runtime_problem(
             item.nodeid, item.get_closest_marker("ambient") is not None)
@@ -943,6 +955,30 @@ def pytest_runtest_makereport(item, call):
             report.outcome = "failed"
             report.longrepr = problem
     return report
+
+
+def _timeout_widening_problem(item) -> str | None:
+    """The backstop to the collection timeout guard (F.3): below e2e, the deadline pytest-timeout
+    itself resolves for this item (its `_get_item_settings`, which reads the closest `timeout`
+    marker however it was spelt or applied, else `--timeout`, else pyproject) may not exceed its
+    lane's bound times the wait scale: pyproject's global `timeout`, or for a node in the nightly
+    lane (`_apply_nightly_lane_timeout`) that lane's bound, as before the layer move. Checked on the setup report, so a widened
+    node fails before its body runs, and a node skipped at setup fails too (the mark is still in
+    its source). A session that runs without a per-test bound (`--timeout=0`, `-p no:timeout`, no
+    ini `timeout`) has nothing to widen."""
+    config = item.config
+    plugin = config.pluginmanager.get_plugin("timeout")
+    ini = config.getini("timeout") if plugin is not None else None
+    if not ini or not getattr(config, "_env_timeout", None):
+        return None
+    try:
+        settings = plugin._get_item_settings(item)
+    except Exception as exc:  # an unreadable marker cannot be proved within the bound
+        return (f"{item.nodeid.split('::', 1)[0]}: pytest-timeout cannot read the timeout marker of "
+                f"{item.nodeid}: {exc}")
+    lane_bound = item.stash.get(_LANE_BOUND_KEY, float(ini))
+    return _tier_layers.timeout_widening_runtime_problem(
+        item.nodeid, settings.timeout, settings.func_only, _event_wait.scaled(float(lane_bound)))
 
 
 # `_STRIPPED_CHILD_ENV_VARS`: variables a spawned engine must never inherit

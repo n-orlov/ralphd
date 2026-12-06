@@ -466,7 +466,10 @@ def test_a_pre_move_node_in_no_list_that_was_never_collected_again_stays_free(py
 # above the global one. Such a mark widens the deadline of the default agent. The entry points of
 # the collection sessions are read from tier_layers itself: every function that runs a
 # `--collect-only` subprocess, and every function that calls one of those, so the problem line
-# names the session a module reaches.
+# names the session a module reaches. This source check sees literal `pytest.mark.timeout(...)`
+# spellings only. The authoritative check is tests/conftest.py's setup report hook, which reads the
+# bound pytest-timeout resolved for each item (an alias, a computed attribute, `pytest.param(marks=)`).
+# tests/component/docs/test_scaled_timeouts.py plants those spellings.
 
 
 def collection_entry_points(source: str) -> set[str]:
