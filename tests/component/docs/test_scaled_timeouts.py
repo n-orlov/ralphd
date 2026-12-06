@@ -12,9 +12,13 @@ helpers that forward a bound pass it on unscaled so it is scaled exactly once, a
 from __future__ import annotations
 
 import ast
+import contextlib
 import os
+import re
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -274,6 +278,88 @@ def test_a_failing_body_is_not_reported_again_for_the_timer_the_plugin_cancels(p
     _plant(pytester, where, "def test_x():\n    assert False\n")
     result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where)
     result.assert_outcomes(failed=1)
+
+
+# A second timer armed for the body (a `func_only` marker a fixture adds after the item's timer is armed):
+# the plugin cancels only the timer it armed last, a second signal timer replaces the first (one SIGALRM
+# slot per process), and a thread timer runs beside it. What is judged is the shortest deadline that still
+# runs in each phase, read from the timers themselves.
+_BODY_TIMER_FIXTURE = (
+    "import signal\nimport pytest\n\n"
+    "@pytest.fixture(autouse=True)\n"
+    "def body_timer(request):\n"
+    "    request.node.add_marker(pytest.mark.timeout({marker}), append=False)\n"
+    "    yield\n"
+    "    print('TEARDOWN ITIMER %.3f' % signal.getitimer(signal.ITIMER_REAL)[0])\n"
+    "\n\ndef test_x():\n    print('BODY EXECUTED')\n")
+
+
+@contextlib.contextmanager
+def _contained_timers():
+    """The planted session runs in this process, and the plugin leaves an item timer running when a later
+    timer replaced its `cancel_timeout`: stop what the planted items left so nothing fires into this test
+    (its own timer is a thread, pyproject's `timeout_method`, which the planted signal timers never touch)."""
+    handler = signal.getsignal(signal.SIGALRM)
+    try:
+        yield
+    finally:
+        for timer in threading.enumerate():
+            if isinstance(timer, threading.Timer) and timer.name.startswith("pytest_timeout tests/component/engine/"):
+                timer.cancel()
+        if signal.getsignal(signal.SIGALRM) is not handler:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, handler)
+
+
+@pytest.mark.parametrize("name, ini, marker, outcomes, executed, message", [
+    # the validation finding's own probe: a thread body timer armed and cancelled over the item's signal
+    # timer, which still runs through teardown
+    ("thread-body-timer-over-signal-item-timer", "", "10, method='thread', func_only=True",
+     {"passed": 1}, True, None),
+    # not in the finding: the same over a thread item timer, and a wider signal body timer beside it, which
+    # never fires first
+    ("signal-body-timer-beside-thread-item-timer", "timeout_method = thread\n",
+     "300, method='signal', func_only=True", {"passed": 1}, True, None),
+    # not in the finding: a signal body timer REPLACES the item's signal timer, so after the body nothing
+    # bounds the teardown
+    ("signal-body-timer-replaces-item-timer", "", "10, func_only=True", {"passed": 1, "errors": 1}, True,
+     "no pytest-timeout bound"),
+    # not in the finding: a wider signal body timer replaces the item's, so the body would run under 300 s
+    ("wider-signal-body-timer", "", "300, func_only=True", {"failed": 1}, False, "a 300 s pytest-timeout bound"),
+])
+def test_the_runtime_backstop_judges_the_deadline_that_still_runs_when_a_body_timer_is_added(
+        pytester, monkeypatch, name, ini, marker, outcomes, executed, message):
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_body_timer.py"
+    _plant(pytester, where, _BODY_TIMER_FIXTURE.format(marker=marker), ini=ini)
+    with _contained_timers():
+        result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", "-s", where)
+    result.assert_outcomes(**outcomes)
+    out = result.stdout.str()
+    assert ("BODY EXECUTED" in out) is executed, name
+    if message:
+        result.stdout.fnmatch_lines([f"*{where}: test_x runs with {message}, above the 120 s*"])
+    if name == "thread-body-timer-over-signal-item-timer":  # independent of the guard: the item's timer runs
+        teardown = [float(m) for m in re.findall(r"TEARDOWN ITIMER ([0-9.]+)", out)]
+        assert teardown and 0 < teardown[0] <= 120, out
+
+
+def test_the_runtime_backstop_judges_an_interval_timer_re_armed_wider_after_the_plugin_armed_it(
+        pytester, monkeypatch):
+    """Not in the finding: the marker is untouched, but a fixture re-arms the process interval timer the
+    plugin's handler waits on, so the deadline enforced is 1000 s, not the 120 s that was armed."""
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_rearmed.py"
+    _plant(pytester, where, (
+        "import signal\nimport pytest\n\n@pytest.fixture(autouse=True)\ndef rearm():\n"
+        "    signal.setitimer(signal.ITIMER_REAL, 1000)\n\ndef test_x():\n    print('BODY EXECUTED')\n"))
+    with _contained_timers():
+        result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", "-s", where)
+    result.assert_outcomes(errors=1)
+    assert "BODY EXECUTED" not in result.stdout.str()
+    result.stdout.fnmatch_lines([f"*{where}: test_x runs with a * s pytest-timeout bound, above the 120 s*"])
+    enforced = re.search(r"runs with a ([0-9.]+) s pytest-timeout bound", result.stdout.str())
+    assert enforced and float(enforced.group(1)) > 990, result.stdout.str()
 
 
 @pytest.mark.parametrize("name", sorted(WIDENING_SPELLINGS))

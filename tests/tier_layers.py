@@ -947,13 +947,13 @@ def ambient_marker_runtime_problem(nodeid: str, has_marker: bool) -> str | None:
 
 def timeout_widening_runtime_problem(nodeid: str, timeout: float | None, func_only: bool | None,
                                      allowed: float) -> str | None:
-    """The setup report hook's check (tests/conftest.py, F.3): a test outside tests/e2e/ whose
-    effective pytest-timeout settings -- the ones pytest-timeout itself resolves for the item from
-    its closest `timeout` marker, the session's `--timeout` and pyproject.toml, so the spelling
-    that applied the marker plays no part -- give it a longer deadline than `allowed` (its lane's
-    bound, pyproject's global `timeout` or the nightly lane's, times the agent class's wait scale)
-    fails, naming its module. No bound (0 or
-    None) and `func_only=True` (fixture time outside the bound) are both longer deadlines."""
+    """The runtime check of tests/conftest.py's report hooks (F.3): a test outside tests/e2e/ whose
+    enforced deadline in a phase -- the shortest of the timers pytest-timeout armed for it that still
+    run, read from the timers themselves, so neither the spelling that applied the marker nor a later
+    change to it plays a part -- is longer than `allowed` (its lane's bound, pyproject's global
+    `timeout` or the nightly lane's, times the agent class's wait scale) fails, naming its module.
+    No running timer (None) and `func_only=True` (fixture time outside the bound) are both longer
+    deadlines."""
     if layer_of(nodeid) == "e2e":
         return None
     module = nodeid.split("::", 1)[0]

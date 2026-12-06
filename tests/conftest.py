@@ -952,7 +952,6 @@ def pytest_runtest_makereport(item, call):
             report.outcome = "failed"
             report.longrepr = problem
             item.stash[_REPORT_FAILED_KEY] = True  # one report per item: teardown does not repeat it
-            item.stash[_REPORT_FAILED_KEY] = True  # one report per item: teardown does not repeat it
     if call.when == "teardown" and not report.failed:
         problem = _tier_layers.ambient_marker_runtime_problem(
             item.nodeid, item.get_closest_marker("ambient") is not None)
@@ -962,29 +961,84 @@ def pytest_runtest_makereport(item, call):
     return report
 
 
-# The timer pytest-timeout ACTUALLY arms for an item, as `_TimerGuard` sees it: (bound, func_only,
-# live). The plugin resolves the item's settings once, when it arms the timer (at the start of the
-# protocol, covering setup, body and teardown; or, with `func_only`, only around the body), so a marker
-# a fixture or the body changes afterwards neither widens nor narrows what is enforced.
+# The timers pytest-timeout ACTUALLY armed for an item, as `_TimerGuard` sees them: one `_ArmedTimer` per
+# arming, in order. The plugin resolves the item's settings when it arms (at the start of the protocol,
+# covering setup, body and teardown; or, with `func_only`, only around the body), so a marker a fixture
+# or the body changes afterwards neither widens nor narrows what is enforced. Whether a timer still runs
+# is read from the timer itself, never from bookkeeping: the plugin's `cancel_timeout` cancels only the
+# timer it armed last, a second signal timer replaces the first (one SIGALRM slot per process), and a
+# thread timer is its own `threading.Timer`.
 _ARMED_KEY = pytest.StashKey[list]()
 _REPORT_FAILED_KEY = pytest.StashKey[bool]()
+# Bound at import, so a test that monkeypatches one of them cannot blind the probe.
+_TIMER_CLASS, _ENUMERATE_THREADS = threading.Timer, threading.enumerate
+_GETSIGNAL, _GETITIMER = signal.getsignal, signal.getitimer
+
+
+@dataclass
+class _ArmedTimer:
+    timeout: float
+    func_only: bool
+    method: str            # "signal", "thread", or "unknown" (an arming the guard cannot inspect)
+    handle: object = None  # the SIGALRM handler the plugin installed, or its threading.Timer
+
+    def enforced(self) -> float | None:
+        """The deadline this timer still enforces, in seconds from its arming, or None once it no
+        longer runs. A signal timer runs while its own handler is installed and the process interval
+        timer is counting; when that interval exceeds the armed bound, something re-armed the slot
+        later, and the longer interval is what is enforced."""
+        if self.method == "signal":
+            if _GETSIGNAL(signal.SIGALRM) is not self.handle:
+                return None
+            remaining = _GETITIMER(signal.ITIMER_REAL)[0]
+            if remaining <= 0:
+                return None
+            return max(float(self.timeout), remaining)
+        if self.method == "thread":
+            timer = self.handle
+            if timer.is_alive() and not timer.finished.is_set():
+                return float(timer.interval)
+        return None
+
+
+def _timeout_timers(item) -> list:
+    """The plugin's thread timers for this item (it names each `pytest_timeout <nodeid>`)."""
+    name = f"pytest_timeout {item.nodeid}"
+    return [t for t in _ENUMERATE_THREADS() if isinstance(t, _TIMER_CLASS) and t.name == name]
+
+
+def _live_bound(item) -> float | None:
+    """The shortest deadline still running for this item among the timers the plugin armed: the one
+    that fires first is the one enforced. None when no armed timer still runs."""
+    bounds = [b for b in (t.enforced() for t in item.stash.get(_ARMED_KEY, [])) if b is not None]
+    return min(bounds) if bounds else None
 
 
 class _TimerGuard:
-    """Observes `pytest_timeout_set_timer` / `pytest_timeout_cancel_timer`, the plugin's own hooks, so
-    the guard judges the deadline that was armed rather than the item's mutable marker metadata."""
+    """Observes `pytest_timeout_set_timer` / `pytest_timeout_cancel_timer`, the plugin's own hooks: it
+    records each timer the plugin's implementation arms (the SIGALRM handler or the `threading.Timer`
+    it leaves behind), so the guard judges the deadlines that run rather than the item's mutable marker
+    metadata. A `func_only` arming happens as the body starts, so the body's deadline is judged there."""
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_timeout_set_timer(self, item, settings):
-        item.stash[_ARMED_KEY] = [settings.timeout, bool(settings.func_only), True]
-        return (yield)
-
-    @pytest.hookimpl(wrapper=True, tryfirst=True)
-    def pytest_timeout_cancel_timer(self, item):
-        armed = item.stash.get(_ARMED_KEY, None)
-        if armed is not None:
-            armed[2] = False
-        return (yield)
+        handler_before = _GETSIGNAL(signal.SIGALRM)
+        threads_before = set(_timeout_timers(item))
+        result = yield
+        handler = _GETSIGNAL(signal.SIGALRM)
+        started = [t for t in _timeout_timers(item) if t not in threads_before]
+        if handler is not handler_before and callable(handler):
+            timer = _ArmedTimer(settings.timeout, bool(settings.func_only), "signal", handler)
+        elif started:
+            timer = _ArmedTimer(settings.timeout, bool(settings.func_only), "thread", started[-1])
+        else:
+            timer = _ArmedTimer(settings.timeout, bool(settings.func_only), "unknown")
+        item.stash.setdefault(_ARMED_KEY, []).append(timer)
+        if settings.func_only:  # the plugin arms func_only timers only as the body is about to run
+            problem = _timeout_widening_problem(item, "call")
+            if problem:
+                pytest.fail(problem, pytrace=False)  # before the body: the plugin's wrapper never yields to it
+        return result
 
 
 def register_timer_guard(config) -> None:
@@ -996,32 +1050,28 @@ def register_timer_guard(config) -> None:
 
 
 def _timeout_widening_problem(item, when: str = "setup") -> str | None:
-    """The backstop to the collection timeout guard (F.3): below e2e, the timer pytest-timeout armed
-    for this item -- not the item's marker as it reads now, which a fixture may have rewritten -- must
-    exist, cover the item's setup, body and teardown, and not exceed its lane's bound times the wait
-    scale: pyproject's global `timeout`, or for a node in the nightly lane (`_apply_nightly_lane_timeout`)
-    that lane's bound, as before the layer move. Judged on the setup report, so a widened or unbounded
-    node fails before its body runs (a node skipped at setup fails too: the mark is still in its
-    source), and again on the teardown report, which needs the same timer still running (the plugin
-    itself cancels it when the body failed, so a node that already failed is not judged again). A
-    session that runs without a per-test bound (`--timeout=0`, `-p no:timeout`, no ini `timeout`) has
-    nothing to widen."""
+    """The backstop to the collection timeout guard (F.3): below e2e, the deadline pytest-timeout
+    enforces for this item -- the shortest of the timers it armed that still run, read from the timers
+    themselves, not the item's marker as it reads now, which a fixture may have rewritten -- must exist
+    in each phase and not exceed its lane's bound times the wait scale: pyproject's global `timeout`,
+    or for a node in the nightly lane (`_apply_nightly_lane_timeout`) that lane's bound, as before the
+    layer move. Judged on the setup report (what ran through setup still runs at its end, so a widened
+    or unbounded node fails before its body runs, and a node skipped at setup fails too: the mark is
+    still in its source), as the body starts when the plugin arms a `func_only` timer there (failing
+    the body before it runs), and on the teardown report (the plugin cancels its timer when the body failed, so a node that already failed
+    is not judged again). A session that runs without a per-test bound (`--timeout=0`, `-p no:timeout`,
+    no ini `timeout`) has nothing to widen."""
     config = item.config
     plugin = config.pluginmanager.get_plugin("timeout")
     ini = config.getini("timeout") if plugin is not None else None
     if not ini or not getattr(config, "_env_timeout", None):
         return None
     if when == "teardown" and item.stash.get(_REPORT_FAILED_KEY, False):
-        return None  # already reported at setup, or the body failed and the plugin cancelled its timer
+        return None  # already reported, or the body failed and the plugin cancelled its timer
     lane_bound = item.stash.get(_LANE_BOUND_KEY, float(ini))
     allowed = _event_wait.scaled(float(lane_bound))
-    armed = item.stash.get(_ARMED_KEY, None)
-    if armed is not None and armed[2]:
-        timeout, func_only = armed[0], armed[1]
-    elif when == "teardown":
-        timeout, func_only = None, None  # cancelled before teardown: nothing bounds it
-    else:
-        timeout, func_only = None, None  # nothing armed to cover setup (no bound, or func_only)
+    timeout, func_only = _live_bound(item), None
+    if timeout is None and when == "setup":
         with contextlib.suppress(Exception):  # only to name the reason: func_only arms later, around the body
             settings = plugin._get_item_settings(item)
             if settings.func_only and settings.timeout:
