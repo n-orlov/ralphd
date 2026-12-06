@@ -29,6 +29,15 @@
 # its plugins copied out of $DOCKER_CLI_IMAGE, a pinned multi-arch image, for its architecture.
 set -eu
 
+# $IMAGES_LOCAL: the images are built into this agent's daemon and used from it, never published or
+# pulled (the arm64 worker: a registry-backed ImageSet would publish the other architecture too,
+# which a node never builds). A registry the stage inherited from Prepare is left out.
+if [ -n "${IMAGES_LOCAL:-}" ]; then
+  IMAGE_REGISTRY=""
+  IMAGE_PLATFORMS=""
+  export IMAGE_REGISTRY IMAGE_PLATFORMS
+fi
+
 DOCKER_CLI_IMAGE=${DOCKER_CLI_IMAGE:-docker:29.5.3-cli@sha256:11e1133c30f3ceb73c6bdc7dfb78b3f9ed8e8e0d1d0400e91c5ec2eb240bf2ff}
 
 ws=${WORKSPACE:-$PWD}

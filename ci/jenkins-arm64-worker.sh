@@ -36,6 +36,9 @@ export RALPHD_EXPECT_ARCH=arm64
 # Only the images the worker module runs (the L2 stack's roles and the docker-tier lane): an
 # export to a slow arm64 agent's daemon is costly, and the variants and browser lane are unused here.
 export L2_IMAGE_ROLES="controller worker cli git lane-docker-tier"
+# Native and local: the images go into this agent's daemon and the lane finds them there. The stage
+# inherits Prepare's registry, and a registry-backed image step would publish amd64 too.
+export IMAGES_LOCAL=1
 refs=$(ci/jenkins-images.sh)
 image=$(printf '%s\n' "$refs" | sed -n 's/^lane-docker-tier=//p' | head -n 1)
 [ -n "$image" ] || { echo "ci/jenkins-arm64-worker.sh: ci/jenkins-images.sh printed no lane-docker-tier image" >&2; exit 3; }

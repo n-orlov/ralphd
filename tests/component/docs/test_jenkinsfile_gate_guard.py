@@ -1852,12 +1852,14 @@ def run_arm64_wrapper(wrapper: Path, root: Path, *, uname: str = "aarch64", lane
     refs = lane_image_refs(registry) if run else {"lane-browser": "browser:shim", "lane-docker-tier": "docker-tier:shim"}
     shims = {
         tree / "ci/jenkins-images.sh": ("#!/bin/sh\n"
+                                        f"echo \"images local=${{IMAGES_LOCAL-<unset>}}\" >> '{root / 'registry-env.txt'}'\n"
                                         f"echo lane-browser={refs['lane-browser']}\n"
                                         f"echo lane-docker-tier={refs['lane-docker-tier']}\n"),
         tree / "ci/jenkins-lane.sh": ("#!/bin/sh\n"
                                       f"{{ echo \"CALL $#\"; for a in \"$@\"; do printf 'ARG %s\\n' \"$a\"; done\n"
                                       "  echo \"EXPECT_ARCH=${RALPHD_EXPECT_ARCH-<unset>}\"; echo END\n"
                                       f"}} >> '{record}'\n"
+                                      f"echo \"lane local=${{IMAGES_LOCAL-<unset>}}\" >> '{root / 'registry-env.txt'}'\n"
                                       f"exit {lane_status}\n"),
         root / "bin/uname": f"#!/bin/sh\necho {uname}\n",
     }
@@ -1988,6 +1990,27 @@ def test_the_arm64_wrapper_passes_the_lane_options_and_its_status_through(tmp_pa
     assert argv[-3:] == ARM64_TIER_WORDS.split()
     assert expect == "arm64"
     assert run_arm64_wrapper(ARM64_WRAPPER, tmp_path / "fail", lane_status=3)[0] == 3
+
+
+@pytest.mark.parametrize("run", sorted(ARM64_RUNS))
+def test_the_arm64_worker_asks_its_image_step_and_lane_for_local_images_whatever_registry_the_stage_inherits(tmp_path, run):
+    """The Arm64 stage inherits Prepare's IMAGE_REGISTRY. With one set, ImageSet publishes every image
+    for linux/amd64 and linux/arm64 and fails on the arm64 agent ("not served for linux/amd64": a
+    build never emulates the other architecture). The worker builds its images into this agent's
+    daemon: both the image step and the lane are told so (IMAGES_LOCAL), which they honour by
+    dropping the registry (tests below, and test_host_scripts_on_a_bare_agent.py)."""
+    status, calls = run_arm64_wrapper(ARM64_WRAPPER, tmp_path, run=run, registry="registry.example:5000")
+    assert status == 0 and len(calls) == 1
+    seen = (tmp_path / "registry-env.txt").read_text().splitlines()
+    assert seen == ["images local=1", "lane local=1"], seen
+
+
+def test_the_lane_script_drops_the_registry_for_local_images_before_it_reads_one():
+    text = (REPO / "ci" / "jenkins-lane.sh").read_text()
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    drop = code.index('if [ -n "${IMAGES_LOCAL:-}" ]; then')
+    assert 'IMAGE_REGISTRY=""' in code[drop:drop + 200]
+    assert code.index("IMAGE_REGISTRY", drop + 200) > drop
 
 
 @pytest.mark.parametrize("run", sorted(ARM64_RUNS))

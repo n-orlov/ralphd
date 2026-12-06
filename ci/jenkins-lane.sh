@@ -47,6 +47,15 @@
 
 set -eu
 
+# $IMAGES_LOCAL: the images are built into this agent's daemon and used from it, never published or
+# pulled (the arm64 worker: a registry-backed ImageSet would publish the other architecture too,
+# which a node never builds). A registry the stage inherited from Prepare is left out.
+if [ -n "${IMAGES_LOCAL:-}" ]; then
+  IMAGE_REGISTRY=""
+  IMAGE_PLATFORMS=""
+  export IMAGE_REGISTRY IMAGE_PLATFORMS
+fi
+
 usage="usage: ci/jenkins-lane.sh <lane> <minutes> <image> [docker run options...] -- <command...>"
 lane=${1:?"$usage"}
 minutes=${2:?"$usage"}

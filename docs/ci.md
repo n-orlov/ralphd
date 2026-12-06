@@ -335,7 +335,11 @@ one that is missing, incomplete, of another lock or of another architecture. It 
 builds the L2 images its test runs natively on that agent's daemon (`ci/jenkins-images.sh` with
 `L2_IMAGE_ROLES` naming the stack's roles and the docker-tier lane, through `ImageSet`, offline from
 that wheelhouse; Prepare's image step names none and builds them all), then runs `tests/e2e/test_l2_arm64_worker_docker.py` in the docker-tier lane image
-(`ci/jenkins-tier.sh arm64-worker`) with `RALPHD_EXPECT_ARCH=arm64`. The L2 stack's worker registers
+(`ci/jenkins-tier.sh arm64-worker`) with `RALPHD_EXPECT_ARCH=arm64`. The stage inherits Prepare's `IMAGE_REGISTRY`, and a registry-backed `ImageSet` publishes every image for
+`linux/amd64` and `linux/arm64` (an arm64 node never builds or emulates amd64: it fails with "not served for
+linux/amd64"), so the worker sets `IMAGES_LOCAL=1`: the image step and the lane both drop the registry and the
+publish platforms, build into this agent's daemon and use the images from it.
+The L2 stack's worker registers
 with the controller and finishes a stub job (`happy`), and the test checks the worker container's
 architecture is the daemon's and, here, arm64. The module also runs, with no expectation set, in E2E
 full on the other agents, so no node of it is ever skipped. With the label empty the stage is

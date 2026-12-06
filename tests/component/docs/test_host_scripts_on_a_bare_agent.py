@@ -345,6 +345,26 @@ def test_the_image_step_publishes_both_architectures_exactly_when_a_registry_is_
     agent.assert_no_trap_was_hit()
 
 
+def test_the_image_step_publishes_nothing_when_the_images_are_local(agent, tmp_path):
+    """IMAGES_LOCAL (the arm64 worker) builds into this agent's daemon: a registry the stage inherited
+    from Prepare, and the publish platforms with it, are dropped, so ImageSet never asks an arm64 node
+    to serve linux/amd64."""
+    wheelhouse = tmp_path / "wheelhouses" / "fixed-lock-amd64"
+    wheelhouse.mkdir(parents=True)
+    (wheelhouse / ".complete").touch()
+    sock = tmp_path / "docker.sock"
+    sock.touch()
+    done = agent.run("jenkins-images.sh", WHEELHOUSE_LOCK="fixed-lock", WHEELHOUSE_DIR=str(wheelhouse.parent),
+                     DOCKER_SOCK=str(sock), L2_IMAGE_ROLES="controller worker", IMAGE_REGISTRY="registry.invalid:5000",
+                     IMAGE_PLATFORMS="linux/amd64,linux/arm64", IMAGES_LOCAL="1")
+    assert done.returncode == 0, done.stderr
+    [call] = [c for c in agent.runs() if any("ralphd.testing.l2 images" in w for w in c)]
+    assert "RALPHD_L2_REGISTRY=" in call
+    assert not [w for w in call if w.startswith("RALPHD_L2_PLATFORMS=")], call
+    assert "--network" not in call
+    agent.assert_no_trap_was_hit()
+
+
 def test_the_arm64_image_step_needs_only_docker_and_uname(agent):
     done = agent.run("jenkins-arm64-image.sh", FAKE_MACHINE="aarch64")
     assert done.returncode == 0, done.stderr
