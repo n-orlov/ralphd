@@ -553,6 +553,26 @@ _INTERFERENCE_CASES = {
     "pushed-out-slightly-and-restored-in-body": (
         "", "", _LEFT + "signal.setitimer(signal.ITIMER_REAL, left + 30)\nsignal.setitimer(signal.ITIMER_REAL, left)\n",
         "", {"failed": 1}, True, "re-armed the interval timer to a 15* s deadline during call"),
+    # the second validation finding's own probe: what is judged is what the kernel enforces after the call, not
+    # the argument passed (`alarm(-1)` arms 4294967295 s), with the handler unchanged and the deadline restored
+    "negative-alarm-widened-and-restored-in-body": (
+        "", "", _LEFT + "signal.alarm(-1)\nsignal.setitimer(signal.ITIMER_REAL, left)\n", "",
+        {"failed": 1}, True, "re-armed the interval timer to a 4.29* s deadline during call"),
+    # not in the finding: another negative request, in setup, arms 2147483648 s
+    "most-negative-alarm-widened-and-restored-in-setup": (
+        "", "signal.alarm(-2**31)\nsignal.alarm(100)\n", "", "", {"errors": 1}, False,
+        "re-armed the interval timer to a 2.14* s deadline during setup"),
+    # not in the finding: the same through `_signal`, the C module `signal` wraps, in teardown
+    "underscore-signal-alarm-widened-and-restored-in-teardown": (
+        "", "", "", "import _signal\n" + _LEFT + "_signal.alarm(-1)\n_signal.setitimer(_signal.ITIMER_REAL, left)\n",
+        {"passed": 1, "errors": 1}, True, "re-armed the interval timer to a 4.29* s deadline during teardown"),
+    "underscore-signal-handler-displaced-and-restored-in-body": (
+        "", "", "import _signal\nh = _signal.getsignal(_signal.SIGALRM)\n_signal.signal(_signal.SIGALRM, lambda *a: None)\n"
+        "_signal.signal(_signal.SIGALRM, h)\n", "", {"failed": 1}, True,
+        "replaced the SIGALRM handler pytest-timeout installed during call"),
+    # control, not in the finding: a narrower alarm the kernel reads back within the limit, then restored
+    "alarm-narrowed-and-restored-in-body": (
+        "", "", _LEFT + "signal.alarm(5)\nsignal.setitimer(signal.ITIMER_REAL, left)\n", "", {"passed": 1}, True, None),
     # controls, not in the finding: a timer re-armed with what it had left, or narrowed, is still within the limit
     "re-armed-with-what-was-left-in-body": (
         "", "", _LEFT + "signal.setitimer(signal.ITIMER_REAL, left)\n", "", {"passed": 1}, True, None),

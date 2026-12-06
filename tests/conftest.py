@@ -5,6 +5,7 @@ directly-launched `ralphd-engine` (no Docker) behind `ralphctl` — the
 
 from __future__ import annotations
 
+import _signal
 import asyncio
 import contextlib
 import functools
@@ -986,15 +987,19 @@ _DEADLINE_SLACK_S = 0.01
 
 # What happens to the process interval timer AS IT HAPPENS, not only at a phase's ends. Reading the timers at
 # the phase boundaries misses a timer that was cancelled or pushed out inside the phase and put back before it
-# ended, so the `signal` entry points that can change the one SIGALRM slot (`setitimer`, `alarm`, `signal`)
-# are observed: a call that does not come from pytest-timeout's own hooks is recorded on the phase it happens
-# in (`_EVENTS_KEY`, per phase), and the phase is judged on that record as well as on the timers that run at
-# its ends. Only calls through the `signal` module are seen (a module that imported its name before this
-# conftest configured keeps the plain function, as does a ctypes call).
+# ended, so the entry points that can change the one SIGALRM slot (`setitimer`, `alarm`, `signal`, both as
+# `signal.<name>` and as the `_signal.<name>` they wrap) are observed: a call that does not come from
+# pytest-timeout's own hooks is recorded on the phase it happens in (`_EVENTS_KEY`, per phase), and the phase is
+# judged on that record as well as on the timers that run at its ends. What is recorded is what the kernel
+# enforces right after the call -- the interval timer's remaining time, read back with `getitimer`, and the
+# SIGALRM handler then installed -- never the argument the call passed: `signal.alarm(-1)` asks for -1 and arms
+# 4294967295 s, and a value too small to count still fires. A module that imported one of these names before
+# this conftest configured keeps the plain function, as does a ctypes call: those are not seen.
 _EVENTS_KEY = pytest.StashKey[dict]()
 _FRAMES: list = []          # the (item, phase) frames in flight, innermost last (a nested session pushes its own)
 _PLUGIN_CALLS = [0]         # >0 while pytest-timeout's own set_timer / cancel_timer hooks run: not interference
-_REAL_SETITIMER, _REAL_ALARM, _REAL_SIGNAL = signal.setitimer, signal.alarm, signal.signal
+_REAL_SETITIMER, _REAL_ALARM, _REAL_SIGNAL = _signal.setitimer, _signal.alarm, _signal.signal
+_RAW_GETSIGNAL, _RAW_GETITIMER = _signal.getsignal, _signal.getitimer
 
 
 def _reference_start(item) -> float | None:
@@ -1006,7 +1011,9 @@ def _reference_start(item) -> float | None:
     return min(starts) if starts else None
 
 
-def _record_interference(kind: str, seconds: float | None = None) -> None:
+def _record_interference(kind: str, remaining: float | None = None) -> None:
+    """Record one call's effect on the current phase: `remaining` is what the interval timer has left right
+    after an `arm`, as the kernel reports it, and the deadline recorded counts it from the phase's bound."""
     if not _FRAMES or _PLUGIN_CALLS[0]:
         return
     item, when = _FRAMES[-1]
@@ -1014,37 +1021,57 @@ def _record_interference(kind: str, seconds: float | None = None) -> None:
     if not any(armed[i].method == "signal" for i in item.stash.get(_PHASE_START_KEY, {}) if i < len(armed)):
         return  # no signal timer of the item's ran as the phase began: the interval timer is not its bound
     events = item.stash.setdefault(_EVENTS_KEY, {}).setdefault(when, [])
-    if kind == "arm" and seconds:
+    if kind == "arm":
         began = _reference_start(item)
-        events.append(("arm", float(seconds) + (_MONOTONIC() - began if began is not None else 0.0)))
+        events.append(("arm", float(remaining) + (_MONOTONIC() - began if began is not None else 0.0)))
     else:
         events.append((kind, None))
+
+
+def _record_interval_timer(requested) -> None:
+    """Judge the interval timer as it stands after a call that set it: running is an `arm` at the time the
+    kernel says is left; stopped is a cancellation when the call asked for none, and a timer that already
+    fired when it asked for some (ceil rounding: a value too small to count still arms, and fires at once,
+    which the SIGALRM handler then answers)."""
+    remaining = _RAW_GETITIMER(signal.ITIMER_REAL)[0]
+    if remaining > 0:
+        _record_interference("arm", remaining)
+    elif not requested:
+        _record_interference("cancelled")
 
 
 def _observed_setitimer(which, seconds, interval=0.0, /):
     previous = _REAL_SETITIMER(which, seconds, interval)
     if which == signal.ITIMER_REAL:
-        _record_interference("arm" if seconds else "cancelled", seconds)
+        _record_interval_timer(seconds)
     return previous
 
 
 def _observed_alarm(seconds, /):
     previous = _REAL_ALARM(seconds)
-    _record_interference("arm" if seconds else "cancelled", seconds)
+    _record_interval_timer(seconds)
     return previous
+
+
+def _same_handler(a, b) -> bool:
+    return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)
 
 
 def _observed_signal(signalnum, handler, /):
     previous = _REAL_SIGNAL(signalnum, handler)
-    if signalnum == signal.SIGALRM and handler is not previous:
+    if signalnum == signal.SIGALRM and not _same_handler(_RAW_GETSIGNAL(signal.SIGALRM), previous):
         _record_interference("displaced")
     return previous
 
 
 def _observe_signal_calls() -> None:
-    """Install the observers once per process (a nested session and the one that runs it share them)."""
-    if signal.setitimer is not _observed_setitimer:
-        signal.setitimer, signal.alarm, signal.signal = _observed_setitimer, _observed_alarm, _observed_signal
+    """Install the observers once per process (a nested session and the one that runs it share them). The
+    `signal.signal` wrapper calls `_signal.signal` by name, so it reaches the observer without being
+    replaced; `setitimer` and `alarm` are the same C functions in both modules, so both names are replaced."""
+    if _signal.setitimer is not _observed_setitimer:
+        _signal.setitimer = signal.setitimer = _observed_setitimer
+        _signal.alarm = signal.alarm = _observed_alarm
+        _signal.signal = _observed_signal
 
 
 @contextlib.contextmanager
