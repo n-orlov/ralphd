@@ -472,8 +472,10 @@ copied out of a pinned multi-arch docker CLI image (`DOCKER_CLI_IMAGE` in the sc
 architecture, by one container that is removed by its id. The Arm64 stage's worker runs the same script.
 The agent's docker config (registry credentials) is passed on only when a probe container, as the lane uid,
 can read it. A pool agent runs as another user and keeps its config owner-only, and a config the CLI cannot
-open also hides its plugins (`docker build` becomes an unknown command), so an unreadable one is left out
-and the step says so on the console.
+open also hides its plugins (`docker build` becomes an unknown command). The CLI also writes into the
+directory (`buildx/instances`), so the probe walks the whole tree and requires every directory to be readable,
+writable and searchable and every file readable for the lane uid. A config that fails is left out and the step
+says so on the console.
 
 A newly added agent pays one cold pull: the first build that lands a lane or extended shard on it pulls
 the lane images, the job base and the browser image from scratch, which on a slow agent can take most of

@@ -325,6 +325,35 @@ def test_the_image_step_mounts_the_agents_docker_config_only_when_the_lane_uid_c
     agent.assert_no_trap_was_hit()
 
 
+@pytest.mark.parametrize("hidden", ["buildx", "buildx/instances"])
+def test_the_image_step_leaves_out_a_docker_config_whose_subdirectory_the_lane_uid_cannot_use(agent, tmp_path, hidden):
+    """The CLI writes into its config directory (buildx/instances). A pool agent's config whose
+    config.json is readable but whose buildx directory is owner-only is mounted anyway by a probe that
+    reads only config.json, and then `docker build` stops on "stat /tmp/.docker/buildx/instances:
+    permission denied" (the full matrix's arm64 worker hit this). The probe also walks the tree."""
+    wheelhouse = tmp_path / "wheelhouses" / "fixed-lock-amd64"
+    wheelhouse.mkdir(parents=True)
+    (wheelhouse / ".complete").touch()
+    sock = tmp_path / "docker.sock"
+    sock.touch()
+    config = tmp_path / "agent-docker-config"
+    (config / "buildx" / "instances").mkdir(parents=True)
+    (config / "config.json").write_text("{}\n")
+    (config / hidden).chmod(0)
+    assert not os.access(config / hidden, os.R_OK), "this test needs a user that cannot read mode 0"
+    try:
+        done = agent.run("jenkins-images.sh", WHEELHOUSE_LOCK="fixed-lock", WHEELHOUSE_DIR=str(wheelhouse.parent),
+                         DOCKER_SOCK=str(sock), L2_IMAGE_ROLES="controller", DOCKER_CONFIG=str(config))
+    finally:
+        (config / hidden).chmod(0o700)
+    assert done.returncode == 0, done.stderr
+    [call] = [c for c in agent.runs() if any("ralphd.testing.l2 images" in w for w in c)]
+    assert f"{config}:/tmp/.docker" not in call, call
+    assert "DOCKER_CONFIG=/tmp/.docker" not in call
+    assert "not readable by the lane uid" in done.stderr, done.stderr
+    agent.assert_no_trap_was_hit()
+
+
 @pytest.mark.parametrize("registry", ["", "registry.invalid:5000"])
 def test_the_image_step_publishes_both_architectures_exactly_when_a_registry_is_set(agent, tmp_path, registry):
     """With IMAGE_REGISTRY the image step asks ImageSet to publish every image for linux/amd64 and

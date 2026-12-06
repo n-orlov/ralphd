@@ -91,14 +91,17 @@ fi
 # The agent's docker config (registry credentials), only when the lane uid can read it. A pool agent
 # runs as another user and keeps its config owner-only: mounted as it is, the CLI warns that it
 # cannot open config.json and then finds none of its plugins, so `docker build` is an unknown command.
+# The CLI also writes into the directory (buildx/instances, activity), so the whole tree has to be
+# readable and writable for the lane uid, or `docker build` stops on "stat .../buildx/instances:
+# permission denied". The probe mounts it writable (a read-only mount reads as not writable to find).
 cfg=${DOCKER_CONFIG:-$HOME/.docker}
 if [ -d "$cfg" ]; then
-  if ci/jenkins-step.sh docker-config-probe "$image" -v "$cfg:/tmp/.docker:ro" \
-       -- sh -c 'ls /tmp/.docker >/dev/null && { [ ! -e /tmp/.docker/config.json ] || cat /tmp/.docker/config.json >/dev/null; }' \
+  if ci/jenkins-step.sh docker-config-probe "$image" -v "$cfg:/tmp/.docker" \
+       -- sh -c 'ls /tmp/.docker >/dev/null && { [ ! -e /tmp/.docker/config.json ] || cat /tmp/.docker/config.json >/dev/null; } && [ -z "$(find /tmp/.docker \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) -print 2>&1)" ]' \
        >/dev/null 2>&1; then
     set -- "$@" -v "$cfg:/tmp/.docker" -e DOCKER_CONFIG=/tmp/.docker
   else
-    echo "ci/jenkins-images.sh: $cfg is not readable by the lane uid; the images build without the agent's docker config (no registry credentials)" >&2
+    echo "ci/jenkins-images.sh: $cfg is not readable by the lane uid (or not writable for it); the images build without the agent's docker config (no registry credentials)" >&2
   fi
 fi
 # the container writes the venv and the build contexts here, and the wheel's build next to its source

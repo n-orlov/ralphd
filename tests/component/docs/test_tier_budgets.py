@@ -1356,8 +1356,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # the scaled client-timeout helper case -> fast 11573, smoke 9537; +1 for the stage-scale-unlogged gate-guard case -> fast 11574, smoke 9538;
     # +16 for the scaled-timeouts guard module (15) and the worker-scale-only-for-gate-stages gate-guard case -> fast 11590, smoke 9554.
     # +2 for the --no-detach slow-API-bind follower cases (E.3) -> fast 11592, smoke 9556.
-    "fast": {"tests": 11592, "modules": 635},
-    "smoke": {"tests": 9556, "modules": 504},
+    # +2 for the docker-config tree-walk probe cases (E.3, E.6) -> fast 11594, smoke 9558.
+    "fast": {"tests": 11594, "modules": 635},
+    "smoke": {"tests": 9558, "modules": 504},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1539,7 +1540,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # client-timeout helper case -> 9944; +1 stage-scale-unlogged gate-guard case -> 9945;
     # +16 scaled-timeouts guard module (15) and worker-scale-only-for-gate-stages gate-guard case -> 9961.
     # +2 --no-detach slow-API-bind follower cases (E.3) -> 9963.
-    "component": {"tests": 9963, "modules": 551},
+    # +2 docker-config tree-walk probe cases (E.3, E.6) -> 9965.
+    "component": {"tests": 9965, "modules": 551},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
