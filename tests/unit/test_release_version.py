@@ -15,7 +15,7 @@ import ralphd
 pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-RELEASE = "0.40.1"
+RELEASE = "0.40.3"
 
 
 def test_pyproject_and_the_package_name_the_same_release(capsys):
@@ -47,6 +47,12 @@ def test_the_api_doc_shows_the_released_version():
         for hit in re.findall(r'(?:__version__ = |^version = |"ralphd": )"([^"]+)"',
                               (ROOT / rel).read_text(), re.MULTILINE):
             assert hit == RELEASE, (rel, hit)
+    # The roadmap's newest shipped entry is this release; the superseded 0.40.1 spelling is gone everywhere
+    # the release is reported (operator ruling: main already shipped v0.40.2, so 0.40.1 would go backwards).
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text()
+    assert roadmap.split("## Shipped\n\n", 1)[1].startswith(f"- v{RELEASE} \u2014 ")
+    for rel in ("pyproject.toml", "src/ralphd/__init__.py", "docs/api.md", "docs/roadmap.md"):
+        assert "0.40.1" not in (ROOT / rel).read_text(), rel
 
 
 # v0.39 G: the four documents describe the wave in the present tense.
