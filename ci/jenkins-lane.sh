@@ -133,12 +133,12 @@ mkdir -p "$root/evidence"
 # the next lane's clone may not link it (fs.protected_hardlinks).
 git clone --quiet --local --no-hardlinks --no-checkout "$ws" "$root/src"
 git -C "$root/src" checkout --quiet --detach "$commit"
-# The product-unchanged guard (tests/component/docs/test_product_unchanged.py) compares the commit
-# with origin/main and fails without it. A branch build's checkout fetches only its own branch, and
-# a local clone carries none of the workspace's remote-tracking refs, so main is fetched afresh into
-# the workspace (a ref update: the objects are mostly there) and handed to the lane's clone.
+# Tests that compare the commit with origin/main need that ref. A branch build's checkout fetches
+# only its own branch, and a local clone carries none of the workspace's remote-tracking refs, so
+# main is fetched afresh into the workspace (a ref update: the objects are mostly there) and handed
+# to the lane's clone.
 if ! git -C "$ws" fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
-  echo "ci/jenkins-lane.sh: could not fetch main from origin; the product-unchanged guard fails without it" >&2
+  echo "ci/jenkins-lane.sh: could not fetch main from origin; tests that compare with it fail without it" >&2
 fi
 if git -C "$ws" rev-parse --verify -q refs/remotes/origin/main >/dev/null; then
   git -C "$root/src" fetch --quiet --no-tags "$ws" +refs/remotes/origin/main:refs/remotes/origin/main
