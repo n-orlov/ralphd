@@ -339,7 +339,7 @@ def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
 ARM64_WHEN_CONDITIONS = {
     "environment name: 'CI_NIGHTLY', value: 'true'": "nightly",
     "expression { params.ARM64_AGENT_LABEL?.trim() }": "label",
-    # ONLY_STAGES empty (the build's default) selects every stage, so this one is always met.
+    # ONLY_STAGES empty (the build's default) selects every stage, so this one is then always met.
     "expression { stageSelected(['arm64-image', 'arm64-worker', 'arm64']) }": "select",
 }
 ARM64_STEP_HEADERS = (re.compile(r"timeout\(time: \d+, unit: 'MINUTES'\)"),
@@ -352,7 +352,17 @@ WHEELHOUSE_LOOKUP = "wheelhousePath()"
 SH_STEP_RE = re.compile(r"sh '([^']+)'")
 
 
-def _arm64_when_runs(when: str, *, nightly: bool, label: str) -> bool:
+ARM64_SELECTORS = ("arm64-image", "arm64-worker", "arm64")
+ARM64_IF_RE = re.compile(r"if \(stageSelected\(\[((?:'[a-z0-9-]+')(?:, '[a-z0-9-]+')*)\]\)\) \{")
+
+
+def _arm64_selected(names: list[str], only: tuple[str, ...]) -> bool:
+    """ONLY_STAGES empty selects every stage. Otherwise a stage runs when it answers to one of the
+    named tokens (stageSelected in the Jenkinsfile)."""
+    return not only or any(n in only for n in names)
+
+
+def _arm64_when_runs(when: str, *, nightly: bool, label: str, only: tuple[str, ...] = ()) -> bool:
     """Whether the Arm64 stage's `when` block lets the stage run. The block is read exactly: an
     optional `beforeAgent true`, then one `allOf { ... }` holding the two modelled conditions once
     each and nothing else. Any other line (another condition, `anyOf`, `not`, `expression { false }`)
@@ -365,17 +375,20 @@ def _arm64_when_runs(when: str, *, nightly: bool, label: str) -> bool:
     conditions = lines[1:-1]
     if sorted(conditions) != sorted(ARM64_WHEN_CONDITIONS):
         return False
-    value = {"nightly": nightly, "label": bool(label.strip()), "select": True}
+    value = {"nightly": nightly, "label": bool(label.strip()),
+             "select": _arm64_selected(list(ARM64_SELECTORS), only)}
     return all(value[ARM64_WHEN_CONDITIONS[c]] for c in conditions)
 
 
-def _steps_run(lines: list[str]) -> list[str] | None:
+def _steps_run(lines: list[str], only: tuple[str, ...] = ()) -> list[str] | None:
     """The scripts a steps block runs, in order: `sh '<script>'` lines, at top level or nested in
     `timeout(time: N, unit: 'MINUTES') { }`, `catchError(buildResult: 'FAILURE', stageResult:
     'FAILURE') { }`, `script { }` and `withEnv(['WHEELHOUSE=' + wheelhousePath()]) { }` (which
     runs the shared wheelhouse lookup first, read as "wheelhousePath()"). None when the block holds
     any other statement (an `if`, a catchError that lets a failure through, another withEnv, an
-    `sh` with options): the guard does not model it."""
+    `sh` with options): the guard does not model it. A step block may sit behind one
+    `if (stageSelected(['<token>', ...])) { }` over the ONLY_STAGES tokens ARM64_SELECTORS names:
+    it runs when ``only`` is empty or holds one of them, and any other `if` is not modelled."""
     run: list[str] = []
     i = 0
     while i < len(lines):
@@ -384,6 +397,24 @@ def _steps_run(lines: list[str]) -> list[str] | None:
         if sh:
             run.append(sh.group(1))
             i += 1
+            continue
+        cond = ARM64_IF_RE.fullmatch(line)
+        if cond:
+            names = re.findall(r"'([a-z0-9-]+)'", cond.group(1))
+            if not set(names) <= set(ARM64_SELECTORS):
+                return None
+            depth, j = 1, i + 1
+            while j < len(lines) and depth:
+                depth += lines[j].count("{") - lines[j].count("}")
+                j += 1
+            if depth or lines[j - 1] != "}":
+                return None
+            inner = _steps_run(lines[i + 1:j - 1], only)
+            if inner is None:
+                return None
+            if _arm64_selected(names, only):
+                run.extend(inner)
+            i = j
             continue
         header = line[:-1].strip() if line.endswith("{") else None
         if header is None or not (header == WHEELHOUSE_HEADER
@@ -395,7 +426,7 @@ def _steps_run(lines: list[str]) -> list[str] | None:
             j += 1
         if depth or lines[j - 1] != "}":
             return None
-        inner = _steps_run(lines[i + 1:j - 1])
+        inner = _steps_run(lines[i + 1:j - 1], only)
         if inner is None:
             return None
         if header == WHEELHOUSE_HEADER:
@@ -405,19 +436,22 @@ def _steps_run(lines: list[str]) -> list[str] | None:
     return run
 
 
-def arm64_stage_scripts(jenkinsfile: Path, *, nightly: bool, label: str) -> list[str]:
+def arm64_stage_scripts(jenkinsfile: Path, *, nightly: bool, label: str,
+                        only: tuple[str, ...] = ()) -> list[str]:
     """What the Arm64 stage of this Jenkinsfile runs for a build that is (or is not) a full-matrix
-    build, with ARM64_AGENT_LABEL set to ``label``: the scripts its steps call, in order, or [] when
+    build, with ARM64_AGENT_LABEL set to ``label`` and ONLY_STAGES naming ``only`` (empty: the
+    default): the scripts its steps call, in order, or [] when
     its `when` block leaves the stage out. Only the conditions and step shapes the stage may use
     are modelled (_arm64_when_runs, _steps_run), and a stage using any other one is read as running
     nothing, so the guard fails closed."""
     stage = _stage(jenkinsfile.read_text(), "Arm64 image")
     if "when {" not in stage or "steps {" not in stage:
         return []
-    if not _arm64_when_runs(_block(stage, stage.index("when {")), nightly=nightly, label=label):
+    if not _arm64_when_runs(_block(stage, stage.index("when {")), nightly=nightly, label=label,
+                            only=only):
         return []
     steps = [l.strip() for l in _block(stage, stage.index("steps {")).splitlines() if l.strip()]
-    return _steps_run(steps) or []
+    return _steps_run(steps, only) or []
 
 
 def _shell_commands(text: str) -> list[list[str]]:
@@ -718,6 +752,23 @@ def check_arm64_worker(jenkinsfile: Path, worker_script: Path, tier_script: Path
     for nightly, label in ((True, ""), (True, "  "), (False, "arm64"), (False, "")):
         if arm64_stage_scripts(jenkinsfile, nightly=nightly, label=label):
             problems.append(f"the Arm64 stage runs with nightly={nightly} and label={label!r}")
+    # ONLY_STAGES: the individually named check runs alone, the group and the default run both,
+    # and a token no Arm64 step answers to (or a missing label) runs nothing.
+    image, worker = "ci/jenkins-arm64-image.sh", "ci/jenkins-arm64-worker.sh"
+    for only, want_image, want_worker in (
+            (("arm64-image",), True, False), (("arm64-worker",), False, True),
+            (("arm64",), True, True), (("arm64-image", "arm64-worker"), True, True),
+            (("unit", "arm64-worker"), False, True), (("unit", "lint"), False, False), ((), True, True)):
+        ran = arm64_stage_scripts(jenkinsfile, nightly=True, label="arm64", only=only)
+        if (image in ran, worker in ran) != (want_image, want_worker):
+            problems.append(f"ONLY_STAGES={','.join(only)!r} runs {[r for r in ran if r in (image, worker)]}, "
+                            f"want image={want_image} worker={want_worker}")
+        if worker in ran and WHEELHOUSE_LOOKUP not in ran:
+            problems.append(f"ONLY_STAGES={','.join(only)!r} runs the worker without the wheelhouse lookup")
+        for nightly, label in ((True, ""), (False, "arm64")):
+            if arm64_stage_scripts(jenkinsfile, nightly=nightly, label=label, only=only):
+                problems.append(f"ONLY_STAGES={','.join(only)!r} runs the Arm64 stage with "
+                                f"nightly={nightly} and label={label!r}")
     code = _code(jf)
     stage = _stage(code, "Arm64 image")
     if 'agent { label "${params.ARM64_AGENT_LABEL}" }' not in [l.strip() for l in stage.splitlines()]:
@@ -1091,13 +1142,35 @@ TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
 WORKER_TEST = REPO / "tests" / "e2e" / "test_l2_arm64_worker_docker.py"
 
 
-def test_the_arm64_stage_runs_the_image_and_the_worker_with_a_label_and_nothing_without_one():
+def test_the_arm64_stage_runs_the_image_and_the_worker_with_a_label_and_nothing_without_one(tmp_path):
     on = arm64_stage_scripts(JENKINSFILE, nightly=True, label="arm64")
     assert on == ["ci/jenkins-reap.sh", "git clean -ffdxq", "ci/jenkins-arm64-image.sh",
                   "wheelhousePath()", "ci/jenkins-arm64-worker.sh"]
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label="") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label=" \t") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=False, label="arm64") == []
+    # The individual selectors run exactly their own check (the group and the default run both).
+    pick = lambda *only: arm64_stage_scripts(JENKINSFILE, nightly=True, label="arm64", only=only)
+    assert pick("arm64-image") == ["ci/jenkins-reap.sh", "git clean -ffdxq", "ci/jenkins-arm64-image.sh"]
+    assert pick("arm64-worker") == ["ci/jenkins-reap.sh", "git clean -ffdxq", "wheelhousePath()",
+                                    "ci/jenkins-arm64-worker.sh"]
+    assert pick("arm64") == pick() == on
+    assert pick("arm64-image", "arm64-worker") == on
+    assert pick("unit") == pick("risky") == []
+    assert arm64_stage_scripts(JENKINSFILE, nightly=True, label="", only=("arm64-image",)) == []
+    # The guard catches a selector that runs the wrong check, both checks, or none.
+    jf = JENKINSFILE.read_text()
+    image_if = "if (stageSelected(['arm64-image', 'arm64'])) {"
+    worker_if = "if (stageSelected(['arm64-worker', 'arm64'])) {"
+    for name, old, new in (
+            ("worker-answers-to-image", worker_if, "if (stageSelected(['arm64-image', 'arm64'])) {"),
+            ("image-answers-to-worker", image_if, "if (stageSelected(['arm64-worker', 'arm64'])) {"),
+            ("image-unconditional", image_if, "if (true) {"),
+            ("worker-answers-to-no-token", worker_if, "if (stageSelected(['arm64-worker'])) {")):
+        assert old in jf, name
+        broken = tmp_path / name
+        broken.write_text(jf.replace(old, new, 1))
+        assert check_arm64_worker(broken, WORKER_SCRIPT, TIER_SCRIPT, WORKER_TEST), name
 
 
 def test_the_full_matrix_runs_a_worker_on_arm64_through_registration_and_a_stub_job():
@@ -1124,27 +1197,27 @@ def test_the_full_matrix_runs_a_worker_on_arm64_through_registration_and_a_stub_
     ("worker-step-status-ignored", "sh 'ci/jenkins-arm64-worker.sh'",
      "sh script: 'ci/jenkins-arm64-worker.sh', returnStatus: true"),
     ("worker-failure-let-through",
-     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n              timeout(time: 60",
-     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n              timeout(time: 60"),
+     "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n                timeout(time: 60",
+     "catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {\n                timeout(time: 60"),
     # A step's bound outside its catchError: when it fires it ends the stage, so a slow image build
     # skips the worker (the finding's case), and the same for the worker's own bound.
     ("image-bound-outside-its-catcherror",
-     "            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n              timeout(time: 30, unit: 'MINUTES') {\n",
-     "            timeout(time: 30, unit: 'MINUTES') {\n              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
+     "              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n                timeout(time: 30, unit: 'MINUTES') {\n",
+     "              timeout(time: 30, unit: 'MINUTES') {\n                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
     ("worker-bound-outside-its-catcherror",
-     "            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n              timeout(time: 60, unit: 'MINUTES') {\n",
-     "            timeout(time: 60, unit: 'MINUTES') {\n              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
+     "              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n                timeout(time: 60, unit: 'MINUTES') {\n",
+     "              timeout(time: 60, unit: 'MINUTES') {\n                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"),
     ("image-step-unbounded",
-     "              timeout(time: 30, unit: 'MINUTES') {\n                sh 'ci/jenkins-arm64-image.sh'\n              }\n",
-     "              script {\n                sh 'ci/jenkins-arm64-image.sh'\n              }\n"),
+     "                timeout(time: 30, unit: 'MINUTES') {\n                  sh 'ci/jenkins-arm64-image.sh'\n                }\n",
+     "                script {\n                  sh 'ci/jenkins-arm64-image.sh'\n                }\n"),
     # The worker runs without the wheelhouse the shared lookup located for its architecture (the
     # second review finding's own case, then others of the same rule).
     ("worker-without-the-located-wheelhouse",
-     "                  withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                    sh 'ci/jenkins-arm64-worker.sh'\n                  }\n",
-     "                  sh 'ci/jenkins-arm64-worker.sh'\n"),
+     "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh 'ci/jenkins-arm64-worker.sh'\n                    }\n",
+     "                    sh 'ci/jenkins-arm64-worker.sh'\n"),
     ("worker-given-a-fixed-wheelhouse",
-     "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                    sh 'ci/jenkins-arm64-worker.sh'",
-     "withEnv(['WHEELHOUSE=/var/cache/wheelhouse']) {\n                    sh 'ci/jenkins-arm64-worker.sh'"),
+     "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh 'ci/jenkins-arm64-worker.sh'",
+     "withEnv(['WHEELHOUSE=/var/cache/wheelhouse']) {\n                      sh 'ci/jenkins-arm64-worker.sh'"),
     ("wheelhouse-located-for-the-image-step-only",
      "            sh 'ci/jenkins-arm64-image.sh'\n",
      "            script { withEnv(['WHEELHOUSE=' + wheelhousePath()]) { sh 'ci/jenkins-arm64-image.sh' } }\n"),
