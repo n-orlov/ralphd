@@ -215,6 +215,14 @@ def check_stages(jenkinsfile: Path) -> list[str]:
     skipped = _method(jf, "skippedBranch")
     if "stage(name)" not in skipped or re.search(r"\b(?:node|authNode|twoTries)\(", skipped):
         problems.append("skippedBranch does not declare its stage without asking for a node")
+    # Parallel branches advance one CPS step at a time: a branch that takes any step before stage()
+    # (catchError, withEnv, lock) creates its stage a step later than one that does not, and the
+    # stage view's order moves between a full and a scoped build.
+    for maker in ("shardBranch", "laneBranch", "skippedBranch"):
+        body = _method(jf, maker)
+        first = re.search(r"\breturn \{\s*(\S+)", body)
+        if not first or not first.group(1).startswith("stage("):
+            problems.append(f"{maker}: the branch closure's first step is not stage()")
     arm64_when = _stage(jf, "Arm64 image")
     if "expression { env.PREPARE_FAILED != 'true' }" not in arm64_when:
         problems.append("the Arm64 image stage still runs after a failed Prepare")
@@ -263,11 +271,11 @@ def check_lanes(jenkinsfile: Path) -> list[str]:
                  "stage(lane.name)", "sh laneCommand(lane)"):
         if want not in lane:
             problems.append(f"laneBranch lacks {want!r}")
-    if not 0 <= lane.find("catchError(") < lane.find("stage(") < lane.find("twoTries(") < lane.find("timeout("):
-        problems.append("laneBranch must nest catchError, stage, twoTries and timeout in that order: "
-                        "a failed lane fails the build, the stage opens before a node is asked for (a "
-                        "stage view's order), any failure runs it once more on another agent inside that "
-                        "stage, the bound starts when the node does")
+    if not 0 <= lane.find("stage(") < lane.find("catchError(") < lane.find("twoTries(") < lane.find("timeout("):
+        problems.append("laneBranch must nest stage, catchError, twoTries and timeout in that order: "
+                        "the stage is the branch's first step (a stage view's order), a failed lane fails "
+                        "the build, any failure runs it once more on another agent inside that stage, the "
+                        "bound starts when the node does")
     command = _method(jf, "laneCommand")
     want = ("'ci/jenkins-lane.sh ' + lane.id + ' ' + lane.minutes + ' ' + imageExpr(lane.image) "
             "+ ' ' + lane.opts +\n         ' -- ci/jenkins-tier.sh ' + lane.id")
@@ -1059,6 +1067,11 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
      "branches[allExtendedShards[i].id] = why ? skippedBranch(allExtendedShards[i].id, why) : shardBranch(allExtendedShards[i])",
      "branches[extendedShards[i].id] = why ? skippedBranch(extendedShards[i].id, why) : shardBranch(extendedShards[i])"),
     ("concurrent-builds", "    disableConcurrentBuilds()\n", ""),
+    ("catch-before-the-shard-stage",
+     "  return {\n    stage(shard.id) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n",
+     "  return {\n    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(shard.id) {\n"),
+    ("step-before-the-skipped-stage", "  return {\n    stage(name) {\n      echo 'skipped",
+     "  return {\n    echo name\n    stage(name) {\n      echo 'skipped"),
     ("skipped-stage-takes-a-node", "      echo 'skipped: not in this build", "      node(agentLabel()) { }\n      echo 'skipped: not in this build"),
     ("prepare-failure-not-caught", "          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n            // A failed step runs once more",
      "          dir('.') {\n            // A failed step runs once more"),
@@ -1078,10 +1091,17 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
      "--pids-limit=4096', first: false, l2: false, io: 'latency-sensitive'],"),
     ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
     ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
-    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(lane.name)",
-     "{\n      stage(lane.name)"),
-    ("stage-after-the-node", "      stage(lane.name) {\n        twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n",
-     "      twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n        stage(lane.name) {\n"),
+    ("no-catch", "    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {",
+     "    stage(lane.name) {\n      {"),
+    ("stage-after-the-node",
+     "    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
+     "        twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n",
+     "    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
+     "      twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n"
+     "        stage(lane.name) {\n"),
+    ("catch-before-the-lane-stage",
+     "  return {\n    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n        twoTries(name: lane.name",
+     "  return {\n    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(lane.name) {\n        twoTries(name: lane.name"),
     ("timeout-around-the-queue", "      twoTries(name: lane.name",
      "      timeout(time: lane.minutes, unit: 'MINUTES') {\n      twoTries(name: lane.name"),
     ("lane-cmd-without-id", "' -- ci/jenkins-tier.sh ' + lane.id", "' -- ci/jenkins-tier.sh lint'"),

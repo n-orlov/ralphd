@@ -133,9 +133,11 @@ build, every stage any scope can run, in a fixed order: every extended shard of 
 first, then Lint, the gate plan's shards, then the other lanes (Browser gate). A stage outside this build's
 scope is still declared and only echoes `skipped: not in this build's scope (<reason>)`, taking no node:
 the reason is `the full matrix is off` (an extended shard on a gate build), `ONLY_STAGES does not select
-it`, or `Prepare failed`. Each stage opens before it asks for a node (`stage` outside `twoTries`), so the
-stages are created in the map's order rather than in the order agents come free, and a retry on another
-agent runs inside the same stage. Jenkins' own "skipped" marking
+it`, or `Prepare failed`. `stage()` is the first step of every branch closure, run or skipped (before `catchError`, before
+`twoTries` asks for a node): parallel branches advance one CPS step at a time, so a branch with one step
+more before its `stage()` creates its stage later and the order moves between a full and a scoped build.
+The stages are therefore created in the map's order, never in the order agents come free, and a retry on
+another agent runs inside the same stage (the unit guard checks every branch maker's first step). Jenkins' own "skipped" marking
 (`Utils.markStageSkippedForConditional`) needs a script approval the controller does not carry, so a
 skipped stage shows green with that one line. Arm64 image and Risky paths are declarative `when` stages
 and show skipped the usual way. A Prepare that fails before it reads the plans (no checkout, no agent)
@@ -154,8 +156,8 @@ same node or workspace.
 
 **Shard stages** are generated from the plan, one per shard, never written by hand: the
 Jenkinsfile's `shardBranch` makes a closure for each line `ci/jenkins-plan.sh` printed.
-The three selections are `unit`, `component` and `e2e and gate`. The closure opens a stage named by the shard id (`unit-01`,
-`component-07`, `e2e-gate-01`) and, inside it, takes its own `node(<label>)` (through `twoTries`), so
+The three selections are `unit`, `component` and `e2e and gate`. The closure's first step opens a stage named by the shard id (`unit-01`,
+`component-07`, `e2e-gate-01`) and, inside it and its `catchError`, takes its own `node(<label>)` (through `twoTries`), so
 the stage order is the map's and a stage's duration includes its wait for a node. In that node it checks out the build's commit, hands the workspace back to the
 agent (`ci/jenkins-reap.sh`), cleans it (`git clean -ffdx`), and runs
 `ci/jenkins-lane.sh <id> 30 <image> <limits> -- ci/jenkins-tier.sh shard <id>`: a fresh clone

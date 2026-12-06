@@ -901,16 +901,17 @@ def stashLane(String id) {
 // its junit and its coverage file (named by the shard id) stashed in `finally`. twoTries
 // wraps the node block alone: any failure runs this shard once more on another node, and
 // the second try's stash and result are the ones the controller reads. Stages are
-// generated from the plan, never written by hand. The stage opens before twoTries asks for
-// a node: a parallel branch declares its stage when it starts, in the map's order, never when
-// an agent is free, so a stage view shows the same stages in the same order every build, and a
-// retry runs inside the same stage.
+// generated from the plan, never written by hand. stage() is the closure's first step, before
+// catchError and before twoTries asks for a node: parallel branches advance one CPS step at a time,
+// so every branch, run or skipped (skippedBranch), must reach stage() on the same step for the
+// stages to be created in the map's order, never in the order agents come free. A stage view then
+// shows the same stages in the same order every build, and a retry runs inside the same stage.
 def shardBranch(Map shard) {
   return {
-    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-      // One label per try: the node() it asks for and the event-wait scale of that class, so a
-      // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
-      stage(shard.id) {
+    stage(shard.id) {
+      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+        // One label per try: the node() it asks for and the event-wait scale of that class, so a
+        // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
         twoTries(name: shard.id, minutes: shardMinutes(shard),
                  label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->
             // Per-shard names, so another shard on this host never reaps this one's containers.
@@ -954,12 +955,12 @@ def shardBranch(Map shard) {
   }
 }
 
-// A fixed lane (lint, the browser lanes, the full matrix's e2e lane): the same shape, the stage
-// opened before twoTries, as a shard's.
+// A fixed lane (lint, the browser lanes, the full matrix's e2e lane): the same shape as a shard's,
+// stage() its first step.
 def laneBranch(Map lane) {
   return {
-    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-      stage(lane.name) {
+    stage(lane.name) {
+      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
         twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
@@ -1018,8 +1019,9 @@ def outOfScope(List names, boolean ext) {
   return ''
 }
 
-// A Gate stage this build does not run: declared all the same, so every build shows the same
-// stages in the same order, with a body that only says why it was skipped. (Utils.markStageSkippedForConditional
+// A Gate stage this build does not run: declared all the same, stage() its first step as in
+// shardBranch and laneBranch, so every build shows the same stages in the same order, with a body
+// that only says why it was skipped. (Utils.markStageSkippedForConditional
 // would draw it as skipped, but it is not on the sandbox's allow list.)
 def skippedBranch(String name, String why) {
   return {

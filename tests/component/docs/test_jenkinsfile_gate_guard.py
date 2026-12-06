@@ -655,11 +655,11 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
             # The stage opens before twoTries asks for a node, so parallel branches declare their stages
             # in the map's order (a stage view's), and a retry runs inside the same stage.
             stage = "stage(shard.id)" if name == "shardBranch" else "stage(lane.name)"
-            if call["before"].split() != ["return", "{", "catchError(buildResult:", "'FAILURE',",
-                                          "stageResult:", "'FAILURE')", "{", stage, "{"] \
+            if call["before"].split() != ["return", "{", stage, "{", "catchError(buildResult:", "'FAILURE',",
+                                          "stageResult:", "'FAILURE')", "{"] \
                     or set(call["after"].split()) - {"}"}:
-                problems.append(f"{name}: twoTries does not wrap the node block alone inside its stage, "
-                                "inside its catchError")
+                problems.append(f"{name}: twoTries does not wrap the node block alone inside its catchError, "
+                                "inside its stage (the branch's first step)")
         if name == "onImageAgent" and (call["before"].strip() or call["after"].strip()):
             problems.append("onImageAgent: twoTries does not wrap the node block alone")
     if "boundFirst: true" not in (_two_tries(_method(code, "prepareOtherWheelhouses")) or {}).get("args", ""):
@@ -1528,11 +1528,8 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("work-after-the-shard-node", "        }\n      }\n    }\n  }\n}\n\n// A fixed lane",
      "        }\n        sh 'true'\n      }\n    }\n  }\n}\n\n// A fixed lane"),
     ("shard-stage-inside-the-node",
-     "      stage(shard.id) {\n        twoTries(name: shard.id, minutes: shardMinutes(shard),\n"
-     "                 label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->\n",
-     "      twoTries(name: shard.id, minutes: shardMinutes(shard),\n"
-     "                 label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->\n"
-     "        stage(shard.id) {\n"),
+     "    stage(shard.id) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n",
+     "    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(shard.id) {\n"),
     ("shard-body-unbounded", "timeout(time: shardMinutes(shard), unit: 'MINUTES') {", "if (true) {"),
     ("image-step-not-retried",
      "twoTries(name: 'Prepare images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->",

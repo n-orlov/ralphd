@@ -1376,7 +1376,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +10 cases: Gate declares every stage in one fixed order, each opened before it asks for a node, a
     # failed Prepare declares them skipped, and one build per branch at a time (the Jenkinsfile guards)
     # -> fast 11729, smoke 9680.
-    "fast": {"tests": 11729, "modules": 636},
+    # +3 cases: stage() is every Gate branch closure's first step (a step before it moves the order)
+    # -> fast 11732.
+    "fast": {"tests": 11732, "modules": 636},
     "smoke": {"tests": 9680, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
@@ -1417,8 +1419,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The native-arch image split's unit guards (Prepare one node at a time, no push from ralphd/ci), measured -> 1653/83.
     # The notify check's workspace-removed-before-the-message arm, measured -> 1654/83.
     # The fixed stage set's unit guards (every stage declared, skipped stages take no node, Prepare's
-    # caught failure, disableConcurrentBuilds), measured -> 1663/83.
-    "unit": {"tests": 1663, "modules": 83},
+    # caught failure, disableConcurrentBuilds), measured -> 1663/83; stage() first in every Gate
+    # branch closure, measured -> 1666/83.
+    "unit": {"tests": 1666, "modules": 83},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
