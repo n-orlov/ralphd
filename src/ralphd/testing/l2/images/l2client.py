@@ -43,7 +43,9 @@ def wait_workers(n: int, timeout: float = 60.0) -> int:
                     print(json.dumps({**w, "controller_ok_s": round(first_ok, 3),
                                       "waited_s": round(time.monotonic() - t0, 3)}))
                     return 0
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError):
+                # A controller that is still starting answers with a transport error or with a
+                # body that is not JSON yet (ValueError): both mean "not up", never a failure.
                 pass
             time.sleep(0.1)
     print(json.dumps({"error": f"fewer than {n} workers online after {timeout}s"}))
