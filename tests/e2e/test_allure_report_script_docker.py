@@ -15,6 +15,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from tests.event_wait import scaled
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -43,7 +44,7 @@ def _fixture_results(root: Path) -> Path:
 def _run(args: list[str], env_extra: dict[str, str], timeout: int):
     env = {**os.environ, **env_extra}
     return subprocess.run([str(SCRIPT), *args], env=env, capture_output=True,
-                          text=True, timeout=timeout)
+                          text=True, timeout=scaled(timeout))
 
 
 @pytest.mark.docker

@@ -65,6 +65,7 @@ import time
 
 import pytest
 
+from tests.docker_run_report import assert_run_verified
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures are used by name)
     REAL_DOCKER,
     Ctl,
@@ -79,6 +80,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures are use
     work_root,
 )
 from tests.conftest import wait_hold_entered
+from tests.event_wait import scaled
 
 
 def _engine_creds(container: str) -> dict[str, list[int]]:
@@ -126,7 +128,7 @@ def _engine_creds(container: str) -> dict[str, list[int]]:
 
 def _container_log(container: str) -> str:
     res = subprocess.run([REAL_DOCKER, "logs", container],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stderr
     return res.stdout + res.stderr
 
@@ -145,8 +147,8 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
     # 1. the run survived every attempt and reached its normal verdict
     status = _wait_status(meta["apiUrl"], lambda s: s.get("state") in
                           ("succeeded", "failed", "aborted"))
-    assert status["state"] == "succeeded", status
-    assert status["verdict"] == "verified", status
+    assert_run_verified(status, ctl.registry / "runs" / run_id, container=container,
+                        docker=REAL_DOCKER)
     assert _container_running(container) is True
 
     rdir = ctl.registry / "runs" / run_id
@@ -200,7 +202,7 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
          "stat -c '%U %a' /var/lib/ralphd/record && "
          "stat -c '%U %a' /var/lib/ralphd/record/tasks.json && "
          "cat /var/lib/ralphd/record/tasks.json"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert protected_check.returncode == 0, (
         protected_check.stdout + protected_check.stderr)
     dir_line, file_line, doc_text = protected_check.stdout.split("\n", 2)
@@ -226,7 +228,7 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
     denied = subprocess.run(
         [REAL_DOCKER, "exec", "--user", "1000:1000", container, "sh", "-c",
          "echo '{\"tasks\": []}' > /var/lib/ralphd/record/tasks.json; echo RC=$?"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert denied.returncode == 0, denied.stderr  # docker exec itself worked
     assert "RC=0" not in denied.stdout, denied.stdout  # the shell write failed
     combined = denied.stdout + denied.stderr
@@ -247,7 +249,7 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
          "else:\n"
          "    print('REPLACED')\n",
          valid_substitute],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert replace_attempt.returncode == 0, replace_attempt.stderr
     assert "DENIED" in replace_attempt.stdout, (
         "a dropped agent child's os.replace() of a valid substituted "
@@ -264,13 +266,13 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
     recheck = subprocess.run(
         [REAL_DOCKER, "exec", container, "cat",
          "/var/lib/ralphd/record/tasks.json"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert recheck.returncode == 0, recheck.stdout + recheck.stderr
     assert json.loads(recheck.stdout) == tasks_doc
     view_write = subprocess.run(
         [REAL_DOCKER, "exec", "--user", "1000:1000", container, "sh", "-c",
          "echo '{\"tasks\": []}' > /run/ralphd/tasks.json; echo RC=$?"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert "RC=0" not in view_write.stdout, (
         "an in-place write to the run-root VIEW copy must still be refused "
         f"(root-owned 0644, task 105): {view_write.stdout}")
@@ -290,7 +292,7 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
          "else:\n"
          "    print('REPLACED')\n",
          valid_substitute],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert "REPLACED" in view_replace.stdout, (
         "replacing the VIEW copy's directory entry must still SUCCEED -- if "
         "it did not, this test would be claiming a protection the run dir's "
@@ -298,7 +300,7 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
     still_authoritative = subprocess.run(
         [REAL_DOCKER, "exec", container, "cat",
          "/var/lib/ralphd/record/tasks.json"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert json.loads(still_authoritative.stdout) == tasks_doc, (
         "substituting the view must not reach the authoritative record")
 
@@ -352,7 +354,7 @@ def test_the_engine_can_still_stop_its_own_iteration(ctl, work_root):
 
     res = ctl.run("interrupt", run_id)
     assert res.returncode == 0, res.stderr
-    deadline = time.time() + 60
+    deadline = time.time() + scaled(60)
     events = (ctl.registry / "runs" / run_id / "events.jsonl")
     while time.time() < deadline:
         text = events.read_text() if events.exists() else ""
@@ -377,7 +379,7 @@ def test_the_shipped_image_starts_as_root_and_the_iteration_does_not(ctl, test_i
     no way back to the engine's real uid."""
     res = subprocess.run([REAL_DOCKER, "image", "inspect", test_image,
                           "--format", "{{.Config.User}}"],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=scaled(30))
     assert res.returncode == 0, res.stderr
     # `container/Dockerfile` pins no USER at all; the test overlay on top of
     # it re-declares `USER root` for its COPY (and deliberately does not put

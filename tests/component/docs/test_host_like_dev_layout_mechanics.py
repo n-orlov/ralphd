@@ -540,10 +540,12 @@ def test_a_shape_valid_tier_pytest_rejects_is_pytests_own_usage_error(tmp_path):
     grammar, which lives in the interpreter being set up -- so an expression
     that is shaped like a marker expression but that pytest itself rejects
     reaches pytest and surfaces as pytest's own usage error (exit 4), with
-    the script's tier echo already printed."""
+    the script's tier echo already printed. pytest judges `-m` after
+    collecting, so the run collects one small module, not the whole suite
+    (whose collection alone can outlast the bound on a loaded CI agent)."""
     result, _ = _run_stubbed(
         tmp_path,
-        ["--collect-only", "-q"],
+        ["--collect-only", "-q", "tests/unit/test_artifact_kind.py"],
         extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "fast and"},
         real_pytest=True,
     )

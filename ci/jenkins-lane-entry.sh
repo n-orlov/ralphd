@@ -8,6 +8,10 @@
 set -euo pipefail
 
 uid=${CI_UID:?}; gid=${CI_GID:?}
+# The lane's bound starts here, when its container does (scripts/run_bounded.sh clamps every inner
+# bound to what is left of RALPHD_JOB_BOUND_MINUTES). Stamped inside the container so the agent
+# needs no `date +%s` of its own (docs/ci.md "The agent contract").
+export RALPHD_JOB_STARTED_AT="${RALPHD_JOB_STARTED_AT:-$(date +%s)}"
 getent group "$gid" >/dev/null || groupadd -o -g "$gid" ci
 if ! getent passwd "$uid" >/dev/null; then
   useradd -o -u "$uid" -g "$gid" -m -d /home/ci -s /bin/bash ci

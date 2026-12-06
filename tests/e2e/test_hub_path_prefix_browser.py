@@ -27,6 +27,7 @@ import pytest
 from tests.e2e.test_browser_hub import Pw  # noqa: E402  (its own pytestmark stays there)
 
 from tests.component.hub.test_cli_ui import UiServer, _write_dead_run  # noqa: E402
+from tests.event_wait import scaled
 
 MOUNT = "/ralph"
 
@@ -61,7 +62,7 @@ class _StripPrefixProxy:
                 req.add_header("X-Forwarded-Host", self.headers.get("Host", ""))
                 req.add_header("X-Forwarded-Proto", "https")
                 try:
-                    with urllib.request.urlopen(req, timeout=10) as resp:
+                    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
                         status, headers, body = (
                             resp.status, resp.headers, resp.read())
                 except urllib.error.HTTPError as e:
@@ -102,7 +103,7 @@ class _StripPrefixProxy:
 
     def get(self, path: str) -> tuple[int, str, bytes]:
         try:
-            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+            with urllib.request.urlopen(self.base + path, timeout=scaled(10)) as r:
                 return r.status, r.headers.get("Content-Type", ""), r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", ""), e.read()
@@ -138,7 +139,7 @@ def test_browser_renders_the_run_list_under_the_mount(proxied):
     pw = Pw(f"hub-prefix-{time.time_ns()}")
     try:
         pw.open(proxied.base + MOUNT + "/")
-        deadline = time.time() + 20
+        deadline = time.time() + scaled(20)
         rows = "0"
         while time.time() < deadline:
             rows = pw.eval_js("document.querySelectorAll('tbody tr').length")

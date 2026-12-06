@@ -27,6 +27,7 @@ from ralphd.engine.state import (
 )
 
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 
 def _bounded(coro, timeout: float = 30.0):
@@ -343,7 +344,7 @@ def test_a_reviewer_escalation_over_a_reopening_cure_carries_the_six_a7_items(
         link = ev2["hubLink"]
         assert link == f"http://127.0.0.1:{hub_port}/#/run/{sup2.cfg.run_id}"
         origin, _, _fragment = link.partition("#")
-        with urllib.request.urlopen(origin, timeout=5) as resp:
+        with urllib.request.urlopen(origin, timeout=scaled(5)) as resp:
             status_code = resp.status
             body = resp.read()
         print("HUB LINK RESOLVED", status_code, len(body))

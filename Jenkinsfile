@@ -8,12 +8,16 @@
 //                                        shard, whole modules, cut by a target duration
 //   Lint                                 ruff, the E9/F63/F7/F821 selection
 //   Browser gate                         pytest -m "e2e and browser and gate"
-// Every shard and lane is a stage with a bound of 30 minutes or less. A shard that
+// Every gate shard and lane is a stage with a bound of 30 minutes or less. A shard that
 // loses its agent runs once more (retry with the agent condition, around that one
-// node block); a test failure is never retried. Shards that need a docker host take
-// the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main)
-// adds E2E full (-m "e2e and not browser", the six install variants among it),
-// Browser full (-m browser) and the arm64 image. The last stage, Risky paths, reports whether
+// node block), and so does each of Prepare's node blocks; a test failure is never retried. Shards that need a docker host take
+// the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main) adds the
+// extended shards, the COMPLEMENT of the gate (the gate is a subset of full): every e2e and
+// browser node the gate does not run, as whole-module shards generated from
+// ci/extended-plan.json (ci/extended_plan.py) on node(EXTENDED_AGENT_LABEL), and the arm64 image
+// and worker. They all start together at the head of the one parallel map, so a cheap stage
+// fails within minutes and the slowest shard, not the sum of the stages, sets the wall time.
+// ONLY_STAGES runs chosen stages alone. The last stage, Risky paths, reports whether
 // the diff against main needs that matrix (ci/risky-paths). The controller (post { always })
 // unstashes every shard's results, merges the JUnit XML, combines the per-shard
 // coverage files and prints "N/M shards passed". Reports are Jenkins HTML reports on
@@ -32,53 +36,268 @@ import groovy.transform.Field
 @Field def shardResults = [:]
 // The stashes the controller unstashes: one per shard and lane.
 @Field def stashNames = []
+// What the full matrix's extended shards run, taken from ci/extended-plan.json in Prepare.
+@Field def extendedShards = []
 
 // Each gate shard stage's bound, in minutes.
 @Field def SHARD_MINUTES = 30
 
+// Prepare's bound, in minutes, on reaching one node of another stage label and preparing that
+// node's wheelhouse there. Past it Prepare fails, naming the label, instead of holding its own
+// node while it waits for a node that is never scheduled.
+@Field def OTHER_WHEELHOUSE_MINUTES = 30
+
 // The fixed gate lanes. `first` lanes queue before the shards. image: py (the pinned
 // python image), browser or docker-tier (the tags ci/jenkins-images.sh printed).
 @Field def GATE_LANES = [
-  [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false],
-  [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
+  [name: 'Lint', id: 'lint', minutes: 15, image: 'py', opts: '--cpus=4', first: true, l2: false, io: 'busy'],
+  [name: 'Browser gate', id: 'browser-gate', minutes: 30, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false, io: 'latency-sensitive'],
 ]
-// Added by the full matrix (EXTENDED, nightly).
-@Field def FULL_LANES = [
-  [name: 'E2E full', id: 'e2e-full', minutes: 120, image: 'docker-tier', opts: '--cpus=4 --memory=12g --pids-limit=4096 -v /var/run/docker.sock:/var/run/docker.sock', first: false, l2: true],
-  [name: 'Browser full', id: 'browser-full', minutes: 60, image: 'browser', opts: '--cpus=4 --memory=16g --pids-limit=4096 --shm-size=1g', first: false, l2: false],
-]
+// Docker Hub's anonymous pull limit is per source address, and a fleet of agents shares a few. Every
+// node of this build logs in to Docker Hub with the pull-only credential DOCKER_CREDENTIALS_ID names
+// (Jenkins-side, never in this repository), into a throwaway DOCKER_CONFIG beside the workspace: the
+// agent's own docker config is never touched, the file is readable by the lane uid (jenkins-images.sh
+// and jenkins-lane.sh mount it), and it is removed when the node's work ends. A missing credential or a
+// failed login is reported and the build goes on with anonymous pulls, as before. Empty parameter: off.
+def dockerAuthId() {
+  return (params.DOCKER_CREDENTIALS_ID ?: '').trim()
+}
 
-// What AGENT_LABEL means when it is empty: today's dedicated agent.
+def withDockerAuth(Closure body) {
+  def id = dockerAuthId()
+  if (!id) {
+    body()
+    return
+  }
+  def cfg = pwd(tmp: true) + '/docker-config'
+  def ok = false
+  try {
+    withEnv(['DOCKER_AUTH_CFG=' + cfg]) {
+      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'DOCKER_AUTH_USER', passwordVariable: 'DOCKER_AUTH_PASS')]) {
+        ok = sh(returnStatus: true, script: 'ci/jenkins-docker-login.sh') == 0
+      }
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err  // an abort or a timeout, not a missing credential
+    }
+    echo 'docker hub login unavailable (' + err + '): pulls on this node are anonymous'
+  }
+  if (!ok) {
+    echo 'docker hub login failed on ' + env.NODE_NAME + ': pulls on this node are anonymous'
+    body()
+    return
+  }
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg]) {
+      body()
+    }
+  } finally {
+    withEnv(['DOCKER_AUTH_CFG=' + cfg]) {
+      sh 'rm -rf "$DOCKER_AUTH_CFG" || true'
+    }
+  }
+}
+
+// node(), with Docker Hub login around the block (withDockerAuth).
+def authNode(String label, Closure body) {
+  node(label) {
+    withDockerAuth(body)
+  }
+}
+
+// What AGENT_LABEL means when neither it nor the site's RALPHD_CI_AGENT_LABEL is set: the dedicated agent.
+// The parameter itself defaults to empty, so the site's global applies.
 @Field def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'
 
-// Agent labels come from parameters, defaulting to the dedicated agent. Without site
-// configuration everything runs on that one agent.
+// Agent labels come from parameters, then the site's RALPHD_CI_* globals, defaulting to the
+// dedicated agent. Without site configuration everything runs on that one agent.
 def agentLabel() {
-  return (params.AGENT_LABEL ?: '').trim() ?: DEFAULT_AGENT_LABEL
+  return (params.AGENT_LABEL ?: env.RALPHD_CI_AGENT_LABEL ?: '').trim() ?: DEFAULT_AGENT_LABEL
 }
 
 def dockerAgentLabel() {
-  return (params.DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel()
+  return (params.DOCKER_AGENT_LABEL ?: env.RALPHD_CI_DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel()
 }
 
-// The label a plan shard's node() takes: the plan names the parameter.
+// Where the extended shards run: EXTENDED_AGENT_LABEL (a label or a label expression naming several
+// workers), else the docker agents. Never a literal here: the value is supplied at dispatch.
+def extendedLabel() {
+  return (params.EXTENDED_AGENT_LABEL ?: env.RALPHD_CI_EXTENDED_AGENT_LABEL ?: '').trim() ?: dockerAgentLabel()
+}
+
+// The architectures the extended label's agents span (EXTENDED_ARCHES, space or comma separated
+// agent labels such as `amd64 arm64`). A label naming agents of several architectures needs each
+// one's wheelhouse: Prepare visits `(<extended label>) && <arch>` for each. Empty: one architecture.
+def extendedArches() {
+  def v = (params.EXTENDED_ARCHES ?: env.RALPHD_CI_EXTENDED_ARCHES ?: '').trim()
+  return v ? v.split(/[\s,]+/).findAll { it } : []
+}
+
+// Extra workers the gate's unit and component shards and Lint may also run on (GATE_WORKER_LABEL, else the site's
+// RALPHD_CI_GATE_WORKER_LABEL): a label or expression, possibly of another architecture than AGENT_LABEL.
+// Empty: the gate runs on its own labels only. Prepare, the controller, the image node and the
+// extended shards placed on the gate's class never take it.
+def gateWorkerLabel() {
+  return (params.GATE_WORKER_LABEL ?: env.RALPHD_CI_GATE_WORKER_LABEL ?: '').trim()
+}
+
+// The architectures GATE_WORKER_LABEL spans when it names agents of several (GATE_WORKER_ARCHES, else the
+// site's RALPHD_CI_GATE_WORKER_ARCHES), as EXTENDED_ARCHES is for the extended label. Empty: one.
+def gateWorkerArches() {
+  def v = (params.GATE_WORKER_ARCHES ?: env.RALPHD_CI_GATE_WORKER_ARCHES ?: '').trim()
+  return v ? v.split(/[\s,]+/).findAll { it } : []
+}
+
+// A gate stage's label: its own label, or that or the gate workers when GATE_WORKER_LABEL is set. Only
+// the unit and component shards and Lint take it.
+def gateLabel(String own) {
+  def workers = gateWorkerLabel()
+  return workers ? '(' + own + ') || (' + workers + ')' : own
+}
+
+// ONLY_STAGES: the stage names a build is limited to, comma or space separated. Each names a shard
+// id, a selection (unit, component, e2e-gate, e2e-ext, browser-ext), a lane id (lint,
+// browser-gate), an arm64 stage id, or a group (gate, extended, arm64, risky). Empty: every stage
+// the build would run anyway.
+def onlyStages() {
+  return (params.ONLY_STAGES ?: '').split(/[\s,]+/).findAll { it }
+}
+
+// Whether a stage that answers to `names` (its id, its selection and its group) is selected.
+def stageSelected(List names) {
+  def only = onlyStages()
+  if (only.isEmpty()) {
+    return true
+  }
+  for (int i = 0; i < names.size(); i++) {
+    if (only.contains(names[i])) {
+      return true
+    }
+  }
+  return false
+}
+
+// A selection that names an extended shard or selection, the extended group, or an arm64 stage
+// turns the full matrix on for this build, as EXTENDED does.
+def selectionNamesFullMatrix() {
+  def only = onlyStages()
+  for (int i = 0; i < only.size(); i++) {
+    if (only[i] == 'extended' || only[i] == 'arm64' || only[i] ==~ /(e2e|browser)-ext(-\d+)?|arm64-.*/) {
+      return true
+    }
+  }
+  return false
+}
+
+// The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times this) for the agent class
+// a stage is about to run on. The class is the label the stage's node() takes on this try, and the
+// scale is a function of that label alone: DOCKER_AGENT_WAIT_SCALE (when set) for the DOCKER_AGENT_LABEL
+// class, else FALLBACK_AGENT_WAIT_SCALE (when set) for the FALLBACK_AGENT_LABEL class, else
+// AGENT_WAIT_SCALE. Parameters naming the same label are one class, read in that order. One value per
+// class, never a global; the default is 1, so a fast agent's bound is never above 60 s. A value that is
+// not a positive plain number is 1 (the helper reads it the same way).
+def waitScaleFor(String label) {
+  def raw = (params.AGENT_WAIT_SCALE ?: '').trim()
+  def docker = (params.DOCKER_AGENT_WAIT_SCALE ?: '').trim()
+  def fallback = (params.FALLBACK_AGENT_WAIT_SCALE ?: '').trim()
+  if (docker && label == dockerAgentLabel()) {
+    raw = docker
+  } else if (fallback && fallbackLabel() && label == fallbackLabel()) {
+    raw = fallback
+  }
+  return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : '1'
+}
+
+// The scale for the node a stage landed on: any shard or lane on a node GATE_WORKER_LABEL matches -- a gate
+// stage the workers took, or an extended one whose own label also spans those agents -- runs at the workers'
+// scale, GATE_WORKER_WAIT_SCALE (env RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale an extended shard's
+// class gets; the scale belongs to the agent, not to the stage that reached it. Every other stage keeps
+// waitScaleFor its label.
+def stageWaitScale(String label) {
+  def workers = gateWorkerLabel()
+  if (workers && onGateWorker()) {
+    def raw = (params.GATE_WORKER_WAIT_SCALE ?: env.RALPHD_CI_GATE_WORKER_WAIT_SCALE ?: '').trim()
+    return (raw ==~ /\d+(\.\d+)?/ && !(raw ==~ /0+(\.0+)?/)) ? raw : waitScaleFor(extendedLabel())
+  }
+  return waitScaleFor(label)
+}
+
+// The label a plan shard's node() takes: the plan names the parameter, and a gate shard that needs no
+// docker host of its own (unit, component) may also take the gate workers (gateLabel). A docker gate shard
+// keeps DOCKER_AGENT_LABEL: its L2 scenarios ran six times slower on an arm64 worker and timed out a route
+// (proof build 39). An extended shard whose plan placement is `gate` (a worker class, never a node) takes
+// the gate's own label of its kind, never the gate workers.
 def shardLabel(Map shard) {
-  return shard.docker ? dockerAgentLabel() : agentLabel()
+  if (shard.ext && shard.placement != 'gate') {
+    return extendedLabel()
+  }
+  def own = shard.docker ? dockerAgentLabel() : agentLabel()
+  return (shard.ext || shard.docker) ? own : gateLabel(own)
+}
+
+// What FALLBACK_AGENT_LABEL names, empty when it is not set: where a shard whose agent was lost
+// runs its one more try. Empty keeps the retry on the shard's own label.
+def fallbackLabel() {
+  return (params.FALLBACK_AGENT_LABEL ?: '').trim()
+}
+
+// The label the attempt-th try (1 is the first) of a shard's node block asks for. The first try is
+// always the shard's own label. A second try exists only after the agent was lost (the retry's
+// agent() condition), and asks for the fallback label when one is set, else the shard's own label again.
+def shardAttemptLabel(Map shard, int attempt) {
+  if (attempt > 1 && fallbackLabel()) {
+    return fallbackLabel()
+  }
+  return shardLabel(shard)
 }
 
 // The one label Prepare builds the images on: the docker agents, where the docker shards and the
-// l2 lanes run them.
+// l2 lanes run them. A site whose docker agents are not all able to build both architectures names the
+// ones that are in RALPHD_CI_IMAGE_AGENT_LABEL (Jenkins environment); a DOCKER_AGENT_LABEL parameter
+// given on purpose wins over it.
 def imageAgentLabel() {
+  def site = (env.RALPHD_CI_IMAGE_AGENT_LABEL ?: '').trim()
+  if (site && !(params.DOCKER_AGENT_LABEL ?: '').trim()) {
+    return site
+  }
   return dockerAgentLabel()
 }
 
+// The registry the images are pushed to. A parameter wins; else the site's RALPHD_CI_IMAGE_REGISTRY, set in
+// the Jenkins global environment, so a site with more than one docker daemon distributes by default.
 def imageRegistry() {
-  return (params.IMAGE_REGISTRY ?: '').trim()
+  return (params.IMAGE_REGISTRY ?: env.RALPHD_CI_IMAGE_REGISTRY ?: '').trim()
+}
+
+// Whether this build schedules a stage that runs on arm64 nodes: the arm64 stages' ARM64_AGENT_LABEL, or a
+// stage label that names arm64 (the full matrix's extended label, a shard label). Only then are the images
+// published for arm64 too, so the gate alone never pays for an arm64 build.
+def arm64Consumers() {
+  def labels = stageLabels()
+  for (int i = 0; i < labels.size(); i++) {
+    if (labels[i] ==~ /(?s).*\b(arm64|aarch64)\b.*/) {
+      return true
+    }
+  }
+  return false
+}
+
+// The Jenkins job that builds and publishes the heavy images (ci/images.Jenkinsfile): an absolute job path, a
+// site setting (RALPHD_CI_IMAGES_JOB) so a fork or another folder names its own; there is no default.
+def imagesJob() {
+  def job = (env.RALPHD_CI_IMAGES_JOB ?: '').trim()
+  if (!job) {
+    error('RALPHD_CI_IMAGES_JOB (the absolute path of the job that publishes the heavy images) is not set')
+  }
+  return job
 }
 
 // The label a fixed lane's node() takes. A lane that runs a Prepare-built image (browser,
 // docker-tier) queues on the image agents unless IMAGE_REGISTRY is set: without a registry the
-// images live only in the daemon Prepare built them in, and nothing builds them a second time.
+// images live only in the daemon Prepare built them in, and nothing builds them a second time. Only a py
+// lane (Lint) may also take the gate workers: Browser gate took 510 s on an arm64 worker against about
+// 70 s (proof build 38), so it keeps AGENT_LABEL.
 def laneLabel(Map lane) {
   if (lane.l2) {
     return dockerAgentLabel()
@@ -86,22 +305,21 @@ def laneLabel(Map lane) {
   if (lane.image != 'py' && !imageRegistry()) {
     return imageAgentLabel()
   }
-  return agentLabel()
+  return lane.image == 'py' ? gateLabel(agentLabel()) : agentLabel()
 }
 
-// Runs Prepare's image step exactly once per build, on one node: Prepare's own agent when the
-// image label is its label, else one node of the image label, checked out and cleaned first.
-// Never both.
+// One node of the image label, checked out and cleaned, for a part of Prepare's image step. Prepare calls
+// it outside any node of its own, so the build holds this one executor and no other while the body runs.
 def onImageAgent(Closure body) {
-  if (imageAgentLabel() == agentLabel()) {
-    body()
-    return
-  }
-  node(imageAgentLabel()) {
-    checkout scm
-    sh 'ci/jenkins-reap.sh'
-    sh 'git clean -ffdxq'
-    body()
+  // A lost agent runs the step once more on another node of the label, as a shard does; the body is
+  // idempotent (it asks the registry, pulls and tags again).
+  retry(count: 2, conditions: [agent(), nonresumable()]) {
+    authNode(imageAgentLabel()) {
+      checkout scm
+      sh 'ci/jenkins-reap.sh'
+      sh 'git clean -ffdxq'
+      body()
+    }
   }
 }
 
@@ -111,14 +329,25 @@ def imageExpr(String image) {
   return image == 'py' ? '"$PY_IMAGE"' : (image == 'browser' ? '"$BROWSER_IMAGE"' : '"$DOCKER_TIER_IMAGE"')
 }
 
-// Prepare's image step on the current node: every L2 role, install variant and lane image, once,
-// through ImageSet. Sets the lane image tags the stages read.
-def prepareImages() {
-  if (sh(returnStatus: true, script: 'ci/jenkins-wheelhouse.sh locate >/dev/null') != 0) {
-    unstash 'wheelhouse'
+// One run of ci/jenkins-images.sh on the current node (IMAGES_MODE, see the script). This pipeline never
+// pushes and never logs in to push: with a registry it only pulls (anonymously) what the images job
+// published and builds the thin tops locally; without one it builds everything in this node's daemon.
+// Returns what it printed.
+def runImages(Map o) {
+  wheelhousePath()
+  def out = ''
+  withEnv(['IMAGE_REGISTRY=' + imageRegistry(), 'IMAGE_PLATFORMS=' + (o.platforms ?: ''),
+           'IMAGES_MODE=' + (o.mode ?: ''), 'IMAGES_PLATFORM=' + (o.platform ?: ''),
+           'IMAGES_PINNED=' + (o.pinned ?: ''), 'IMAGES_HEAVY=' + (o.heavy ? '1' : '')]) {
+    out = sh(returnStdout: true, script: 'ci/jenkins-images.sh')
   }
+  return out
+}
+
+// Reads the `<role>=<ref>` lines the image step printed and sets the lane image tags the stages read.
+def setImageRefs(String out) {
   def refs = [:]
-  def lines = sh(returnStdout: true, script: 'ci/jenkins-images.sh').trim().split('\n')
+  def lines = out.trim().split('\n')
   for (int i = 0; i < lines.size(); i++) {
     def at = lines[i].indexOf('=')
     if (at > 0) {
@@ -127,26 +356,202 @@ def prepareImages() {
   }
   env.BROWSER_IMAGE = refs['lane-browser']
   env.DOCKER_TIER_IMAGE = refs['lane-docker-tier']
+  // the heavy head of the job image, which the docker tier's modules build only the thin tail on
+  // (tests/docker_image_share.py); jenkins-lane.sh hands it to the lane as RALPHD_TEST_JOB_BASE
+  env.RALPHD_TEST_JOB_BASE = refs['job-base'] ?: ''
   if (!env.BROWSER_IMAGE || !env.DOCKER_TIER_IMAGE) {
     error('ci/jenkins-images.sh printed no lane image tags: ' + refs)
   }
 }
 
+// Prepare's image step: what every L2 role, install variant and lane image needs, through ImageSet; sets
+// the lane image tags the stages read. Normal builds never build a heavy image (an OS, the dependencies, a
+// browser): on a node of the image label Prepare asks the registry which it lacks; when none is missing it
+// pulls the bases and builds each top (the wheel and a copy) there in seconds. When some are missing it
+// leaves that node, runs the images job (imagesJob, native on each architecture) and waits for it holding
+// no executor (the job needs nodes of the same labels), then takes a node again to pull. Without a
+// registry the one node builds everything.
+def prepareImages() {
+  if (!imageRegistry()) {
+    onImageAgent {
+      setImageRefs(runImages([platforms: '']))
+    }
+    return
+  }
+  def plats = arm64Consumers() ? 'linux/amd64,linux/arm64' : ''
+  def missing = []
+  onImageAgent {
+    missing = missingImages(plats)
+    if (!missing) {
+      pullImages(plats)
+    }
+  }
+  if (!missing) {
+    return
+  }
+  echo 'heavy images missing from the registry: ' + missing.join(' ') + '; running ' + imagesJob()
+  def both = arm64Consumers() ? 'linux/amd64,linux/arm64' : missingPlatform()
+  build job: imagesJob(), wait: true, propagate: true,
+        parameters: [string(name: 'REF', value: env.GIT_COMMIT ?: (env.BRANCH_NAME ?: 'main')),
+                     string(name: 'PLATFORMS', value: both),
+                     string(name: 'IMAGE_REGISTRY', value: imageRegistry())]
+  onImageAgent {
+    missing = missingImages(plats)
+    if (missing) {
+      error('the images job ran but the registry still lacks: ' + missing.join(' '))
+    }
+    pullImages(plats)
+  }
+}
+
+// Pulls the heavy images from the registry (never building one) and builds the tops on this node.
+def pullImages(String plats) {
+  withEnv(['RALPHD_L2_NO_BUILD=1']) {
+    setImageRefs(runImages([platforms: plats]))
+  }
+}
+
+// The heavy roles the registry does not serve yet (for this node's platform and `plats`); also
+// remembers this node's platform (missingPlatform).
+@Field def checkedPlatform = ''
+def missingImages(String plats) {
+  def out = runImages([mode: 'check', platforms: plats, heavy: true]).trim().split('\n')
+  def missing = []
+  for (int i = 0; i < out.size(); i++) {
+    if (out[i].startsWith('missing=')) {
+      missing << out[i].substring(8).trim()
+    } else if (out[i].startsWith('platform=')) {
+      checkedPlatform = out[i].substring(9).trim()
+    }
+  }
+  return missing
+}
+
+def missingPlatform() {
+  return checkedPlatform ?: 'linux/amd64'
+}
+
 // The wheelhouse a stage installs its venv from: the cached path when it is complete on this
-// node, else the stash Prepare made. Never built here.
+// node, else the stash Prepare made for this node's architecture (wheelhouse-<arch>). Never
+// built here: a node whose architecture Prepare did not build for fails with that said, it
+// never reaches an index.
 def wheelhousePath() {
   def locate = 'ci/jenkins-wheelhouse.sh locate'
   def path = sh(returnStdout: true, script: locate + ' || true').trim()
   if (!path) {
-    unstash 'wheelhouse'
+    def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+    try {
+      unstash sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim()
+    } catch (err) {
+      error('no ' + arch + ' wheelhouse was prepared for this node (' + env.NODE_NAME + '): every architecture a stage label spans needs a wheelhouse: a label naming agents of several lists them in EXTENDED_ARCHES or GATE_WORKER_ARCHES')
+    }
     path = sh(returnStdout: true, script: locate).trim()
   }
   return path
 }
 
+// Every distinct label a configured stage of this build runs on: the shards' two label
+// parameters, the fallback label when set, the image node, and the lanes' labels, plus the extended shards' label and
+// the arm64 stages' ARM64_AGENT_LABEL only when the full matrix runs.
+def stageLabels() {
+  def labels = [agentLabel(), dockerAgentLabel(), imageAgentLabel()]
+  if (fallbackLabel()) {
+    labels << fallbackLabel()
+  }
+  // The gate workers (and each architecture they span): with AGENT_LABEL's own architecture, Prepare's,
+  // that is every architecture a gate stage's label spans.
+  if (gateWorkerLabel()) {
+    labels << gateWorkerLabel()
+    def workerArches = gateWorkerArches()
+    for (int i = 0; i < workerArches.size(); i++) {
+      labels << '(' + gateWorkerLabel() + ') && ' + workerArches[i]
+    }
+  }
+  def lanes = GATE_LANES
+  for (int i = 0; i < lanes.size(); i++) {
+    labels << laneLabel(lanes[i])
+  }
+  if (env.CI_NIGHTLY == 'true' && extendedPlacementInUse()) {
+    labels << extendedLabel()
+    def arches = extendedArches()
+    for (int i = 0; i < arches.size(); i++) {
+      labels << '(' + extendedLabel() + ') && ' + arches[i]
+    }
+  }
+  if (env.CI_NIGHTLY == 'true' && params.ARM64_AGENT_LABEL?.trim()) {
+    labels << params.ARM64_AGENT_LABEL.trim()
+  }
+  def distinct = []
+  for (int i = 0; i < labels.size(); i++) {
+    if (!distinct.contains(labels[i])) {
+      distinct << labels[i]
+    }
+  }
+  return distinct
+}
+
+// Whether a selected extended shard asks for the `extended` placement class. When every selected one
+// is placed on the gate's labels, the extended label (and its EXTENDED_ARCHES) is not a stage label,
+// so the wheelhouses follow from the placement classes in use.
+def extendedPlacementInUse() {
+  for (int i = 0; i < extendedShards.size(); i++) {
+    def s = extendedShards[i]
+    if (s.placement != 'gate' && stageSelected([s.id, s.selection, 'extended'])) {
+      return true
+    }
+  }
+  return false
+}
+
+// The wheelhouse of each architecture the other stage labels run on, one node of each label
+// (Prepare's own node did its own). A wheelhouse is built where it runs, in a container of
+// PY_IMAGE for that architecture, so each architecture is prepared once, on a node of it, and
+// stashed under its own name: a cold agent of any prepared architecture unstashes its own.
+// A label spanning several architectures is visited once per EXTENDED_ARCHES entry as well.
+// Each visit is bounded (OTHER_WHEELHOUSE_MINUTES): a label whose node is never scheduled, or
+// whose wheelhouse does not arrive in time, fails Prepare with an error naming that label.
+def prepareOtherWheelhouses(Map prepared) {
+  def labels = stageLabels()
+  for (int i = 0; i < labels.size(); i++) {
+    if (labels[i] == agentLabel()) {
+      continue
+    }
+    def label = labels[i]
+    def placed = false
+    try {
+      timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {
+        // A lost agent visits another node of the label once more (as a shard retries), within the same bound.
+        retry(count: 2, conditions: [agent(), nonresumable()]) {
+          authNode(labels[i]) {
+            placed = true
+            checkout scm
+            def arch = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+            if (!prepared[arch]) {
+              sh 'ci/jenkins-reap.sh'
+              sh 'git clean -ffdxq'
+              sh 'ci/jenkins-wheelhouse.sh build'
+              sh 'ci/jenkins-wheelhouse.sh stage'
+              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+              prepared[arch] = true
+            }
+          }
+        }
+      }
+    } catch (err) {
+      error('Prepare could not prepare the wheelhouse of the stage label named ' + label + ' (bound ' +
+            OTHER_WHEELHOUSE_MINUTES + ' minutes): ' +
+            (placed ? 'its node failed or ran out of time' : 'no node of that label was scheduled') + ' (' + err + ')')
+    }
+  }
+}
+
 // What a shard stage runs: ci/jenkins-lane.sh around ci/jenkins-tier.sh shard <id>.
 def shardCommand(Map shard) {
-  def opts = '--cpus=4 --memory=12g --pids-limit=4096'
+  if (shard.ext) {
+    return extendedCommand(shard)
+  }
+  def opts = '--shard-sizing --pids-limit=4096'
   def image = imageExpr('py')
   if (shard.docker) {
     opts += ' -v /var/run/docker.sock:/var/run/docker.sock'
@@ -154,6 +559,133 @@ def shardCommand(Map shard) {
   }
   return 'ci/jenkins-lane.sh ' + shard.id + ' ' + SHARD_MINUTES + ' ' + image + ' ' + opts +
          ' -- ci/jenkins-tier.sh shard ' + shard.id
+}
+
+// What an extended shard stage runs: the same lane wrapper around ci/jenkins-tier.sh extended <id>,
+// sized by the plan's own resources (data, not the SHARD_* parameters of the gate's shards).
+def extendedCommand(Map shard) {
+  def opts = '--cpus=' + shard.cpus + ' --memory=' + shard.memory + ' --pids-limit=' + shard.pids
+  if (shard.shm) {
+    opts += ' --shm-size=' + shard.shm
+  }
+  if (shard.docker) {
+    opts += ' -v /var/run/docker.sock:/var/run/docker.sock'
+  }
+  return 'ci/jenkins-lane.sh ' + shard.id + ' ' + shard.minutes + ' ' + imageExpr(shard.image) + ' ' + opts +
+         ' -- ci/jenkins-tier.sh extended ' + shard.id
+}
+
+// A shard stage's bound, in minutes: the gate's SHARD_MINUTES, or an extended shard's own (the plan's
+// resources.minutes).
+def shardMinutes(Map shard) {
+  return shard.ext ? shard.minutes : SHARD_MINUTES
+}
+
+// Whether a shard's stage takes the per-host L2 lock: the gate's docker shards always, an extended
+// shard only when it builds an L2 stack (the plan's l2 flag) and EXTENDED_L2_LOCK is on.
+def needsL2Lock(Map shard) {
+  if (shard.ext) {
+    return shard.l2 && params.EXTENDED_L2_LOCK != false
+  }
+  return shard.docker
+}
+
+// The per-node IO exclusion of the stages that declare an IO class (the extended plan's io, a docker gate
+// shard's heavy-io, the Browser gate lane's latency-sensitive), wherever they land. A heavy-io shard (it drives a
+// docker host: sibling containers whose disk traffic no lane cgroup caps) holds one slot of its node,
+// the one its executor names, so heavy-io shards still share a node; a latency-sensitive shard (a
+// browser) holds every slot of its node at once, so it never runs beside a heavy-io shard there and
+// waits for the ones already running. Slots are ephemeral lockable resources, one set per node, never
+// build-wide: builds and jobs alike see them. A busy stage (a gate unit or component shard, Lint: CPU-heavy)
+// holds one slot like a heavy-io one, but only on a gate worker (onGateWorker), so a browser shard never
+// shares a worker with gate work (proof build 38) while the gate's own nodes keep Browser gate beside it.
+@Field def IO_SLOTS = 16
+
+def ioExclusion(Map shard, Closure body) {
+  def slot = 'ralphd-io-' + env.NODE_NAME + '-'
+  if (shard.io == 'heavy-io' || (shard.io == 'busy' && onGateWorker())) {
+    lock(resource: slot + (((env.EXECUTOR_NUMBER ?: '0') as int) % IO_SLOTS)) {
+      body()
+    }
+  } else if (shard.io == 'latency-sensitive') {
+    def rest = []
+    for (int i = 1; i < IO_SLOTS; i++) {
+      rest << [resource: slot + i]
+    }
+    lock(resource: slot + 0, extra: rest) {
+      body()
+    }
+  } else {
+    body()
+  }
+}
+
+// Whether this stage's node is one of the gate workers: GATE_WORKER_LABEL evaluated against the node's
+// labels (NODE_LABELS). A gate worker that is also one of the gate's own nodes counts as a worker.
+def onGateWorker() {
+  def workers = gateWorkerLabel()
+  return workers ? labelMatches(workers, (env.NODE_LABELS ?: '').trim().split(/\s+/) as List) : false
+}
+
+// A label expression's truth for a node carrying `have`: names, !, &&, || and parentheses. An expression
+// with anything else (->, <->, a quoted name) counts as a match, so the stage takes the slot.
+@NonCPS
+def labelMatches(String expr, List have) {
+  def s = ' ' + expr + ' '
+  for (op in ['(', ')', '&&', '||', '!']) {
+    s = s.replace(op, ' ' + op + ' ')
+  }
+  def toks = s.trim().split(/\s+/) as List
+  def pos = [0]
+  def v = labelOr(toks, pos, have)
+  return (v == null || pos[0] != toks.size()) ? true : v
+}
+
+@NonCPS
+def labelOr(List toks, List pos, List have) {
+  def v = labelAnd(toks, pos, have)
+  while (v != null && pos[0] < toks.size() && toks[pos[0]] == '||') {
+    pos[0] = pos[0] + 1
+    def w = labelAnd(toks, pos, have)
+    v = (w == null) ? null : (v || w)
+  }
+  return v
+}
+
+@NonCPS
+def labelAnd(List toks, List pos, List have) {
+  def v = labelNot(toks, pos, have)
+  while (v != null && pos[0] < toks.size() && toks[pos[0]] == '&&') {
+    pos[0] = pos[0] + 1
+    def w = labelNot(toks, pos, have)
+    v = (w == null) ? null : (v && w)
+  }
+  return v
+}
+
+@NonCPS
+def labelNot(List toks, List pos, List have) {
+  if (pos[0] >= toks.size()) {
+    return null
+  }
+  def t = toks[pos[0]]
+  pos[0] = pos[0] + 1
+  if (t == '!') {
+    def v = labelNot(toks, pos, have)
+    return v == null ? null : !v
+  }
+  if (t == '(') {
+    def v = labelOr(toks, pos, have)
+    if (v == null || pos[0] >= toks.size() || toks[pos[0]] != ')') {
+      return null
+    }
+    pos[0] = pos[0] + 1
+    return v
+  }
+  if (t in [')', '&&', '||'] || t.contains('->') || t.contains('"')) {
+    return null
+  }
+  return have.contains(t)
 }
 
 def laneCommand(Map lane) {
@@ -179,15 +711,25 @@ def stashLane(String id) {
 def shardBranch(Map shard) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+      def attempt = 0
       retry(count: 2, conditions: [agent(), nonresumable()]) {
-        node(shardLabel(shard)) {
+        // One label per try: the node() it asks for and the event-wait scale of that class, so a
+        // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
+        def nodeLabel = shardAttemptLabel(shard, ++attempt)
+        authNode(nodeLabel) {
           stage(shard.id) {
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
-                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id]) {
+                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id,
+                     'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel),
+                     'SHARD_CPUS=' + (params.SHARD_CPUS ?: ''),
+                     'SHARD_MEMORY=' + (params.SHARD_MEMORY ?: ''),
+                     'SHARD_WORKERS=' + (params.SHARD_WORKERS ?: '')]) {
+              // One line per try, so the scale a site or param sets is readable off the log.
+              echo "ralphd: wait scale ${env.RALPHD_TEST_WAIT_SCALE} on ${env.NODE_NAME} (label ${nodeLabel})"
               def run = {
                 try {
-                  timeout(time: SHARD_MINUTES, unit: 'MINUTES') {
+                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {
                     checkout scm
                     sh 'ci/jenkins-reap.sh'
                     sh 'git clean -ffdxq'
@@ -200,7 +742,10 @@ def shardBranch(Map shard) {
                   stashLane(shard.id)
                 }
               }
-              if (shard.docker) {
+              // Inside the L2 lock when there is one: the L2 lock first, then the IO slots, always.
+              def work = run
+              run = { ioExclusion(shard, work) }
+              if (needsL2Lock(shard)) {
                 lock(resource: 'ralphd-l2-' + env.NODE_NAME) {
                   run()
                 }
@@ -220,10 +765,13 @@ def laneBranch(Map lane) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
       retry(count: 2, conditions: [agent(), nonresumable()]) {
-        node(laneLabel(lane)) {
+        def nodeLabel = laneLabel(lane)
+        authNode(nodeLabel) {
           stage(lane.name) {
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
-                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id]) {
+                     'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
+                     'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)]) {
+              echo "ralphd: wait scale ${env.RALPHD_TEST_WAIT_SCALE} on ${env.NODE_NAME} (label ${nodeLabel})"
               def run = {
                 try {
                   timeout(time: lane.minutes, unit: 'MINUTES') {
@@ -244,6 +792,9 @@ def laneBranch(Map lane) {
                   stashLane(lane.id)
                 }
               }
+              // Inside the L2 lock when there is one: the L2 lock first, then the IO slots, always.
+              def work = run
+              run = { ioExclusion(lane, work) }
               if (lane.l2) {
                 lock(resource: 'ralphd-l2-' + env.NODE_NAME) {
                   run()
@@ -266,7 +817,6 @@ pipeline {
     ansiColor('xterm')
     timestamps()
     buildDiscarder(logRotator(numToKeepStr: '30'))
-    disableConcurrentBuilds()
     timeout(time: 420, unit: 'MINUTES')   // ceiling; shards and lanes carry their own
     // This job's next build of a branch reads allure-history/ (the pattern
     // matches the copier's absolute name).
@@ -275,17 +825,47 @@ pipeline {
 
   parameters {
     booleanParam(name: 'EXTENDED', defaultValue: false,
-                 description: 'Full matrix: also run E2E full and Browser full, and build the arm64 image when ARM64_AGENT_LABEL names an agent')
+                 description: 'Full matrix: also run the extended shards (every e2e and browser node the gate does not run, ci/extended-plan.json), and build the arm64 image and run an arm64 worker when ARM64_AGENT_LABEL names an agent')
+    string(name: 'ONLY_STAGES', defaultValue: '',
+           description: 'Run only these stages (Prepare always runs): comma or space separated shard ids (e2e-ext-03, unit-02), selections (unit, component, e2e-gate, e2e-ext, browser-ext), lane ids (lint, browser-gate), arm64-image, arm64-worker, or the groups gate, extended, arm64, risky. Naming an extended or arm64 stage turns the full matrix on. Empty: every stage the build runs anyway')
+    string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
+    string(name: 'GATE_WORKER_LABEL', defaultValue: '',
+           description: 'Extra workers the gate unit and component shards and lint may also run on, a label or expression of any architecture; each asks for (its own label) || (this). The e2e-gate shards and Browser gate keep their own labels. Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
+    string(name: 'GATE_WORKER_ARCHES', defaultValue: '',
+           description: 'The architecture agent labels GATE_WORKER_LABEL spans when it names agents of several: Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_GATE_WORKER_ARCHES), else one architecture')
+    string(name: 'GATE_WORKER_WAIT_SCALE', defaultValue: '',
+           description: 'The event-wait scale (AGENT_WAIT_SCALE) of any shard or lane on a node GATE_WORKER_LABEL matches, gate or extended. Empty: the site default (RALPHD_CI_GATE_WORKER_WAIT_SCALE), else the scale of the extended agents class')
+    string(name: 'EXTENDED_ARCHES', defaultValue: '',
+           description: 'The architecture agent labels EXTENDED_AGENT_LABEL spans when it names agents of several (for example amd64 arm64): Prepare prepares a wheelhouse on a node of each. Empty: the site default (RALPHD_CI_EXTENDED_ARCHES), else one architecture')
+    booleanParam(name: 'EXTENDED_L2_LOCK', defaultValue: true,
+                 description: 'Serialise the extended shards that build an L2 stack (about 8 GB of sibling containers each) per node, with the gate e2e shards, on the ralphd-l2-<node> lock. Off: they run as many at a time as the node has executors, so size the workers to hold that')
     string(name: 'ARM64_AGENT_LABEL', defaultValue: '',
-           description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there. Empty: no arm64 build')
-    string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated',
-           description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the default dedicated label')
+           description: 'Agent label of an arm64 agent: the full matrix also builds container/Dockerfile there and runs a worker through registration and a stub job. Empty: no arm64 checks')
+    string(name: 'AGENT_LABEL', defaultValue: '',
+           description: 'Agent label of the stages that need no docker host of their own: the unit and component shards, lint, the controller. Empty: the site default (RALPHD_CI_AGENT_LABEL), else the dedicated label')
     string(name: 'DOCKER_AGENT_LABEL', defaultValue: '',
            description: 'Agent label of the stages that drive a docker host: the e2e-gate shards, E2E full, and of the one node Prepare builds the images on (the browser lanes queue there too while IMAGE_REGISTRY is empty). Empty: the same as AGENT_LABEL')
+    string(name: 'FALLBACK_AGENT_LABEL', defaultValue: '',
+           description: 'Agent label a shard asks for on its one more try after its agent was lost (the first try is always its own label). Empty: the retry asks for the shard own label again. A test failure is never retried. Name agents that carry what the shard needs (a docker host for the e2e-gate shards)')
+    string(name: 'AGENT_WAIT_SCALE', defaultValue: '1',
+           description: 'Scale of the tests event-wait bound (60 s times this) on the agents AGENT_LABEL selects. 1 is a fast agent; a slower class sets a larger value. Not a positive number: 1')
+    string(name: 'DOCKER_AGENT_WAIT_SCALE', defaultValue: '',
+           description: 'The same scale for the agents DOCKER_AGENT_LABEL selects. Empty: AGENT_WAIT_SCALE')
+    string(name: 'FALLBACK_AGENT_WAIT_SCALE', defaultValue: '',
+           description: 'The same scale for the agents FALLBACK_AGENT_LABEL selects (a shard retried there takes it). A label that DOCKER_AGENT_LABEL also names keeps DOCKER_AGENT_WAIT_SCALE. Empty: AGENT_WAIT_SCALE')
     string(name: 'SHARD_TARGET_SECONDS', defaultValue: '',
            description: 'Recorded test seconds per shard (the plan script derives the shard count from it). Empty: the plan default of about four minutes')
     string(name: 'SHARD_COUNT', defaultValue: '',
            description: 'An explicit shard count per selection; beats SHARD_TARGET_SECONDS. Empty: derived from the target')
+    string(name: 'SHARD_CPUS', defaultValue: '',
+           description: 'CPUs (docker --cpus) of a shard container, a positive integer. Empty: 4, the dedicated agent size. A small node sets fewer')
+    string(name: 'SHARD_MEMORY', defaultValue: '',
+           description: 'Memory (docker --memory, such as 12g or 2800m) of a shard container. Empty: 12g. Leave about 1.4 GB per xdist worker on a small node')
+    string(name: 'SHARD_WORKERS', defaultValue: '',
+           description: 'pytest-xdist workers (-n) of a unit or component shard. Empty: 4. Keep it at or below SHARD_CPUS')
+    string(name: 'DOCKER_CREDENTIALS_ID', defaultValue: 'dockerhub-pull',
+           description: 'Jenkins username/password credential (a pull-only Docker Hub token) every node logs in with so shared-address agents avoid the anonymous pull limit. Empty: anonymous pulls. A credential this Jenkins lacks is reported and the build goes on anonymously')
     string(name: 'IMAGE_REGISTRY', defaultValue: '',
            description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
@@ -299,98 +879,181 @@ pipeline {
   environment {
     // The unit and component shards' and the lint lane's image, and the root helper ci/jenkins-reap.sh runs.
     PY_IMAGE = 'python:3.12.3@sha256:3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6'
-    // The scale of the tests' event-wait bound (tests/event_wait.py: 60 s times
-    // this). One value per agent class; ralphd-dedicated is the fast class.
-    RALPHD_TEST_WAIT_SCALE = '1'
   }
 
   stages {
     stage('Prepare') {
-      agent { label agentLabel() }
+      // No stage agent: Prepare takes a node for each step and gives it back before the next, so the
+      // images job it may wait on (prepareImages) never waits for an executor this build is holding.
+      agent none
       steps {
         script {
-          def nightly = params.EXTENDED || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
-          env.CI_NIGHTLY = nightly ? 'true' : 'false'
-          // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
-          env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
-          if (nightly) {
-            currentBuild.description = 'nightly'
-          }
-        }
-        // The workspace persists between builds: hand back what the last
-        // one's containers wrote, then start from the checkout alone.
-        sh 'ci/jenkins-reap.sh'
-        sh 'git clean -ffdxq'
-        script {
-          // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
-          // at WHEELHOUSE_DIR and stashed for stages on agents without that path.
-          env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
-          sh 'ci/jenkins-wheelhouse.sh build'
-          sh 'ci/jenkins-wheelhouse.sh stage'
-          stash name: 'wheelhouse', includes: '.wheelhouse-stash/**'
-          // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on one node of the
-          // image label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
-          onImageAgent {
-            prepareImages()
-          }
-          // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
-          def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
-          for (int i = 0; i < lines.size(); i++) {
-            def f = lines[i].trim().split('\t')
-            if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-              error('the shard plan printed a line that is not a shard: ' + lines[i])
+          // A lost agent runs this step once more on another node of the label, as a shard does; it starts
+          // from the plans' empty lists, so the retry never doubles a shard.
+          retry(count: 2, conditions: [agent(), nonresumable()]) {
+            authNode(agentLabel()) {
+              planShards = []
+              extendedShards = []
+              env.GIT_COMMIT = checkout(scm).GIT_COMMIT
+              def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+              env.CI_NIGHTLY = nightly ? 'true' : 'false'
+              // The scripts read the registry from the environment: the site default reaches them as the parameter does.
+              env.IMAGE_REGISTRY = imageRegistry()
+              // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
+              env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
+              if (nightly) {
+                currentBuild.description = 'nightly'
+              }
+              // The workspace persists between builds: hand back what the last
+              // one's containers wrote, then start from the checkout alone.
+              sh 'ci/jenkins-reap.sh'
+              sh 'git clean -ffdxq'
+              // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
+              // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
+              env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+              sh 'ci/jenkins-wheelhouse.sh build'
+              sh 'ci/jenkins-wheelhouse.sh stage'
+              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+              env.PREPARE_ARCH = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
+              // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
+              def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
+              for (int i = 0; i < lines.size(); i++) {
+                def f = lines[i].trim().split('\t')
+                if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  error('the shard plan printed a line that is not a shard: ' + lines[i])
+                }
+                // a docker gate shard drives a docker host: heavy-io; a unit or component shard is CPU-heavy:
+                // busy, a slot only on a gate worker (ioExclusion)
+                planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                               io: f[3] == 'true' ? 'heavy-io' : 'busy']
+              }
+              echo planShards.size() + ' shards in the plan'
+              // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
+              if (env.CI_NIGHTLY == 'true') {
+                def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
+                for (int i = 0; i < ext.size(); i++) {
+                  def f = ext[i].trim().split('\t')
+                  if (f.size() < 14 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                    error('the extended plan printed a line that is not a shard: ' + ext[i])
+                  }
+                  extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                                     l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
+                                     pids: f[10], minutes: f[11] as int, placement: f[12], io: f[13], ext: true]
+                }
+                echo extendedShards.size() + ' extended shards in the plan'
+              }
+              // A selection naming nothing this build knows is a typing mistake, never a green empty build.
+              def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
+              for (int i = 0; i < GATE_LANES.size(); i++) {
+                known << GATE_LANES[i].id
+              }
+              def planned = planShards + extendedShards
+              for (int i = 0; i < planned.size(); i++) {
+                known << planned[i].id
+                known << planned[i].selection
+              }
+              def unknown = onlyStages().findAll { !known.contains(it) }
+              if (unknown) {
+                error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+              }
             }
-            planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4]]
           }
-          echo planShards.size() + ' shards in the plan'
+          // Outside any node from here: each step takes a node of its own label and releases it.
+          // The same wheelhouse, on one node of each other stage label, so an agent of another
+          // architecture has a wheelhouse built for it.
+          def prepared = [:]
+          prepared[env.PREPARE_ARCH] = true
+          prepareOtherWheelhouses(prepared)
+          // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on nodes of the image
+          // label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
+          prepareImages()
         }
       }
     }
 
-    stage('Gate') {
-      steps {
-        script {
-          def branches = [:]
-          for (int i = 0; i < GATE_LANES.size(); i++) {
-            if (GATE_LANES[i].first) {
-              branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+    // The gate, its extended shards and the arm64 stages run side by side: the arm64 image build is
+    // the cheapest check in the matrix and fails within minutes instead of after the e2e and browser
+    // lanes. (The stage names inside are what a stage view shows.)
+    stage('Checks') {
+      parallel {
+        stage('Gate') {
+          steps {
+            script {
+              def branches = [:]
+              // The head of the map: the extended shards (the plan lists the longest first), then the
+              // gate's lanes and shards. All start together, beside the Arm64 stage.
+              for (int i = 0; i < extendedShards.size(); i++) {
+                if (stageSelected([extendedShards[i].id, extendedShards[i].selection, 'extended'])) {
+                  branches[extendedShards[i].id] = shardBranch(extendedShards[i])
+                }
+              }
+              for (int i = 0; i < GATE_LANES.size(); i++) {
+                if (GATE_LANES[i].first && stageSelected([GATE_LANES[i].id, 'gate'])) {
+                  branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+                }
+              }
+              for (int i = 0; i < planShards.size(); i++) {
+                if (stageSelected([planShards[i].id, planShards[i].selection, 'gate'])) {
+                  branches[planShards[i].id] = shardBranch(planShards[i])
+                }
+              }
+              for (int i = 0; i < GATE_LANES.size(); i++) {
+                if (!GATE_LANES[i].first && stageSelected([GATE_LANES[i].id, 'gate'])) {
+                  branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+                }
+              }
+              if (branches.isEmpty()) {
+                // ONLY_STAGES named only other stages (the arm64 ones, Risky paths); Prepare has
+                // already refused a name that matches nothing at all.
+                echo 'ONLY_STAGES selects no Gate stage'
+                return
+              }
+              parallel branches
             }
           }
-          for (int i = 0; i < planShards.size(); i++) {
-            branches[planShards[i].id] = shardBranch(planShards[i])
-          }
-          for (int i = 0; i < GATE_LANES.size(); i++) {
-            if (!GATE_LANES[i].first) {
-              branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
-            }
-          }
-          if (env.CI_NIGHTLY == 'true') {
-            for (int i = 0; i < FULL_LANES.size(); i++) {
-              branches[FULL_LANES[i].name] = laneBranch(FULL_LANES[i])
-            }
-          }
-          parallel branches
         }
-      }
-    }
 
-    // The full matrix's arm64 build of container/Dockerfile: only when a
-    // parameter names an arm64 agent (ci/jenkins-arm64-image.sh).
-    stage('Arm64 image') {
-      when {
-        beforeAgent true
-        allOf {
-          environment name: 'CI_NIGHTLY', value: 'true'
-          expression { params.ARM64_AGENT_LABEL?.trim() }
-        }
-      }
-      agent { label "${params.ARM64_AGENT_LABEL}" }
-      steps {
-        timeout(time: 30, unit: 'MINUTES') {
-          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-            sh 'ci/jenkins-arm64-image.sh'
+        // The full matrix's arm64 build of container/Dockerfile and arm64 worker (a worker that
+        // registers and finishes a stub job), ci/jenkins-arm64-image.sh and ci/jenkins-arm64-worker.sh:
+        // only when a parameter names an arm64 agent. With it empty the stage does not run. The worker
+        // takes the arm64 wheelhouse Prepare made for that label (wheelhousePath()), never builds one.
+        // Each step's bound sits inside its own catchError: an image build that fails or runs out of
+        // time fails the stage and the build, and the worker still runs and is reported.
+        stage('Arm64 image') {
+          when {
+            beforeAgent true
+            allOf {
+              environment name: 'CI_NIGHTLY', value: 'true'
+              expression { params.ARM64_AGENT_LABEL?.trim() }
+              expression { stageSelected(['arm64-image', 'arm64-worker', 'arm64']) }
+            }
+          }
+          agent { label "${params.ARM64_AGENT_LABEL}" }
+          steps {
+            script {
+              withDockerAuth {
+                sh 'ci/jenkins-reap.sh'
+                sh 'git clean -ffdxq'
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                  timeout(time: 30, unit: 'MINUTES') {
+                    sh 'ci/jenkins-arm64-image.sh'
+                  }
+                }
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                  timeout(time: 60, unit: 'MINUTES') {
+                    script {
+                      withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                        sh 'ci/jenkins-arm64-worker.sh'
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
+
       }
     }
 
@@ -398,11 +1061,19 @@ pipeline {
     // It reports `full matrix required` or `full matrix not required` (ci/risky_paths.py) and never
     // fails the build for the answer; a stage that cannot compute it makes the build unstable.
     stage('Risky paths') {
+      when {
+        beforeAgent true
+        expression { stageSelected(['risky']) || onlyStages().isEmpty() }
+      }
       agent { label agentLabel() }
       steps {
-        timeout(time: 10, unit: 'MINUTES') {
-          catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
-            sh 'ci/jenkins-risky.sh "$PY_IMAGE"'
+        script {
+          withDockerAuth {
+            timeout(time: 10, unit: 'MINUTES') {
+              catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+                sh 'ci/jenkins-risky.sh "$PY_IMAGE"'
+              }
+            }
           }
         }
       }
@@ -414,7 +1085,7 @@ pipeline {
       // The controller: a node of its own (no stage relies on another's workspace). It checks
       // out, unstashes every shard's and lane's results, and builds the reports from them.
       script {
-        node(agentLabel()) {
+        authNode(agentLabel()) {
           checkout scm
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
             sh 'ci/jenkins-reap.sh'
@@ -427,13 +1098,21 @@ pipeline {
               echo 'no results to unstash from ' + stashNames[i]
             }
           }
+          // Gate shards plus extended shards: full proof is both, each counted once. A shard a
+          // selection left out never ran and is not counted.
           def passed = 0
-          for (int i = 0; i < planShards.size(); i++) {
-            if (shardResults[planShards[i].id] == 'passed') {
+          def total = 0
+          def every = planShards + extendedShards
+          for (int i = 0; i < every.size(); i++) {
+            if (!stageSelected([every[i].id, every[i].selection, every[i].ext ? 'extended' : 'gate'])) {
+              continue
+            }
+            total++
+            if (shardResults[every[i].id] == 'passed') {
               passed++
             }
           }
-          echo passed + '/' + planShards.size() + ' shards passed'
+          echo passed + '/' + total + ' shards passed'
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
             withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
               sh 'ci/jenkins-coverage.sh "$PY_IMAGE"'
@@ -491,7 +1170,7 @@ pipeline {
     // makes a sound; everything else arrives silently. It needs a node (curl).
     cleanup {
       script {
-        node(agentLabel()) {
+        authNode(agentLabel()) {
           def watched = env.BRANCH_NAME == 'main' || env.CI_NIGHTLY == 'true'
           notifyTelegram(notifyOn: 'ALL', silent: watched ? null : true,
                          extra: env.CI_NIGHTLY == 'true' ? 'nightly' : null)

@@ -2,7 +2,9 @@
 `-m browser` select after the move the same node set they selected before it.
 
 The reference is four checked-in node-id lists, generated before any module
-moved (tests/data/layers/reference-<marker>.txt). A moved module's ids are
+moved (tests/data/layers/reference-<marker>.txt), and a fifth, the pre-move nodes
+in none of the four (tests/data/layers/reference-nightly.txt, the nodes only the
+nightly lane ran), which keep their non-membership in all four selections. A moved module's ids are
 mapped through the checked-in rename map (tests/data/layers/rename-map.json),
 keyed by node-id prefix, so a module split across layers maps too. The shim in
 tests/conftest.py reads `smoke`/`fast` membership from the same lists and map.
@@ -23,6 +25,10 @@ import pytest
 from tests import tier_layers
 from tests.tier_layers import map_id, reference_ids
 
+# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
+# tests carry that session's own bound, not the global 120 s per-test timeout.
+pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
+
 pytest_plugins = ["pytester"]
 
 REPO = Path(__file__).resolve().parents[3]
@@ -38,6 +44,10 @@ REFERENCE_DIGESTS = {
     "docker": "e66c72d78a30f415e51b6483cc81f3fd6d3762c6a6512308e5c9f414e052ab14",
     "browser": "436e9360d3f0dee9085c33061220be1f65971dfd0d7d278a8818f5aa779b3e43",
 }
+# The nightly-only list: the 31 launch nodes in none of the four lists, less the 4 dev-layout nodes
+# the move retired (their checks are L2 install-variant nodes now).
+NIGHTLY_ONLY_SIZE = 27
+NIGHTLY_ONLY_DIGEST = "e75bddd8c340623a8e6d52e02bfc3692cc4517a88fb617a4331c044d23dfb64a"
 
 
 # --- the real tree ---------------------------------------------------------
@@ -61,6 +71,33 @@ def test_the_reference_lists_are_the_frozen_launch_lists():
     assert not set(lists["docker"]) & set(lists["fast"])
     assert not set(lists["browser"]) & set(lists["fast"])
     assert not set(lists["browser"]) & set(lists["docker"])
+
+
+def test_the_nightly_only_list_is_the_frozen_launch_list():
+    ids = tier_layers.nightly_only_ids(REPO)
+    assert len(ids) == NIGHTLY_ONLY_SIZE
+    path = REPO / tier_layers.DATA_DIR / tier_layers.NIGHTLY_ONLY_FILE
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == NIGHTLY_ONLY_DIGEST
+    assert ids == sorted(set(ids))
+    assert all(i.startswith("tests/") and "::" in i for i in ids)
+    listed = {i for marked in reference_ids(REPO).values() for i in marked}
+    assert not set(ids) & listed
+
+
+def test_the_nightly_only_nodes_stay_out_of_every_legacy_selection():
+    """The dev-layout mechanics nodes were nightly-only before the move (the lane that ran them,
+    not a marker, kept them out of `fast`), and three `nightly`-marked nodes of other modules
+    were too. None of the 27 is in `smoke`, `fast`, `docker` or `browser` now, whatever its
+    module is called and whatever its source carries."""
+    rename_map = tier_layers.load_rename_map(REPO)
+    observed = tier_layers.collect_membership(REPO)
+    mapped = [map_id(i, rename_map) for i in tier_layers.nightly_only_ids(REPO)]
+    mechanics = "tests/component/docs/test_host_like_dev_layout_mechanics.py::"
+    assert sum(i.startswith(mechanics) for i in mapped) == 23
+    for node in mapped:
+        assert node in observed, node
+        assert not set(observed[node]) & set(tier_layers.REFERENCE_MARKERS), (node, observed[node])
+        assert "component" in observed[node], node
 
 
 def test_the_rename_map_targets_the_layer_directories_only():
@@ -135,6 +172,8 @@ def _planted_tree(pytester, *, modules: dict[str, str], rename_map: dict[str, st
     for marker in tier_layers.REFERENCE_MARKERS:
         (data / f"reference-{marker}.txt").write_text(
             "".join(f"{i}\n" for i in reference.get(marker, [])))
+    (data / tier_layers.NIGHTLY_ONLY_FILE).write_text(
+        "".join(f"{i}\n" for i in reference.get("nightly", [])))
     for rel, source in modules.items():
         path = pytester.path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -316,3 +355,243 @@ def test_a_node_reclassified_into_smoke_after_the_shim_is_named(pytester):
     result = _run_guard(pytester)
     result.assert_outcomes(failed=1)
     assert "carries smoke but the reference does not put it there" in result.stdout.str()
+
+
+# --- the nightly-only reference: pre-move nodes in none of the four lists ---
+
+# `tests/test_old_nightly.py` was nightly-only before the move (a lane ran it, no marker said so)
+# and now sits below e2e with no marker at all, the way the dev-layout mechanics module does.
+_NIGHTLY_MODULES_PLANTED = dict(_MODULES, **{
+    "tests/component/engine/test_old_nightly.py": "def test_one():\n    pass\n\ndef test_two():\n    pass\n",
+})
+_NIGHTLY_RENAMES = dict(_RENAMES, **{
+    "tests/test_old_nightly.py": "tests/component/engine/test_old_nightly.py"})
+_NIGHTLY_REFERENCE = dict(_REFERENCE, nightly=[
+    "tests/test_old_nightly.py::test_one", "tests/test_old_nightly.py::test_two"])
+_OLD = "tests/component/engine/test_old_nightly.py::"
+
+
+def _nightly_tree(pytester, **overrides) -> None:
+    _planted_tree(pytester, modules=overrides.get("modules", _NIGHTLY_MODULES_PLANTED),
+                  rename_map=_NIGHTLY_RENAMES, reference=overrides.get("reference", _NIGHTLY_REFERENCE))
+
+
+def test_a_nightly_only_reference_node_without_a_marker_stays_out_of_fast_and_smoke(pytester):
+    """The control, and the cure: a module that moved without any marker would derive `fast`,
+    and the list keeps its two nodes out of both tiers while a new node beside it is `fast`."""
+    modules = dict(_NIGHTLY_MODULES_PLANTED, **{
+        "tests/component/engine/test_brand_new.py": "def test_fresh():\n    pass\n"})
+    _nightly_tree(pytester, modules=modules)
+    fast = _selected(pytester, "fast")
+    assert _OLD + "test_one" not in fast and _OLD + "test_two" not in fast
+    assert not {n for n in _selected(pytester, "smoke") if n.startswith(_OLD)}
+    assert "tests/component/engine/test_brand_new.py::test_fresh" in fast
+    assert not {n for n in _selected(pytester, "docker or browser") if n.startswith(_OLD)}
+    _run_guard(pytester).assert_outcomes(passed=1)
+
+
+def test_a_source_fast_marker_does_not_pull_a_nightly_only_node_into_the_tiers(pytester):
+    """Decorator, module `pytestmark` and parametrize `marks=` are dropped for a nightly-only node."""
+    modules = dict(_NIGHTLY_MODULES_PLANTED, **{
+        "tests/component/engine/test_old_nightly.py": (
+            "import pytest\n\npytestmark = pytest.mark.fast\n\n"
+            "@pytest.mark.smoke\ndef test_one():\n    pass\n\n"
+            "def test_two():\n    pass\n")})
+    _nightly_tree(pytester, modules=modules)
+    assert not {n for n in _selected(pytester, "fast or smoke") if n.startswith(_OLD)}
+    _run_guard(pytester).assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("marker", ["docker", "browser"])
+def test_a_nightly_only_node_that_gains_a_lane_marker_is_named(pytester, marker):
+    modules = dict(_NIGHTLY_MODULES_PLANTED, **{
+        "tests/component/engine/test_old_nightly.py": (
+            f"import pytest\n\n@pytest.mark.{marker}\ndef test_one():\n    pass\n\n"
+            "def test_two():\n    pass\n")})
+    _nightly_tree(pytester, modules=modules)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    text = result.stdout.str()
+    assert f"node {_OLD}test_one carries {marker} but the reference puts it in none of the" in text
+    assert "test_two carries" not in text
+
+
+@pytest.mark.parametrize("marker", ["fast", "smoke"])
+def test_a_nightly_only_node_that_gains_a_tier_marker_after_the_shim_is_named(pytester, marker):
+    """A later hook (a plugin, a conftest) stamps the tier on a nightly-only node: the guard names it."""
+    hook = _ADD_HOOK.replace("tests/e2e/test_split_proc.py::test_proc", _OLD + "test_two") \
+                    .replace("pytest.mark.smoke", f"pytest.mark.{marker}")
+    _nightly_tree(pytester)
+    (pytester.path / "conftest.py").write_text(_CONFTEST + "import pytest\n\n" + hook)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    text = result.stdout.str()
+    assert f"node {_OLD}test_two carries {marker} but the reference puts it in none of the" in text
+    assert "test_one carries" not in text
+
+
+def test_a_nightly_only_reference_node_missing_from_the_collection_is_named(pytester):
+    modules = {k: v for k, v in _NIGHTLY_MODULES_PLANTED.items()
+               if k != "tests/component/engine/test_old_nightly.py"}
+    _nightly_tree(pytester, modules=modules)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    text = result.stdout.str()
+    assert (f"reference nightly node tests/test_old_nightly.py::test_one (now {_OLD}test_one) "
+            "is not collected") in text
+
+
+def test_a_node_in_the_nightly_list_and_a_tier_list_is_named(pytester):
+    reference = dict(_NIGHTLY_REFERENCE, nightly=_NIGHTLY_REFERENCE["nightly"] + ["tests/test_a.py::test_one"])
+    _nightly_tree(pytester, reference=reference)
+    result = _run_guard(pytester)
+    result.assert_outcomes(failed=1)
+    assert "reference nightly node tests/test_a.py::test_one is also in a smoke/fast/docker/browser list" \
+        in result.stdout.str()
+
+
+def test_a_pre_move_node_in_no_list_that_was_never_collected_again_stays_free(pytester):
+    """A node the move retired is in no list at all, so a new node under the same id is free:
+    only the nodes the nightly list names keep their non-membership."""
+    _nightly_tree(pytester, modules=dict(_NIGHTLY_MODULES_PLANTED, **{
+        "tests/component/engine/test_old_nightly.py": (
+            "def test_one():\n    pass\n\ndef test_two():\n    pass\n\ndef test_three():\n    pass\n")}))
+    assert _OLD + "test_three" in _selected(pytester, "fast")
+    _run_guard(pytester).assert_outcomes(passed=1)
+
+
+# --- a module that reaches the whole-tree collection states that collection's bound ------------
+# tier_layers runs whole-tree `--collect-only` child sessions (`collect_membership`, cached per
+# process, and `_collect_dump` behind the layout and ambient-marker guards). The test that reaches
+# one pays the collection inside its own per-test timeout, and the global 120 s
+# (`timeout_method = "thread"`, which ends the worker) is too short for that on a contended agent;
+# every module that reaches one carries a module `pytestmark` timeout of at least the session's
+# own bound (tier_layers.COLLECT_TEST_TIMEOUT_S). The entry points are read from tier_layers
+# itself: every function that runs a `--collect-only` subprocess, and every function that calls
+# one of those, so a new wrapper is covered the day it is written.
+
+
+def collection_entry_points(source: str) -> set[str]:
+    """The functions of a module (its source) that run a `--collect-only` subprocess, directly or
+    through another function of the same module."""
+    import ast
+    tree = ast.parse(source)
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    def calls(fn):
+        return {c.func.id for c in ast.walk(fn)
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+
+    reaching = {name for name, fn in funcs.items()
+                if any(isinstance(c, ast.Constant) and c.value == "--collect-only" for c in ast.walk(fn))
+                and "subprocess" in ast.unparse(fn)}
+    grown = True
+    while grown:
+        more = {name for name, fn in funcs.items() if name not in reaching and calls(fn) & reaching}
+        reaching |= more
+        grown = bool(more)
+    return reaching
+
+
+_COLLECTION_ENTRY_POINTS = frozenset(
+    collection_entry_points((REPO / "tests" / "tier_layers.py").read_text(encoding="utf-8")))
+
+
+def _timeout_of(node, bound: int) -> int | None:
+    """The seconds a `pytest.mark.timeout(...)` call states: an integer literal, or the
+    tier_layers constant (which is the bound itself)."""
+    import ast
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "timeout" and node.args):
+        return None
+    arg = node.args[0]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, int):
+        return arg.value
+    name = arg.attr if isinstance(arg, ast.Attribute) else getattr(arg, "id", None)
+    return bound if name == "COLLECT_TEST_TIMEOUT_S" else None
+
+
+def collection_timeout_problems(sources, bound: int, entry_points=_COLLECTION_ENTRY_POINTS) -> list[str]:
+    """One line per test module (path -> source) that reaches the whole-tree collection without
+    a module `pytestmark` timeout of at least `bound` seconds."""
+    import ast
+    problems = []
+    for rel, text in sorted(sources.items()):
+        tree = ast.parse(text)
+        reached = sorted({name for n in ast.walk(tree)
+                          for name in (getattr(n, "attr", None), getattr(n, "id", None),
+                                       n.name if isinstance(n, ast.alias) else None)
+                          if name in entry_points})
+        reaches = bool(reached)
+        if not reaches:
+            continue
+        stated = []
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets):
+                marks = stmt.value.elts if isinstance(stmt.value, (ast.List, ast.Tuple)) else [stmt.value]
+                stated += [s for s in (_timeout_of(m, bound) for m in marks) if s is not None]
+        if not stated:
+            problems.append(f"{rel}: reaches {', '.join(reached)} with no module pytestmark timeout")
+        elif max(stated) < bound:
+            problems.append(f"{rel}: reaches {', '.join(reached)} under a {max(stated)} s timeout, "
+                            f"below the collection's {bound} s")
+    return problems
+
+
+def _test_module_sources() -> dict[str, str]:
+    return {rel: (REPO / rel).read_text(encoding="utf-8")
+            for rel in tier_layers.list_test_modules(REPO)}
+
+
+def test_every_module_reaching_the_whole_tree_collection_states_its_bound():
+    assert tier_layers.COLLECT_TEST_TIMEOUT_S > tier_layers.COLLECT_TIMEOUT_S
+    sources = _test_module_sources()
+    assert {"collect_membership", "_collect_dump", "collected_layer_contradictions",
+            "ambient_marker_problems"} <= _COLLECTION_ENTRY_POINTS, sorted(_COLLECTION_ENTRY_POINTS)
+    reaching = [rel for rel in sources
+                if any(name in sources[rel] for name in _COLLECTION_ENTRY_POINTS)]
+    assert len(reaching) >= 7, reaching
+    assert collection_timeout_problems(sources, tier_layers.COLLECT_TEST_TIMEOUT_S) == []
+
+
+_REACHING = ("from tests import tier_layers\n\n{mark}\n"
+             "def test_x():\n    assert tier_layers.collect_membership('.')\n")
+
+
+@pytest.mark.parametrize("name,mark,flagged", [
+    ("no-timeout", "", True),
+    ("global-sized-timeout", "pytestmark = pytest.mark.timeout(120)", True),
+    ("other-marks-only", "pytestmark = [pytest.mark.slow]", True),
+    ("per-test-only", "", True),
+    ("literal-bound", "pytestmark = pytest.mark.timeout(660)", False),
+    ("the-constant", "pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)", False),
+    ("in-a-list", "pytestmark = [pytest.mark.slow, pytest.mark.timeout(900)]", False),
+])
+def test_the_collection_timeout_guard_judges_a_module(name, mark, flagged):
+    source = "import pytest\n" + _REACHING.format(mark=mark)
+    if name == "per-test-only":
+        source = source.replace("def test_x", "@pytest.mark.timeout(660)\ndef test_x")
+    problems = collection_timeout_problems({"tests/component/docs/test_m.py": source}, 660)
+    assert bool(problems) is flagged, (name, problems)
+
+
+def test_a_module_that_never_reaches_the_collection_needs_no_timeout():
+    assert collection_timeout_problems({"tests/unit/test_m.py": "def test_x():\n    pass\n"}, 660) == []
+
+
+def test_the_entry_points_follow_a_wrapper_of_a_collect_only_subprocess():
+    source = (
+        "import subprocess\n"
+        "def _run(root):\n    return subprocess.run(['pytest', '--collect-only', root])\n"
+        "def guard(root):\n    return _run(root)\n"
+        "def outer(root):\n    return guard(root)\n"
+        "def unrelated(root):\n    return subprocess.run(['git', 'status'])\n")
+    assert collection_entry_points(source) == {"_run", "guard", "outer"}
+
+
+def test_a_module_reaching_the_ambient_marker_guard_needs_the_bound():
+    source = ("import pytest\nfrom tests import tier_layers\n\n"
+              "def test_x():\n    assert tier_layers.ambient_marker_problems('.') == []\n")
+    problems = collection_timeout_problems({"tests/component/docs/test_m.py": source}, 660)
+    assert problems and "ambient_marker_problems" in problems[0], problems

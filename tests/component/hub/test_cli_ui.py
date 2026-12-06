@@ -24,7 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import RALPHCTL, call_ralphctl_in_process
+from tests.conftest import RALPHCTL, call_ralphctl_in_process, wait_hold_entered
+from tests.event_wait import scaled
 
 
 class UiServer:
@@ -84,7 +85,7 @@ class UiServer:
 
 
     def wait_ready(self, timeout=60):
-        deadline = time.time() + timeout
+        deadline = time.time() + scaled(timeout)
         while time.time() < deadline:
             if self.port is None:
                 try:
@@ -104,7 +105,7 @@ class UiServer:
                     continue
                 raise RuntimeError(f"ralphctl ui exited early: {out}")
             try:
-                with urllib.request.urlopen(f"{self.base}/api/runs", timeout=2):
+                with urllib.request.urlopen(f"{self.base}/api/runs", timeout=scaled(2)):
                     return
             except (urllib.error.URLError, ConnectionError, TimeoutError):
                 time.sleep(0.2)
@@ -112,7 +113,7 @@ class UiServer:
 
     def get(self, path: str) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(f"{self.base}{path}", timeout=5) as resp:
+            with urllib.request.urlopen(f"{self.base}{path}", timeout=scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -122,7 +123,7 @@ class UiServer:
         req = urllib.request.Request(f"{self.base}{path}", method="POST", data=data)
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -131,7 +132,7 @@ class UiServer:
         """Task 030 (#19): the hub's DELETE endpoint."""
         req = urllib.request.Request(f"{self.base}{path}", method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=scaled(30)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -628,6 +629,10 @@ def test_steering_post_proxies_and_creates_steering_file(tmp_path, live, ui):
                stub_env={"STUB_TASKS": "1", "STUB_HOLD_FILE": str(hold_file),
                         "STUB_HOLD_PHASE": "worker", "STUB_HOLD_TIMEOUT_S": "30"})
     run.wait_api()
+    # The API answers from planning onward, so a POST right after wait_api() can land before the
+    # worker iteration exists (component-14 of build 5 of t1-test-pyramid-2: the run then ended
+    # `succeeded`). Post only once the held worker child has provably entered its hold.
+    assert wait_hold_entered(hold_file) == "worker"
 
     server = ui(run.registry)
     code, resp = server.post(f"/api/runs/{run.run_id}/steer",
@@ -793,7 +798,7 @@ def test_retry_proxy_unknown_run_404(tmp_path, ui):
 def _get_raw(server, path):
     """Fetch a (possibly non-JSON) path, returning (status, content-type, body bytes)."""
     try:
-        with urllib.request.urlopen(f"{server.base}{path}", timeout=5) as resp:
+        with urllib.request.urlopen(f"{server.base}{path}", timeout=scaled(5)) as resp:
             return resp.status, resp.headers.get("Content-Type", ""), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers.get("Content-Type", ""), e.read()

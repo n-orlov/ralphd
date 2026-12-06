@@ -10,11 +10,40 @@ What is scanned: the test modules under tests/unit/ and tests/component/. A modu
 tests/e2e/ is outside the scan, so an entry whose module moved there is stale.
 
 What counts, found on the syntax tree (a docstring or a string literal is prose, a comment is
-not code), with `import` aliases resolved:
+not code), with `import` aliases resolved (a name that two imports anywhere in the module
+bind stands for both, so an unrelated local import never hides an alias):
 
-* fake clock: a call to `time.sleep`, a call to `asyncio.sleep` whose first argument is a
-  non-zero numeric literal, and a use of `time.time`, `time.monotonic`, `datetime.now` or
-  `datetime.utcnow` (called or passed along, never an assignment target);
+* fake clock: a call to `time.sleep`, a call to `asyncio.sleep` (or a `functools.partial` of
+  it, called straight away), and a use of `time.time`, `time.monotonic`, `datetime.now` or
+  `datetime.utcnow` (called or passed along, never an assignment target). A delay given to
+  `asyncio.sleep`, positionally or as `delay=`, is legal only when the scan PROVES it is zero
+  (or that none is given) from exactly three static forms, and anything else is flagged:
+
+  - form A: an int or float literal (a bool is not one), optionally behind one unary + or -;
+  - form B: a module-level name in the same module, bound once to a form A literal, and never
+    rebound in that module (no second binding in any scope, no `global` or `nonlocal`, no
+    `from x import *`);
+  - form C: a plain name whose only binding in its own scope (a function, a lambda, a
+    comprehension or the module) is one assignment to a form A literal or a form B name.
+
+  A chained assignment (`d = e = 0`) is one assignment of the value to each plain-name target,
+  for forms B and C alike. A name is looked up in the scope Python evaluates it in: a function's defaults, decorators
+  and annotations, a lambda's defaults, a class's decorators, bases and keywords, and a
+  comprehension's first iterable belong to the enclosing scope, not to the node's own. A class
+  body is never a form C scope, and no name read in a class body is provable, since the
+  metaclass supplies that namespace. A type parameter counts as a binding on both sides.
+  Inside a class Python mangles a `__name` (not a `__dunder__`) to `_Class__name`, so a
+  `__name` read there is never provable, and a binding of one there counts under both
+  spellings.
+
+  A nonzero form A, B or C delay is flagged as a non-zero literal. Every other delay is flagged
+  as one the scan cannot prove zero: a subscript, a call, an attribute read, `*` or `**`
+  unpacking at the call site, a conditional, boolean, binary or comparison expression, a
+  comprehension, a lambda, an f-string, a walrus, a function parameter, a name with more than
+  one binding. The scan never works a value out the way Python would, so a new spelling needs
+  no new case: it is outside forms A to C and is flagged. A use of `asyncio.sleep` that is not
+  a call (bound to another name, passed along, an uncalled partial) is flagged too, and there
+  is no per-line exemption: the only exemption is the shrink-only allowlist;
 * nested pytest: a call to `pytest.main`, a call to `pytester.runpytest_subprocess`, a
   subprocess-starting call whose arguments name `pytest` (a list element, or a shell
   string running it), and a list or tuple literal holding `"-m", "pytest"` side by side.
@@ -54,39 +83,250 @@ _SPAWNERS = {
 _SHELL_PYTEST = re.compile(r"(^|[\s;&|/])(py\.?test|-m\s+pytest)(\s|$)")
 
 
-def _aliases(tree: ast.AST) -> dict[str, str]:
-    """local name -> the dotted name it stands for, from the module's imports."""
-    found: dict[str, str] = {}
+def _aliases(tree: ast.AST) -> dict[str, set[str]]:
+    """local name -> every dotted name an import anywhere in the module binds it to. A name two
+    imports bind (say `import asyncio` at the top and `import json as asyncio` in some
+    function) stands for both, so neither import hides the other."""
+    found: dict[str, set[str]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                found[alias.asname or alias.name.split(".")[0]] = (
+                found.setdefault(alias.asname or alias.name.split(".")[0], set()).add(
                     alias.name if alias.asname else alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for alias in node.names:
-                found[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                found.setdefault(alias.asname or alias.name, set()).add(
+                    f"{node.module}.{alias.name}")
     return found
 
 
-def _dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
+def _dotted(node: ast.AST, aliases: dict[str, set[str]]) -> set[str]:
+    """Every dotted name `node` can stand for through the module's imports (none when its head
+    is no imported name)."""
     parts: list[str] = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
     if not isinstance(node, ast.Name) or node.id not in aliases:
-        return None
-    head = aliases[node.id]
-    return ".".join([head, *reversed(parts)])
+        return set()
+    return {".".join([head, *reversed(parts)]) for head in aliases[node.id]}
 
 
-def _number(node: ast.AST) -> float | None:
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        inner = _number(node.operand)
-        return None if inner is None else (-inner if isinstance(node.op, ast.USub) else inner)
-    if (isinstance(node, ast.Constant) and isinstance(node.value, (int, float))
-            and not isinstance(node.value, bool)):
-        return float(node.value)
+_ASYNC_SLEEP = {"asyncio.sleep", "asyncio.tasks.sleep"}
+_ZERO, _NONZERO, _UNPROVABLE = "zero", "nonzero", "unprovable"
+_SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_NONZERO_LABEL = "asyncio.sleep with a non-zero literal"
+_UNPROVABLE_LABEL = "asyncio.sleep with a delay the scan cannot prove zero"
+_NOT_A_CALL_LABEL = "asyncio.sleep used other than as a direct call"
+
+
+def _literal(node: ast.AST) -> str | None:
+    """Form A: an int or float literal (a bool is not one), optionally behind one unary + or -.
+    Returns _ZERO or _NONZERO, or None when `node` is not form A."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        node = node.operand
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return _ZERO if node.value == 0 else _NONZERO
     return None
+
+
+def _evaluated_outside(node: ast.AST) -> list[ast.AST]:
+    """The parts of a scope node that Python evaluates in the ENCLOSING scope, where the node
+    stands: a function's decorators, defaults and annotations, a lambda's defaults, a class's
+    decorators, bases and keywords, and a comprehension's first iterable. A name in one of
+    them is looked up there, never in the node's own scope."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        args = node.args
+        parts = [*args.defaults, *(d for d in args.kw_defaults if d is not None)]
+        if isinstance(node, ast.Lambda):
+            return parts
+        params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+        parts += [p.annotation for p in params if p is not None and p.annotation is not None]
+        return [*node.decorator_list, *parts, *([node.returns] if node.returns else [])]
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords]
+    if isinstance(node, _COMPREHENSIONS):
+        return [node.generators[0].iter]
+    return []
+
+
+def _spellings(name: str, cls: str | None) -> list[str]:
+    """The names a binding of `name` can write: inside a class Python mangles a `__name` (not
+    a `__dunder__`) to `_Class__name`, so there it counts as a binding of both spellings."""
+    stripped = (cls or "").lstrip("_")
+    if not stripped or not name.startswith("__") or name.endswith("__") or "." in name:
+        return [name]
+    return [name, f"_{stripped}{name}"]
+
+
+class _Bindings:
+    """Every way a name gets bound in the module, per scope, found without evaluating anything:
+    `scope node -> name -> [value of the one simple assignment, or None for any other binding]`,
+    the scope each node sits in, and the names a `global` or `nonlocal` statement touches (those
+    are never provable) plus whether a `from x import *` rebinds the module namespace."""
+
+    def __init__(self, tree: ast.AST) -> None:
+        self.table: dict[int, dict[str, list[ast.AST | None]]] = {}
+        self.scope_of: dict[int, ast.AST] = {}
+        self.declared: set[str] = set()
+        self.star_import = False
+        self.parents: dict[int, ast.AST] = {}
+        self._simple: dict[int, ast.AST] = {}
+        self._outside: set[int] = set()
+        self.mangled: set[int] = set()  # nodes in a class, where Python mangles `__name`
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                self.parents[id(child)] = node
+            if isinstance(node, ast.Assign):
+                # `d = e = 0` gives each plain-name target the one value
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        self._simple[id(target)] = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None \
+                    and isinstance(node.target, ast.Name):
+                self._simple[id(node.target)] = node.value
+        self._visit(tree, tree)
+
+    def _bind(self, scope: ast.AST, name: str, value: ast.AST | None = None,
+              cls: str | None = None) -> None:
+        for spelling in _spellings(name, cls):
+            held = self.table.setdefault(id(scope), {}).setdefault(spelling, [])
+            if value is None or not any(v is value for v in held):
+                # `d = d = 0` is one assignment, so its second target adds no binding
+                held.append(value)
+
+    def _visit(self, node: ast.AST, scope: ast.AST, cls: str | None = None) -> None:
+        self.scope_of[id(node)] = scope
+        if cls is not None:
+            self.mangled.add(id(node))
+        inner, inner_cls = scope, cls
+        if isinstance(node, _SCOPES) and node is not scope:
+            inner = node
+            if isinstance(node, ast.ClassDef):
+                inner_cls = node.name
+            # what Python evaluates where the scope node stands belongs to the enclosing scope
+            for part in _evaluated_outside(node):
+                self._outside.add(id(part))
+                self._visit(part, scope, cls)
+            for param in getattr(node, "type_params", None) or ():
+                # a type parameter: bound on both sides, so no name it shadows is provable
+                self._bind(scope, param.name, cls=cls)
+                self._bind(inner, param.name, cls=inner_cls)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            self._bind(scope, node.name, cls=cls)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+                if arg is not None:
+                    self._bind(inner, arg.arg, cls=cls)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            target = scope
+            while isinstance(target, _COMPREHENSIONS) and self._walrus(node):
+                target = self.scope_of[id(target)]
+            self._bind(target, node.id, self._simple.get(id(node)), cls)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    self.star_import = True
+                else:
+                    self._bind(scope, alias.asname or alias.name.split(".")[0], cls=cls)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            self._bind(scope, node.name, cls=cls)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            self._bind(scope, node.name, cls=cls)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            self._bind(scope, node.rest, cls=cls)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                self.declared.update(_spellings(name, cls))
+        for child in ast.iter_child_nodes(node):
+            if id(child) not in self._outside:
+                self._visit(child, inner, inner_cls)
+
+    def _private_in_class(self, node: ast.AST) -> bool:
+        """A `__name` read inside a class: Python mangles it, so it is never provable."""
+        return isinstance(node, ast.Name) and len(_spellings(node.id, "C")) > 1 \
+            and id(node) in self.mangled
+
+    def _walrus(self, node: ast.AST) -> bool:
+        return isinstance(self.parents.get(id(node)), ast.NamedExpr)
+
+    def _owner(self, name: str, scope: ast.AST) -> ast.AST | None:
+        """The nearest scope that binds `name` (class bodies are skipped unless the use is in
+        one), or None when no scope does."""
+        first = True
+        while True:
+            if (first or not isinstance(scope, ast.ClassDef)) and name in self.table.get(id(scope), {}):
+                return scope
+            first = False
+            parent = self.scope_of.get(id(scope), scope)
+            if parent is scope:
+                return None
+            scope = parent
+
+    def _form_b(self, name: str, tree: ast.AST) -> str:
+        """A module-level name bound once, to a form A literal, and bound nowhere else in the
+        module (no other scope, no `global`/`nonlocal`, no star import)."""
+        held = self.table.get(id(tree), {}).get(name, [])
+        if (name in self.declared or self.star_import or len(held) != 1 or held[0] is None
+                or any(name in names for key, names in self.table.items() if key != id(tree))):
+            return _UNPROVABLE
+        return _literal(held[0]) or _UNPROVABLE
+
+    def delay(self, node: ast.AST, tree: ast.AST) -> str:
+        """Form A, B or C gives _ZERO or _NONZERO. Everything else is _UNPROVABLE."""
+        literal = _literal(node)
+        if literal is not None:
+            return literal
+        if not isinstance(node, ast.Name) or node.id in self.declared \
+                or self._private_in_class(node):
+            return _UNPROVABLE
+        start = self.scope_of.get(id(node), tree)
+        owner = self._owner(node.id, start)
+        if owner is None or isinstance(owner, ast.ClassDef) or isinstance(start, ast.ClassDef):
+            # unbound, or bound in or read from a class body, whose namespace (looked up first
+            # for every name read there) the metaclass supplies
+            return _UNPROVABLE
+        if owner is tree:
+            form_b = self._form_b(node.id, tree)
+            if form_b != _UNPROVABLE or self.star_import:
+                return form_b
+        held = self.table[id(owner)][node.id]
+        if len(held) != 1 or held[0] is None:
+            return _UNPROVABLE
+        # Form C: the one assignment in its own scope is a form A literal or a form B name.
+        literal = _literal(held[0])
+        if literal is not None:
+            return literal
+        if isinstance(held[0], ast.Name) and not self._private_in_class(held[0]):
+            return self._form_b(held[0].id, tree)
+        return _UNPROVABLE
+
+
+def _worst(results: Iterable[str]) -> str:
+    results = list(results)
+    if _NONZERO in results:
+        return _NONZERO
+    return _UNPROVABLE if _UNPROVABLE in results else _ZERO
+
+
+def _call_delay(args: list[ast.AST], keywords: list[ast.keyword], bindings: _Bindings,
+                tree: ast.AST) -> str:
+    """Whether the delay `asyncio.sleep(delay, result=None)` gets from these arguments is
+    provably zero, or provably absent. Unpacking at the call site is unprovable."""
+    if any(isinstance(a, ast.Starred) for a in args) or any(k.arg is None for k in keywords):
+        return _UNPROVABLE
+    candidates = [*args[:1], *(k.value for k in keywords if k.arg == "delay")]
+    return _worst(bindings.delay(c, tree) for c in candidates)
+
+
+def _sleep_partial(node: ast.AST, aliases: dict[str, set[str]]) -> bool:
+    """`functools.partial(asyncio.sleep, ...)`."""
+    return (isinstance(node, ast.Call) and "functools.partial" in _dotted(node.func, aliases)
+            and bool(node.args) and not isinstance(node.args[0], ast.Starred)
+            and bool(_dotted(node.args[0], aliases) & _ASYNC_SLEEP))
 
 
 def _parse(source: str) -> tuple[ast.AST, dict[str, str]] | None:
@@ -103,31 +343,49 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
     if parsed is None:
         return []
     tree, aliases = parsed
+    bindings = _Bindings(tree)
     stored = {id(n) for n in ast.walk(tree)
               if isinstance(n, (ast.Attribute, ast.Name)) and isinstance(n.ctx, (ast.Store, ast.Del))}
     found: list[tuple[int, str]] = []
-    called: set[int] = set()
+    handled: set[int] = set()  # nodes that name the sleep and are accounted for already
+    called_partials: set[int] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        name = _dotted(node.func, aliases)
-        if name == "time.sleep":
+        names = _dotted(node.func, aliases)
+        if "time.sleep" in names:
             found.append((node.lineno, "time.sleep"))
-            called.add(id(node.func))
-        elif name == "asyncio.sleep" and node.args:
-            seconds = _number(node.args[0])
-            if seconds:
-                found.append((node.lineno, "asyncio.sleep with a non-zero literal"))
-                called.add(id(node.func))
-    for node in ast.walk(tree):
-        if id(node) in stored or id(node) in called:
+        if names & _ASYNC_SLEEP:
+            handled.add(id(node.func))
+            verdict = _call_delay(node.args, node.keywords, bindings, tree)
+        elif "time.sleep" in names:
+            handled.add(id(node.func))
             continue
-        if isinstance(node, (ast.Attribute, ast.Name)):
-            name = _dotted(node, aliases)
-            if name in _CLOCK_USES:
+        elif _sleep_partial(node.func, aliases):
+            # `functools.partial(asyncio.sleep, ...)(...)`: both calls bind the delay.
+            inner = node.func
+            called_partials.add(id(inner))
+            handled.add(id(inner.args[0]))
+            verdict = _call_delay([*inner.args[1:], *node.args], [*inner.keywords, *node.keywords],
+                                  bindings, tree)
+        else:
+            continue
+        if verdict != _ZERO:
+            found.append((node.lineno, _NONZERO_LABEL if verdict == _NONZERO else _UNPROVABLE_LABEL))
+    for node in ast.walk(tree):
+        if id(node) in stored or id(node) in handled:
+            continue
+        if isinstance(node, ast.Call) and _sleep_partial(node, aliases) \
+                and id(node) not in called_partials:
+            found.append((node.lineno, _NOT_A_CALL_LABEL))
+        elif isinstance(node, (ast.Attribute, ast.Name)):
+            names = _dotted(node, aliases)
+            for name in names & _CLOCK_USES:
                 found.append((node.lineno, name.replace("datetime.datetime", "datetime")))
-            elif name == "time.sleep":
+            if "time.sleep" in names:
                 found.append((node.lineno, "time.sleep"))
+            if names & _ASYNC_SLEEP:
+                found.append((node.lineno, _NOT_A_CALL_LABEL))
     return sorted(set(found))
 
 
@@ -149,14 +407,16 @@ def nested_pytest_offences(source: str) -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            name = _dotted(node.func, aliases) or ""
-            last = (node.func.attr if isinstance(node.func, ast.Attribute)
-                    else name.rsplit(".", 1)[-1])
-            if name == "pytest.main":
+            names = _dotted(node.func, aliases)
+            lasts = ({node.func.attr} if isinstance(node.func, ast.Attribute)
+                     else {n.rsplit(".", 1)[-1] for n in names})
+            if "pytest.main" in names:
                 found.append((node.lineno, "pytest.main"))
-            elif last == "runpytest_subprocess":
+            elif "runpytest_subprocess" in lasts:
                 found.append((node.lineno, "pytester.runpytest_subprocess"))
-            elif name and last in _SPAWNERS and any(_names_pytest(a) for a in [*node.args, *(k.value for k in node.keywords)]):
+            elif names and lasts & _SPAWNERS and any(
+                    _names_pytest(a) for a in [*node.args, *(k.value for k in node.keywords)]):
+                last = sorted(lasts & _SPAWNERS)[0]
                 found.append((node.lineno, f"{last} running pytest in a subprocess"))
         elif isinstance(node, (ast.List, ast.Tuple)):
             values = [e.value if isinstance(e, ast.Constant) else None for e in node.elts]

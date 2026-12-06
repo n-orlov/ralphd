@@ -16,6 +16,8 @@ from __future__ import annotations
 from ralphd.engine.state import steering_entries
 
 from tests.component.hub.test_cli_ui import ui  # noqa: F401
+from tests.conftest import wait_hold_entered
+from tests.event_wait import wait_bound
 
 __all__ = ["ui"]
 
@@ -61,6 +63,11 @@ def test_steer_hub_and_cli_land_the_same_bytes_in_the_steering_record(
                stub_env={"STUB_TASKS": "1", "STUB_HOLD_FILE": str(hold_file),
                         "STUB_HOLD_PHASE": "worker", "STUB_HOLD_TIMEOUT_S": "30"})
     run.wait_api()
+    # Both steers must land while the worker child is provably parked in its
+    # hold: wait_api() only says the HTTP server is up, so on a slow host the
+    # steers could otherwise arrive before the worker iteration even began and
+    # be settled by an earlier steer hat, ending the run `succeeded`.
+    wait_hold_entered(hold_file, timeout=wait_bound())
 
     server = ui(run.registry)
     code, resp = server.post(f"/api/runs/{run.run_id}/steer",

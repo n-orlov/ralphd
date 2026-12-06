@@ -22,6 +22,7 @@ import pytest
 from ralphd.engine import faults
 from ralphd.testing.mockmodel.server import MockModel
 from tests import mockmodel_clients as mc
+from tests.event_wait import scaled
 
 PICK = '"verdict": "verified"'
 
@@ -29,7 +30,7 @@ PICK = '"verdict": "verified"'
 def _instruct(mm: MockModel, spec: dict) -> None:
     req = urllib.request.Request(mm.url + "/_mockmodel/fault", data=json.dumps(spec).encode(),
                                  method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         assert resp.status == 200
 
 
@@ -93,7 +94,7 @@ def _post(url: str, path: str, body: dict, headers: dict | None = None):
     req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST",
                                  headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(20)) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers), exc.read()
@@ -141,4 +142,4 @@ def test_the_command_line_queues_a_fault_and_prints_its_address(tmp_path):
         assert [_post(url, "/v1/messages", body)[0] for _ in range(2)] == [503, 200]
     finally:
         proc.terminate()
-        proc.wait(10)
+        assert proc.wait(10) == 0

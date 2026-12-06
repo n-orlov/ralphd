@@ -70,3 +70,59 @@ def test_the_merged_file_is_read_back_by_the_shard_planner_as_the_same_durations
     merged, _ = sp.read_junit([out], modules)
     separate, _ = sp.read_junit([a, b], modules)
     assert merged == separate and len(merged) == 4
+
+
+def _cases(path: Path, *cases: tuple[str, str, str]) -> Path:
+    """One testsuite with (classname, name, outcome) cases, outcome in passed/skipped/failure/error."""
+    body = "".join(
+        f'<testcase classname="{c}" name="{n}" time="0.1">'
+        + ("" if o == "passed" else f'<{o} message="x"/>') + "</testcase>"
+        for c, n, o in cases)
+    counts = {k: sum(1 for *_, o in cases if o == k) for k in ("failure", "error", "skipped")}
+    path.write_text(f'<testsuites><testsuite name="pytest" tests="{len(cases)}" '
+                    f'failures="{counts["failure"]}" errors="{counts["error"]}" '
+                    f'skipped="{counts["skipped"]}" time="1">{body}</testsuite></testsuites>')
+    return path
+
+
+RESPONSES = "tests.component.engine.test_mockmodel_shapes"
+CLIENT = "test_the_responses_shape_is_served_to_the_codex_wrapper"
+
+
+def test_the_engine_client_node_is_reported_once_as_passed_when_a_shard_skipped_it(tmp_path):
+    shard = _cases(tmp_path / "junit-component-04.xml", (RESPONSES, CLIENT, "skipped"),
+                   (RESPONSES, "test_the_anthropic_stream_and_the_whole_reply_agree", "passed"))
+    lane = _cases(tmp_path / "junit-client-proof.xml", (RESPONSES, CLIENT, "passed"))
+    root = merge_junit.merge([shard, lane])
+    seen = [(c.get("classname"), c.get("name"), [k.tag for k in c]) for c in root.iter("testcase")]
+    assert (RESPONSES, CLIENT, []) in seen
+    assert [s for s in seen if s[1] == CLIENT] == [(RESPONSES, CLIENT, [])]
+    assert (root.get("tests"), root.get("skipped")) == ("2", "0")
+
+
+def test_the_same_rule_holds_for_any_node_and_either_file_order(tmp_path):
+    a = _cases(tmp_path / "junit-a.xml", ("tests.x", "t1", "passed"), ("tests.x", "t2", "skipped"))
+    b = _cases(tmp_path / "junit-b.xml", ("tests.x", "t1", "skipped"), ("tests.x", "t2", "passed"))
+    for order in ([a, b], [b, a]):
+        root = merge_junit.merge(order)
+        assert sorted((c.get("name"), len(c)) for c in root.iter("testcase")) == [("t1", 0), ("t2", 0)]
+        assert (root.get("tests"), root.get("skipped")) == ("2", "0")
+
+
+def test_a_skip_with_no_passing_copy_and_a_skip_beside_a_failure_are_kept(tmp_path):
+    only = _cases(tmp_path / "junit-only.xml", ("tests.x", "lonely", "skipped"))
+    skipped = _cases(tmp_path / "junit-s.xml", ("tests.x", "bad", "skipped"), ("tests.x", "err", "skipped"))
+    failed = _cases(tmp_path / "junit-f.xml", ("tests.x", "bad", "failure"), ("tests.x", "err", "error"))
+    root = merge_junit.merge([only, skipped, failed])
+    kinds = sorted((c.get("name"), c[0].tag) for c in root.iter("testcase"))
+    assert kinds == [("bad", "failure"), ("bad", "skipped"), ("err", "error"), ("err", "skipped"),
+                     ("lonely", "skipped")]
+    assert (root.get("tests"), root.get("skipped")) == ("5", "3")
+
+
+def test_two_passing_copies_and_a_skip_of_a_different_class_are_all_kept(tmp_path):
+    a = _cases(tmp_path / "junit-a.xml", ("tests.x", "same", "passed"))
+    b = _cases(tmp_path / "junit-b.xml", ("tests.x", "same", "passed"), ("tests.y", "same", "skipped"))
+    root = merge_junit.merge([a, b])
+    assert sorted((c.get("classname"), len(c)) for c in root.iter("testcase")) == [
+        ("tests.x", 0), ("tests.x", 0), ("tests.y", 1)]

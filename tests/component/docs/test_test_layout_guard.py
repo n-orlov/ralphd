@@ -1,8 +1,8 @@
-"""The layout guard (PRD A.1): every test module lives under exactly one of
+"""The layout guard (PRD A.1): every test module of the checkout lives under exactly one of
 tests/unit/, tests/component/<area>/ or tests/e2e/, and a layer marker never
 contradicts its directory.
 
-The guard's own scan of tests/ defines the module set and nothing is exempt: there is no
+The guard's own scan of the whole checkout (generated and third-party trees excepted) defines the module set and nothing is exempt: there is no
 flat-module allowlist and no tests/flows/ directory any more. The guard is proven on
 planted trees (a stray module, an unknown area, a contradicting marker) and the layers'
 directory-derived markers are proven through a child pytest that reuses the REAL
@@ -12,6 +12,8 @@ collection hook from tests/conftest.py.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -32,6 +34,27 @@ def _plant(root: Path, files: dict[str, str]) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
     return root
+
+
+def _git(root: Path, *args: str) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "-c", "commit.gpgsign=false", *args],
+                   check=True, capture_output=True, env=env, timeout=60)
+
+
+def _commit(root: Path, files: dict[str, str]) -> Path:
+    """Plant `files` in a git repository at `root` and commit them (tracked)."""
+    if not (root / ".git").exists():
+        root.mkdir(parents=True, exist_ok=True)
+        _git(root, "init", "-q")
+    _plant(root, files)
+    _git(root, "add", "-f", "--", *files)
+    _git(root, "commit", "-q", "--no-verify", "-m", "plant")
+    return root
+
+
+VENV_CFG = "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.3\n"
 
 
 # --- the real tree ---------------------------------------------------------
@@ -85,6 +108,199 @@ def test_a_stray_module_in_a_temp_tree_is_named_by_the_guard(tmp_path):
     assert all("outside tests/unit/, tests/component/<area>/ and tests/e2e/" in p for p in problems)
 
 
+@pytest.mark.parametrize("rel", [
+    "src/ralphd/test_planted.py",            # the finding's own case: inside the package
+    "scripts/test_planted.py",
+    "tools/sub/dir/planted_test.py",         # the other pytest filename pattern, nested
+    "docs/examples/test_planted.py",
+    "ci/test_planted.py",
+    "test_at_the_root.py",
+    "tests_package_pin_dir/test_planted.py",  # a first-party dir whose name merely starts like tests
+    # first-party packages that merely share a name with a generated tree (the finding's case
+    # first): only a virtualenv, another checkout or a root-level output is skipped
+    "src/ralphd/engine/env/test_verifier_environment_defaults.py",
+    "src/ralphd/build/test_planted.py",
+    "src/ralphd/dist/test_planted.py",
+    "tools/venv/test_planted.py",
+    "scripts/artifacts/test_planted.py",
+    "src/ralphd/.hidden/test_planted.py",
+    ".github/scripts/test_planted.py",
+])
+def test_a_test_module_anywhere_outside_tests_is_named_with_its_path(tmp_path, rel):
+    _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    problems = layout_problems(tmp_path)
+    assert [p.split(":")[0] for p in problems] == [rel]
+    assert "outside tests/unit/, tests/component/<area>/ and tests/e2e/" in problems[0]
+
+
+@pytest.mark.parametrize("rel", [
+    ".venv/lib/python3.12/site-packages/pkg/test_vendor.py",
+    "node_modules/pkg/test_vendor.py",
+    "src/web/node_modules/pkg/test_vendor.py",
+    "vendor/lib/python3.12/site-packages/pkg/test_vendor.py",
+    "build/lib/ralphd/test_built.py",
+    "dist/pkg/test_built.py",
+    "ralphd.egg-info/test_meta.py",
+    "artifacts/run/test_output.py",
+    ".lanes/shard-1/test_checkout.py",
+    "allure-results-fast/test_report.py",
+    "src/ralphd/__pycache__/test_cached.py",
+    ".git/hooks/test_hook.py",
+])
+def test_generated_and_third_party_trees_are_not_scanned(tmp_path, rel):
+    _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert layout_problems(tmp_path) == []
+    assert tier_layers.list_test_modules(tmp_path) == ["tests/unit/test_fine.py"]
+
+
+@pytest.mark.parametrize("marker_file, rel", [
+    # a virtualenv is known by its pyvenv.cfg, whatever its name or depth
+    ("env/pyvenv.cfg", "env/lib/python3.12/site-packages/pkg/test_vendor.py"),
+    ("venv/pyvenv.cfg", "venv/lib/pkg/test_vendor.py"),
+    ("tools/py312/pyvenv.cfg", "tools/py312/lib/pkg/test_vendor.py"),
+    # a conda env by its conda-meta/
+    ("src/condaenv/conda-meta/history", "src/condaenv/lib/pkg/test_vendor.py"),
+    # another checkout (a git worktree's .git file, a lane clone's .git directory)
+    ("wt/feature/.git", "wt/feature/tests/test_stray.py"),
+    ("scratch/clone/.git/HEAD", "scratch/clone/test_other_repo.py"),
+])
+def test_a_virtualenv_or_another_checkout_is_skipped_by_identity_not_name(tmp_path, marker_file, rel):
+    content = VENV_CFG if marker_file.endswith("pyvenv.cfg") else ""
+    _plant(tmp_path, {marker_file: content, rel: "def test_x(): pass\n",
+                      "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert layout_problems(tmp_path) == []
+    assert tier_layers.list_test_modules(tmp_path) == ["tests/unit/test_fine.py"]
+
+
+@pytest.mark.parametrize("venv_dir, rel", [
+    ("src/ralphd/engine/env", "src/ralphd/engine/env/test_x.py"),
+    ("tools/venv", "tools/venv/lib/test_x.py"),
+    ("scripts/build", "scripts/build/test_x.py"),
+])
+def test_the_same_directory_is_skipped_only_once_it_is_a_virtualenv(tmp_path, venv_dir, rel):
+    """The name alone never exempts a directory: the same tree is named until a pyvenv.cfg
+    makes it a virtualenv."""
+    _plant(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [rel]
+    _plant(tmp_path, {venv_dir + "/pyvenv.cfg": "home = /usr/bin\n"})
+    assert layout_problems(tmp_path) == []
+
+
+# --- git is the authority on what is first-party ---------------------------
+
+@pytest.mark.parametrize("fixture, content", [
+    # the finding's own case: a tracked conda-meta fixture beside a tracked test module
+    ("tools/environment-audit/conda-meta/example-export.json", "{}\n"),
+    # the same rule, with fixtures the finding did not list
+    ("tools/environment-audit/conda-meta/history", "==> 2024-01-01 <==\n"),
+    ("tools/environment-audit/pyvenv.cfg", VENV_CFG),
+    ("tools/conda-meta/history", "==> 2024-01-01 <==\n"),  # the fixture makes an ANCESTOR look like an env
+])
+def test_a_tracked_environment_fixture_never_exempts_a_tracked_test_module(tmp_path, fixture, content):
+    rel = "tools/environment-audit/test_export.py"
+    _commit(tmp_path, {rel: "def test_normalizes_exported_packages(): pass\n",
+                       "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [rel]
+    _commit(tmp_path, {fixture: content})
+    problems = layout_problems(tmp_path)
+    assert [p.split(":")[0] for p in problems] == [rel]
+    assert "outside tests/unit/, tests/component/<area>/ and tests/e2e/" in problems[0]
+
+
+@pytest.mark.parametrize("rel", [
+    "build/lib/test_committed.py",          # a root output name, but committed
+    "src/web/node_modules/pkg/test_committed.py",
+    "pkg.egg-info/test_committed.py",
+    "tools/env/lib/python3.12/site-packages/pkg/test_committed.py",
+])
+def test_a_tracked_test_module_is_scanned_whatever_tree_it_sits_in(tmp_path, rel):
+    _commit(tmp_path, {rel: "def test_x(): pass\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [rel]
+
+
+def test_an_untracked_module_beside_a_tracked_environment_fixture_is_named(tmp_path):
+    """A directory git tracks any file under is first-party: its marker files are fixtures,
+    so an untracked (not yet committed) planted module there is still named."""
+    _commit(tmp_path, {"tools/audit/conda-meta/history": "x\n", "tools/audit/pyvenv.cfg": VENV_CFG,
+                       "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    _plant(tmp_path, {"tools/audit/test_planted.py": "def test_x(): pass\n",
+                      "tools/audit/lib/test_deeper.py": "def test_x(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [
+        "tools/audit/lib/test_deeper.py", "tools/audit/test_planted.py"]
+
+
+def test_in_git_ignored_and_untracked_generated_trees_are_skipped(tmp_path):
+    _commit(tmp_path, {".gitignore": "/scratch/\n", "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    _plant(tmp_path, {
+        "scratch/test_ignored.py": "def test_x(): pass\n",                 # ignored by .gitignore
+        "envs/py312/pyvenv.cfg": VENV_CFG,                                 # an untracked virtualenv
+        "envs/py312/lib/pkg/test_vendor.py": "def test_x(): pass\n",
+        "envs/conda/conda-meta/history": "x\n",                            # an untracked conda env
+        "envs/conda/lib/pkg/test_vendor.py": "def test_x(): pass\n",
+        "src/web/node_modules/pkg/test_vendor.py": "def test_x(): pass\n",
+        "src/ralphd/test_untracked_stray.py": "def test_x(): pass\n",      # first-party, uncommitted
+    })
+    _commit(tmp_path / "wt", {"test_other_repo.py": "def test_x(): pass\n"})  # a nested checkout
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == ["src/ralphd/test_untracked_stray.py"]
+
+
+def test_an_inherited_git_dir_does_not_redirect_the_scan(tmp_path, monkeypatch):
+    """Inside a git hook GIT_DIR/GIT_INDEX_FILE point at the outer repository: the scan of a
+    planted checkout still lists that checkout's own files."""
+    _commit(tmp_path, {"tools/test_stray.py": "def test_x(): pass\n"})
+    monkeypatch.setenv("GIT_DIR", str(REPO / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(REPO / ".git" / "index"))
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == ["tools/test_stray.py"]
+
+
+@pytest.mark.parametrize("fixture, content", [
+    ("tools/audit/conda-meta/example-export.json", "{}\n"),   # conda-meta/ without a history
+    ("tools/audit/pyvenv.cfg", "version = 3.12\n"),          # a pyvenv.cfg without a home key
+])
+def test_outside_git_an_environment_needs_what_its_tool_always_writes(tmp_path, fixture, content):
+    _plant(tmp_path, {fixture: content, "tools/audit/test_export.py": "def test_x(): pass\n"})
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == ["tools/audit/test_export.py"]
+
+
+def test_the_checked_in_packaging_ignores_apply_only_at_the_checkout_root(tmp_path):
+    """The repository's own `.gitignore` anchors dist/ and build/, so git itself hides the root
+    packaging outputs and never a first-party directory of the same name nested below."""
+    real = (Path(__file__).resolve().parents[3] / ".gitignore").read_text(encoding="utf-8")
+    _commit(tmp_path, {".gitignore": real, "tests/unit/test_fine.py": "def test_z(): pass\n"})
+    _plant(tmp_path, {
+        "dist/test_built.py": "def test_x(): pass\n",                        # root control: generated
+        "build/lib/ralphd/test_built.py": "def test_x(): pass\n",             # root control: generated
+        "src/ralphd/dist/test_first_party.py": "def test_x(): pass\n",        # nested: first-party
+        "src/ralphd/build/test_first_party.py": "def test_x(): pass\n",       # nested: first-party
+        "tools/release/build/lib/test_deeper.py": "def test_x(): pass\n",     # nested, deeper
+        "packages/web/dist/test_other.py": "def test_x(): pass\n",            # nested, another tree
+    })
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [
+        "packages/web/dist/test_other.py",
+        "src/ralphd/build/test_first_party.py",
+        "src/ralphd/dist/test_first_party.py",
+        "tools/release/build/lib/test_deeper.py",
+    ]
+
+
+def test_a_root_level_output_name_is_skipped_only_at_the_root(tmp_path):
+    _plant(tmp_path, {
+        "build/lib/test_built.py": "def test_x(): pass\n",
+        "artifacts/test_out.py": "def test_x(): pass\n",
+        "src/ralphd/build/test_first_party.py": "def test_x(): pass\n",
+        "src/ralphd/artifacts/test_first_party.py": "def test_x(): pass\n",
+        "tests/unit/build/test_fine.py": "def test_z(): pass\n",
+    })
+    assert [p.split(":")[0] for p in layout_problems(tmp_path)] == [
+        "src/ralphd/artifacts/test_first_party.py", "src/ralphd/build/test_first_party.py"]
+
+
+def test_the_real_checkout_scan_covers_first_party_directories_but_not_the_virtualenv():
+    modules = tier_layers.list_test_modules(REPO)
+    assert modules and all(m.startswith("tests/") for m in modules)
+    assert not [m for m in modules if ".venv" in m or "site-packages" in m]
+
+
 def test_a_component_module_outside_the_nine_areas_is_named(tmp_path):
     _plant(tmp_path, {
         "tests/component/bogus/test_a.py": "def test_x(): pass\n",
@@ -106,6 +322,14 @@ def test_a_layer_marker_that_contradicts_its_directory_is_named(tmp_path, direct
         "parametrize": (
             "import pytest\n\n@pytest.mark.parametrize('v', "
             f"[pytest.param(1, marks=pytest.mark.{wrong})])\ndef test_x(v): pass\n"),
+        # The marker is judged by value, not spelling: each of these reaches the same marker.
+        "imported-mark": f"from pytest import mark\n\n@mark.{wrong}\ndef test_x(): pass\n",
+        "aliased-module": f"import pytest as pt\n\nLAYER = pt.mark.{wrong}\n\n@LAYER\ndef test_x(): pass\n",
+        "mark-gen": f"from _pytest.mark import MARK_GEN\n\npytestmark = [MARK_GEN.{wrong}]\n",
+        "getattr": f"import pytest\n\n@getattr(pytest.mark, {wrong!r})\ndef test_x(): pass\n",
+        "mark-class": ("from _pytest.mark.structures import Mark, MarkDecorator\n\n"
+                       f"pytestmark = MarkDecorator(Mark({wrong!r}, (), {{}}))\n"),
+        "add-marker": f"def test_x(request):\n    request.node.add_marker({wrong!r})\n",
     }
     for style, source in sources.items():
         root = tmp_path / style
@@ -118,6 +342,14 @@ def test_a_layer_marker_that_contradicts_its_directory_is_named(tmp_path, direct
 
 def test_a_layer_marker_that_agrees_with_its_directory_passes(tmp_path):
     _plant(tmp_path, {"tests/e2e/test_ok.py": "import pytest\n\n@pytest.mark.e2e\ndef test_x(): pass\n"})
+    assert layout_problems(tmp_path) == []
+    # Only applying a marker is a contradiction: asking for one, or a parameter that happens
+    # to share its name, is not.
+    _plant(tmp_path, {"tests/unit/test_ok.py": (
+        "import pytest\n\n@pytest.mark.parametrize('e2e', [1])\n"
+        "def test_x(e2e, request):\n"
+        "    assert request.node.get_closest_marker('e2e') is None\n"
+        "    assert 'component' not in [m.name for m in request.node.iter_markers()]\n")})
     assert layout_problems(tmp_path) == []
 
 

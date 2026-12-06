@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import main as cli
+from tests.event_wait import scaled
 
 DOCKER_SOCK = "/var/run/docker.sock"
 REAL_DOCKER = shutil.which("docker")
@@ -48,13 +49,13 @@ def _docker_available() -> bool:
     if not REAL_DOCKER or not Path(DOCKER_SOCK).is_socket():
         return False
     return subprocess.run([REAL_DOCKER, "version"],
-                          capture_output=True, timeout=10).returncode == 0
+                          capture_output=True, timeout=scaled(10)).returncode == 0
 
 
 def _local_image() -> str | None:
     for image in CANDIDATE_IMAGES:
         if subprocess.run([REAL_DOCKER, "image", "inspect", image],
-                          capture_output=True, timeout=30).returncode == 0:
+                          capture_output=True, timeout=scaled(30)).returncode == 0:
             return image
     return None
 
@@ -82,20 +83,20 @@ def dead_container():
          "--label", "ralphd.role=sibling", image,
          "sh", "-c", f"echo {STDOUT_LINE}; echo {STDERR_LINE} >&2; "
                      f"exit {EXIT_CODE}"],
-        capture_output=True, text=True, timeout=180)
+        capture_output=True, text=True, timeout=scaled(180))
     assert res.returncode == EXIT_CODE, (res.returncode, res.stderr)
     try:
         yield name
     finally:
         subprocess.run([REAL_DOCKER, "rm", "-f", name],
-                       capture_output=True, timeout=120)
+                       capture_output=True, timeout=scaled(120))
 
 
 def test_docker_logs_puts_the_dying_line_on_its_own_stderr(dead_container):
     """The premise the production reader has to cope with."""
     logs = subprocess.run(
         [REAL_DOCKER, "logs", "--tail", "20", dead_container],
-        capture_output=True, text=True, timeout=120)
+        capture_output=True, text=True, timeout=scaled(120))
     assert logs.returncode == 0, logs.stderr
     assert STDOUT_LINE in logs.stdout
     assert STDERR_LINE not in logs.stdout, (

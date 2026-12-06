@@ -21,10 +21,12 @@ from pathlib import Path
 
 import yaml
 
+from ..mockagent import dsl
 from .docker import DockerError
 from .faultproxy import MODES
 
-SCENARIOS = Path(__file__).resolve().parent / "scenarios"
+# the one packaged scenario directory: mockagent's own (L1) and this adapter (L2) read the same files
+SCENARIOS = dsl.SCENARIO_DIR
 CLAUDE_HATS = ("planning", "worker", "verify", "review", "reflect", "steer")
 # the engine's own job.yaml for an L2 scenario: short ladders, no sleeping out a backoff
 JOB = {"iterations": 12, "max_approaches": 3, "on_complete": "exit",
@@ -41,11 +43,8 @@ class RouteFault(RuntimeError):
 
 
 def scenario_text(ref: str | Path) -> str:
-    """A scenario by path, or by bare name from this package's own scenarios."""
-    p = Path(ref)
-    if not p.is_file():
-        p = SCENARIOS / (f"{ref}.yaml" if not str(ref).endswith(".yaml") else str(ref))
-    return p.read_text()
+    """A scenario by path, or by bare name from the one packaged directory (``dsl.resolve``)."""
+    return dsl.resolve(str(ref)).read_text()
 
 
 def last_json(text: str) -> dict:
@@ -170,7 +169,7 @@ class Scenario:
 
     def submit(self, scenario: str | Path, *, frontend: str = "pi", deadline: float | None = None,
                prd: str | None = None) -> Run:
-        """Submit the job for a mockagent scenario file (a path, or a name in l2/scenarios) and
+        """Submit the job for a mockagent scenario file (a path, or a name in the packaged scenarios) and
         wait for its terminal state, or for the deadline, which sends an abort."""
         deadline = deadline or self.deadline
         text = scenario_text(scenario)

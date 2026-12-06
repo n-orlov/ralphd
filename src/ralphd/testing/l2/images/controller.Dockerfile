@@ -1,9 +1,7 @@
-# l2/controller: the L2 controller (a copy of control/, see l2control/)
+# l2/controller: the L2 controller (a copy of control/, see l2control/), on l2/base-controller (its heavy layers,
+# controller.base.Dockerfile). Thin: a copy, so building it on any node takes seconds.
 ARG BASE
 FROM ${BASE}
-COPY requirements-proto.txt /tmp/
-RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt \
- && useradd -u 1000 -m l2 && mkdir /state && chown l2 /state
 COPY l2control /app/l2control
 WORKDIR /app
 USER l2

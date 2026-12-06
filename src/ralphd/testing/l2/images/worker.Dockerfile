@@ -1,15 +1,11 @@
 # l2/worker: the L2 worker process, the ralphd wheel in a venv, and mockagent's launchers as
-# `pi`, `claude` and `codex` (the agents the engine finds first on PATH)
+# `pi`, `claude` and `codex` (the agents the engine finds first on PATH), on l2/base-worker (worker.base.Dockerfile).
+# Thin: the wheel without dependencies and a copy, so building it on any node takes seconds.
 ARG BASE
 FROM ${BASE}
-RUN apt-get update && apt-get install -y --no-install-recommends git \
- && rm -rf /var/lib/apt/lists/*
-COPY requirements-proto.txt /tmp/
-RUN pip install --no-cache-dir -q -r /tmp/requirements-proto.txt
 COPY wheels/ /tmp/wheels/
-RUN python -m venv /opt/ralphd && /opt/ralphd/bin/pip install --no-cache-dir -q /tmp/wheels/ralphd-*.whl \
- && mkdir -p /opt/mockagent/bin && /opt/ralphd/bin/python -m ralphd.testing.mockagent launchers /opt/mockagent/bin \
- && useradd -u 1000 -m l2 && mkdir /state && chown l2 /state
+RUN /opt/ralphd/bin/pip install --no-cache-dir -q --no-deps /tmp/wheels/ralphd-*.whl \
+ && mkdir -p /opt/mockagent/bin && /opt/ralphd/bin/python -m ralphd.testing.mockagent launchers /opt/mockagent/bin
 COPY l2control /app/l2control
 WORKDIR /app
 USER l2

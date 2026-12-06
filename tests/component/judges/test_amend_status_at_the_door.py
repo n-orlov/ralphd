@@ -29,6 +29,7 @@ from ralphd.engine import loop as loop_mod
 from ralphd.engine.state import (AMENDMENT_REFUSED_EVENT, atomic_write_json,
                                  outstanding_refused_rulings, write_amendment)
 from tests.conftest import make_supervisor
+from tests.event_wait import scaled
 
 RUN = "tst-door"
 ILLEGAL_REASON = "illegal transition"
@@ -445,12 +446,12 @@ def test_the_engines_status_ruling_route_answers_503_on_an_unreadable_record(
     try:
         url = (f"http://127.0.0.1:{eng.port}/tasks/001/status-ruling"
                "?status=skipped")
-        with urllib.request.urlopen(url, timeout=5) as r:
+        with urllib.request.urlopen(url, timeout=scaled(5)) as r:
             assert json.loads(r.read())["authoritative"] is True
         for cached in (True, False):
             undo = _break_engine_record(eng, "garbage", cached=cached)
             with pytest.raises(urllib.error.HTTPError) as err:
-                urllib.request.urlopen(url, timeout=5)
+                urllib.request.urlopen(url, timeout=scaled(5))
             undo()
             assert err.value.code == 503
             body = json.loads(err.value.read())
@@ -460,7 +461,7 @@ def test_the_engines_status_ruling_route_answers_503_on_an_unreadable_record(
         # A record that does not exist (no plan yet) is a fact, not
         # ignorance: authoritative, the id simply absent.
         eng.run.tasks_file.unlink()
-        with urllib.request.urlopen(url, timeout=5) as r:
+        with urllib.request.urlopen(url, timeout=scaled(5)) as r:
             got = json.loads(r.read())
         assert (got["authoritative"], got["found"], got["current"]) == (
             True, False, None)
@@ -478,7 +479,7 @@ def test_the_engines_status_ruling_route_decides_and_writes_nothing(tmp_path):
         def ask(task, status, reason=""):
             url = (f"http://127.0.0.1:{eng.port}/tasks/{task}/status-ruling"
                    f"?status={status}&reason={reason}")
-            with urllib.request.urlopen(url, timeout=5) as r:
+            with urllib.request.urlopen(url, timeout=scaled(5)) as r:
                 return json.loads(r.read())
 
         no = ask("001", "pending")
@@ -600,7 +601,7 @@ def test_the_route_answers_503_not_500_on_a_non_utf8_record(tmp_path):
                 _break_engine_record(eng, "garbage", cached=cached)
                 eng.run.tasks_file.write_bytes(raw)
                 with pytest.raises(urllib.error.HTTPError) as err:
-                    urllib.request.urlopen(url, timeout=5)
+                    urllib.request.urlopen(url, timeout=scaled(5))
                 assert err.value.code == 503, raw
                 assert "task record unreadable" in err.value.read().decode()
     finally:
@@ -622,14 +623,14 @@ def test_the_route_writes_no_last_good_cache_on_a_broken_record(tmp_path, how):
         url = (f"http://127.0.0.1:{eng.port}/tasks/001/status-ruling"
                "?status=skipped&reason=moot")
         with pytest.raises(urllib.error.HTTPError) as err:
-            urllib.request.urlopen(url, timeout=5)
+            urllib.request.urlopen(url, timeout=scaled(5))
         assert err.value.code == 503
         assert not cache.exists()
         assert sorted(p.name for p in eng.run.root.rglob("*")) == before
         # An existing cache is left byte-for-byte as it was, too.
         cache.write_text('{"version": 1, "tasks": []}')
         with pytest.raises(urllib.error.HTTPError):
-            urllib.request.urlopen(url, timeout=5)
+            urllib.request.urlopen(url, timeout=scaled(5))
         assert cache.read_text() == '{"version": 1, "tasks": []}'
     finally:
         eng.stop()
@@ -641,7 +642,7 @@ def test_the_route_reports_a_null_status_task_as_found_and_refused(tmp_path):
     try:
         url = (f"http://127.0.0.1:{eng.port}/tasks/017/status-ruling"
                "?status=pending")
-        with urllib.request.urlopen(url, timeout=5) as r:
+        with urllib.request.urlopen(url, timeout=scaled(5)) as r:
             got = json.loads(r.read())
         assert (got["authoritative"], got["found"], got["current"],
                 got["allowed"], got["reason"]) == (

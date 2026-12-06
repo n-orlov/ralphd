@@ -1,0 +1,5 @@
+# the ralphd wheel's runtime dependencies (pyproject [project] dependencies), installed in a layer
+# before the wheel so a source change rebuilds only the wheel's layer; a test keeps it equal to pyproject.
+fastapi>=0.110
+uvicorn>=0.29
+pyyaml>=6.0

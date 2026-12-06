@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import RALPHD_ENGINE, wait_hold_entered
+from tests.event_wait import scaled
 from tests.flowlib import wait_engine_exit
 
 
@@ -187,7 +188,7 @@ def test_api_observation_and_idle_lifecycle(engine_factory):
     req = urllib.request.Request(
         f"http://127.0.0.1:{e.port}/events?since=0")
     types = []
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         for raw in resp:
             line = raw.decode().strip()
             if line.startswith("data: "):
@@ -1027,7 +1028,7 @@ def test_api_token_auth(engine_factory, tmp_path, monkeypatch):
     assert exc.value.code == 401
     req = urllib.request.Request(f"http://127.0.0.1:{e.port}/status")
     req.add_header("Authorization", "Bearer sekret")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         assert resp.status == 200
 
 
@@ -1187,7 +1188,7 @@ def test_get_logs_follow_streams_across_iteration_boundaries(engine_factory):
         f"http://127.0.0.1:{e.port}/logs?follow=true&tail=5")
     seen_iteration_numbers = set()
     saw_end_of_stream = False
-    with urllib.request.urlopen(req, timeout=90) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(90)) as resp:
         for raw in resp:
             line = raw.decode().strip()
             if not line:
@@ -1290,7 +1291,7 @@ def test_task_in_progress_visible_while_worker_iteration_running(engine_factory,
     task_events_for_001 = []
     saw_iteration_2_start_idx = None
     saw_iteration_2_end_idx = None
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
         for idx, raw in enumerate(resp):
             line = raw.decode().strip()
             if not line.startswith("data: "):
@@ -1395,7 +1396,7 @@ def test_open_events_reader_does_not_hold_an_exhausted_engine_up(
     req = urllib.request.Request(f"http://127.0.0.1:{e.port}/events?since=0")
     states = []
     deadline = time.time() + 45
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=scaled(60)) as resp:
         hold_file.touch()
         for raw in resp:  # no break on the state: the stream must reach EOF
             assert time.time() < deadline, f"stream never ended: {states}"

@@ -19,6 +19,7 @@ import urllib.request
 import pytest
 
 from tests.conftest import call_ralphctl_in_process
+from tests.event_wait import scaled
 
 VARS_BODY = "SERVER_URL=https://ci.example.test\nBUILD_USER=robot\n"
 ENV_BODY = "SERVER_TOKEN=tok-env-not-the-vars-file\n"
@@ -29,7 +30,7 @@ def _call(port, method, path, body=None):
         f"http://127.0.0.1:{port}{path}", method=method, data=body,
         headers={"Content-Type": "text/plain"} if body is not None else {})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()

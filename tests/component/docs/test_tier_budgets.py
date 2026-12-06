@@ -36,6 +36,10 @@ import pytest
 
 from tests import tier_layers
 
+# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
+# tests carry that session's own bound, not the global 120 s per-test timeout.
+pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TESTING_DOC = REPO_ROOT / "docs" / "testing.md"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -1216,6 +1220,117 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # origin/main ref), and test_engine_uid_boundary.py's cross-thread root-window node goes with
     # the privsep.py change it covered (reverted: outside F), measured `-m fast --collect-only`
     # -> 10203/623, `-m smoke` -> 8298/492.
+    # Cure 01-03: +37 layout-guard nodes in test_test_layout_guard.py (a test module in a
+    # first-party directory outside tests/, by path, including ones named like generated trees,
+    # and virtualenvs, other checkouts and root-level outputs skipped by identity), measured
+    # `-m fast --collect-only` -> 10240/623, `-m smoke` -> 8335/492.
+    # Cure 01-03 retry: +13 layout-guard nodes (git decides what is first-party: a tracked
+    # environment fixture never exempts a tracked test module), measured `-m fast --collect-only`
+    # -> 10253/623, `-m smoke` -> 8348/492.
+    # Cure 01-01: +15 arm64-worker guard nodes in tests/unit/test_jenkinsfile_guard.py, measured
+    # `-m fast --collect-only` -> 10268/623.
+    # Cure 01-01 retry: +43 arm64-worker guard and run-requirement nodes in
+    # tests/unit/test_jenkinsfile_guard.py, measured `-m fast --collect-only` -> 10311/623.
+    # Cure 01-01 second retry: +7 dispatch-shadow nodes in tests/unit/test_jenkinsfile_guard.py and
+    # +7 arm64 tier-run nodes in tests/component/docs/test_jenkinsfile_gate_guard.py, measured
+    # `-m fast --collect-only` -> 10325/623, `-m smoke` -> 8355/492.
+    # Cure 01-02: +6 delivery nodes in tests/component/docs/test_wheelhouse.py and +12 per-architecture
+    # wheelhouse guard nodes in tests/component/docs/test_jenkinsfile_gate_guard.py, measured
+    # `-m fast --collect-only` -> 10343/623, `-m smoke` -> 8373/492.
+    # Cure 01-02 retry: +10 arm64-worker wheelhouse nodes in tests/unit/test_jenkinsfile_guard.py,
+    # +9 only-Prepare-builds nodes in tests/component/docs/test_jenkinsfile_gate_guard.py and +6
+    # cold arm64 worker nodes in tests/component/docs/test_wheelhouse.py, measured
+    # `-m fast --collect-only` -> 10368/623, `-m smoke` -> 8388/492.
+    # Cure 01-03: +1 root-anchored packaging-ignore node in tests/component/docs/
+    # test_test_layout_guard.py, measured `-m fast --collect-only` -> 10369/623, `-m smoke` -> 8389/492.
+    # Cure 01-04: +9 lint-lane layout-guard nodes in tests/component/docs/test_jenkinsfile_gate_guard.py,
+    # measured `-m fast --collect-only` -> 10378/623, `-m smoke` -> 8398/492.
+    # Cure 01-07: the same +15 nodes / +1 module, `-m fast --collect-only` -> 10392/624.
+    # Cure 01-08: +20 unit-boundary nodes in tests/component/docs/test_unit_boundary.py, `-m fast
+    # --collect-only` -> 10412/624, `-m smoke` -> 8418/492.
+    # Cure 01-08 retry: +18 unit-boundary nodes (directory entries, descriptors), `-m fast
+    # --collect-only` -> 10430/624, `-m smoke` -> 8436/492.
+    # Cure 01-08 second retry: +30 unit-boundary nodes (bound names, writes below the os module,
+    # __index__ descriptors, real-time loop clocks), `-m fast --collect-only` -> 10460/624,
+    # `-m smoke` -> 8466/492.
+    # Cure 01-09: +10 sleep-ratchet nodes (`delay=` keyword spelling), `-m fast --collect-only`
+    # -> 10470/624, `-m smoke` -> 8476/492.
+    # Cure 01-09 retry: +55 sleep-ratchet nodes (starred, `**` mapping and partial spellings,
+    # planted trees), `-m fast --collect-only` -> 10525/624, `-m smoke` -> 8531/492.
+    # Cure 01-09 third attempt: +44 sleep-ratchet nodes (`dict(...)` of a mapping or pairs, later
+    # keys replacing earlier ones, `|`, conditionals, partial-call keywords), `-m fast
+    # --collect-only` -> 10610/624, `-m smoke` -> 8616/492.
+    # Cure 01-10 retry: +67 ambient-guard nodes (spellings through the value analysis, a conftest,
+    # the runtime backstop), `-m fast --collect-only` -> 10677/623, `-m smoke` -> 8683/492.
+    # Cure 01-10 second retry: +12 ambient-guard nodes (the collection layer and the teardown
+    # report hook), `-m fast --collect-only` -> 10689/623, `-m smoke` -> 8695/492.
+    # Cure 01-11: +19 nodes in tests/component/engine/test_event_wait.py and the Jenkinsfile gate guard
+    # (the configured wait scale under the real hermetic fixture, the per-agent-class scale),
+    # `-m fast --collect-only` -> 10708/623, `-m smoke` -> 8714/492.
+    # Cure 01-12: +3 nodes in tests/component/engine/test_engine_port_zero.py (engines and hubs
+    # started at the same moment on port zero), `-m fast --collect-only` -> 10711/623.
+    # Cure 01-13: +4 nodes in tests/component/distributed/test_l2_scenario.py (one packaged scenario
+    # namespace for mockagent and the L2 adapter), `-m fast --collect-only` -> 10715/624, `-m smoke` -> 8718/492.
+    # Cure 01-01 third attempt: +20 nodes in tests/component/docs/test_jenkinsfile_gate_guard.py (the arm64
+    # wrapper run with recording shims, planted early exits), `-m fast --collect-only` -> 10735/624,
+    # `-m smoke` -> 8738/492.
+    # Cure 01-01 fourth attempt: +16 nodes in test_jenkinsfile_gate_guard.py (the wrapper run in the extended
+    # and main-nightly stage environments, argv recorded one by one), `-m fast --collect-only` -> 10751/624,
+    # `-m smoke` -> 8754/492.
+    # Cure 01-01 fifth attempt: +15 nodes in test_jenkinsfile_gate_guard.py (the wrapper run with the values
+    # a real Arm64 stage sees, bypasses gated on them), `-m fast --collect-only` -> 10766/624, `-m smoke` -> 8769/492.
+    # Task 021: +8 nodes in test_jenkinsfile_gate_guard.py (the fallback-label check and its seven plants),
+    # `-m fast --collect-only` -> 10774/624, `-m smoke` -> 8777/492.
+    # Task 022: +12 nodes in test_jenkinsfile_gate_guard.py (the shard-sizing check, the small-node
+    # resolution and ten plants), `-m fast --collect-only` -> 10786/624, `-m smoke` -> 8789/492.
+    # Cure 01-08 (unit boundary, delegated timers and descriptor opens): +39 nodes in test_unit_boundary.py (11 for openers,
+    # 11 for objects with __index__ and __fspath__), `-m fast --collect-only` -> 10825/624, `-m smoke` -> 8828/492.
+    # Cure 01-09 (sleep ratchet, bool indexes): +42 nodes in test_below_e2e_ratchets.py, `-m fast --collect-only`
+    # -> 10867/624, `-m smoke` -> 8870/492.
+    # Cure 01-09 retry (sleep ratchet, `*` inside an indexed display): +63 nodes in test_below_e2e_ratchets.py,
+    # `-m fast --collect-only` -> 10930/624, `-m smoke` -> 8933/492.
+    # Cure 01-10 (ambient guard, final markers): +3 nodes in test_hermetic_environment.py, `-m fast --collect-only`
+    # -> 10933/624, `-m smoke` -> 8936/492.
+    # Task 025 (the sleep ratchet fails closed): the bool-index selection nodes go, the unprovable-delay table and the
+    # form B and C nodes come in, `-m fast --collect-only` -> 11011/624, `-m smoke` -> 9014/492.
+    # Task 025 retry (names looked up in the scope Python evaluates them in): +37 nodes in test_below_e2e_ratchets.py,
+    # `-m fast --collect-only` -> 11048/624, `-m smoke` -> 9051/492.
+    # Task 026 (fail-closed unit boundary): the table-driven sleep and write nodes and the accepted-form
+    # nodes in test_unit_boundary.py, `-m fast --collect-only` -> 11088/624, `-m smoke` -> 9091/492.
+    # Task 026 retry (identity type checks, symlink and link sources): +12 nodes in test_unit_boundary.py,
+    # `-m fast --collect-only` -> 11100/624, `-m smoke` -> 9103/492.
+    # Task 027: +7 nodes in tests/component/docs/test_wheelhouse.py (the 555/444 mode rule for build
+    # and locate, the two chmod-removal controls, the unreadable-marker message), `-m fast
+    # --collect-only` -> 11116/624, `-m smoke` -> 9119/492.
+    # Cure 01-04 retry (the lint lane's collect-only layout check): +3 nodes in
+    # test_jenkinsfile_gate_guard.py, `-m fast --collect-only` -> 11119/624, `-m smoke` -> 9122/492.
+    # Cure 01-11 retry (a shard's retry takes its own try's wait scale): +10 planted nodes in
+    # test_jenkinsfile_gate_guard.py, `-m fast --collect-only` -> 11133/624, `-m smoke` -> 9136/492.
+    # Cure 01-11 second retry (a reload under the fixture keeps the process's scale): +6 nodes in
+    # test_event_wait.py, `-m fast --collect-only` -> 11139/624, `-m smoke` -> 9142/492.
+    # Cure 01-07 second retry (the lane's RALPHD_REQUIRE_CODEX survives the hermetic fixture): +14 nodes
+    # in test_mockmodel_client_required.py, `-m fast --collect-only` -> 11153/624, `-m smoke` -> 9156/492.
+    # Task 028: +11 nodes (test_report_step_containers.py), `-m fast --collect-only` -> 11164/624, `-m smoke` -> 9167/493.
+    # Task 029: +94 nodes / +2 modules (tests/component/docs/test_host_dependencies.py and
+    # test_host_scripts_on_a_bare_agent.py), measured `-m fast --collect-only` -> 11284/626,
+    # `-m smoke` -> 9279/495.
+    # Task 029 retry (coverage through the step wrapper, ad-hoc docker run is an offence): +9 nodes in
+    # test_host_dependencies.py and test_report_step_containers.py, `-m fast --collect-only` -> 11293/626,
+    # `-m smoke` -> 9288/495.
+    # Task 023: +21 nodes / +1 module (tests/component/docs/test_py_image_index.py), `-m fast --collect-only`
+    # -> 11314/627, `-m smoke` -> 9309/496.
+    # Task 023 retry: +8 nodes (publish platforms in tests/component/distributed/test_l2_images.py and
+    # tests/component/docs/test_host_scripts_on_a_bare_agent.py), `-m fast --collect-only` -> 11322/627,
+    # `-m smoke` -> 9317/496.
+    # Task 024: +17 nodes / +1 module (tests/component/docs/test_gate_concurrency.py, and the lock
+    # nodes in test_jenkinsfile_gate_guard.py), `-m fast --collect-only` -> 11339/628, `-m smoke` -> 9334/497.
+    # Task 030: +9 nodes (the arm64 wrapper guard's machine-name cases in test_jenkinsfile_gate_guard.py),
+    # `-m fast --collect-only` -> 11348/628, `-m smoke` -> 9343/497.
+    # Task 031: +7 nodes in test_unit_boundary.py (two delegated tick-clock sleep rows, two indexed
+    # str-subclass write rows, three open/FileIO resolved-path nodes), measured `-m fast --collect-only`
+    # -> 11355/628, `-m smoke` -> 9350/497.
+    # Task 031 retry: +3 nodes in test_unit_boundary.py (two closefd=False open/FileIO resolved-path
+    # cases, one path-first os.truncate text node), `-m fast --collect-only` -> 11358/628, `-m smoke` -> 9353/497.
     # v0.40.2 (the PRD brief): +3 modules (tests/unit/test_prd_brief.py,
     # tests/component/engine/test_prd_brief_prompts.py, tests/component/cli/
     # test_cli_prd_brief.py), the source-file nodes for engine/prd_brief.py and the
@@ -1223,8 +1338,27 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m smoke` -> 8353/495. Its review fixes (the brief before the step gates,
     # a clean exit only, text-only in a scratch cwd, capped retries) add nodes to
     # those modules and the two runner suites, measured -> 10276/626, 8368/495.
-    "fast": {"tests": 10276, "modules": 626},
-    "smoke": {"tests": 8368, "modules": 495},
+    # Merge of origin/main (v0.40.2 PRD brief) into the cure branch: both sides' nodes, measured `-m fast --collect-only` -> 11431/631, `-m smoke` -> 9423/500, `-m unit` -> 1637/83, `-m component` -> 9818/547.
+    # Cure for the EXTENDED sweep build (job image held below opentelemetry-api 1.46): +1 node in tests/component/install/test_packaging_metadata.py, measured `-m fast --collect-only` -> 11432/631, `-m component` -> 9819/547.
+    # Cure for the EXTENDED sweep build (the arm64 worker's image step on a pool agent whose docker config is owner-only): +2 nodes in tests/component/docs/test_host_scripts_on_a_bare_agent.py, measured `-m fast --collect-only` -> 11434/631, `-m smoke` -> 9425/500, `-m component` -> 9821/547.
+    # Extended shard plan (ci/extended_plan.py): +27 nodes in tests/component/docs/test_extended_plan.py (+1 module) -> fast +27, smoke +27, component +27 over the ceilings above.
+    # The Docker Hub login's guard adds eight unit tests (fast and smoke +8): 11469 and 9460.
+    # The docker tier's prebuilt job base (job-base role, tests/docker_image_share.py): +3 nodes in
+    # tests/component/distributed/test_l2_images.py and +4 in tests/component/engine/test_docker_image_share.py -> fast, smoke +7.
+    # The native-arch image split (one node at a time in Prepare and the images job, ralphd/ci never pushes): planted
+    # guard cases in test_jenkinsfile_guard.py and test_jenkinsfile_gate_guard.py, measured `-m fast --collect-only`
+    # -> 11494/632, `-m smoke` -> 9469/501; the five job-base pin, no-build pull and Check cases -> 11499 and 9474; the AGENT_LABEL resolution-order cases -> 11501 and 9476; the job-base fallback wiring cases -> 11507 and 9482; the collection-timeout guard cases (test_tier_shim_guard, outside smoke) -> 11516; the derived entry points and their two cases -> 11518.
+    # The docker e2e run report (tests/docker_run_report.py): +5 nodes in tests/component/engine/test_docker_run_report.py -> fast 11523, smoke 9487.
+    # The extended plan's placement classes: +6 nodes in tests/component/docs/test_extended_plan.py -> fast 11529, smoke 9493.
+    # Concurrent builds: 4 wheelhouse-publish cases and test_reap_scope.py's 3 (one new module) -> fast 11536/634, smoke 9500/503.
+    # Per-node IO exclusion: 10 Jenkinsfile guard cases and 4 extended-plan io cases -> fast 11550, smoke 9514;
+    # the gate workers' label and gate IO guard cases (22) -> fast 11572, smoke 9536;
+    # the scaled client-timeout helper case -> fast 11573, smoke 9537; +1 for the stage-scale-unlogged gate-guard case -> fast 11574, smoke 9538;
+    # +16 for the scaled-timeouts guard module (15) and the worker-scale-only-for-gate-stages gate-guard case -> fast 11590, smoke 9554.
+    # +2 for the --no-detach slow-API-bind follower cases (E.3) -> fast 11592, smoke 9556.
+    # +2 for the docker-config tree-walk probe cases (E.3, E.6) -> fast 11594, smoke 9558.
+    "fast": {"tests": 11594, "modules": 635},
+    "smoke": {"tests": 9558, "modules": 504},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1251,10 +1385,18 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 020: the Jenkinsfile guard's nodes for the shard-stage shape, measured `-m unit
     # --collect-only` -> 1510/82.
     # Task 016: the Jenkinsfile guard's image-step nodes, measured `-m unit --collect-only` -> 1511/82.
+    # Cure 01-01: +15 arm64-worker guard nodes, measured `-m unit --collect-only` -> 1526/82.
+    # Cure 01-01 retry: +43 arm64-worker guard and run-requirement nodes, measured `-m unit
+    # --collect-only` -> 1569/82.
+    # Cure 01-01 second retry: +7 dispatch-shadow nodes, measured `-m unit --collect-only` -> 1576/82.
+    # Cure 01-02 retry: +10 arm64-worker wheelhouse nodes, measured `-m unit --collect-only` -> 1586/82.
+    # Cure 01-07: +4 planted client-proof arms in the Jenkinsfile guard, measured `-m unit --collect-only` -> 1590/82.
     # v0.40.2: +1 module (tests/unit/test_prd_brief.py) and the source-file nodes for
     # engine/prd_brief.py, measured `-m unit --collect-only` -> 1547/83; its review
     # fixes' retry tests, measured -> 1550/83.
-    "unit": {"tests": 1550, "modules": 83},
+    # The Docker Hub login's guard (eight tests in test_jenkinsfile_guard.py), measured -> 1645/83.
+    # The native-arch image split's unit guards (Prepare one node at a time, no push from ralphd/ci), measured -> 1653/83.
+    "unit": {"tests": 1653, "modules": 83},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1327,11 +1469,79 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only` -> 8690/539.
     # Task 018 retry: +2 product-unchanged nodes, -1 test_engine_uid_boundary.py node (its
     # privsep.py change reverted), measured `-m component --collect-only` -> 8691/539.
+    # Cure 01-03: +37 layout-guard nodes, measured `-m component --collect-only` -> 8728/539.
+    # Cure 01-03 retry: +13 layout-guard nodes, measured `-m component --collect-only` -> 8741/539.
+    # Cure 01-01 second retry: +7 arm64 tier-run nodes in test_jenkinsfile_gate_guard.py, measured
+    # `-m component --collect-only` -> 8748/539.
+    # Cure 01-02: +18 per-architecture wheelhouse nodes, measured `-m component --collect-only`
+    # -> 8766/539.
+    # Cure 01-02 retry: +9 only-Prepare-builds nodes and +6 cold arm64 worker nodes, measured
+    # `-m component --collect-only` -> 8781/539.
+    # Cure 01-03: +1 packaging-ignore node, measured `-m component --collect-only` -> 8782/539.
+    # Cure 01-04: +9 lint-lane layout-guard nodes, measured `-m component --collect-only` -> 8791/539.
+    # Cure 01-05: +11 shim-guard nodes for the nightly-only reference (test_tier_shim_guard.py), measured
+    # `-m component --collect-only` -> 8802/539.
+    # Cure 01-06: +9 overlapping-scenario nodes in test_l2_scenario.py, measured
+    # `-m component --collect-only` -> 8811/539.
+    # Cure 01-07: +15 nodes / +1 module (test_mockmodel_client_required.py), measured
+    # `-m component --collect-only` -> 8826/540.
+    # Cure 01-08: +20 unit-boundary nodes (test_unit_boundary.py), measured
+    # `-m component --collect-only` -> 8846/540.
+    # Cure 01-08 retry: +18 unit-boundary nodes (test_unit_boundary.py), measured
+    # `-m component --collect-only` -> 8864/540.
+    # Cure 01-08 second retry: +30 unit-boundary nodes (test_unit_boundary.py), measured
+    # `-m component --collect-only` -> 8894/540.
+    # Cure 01-09: +10 sleep-ratchet nodes, measured `-m component --collect-only` -> 8904/540.
+    # Cure 01-09 retry: +55 sleep-ratchet nodes, measured `-m component --collect-only` -> 8959/540.
+    # Cure 01-10: +41 ambient-guard nodes, `-m component --collect-only` -> 9044/540.
+    # Cure 01-10 retry: +67 ambient-guard nodes, `-m component --collect-only` -> 9111/540.
+    # Cure 01-10 second retry: +12 ambient-guard nodes, `-m component --collect-only` -> 9123/540.
+    # Cure 01-11: +19 nodes (test_event_wait.py, test_jenkinsfile_gate_guard.py), `-m component --collect-only` -> 9142/540.
+    # Cure 01-12: +3 nodes in test_engine_port_zero.py, `-m component --collect-only` -> 9145/540.
+    # Cure 01-13: +4 nodes in test_l2_scenario.py, `-m component --collect-only` -> 9149/540.
+    # Cure 01-01 fourth attempt: +16 nodes in test_jenkinsfile_gate_guard.py, `-m component --collect-only` -> 9185/540.
+    # Cure 01-01 fifth attempt: +15 nodes in test_jenkinsfile_gate_guard.py, `-m component --collect-only` -> 9200/540.
+    # Task 021: +8 nodes in test_jenkinsfile_gate_guard.py, `-m component --collect-only` -> 9208/540.
+    # Task 022: +12 nodes in test_jenkinsfile_gate_guard.py, `-m component --collect-only` -> 9220/540.
+    # Cure 01-08: +39 nodes in test_unit_boundary.py, `-m component --collect-only` -> 9259/540.
+    # Cure 01-09: +42 nodes in test_below_e2e_ratchets.py, `-m component --collect-only` -> 9301/540.
+    # Cure 01-09 retry: +63 nodes in test_below_e2e_ratchets.py, `-m component --collect-only` -> 9364/540.
+    # Cure 01-10: +3 nodes in test_hermetic_environment.py, `-m component --collect-only` -> 9367/540.
+    # Task 025: the same nodes in test_below_e2e_ratchets.py, `-m component --collect-only` -> 9445/540.
+    # Task 025 retry: +37 nodes in test_below_e2e_ratchets.py, `-m component --collect-only` -> 9482/540.
+    # Task 026: the same nodes in test_unit_boundary.py, `-m component --collect-only` -> 9522/540.
+    # Task 026 retry: +12 nodes in test_unit_boundary.py, `-m component --collect-only` -> 9534/540.
+    # Task 027: the same +7 nodes in test_wheelhouse.py, `-m component --collect-only` -> 9550/540.
+    # Cure 01-04 retry: the same +3 nodes, `-m component --collect-only` -> 9553/540.
+    # Cure 01-07 retry: +4 nodes in test_merge_junit.py (a skip a pass supersedes), `-m component --collect-only` -> 9557/540.
+    # Cure 01-11 retry: the same +10 nodes, `-m component --collect-only` -> 9567/540.
+    # Cure 01-11 second retry: the same +6 nodes, `-m component --collect-only` -> 9573/540.
+    # Cure 01-07 second retry: the same +14 nodes, `-m component --collect-only` -> 9587/540.
+    # Task 028: +11 nodes / +1 module (tests/component/docs/test_report_step_containers.py), measured
+    # `-m component --collect-only` -> 9598/541 (fast 11164/624, smoke 9167/493).
+    # Task 029: the same +94 nodes / +2 modules, measured `-m component --collect-only` -> 9710/543.
+    # Task 029 retry: the same +9 nodes, measured `-m component --collect-only` -> 9719/543.
+    # Task 023: the same +21 nodes / +1 module, `-m component --collect-only` -> 9740/544.
+    # Task 023 retry: the same +8 nodes, `-m component --collect-only` -> 9748/544.
+    # Task 024: the same +17 nodes / +1 module, `-m component --collect-only` -> 9765/545.
+    # Task 030: the same +9 nodes, `-m component --collect-only` -> 9774/545.
+    # Task 031: the same +7 nodes, `-m component --collect-only` -> 9781/545.
+    # Task 031 retry: the same +3 nodes, `-m component --collect-only` -> 9784/545.
     # v0.40.2: +2 modules (tests/component/engine/test_prd_brief_prompts.py,
     # tests/component/cli/test_cli_prd_brief.py) and the mockagent `brief` hat's
     # nodes, measured `-m component --collect-only` -> 8713/541; its review fixes'
     # loop, fault and runner tests, measured -> 8725/541.
-    "component": {"tests": 8725, "modules": 541},
+    # +27 nodes and +1 module for the extended plan, ci/extended_plan.py (see above).
+    # +7 nodes for the docker tier's prebuilt job base (see above).
+    # The native-arch image split's planted gate-guard cases, measured `-m component --collect-only` -> 9865/548; the five job-base pin, no-build pull and Check cases -> 9870; the AGENT_LABEL resolution-order cases -> 9872; the job-base fallback wiring cases -> 9878; the collection-timeout guard cases -> 9887; the derived entry points and their two cases -> 9889.
+    # The docker e2e run report's five cases -> 9894; the extended plan's six placement cases -> 9900;
+    # concurrent builds' wheelhouse-publish and reaper-scope cases -> 9907.
+    # the per-node IO exclusion's guard and plan cases -> 9921; the gate workers' guard cases -> 9943; the scaled
+    # client-timeout helper case -> 9944; +1 stage-scale-unlogged gate-guard case -> 9945;
+    # +16 scaled-timeouts guard module (15) and worker-scale-only-for-gate-stages gate-guard case -> 9961.
+    # +2 --no-detach slow-API-bind follower cases (E.3) -> 9963.
+    # +2 docker-config tree-walk probe cases (E.3, E.6) -> 9965.
+    "component": {"tests": 9965, "modules": 551},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
@@ -1344,7 +1554,20 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # measured `-m e2e --collect-only` -> 159/40.
     # Task 014: +5 nodes / +2 modules (tests/e2e/test_cli_logs_pty_termios.py and
     # test_cli_logs_signal.py, moved from component/cli), measured `-m e2e --collect-only` -> 164/42.
-    "e2e": {"tests": 164, "modules": 42},
+    # Cure 01-01: +2 nodes / +1 module (tests/e2e/test_l2_arm64_worker_docker.py), measured
+    # `-m e2e --collect-only` -> 166/43.
+    # Cure 01-06: +3 gate nodes in test_l2_scenarios_docker.py (scenarios at once on one stack),
+    # measured `-m e2e --collect-only` -> 169/43.
+    # Cure 01-02 retry: +8 unit nodes in test_jenkinsfile_guard.py (Arm64 bounds caught, image script
+    # mutations) and +14 component nodes in test_jenkinsfile_gate_guard.py, test_wheelhouse.py and
+    # test_l2_images.py (cache-only arm64 image check, image role subset), measured `--collect-only`
+    # -> fast 11186, smoke 9181, unit 1598, component 9612.
+    # Task 028 retry: +4 component nodes in test_report_step_containers.py (no bash on the agent,
+    # reap and coverage under the agent PATH, the post block's sh steps), measured `--collect-only`
+    # -> fast 11190, smoke 9185, component 9616.
+    # The browser hub split (tests/e2e/test_browser_hub.py into three modules by theme, so the
+    # extended browser shards run them side by side): +0 nodes / +2 modules -> 169/45.
+    "e2e": {"tests": 169, "modules": 45},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import ui_server
+from tests.event_wait import scaled
 
 
 @pytest.fixture
@@ -48,7 +49,7 @@ def _get(base: str, path: str, headers: dict | None = None):
     """Returns (status, headers, body bytes)."""
     req = urllib.request.Request(f"{base}{path}", headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(5)) as resp:
             return resp.status, resp.headers, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read()

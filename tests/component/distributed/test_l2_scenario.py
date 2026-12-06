@@ -209,6 +209,55 @@ def test_the_shipped_scenario_files_name_their_expected_state():
         assert dsl.load(str(SCENARIOS / f"{name}.yaml")).name == name
 
 
+# ---- one packaged scenario namespace (PRD B.1, DoD 2) ------------------------------------------
+SHIPPED_L2_NAMES = ("happy", "agent-fail", "agent-hang")
+
+
+def _l1_text(name):
+    """What L1 mockagent reads for ``MOCKAGENT_SCENARIO=<name>``."""
+    from ralphd.testing.mockagent import dsl
+    return dsl.resolve(name).read_text()
+
+
+def test_one_packaged_name_resolves_to_the_same_definition_through_both_entry_points():
+    from ralphd.testing.mockagent import dsl
+    for name in SHIPPED_L2_NAMES:
+        assert scenario_text(name) == _l1_text(name)
+        assert dsl.resolve(name) == SCENARIOS / f"{name}.yaml"
+        assert name in dsl.list_scenarios()
+        assert dsl.load(name).name == name
+
+
+def test_the_l2_adapter_reads_the_directory_mockagent_lists_and_no_other():
+    import subprocess
+    import sys
+    from ralphd.testing.mockagent import dsl
+    from ralphd.testing.l2 import scenario as l2_scenario
+    assert SCENARIOS == dsl.SCENARIO_DIR
+    assert l2_scenario.SCENARIOS is dsl.SCENARIO_DIR
+    assert not list(l2_scenario.Path(l2_scenario.__file__).parent.rglob("*.yaml"))
+    listed = subprocess.run([sys.executable, "-m", "ralphd.testing.mockagent", "list"],
+                            capture_output=True, text=True, timeout=60, check=True).stdout.split()
+    assert set(SHIPPED_L2_NAMES) <= set(listed)
+
+
+def test_an_l1_hat_scenario_resolves_through_the_l2_adapter_and_a_yaml_suffix_works_in_both():
+    for name in ("hat-worker", "hat-review"):
+        assert scenario_text(name) == _l1_text(name)
+    assert scenario_text("happy.yaml") == scenario_text("happy") == _l1_text("happy.yaml")
+
+
+def test_a_path_is_read_the_same_way_by_both_entry_points_and_an_unknown_name_fails_in_both(tmp_path):
+    from ralphd.testing.mockagent import dsl
+    mine = tmp_path / "mine.yaml"
+    mine.write_text("name: mine\nexpect: {state: succeeded}\nphases: {}\n")
+    assert scenario_text(mine) == _l1_text(str(mine)) == mine.read_text()
+    with pytest.raises(dsl.ScenarioError):
+        dsl.resolve("no-such-scenario")
+    with pytest.raises(dsl.ScenarioError):
+        scenario_text("no-such-scenario")
+
+
 # ---- a scenario's route and its faults ---------------------------------------------------------
 def test_a_scenario_without_a_fault_goes_straight_to_the_controller(rig):
     daemon, stack = rig
@@ -374,14 +423,15 @@ def test_an_unknown_variant_is_refused(tmp_path):
 
 def test_the_variants_are_built_from_the_wheel_and_not_planned_with_the_stack(tmp_path):
     daemon, stack = make_stack(tmp_path)
-    assert set(stack.images.planned) == {"controller", "worker", "cli", "git"}
+    assert set(stack.images.planned) == {"controller", "worker", "cli", "git",
+                                         "base-controller", "base-worker", "base-cli"}
     stack.images.plan_role("worker-pipx")
     stack.images.plan_role("worker-pipuser")
     for role in ("worker-pipx", "worker-pipuser"):
         ctx = stack.images.planned[role].ctx
         assert list((ctx / "wheels").glob("ralphd-*.whl")), role
         assert (ctx / "Dockerfile").read_text().count("/tmp/wheels/ralphd-") >= 1
-    base = {r: stack.images.planned[r].base for r in ("worker-pipx", "worker-pipuser")}
+    base = {r: stack.images.planned[f"base-{r}"].base for r in ("worker-pipx", "worker-pipuser")}
     assert base["worker-pipx"].startswith("python:3.12-slim@")
     assert base["worker-pipuser"].startswith("python:3.11-slim@"), "the Python floor"
 
@@ -413,3 +463,117 @@ def test_each_of_the_six_variants_has_an_image_from_the_wheel_and_one_e2e_node(t
         pythons.add(m.group(1) if m else "distribution")
     # the floor and the newest supported Python, and the self-dev host's own interpreter
     assert {"3.11", "3.14"} <= pythons and "distribution" in pythons, pythons
+
+
+# ---- overlapping scenarios on one stack (PRD D.5, DoD 4) ---------------------------------------
+def barrier_on_submit(stack, monkeypatch, parties: int) -> threading.Barrier:
+    """Make every `submit` wait until `parties` submits are waiting. A run that serialized the
+    scenarios would never reach the barrier, and the wait would time out."""
+    gate = threading.Barrier(parties, timeout=20)
+    real = stack.exec
+
+    def spy(role, *args, input=None, **kw):
+        if input and "submit" in args:
+            gate.wait()
+        return real(role, *args, input=input, **kw)
+
+    monkeypatch.setattr(stack, "exec", spy)
+    return gate
+
+
+@pytest.mark.parametrize("names", [["happy", "agent-fail", "happy"], ["happy", "happy"],
+                                   ["agent-fail", "happy", "happy", "agent-fail"]])
+def test_overlapping_scenarios_are_all_in_flight_at_once_on_the_one_stack(
+        tmp_path, monkeypatch, names):
+    daemon, stack = make_stack(tmp_path)
+    barrier_on_submit(stack, monkeypatch, len(names))
+    before = daemon.commands("run"), daemon.commands("network"), daemon.commands("volume")
+    with stack.overlapping(names) as at_once:
+        assert at_once.in_flight_peak == len(names) and stack.peak == len(names)
+        assert [r.scenario for r in at_once.runs] == at_once.scenarios
+        want = {"happy": "succeeded", "agent-fail": "failed"}
+        assert [r.expected for r in at_once.runs] == [want[n] for n in names]
+        assert len({sc.id for sc in at_once.scenarios}) == len(names)
+        for sc in at_once.scenarios:        # still open: its label is on the worker it was given
+            assert sc.ns in daemon.worker_labels[sc.worker]
+    assert (daemon.commands("run"), daemon.commands("network"),
+            daemon.commands("volume")) == before, "no second stack, no container of its own"
+    assert all(not v for v in daemon.worker_labels.values()) and stack._open == 0
+
+
+def test_overlapping_scenarios_on_one_worker_each_hold_their_own_label(tmp_path, monkeypatch):
+    daemon, stack = make_stack(tmp_path)
+    barrier_on_submit(stack, monkeypatch, 3)
+    with stack.overlapping(["happy"] * 3, workers=["worker-1"] * 3) as at_once:
+        assert daemon.worker_labels["worker-1"] == {sc.ns for sc in at_once.scenarios}
+        assert len(daemon.worker_labels["worker-1"]) == 3
+    assert daemon.worker_labels["worker-1"] == set()
+
+
+@pytest.mark.parametrize("bound", [1, 2, 5])
+def test_overlap_keeps_to_the_bound_and_refuses_more_names_than_slots(tmp_path, monkeypatch, bound):
+    daemon, stack = make_stack(tmp_path, concurrency=bound)
+    with pytest.raises(ValueError, match="RALPHD_L2_CONCURRENCY"):
+        with stack.overlapping(["happy"] * (bound + 1)):
+            raise AssertionError("opened more scenarios than the bound")
+    assert stack.peak == 0 and not daemon.worker_labels.get("worker-1")
+    barrier_on_submit(stack, monkeypatch, bound)
+    with stack.overlapping(["happy"] * bound) as at_once:
+        assert at_once.in_flight_peak == bound == stack.peak
+    with pytest.raises(ValueError):
+        with stack.overlapping([]):
+            raise AssertionError("an empty overlap is no overlap")
+    with pytest.raises(ValueError):
+        with stack.overlapping(["happy"], workers=["worker-1", "worker-2"]):
+            raise AssertionError("one worker per name")
+
+
+def test_overlap_releases_every_scenario_when_one_submit_fails(tmp_path, monkeypatch):
+    daemon, stack = make_stack(tmp_path)
+    real = stack.exec
+    seen = []
+
+    def spy(role, *args, input=None, **kw):
+        if input and "submit" in args:
+            seen.append(json.loads(input)["job_id"])
+            if len(seen) == 2:
+                raise RuntimeError("the controller dropped this submit")
+        return real(role, *args, input=input, **kw)
+
+    monkeypatch.setattr(stack, "exec", spy)
+    with pytest.raises(RuntimeError, match="dropped"):
+        with stack.overlapping(["happy", "happy", "agent-fail"]):
+            raise AssertionError("a failed submit must not hand back an overlap")
+    assert len(seen) == 3 and stack._open == 0
+    assert all(not v for v in daemon.worker_labels.values())
+
+
+def test_the_gate_selects_a_node_that_overlaps_scenarios_on_the_session_stack():
+    import ast
+    import json as _json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    plan = _json.loads((root / "ci/shard-plan.json").read_text())["selections"]["e2e-gate"]
+    modules = [m for shard in plan["shards"] for m in shard["modules"]]
+    assert "tests/e2e/test_l2_scenarios_docker.py" in modules
+    tree = ast.parse((root / "tests/e2e/test_l2_scenarios_docker.py").read_text())
+    nodes = {n.name: n for n in tree.body
+             if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
+    # the three first scenarios are kept under their own names
+    assert {"test_happy_path_reaches_succeeded_read_back_through_the_controller",
+            "test_an_agent_failure_ends_failed",
+            "test_an_agent_hang_ends_at_the_deadline_with_an_abort"} <= set(nodes)
+    overlapping = [n for name, n in nodes.items() if "at_once" in name]
+    assert len(overlapping) >= 2
+    for node in overlapping:
+        assert [a.arg for a in node.args.args] == ["l2_stack"], "the session's one stack"
+        calls = {c.func.attr for c in ast.walk(node)
+                 if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)}
+        assert "overlapping" in calls and "crosstalk" in calls, node.name
+        assert not {"up", "Stack"} & calls and not any(
+            isinstance(c, ast.Name) and c.id == "Stack" for c in ast.walk(node)), (
+            f"{node.name}: a stack of its own does not show use of the shared one")
+    marks = [ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)
+             and any(getattr(t, "id", "") == "pytestmark" for t in n.targets)]
+    assert "pytest.mark.gate" in marks[0] and "pytest.mark.docker" in marks[0]

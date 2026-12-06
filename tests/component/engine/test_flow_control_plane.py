@@ -46,6 +46,7 @@ import urllib.error
 import urllib.request
 
 from tests.flowlib import assert_step_sequence, flow_steps, wait_engine_exit
+from tests.event_wait import scaled
 
 API_TOKEN = "flow-control-plane-api-token"
 CONTROL_TOKEN = "flow-control-plane-control-token"
@@ -90,7 +91,7 @@ def _request(run, method: str, path: str, *, api_token: str | None = None,
     if control_token is not None:
         req.add_header("X-Ralphd-Control-Token", control_token)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()

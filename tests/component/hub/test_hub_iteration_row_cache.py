@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import ui_server
+from tests.event_wait import scaled
 
 N_ITERATIONS = 300
 
@@ -64,7 +65,7 @@ def _get(base: str, path: str):
     cache's effect."""
     req = urllib.request.Request(f"{base}{path}")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=scaled(10)) as resp:
             return resp.status, json.loads(resp.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read())

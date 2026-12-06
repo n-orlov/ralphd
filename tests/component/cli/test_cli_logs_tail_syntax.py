@@ -25,6 +25,7 @@ import pytest
 
 from ralphd.cli.main import _preprocess_logs_argv
 from tests.conftest import call_ralphctl_in_process
+from tests.event_wait import scaled
 
 
 def _in_process_ralphctl(run, capsys):
@@ -39,7 +40,7 @@ def _wait_api_ready(port: int, timeout: float = 20) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1)
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=scaled(1))
             return
         except (urllib.error.URLError, ConnectionError):
             time.sleep(0.1)

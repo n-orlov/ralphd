@@ -32,6 +32,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,7 +86,19 @@ def name(root: Path, *, python: str | None = None, machine: str | None = None) -
 
 
 def is_complete(path: Path) -> bool:
-    return (Path(path) / COMPLETE).is_file()
+    """Whether ``path`` holds the `.complete` marker. A marker this user may not read is not
+    "missing": it exits with one message naming the marker and the uid (never a traceback, and
+    never the misleading "not a complete wheelhouse"), because the cure is the tree's modes."""
+    marker = Path(path) / COMPLETE
+    try:
+        return stat.S_ISREG(os.stat(marker).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except PermissionError:
+        raise SystemExit(
+            f"ci/wheelhouse.py: cannot read the wheelhouse marker {marker}: permission denied "
+            f"for uid {os.getuid()} (a wheelhouse tree must be readable by every user, "
+            "docs/ci.md 'The wheelhouse')") from None
 
 
 def _run(argv: list[str], **kw) -> None:
@@ -113,6 +126,7 @@ def build(root: Path, out_root: Path, *, pip_args: Sequence[str] = (),
         _run([sys.executable, "-m", "pip", "wheel", "--quiet", "--wheel-dir", str(tmp),
               "--requirement", str(listing), *pip_args])
         (tmp / COMPLETE).write_text(target + "\n")
+        readable(tmp)
         if final.exists():
             shutil.rmtree(final)
         os.replace(tmp, final)
@@ -120,6 +134,18 @@ def build(root: Path, out_root: Path, *, pip_args: Sequence[str] = (),
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
     return final
+
+
+def readable(directory: Path) -> None:
+    """Let every user read ``directory`` and its files and enter its directories (mkdtemp makes it
+    0700). The lane that installs from a wheelhouse runs as uid 1000 (ci/jenkins-lane-entry.sh),
+    which on some agents is not the agent's user that built it."""
+    directory = Path(directory)
+    for path in [directory, *directory.rglob("*")]:
+        if path.is_symlink():
+            continue
+        extra = 0o555 if path.is_dir() else 0o444
+        path.chmod(path.stat().st_mode | extra)
 
 
 def _req_name(req: str) -> str:

@@ -18,19 +18,99 @@ build's counts: look at the Jenkins build itself.
   request's branch is built as a branch). There is no fork trust gate: only
   branches of this repository are ever built.
 - **Agents:** every stage that takes a node takes its label from a Jenkins parameter
-  (below). They default to `ralphd-dedicated`, one dedicated 8-CPU node reserved for
+  (below), else from the site's `RALPHD_CI_*` globals, and fall back to `ralphd-dedicated`, one dedicated 8-CPU node reserved for
   this project's builds, where the agent user can run Docker (root-equivalent
   on that host, which is fine only because every build is trusted code). With no
   parameter set, the gate runs green on that one agent: a node with one executor
   runs its shard stages one after the other. Every shard and lane runs in its own
   container through that Docker.
-- Builds of one branch never overlap (`disableConcurrentBuilds`); a build is
-  never cancelled by a newer push, it finishes and the next one starts.
+- Builds may run at the same time, of one branch too: a newer push starts its
+  own build beside the running one, which is never cancelled. Fleet capacity is
+  the throttle; stages queue for executors (see [Concurrent builds](#concurrent-builds)).
 - There is no lock across builds. The one lock is per resource and only the L2
   stages take it (see [Placement](#placement-labels-lock-and-retry)).
 - The workspace persists between builds, so the Prepare stage first hands back
-  whatever the previous build's containers wrote (`ci/jenkins-reap.sh`) and
+  whatever this workspace's earlier containers wrote (`ci/jenkins-reap.sh`) and
   then cleans to the checkout (`git clean -ffdx`).
+
+### Concurrent builds
+
+Two builds of one branch on one agent get two workspaces (`<job>` and `<job>@2`), and nothing a
+build creates is shared with a neighbour except where it is safe to share:
+
+- `ci/jenkins-reap.sh` removes only the containers labelled with this build's own `BUILD_TAG` or
+  `RALPHD_RUN_ID` (both carry the build number and the shard), never by name, never node-wide and
+  never by prune, and chowns only `$WORKSPACE` (`tests/component/docs/test_reap_scope.py`).
+- Lane containers are named `ralphd-ci-<BUILD_TAG>-<lane>`; a docker shard's images are tagged
+  `ralphd:test-<RALPHD_RUN_ID>`; the L2 stacks label every container, network and volume with their
+  own attempt id and remove by that label. The one published host port (an L2 stack's)
+  is docker's ephemeral pick (`-p <ip>::<port>`), never a fixed number.
+- The wheelhouse cache under `.ralphd-wheelhouse/` is shared by every workspace of the agent. Two
+  builds may publish the same `<hash>-<arch>` at once: each copies into a temp directory of its own
+  and renames it onto the name, an atomic `rename(2)`, so the name only ever holds a whole copy (the
+  loser's copy, moved inside the winner's, is taken back out); a complete wheelhouse is never
+  removed or replaced (`tests/component/docs/test_wheelhouse.py`).
+- Registry tags are content hashes (the image step's plan), so two builds pushing one tag push the
+  same image.
+- The L2 lock is per node (`ralphd-l2-<node>`) and is taken across builds and jobs alike, and so
+  are the IO slots (`ralphd-io-<node>-<n>`, see "The IO exclusion"): a browser shard of one build
+  never runs beside a docker-host shard of another on the same node.
+- The report reads the Allure history of the last *completed* build (`lastCompleted()`, optional):
+  a neighbour still running is skipped, and none at all starts a fresh history.
+
+## The agent contract
+
+A CI agent is assumed to provide a docker daemon, a docker CLI (the statically linked one the repository
+ships is enough), git and a POSIX sh, and nothing else: no python3, pip, uv, java, node, curl, jq or
+bash on the agent, and no host library a tool would link against. Which agent a stage lands on is
+whatever is free, so a step that leans on what one agent happens to have installed passes on that agent
+and fails on the next (builds 9, 10, 12 and 14 each failed on a different host tool this way).
+
+Every script the Jenkinsfile runs outside a lane container is therefore a `#!/bin/sh` script that
+parses under a POSIX shell that is not bash, and its command words come from one documented list.
+Everything else runs inside a throwaway container of the pinned image, as the lane uid (1000:1000),
+with the wheelhouse mounted read-only when the command installs from it, through the lane wrapper
+(`ci/jenkins-lane.sh`, a whole test lane) or its thin sibling (`ci/jenkins-step.sh`, one tool of a
+controller step: the wheelhouse key and build, the shard plan, the risky-path check, the image step
+and its docker CLI probe, the coverage combine and the report tools). A new step uses one of the two
+wrappers and adds no `docker run` pattern of its own: the guard counts a `docker run`, `docker exec`
+or `docker start` (or `docker container ...` of these) in a host-run script other than the two
+wrappers as an offence, and so a docker subcommand it cannot read (computed, or after a global
+option). The one named exception is `ci/jenkins-reap.sh`, which hands the workspace back to the
+agent's account as root (`--user 0:0`), an identity the wrappers never take. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
+`ci/jenkins-images.sh`, `ci/jenkins-docker-login.sh`, `ci/jenkins-registry-login.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
+`ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh` and
+`ci/jenkins-arm64-worker.sh`. The scripts that only run inside a lane's container
+(`ci/jenkins-lane-entry.sh`, `ci/jenkins-tier.sh`, `ci/jenkins-venv.sh`) may use bash and python.
+
+The host-allowed list (the same three lines are in `tests/component/docs/test_host_dependencies.py`,
+which fails when they differ):
+
+**Tools:** `docker`, `git`
+
+**POSIX utilities:** `awk`, `basename`, `cat`, `chmod`, `cp`, `dirname`, `grep`, `head`, `id`, `ls`, `mkdir`, `mv`, `rm`, `sed`, `tr`, `uname`
+
+**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `printf`, `pwd`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
+
+Utilities that are common but not POSIX are not on it: `stat -c`, `mktemp`, `cp -a`, `date +%s`, bash
+arrays, `[[ ]]`, `pipefail`. The lane's start time is stamped by its entry script inside the container,
+and a lane reads the docker socket's group with `ls -n`.
+
+**The guard** (`tests/component/docs/test_host_dependencies.py`). It reads the Jenkinsfile's `sh`
+steps (a string literal, a name bound once to one, or a method that returns one, joined by `+`) and
+every ci script they run, directly or through another host script, with a small shell scanner that
+understands quoting, command substitution, heredocs, `case`, functions and the control keywords. The
+text after the `--` of `ci/jenkins-lane.sh` or `ci/jenkins-step.sh` is the container's, and so is
+what `docker run` is given; the command substitutions written in that text still run on the agent, so
+they are read. It fails closed: every command word must be on the list, a function the script
+defines, or one of the host scripts, and a word the scanner cannot read (a computed word, `eval`, `.`,
+`sh` with something other than `-c <text>` or a ci script, a here-string, an unbalanced quote) is an
+offence. Planted cases put `python3`, `pip`, `uv`, `bash -c`, `jq`, `curl`, `java`, `node`, an unknown
+command, `env`, `xargs`, a computed word and an `eval` into a scratch copy of a host script, in a
+substitution, a condition, a pipe, a function, a `case` arm and a `trap`, and into a scratch
+Jenkinsfile `sh` step, and require red; the same commands behind a wrapper's `--` stay green. A second
+group requires `#!/bin/sh` and none of the bash and GNU habits above, and runs `sh -n` on every
+host-run script under dash (or busybox ash) when the host has one.
 
 ## Stages
 
@@ -39,9 +119,9 @@ the pipeline itself holds. Each stage that needs a node asks for one.
 
 | stage | what it does |
 |---|---|
-| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
+| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, builds and stashes one for each other architecture the stage labels run on, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
 | Gate | One `parallel` map of self-contained stages, below. A failed shard or lane marks the build red; the others still finish. |
-| Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set, below. |
+| Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set: the arm64 image build and an arm64 worker, below. |
 | Risky paths | The last stage: reports whether the full matrix is required for this branch's diff against main, [below](#the-risky-path-rule). |
 
 The controller is `post { always }`: a node of its own that checks out, unstashes every
@@ -70,20 +150,38 @@ checkouts combine without a path map) and `COVERAGE_CORE=sysmon`. The stage's bo
 `SHARD_MINUTES` (30) around checkout and run, inside the node: time spent queued for a node is not
 the shard's.
 
-**Lanes** have the same shape with a fixed list (`GATE_LANES`, and `FULL_LANES` for the full matrix):
+**Lanes** have the same shape with a fixed list (`GATE_LANES`):
 
 | lane | stage timeout | image | limits | command |
 |---|---|---|---|---|
-| Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs | `ruff check . --select E9,F63,F7,F821` |
-| Browser gate | 30 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m "e2e and browser and gate"` |
-| E2E full (full matrix) | 120 min | docker-tier | 4 CPUs, 12 GB, 4096 pids, host docker socket | `pytest -m "e2e and not browser"` |
-| Browser full (full matrix) | 60 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m browser` |
+| Lint | 15 min | `python:3.12.3` (digest-pinned) | 4 CPUs | `ruff check . --select E9,F63,F7,F821`, then `ci/check_layout.py` and `ci/check_layout.py --collect` (the layout guard's source and collect-only checks) |
+| Browser gate | 30 min | browser | 4 CPUs, 16 GB, 4096 pids, 1 GB shm | `pytest -m "e2e and browser and gate"`, then the engine-client Responses proof (below) |
 
-A shard's limits are `--cpus=4 --memory=12g --pids-limit=4096` on the pinned python image
+A shard's limits are `--cpus=4 --memory=12g --pids-limit=4096` by default, on the pinned python image
 (`python:3.12.3`), with the host docker socket added for an e2e-gate shard (docker-tier
-image). No node carries `e2e`, `browser` and `gate` today: the browser gate then collects nothing,
+image). The CPUs, the memory and the pytest-xdist worker count (`-n`, 4 by default) are per-shard
+inputs: the job parameters `SHARD_CPUS`, `SHARD_MEMORY` and `SHARD_WORKERS`, empty by default, which
+the Jenkinsfile hands to the shard stage as environment values. The Jenkinsfile writes no CPU or
+memory number on the shard path: it passes `--shard-sizing` and `ci/jenkins-lane.sh` resolves the
+values (rejecting anything but a positive integer for CPUs and workers and digits with one of b, k, m,
+g for memory), passes `--cpus` and `--memory` to `docker run`, and hands `SHARD_WORKERS` to
+`ci/jenkins-tier.sh`, which uses it as `-n`. A small node gives each worker about 1.4 GB, for example
+`SHARD_CPUS=2`, `SHARD_WORKERS=2` and `SHARD_MEMORY=2800m`. Keep the worker count at or below the CPU count.
+`RALPHD_LANE_DRY_RUN=1` prints the resolved options and the worker count without starting anything
+(the lane script's test uses it). No node carries `e2e`, `browser` and `gate` today: the browser gate then collects nothing,
 pytest exits 5 and `ci/jenkins-tier.sh browser-gate` says so and passes. Any other
 non-zero status, a failure included, fails the lane.
+
+The same lane runs the **engine-client Responses proof**: `tests/component/engine/test_mockmodel_shapes.py`
+(`ralphd.harness.codex` over the real `codex` CLI, against mockmodel, so no credential and no model
+service). The shard images (`python:3.12.3`) carry no `codex` executable, so that node skips in the
+component shard that runs it. The browser image installs the CLI (`ci/browser/Dockerfile`, pinned to
+the version `container/Dockerfile` ships), and the lane runs the module with `RALPHD_REQUIRE_CODEX=1`,
+which turns a missing executable into a failure of the node (the suite reads the value at start-up,
+before the hermetic fixture hides `RALPHD_*` names, see `docs/testing.md`). Then `ci/junit_require.py` reads
+`junit-client-proof.xml` and fails the lane unless every node of the module ran and passed, a skip
+included. The report of a build therefore holds the passing client node, and a lane image that loses
+the client goes red instead of skipping.
 
 Each `ci/jenkins-lane.sh` run makes a fresh `git clone --local
 --no-hardlinks` of the build's commit under `.lanes/<lane>/src` (full history,
@@ -108,50 +206,113 @@ Agent labels come from parameters, never from a literal in a `node()`:
 
 | parameter | default | what it labels |
 |---|---|---|
-| `AGENT_LABEL` | `ralphd-dedicated` | the unit and component shards, lint, Prepare and the controller, and Browser gate and Browser full when `IMAGE_REGISTRY` is set; empty means the default |
-| `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards and E2E full (they drive a docker host), the one node Prepare builds the images on, and Browser gate and Browser full while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
-| `ARM64_AGENT_LABEL` | empty | the arm64 image build; empty means no arm64 build |
+| `AGENT_LABEL` | empty (`RALPHD_CI_AGENT_LABEL`) | the unit and component shards, lint, Prepare and the controller, and Browser gate when `IMAGE_REGISTRY` is set; empty means the site's `RALPHD_CI_AGENT_LABEL`, else `ralphd-dedicated` |
+| `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards (they drive a docker host), the one node Prepare builds the images on, and Browser gate while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
+| `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its agent was lost (below); empty means the retry asks for the shard's own label again |
+| `EXTENDED_AGENT_LABEL` | empty | the extended shards (below); empty means `DOCKER_AGENT_LABEL`, so a site that sets nothing keeps the old placement |
+| `GATE_WORKER_LABEL` | empty (`RALPHD_CI_GATE_WORKER_LABEL`) | extra workers, of any architecture, the gate's unit and component shards and Lint may also run on: each asks for `(<its own label>) \|\| (<workers>)`, so it takes whichever is free first. The e2e-gate shards keep `DOCKER_AGENT_LABEL` (their L2 scenarios ran six times slower on an arm64 worker and timed out) and Browser gate its own label (seven times slower), and Prepare, the controller, the image node and the extended shards placed on `gate` keep theirs. Prepare prepares a wheelhouse on the workers (and on `(<workers>) && <arch>` for each of `GATE_WORKER_ARCHES`), and with a registry the images are published for every architecture that wheelhouse names, so every architecture a gate label spans has both; empty means none |
+| `GATE_WORKER_ARCHES` | empty (`RALPHD_CI_GATE_WORKER_ARCHES`) | the architecture agent labels `GATE_WORKER_LABEL` spans when it names agents of several, as `EXTENDED_ARCHES` is for the extended label; empty means the workers are one architecture |
+| `EXTENDED_ARCHES` | empty (`RALPHD_CI_EXTENDED_ARCHES`) | the architecture agent labels `EXTENDED_AGENT_LABEL` spans, when it names agents of several (`amd64 arm64`): Prepare prepares a wheelhouse on `(<label>) && <arch>` for each, so a shard on either finds its own; empty means the label names one architecture |
+| `EXTENDED_L2_LOCK` | on | whether an extended shard whose modules build an L2 stack takes the per-node `ralphd-l2-<node>` lock; off lets such shards share a node, which only a node with the memory for it should do |
+| `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
+| `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
+| `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
+| `GATE_WORKER_WAIT_SCALE` | empty | the same scale for any shard or lane, gate or extended, whose node matches `GATE_WORKER_LABEL` (the scale belongs to the agent, not the stage); empty means the site's `RALPHD_CI_GATE_WORKER_WAIT_SCALE`, else the scale the extended agents' class gets |
+| `DOCKER_AGENT_WAIT_SCALE` | empty | the same scale for the agents `DOCKER_AGENT_LABEL` selects; empty means `AGENT_WAIT_SCALE` |
+| `FALLBACK_AGENT_WAIT_SCALE` | empty | the same scale for the agents `FALLBACK_AGENT_LABEL` selects, which a shard retried there takes; empty means `AGENT_WAIT_SCALE`, and a label `DOCKER_AGENT_LABEL` also names keeps `DOCKER_AGENT_WAIT_SCALE` |
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
-| `IMAGE_REGISTRY` | empty | a registry Prepare pushes its images to and other agents pull them from; empty means nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
+| `IMAGE_REGISTRY` | empty | the registry the images job publishes the heavy images to and every agent pulls them from (anonymously: this pipeline never pushes); empty means Prepare builds everything on one node, nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
 | `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent; empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
-selection: `AGENT_LABEL`, and `DOCKER_AGENT_LABEL` for `e2e-gate`); nothing about a site is in the
+selection: `AGENT_LABEL`, `DOCKER_AGENT_LABEL` for `e2e-gate`, and `EXTENDED_AGENT_LABEL` for the extended plan); nothing about a site is in the
 repository. `ci/jenkins-plan.sh` and each shard's own command resolve the plan with the same
 `SHARD_*` values (`ci/jenkins-lane.sh` passes them into the container), so every stage agrees on
 what `component-07` is.
 
 **The lock.** The global `lock('ralphd-ci')` is gone. The stages that drive a docker host (the
-e2e-gate shards, E2E full) take `lock(resource: 'ralphd-l2-<node name>')` inside their node, one lock per docker
+e2e-gate shards, and the extended shards whose modules build an L2 stack) take `lock(resource: 'ralphd-l2-<node name>')` inside their node, one lock per docker
 host, so two L2 sessions never share one host's daemon and nothing else waits on it. Unit and
-component shards, lint and the browser lanes take no lock.
+component shards, lint, the browser lanes and the extended shards that build no stack take no lock.
+
+**The IO exclusion.** Each extended selection declares an IO class in `ci/extended-plan.json` (`io`,
+checked by `ci/extended_plan.py --check`): `heavy-io` for the docker-host shards, whose sibling
+containers and image builds write to the node's disk outside any lane cgroup, and
+`latency-sensitive` for the browser shards, whose actionability and font waits time out when the disk
+stalls. On any node the two never run side by side, across builds and jobs alike. Each node has
+`IO_SLOTS` ephemeral lockable resources, `ralphd-io-<node name>-<n>`. A heavy-io shard takes the one
+slot its executor number names, so heavy-io shards still share a node with each other (and with gate
+and unit work, which take no slot). A latency-sensitive shard takes every slot at once, so it waits
+for the heavy-io shards already on its node, holds new ones off until it is done, and runs one at a
+time with other latency-sensitive shards on that node. The slots are taken inside the L2 lock when a
+shard has both, never the other way round. A shard waiting on a slot keeps its executor, as with the
+L2 lock. The gate's stages are classed by kind: a docker e2e-gate shard is heavy-io and the Browser gate lane latency-sensitive, through the same slots. The unit and
+component shards and Lint are `busy` (CPU-heavy): on a gate worker (a node `GATE_WORKER_LABEL` matches, read
+from its labels; an expression with other than names, `!`, `&&`, `||` and parentheses counts as a match) a
+busy stage holds one slot like a heavy-io one, so an extended browser shard never shares a worker with
+gate work; on the gate's own nodes it takes none, so Browser gate still runs beside it there.
 
 **Retry.** Each shard and lane wraps its node block, and nothing else, in `retry(count: 2, conditions:
 [agent(), nonresumable()])`: an agent lost mid-stage runs that one stage once more on a node the label
 still matches, and a test failure (a non-zero exit) is not an agent loss, so it is never retried.
+A shard's first try always asks for its own label. Its second try asks for `FALLBACK_AGENT_LABEL`
+when that parameter is set, so a shard whose agent was lost is not queued behind the same agents
+again, and for its own label once more when it is empty (the retry count stays at one more try
+either way). A fallback label has to name agents that carry what the shard needs, a docker host for
+the e2e-gate shards, and agents of an architecture Prepare builds a wheelhouse for: the fallback
+label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser lanes)
+keep their own label on the retry. Prepare's node blocks retry the same way, each on its own label: its first
+node (which starts again from empty shard plans), each image step's node (`onImageAgent`) and each other label's
+wheelhouse visit (inside that visit's bound), so one agent that drops off mid-Prepare does not fail the build.
 There is no retry around the Gate stage or a whole lane group.
 
-The dedicated node has one executor, so its stages run one at a time and none contends with another
-for CPUs: a stage has the node's 8 CPUs to itself and takes `--cpus=4`. Several unit and component tests
-hold millisecond-scale deadlines that miss when stages contend, so a site that gives a node more than
-one executor should keep to a CPU budget of 4 per executor (set `--cpuset-cpus` per executor in
-`ci/jenkins-lane.sh`'s caller if it needs the pinning).
+The gate widens with the agents that carry its labels. `AGENT_LABEL` is the label expression the
+unit and component shards ask for, and lint, the controller and Prepare's first node run on it too:
+Prepare's reap, the wheelhouse of that agent's architecture and the shard plan run there. Prepare has no stage
+agent: it releases that node before it takes a node of another label, so it never holds one executor while it
+waits for a second (a two-executor agent would otherwise deadlock it). It then takes nodes of other labels for
+two pieces of work, one at a time. `prepareOtherWheelhouses` visits
+one node of each other label in `stageLabels()` (`DOCKER_AGENT_LABEL`, `FALLBACK_AGENT_LABEL`
+when set, the lanes' labels, and `ARM64_AGENT_LABEL` on a nightly build) and builds a wheelhouse
+there when that node's architecture has none yet. The image step takes nodes of the image label (`onImageAgent`:
+the site's `RALPHD_CI_IMAGE_AGENT_LABEL`, else `DOCKER_AGENT_LABEL`). `DOCKER_AGENT_LABEL` is the label of a docker-capable agent: the image step and the
+e2e-gate shards ask for it (empty means `AGENT_LABEL`). `FALLBACK_AGENT_LABEL` is where a shard
+whose agent was lost asks on its one more try, so Prepare's wheelhouse visit reaches it too. Each
+is a job parameter, so widening is a change of those values on the job, never of a file in the
+repository: give `AGENT_LABEL` an expression that matches more
+agents or executors, and every shard stage takes a free slot of it at once. No shard takes a
+build-wide lock, and the one L2 lock a docker shard takes is per node, so shards on different nodes
+never wait on one another. With none of them set the same stages queue on the one default agent and
+run as its executors allow.
 
-An e2e-gate shard's and E2E full's sibling containers are started on the agent's Docker, which
+A shard that gets a slot to itself runs with the CPU and memory budget `--shard-sizing` derives from
+the node (see the sizing inputs above), and several unit and component tests hold millisecond-scale
+deadlines that miss when stages contend for CPUs, so a node with more than one executor should keep to
+a CPU budget of 4 per executor (set `--cpuset-cpus` per executor in `ci/jenkins-lane.sh`'s caller if it
+needs the pinning).
+
+`ci/stage_timeline.py <wfapi describe json>` reads the stage timeline of a build
+(`<build>/wfapi/describe`), prints each shard stage's start offset, and exits 1 when no two shard
+stages ran at the same time. `tests/component/docs/test_gate_concurrency.py` runs it over a checked-in
+timeline of two labels with two executors each and over a planted serial one, and asserts that the
+checked-in plan has at least 15 gate shards at the default target.
+
+An e2e-gate shard's and an extended shard's sibling containers are started on the agent's Docker, which
 is why the checkout sits at the same path inside and outside the lane's container. They tag their
-images `ralphd:test-<RALPHD_RUN_ID>` (unique per build and stage) and remove them when they exit.
+images `ralphd:test-<RALPHD_RUN_ID>` (unique per build and stage) and remove them when they exit; the
+job image they build their siblings from starts from the prebuilt `job-base` (see "The image cache").
 
 **Nightly lane:** `main` is built every day at 02:23 (`cron`, on `main` only),
 and any build started with the `EXTENDED` parameter (off by default) runs the
-same way, plus the full-matrix lanes (E2E full, Browser full) and the Arm64 image stage below. The build description says
+same way, plus the extended shards and the Arm64 image stage below. The build description says
 "nightly". The six dev-layout cells that once ran here are gone
 (`ci/jenkins-devlayout.sh`, its stage and its test module): the install-variant
 workers in the Docker lane check what they did (`docs/testing.md`), and a guard
 (`tests/unit/test_dev_layout_removal_guard.py`) fails when one of those files
 comes back or a lane references it.
 
-**Arm64 image:** the full matrix (a nightly or `EXTENDED` build) also builds
+**Arm64 image and worker:** the full matrix (a nightly or `EXTENDED` build) also builds
 `container/Dockerfile` for `linux/arm64` on an arm64 agent
 (`ci/jenkins-arm64-image.sh`), but only when the `ARM64_AGENT_LABEL` parameter
 (empty by default) names that agent's label; with it empty the stage does not
@@ -159,14 +320,113 @@ run. `container/Dockerfile` maps BuildKit's `TARGETARCH` to the docker static
 archive's arch (`x86_64`, `aarch64`) and `ci/browser/Dockerfile` installs Google
 Chrome on amd64 and Playwright's Chromium (linked at Chrome's paths) on arm64,
 because Google ships no Linux arm64 Chrome; `container/Dockerfile` does the
-same for its own browser.
+same for its own browser. The arm64 build appends its checks to the product recipe as one last
+`RUN` (the image's dpkg architecture is `arm64`, and its `docker --version` and
+`google-chrome --version` run) and discards the result (`--output type=cacheonly`): exporting the
+image to a slow arm64 agent's daemon can outlast the step's 30 minute bound by itself, and nothing
+reads the image afterwards. A failing check fails the build. The image step and the worker step
+each sit in their own `catchError` with their own bound inside it, so an image step that fails or
+runs out of time fails the stage and the build, and the worker still runs and reports.
 
-The full matrix runs every `e2e` and `browser` test in full: E2E full is `-m "e2e and not browser"`, which
-holds the two gate install variants and the four others (`tests/e2e/test_l2_install_variants_docker.py` and
-`test_l2_install_variants_matrix_docker.py`: pipx, `uv tool`, `pip --user` under a hostile `$HOME`, a plain venv,
-the job image, the self-dev host shape), and Browser full is `-m browser`. The gate's selections plus the full
-matrix's cover every collected node (a guard checks the union, below). Their bounds are the ones the old Docker
-and Browser lanes had; they are not gate lanes.
+On the same agent the stage then runs a worker (`ci/jenkins-arm64-worker.sh`). Its wheelhouse is the
+arm64 one Prepare made for `ARM64_AGENT_LABEL` (next section but three): the stage takes it through
+the same lookup as a shard (`wheelhousePath()`) and passes it as `WHEELHOUSE`, and the worker refuses
+one that is missing, incomplete, of another lock or of another architecture. It never builds one. It
+builds the L2 images its test runs natively on that agent's daemon (`ci/jenkins-images.sh` with
+`L2_IMAGE_ROLES` naming the stack's roles and the docker-tier lane, through `ImageSet`, offline from
+that wheelhouse; Prepare's image step names none and builds them all), then runs `tests/e2e/test_l2_arm64_worker_docker.py` in the docker-tier lane image
+(`ci/jenkins-tier.sh arm64-worker`) with `RALPHD_EXPECT_ARCH=arm64`. The stage inherits Prepare's `IMAGE_REGISTRY`, and a registry-backed `ImageSet` publishes every image for
+`linux/amd64` and `linux/arm64` (an arm64 node never builds or emulates amd64: it fails with "not served for
+linux/amd64"), so the worker sets `IMAGES_LOCAL=1`: the image step and the lane both drop the registry and the
+publish platforms, build into this agent's daemon and use the images from it.
+The L2 stack's worker registers
+with the controller and finishes a stub job (`happy`), and the test checks the worker container's
+architecture is the daemon's and, here, arm64. The module also runs, with no expectation set, in E2E
+full on the other agents, so no node of it is ever skipped. With the label empty the stage is
+omitted whole and nothing else changes: only the optional arm64 checks are left out.
+A pytest exit status of 0 is not proof the worker ran (a collect-only run, a deselected one or one
+whose nodes all skip for want of a docker daemon also exits 0), so the tier ends with
+`ci/junit_require.py junit-arm64-worker.xml tests/e2e/test_l2_arm64_worker_docker.py`: the lane fails
+unless every test function of the module has a passed testcase in that run's JUnit XML.
+`tests/unit/test_jenkinsfile_guard.py` evaluates the stage's `when` block for a label set and unset
+and reads the stage's steps, the worker script, the tier arm and the test module structurally rather
+than by substring. Only the `when` conditions, step wrappers, shell commands and pytest options the
+stage needs are modelled, and anything else (an extra condition such as `expression { false }`, an
+`if` or `|| true` around a step, an early `exit 0`, a pytest option such as `--collect-only`, `-k`
+or `-m`, a skip or an early return in a test) reads as the worker not running, so the guard fails.
+The same guard reads the tier's dispatch: `tier` is read once from `$1` and dispatched on once, nothing
+before the `case` can exit, return, exec or re-point it, and no arm above `arm64-worker)` has a pattern that
+also matches `arm64-worker` (bash runs the first arm that matches, so an empty `arm64-*)` above it would run
+instead). Text can still miss a shadow, so `tests/component/docs/test_jenkinsfile_gate_guard.py` also runs
+`ci/jenkins-tier.sh arm64-worker` in a scratch tree with stubs that log each call in place of the bound, the
+venv's python and `docker`. The tier passes only if it runs the worker module through one bounded pytest
+call and then `ci/junit_require.py` on that run's JUnit file, and fails when pytest ran no test, skipped
+them or failed.
+The same module executes the real `ci/jenkins-arm64-worker.sh` the same way, with recording shims for `uname`,
+`ci/jenkins-images.sh` and `ci/jenkins-lane.sh`, and requires one lane call, `arm64-worker 40 <docker-tier image> ...
+-- ci/jenkins-tier.sh arm64-worker`, with `RALPHD_EXPECT_ARCH=arm64`. The lane shim records each argument on its
+own, so a tier script and tier name passed as one quoted word fail the check. A lane failure must fail the wrapper,
+and an agent that is not arm64 or an incomplete wheelhouse must fail it before any lane call. Text cannot see an
+early `exec true` or `exit 0` that returns success without the call, so a planted one fails the run. The wrapper
+runs in a bare environment, and in the environment the Arm64 image stage gets in an extended branch run and in
+main's nightly timer run, each with the wheelhouse cached or stashed and with or without `IMAGE_REGISTRY`. That
+environment is derived from the Jenkinsfile: its parameters with the run's `EXTENDED` value and a label, its
+`environment` block, the `env.` values Prepare sets, `CI_NIGHTLY=true` (the stage's `when` requires it) and the
+variables Jenkins exports, such as `BRANCH_NAME`. Its values are the ones a real stage sees, never placeholders.
+`RALPHD_RUN_ID` is the Jenkinsfile's own expression over a Jenkins-format `BUILD_TAG` (`ci-jenkins-ralphd-ci-...`).
+`PY_IMAGE` is the pinned image and the lock is a 16-hex hash. The wrapper runs in the agent's job workspace, with
+the `WHEELHOUSE` that the real `ci/jenkins-wheelhouse.sh locate` finds there, and the image refs are the ones
+ImageSet prints. A bypass that only fires in those runs, or only outside them, fails one of them. So does a bypass
+keyed on what a real value looks like, such as `ci-jenkins-*`. The wrapper also may not name a variable of that
+environment beyond its inputs (`PY_IMAGE`, `WHEELHOUSE_LOCK`, `WHEELHOUSE`, `RALPHD_RUN_ID`), so a bypass gated on a
+value none of the three runs gives, such as a node label, fails too.
+
+The full matrix runs every `e2e` and `browser` test in full. The gate is a subset of it, so the extra
+work is the **extended plan**, `ci/extended-plan.json`: the complement of the gate, cut into whole-module
+shards from recorded durations, `e2e and not gate and not browser` (`e2e-ext-NN`, which holds the install
+variants the gate does not run: `tests/e2e/test_l2_install_variants_docker.py` and
+`test_l2_install_variants_matrix_docker.py`) and `browser and not gate` (`browser-ext-NN`). The old serial E2E full and
+Browser full lanes are retired (build #61 ran them for about 87 minutes end to end). Extended shards run
+in the Gate's one parallel map beside the gate shards, through the same lane wrapper, each in its own container
+with the cpus, memory, shm, pids and minutes its selection records in the plan, so a node class changes
+them in data. A selection may also record its own `target_seconds`: `browser-ext` cuts at 500 seconds against
+the plan's 900, so its modules run side by side. The hub's browser tests are three modules for the same
+reason, `tests/e2e/test_browser_hub.py` (the run list and run states; it also holds the harness the other
+browser modules import), `test_browser_hub_detail_tasks.py` (tasks, steering, the timeline, the state
+documents) and `test_browser_hub_detail_dialogs.py` (artifacts, faults, cost, deleting a run, the
+collapsible history), each about 420 to 480 recorded seconds; as one module they were the browser
+selection's floor at about 1300. `ci/extended_plan.py` generates the plan (`--build-url` reads a build's JUnit XML for durations)
+and prints the shard a stage runs (`--shard <id>`); Prepare reads it through `ci/jenkins-plan.sh "$PY_IMAGE" extended`.
+A shard's `l2` flag (its modules build an L2 stack, about 8 to 9 GB of sibling containers) decides whether it takes the
+per-node lock. `tests/component/docs/test_extended_plan.py` guards the plan: every e2e and browser node is in
+exactly one of the gate and the extended plan and in exactly one shard of it, no module is in both, and a
+module that builds a stack is in an `l2` shard. The "N/M shards passed" line, Risky paths and the coverage
+merge count the gate and extended shards each once. The extended shards ask for `EXTENDED_AGENT_LABEL`,
+unless the plan places them otherwise: a shard's `placement` is a worker class, never a node, either
+`extended` (the default) or `gate`, the gate's own label of its kind (`DOCKER_AGENT_LABEL` for a docker shard,
+`AGENT_LABEL` otherwise). The plan's top-level `placement` maps a module to its class, a re-cut keeps the map and
+never mixes classes in a shard, and the guard rejects an unknown class, a shard that disagrees with its modules'
+class and a mapped module in no shard. The docker shards whose modules each build the stub overlay on the job
+base are placed on `gate`, where that base is already warm. Prepare prepares the extended label's wheelhouses
+(and `EXTENDED_ARCHES`) only while a selected shard still asks for `extended`, so the architectures follow from
+the classes in use.
+Concurrent shards on one node are bounded by its executors: with the plan's 3 CPUs and 6 GB per shard, 4
+executors of 12 cores and 64 GB, or 2 of 8 cores and 16 GB, stay inside the node; the container limits
+do not bound sibling containers or `docker build`, which run in the host daemon, hence the lock.
+
+Two limits when the extended shards span several workers. Prepare builds the images on one node, so
+workers on other docker daemons need `IMAGE_REGISTRY`, or their shards fail to find an unregistered tag.
+And a wheelhouse is per architecture: `prepareOtherWheelhouses` visits one node per label expression, so a
+worker of another architecture needs its own prepared wheelhouse (name its label as a stage label).
+
+Shared-daemon safety, as found: a shard's images are tagged `ralphd:test-<RALPHD_RUN_ID>` (unique per build and
+stage), so parallel shards never collide on a tag, and each shard removes only its own tags on exit (`trap` in
+`ci/jenkins-tier.sh`); `ci/jenkins-reap.sh` runs once at the head of the build, so a shard never reaps a sibling's
+containers; L2 stacks take fixed names and ports, so they hold the per-node lock; and a sibling container is
+outside the lane container's `--memory`, so the plan's `l2` shards are the memory bound.
+
+`ONLY_STAGES` runs chosen stages alone after Prepare (a shard, a selection, a group); it is how the one
+slow shard is re-run without the matrix. Their bounds are the ones the old Docker and Browser lanes had.
 
 **Lane safeguards.** Every pytest lane passes `--max-worker-restart=2` (a
 crashing xdist worker is restarted at most twice, then the controller stops
@@ -175,8 +435,14 @@ instead of looping) and a per-lane `--timeout=120`, equal to the global
 test (`tests/component/docs/test_lane_flag_guard.py`) fails on a pytest lane in
 the `Jenkinsfile` or `ci/jenkins-tier.sh` without either. The `Jenkinsfile`
 sets `RALPHD_TEST_WAIT_SCALE` (the scale of the tests' event-wait bound,
-`docs/testing.md`) once per agent class, and the lane script passes it into
-the container.
+`docs/testing.md`) on each try of each shard and lane stage from the agent class
+that try's `node()` takes (`AGENT_WAIT_SCALE`, `DOCKER_AGENT_WAIT_SCALE`,
+`FALLBACK_AGENT_WAIT_SCALE`, above), never as one pipeline-wide value: a try
+computes its label once and passes that same label to `node()` and to the scale,
+so a shard retried on `FALLBACK_AGENT_LABEL` takes the fallback class's scale,
+not its first try's. The scale is a function of the label alone (parameters that
+name the same label are one class, read docker, then fallback, then agent), and
+the lane script passes it into the container.
 
 **Reruns.** No lane reruns a failure: there is no `--reruns` in `pyproject.toml` or in the
 `Jenkinsfile`, and a node that fails once fails the lane. The only repeat is a stage that lost
@@ -195,8 +461,58 @@ once per build and the stages take the results.
 
 ### The image cache
 
-`ci/jenkins-images.sh` runs in Prepare, in a throwaway container of the pinned python image with
-the agent's docker CLI and socket and a venv made offline from the wheelhouse, so the agent needs no python.
+`ci/jenkins-images.sh` runs in Prepare, through `ci/jenkins-step.sh` in a throwaway container of the pinned
+python image as the lane uid, with a docker CLI, the agent's socket (and its group) and a venv made offline
+from the wheelhouse, so the agent needs no python. The container builds from a clean checkout of the
+commit under test (a clone in a scratch directory the script makes writable for the lane uid), never from
+the agent's own workspace.
+The CLI is the agent's own when it runs in that image. An agent whose CLI does not (one linked against
+another C library, such as a musl-based arm64 host) gets the statically linked CLI and its plugins
+copied out of a pinned multi-arch docker CLI image (`DOCKER_CLI_IMAGE` in the script), for its own
+architecture, by one container that is removed by its id. The Arm64 stage's worker runs the same script.
+The agent's docker config (registry credentials) is passed on only when a probe container, as the lane uid,
+can read it. A pool agent runs as another user and keeps its config owner-only, and a config the CLI cannot
+open also hides its plugins (`docker build` becomes an unknown command). The CLI also writes into the
+directory (`buildx/instances`), so the probe walks the whole tree and requires every directory to be readable,
+writable and searchable and every file readable for the lane uid. A config that fails is left out and the step
+says so on the console.
+
+A newly added agent pays one cold pull: the first build that lands a lane or extended shard on it pulls
+the lane images, the job base and the browser image from scratch, which on a slow agent can take most of
+a stage. That is a first-build cost, not a statement about the commit or the agent; pre-pull the current
+tags onto a new agent (or let one build warm it) before timing anything on it.
+
+Docker Hub limits anonymous pulls per source address, and the agents of a fleet share a few. Every node of
+the build (`authNode`, and `withDockerAuth` around each declarative agent stage's steps) logs in to Docker Hub
+with the Jenkins username/password credential the `DOCKER_CREDENTIALS_ID` parameter names (default
+`dockerhub-pull`; a pull-only token, kept in Jenkins and never in this repository). The login goes into a
+throwaway `DOCKER_CONFIG` beside the node's workspace, never the agent's own `~/.docker`, so the node needs no
+setup. `ci/jenkins-images.sh` and `ci/jenkins-lane.sh` pass it on to their containers, the lane's docker CLI
+included, and it is removed when the node's work ends. A credential this Jenkins lacks, or a login that fails, is
+reported on the console and the node pulls anonymously, as before. An empty parameter turns it off.
+
+Site defaults. A Jenkins that runs more than one docker daemon sets these in its global environment (never in this
+repository), so a plain build and an `EXTENDED` build distribute with no parameters; a parameter, when given,
+always wins:
+
+- `RALPHD_CI_AGENT_LABEL`, `RALPHD_CI_DOCKER_AGENT_LABEL` and `RALPHD_CI_EXTENDED_AGENT_LABEL`: the defaults of
+  `AGENT_LABEL`, `DOCKER_AGENT_LABEL` and `EXTENDED_AGENT_LABEL`.
+- `RALPHD_CI_GATE_WORKER_LABEL` and `RALPHD_CI_GATE_WORKER_ARCHES`: the defaults of `GATE_WORKER_LABEL` and
+  `GATE_WORKER_ARCHES`, the extra workers the gate's unit and component shards and Lint may also run on (with a registry when they are other
+  daemons, like the extended label).
+- `RALPHD_CI_IMAGE_REGISTRY`: the default of `IMAGE_REGISTRY`. With a registry, Prepare publishes every image once
+  for the architectures the build's stages need and every agent pulls what it lacks, which is what lets the shards run
+  on other daemons.
+- `RALPHD_CI_IMAGE_AGENT_LABEL`: the node Prepare builds the images on, when only some of the docker agents can
+  build images; used unless a `DOCKER_AGENT_LABEL` parameter is given.
+- `RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`: the node that builds the arm64 half of each image natively when a build
+  needs arm64 (default `arm64 && docker`).
+- `RALPHD_CI_IMAGES_JOB`: the absolute path of the images job (below). Required with a registry; no default.
+- `RALPHD_CI_REGISTRY_CREDENTIALS_ID`: the username/password credential the images job pushes with
+  (`withRegistryPush`, `ci/jenkins-registry-login.sh`), in the half and Merge steps only. Keep it in a credential
+  store only the images job can read (its own folder), never one this multibranch pipeline sees: a branch's
+  Jenkinsfile could read it. This pipeline never pushes and never logs in to push; every node pulls anonymously.
+  The images job stops when the credential is missing or the login fails, instead of pushing anonymously.
 It calls `python -m ralphd.testing.l2 images`, which plans these images through `ImageSet`
 (`src/ralphd/testing/l2/images.py`) and makes each one present on the agent's daemon:
 
@@ -204,21 +520,80 @@ It calls `python -m ralphd.testing.l2 images`, which plans these images through 
   (`worker-pipx`, `-pipuser`, `-uvtool`, `-venv`, `-jobimage`, `-selfdev`), each built from the
   tree's wheel;
 - the two lane images, `lane-browser` (`ci/browser/Dockerfile`) and `lane-docker-tier`
-  (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI), the directory being the build context.
+  (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI), the directory being the build context;
+- the job base, `job-base`: `container/Dockerfile` up to its copy of the checkout (system packages,
+  node, the agents, the browser), then the `[project] dependencies` of `pyproject.toml` and the tail's
+  pinned `pip install`s with their ARGs (`job_base_recipe`). Its context is that derived recipe and the
+  dependency list only, so its tag moves with the recipe's head, a pin or the base digest, never with a
+  source change: most builds pull it.
+
+The docker tier's modules build the product image `ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`.
+With `RALPHD_TEST_JOB_BASE` set (Prepare sets it to the `job-base` ref, `ci/jenkins-lane.sh` passes it on)
+the first module of a shard pulls the base and builds only the recipe's tail on it (the copy of the
+checkout, the ralphd install and what follows, natively on the shard's node) into
+`ralphd:test-<RALPHD_RUN_ID>-job`; every module of the shard tags that as its own base
+(`tests/docker_image_share.py`). Before, each of the fourteen modules built the whole recipe: 640 to 1050
+seconds of setup per module on an arm64 phone against seconds of test calls. The shard's exit trap removes
+the `-job` tag with the others; the pulled base stays on the node for the next build. Without the variable
+(a developer's machine) every module builds the whole recipe as before. Two modules still build an image of
+their own because the build is their subject: `tests/e2e/test_image_real_build.py` (the derived job image
+from a fresh minimal base, the production recipe generator under test) and the L2 install-variant workers
+(`ImageSet` roles already, pulled like the rest).
 
 A tag is `l2/<role>:<hash>`, the hash of the whole build context (files and executable bits, a
 wheel by its members, so a rebuild with new zip timestamps keeps its tag) and the base image's
 digest. The same inputs give the same tag on any host and one changed byte a new one, so an image the
 agent's daemon already has is never rebuilt. Without a registry the images live in that daemon and
-nothing is pushed. With `IMAGE_REGISTRY` set, `ImageSet` builds for the agent's platform and the
-registry's, pushes, and an agent without the tag pulls it (`RALPHD_L2_REGISTRY` carries the value
-into the stages). The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
+nothing is pushed. With `IMAGE_REGISTRY` set, only the images job pushes (the heavy images) and an agent without a tag pulls it
+(`RALPHD_L2_REGISTRY` carries the value into the stages); the step runs the container with `--network host`, so the
+registry's name resolves as it does for the agent (without it the step could not see what the registry already
+serves and rebuilt every tag).
+
+### The image job
+
+Every wheel-carrying image is two images: a heavy BASE (the OS, the dependencies from `requirements-*.txt`, the
+browser, the JRE) and a thin TOP (`FROM` the base: the wheel with `pip install --no-deps`, and a copy). A base is
+tagged by a hash of its own inputs and its pinned base digest, never by the wheel or the source, so it changes
+only when a Dockerfile, a requirements file or a pin does. The pinned bases (`PY_BASE` and the variant bases in
+`ralphd/testing/l2/images.py`) are digests of the registry's index: nothing moves them automatically, bump a pin
+by editing the digest. `container/Dockerfile` names its `FROM` by tag, so `JOB_BASE_FROM_PINS` there gives
+`job-base` its digest (the `jobimage` variant's): the images job's halves and its merge run on different
+nodes, and a tag each daemon resolved for itself would hash to different `job-base` tags. A build with a
+registry refuses an unpinned `FROM`; change the Dockerfile's `FROM` and that pin together. A top is built on the node that needs it, from the pulled base, in seconds (it is never
+pushed). The heavy images, which only the images job publishes: every `base-*` role, `git`, the two lane images
+and `job-base` (the heavy part of `container/Dockerfile`).
+
+`ci/images.Jenkinsfile` is the site's images job (`RALPHD_CI_IMAGES_JOB`, in a folder of its own so only it reads the push credential): Check (which heavy images the registry lacks
+for `PLATFORMS`), then a Build stage with two PARALLEL stages, amd64 and arm64, each on any node matching its
+label and each building its half natively (`--half <platform>`, pushed as `<tag>-<arch>`, never emulated), then
+Merge (`buildx imagetools create`, no layer moves). Parameters: `REF` (the commit), `ROLES`, `FORCE` (rebuild what
+is served), `PLATFORMS`. Triggers: the nightly timer (`H 2 * * *`, from main, skipping what the registry serves),
+a run by hand, and Prepare. The labels are site settings (`RALPHD_CI_AMD64_LABEL`,
+`RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`, Jenkins environment), never node names in the repository.
+
+Prepare never builds a base. It asks the registry (`images --heavy --check`: `platform=` and a `missing=<role>`
+line per heavy image not served for the node's platform and, when an arm64 stage exists, arm64), runs the job
+(`RALPHD_CI_IMAGES_JOB`, an absolute job path, no default) and waits when something is missing, holding no
+executor, then pulls the bases and builds the tops. The job's stages likewise take one node each and release it
+before the next, so neither pipeline waits for an executor it, or the build that started it, already holds. A build with no arm64 consumer asks the job for its own architecture only: the gate
+pays nothing for arm64. Without a registry the one node builds everything locally.
+
+The two lane tags are kept in the environment (`BROWSER_IMAGE`, `DOCKER_TIER_IMAGE`)
 and a stage reaches an image only by that tag.
 
-The step runs once per build, on one node: Prepare calls it once, through `onImageAgent`, which
-runs it on Prepare's own agent when `DOCKER_AGENT_LABEL` is empty or equal to `AGENT_LABEL`, and
-otherwise on one node of `DOCKER_AGENT_LABEL` (checked out and cleaned first) and not on Prepare's
-agent. That label is where the docker shards and E2E full run the images. Without a registry the
+Before it builds, the step requires the pinned python image (`PY_IMAGE`, the unit, component and lint
+stages' image) to be a multi-architecture index that serves `linux/amd64` and `linux/arm64`
+(`ci/py_image_index.py`, which asks the registry with `docker manifest inspect`). A digest of one
+architecture's manifest would pull on that architecture only, so an agent of the other one would fail inside
+a shard, and a registry that cannot answer fails the step too: unproven means failed. The unit and component
+stages therefore run on an arm64 pool and an amd64 agent from the one reference, and an e2e-gate shard finds
+its images on its agent's daemon (or pulls them with `IMAGE_REGISTRY`) and never builds.
+
+The step runs once per build, holding one node at a time: Prepare calls it once, outside any node, and each part
+of it takes one node of the image label through `onImageAgent` (checked out and cleaned first). When the registry
+serves every heavy image, the check, the pulls and the tops share one node. When something is missing, the step
+leaves that node, runs the images job and waits for it holding no executor (the job's stages need nodes of the
+same labels), then takes a node again to pull. That label is where the docker shards run the images. Without a registry the
 browser lanes queue there too, because the images exist only in that one daemon. With
 `IMAGE_REGISTRY` set they stay on `AGENT_LABEL` and pull. A label that matches more than one docker
 host needs `IMAGE_REGISTRY`: an unregistered tag on another daemon fails its stage, it is never built
@@ -228,11 +603,13 @@ A stage never builds: `ci/jenkins-lane.sh` pulls a missing tag from the registry
 one and fails the lane otherwise, and it sets `RALPHD_L2_NO_BUILD=1`, which makes the tests' own
 `ImageSet` raise for an image that is not on the daemon (naming the tag) instead of building it. The
 Jenkinsfile guard (`tests/component/docs/test_jenkinsfile_gate_guard.py`) fails a Prepare that runs a
-docker build of its own or runs the image step more than once or on more than one node, a browser
+docker build of its own, runs the image step more than once, holds a node while it may wait on the images
+job, a browser
 lane off the image label without a registry, a shard stage, lane script or tier arm that builds an image, and a lane that
 drops the no-build setting. What the docker-marked tests build as their subject (the product image
-`ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`) is theirs: they remove it when they exit,
-and the shard stage's script builds nothing.
+`ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`, on the prebuilt `job-base` when
+`RALPHD_TEST_JOB_BASE` names one) is theirs: they remove it when they exit, and the shard stage's script
+builds nothing.
 
 ### The wheelhouse
 
@@ -243,23 +620,58 @@ build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `edita
 16 hex digits of that set and the interpreter's major.minor. A version bump or any other edit
 leaves it alone, a changed requirement gives a new one. The directory is
 `<lock hash>-<architecture>` under `WHEELHOUSE_DIR`, written to a temporary directory and renamed,
-with a `.complete` marker last.
+with a `.complete` marker last. Mode rule: the wheelhouse directory and its subdirectories carry the
+`0o555` bits and its files the `0o444` bits (read for everyone, directories enterable), because the
+lane installs from it as uid 1000 (`ci/jenkins-lane-entry.sh`), which on some agents is not the agent's
+user that built it, and `mkdtemp` and a restrictive umask write owner-only. `build` applies the rule
+before the rename and `locate` applies it to a complete wheelhouse that is not yet readable by everyone
+(a cached or unstashed one written before) before it prints its path. Only the wheelhouse tree changes
+mode: its sibling wheelhouses, the directory they live under and that directory's parent keep theirs.
+A lane that still cannot read the `.complete` marker (a tree delivered some other way) makes
+`ci/wheelhouse.py install` exit with one line naming the marker path and the uid it runs as, not a
+traceback.
 
-Prepare builds it (`ci/jenkins-wheelhouse.sh build`, in a container of the pinned python image,
-the one step that reaches an index; a complete directory is reused) and copies it into
-`.wheelhouse-stash/` for a Jenkins stash (`wheelhouse`). A shard stage or a lane then reaches it one of two ways:
+Prepare builds it (`ci/jenkins-wheelhouse.sh build`, through `ci/jenkins-step.sh` in a container of the
+pinned python image as the lane uid, the one step that reaches an index; a complete directory is reused).
+The container writes into a scratch directory of the workspace; the agent's own account then copies the
+finished tree under `WHEELHOUSE_DIR` and drops the group and other write bits, so the directory the
+wheelhouses live under is never made writable. Prepare then copies it into
+`.wheelhouse-stash/` for a Jenkins stash. The wheels are built for the machine that ran the build,
+so there is one wheelhouse and one stash per architecture: the stash is named `wheelhouse-<arch>`
+(`ci/jenkins-wheelhouse.sh stash-name`) and holds only that architecture's directory
+(`stash-includes`). Prepare builds on its own node, then `prepareOtherWheelhouses` visits one node of
+each other label in `stageLabels()` (the shard label parameters, `FALLBACK_AGENT_LABEL` when set, the image node, the lanes' labels,
+the full matrix's lanes and `ARM64_AGENT_LABEL` only when the full matrix runs) and builds and stashes there when that node's architecture has
+none yet. Each architecture is therefore built once, natively, and a label has to name agents of one
+architecture. Each of those visits is bounded (`OTHER_WHEELHOUSE_MINUTES`, 30): a label whose node is
+never scheduled, or whose wheelhouse does not arrive in time, fails Prepare with an error naming the
+label, instead of holding Prepare's own node with no wheelhouse delivered. Nothing else builds one: a shard stage, a lane, the
+controller or the Arm64 stage's worker then reaches its wheelhouse one of two ways:
 `ci/jenkins-wheelhouse.sh locate` finds it at the cached path on an agent that has built or
-unstashed it, otherwise the stage unstashes Prepare's copy. It is mounted read-only into the lane's
+unstashed it, otherwise the stage unstashes the stash of its own architecture and asks again. A cold
+agent of any prepared architecture gets its own wheels, never another's, and a node of an
+unprepared architecture fails saying so. It is mounted read-only into the lane's
 container and `ci/jenkins-venv.sh` makes `.venv` from it: `ci/wheelhouse.py install` runs
 `pip install --no-index --find-links <wheelhouse>` and then installs the project itself
 editable with `--no-deps --no-build-isolation`. With no wheelhouse the install fails, it never falls
 back to an index. The controller installs `coverage` from it the same way.
 
 The component tests (`tests/component/docs/test_wheelhouse.py`) prove the hash is stable and moves
-with the lock, and build a wheelhouse and install from it with the index set to an address that
-cannot answer. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
+with the lock, run the real delivery script as agents of both architectures (Prepare on each, then a
+cold agent of each locating its own wheelhouse after its own stash is unstashed), run the real
+`ci/jenkins-arm64-worker.sh` and `ci/jenkins-images.sh` on a cold arm64 agent with a fake docker
+whose wheelhouse build fails (the worker must run from the delivered wheelhouse, and fail before any
+docker call when it has none or the wrong one), and build a
+wheelhouse and install from it with the index set to an address that
+cannot answer. They also assert the mode rule after `build` and after `locate` of a cached and of an
+unstashed owner-only tree (each assertion goes red against a scratch copy without its chmod step),
+that nothing above the tree changes mode, and the one-line message for an unreadable marker. The guard fails a tier arm or shard that runs pip or makes a venv of its own, a venv
 script that does not install from `$WHEELHOUSE`, and a `pip install` of the wheelhouse module without
-`--no-index`.
+`--no-index`, and one that stashes or unstashes a wheelhouse without the architecture in its name
+or leaves out a stage label (`ARM64_AGENT_LABEL` and `FALLBACK_AGENT_LABEL` among them), and a visit to
+another label's node that is unbounded, bounded above 30 minutes, or fails without naming the label. It also fails a stage of the
+Jenkinsfile outside Prepare, or a `ci/*.sh` script, that builds a wheelhouse, and an Arm64 stage
+that runs the worker without the looked-up `WHEELHOUSE`.
 
 ## The shard plan
 
@@ -320,11 +732,44 @@ the target unless it is one module longer than the target.
 Everything is on the Jenkins build page, built in `post { always }` so a red
 build has them too (`ci/jenkins-report.sh`):
 
+**The report step runs in containers and needs only docker on the agent.** Nothing in
+`ci/jenkins-report.sh` calls the agent's own python3, java or bash, so a broken or missing
+interpreter on the agent that happens to take the controller step cannot fail it or turn the build
+UNSTABLE. The scripts the post block runs on the agent (`ci/jenkins-reap.sh`,
+`ci/jenkins-coverage.sh`, `ci/jenkins-report.sh` and its wrapper `ci/jenkins-step.sh`) are POSIX
+`#!/bin/sh` scripts. Of the agent they use docker, git, a POSIX sh and these file tools: `cp`, `mv`,
+`mkdir`, `rm`, `chmod`, `ls`, `sed`, `awk`, `grep`, `cat`, `dirname` and `id` (reap hands files
+back to the agent's own account). Each report tool, and the coverage combine, runs through
+`ci/jenkins-step.sh <sub-step> <image> [docker options] -- <command>`: a throwaway container as the
+lane uid and gid 1000:1000 (`--user`, the same identity every lane container uses), with umask 0 so
+the agent's own account can archive and delete what it wrote. The workspace is mounted at its own
+path, the wheelhouse read-only when `WHEELHOUSE` is set, and `HOME=/tmp`. The report makes only its
+output directories (`junit/`, `allure-results/`, the report's staging directory and the tool cache)
+writable for that uid. The merge, the summary and the counts (`scripts/allure_summary.py --counts`)
+run in `$PY_IMAGE`, the pinned python image. Allure's Java runs in a digest-pinned multi-arch JRE
+image (amd64 and arm64; override with `ALLURE_IMAGE`), so no JRE is chosen by architecture. The
+Allure CLI archive is downloaded into `ALLURE_TOOL_CACHE` (a host directory; default
+`.allure-tool-cache` in the workspace) and checked against the checksum `scripts/allure_report.sh`
+pins. A sub-step that fails prints one console line naming it and its exit code
+(`ci/jenkins-step.sh: sub-step merge-junit failed with exit code 7`; 125 to 127 are docker's own),
+the other sub-steps still run so the page carries what could be built, and the script then exits 1.
+`tests/component/docs/test_report_step_containers.py` runs the script over fixture results under an
+agent PATH that holds only those tools, a docker stub, an `id` that answers an account other than
+the lane's, and a trap for `python3`, `python`, `java` and `bash`. It asserts the trap is never hit,
+every container names the pinned image with `--user 1000:1000`, a failing sub-step is named, and
+reap and coverage finish under the same PATH, the coverage container as `--user 1000:1000` with the
+wheelhouse mounted read-only.
+
 - **Test Result**: the shards' and lanes' JUnit files, merged into one by `ci/merge_junit.py`.
+  A node that one file records as skipped and another as passed is listed once, as passed (a node
+  that needs a client only one lane's image carries, like the codex CLI behind the Responses
+  proof, skips elsewhere by design); a skip with no passing copy, or beside a failure, stays.
   It never marks a build unstable on its own: the stages decide.
 - **Shards line and coverage**: the controller prints `N/M shards passed` (M the plan's shards, N the
   ones whose tests passed), and `ci/jenkins-coverage.sh` combines the per-shard coverage data files
-  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived).
+  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived). The combine runs
+  through `ci/jenkins-step.sh` in `$PY_IMAGE` as the lane uid, installing `coverage` offline from the
+  read-only wheelhouse; the script makes `coverage/` writable for that uid first.
 - **Allure**: every lane's Allure results merged into one
   report by `scripts/allure_report.sh`. Its `history/` is archived as
   `allure-history/` and copied into the next build of the same branch, so
@@ -359,9 +804,15 @@ in the lane's `RALPHD_TIMEOUT_EVIDENCE_DIR` -- then sends TERM, KILL after a
 grace period, and exits 1: an ordinary failure, with the reason in the log.
 
 The inner bounds per lane (seconds) are pinned and never raised: lint 300 +
-300, a shard 300 + 1200, the browser gate 300 + 1200, E2E full 600 + 6000, Browser full 600 + 2400.
+60 + 60 + 180 (ruff, then the layout guard's source check, then its collect-only check: the two layout guard bounds are paid for by ruff's and the source check's, which were lowered, so the sum is unchanged), a shard 300 + 1200, the browser gate 300 + 600 + 600 (the gate selection, then the Responses client proof), an extended shard 600 + 2400 (its stage timeout is the plan's `minutes`, 55).
 Each lane's sum stays under its stage timeout less a 300 s reserve (a shard's and the browser gate's
 stage timeout is 30 minutes, lint's 15).
+
+Inside a tier, every test bound scales with the stage's `RALPHD_TEST_WAIT_SCALE` (1 by default, so nothing
+changes on a fast agent): each test's pytest-timeout bound (its own marker, else `--timeout`), and on the
+extended path every subprocess timeout, every `deadline = now + N` loop and playwright's own action and
+navigation timeouts. A slow agent does the same work more slowly, so it gets proportionally longer for
+it, never a retry. `tests/component/docs/test_scaled_timeouts.py` pins that no literal bypasses the scale.
 
 So a red lane is one of three things, and the build tells which:
 
@@ -414,7 +865,7 @@ by content hash. `tests/component/docs/test_jenkinsfile_gate_guard.py` holds the
 check against a planted bad file: a shard stage written by hand and not generated from the plan, a
 shard stage without its bound or over 30 minutes, a literal agent label in a `node()`, the global
 lock (and a lock outside the L2 stages), a retry without the agent condition (or around the whole
-gate), a shard pytest without `--max-worker-restart` or `--timeout`, a shard closure without checkout
+gate), a fallback label that is ignored or asked for on the first try or when empty, a shard pytest without `--max-worker-restart` or `--timeout`, a shard closure without checkout
 and clean (or one that does not stash in `finally`), a coverage file name shared between shards, and
 nine planted collected nodes that no gate or full-matrix selection picks (the union of the plan's
 markers and the lanes' `-m` expressions must equal the node set of `pytest --collect-only`).
@@ -425,7 +876,7 @@ markers and the lanes' `-m` expressions must equal the node set of `pytest --col
 
 ## Changing CI
 
-- A new tier or lane: an entry in `GATE_LANES` or `FULL_LANES`, an arm in `ci/jenkins-tier.sh`, the
+- A new tier or lane: an entry in `GATE_LANES`, an arm in `ci/jenkins-tier.sh`, the
   guards' tables, this page and `docs/testing.md`. A new test module needs no entry, but the shard plan
   must hold it (regenerate it, above).
 - A lane image: edit `ci/browser/` or `ci/docker-tier/`; the next build sees

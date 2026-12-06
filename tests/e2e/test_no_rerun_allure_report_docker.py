@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.event_wait import scaled
 
 pytest_plugins = ["pytester"]
 
@@ -76,7 +77,7 @@ def test_the_pinned_report_generator_calls_no_node_flaky(pytester, tmp_path):
     report = tmp_path / "report"
     env = {**os.environ, "ALLURE_TOOL_CACHE": str(tmp_path / "tool-cache")}
     proc = subprocess.run([str(REPORT), str(results), str(report)], env=env,
-                          capture_output=True, text=True, timeout=580)
+                          capture_output=True, text=True, timeout=scaled(580))
     assert proc.returncode == 0, proc.stderr
     cases = {}
     for path in (report / "data" / "test-cases").glob("*.json"):

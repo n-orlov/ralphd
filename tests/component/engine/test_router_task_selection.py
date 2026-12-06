@@ -39,8 +39,8 @@ def _ok(text: str) -> IterationResult:
 
 class _RoutingAgent:
     """Answers a router call (transcript under `artifacts/router/`) from a
-    scripted list -- an entry that is a `float` sleeps that long before
-    answering at all, so `asyncio.wait_for`'s own timeout in
+    scripted list -- an entry that is a `float` never answers (it waits on an
+    event nobody sets, with no sleep), so `asyncio.wait_for`'s own timeout in
     `router.decide_task_selection` fires first, exactly like a hung real
     call -- and otherwise completes whichever task the harness just claimed
     `in-progress`, whatever its id, the same way `tests/test_router_engine.
@@ -65,7 +65,7 @@ class _RoutingAgent:
                     f"{len(self.router_answers)} answers provided)")
             answer = self.router_answers[idx]
             if isinstance(answer, (int, float)):
-                await asyncio.sleep(answer)
+                await asyncio.Event().wait()  # hangs until the caller's timeout cancels it
                 return _ok("irrelevant -- the caller already timed out")
             return answer
         doc = self._run_dir.read_tasks()

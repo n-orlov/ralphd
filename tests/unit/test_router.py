@@ -213,12 +213,12 @@ def test_an_illegal_transition_is_never_accepted_even_after_n_failures(two_edges
 
 def test_a_hanging_router_call_times_out_and_falls_back(two_edges):
     async def ask(prompt):
-        await asyncio.sleep(3600)  # would hang the loop forever if awaited raw
+        await asyncio.Event().wait()  # never set: would hang the loop forever if awaited raw
         return '{"next_step": "worker"}', {}
 
     outcome = asyncio.run(router.decide(
         AMBIGUOUS, False, ask=ask, fallback_guard="picked_worker",
-        retry_max=0, timeout_s=0.05))
+        retry_max=0, timeout_s=0))
     assert outcome.used_fallback is True
     assert outcome.target == "worker"
 
@@ -361,13 +361,13 @@ def test_router_decide_falls_back_on_plan_review_when_the_router_cannot_decide()
 
 def test_router_decide_falls_back_on_plan_review_when_the_call_hangs():
     async def ask(prompt):
-        await asyncio.sleep(3600)
+        await asyncio.Event().wait()  # never set: the call hangs until the bound cuts it
         return '{"next_step": "worker"}', {}
 
     outcome = asyncio.run(router.decide(
         "plan_review", False, ask=ask,
         fallback_guard=tr.fallback_guard("plan_review"),
-        retry_max=0, timeout_s=0.05, peer_plan_review=True))
+        retry_max=0, timeout_s=0, peer_plan_review=True))
     assert outcome.used_fallback is True
     assert outcome.target == "worker"
     assert outcome.guard == "plan_review_revision_bound_reached"

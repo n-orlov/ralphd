@@ -64,8 +64,14 @@ RUN useradd -m -u 1000 -s /bin/bash agent \
 COPY --chown=agent:agent . /opt/ralphd
 RUN pip install --no-cache-dir /opt/ralphd
 
+# opentelemetry-api 1.46.0 made the logger-provider arguments of _logs.get_logger
+# keyword-only, and fastapi's native telemetry (0.165.x) still calls it
+# positionally: once both are installed (claude-agent-sdk pulls the API in)
+# every engine request fails with HTTP 500. Hold the API below 1.46 until
+# fastapi ships a fix; tests/component/install/test_packaging_metadata.py
+# checks the bound is still on this line.
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.187
-RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}"
+RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" "opentelemetry-api<1.46"
 
 # Requirement I (#48): NO `USER agent` here, on purpose. The engine starts as
 # root and immediately drops its *effective* uid to `agent` while keeping root

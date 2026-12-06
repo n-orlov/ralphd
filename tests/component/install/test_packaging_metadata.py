@@ -383,3 +383,18 @@ def test_dev_sdk_pin_equals_image_pin():
         f"installed claude-agent-sdk version {claude_agent_sdk.__version__!r} does not match "
         f"the pinned requirement {dev_version!r}"
     )
+
+
+def test_image_holds_opentelemetry_api_below_the_release_that_breaks_fastapi_telemetry():
+    """opentelemetry-api 1.46.0 made `_logs.get_logger`'s provider arguments
+    keyword-only while fastapi's native telemetry calls it positionally, so an
+    engine in a job image that has both answers every request with HTTP 500.
+    The `claude-agent-sdk` install line in `container/Dockerfile` therefore
+    names `opentelemetry-api<1.46` (the SDK is what pulls the API in)."""
+    text = (REPO_ROOT / "container/Dockerfile").read_text()
+    sdk_lines = [
+        line for line in text.splitlines()
+        if line.startswith("RUN pip install") and "claude-agent-sdk" in line
+    ]
+    assert len(sdk_lines) == 1, sdk_lines
+    assert '"opentelemetry-api<1.46"' in sdk_lines[0], sdk_lines[0]

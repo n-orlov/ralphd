@@ -27,6 +27,7 @@ from tests.e2e.test_browser_hub import (  # noqa: F401
 from tests.component.hub.test_cli_ui import StubEngineApi, UiServer, _write_run_with_api
 
 from ralphd.engine.state import format_local_time
+from tests.event_wait import scaled
 
 SCREENSHOTS_DIR = ARTIFACTS_DIR / "screenshots" / "hub"
 
@@ -66,7 +67,7 @@ def test_run_detail_shows_the_rate_limit_wait_and_its_retry_button(tmp_path, pw)
             "document.querySelector('.rate-limit-wait .infra-countdown').textContent")
         assert "next attempt in " in countdown, countdown
         pw.click("button.retry-now")
-        deadline = time.time() + 15
+        deadline = time.time() + scaled(15)
         posts = []
         while time.time() < deadline:
             posts = [(m, p) for m, p, _t in waiting_engine.requests if m == "POST"]

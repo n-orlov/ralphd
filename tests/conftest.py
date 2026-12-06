@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import event_wait as _event_wait  # (reads RALPHD_TEST_WAIT_SCALE at import, before the hermetic fixture drops it)
+from tests import mockmodel_clients as _mockmodel_clients  # noqa: F401  (reads RALPHD_REQUIRE_CODEX at import, before the hermetic fixture drops it)
 from tests import tier_layers as _tier_layers
 
 # The unit boundary (PRD A.3): the plugin's `pytest_runtest_call` wrapper, registered by being a hook
@@ -518,7 +520,9 @@ def pytest_collection_modifyitems(config, items):
     `browser` marker added later changes nothing about its tier, and a
     `smoke`/`fast` marker its source sets is dropped (only the lists grant
     one). The shim guard names a reference node that gains a
-    `docker`/`browser` marker.
+    `docker`/`browser` marker. A pre-move node in none of the four lists (the
+    nightly-only list, `reference-nightly.txt`) is known to the shim too: it gets
+    no tier, whatever its module became.
     """
     membership = _tier_layers.tier_membership(str(config.rootpath))
     _push_tier_marks_down_to_items(items)
@@ -557,6 +561,24 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.smoke)
     for item in items:
         _label_for_allure(item)
+        _scale_test_timeout(config, item)
+
+
+def _scale_test_timeout(config, item) -> None:
+    """Every test's pytest-timeout bound (its own marker, the nightly lane's, else `--timeout`) at the
+    agent class's wait scale: on a slow agent a test takes longer for the same work, as every wait in it
+    does. Nothing changes at scale 1; a bound of 0 (none) stays none."""
+    if _event_wait.wait_scale() == 1.0:
+        return
+    marker = item.get_closest_marker("timeout")
+    if marker is not None:
+        bound = marker.args[0] if marker.args else marker.kwargs.get("timeout")
+        kwargs = {k: v for k, v in marker.kwargs.items() if k != "timeout"}
+        args = marker.args[1:]
+    else:
+        bound, args, kwargs = config.getoption("timeout", None), (), {}
+    if bound:
+        item.add_marker(pytest.mark.timeout(_event_wait.scaled(float(bound)), *args, **kwargs), append=False)
 
 
 class InProcessHub:
@@ -597,7 +619,7 @@ class InProcessHub:
 
     def get(self, path: str) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(f"{self.base}{path}", timeout=5) as resp:
+            with urllib.request.urlopen(f"{self.base}{path}", timeout=_event_wait.scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -608,7 +630,7 @@ class InProcessHub:
                                      data=data)
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.scaled(5)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -616,7 +638,7 @@ class InProcessHub:
     def delete(self, path: str) -> tuple[int, dict]:
         req = urllib.request.Request(f"{self.base}{path}", method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.scaled(30)) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -847,6 +869,10 @@ def ambient_task_record_dir_unusable(default: Path) -> bool:
 # The one opt-out is the `ambient` marker, and only an e2e test may carry it:
 # below tests/e2e/ the marker is ignored here and the guard in
 # tests/component/docs/test_hermetic_environment.py fails the module naming it.
+# The guard also asks a real collection which items carry the marker, and as a
+# backstop for a marker applied only at run time, a test below e2e that carries the
+# marker when its run ends fails in its teardown report (`pytest_runtest_makereport`
+# below), skipped or not.
 # An e2e test that reads the lane's own variables (`RALPHD_RUN_ID`,
 # `RALPHD_HOST_WORKSPACE`, the L2 placement) or the real HOME says so with it.
 #
@@ -900,6 +926,23 @@ def hermetic_environment(request, tmp_path_factory):
         yield env
     finally:
         mp.undo()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    """The backstop to the ambient marker guard: whatever spelling applied the marker (at
+    collection, from a fixture or from the body), pytest reports it on the item, and below e2e
+    the teardown report fails, naming the module. A report hook rather than the fixture's own
+    teardown, because a test skipped before its fixtures run (`skipif`, a platform skip) never
+    reaches that teardown, but its teardown report is always made."""
+    report = yield
+    if call.when == "teardown" and not report.failed:
+        problem = _tier_layers.ambient_marker_runtime_problem(
+            item.nodeid, item.get_closest_marker("ambient") is not None)
+        if problem:
+            report.outcome = "failed"
+            report.longrepr = problem
+    return report
 
 
 # `_STRIPPED_CHILD_ENV_VARS`: variables a spawned engine must never inherit
@@ -1007,7 +1050,7 @@ def wait_hold_entered(hold_file, timeout: float = 30.0) -> str:
     assertion.
     """
     marker = Path(f"{hold_file}.stub-hold-entered")
-    deadline = time.time() + timeout
+    deadline = time.time() + _event_wait.scaled(timeout)
     while time.time() < deadline:
         if marker.exists():
             return marker.read_text()
@@ -1088,6 +1131,13 @@ class LiveRun:
             "RALPHD_PORT": str(port),
             **_resolved_home_env(self.home, stub_env),
         })
+        # The startup watchdog a test shortens to provoke an infra hang is a
+        # deadline the engine's own first LLM call must also beat: on a slow
+        # agent a healthy attempt missed a literal 1 s and was retried as a
+        # third hang. It scales with the agent class (1 on a fast agent:
+        # unchanged there).
+        if v := env.get("RALPHD_INFRA_STARTUP_TIMEOUT"):
+            env["RALPHD_INFRA_STARTUP_TIMEOUT"] = repr(_event_wait.scaled(float(v)))
         self.proc = subprocess.Popen([str(RALPHD_ENGINE)], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True)
@@ -1115,7 +1165,7 @@ class LiveRun:
         self._port = value
 
     def _read_bound_port(self, timeout: float = 30) -> int:
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         f = self.run_dir / "api.port"
         while time.time() < deadline:
             try:
@@ -1138,7 +1188,7 @@ class LiveRun:
             req.add_header("Content-Type", "application/json")
             req.data = json.dumps(body).encode()
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.scaled(10)) as resp:
                 data = resp.read()
                 return resp.status, (json.loads(data) if data else None)
         except urllib.error.HTTPError as e:
@@ -1149,11 +1199,11 @@ class LiveRun:
     def api_raw(self, path: str) -> str:
         """GET a non-JSON (e.g. NDJSON) route and return the decoded body."""
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=_event_wait.scaled(10)) as resp:
             return resp.read().decode()
 
     def wait_state(self, states: tuple[str, ...], timeout=60) -> dict:
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         status: dict = {}
         while time.time() < deadline:
             status = json.loads((self.run_dir / "status.json").read_text()) \
@@ -1164,7 +1214,7 @@ class LiveRun:
         raise TimeoutError(f"never reached {states}; last: {status}")
 
     def wait_terminal(self, timeout=60) -> dict:
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         status = {}
         while time.time() < deadline:
             sf = self.run_dir / "status.json"
@@ -1185,10 +1235,10 @@ class LiveRun:
         env = with_ralphd_importable(
             {**_without_notifier_env(os.environ), "RALPHD_REGISTRY": str(self.registry)})
         return subprocess.run([str(RALPHCTL), *argv], env=env,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=_event_wait.scaled(60))
 
     def wait_api(self, timeout=15):
-        deadline = time.time() + timeout
+        deadline = time.time() + _event_wait.scaled(timeout)
         while time.time() < deadline:
             try:
                 self.api("GET", "/healthz")
@@ -1220,13 +1270,13 @@ class LiveRun:
             if paused:
                 self.proc.kill()
                 try:
-                    self.proc.wait(timeout=2)
+                    self.proc.wait(timeout=_event_wait.scaled(2))
                 except subprocess.TimeoutExpired:
                     pass
                 return
             self.proc.terminate()
             try:
-                self.proc.wait(timeout=10)
+                self.proc.wait(timeout=_event_wait.scaled(10))
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 

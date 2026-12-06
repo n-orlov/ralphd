@@ -1,0 +1,229 @@
+{
+ "schema": 1,
+ "target_seconds": 900.0,
+ "seconds_source": "estimate from EXTENDED build 61 stage totals (E2E full 57 min over ~10 docker modules, Browser full 22 min over 98 nodes); refresh with ci/extended_plan.py --build-url <first extended build>; browser modules: the mean junit seconds of four main builds' browser lane, the hub's three modules summed per test; test_image_real_build: 560 s, its derived-image build measured on an arm64 node (EXTENDED builds 13 and 16), and it is a shard of its own: its build cannot be shortened, so it shares a node with nothing else",
+ "module_seconds": {
+  "tests/e2e/test_allure_report_script_docker.py": 300.0,
+  "tests/e2e/test_browser_hub.py": 414.8,
+  "tests/e2e/test_browser_hub_apply_now.py": 32.8,
+  "tests/e2e/test_browser_hub_artifact_modal.py": 28.7,
+  "tests/e2e/test_browser_hub_backoff.py": 66.9,
+  "tests/e2e/test_browser_hub_detail_dialogs.py": 475.4,
+  "tests/e2e/test_browser_hub_detail_tasks.py": 443.2,
+  "tests/e2e/test_browser_hub_parked.py": 287.8,
+  "tests/e2e/test_browser_hub_plan_phases.py": 22.4,
+  "tests/e2e/test_browser_hub_rate_limit.py": 15.9,
+  "tests/e2e/test_browser_hub_refresh_loop.py": 24.0,
+  "tests/e2e/test_browser_hub_refresh_loop_clicks.py": 34.5,
+  "tests/e2e/test_browser_hub_router_link.py": 28.1,
+  "tests/e2e/test_browser_hub_spend_bars.py": 14.0,
+  "tests/e2e/test_browser_hub_undefer.py": 41.2,
+  "tests/e2e/test_cli_dead_container_report_docker.py": 300.0,
+  "tests/e2e/test_cli_logs_pty_termios.py": 30.0,
+  "tests/e2e/test_cli_logs_signal.py": 30.0,
+  "tests/e2e/test_commit_scan_hooks_docker.py": 300.0,
+  "tests/e2e/test_control_plane_auth_docker.py": 300.0,
+  "tests/e2e/test_docker_sibling_e2e.py": 300.0,
+  "tests/e2e/test_engine_uid_boundary_docker.py": 300.0,
+  "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py": 300.0,
+  "tests/e2e/test_engine_uid_docker.py": 300.0,
+  "tests/e2e/test_hub_current_iteration_browser.py": 26.0,
+  "tests/e2e/test_hub_path_prefix_browser.py": 13.0,
+  "tests/e2e/test_hub_rule_browser.py": 13.0,
+  "tests/e2e/test_hub_run_page_version_035.py": 16.9,
+  "tests/e2e/test_image_real_build.py": 560.0,
+  "tests/e2e/test_l2_arm64_worker_docker.py": 300.0,
+  "tests/e2e/test_l2_cleanup_docker.py": 300.0,
+  "tests/e2e/test_l2_concurrency_docker.py": 300.0,
+  "tests/e2e/test_l2_install_variants_matrix_docker.py": 300.0,
+  "tests/e2e/test_llm_header_visibility_browser.py": 13.0,
+  "tests/e2e/test_no_rerun_allure_report_docker.py": 300.0,
+  "tests/e2e/test_review_provisional_verdict_browser.py": 13.0,
+  "tests/e2e/test_root_owned_record_operability_docker.py": 300.0,
+  "tests/e2e/test_run_secrets_docker.py": 300.0,
+  "tests/e2e/test_run_secrets_key_store_docker.py": 300.0,
+  "tests/e2e/test_sibling_cleanup_job_safe.py": 30.0,
+  "tests/e2e/test_steer_docker.py": 300.0,
+  "tests/e2e/test_task_failure_kind_surfaces_browser.py": 13.0,
+  "tests/e2e/test_tasks_record_docker.py": 300.0
+ },
+ "placement": {
+  "tests/e2e/test_cli_dead_container_report_docker.py": "gate",
+  "tests/e2e/test_commit_scan_hooks_docker.py": "gate",
+  "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py": "gate",
+  "tests/e2e/test_engine_uid_docker.py": "gate",
+  "tests/e2e/test_run_secrets_key_store_docker.py": "gate",
+  "tests/e2e/test_steer_docker.py": "gate"
+ },
+ "selections": {
+  "e2e-ext": {
+   "marker": "e2e and not gate and not browser",
+   "label_parameter": "EXTENDED_AGENT_LABEL",
+   "docker": true,
+   "image": "docker-tier",
+   "io": "heavy-io",
+   "resources": {
+    "cpus": 3,
+    "memory": "6g",
+    "shm": "",
+    "pids": 4096,
+    "minutes": 55
+   },
+   "shards": [
+    {
+     "id": "e2e-ext-01",
+     "l2": true,
+     "recorded_seconds": 600.0,
+     "modules": [
+      "tests/e2e/test_l2_arm64_worker_docker.py",
+      "tests/e2e/test_l2_concurrency_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-02",
+     "l2": true,
+     "recorded_seconds": 600.0,
+     "modules": [
+      "tests/e2e/test_l2_cleanup_docker.py",
+      "tests/e2e/test_l2_install_variants_matrix_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-03",
+     "l2": false,
+     "recorded_seconds": 900.0,
+     "modules": [
+      "tests/e2e/test_allure_report_script_docker.py",
+      "tests/e2e/test_engine_uid_boundary_docker.py",
+      "tests/e2e/test_run_secrets_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-04",
+     "l2": false,
+     "placement": "gate",
+     "recorded_seconds": 900.0,
+     "modules": [
+      "tests/e2e/test_cli_dead_container_report_docker.py",
+      "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py",
+      "tests/e2e/test_run_secrets_key_store_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-05",
+     "l2": false,
+     "placement": "gate",
+     "recorded_seconds": 900.0,
+     "modules": [
+      "tests/e2e/test_commit_scan_hooks_docker.py",
+      "tests/e2e/test_engine_uid_docker.py",
+      "tests/e2e/test_steer_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-06",
+     "l2": false,
+     "recorded_seconds": 900.0,
+     "modules": [
+      "tests/e2e/test_control_plane_auth_docker.py",
+      "tests/e2e/test_no_rerun_allure_report_docker.py",
+      "tests/e2e/test_tasks_record_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-07",
+     "l2": false,
+     "recorded_seconds": 560.0,
+     "modules": [
+      "tests/e2e/test_image_real_build.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-08",
+     "l2": false,
+     "recorded_seconds": 690.0,
+     "modules": [
+      "tests/e2e/test_cli_logs_pty_termios.py",
+      "tests/e2e/test_cli_logs_signal.py",
+      "tests/e2e/test_docker_sibling_e2e.py",
+      "tests/e2e/test_root_owned_record_operability_docker.py",
+      "tests/e2e/test_sibling_cleanup_job_safe.py"
+     ]
+    }
+   ]
+  },
+  "browser-ext": {
+   "marker": "browser and not gate",
+   "label_parameter": "EXTENDED_AGENT_LABEL",
+   "docker": false,
+   "image": "browser",
+   "io": "latency-sensitive",
+   "resources": {
+    "cpus": 3,
+    "memory": "6g",
+    "shm": "1g",
+    "pids": 4096,
+    "minutes": 55
+   },
+   "target_seconds": 500.0,
+   "shards": [
+    {
+     "id": "browser-ext-01",
+     "l2": false,
+     "recorded_seconds": 475.4,
+     "modules": [
+      "tests/e2e/test_browser_hub_detail_dialogs.py"
+     ]
+    },
+    {
+     "id": "browser-ext-02",
+     "l2": false,
+     "recorded_seconds": 443.2,
+     "modules": [
+      "tests/e2e/test_browser_hub_detail_tasks.py"
+     ]
+    },
+    {
+     "id": "browser-ext-03",
+     "l2": false,
+     "recorded_seconds": 414.8,
+     "modules": [
+      "tests/e2e/test_browser_hub.py"
+     ]
+    },
+    {
+     "id": "browser-ext-04",
+     "l2": false,
+     "recorded_seconds": 357.7,
+     "modules": [
+      "tests/e2e/test_browser_hub_parked.py",
+      "tests/e2e/test_browser_hub_spend_bars.py",
+      "tests/e2e/test_hub_path_prefix_browser.py",
+      "tests/e2e/test_hub_run_page_version_035.py",
+      "tests/e2e/test_llm_header_visibility_browser.py",
+      "tests/e2e/test_task_failure_kind_surfaces_browser.py"
+     ]
+    },
+    {
+     "id": "browser-ext-05",
+     "l2": false,
+     "recorded_seconds": 346.5,
+     "modules": [
+      "tests/e2e/test_browser_hub_apply_now.py",
+      "tests/e2e/test_browser_hub_artifact_modal.py",
+      "tests/e2e/test_browser_hub_backoff.py",
+      "tests/e2e/test_browser_hub_plan_phases.py",
+      "tests/e2e/test_browser_hub_rate_limit.py",
+      "tests/e2e/test_browser_hub_refresh_loop.py",
+      "tests/e2e/test_browser_hub_refresh_loop_clicks.py",
+      "tests/e2e/test_browser_hub_router_link.py",
+      "tests/e2e/test_browser_hub_undefer.py",
+      "tests/e2e/test_hub_current_iteration_browser.py",
+      "tests/e2e/test_hub_rule_browser.py",
+      "tests/e2e/test_review_provisional_verdict_browser.py"
+     ]
+    }
+   ]
+  }
+ }
+}

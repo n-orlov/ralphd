@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.docker_run_report import assert_run_verified
 from ralphd.engine import findings as findings_mod
 
 from ralphd.engine import hat_tools, state
@@ -50,6 +51,7 @@ from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by
     test_image,
     work_root,
 )
+from tests.event_wait import scaled
 
 def _docker_tier(fn):
     """Apply the docker/skipif marks this section's tests need, per-function
@@ -176,7 +178,7 @@ def test_the_hat_uid_cannot_write_tasks_json_and_the_engine_owns_it(spool_run):
     denied = subprocess.run(
         [REAL_DOCKER, "exec", "--user", "1000:1000", spool_run.container,
          "sh", "-c", "echo '{\"tasks\": []}' > /run/ralphd/tasks.json; echo RC=$?"],
-        capture_output=True, text=True, timeout=15)
+        capture_output=True, text=True, timeout=scaled(15))
     assert denied.returncode == 0, denied.stderr  # docker exec itself worked
     assert "RC=0" not in denied.stdout, denied.stdout  # the shell write failed
     combined = denied.stdout + denied.stderr
@@ -236,8 +238,8 @@ def test_a_malformed_spool_request_is_refused_without_ending_the_run(spool_run):
     assert answer["ok"] is False, answer
     assert "unreadable" in answer["error"], answer
 
-    assert spool_run.status["state"] == "succeeded", spool_run.status
-    assert spool_run.status["verdict"] == "verified", spool_run.status
+    assert_run_verified(spool_run.status, spool_run.rdir, container=spool_run.container,
+                        docker=REAL_DOCKER)
     assert _container_running(spool_run.container) is True
 
     consumed = json.loads(

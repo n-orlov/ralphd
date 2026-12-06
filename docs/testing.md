@@ -9,7 +9,7 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 |---|---|---|---|
 | smoke | `smoke` | a developer who wants every in-process test in one run, and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers. A task is not verified on it: the per-task check is [`ci/verify-task`](#verifying-a-task-civerify-task) | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
 | fast | `fast` | a developer, locally. CI does not select it by marker: the plain build's gate runs the unit, component and e2e-gate shards of [the shard plan](ci.md#the-shard-plan) | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
-| nightly | `docker`, `browser` | the full matrix only (an `EXTENDED=true` build, and the sweep): its E2E full lane (`-m "e2e and not browser"`) and Browser full lane (`-m browser`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
+| nightly | `docker`, `browser` | the full matrix only (an `EXTENDED=true` build, and the sweep): its extended shards (`ci/extended-plan.json`: `e2e and not gate and not browser`, `browser and not gate`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
 
 ## Recipes
 
@@ -36,7 +36,7 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
 
 `-n 8 --dist loadfile` is the parallel recipe: `loadfile` keeps a module's tests
 on one worker, which is what the module-scoped fixtures in this suite assume.
-The nightly tiers are run by the full matrix's two lanes, E2E full and Browser full, which
+The nightly tiers are run by the full matrix's extended shards, which
 `ci/jenkins-tier.sh` runs through pytest directly ([CI](ci.md#stages)). `scripts/host_like_pytest.sh` and
 `scripts/host_like_dev_layout.sh` are a developer's own host-layout runs: no lane runs either.
 
@@ -122,7 +122,7 @@ tests go straight into a layer directory.
 
 The move changes where a module lives, never what `-m smoke`, `-m fast`,
 `-m docker` and `-m browser` select. A node that existed before the move reads
-its `smoke`/`fast` membership from four checked-in node-id lists,
+its `smoke`/`fast` membership from four checked-in node-id lists (and a fifth for its non-membership, below),
 `tests/data/layers/reference-<marker>.txt`, generated with
 `pytest -q --collect-only -m <marker>` before any module moved, and not from its
 module's path or source: the shim drops a `smoke` or `fast` marker that a
@@ -135,6 +135,15 @@ take it out of `smoke` or `fast` (and the guard below names the `docker` or
 `browser` one). A node the lists do not name is new and is stamped by the
 derivation described above, where `nightly`, `docker` and `browser` keep it out of
 both tiers.
+
+The four lists name only positives, so a fifth list, `tests/data/layers/reference-nightly.txt`,
+names the pre-move nodes that sat in none of them: the nodes only the nightly lane ran, either
+by a `nightly` marker or by the lane's module (the dev-layout cells' module, which now lives
+below e2e as an ordinary L1 module and is still collected and run by the `component` shards).
+Those nodes keep their non-membership in all four selections: the shim drops a `smoke` or
+`fast` marker their source sets and derives no tier for them, so `-m fast` does not pick up
+the 23 dev-layout mechanics nodes. A pre-move node the move retired (the dev-layout nodes now
+checked by the L2 install variants) is in no list at all, and a new node is free.
 
 A moved module's ids reach the lists through the **rename map**,
 `tests/data/layers/rename-map.json`: old node-id prefix to new node-id prefix.
@@ -149,8 +158,11 @@ The **shim guard** (`tests/component/docs/test_tier_shim_guard.py`) collects the
 repository in a child session and fails on a reference node that is not collected
 (missing, or mapped to a path that does not exist), on a reference node collected
 without its marker (reclassified out of its set), and on a node that carries a
-marker the reference does not put it under (reclassified into another set). It
-also pins the lists' sizes and SHA-256 digests, because the lists are frozen.
+marker the reference does not put it under (reclassified into another set). A
+node of the nightly-only list is held to the same rule against all four markers: it
+must be collected, and gaining `smoke`, `fast`, `docker` or `browser` (from its source, a
+later hook or a new marker) names it. It also pins the lists' sizes and SHA-256 digests,
+the nightly-only list's included, because the lists are frozen.
 Planted mismatches run the same guard body over temp trees through `pytester` and
 see it name the node.
 
@@ -161,14 +173,68 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
 
 * a test module outside `tests/unit/`, `tests/component/<area>/` and
   `tests/e2e/`, and on a `tests/component/` module outside the nine areas;
-* a layer marker that contradicts its directory, set by a decorator,
-  `pytestmark` or a parametrize `marks=` in any file of a layer directory;
+* a layer marker that contradicts its directory, applied in any file of a layer
+  directory by a decorator, `pytestmark`, a parametrize `marks=`, a `Mark(...)` or an
+  `add_marker` / `applymarker` call. The marker is judged by value, not spelling, with the
+  same analysis the ambient marker's guard uses: `pytest.mark.e2e`, `from pytest import mark`
+  then `mark.e2e`, an aliased module, `MARK_GEN.e2e`, `getattr(pytest.mark, "e2e")` and a name
+  bound to any of them are the same marker. Reading a marker (`get_closest_marker`) is not
+  applying it. This source check names the line;
+* an item that carries, at the end of collection, a layer marker other than its directory's,
+  however it got there. A real `pytest --collect-only` session of the layer directories
+  (`tests.tier_layers.collected_layer_contradictions`, with the `tests/tier_dump.py` plugin)
+  reads each item's markers with pytest's own `iter_markers()`, the markers `-m` selects on, so
+  no spelling is involved: a conftest hook that applies the marker through a bound
+  `add_marker` alias, `operator.methodcaller`, a name looked up in a dict, or a conftest
+  outside the layer directories is named by node id. A collect-only session that fails is a
+  problem too, because its items cannot be judged.
 
-The guard's own scan of `tests/` (`tests.tier_layers.list_test_modules`) defines the module set
-and nothing is exempt: a flat module, or a module under a directory such as `tests/flows/`,
-is named as outside the layer directories. The guard is shown on planted temp trees: a stray
-module (flat and under `tests/flows/`), a `tests/component/` module outside the nine areas and a
-layer marker that contradicts its directory.
+The lint lane runs both checks, so a contradiction fails lint even when Ruff passes;
+
+The guard's own scan of the whole checkout (`tests.tier_layers.list_test_modules`) defines the
+module set and nothing first-party is exempt: a flat module, a module under a directory such as
+`tests/flows/`, or a module in `src/`, `scripts/`, `tools/` or any other first-party directory
+is named, by path, as outside the layer directories. The scan skips only generated and
+third-party trees, told apart by what they are rather than by a name or a marker file a
+first-party tree could also carry. In a git checkout, git decides what is first-party:
+
+* a tracked file is first-party, so a tracked test module is named wherever it sits: a tracked
+  `conda-meta/` or `pyvenv.cfg` fixture beside it, or a tracked path under `build/` or
+  `node_modules/`, never hides it;
+* a file git ignores is generated and skipped;
+* an untracked file git does not ignore is scanned unless it sits in a generated tree by
+  identity (below), and a directory git tracks any file under is never an environment.
+
+The identity rules, which apply to every directory of a tree outside git:
+
+* at any depth, a virtualenv or conda env whatever its name (a `pyvenv.cfg` with a `home` key,
+  or a `conda-meta/history` file), another checkout (a nested directory holding `.git`, such as
+  a git worktree or a Jenkins lane clone), and the names a tool reserves for its own output:
+  `.git`, `__pycache__`, `node_modules`, `site-packages`, `dist-packages`, `*.egg-info`,
+  `*.dist-info`;
+* at the checkout root only, the outputs and tool state written there: `build`, `dist`,
+  `artifacts`, coverage, junit and Allure output, `.lanes`, `.venv` and the tool caches.
+
+So a package such as `src/ralphd/engine/env/`, `src/ralphd/build/` or `tools/venv/` is scanned
+like any other directory, and only becomes a skipped tree once it is an uncommitted virtualenv.
+The guard is shown on planted temp trees: a stray module (flat, under `tests/flows/` and in
+first-party directories outside `tests/`, including ones named like generated trees), a
+`tests/component/` module outside the nine areas, a layer marker that contradicts its
+directory, virtualenvs, other checkouts and root-level outputs skipped by identity, and planted
+git repositories where a tracked environment fixture never exempts a test module.
+
+The lint lane runs the guard too, so a misplaced test module or a contradictory layer marker fails the
+gate's lint even when ruff passes: `ci/jenkins-tier.sh lint` builds the lane's venv offline from the
+wheelhouse (the project and its test dependencies, as a shard's), then runs `ruff check`,
+`ci/check_layout.py` (the source check, standard library only) and `ci/check_layout.py --collect` (the
+collect-only check). It runs all three even when one fails, and fails if any does. Their output is
+appended to the lane's `ruff-report.txt`, which the CI summary shows.
+`tests/component/docs/test_jenkinsfile_gate_guard.py` runs the real lint tier over planted trees with a
+passing ruff and rejects a flat module, a module under an unknown area or an unlisted directory, a
+decorator, `pytestmark` or parametrize `marks=` that contradicts the directory, and a conftest that
+applies a contradictory marker at collection (through a bound `add_marker` alias,
+`operator.methodcaller`, a dict lookup, or from `tests/conftest.py`). It fails when the lint tier stops
+invoking either check or swallows its failure.
 
 ### The unit boundary
 
@@ -182,13 +248,13 @@ it (`unit boundary breach (<kind>): ...`):
 |---|---|
 | `subprocess` | `subprocess.Popen` (so `run`, `check_output`, asyncio subprocesses), `os.system`, `os.posix_spawn`, `os.fork` |
 | `socket` | a `socket.socket` that is not the wrapper of an existing descriptor (`socket.socketpair()` and asyncio's self-pipe stay legal) |
-| `sleep` | `time.sleep`, however the name was imported |
+| `sleep` | `time.sleep`, however the name was imported, and an `asyncio.sleep` that is not one of the two legal forms below (including one wrapped in a task by `gather` or `wait_for`) |
 | `wall clock` | `time.time`, `time.time_ns`, `datetime.now`, `utcnow`, `today`, `date.today` |
-| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link` on a path outside the session's pytest temp dir |
+| `write outside the temp dir` | `open` for writing, `os.open` with a write flag, `mkdir`, `remove`, `unlink`, `rmdir`, `rename`, `replace`, `symlink`, `link`, `truncate`, `chmod`, `chown`, `utime`, `setxattr`, `removexattr`, `mkfifo`, `mknod`, `lchown`, `ftruncate`, `fchmod`, `fchown`, `sqlite3.connect` (an in-memory database stays legal) on a path outside the session's pytest temp dir, or with an argument outside the accepted set below. Accepted forms keep the effective-path check: a relative path given with a `dir_fd` is resolved against that descriptor's directory (an unresolvable descriptor counts as outside), an absolute path is judged as given, a call that acts on the directory entry it names (`unlink`, `remove`, `rmdir`, `mkdir`, `rename` and `replace` on both names, the new name of `symlink` and `link`, `mkfifo`, `mknod`, `lchown`, and any call given `follow_symlinks=False`) is judged by that entry, never by the target a symlink there points at, a call that follows a final symlink is judged by the target, and an exact `int` given in place of a path (`os.utime(fd)`, `os.fchmod(fd)`, `open(fd, "w")`) is judged by the file it names (a pipe, a socket or an unlinked file is in no tree and stays legal, and so does a read-only wrap). The check does not depend on how the function was reached: the wrappers are installed when the plugin is imported, before any test module is collected, so a name bound at collection time (`from os import open`, `_open = os.open`) is the wrapper; an audit hook (`sys.addaudithook`) judges a write that reaches the C layer any other way (`posix.open`, `io.FileIO`, a name bound earlier, a C extension). The audit event does not carry `open`'s `dir_fd` or any call's `follow_symlinks`, so through that route a relative path opened by a call that passes `dir_fd` (or arguments the hook cannot read) counts as outside, and a call that may follow a symlink is judged by both the entry and its target. The import system caching bytecode in a `__pycache__` directory is not the test's write. Both act only while a test body is guarded |
 
 The guarded call raises `UnitBoundaryBreach` at the call site; a test that swallows it still
 fails when the body ends. `tempfile` is pointed at the pytest temp dir for the body, so
-`tempfile.TemporaryDirectory()` stays legal. Sleeps and clock reads are caught by a per-thread
+`tempfile.TemporaryDirectory()` stays legal. An `asyncio.sleep` is judged where the `sleep` coroutine starts, so how the loop schedules the timer (`call_later`, `call_at`, an override that delegates, a wrapper around either) does not matter. Other sleeps and clock reads are caught by a per-thread
 profile hook on the C call, which sees a name imported before the test began. Only a call made
 from Python source outside the standard library and installed packages counts, so asyncio's
 monotonic clock and a logging record's timestamp are not the test's. The **clock adapter**,
@@ -199,7 +265,57 @@ clock. A test that needs a real process, socket or clock belongs in
 `tests/component/<area>/`. `tests/component/docs/test_unit_boundary.py` proves each
 breach kind with one `pytester` node that plants the breach in a temp module under
 `tests/unit/`, and proves that the adapter, library clock reads, in-process sockets and writes
-under the temp dir pass.
+under the temp dir pass. One table-driven node per side (sleep, write) plants a unit test for each
+form outside the accepted sets and asserts the breach, and a completeness node names the forms the
+table must keep.
+
+The boundary is fail closed. It accepts a small documented set of forms it can prove and
+treats everything else as a breach: an unprovable sleep or write argument is a breach. It never
+works out what Python would do with an unusual object to decide a call (no descriptor, `__index__`, `__fspath__`
+or comparison protocol is run on an object of the test's own to judge it, and no clock is measured). Once a write is refused, the message names the resolved path the call would have written. `open` and `io.FileIO` take a descriptor before a path, so for them an object with `__index__` (a `str` subclass included) is asked once, after the breach is decided, and the message names the file that descriptor points to: a write-mode `open` or `io.FileIO` given an indexed `str` subclass fails naming `open` and the descriptor's file before any byte changes, whatever path its text spells. Any other call names the text a refused `str` or `bytes` subclass holds, read with the base type's own methods. A
+type is matched against a listed type by identity (`type(x) is int`), never by `==` or a hash
+lookup, so a metaclass that compares equal to a listed type does not make its instances listed.
+
+**An `asyncio.sleep` of the test's own is legal in two cases only.**
+
+1. The delay is zero and its type is exactly `int` or exactly `float`: `asyncio.sleep(0)` and
+   `asyncio.sleep(0.0)`, a bare yield to the loop. A `bool`, a subclass of either, a `Decimal`, a
+   `Fraction` or any object with its own comparison or `__bool__` is not provable.
+2. The running loop is in the fake-clock registry in `tests/unit_boundary.py`: its exact type is
+   listed in `FAKE_CLOCK_LOOP_TYPES` (`FakeClockLoop`, a virtual-time loop that jumps to its next
+   timer, is the one entry), or the test registered that loop object by identity with
+   `register_fake_clock_loop(loop)`. A loop is a fake clock because it is registered, never because
+   of how its `time()` behaves: the stock clock, an offset, scaled or delegating override and a
+   fixed-tick clock that is not registered are real. A subclass of a registered type is not
+   matched.
+
+Any other `asyncio.sleep` raises `UnitBoundaryBreach` naming `asyncio.sleep` (a positive sleep delegated through a coroutine on a loop whose clock ticks off `time.monotonic()` included), including a delay
+whose comparison raises. A sleep awaited by the standard library or an installed package is not
+the test's.
+
+**A guarded write takes its path and descriptor arguments only from this set.** That covers
+every path argument of the call: the source of a `symlink` (the text the link holds) and of a
+`link` (with its `src_dir_fd`) as well as the new name, though only the new name is judged by its
+effective path. `symlink` and `link` are wrapped on the `posix` module too, because their audit
+event carries a source Python has already converted.
+
+* an exact `str` or exact `bytes`,
+* a standard-library pathlib path object (exactly `PurePath`, `PurePosixPath`, `PureWindowsPath`,
+  `Path`, `PosixPath` or `WindowsPath`),
+* an exact `int` descriptor, for a call that takes a path or a descriptor, and
+* for `dir_fd`: absent, `None` or an exact `int`.
+
+Outside that set the call raises `UnitBoundaryBreach` naming the operation, before the target
+changes: a `str`, `bytes` or `int` subclass (a `bool` too), any other object with `__index__` or
+`__fspath__` or both (a `py.path.local` among them: pass `str(path)`), a write-mode `open` or
+`io.FileIO` given an `opener` (the opener decides the real open, so it cannot be proved; the
+plain function `tempfile.TemporaryFile` defines for its own `O_TMPFILE` open is the one
+exception, and its path is judged as usual), a `dir_fd` that is not an exact `int`, and a mode,
+flags or `follow_symlinks` argument that is not an exact `str`, `int` or `bool`. Calling a write
+with its path missing is unprovable as well. A call reached below the os module (`posix.truncate`)
+shows the audit hook the descriptor Python already resolved, an exact `int`, and is judged by
+the file that names.
+
 
 ### `covers`: which test owns a SPEC clause
 
@@ -232,10 +348,44 @@ layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
 Below e2e, a test should neither wait on the real clock nor start a second collection.
 `tests/below_e2e_ratchets.py` scans the test modules under `tests/unit/` and
 `tests/component/` (`tests/e2e/` is outside the scan) on the syntax tree, with imports
-resolved:
+resolved (a name that two imports anywhere in the module bind stands for both, so an
+unrelated local import never hides an alias):
 
-* **fake clock**: `time.sleep`, `asyncio.sleep` with a non-zero numeric literal, and a use of
-  `time.time`, `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along;
+* **fake clock**: `time.sleep`, a call of `asyncio.sleep` (or of a `functools.partial` of it,
+  called straight away) whose delay the scan cannot prove zero, and a use of `time.time`,
+  `time.monotonic`, `datetime.now` or `datetime.utcnow`, called or passed along. The scan is
+  fail-closed: it does not evaluate the delay the way Python would, it accepts exactly three
+  static forms, positionally or as `delay=`, and flags everything else (a call that gives no
+  delay passes, since none is given):
+  * form A: an int or float literal (a bool is not one), optionally behind one unary `+` or `-`;
+  * form B: a module-level name in the same module, bound once to a form A literal and never
+    rebound in that module (no second binding in any scope, no `global` or `nonlocal`, no
+    `from x import *`);
+  * form C: a plain name whose only binding in its own scope (a function, a lambda, a
+    comprehension or the module) is one assignment to a form A literal or a form B name.
+
+  A chained assignment (`d = e = 0`) is one assignment of the value to each plain-name target,
+  for forms B and C alike. A name is looked up in the scope Python evaluates it in: a function's defaults, decorators
+  and annotations, a lambda's defaults, a class's decorators, bases and keywords, and a
+  comprehension's first iterable belong to the enclosing scope, not to the node's own. A class
+  body is never a form C scope, and no name read in a class body is provable, since the
+  metaclass supplies that namespace. A type parameter counts as a binding on both sides.
+  Inside a class Python mangles a `__name` (not a `__dunder__`) to `_Class__name`, so a
+  `__name` read there is never provable, and a binding of one there counts under both
+  spellings.
+
+  A nonzero delay in form A, B or C is flagged as a non-zero literal. An unprovable delay is
+  flagged as one the scan cannot prove zero: a subscript, a call, an attribute read, `*` or `**`
+  unpacking at the call site, a conditional, boolean, binary or comparison expression, a
+  comprehension, a lambda, an f-string, a walrus, a function parameter, or a name with more than
+  one binding. A use of `asyncio.sleep` that is not a call (bound to another name, passed along,
+  or an uncalled partial) is flagged as well. Assigning to `asyncio.sleep`, or replacing it with
+  `monkeypatch.setattr`, is not a use. A new spelling of an unprovable delay is handled by checking
+  that it falls outside forms A to C, never by teaching the scan to resolve it, and
+  `tests/component/docs/test_below_e2e_ratchets.py` holds a table with a row for every kind of
+  expression outside the forms, plus an assertion that fails when an `ast.expr` subclass of the
+  running Python is neither a form nor a row of that table. There is no per-line exemption
+  marker: the shrink-only allowlist below is the only one;
 * **nested pytest**: `pytest.main`, `pytester.runpytest_subprocess`, a subprocess call whose
   arguments name `pytest`, and a `"-m", "pytest"` command line. `pytester`'s in-process run is
   not nested pytest in this sense.
@@ -299,7 +449,7 @@ whole tier (a whole tier is the gate's job in CI):
 
 The recipe maps each changed path to an area and runs the unit modules and the touched areas'
 component modules in one `pytest -n 8 --dist loadfile` session with the gate's flags
-(`--max-worker-restart=2 --timeout=120`). A `src/ralphd/` path reaches its area through the
+(`--max-worker-restart=2 --timeout=120`). The 120 s is per test, and it covers the test's fixture setup too. A test module that reaches a whole-tree `--collect-only` session in `tests/tier_layers.py` (`collect_membership`, cached per worker, or `_collect_dump` behind the layer and ambient-marker guards, both bounded by `COLLECT_TIMEOUT_S`) states that bound itself with `pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)`. The test that reaches the session pays for the whole collection, and on a contended agent that collection crosses 120 s. `test_tier_shim_guard.py` reads the entry points from `tier_layers.py` itself (every function that runs such a subprocess, and every function that calls one) and fails any module that reaches one without that timeout. Any other test whose own work is measured near 120 s states its bound the same way (`@pytest.mark.timeout(360)`). A `src/ralphd/` path reaches its area through the
 [area table](#the-area-table). A `tests/component/<area>/` path is that area. The files outside the
 package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `README.md`, `examples/`,
 `ci/`, `Jenkinsfile` and `scripts/` to `docs` (the guards over them live there), `container/` to
@@ -396,7 +546,26 @@ A test that needs the ambient environment says so with the one marker, `ambient`
 test may carry it: an e2e test that reads the lane's own `RALPHD_RUN_ID` or `RALPHD_HOST_WORKSPACE`,
 the L2 placement or the real home. Below `tests/e2e/` the fixture ignores the marker, and the guard in
 `tests/component/docs/test_hermetic_environment.py` (`tier_layers.ambient_marker_problems`) fails
-the run naming the module and line. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
+the run naming the module and line. The guard reads every test module and conftest.py outside
+`tests/e2e/` and does not match spellings: a small value analysis (`tier_layers._AmbientFlow`)
+works out what each name may hold (pytest, `_pytest.mark`, the marker generator, `Mark` and
+`MarkDecorator`, a string) through imports and aliases, assignments, defaults, `getattr`,
+`__getattr__`, `import_module`, `__import__`, `sys.modules`, `vars()`, `operator.attrgetter`
+and strings built from literals. It then flags any expression that may evaluate to a marker named
+`ambient`, and `add_marker` / `applymarker` handed that name positionally or as `marker=`. The
+source analysis is not the authority. The guard then runs a real `--collect-only` child session
+over the same modules and asks pytest which collected items carry the marker
+(`tier_layers.collected_ambient_carriers`). So a name the analysis cannot work out (looked up in a
+dict, returned by a function, held in a helper module) still fails the guard, naming the module.
+The child session writes its list of carriers at session finish, after every collection hook has
+run, so a marker that a conftest or plugin adds in `pytest_collection_finish`, or in a hook
+wrapper around `pytest_collection_modifyitems`, is read too. The session only collects, so no
+test body runs.
+A marker applied only at run time (from a fixture or the body) is caught by the backstop: when a
+test outside `tests/e2e/` ends its run carrying the marker, however it got there, its teardown
+report fails, naming the module (`pytest_runtest_makereport` in `tests/conftest.py`, through
+`tier_layers.ambient_marker_runtime_problem`). That holds for a test skipped before its fixtures
+ran (`skipif`, a platform skip) too. The `AMBIENT_HOME` value in a `stub_env` is a different thing:
 it asks `LiveRun` to give a spawned child the test process's own `$HOME` instead of a fresh one.
 
 `tests/component/docs/test_hermetic_environment.py` proves all of it from the outside with
@@ -448,7 +617,12 @@ yields a value, so the wait costs what the event costs and a hung subject costs
 only the outer bound. The bound is 60 s times `RALPHD_TEST_WAIT_SCALE`, the one
 environment value CI sets per agent class (`1` on the dedicated, fast agent, so
 a fast agent never waits longer than 60 s; an unset, unparsable or non-positive
-value is `1`). The clock and the sleep are parameters; the helper's component
+value is `1`). The hermetic fixture removes every `RALPHD_*` name from a test's
+environment, this one included, so the helper reads the process's value once at import
+(`tests/conftest.py` imports it before any fixture runs) and the test's own environment
+never carries it: the product environment stays hidden and the configured scale still
+reaches the wait. A reload of `tests/event_wait.py` keeps the value its first import read, so
+a reload under the fixture cannot drop it for the rest of the process. A value a test sets itself wins. The clock and the sleep are parameters; the helper's component
 test (`tests/component/engine/test_event_wait.py`) drives it on a fake clock and
 fails if it waits out a fixed deadline. The stub-supervisor wait
 (`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the
@@ -625,7 +799,7 @@ so a remote endpoint needs no checkout.
 | `Placement` | endpoints (name to docker URL), roles (role to endpoint name), `reach` (how a role on another endpoint is reached, site-provided: the harness reads the published port back and never computes an address) and an optional `registry`. Loaded from the file `RALPHD_L2_PLACEMENT` names; with it unset, or `all-local`, every role is on the local daemon and reaches the others by container name. |
 | `ImageSet` | `ImageSet.plan(placement)` assembles one build context per role (controller, worker, cli, git) and tags each `<registry>/l2/<role>:<hash>` over the context's files, mode bits and the base image's digest, so the same inputs give the same tag on any host and one changed byte gives a new one. A wheel is hashed by its members' names and bytes, not its zip timestamps. `ensure()` per endpoint: the tag is in the daemon (`local`), else with a registry and the endpoint's platform in the registry's manifest list, pull (`pulled`), else build (`built`, for the union of the registry's platforms and the endpoint's, pushed when a registry is set). With no registry the image is built on the endpoint's own daemon, which is the default. |
 | `Stack` | `Stack.up(placement, images, attempt=...)` is a context manager: a network per endpoint, a state volume per role, the containers (per-endpoint cpuset from `RALPHD_L2_CPUSET=<endpoint>=<cpus>,...`), then it waits for both workers to register. `stack.get(path)` reads the controller from inside the CLI container. |
-| `Scenario` | `with stack.scenario(deadline=60) as sc:` gives one test its own run id (`s-<attempt>-<n>`, also the job id), its own label namespace (`ns=<id>`, added to the worker chosen for it before the submit, required by its job, removed on exit), its own bare repo in the git container and its own deadline. `sc.submit("happy")` runs a mockagent scenario (a path, or a name in `src/ralphd/testing/l2/scenarios/`) and returns a `Run`, which ends in the job's terminal state or in `timeout` when the deadline sent the abort (the worker then kills the engine's tree). Everything is read back through the controller: `run.job()`, `run.tasks()`, `sc.events()`, `sc.observed()`. |
+| `Scenario` | `with stack.scenario(deadline=60) as sc:` gives one test its own run id (`s-<attempt>-<n>`, also the job id), its own label namespace (`ns=<id>`, added to the worker chosen for it before the submit, required by its job, removed on exit), its own bare repo in the git container and its own deadline. `sc.submit("happy")` runs a mockagent scenario (a path, or a name in `src/ralphd/testing/scenarios/`, the same directory mockagent resolves from, so one definition serves both) and returns a `Run`, which ends in the job's terminal state or in `timeout` when the deadline sent the abort (the worker then kills the engine's tree). Everything is read back through the controller: `run.job()`, `run.tasks()`, `sc.events()`, `sc.observed()`. |
 | fault proxy | `sc.fault("drop" / "stall" / "blackhole")` puts a fault on the scenario's own route. The CLI container runs one proxy process (`faultproxy.py`) with a named route per scenario to the controller, and the scenario's client goes through its route once it has one. A fault changes what that scenario's client sees (`RouteFault`) and nothing else: another scenario's route is not on it, and the workers' own connections to the controller do not go through it. `sc.clear_fault()` lifts it, and a route is back to `pass` when the scenario closes. |
 
 Cleanup is by label. Every container, network and volume carries `ralphd.ci=<attempt id>`, a creator
@@ -667,7 +841,16 @@ others run in the full matrix. It is set by hand, together with the e2e layer, a
 
 - `tests/e2e/test_l2_scenarios_docker.py`: a happy path ending `succeeded` and read back through
   the controller, an agent that exits nonzero ending `failed`, and an agent that hangs ending at the
-  scenario's deadline (`timeout`, the job `aborted`);
+  scenario's deadline (`timeout`, the job `aborted`), and three nodes that run scenarios at the
+  same moment on the session's one stack, through `stack.overlapping(names, workers=...)`: a
+  happy, an agent-fail and a second happy scenario submitted together (the call opens every
+  scenario first and releases the submits through a barrier, so `in_flight_peak` and
+  `stack.peak` both read the number of scenarios), each ending in the state its scenario file
+  names with `crosstalk` empty and only its own repo commits and, for a happy run, only its own
+  run id in its events; two happy scenarios on `worker-1` that each hold their own `ns` label; and
+  a scenario over `RALPHD_L2_CONCURRENCY` that waits on the same stack until a slot frees, with
+  `stack.peak` never above the bound. `overlapping` refuses more names than the bound and never
+  starts a stack of its own;
 - `tests/e2e/test_l2_install_variants_docker.py`: one worker per install variant, built from the
   tree's wheel, that signs up and finishes a stub job. `pipx` installs the wheel with pipx
   (`~/.local/pipx/venvs/ralphd`) and the engine and the mockagent launchers run from that venv.
@@ -720,7 +903,9 @@ and on one, and checks `crosstalk` and each scenario's own events and repo, and 
 scenario A's route while B's job runs and finds A faulted and B finished `succeeded`.
 `tests/component/distributed/test_l2_scenario.py` covers the same objects against the fake daemon
 and real loopback sockets: two routes of the proxy in each mode, the scenario's own id, label,
-repo and deadline, the bound, and `crosstalk` over planted foreign data.
+repo and deadline, the bound, `crosstalk` over planted foreign data, and `overlapping` (every submit
+in flight together behind a barrier, the bound and the refusal past it, every label released after a
+failed submit, and the gate-selected nodes above named in the plan's e2e-gate module).
 
 Recipes. Run one node alone (each needs the daemon, and the first run builds the images):
 
@@ -773,8 +958,16 @@ accepts is the scenario's. The Claude CLI ships in the `claude-agent-sdk` wheel 
 extra). The wrapper scrubs the routing variables from its own environment, so the node hands
 it a launcher as `RALPHD_CLAUDE_CLI_PATH` that sets them for the CLI alone
 (`tests/mockmodel_clients.py`). The `codex` node needs the `codex` executable, which the job
-image installs: a lane without it reports that node as skipped, and the wire node beside it
-still reads the responses stream event by event.
+image and the browser lane image (`ci/browser/Dockerfile`) install. Where the executable is absent
+the node skips, and the wire node beside it still reads the responses stream event by event. A
+lane that carries the client by design sets `RALPHD_REQUIRE_CODEX=1` (the Browser gate lane does,
+`docs/ci.md`): there a missing executable fails the node, and `ci/junit_require.py` fails the lane
+on any skipped node of the module, so the engine-client proof of the Responses shape never turns
+into a silent skip in CI. The value is the one the pytest process started with:
+`tests/mockmodel_clients.py` reads it at import, and the root conftest imports it before any test
+runs, because the hermetic fixture hides every `RALPHD_*` name from the test body. A value a test
+sets itself still wins, so `RALPHD_REQUIRE_CODEX=1 pytest <the codex node>` on a host without
+`codex` fails, and with the variable unset (or `0`) it skips.
 
 ### Faults
 

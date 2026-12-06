@@ -28,11 +28,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests import docker_image_share
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures/consts used by name)
+    JOB_TAG,
     RALPHD_RUN_ID,
     REAL_DOCKER,
     pytestmark,
 )
+from tests.event_wait import scaled
 
 REPO = Path(__file__).parent.parent.parent
 OVERLAY = REPO / "tests" / "docker-hostpath-wrapper" / "Dockerfile.pytest-overlay"
@@ -48,18 +52,22 @@ GATED_TESTS = (
 
 @pytest.fixture(scope="module")
 def pytest_image():
-    """`container/Dockerfile`, unmodified, plus only the dev test deps."""
-    res = subprocess.run(
-        [REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile"),
-         "-t", BASE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}", str(REPO)],
-        capture_output=True, text=True, timeout=1800)
-    assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
+    """`container/Dockerfile`, unmodified, plus only the dev test deps. The base is CI's
+    prebuilt job base when RALPHD_TEST_JOB_BASE names one (tests/docker_image_share.py)."""
+    if not docker_image_share.job_image_from_base(
+            REAL_DOCKER, BASE_TAG, run_tag=JOB_TAG, repo=REPO,
+            labels=["--label", f"ralphd.run={RALPHD_RUN_ID}"]):
+        res = subprocess.run(
+            [REAL_DOCKER, "build", "-f", str(REPO / "container" / "Dockerfile"),
+             "-t", BASE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}", str(REPO)],
+            capture_output=True, text=True, timeout=scaled(1800))
+        assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
     res = subprocess.run(
         [REAL_DOCKER, "build", "-f", str(OVERLAY),
          "--build-arg", f"BASE_IMAGE={BASE_TAG}",
          "-t", IMAGE_TAG, "--label", f"ralphd.run={RALPHD_RUN_ID}",
          str(REPO / "tests")],
-        capture_output=True, text=True, timeout=600)
+        capture_output=True, text=True, timeout=scaled(600))
     assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
     yield IMAGE_TAG
     subprocess.run([REAL_DOCKER, "rmi", "-f", IMAGE_TAG], capture_output=True)
@@ -83,7 +91,7 @@ def test_the_gated_uid_boundary_tests_are_collected_and_passing_in_a_job_contain
          "--entrypoint", "python3", pytest_image,
          "-m", "pytest", "-q", "-k", selector,
          "/opt/ralphd/tests/component/container/test_engine_uid_boundary.py"],
-        capture_output=True, text=True, timeout=180)
+        capture_output=True, text=True, timeout=scaled(180))
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
     assert f"{len(GATED_TESTS)} passed" in out, out

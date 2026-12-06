@@ -35,6 +35,7 @@ import time
 import pytest
 
 from tests.conftest import RALPHCTL, sigint_default_for_children
+from tests.event_wait import scaled
 
 # Timeouts here are deliberately generous (task 045 suite hygiene): these
 # tests spawn a real engine plus a real `ralphctl` subprocess under a pty,
@@ -50,7 +51,7 @@ def _read_until(fd: int, timeout: float, min_bytes: int = 1) -> bytes:
     actually started producing output -- i.e. the signal below really
     lands "mid-stream", not before the process has even entered its
     follow loop."""
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     buf = b""
     while time.time() < deadline and len(buf) < min_bytes:
         try:
@@ -110,7 +111,7 @@ def test_sigint_restores_termios_mode(live, tmp_path):
         assert out, "ralphctl logs --follow produced no output under pty"
 
         proc.send_signal(signal.SIGINT)
-        rc = proc.wait(timeout=60)
+        rc = proc.wait(timeout=scaled(60))
 
         # Drain remaining output looking for a traceback, and to let the
         # pty settle before re-checking its mode.
@@ -128,7 +129,7 @@ def test_sigint_restores_termios_mode(live, tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=scaled(10))
         os.close(master_fd)
 
 
@@ -147,7 +148,7 @@ def test_quit_keypress_restores_termios_mode(live, tmp_path):
         assert out, "ralphctl logs --follow produced no output under pty"
 
         os.write(master_fd, b"q")
-        rc = proc.wait(timeout=60)
+        rc = proc.wait(timeout=scaled(60))
 
         tail = _read_until(master_fd, timeout=2, min_bytes=0)
         assert b"Traceback" not in tail
@@ -158,7 +159,7 @@ def test_quit_keypress_restores_termios_mode(live, tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=scaled(10))
         os.close(master_fd)
 
 
@@ -177,7 +178,7 @@ def test_sigterm_exits_clean_and_restores_termios_mode(live, tmp_path):
         assert out, "ralphctl logs --follow produced no output under pty"
 
         proc.send_signal(signal.SIGTERM)
-        rc = proc.wait(timeout=60)
+        rc = proc.wait(timeout=scaled(60))
 
         tail = _read_until(master_fd, timeout=2, min_bytes=0)
         assert b"Traceback" not in tail
@@ -188,5 +189,5 @@ def test_sigterm_exits_clean_and_restores_termios_mode(live, tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=scaled(10))
         os.close(master_fd)

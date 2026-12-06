@@ -50,6 +50,7 @@ from tests.component.hub.test_cli_ui import (
 )
 
 from ralphd.engine.state import RunDir, build_input_question
+from tests.event_wait import scaled
 
 # v0.36: a findings park is `awaiting_input` (with its `inputQuestion`); every
 # other reason is still an engine/operator `paused` hold with no panel.
@@ -868,7 +869,7 @@ def test_an_unrelated_detail_refresh_preserves_the_in_progress_draft(tmp_path, p
             # full backed-off interval rather than the plain `REFRESH_MS`
             # (4s) a running run would use.
             import time
-            deadline = time.monotonic() + 50
+            deadline = time.monotonic() + scaled(50)
             while time.monotonic() < deadline:
                 gets_now = sum(1 for m, p, _t in engine.requests
                                if m == "GET" and p == "/status")
@@ -914,7 +915,7 @@ def test_a_genuinely_changed_question_replaces_the_panel_with_a_fresh_draft(
                           "invalidates": []}])
 
             import time
-            deadline = time.monotonic() + 50
+            deadline = time.monotonic() + scaled(50)
             seen_fresh = False
             while time.monotonic() < deadline:
                 text = pw.eval_js("document.body.innerText")
@@ -957,7 +958,7 @@ def test_an_answered_pause_hides_the_panel_on_the_next_refresh(tmp_path, pw):
             engine.status_body["state"] = "running"
 
             import time
-            deadline = time.monotonic() + 50
+            deadline = time.monotonic() + scaled(50)
             hidden = False
             while time.monotonic() < deadline:
                 display = pw.eval_js(

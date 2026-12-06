@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.jenkinsfile_text import _without_docker_auth
+
 REPO = Path(__file__).resolve().parents[3]
 JENKINSFILE = REPO / "Jenkinsfile"
 TABLE = REPO / "ci" / "risky-paths"
@@ -212,7 +214,7 @@ def test_paths_can_come_from_a_file_or_standard_input(tmp_path):
 # --- the gate's last stage ---------------------------------------------------------------------------
 
 def _code(text: str) -> str:
-    return "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
+    return _without_docker_auth("\n".join(l for l in text.splitlines() if not l.strip().startswith("//")))
 
 
 def _braces(text: str, start: int) -> str:
@@ -249,6 +251,8 @@ def check_the_last_stage_reports_the_risky_paths(jenkinsfile: Path, stage_script
 
 def _plant(tmp_path: Path, source: Path, old: str, new: str, name: str) -> Path:
     text = source.read_text()
+    if source.name == "Jenkinsfile":
+        text = _without_docker_auth(text)  # the anchors are the pipeline's structure, not its login wrapper
     assert old in text, f"{name}: anchor {old!r} not found"
     out = tmp_path / f"{name}-{source.name}"
     out.write_text(text.replace(old, new, 1))

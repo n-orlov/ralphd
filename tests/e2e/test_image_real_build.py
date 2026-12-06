@@ -65,6 +65,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import image, main
+from tests.event_wait import scaled
 
 REPO = Path(__file__).parent.parent.parent
 DOCKER_SOCK = "/var/run/docker.sock"
@@ -91,7 +92,7 @@ def _docker_available() -> bool:
     if not REAL_DOCKER or not Path(DOCKER_SOCK).is_socket():
         return False
     return subprocess.run([REAL_DOCKER, "version"],
-                          capture_output=True, timeout=30).returncode == 0
+                          capture_output=True, timeout=scaled(30)).returncode == 0
 
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient,
@@ -101,7 +102,7 @@ pytestmark = [pytest.mark.docker, pytest.mark.ambient,
 
 def docker(*argv: str, timeout: int = RUN_TIMEOUT) -> subprocess.CompletedProcess:
     return subprocess.run([REAL_DOCKER, *argv], capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=scaled(timeout))
 
 
 def in_image(tag: str, script: str) -> subprocess.CompletedProcess:
@@ -138,7 +139,7 @@ def minimal_base(tmp_path_factory):
     tag = f"ralphd-test-base:real-build-{uuid.uuid4().hex[:8]}"
     res = subprocess.run(
         [REAL_DOCKER, "build", "-t", tag, *LABELS, str(ctx)],
-        capture_output=True, text=True, timeout=BUILD_TIMEOUT,
+        capture_output=True, text=True, timeout=scaled(BUILD_TIMEOUT),
         env={**os.environ, "DOCKER_BUILDKIT": "0"})
     assert res.returncode == 0, (res.stdout[-4000:] + res.stderr[-4000:])
     yield tag

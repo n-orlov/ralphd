@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ci/jenkins-reap.sh -- hand the whole Jenkins workspace back to the agent's
 # account. The docker tier's sibling containers and the lane containers
 # write as root or as uid 1000 into it; without this, `git clean` and
@@ -6,7 +6,9 @@
 # throwaway container is the only identity that can, so this runs one, from
 # the same pinned image the fast lane uses. Also removes any container this
 # build (BUILD_TAG) or its docker tier (RALPHD_RUN_ID) left running.
-set -euo pipefail
+#
+# POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md).
+set -eu
 
 ws=${WORKSPACE:-$PWD}
 image=${PY_IMAGE:?"PY_IMAGE (the pinned python image) is not set"}

@@ -14,13 +14,17 @@ guarantees about an installed ralphd.)
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
+
+from tests import tier_dump, tier_layers
+
+# This module reads the whole-tree `--collect-only` session (tier_layers.collect_membership): its
+# tests carry that session's own bound, not the global 120 s per-test timeout.
+pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
 
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 SCRIPT = REPO / "scripts" / "host_like_dev_layout.sh"
@@ -320,32 +324,19 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
     # after every `pytest_collection_modifyitems` -- conftest's tier
     # stamping included -- has run), and pytest's own expression evaluator
     # applies each `-m` expression to those names here.
+    #
+    # The suite's one shared collection now: tests/tier_layers.collect_membership is the cached
+    # `--collect-only` session (tests/tier_dump.py) the shim guard, the tier budgets, the shard
+    # plan and the gate guard already read. This node used to start a second whole-tree
+    # collection of its own under a private 60 s cap, which a loaded single-agent default build
+    # crossed (branch build 19, component-05). The markers it reports are the tier and layer
+    # names, a superset of every name `_SUPPLEMENTAL_MARKER_EXPR`, `fast`, `docker` and
+    # `browser` mention, read after every collection hook, as before.
     from _pytest.mark.expression import Expression
 
-    child = (
-        "import json, sys, pytest\n"
-        "class _Dump:\n"
-        "    rows = []\n"
-        "    @pytest.hookimpl(trylast=True)\n"
-        "    def pytest_collection_finish(self, session):\n"
-        "        self.rows = [sorted({m.name for m in item.iter_markers()})\n"
-        "                     for item in session.items]\n"
-        "dump = _Dump()\n"
-        "rc = pytest.main(['-q', '--collect-only'], plugins=[dump])\n"
-        "with open(sys.argv[1], 'w') as fh:\n"
-        "    json.dump(dump.rows, fh)\n"
-        "sys.exit(rc)\n"
-    )
-    out = tmp_path / "markers.json"
-    proc = subprocess.run(
-        [sys.executable, "-c", child, str(out)],
-        cwd=str(REPO),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
-    rows = [set(names) for names in json.loads(out.read_text())]
+    referenced = {"fast", "smoke", "docker", "browser"}
+    assert referenced <= tier_dump._NAMES
+    rows = [set(names) for names in tier_layers.collect_membership(REPO).values()]
 
     def _collected_count(marker_expr):
         expr = Expression.compile(marker_expr)
@@ -366,12 +357,14 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
         total,
     )
 
-    # The docker and browser nodes live in tests/e2e/ and run as the full matrix's lanes
-    # (ci/jenkins-tier.sh arms e2e-full and browser-full, named by the Jenkinsfile's FULL_LANES):
-    # `-m "e2e and not browser"` takes the docker nodes, `-m browser` the browser ones.
-    ci_text = CI_PIPELINE.read_text() + (REPO / "ci" / "jenkins-tier.sh").read_text()
-    assert "id: 'e2e-full'" in ci_text and '-m "e2e and not browser"' in ci_text
-    assert "id: 'browser-full'" in ci_text and "-m browser " in ci_text
+    # The docker and browser nodes live in tests/e2e/ and run as the full matrix's shards: the gate
+    # takes the `gate` ones, the extended plan (ci/extended-plan.json, run by ci/jenkins-tier.sh's
+    # extended arm) the rest: `e2e and not gate and not browser` the docker nodes, `browser and not
+    # gate` the browser ones.
+    ci_text = (REPO / "ci" / "extended-plan.json").read_text() + (REPO / "ci" / "jenkins-tier.sh").read_text()
+    assert '"marker": "e2e and not gate and not browser"' in ci_text
+    assert '"marker": "browser and not gate"' in ci_text
+    assert "\n  extended)\n" in ci_text
 
 
 @pytest.mark.parametrize(

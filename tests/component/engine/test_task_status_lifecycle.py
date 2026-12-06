@@ -48,7 +48,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
-
+from tests.event_wait import scaled
 
 # ---------------------------------------------------------------------------
 # 1. the declared task-status table -- enumerable successors, both variants
@@ -574,7 +574,7 @@ def test_no_status_change_while_a_long_running_hat_executes(tmp_path, registered
     samples: list[str] = []
 
     def sample_loop():
-        if not handler_started.wait(2.0):
+        if not handler_started.wait(scaled(2.0)):
             return
         while not handler_finished.is_set():
             doc = run.read_tasks()
@@ -586,7 +586,7 @@ def test_no_status_change_while_a_long_running_hat_executes(tmp_path, registered
 
     edges = (tr.T("planning", "task019_status_reported"),)
     outcome = asyncio.run(sup._step_generic_hat(STATUS_STATE, edges))
-    sampler.join(2.0)
+    sampler.join(scaled(2.0))
 
     assert samples, "sampler never observed the hat in flight -- test did not overlap"
     assert all(s == "in-progress" for s in samples), samples

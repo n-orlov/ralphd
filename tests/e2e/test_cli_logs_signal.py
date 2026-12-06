@@ -26,12 +26,13 @@ import time
 import pytest
 
 from tests.conftest import RALPHCTL, sigint_default_for_children
+from tests.event_wait import scaled
 
 _SIGINT_EXIT_CODE = 130
 
 
 def _read_first_nonblank_line(proc: subprocess.Popen, timeout: float) -> str:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while time.time() < deadline:
         line = proc.stdout.readline()
         if line == "" and proc.poll() is not None:
@@ -52,10 +53,10 @@ def _stacks_of(proc: subprocess.Popen) -> str:
     """
     proc.send_signal(signal.SIGABRT)
     try:
-        out, err = proc.communicate(timeout=20)
+        out, err = proc.communicate(timeout=scaled(20))
     except subprocess.TimeoutExpired:
         proc.kill()
-        out, err = proc.communicate(timeout=20)
+        out, err = proc.communicate(timeout=scaled(20))
     return (f"--- child stdout ({len(out)} chars, undrained): {out[:500]!r}\n"
             f"--- child stderr / faulthandler stacks:\n{err[-4000:]}")
 
@@ -99,7 +100,7 @@ def test_sigint_during_follow_exits_clean_no_traceback(live, tmp_path):
         _read_first_nonblank_line(proc, timeout=60)
         proc.send_signal(signal.SIGINT)
         try:
-            rc = proc.wait(timeout=60)
+            rc = proc.wait(timeout=scaled(60))
         except subprocess.TimeoutExpired:
             raise AssertionError(
                 "ralphctl logs --follow did not exit within 60s of SIGINT "
@@ -112,7 +113,7 @@ def test_sigint_during_follow_exits_clean_no_traceback(live, tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=scaled(10))
 
 
 def test_piped_follow_never_blocks_on_open_unwritten_stdin(live):
@@ -130,12 +131,12 @@ def test_piped_follow_never_blocks_on_open_unwritten_stdin(live):
         env=env, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     try:
-        rc = proc.wait(timeout=30)
+        rc = proc.wait(timeout=scaled(30))
         stderr = proc.stderr.read()
         assert rc == 0, (rc, stderr)
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=scaled(10))
         if proc.stdin:
             proc.stdin.close()
