@@ -53,16 +53,12 @@ TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 
 # The bound of the whole-tree `--collect-only` child sessions this module runs (`collect_membership`,
-# and `_collect_dump` behind the layout and ambient-marker guards), and the
-# per-test timeout every test module that reaches one must state (a module `pytestmark` of
-# `pytest.mark.timeout(COLLECT_TEST_TIMEOUT_S)`). The session is cached per process, so the first
-# test of an xdist worker to ask for it pays the whole collection inside its own per-test bound;
-# under pyproject's global 120 s (`timeout_method = "thread"`, which ends the worker) a contended
-# agent crossed that and the worker crashed (proof build 19: component-01 and component-04, four
-# lanes of four cpus on one eight-core agent, where an uncontended build measured 55-65 s).
-# tests/component/docs/test_tier_shim_guard.py checks every such module carries it.
+# and `_collect_dump` behind the layout and ambient-marker guards). It bounds the child process only.
+# The test that reaches one keeps the per-test bound it always had (pyproject's global 120 s at wait
+# scale 1): a slower agent gets more time through `RALPHD_TEST_WAIT_SCALE`, which tests/conftest.py
+# applies to every test's bound, never through a larger absolute bound stated on the module.
+# tests/component/docs/test_tier_shim_guard.py fails a module below e2e that states one.
 COLLECT_TIMEOUT_S = 600
-COLLECT_TEST_TIMEOUT_S = COLLECT_TIMEOUT_S + 60
 
 
 # --- layers, from the directory alone -------------------------------------
@@ -947,3 +943,29 @@ def ambient_marker_runtime_problem(nodeid: str, has_marker: bool) -> str | None:
     module = nodeid.split("::", 1)[0]
     return (f"{module}: carries the `{AMBIENT_MARKER}` marker, which is for tests under "
             f"tests/e2e/ only (below it the hermetic fixture ignores it): remove it")
+
+
+def timeout_widening_runtime_problem(nodeid: str, timeout: float | None, func_only: bool | None,
+                                     allowed: float) -> str | None:
+    """The setup report hook's check (tests/conftest.py, F.3): a test outside tests/e2e/ whose
+    effective pytest-timeout settings -- the ones pytest-timeout itself resolves for the item from
+    its closest `timeout` marker, the session's `--timeout` and pyproject.toml, so the spelling
+    that applied the marker plays no part -- give it a longer deadline than `allowed` (its lane's
+    bound, pyproject's global `timeout` or the nightly lane's, times the agent class's wait scale)
+    fails, naming its module. No bound (0 or
+    None) and `func_only=True` (fixture time outside the bound) are both longer deadlines."""
+    if layer_of(nodeid) == "e2e":
+        return None
+    module = nodeid.split("::", 1)[0]
+    if not timeout:
+        stated = "no pytest-timeout bound"
+    elif float(timeout) > allowed + 1e-6:
+        stated = f"a {float(timeout):g} s pytest-timeout bound"
+    elif func_only:
+        stated = "a pytest-timeout bound with func_only=True (fixture time outside it)"
+    else:
+        return None
+    return (f"{module}: {nodeid.split('::', 1)[-1]} runs with {stated}, above the {allowed:g} s "
+            f"its lane allows (pyproject `timeout`, or the nightly lane's bound, times "
+            f"RALPHD_TEST_WAIT_SCALE) below tests/e2e/: remove the mark, a slower agent gets its "
+            f"time from the scale")

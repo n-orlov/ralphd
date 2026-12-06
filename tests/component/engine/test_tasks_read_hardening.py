@@ -193,10 +193,15 @@ def test_a_poller_never_observes_an_empty_list_during_agent_rewrites(tmp_path):
         # Control: the pre-task-002 reader (`read_json(path, {})`) really does
         # observe the plan as empty on this exact workload -- otherwise the
         # assertions above would pass on a workload that never races.
+        # The naive reads are microseconds apart, so a fast agent can finish a fixed 300 of them inside one
+        # of the writer's whole-file windows: keep reading until one lands in a half-written file (a window
+        # opens every couple of milliseconds, so this ends at the first race), capped so a reader that can
+        # never race still fails the assertion below instead of looping.
         naive_empty = 0
-        for _ in range(300):
+        for _ in range(200_000):
             if not (read_json(tasks_file, {}) or {}).get("tasks"):
                 naive_empty += 1
+                break
     finally:
         stop.set()
         writer.join()

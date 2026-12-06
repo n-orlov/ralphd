@@ -21,9 +21,6 @@ from tests import tier_layers
 from tests.conftest import AMBIENT_ENVIRON, HermeticEnv
 from tests.hermetic_probe import run_planted
 
-# This module reaches the whole-tree `--collect-only` session (tier_layers.ambient_marker_problems):
-# its tests carry that session's own bound, not the global 120 s per-test timeout.
-pytestmark = pytest.mark.timeout(tier_layers.COLLECT_TEST_TIMEOUT_S)
 
 pytest_plugins = ["pytester"]
 

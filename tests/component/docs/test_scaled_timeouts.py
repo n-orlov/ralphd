@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ["pytester"]
+
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 BOUND_KEYWORDS = {"timeout", "timeout_s"}
 
@@ -106,8 +108,141 @@ def test_the_browser_driver_runs_playwright_under_the_scaled_environment():
     assert "env=playwright_env()" in source, "Pw.run must hand playwright-cli playwright_env()"
 
 
+def test_the_effective_pytest_timeout_is_the_global_bound_at_one_and_that_bound_times_the_scale_above():
+    """The only way a test's deadline grows is the agent class's scale: at scale 1 a node with no mark of
+    its own keeps the global bound unchanged (no marker is added) and a node with its own mark keeps that
+    mark, and at a scale above 1 each is that bound times the scale."""
+    code = (
+        "import types\n"
+        "from tests.conftest import _scale_test_timeout\n"
+        "import pytest\n"
+        "class Item:\n"
+        "    def __init__(self, own): self.own, self.added = own, []\n"
+        "    def get_closest_marker(self, name):\n"
+        "        return None if self.own is None else pytest.mark.timeout(self.own).mark\n"
+        "    def add_marker(self, m, append=True): self.added.append(m.args[0])\n"
+        "cfg = types.SimpleNamespace(getoption=lambda name, default=None: 120)\n"
+        "out = []\n"
+        "for own in (None, 30):\n"
+        "    item = Item(own); _scale_test_timeout(cfg, item); out.append(item.added)\n"
+        "print(out)")
+    assert _in_child(code, "1") == "[[], []]"
+    assert _in_child(code, "2.5") == "[[300.0], [75.0]]"
+
+
 def test_the_pytest_timeout_bound_follows_the_scale():
     hook = (REPO / "tests/conftest.py").read_text()
     assert "_scale_test_timeout(config, item)" in hook and \
         "pytest.mark.timeout(_event_wait.scaled(float(bound))" in hook, \
         "each test's pytest-timeout bound must be scaled in the collection hook"
+
+
+# --- the runtime backstop: the deadline pytest-timeout resolves, however the mark was spelt ---------
+# The source guard in test_tier_shim_guard.py reads `pytest.mark.timeout(...)` spellings; an alias
+# (`from pytest import mark as m`), a computed attribute or a `pytest.param(marks=...)` reaches the
+# same marker without that spelling. tests/conftest.py's setup report hook asks pytest-timeout itself
+# for the item's settings, so below e2e a node whose effective bound exceeds its lane's (pyproject's
+# global `timeout`, times the wait scale) fails before its body runs, naming its module.
+
+_PLANTED_CONFTEST = (
+    "import sys\n"
+    f"sys.path.insert(0, {str(REPO)!r})\n"
+    "from tests.conftest import hermetic_environment, pytest_runtest_makereport, _scale_test_timeout  # noqa: F401\n"
+    "\n\ndef pytest_collection_modifyitems(config, items):\n"
+    "    for item in items:\n"
+    "        _scale_test_timeout(config, item)\n")
+_PLANTED_ARGS = ["-p", "no:cacheprovider", "-p", "no:xdist", "-p", "no:rerunfailures"]
+
+WIDENING_SPELLINGS = {
+    # the review finding's own probe
+    "aliased-mark-import": "from pytest import mark as test_mark\n\npytestmark = test_mark.timeout(360)\n\n"
+                           "def test_x():\n    pass\n",
+    # not in the finding: the attribute name is computed
+    "computed-attribute": "import pytest\n\n@getattr(pytest.mark, 'time' + 'out')(360)\n"
+                          "def test_x():\n    pass\n",
+    # not in the finding: an aliased MarkDecorator handed to pytest.param
+    "param-marks-alias": "import pytest\n\nM = pytest.mark\n\n"
+                         "@pytest.mark.parametrize('n', [pytest.param(1, marks=M.timeout(timeout=900))])\n"
+                         "def test_x(n):\n    pass\n",
+    # not in the finding: no bound at all is the widest deadline there is
+    "unbounded-zero": "from pytest import mark as m\n\npytestmark = m.timeout(0)\n\ndef test_x():\n    pass\n",
+    # not in the finding: the global number, but fixture time no longer counts against it
+    "func-only": "import pytest\n\n@pytest.mark.timeout(120, func_only=True)\ndef test_x():\n    pass\n",
+}
+
+
+def _plant(pytester, where: str, body: str) -> None:
+    pytester.makeconftest(_PLANTED_CONFTEST)
+    pytester.makeini("[pytest]\ntimeout = 120\n")
+    target = pytester.path / where
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body, encoding="utf-8")
+
+
+def _at_scale_one(monkeypatch) -> None:
+    """The nested run judges bounds against the scale CI started this pytest with (a slow lane runs at 3,
+    so its lane bound is 360 s): pin it to 1 so these cases mean the same on every agent."""
+    from tests import event_wait
+    monkeypatch.delenv("RALPHD_TEST_WAIT_SCALE", raising=False)
+    monkeypatch.setattr(event_wait, "_PROCESS_SCALE", "1")
+
+
+@pytest.mark.parametrize("name", sorted(WIDENING_SPELLINGS))
+def test_the_runtime_backstop_fails_a_widened_deadline_below_e2e_however_it_is_spelt(pytester, monkeypatch, name):
+    from tests.component.docs.test_tier_shim_guard import collection_timeout_problems
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_widening.py"
+    _plant(pytester, where, WIDENING_SPELLINGS[name])
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where)
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines([f"*{where}: test_x* runs with *above the 120 s its lane allows*"])
+    if name != "func-only":  # the others are invisible to the source guard: the backstop is what catches them
+        assert collection_timeout_problems({where: WIDENING_SPELLINGS[name]}, 120) == [], name
+
+
+@pytest.mark.parametrize("where, body", [pytest.param(*case, id=case[0].split("/")[1]) for case in [
+    ("tests/component/engine/test_planted_lower.py",
+     "from pytest import mark as m\n\npytestmark = m.timeout(30)\n\ndef test_x():\n    pass\n"),
+    ("tests/unit/test_planted_global.py",
+     "import pytest\n\n@getattr(pytest.mark, 'timeout')(120)\ndef test_x():\n    pass\n"),
+    ("tests/e2e/test_planted_e2e.py", WIDENING_SPELLINGS["aliased-mark-import"]),
+]])
+def test_the_runtime_backstop_passes_a_bound_within_the_global_and_any_bound_in_e2e(pytester, monkeypatch, where, body):
+    _at_scale_one(monkeypatch)
+    _plant(pytester, where, body)
+    pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where).assert_outcomes(passed=1)
+
+
+def test_the_runtime_backstop_allows_the_scaled_bound_on_a_slow_agent_and_no_more(pytester, monkeypatch):
+    """At wait scale 2.5 the lane's bound is 300 s: a node with no mark (120 x 2.5) or the global mark
+    passes, one whose own mark scales past 300 s (130 x 2.5) fails -- authorized per-agent scaling is the
+    only extra time, and it is the same factor for every node."""
+    where = "tests/component/engine/test_planted_scaled.py"
+    _plant(pytester, where, "import pytest\n\ndef test_plain():\n    pass\n\n"
+                            "@pytest.mark.timeout(120)\ndef test_global():\n    pass\n\n"
+                            "@pytest.mark.timeout(130)\ndef test_over():\n    pass\n")
+    from tests import event_wait
+    # The scale CI started pytest with (the hermetic fixture hides the variable from the test itself).
+    monkeypatch.delenv("RALPHD_TEST_WAIT_SCALE", raising=False)
+    monkeypatch.setattr(event_wait, "_PROCESS_SCALE", "2.5")
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where)
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines([f"*{where}: test_over runs with a 325 s pytest-timeout bound, above the 300 s*"])
+
+
+@pytest.mark.parametrize("nodeid, timeout, func_only, allowed, flagged", [
+    ("tests/component/cli/test_a.py::test_x", 120, False, 120, False),
+    ("tests/component/cli/test_a.py::test_x", 360, False, 120, True),
+    ("tests/unit/test_b.py::C::test_y", 0, False, 120, True),
+    ("tests/unit/test_b.py::C::test_y", None, False, 120, True),
+    ("tests/unit/test_b.py::C::test_y", 60, True, 120, True),
+    ("tests/component/engine/test_n.py::test_nightly", 1200, False, 1200, False),
+    ("tests/component/engine/test_n.py::test_nightly", 3000, False, 3000.0, False),
+    ("tests/e2e/test_c.py::test_x", 0, True, 120, False),
+])
+def test_the_runtime_backstop_judges_the_resolved_settings(nodeid, timeout, func_only, allowed, flagged):
+    from tests import tier_layers
+    problem = tier_layers.timeout_widening_runtime_problem(nodeid, timeout, func_only, allowed)
+    assert bool(problem) is flagged, (nodeid, timeout, problem)
+    if flagged:
+        assert problem.startswith(nodeid.split("::")[0] + ": "), problem

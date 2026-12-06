@@ -1019,7 +1019,8 @@ pipeline {
         // only when a parameter names an arm64 agent. With it empty the stage does not run. The worker
         // takes the arm64 wheelhouse Prepare made for that label (wheelhousePath()), never builds one.
         // Each step's bound sits inside its own catchError: an image build that fails or runs out of
-        // time fails the stage and the build, and the worker still runs and is reported.
+        // time fails the stage and the build, and the worker still runs and is reported. A step
+        // runs when ONLY_STAGES is empty or names it (arm64-image, arm64-worker) or the arm64 group.
         stage('Arm64 image') {
           when {
             beforeAgent true
@@ -1035,16 +1036,20 @@ pipeline {
               withDockerAuth {
                 sh 'ci/jenkins-reap.sh'
                 sh 'git clean -ffdxq'
-                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                  timeout(time: 30, unit: 'MINUTES') {
-                    sh 'ci/jenkins-arm64-image.sh'
+                if (stageSelected(['arm64-image', 'arm64'])) {
+                  catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    timeout(time: 30, unit: 'MINUTES') {
+                      sh 'ci/jenkins-arm64-image.sh'
+                    }
                   }
                 }
-                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-                  timeout(time: 60, unit: 'MINUTES') {
-                    script {
-                      withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
-                        sh 'ci/jenkins-arm64-worker.sh'
+                if (stageSelected(['arm64-worker', 'arm64'])) {
+                  catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    timeout(time: 60, unit: 'MINUTES') {
+                      script {
+                        withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
+                          sh 'ci/jenkins-arm64-worker.sh'
+                        }
                       }
                     }
                   }
