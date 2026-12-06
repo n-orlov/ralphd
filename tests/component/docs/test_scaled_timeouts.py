@@ -309,6 +309,7 @@ def _contained_timers():
         if signal.getsignal(signal.SIGALRM) is not handler:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, handler)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])  # a planted mask a failure left behind
 
 
 @pytest.mark.parametrize("name, ini, marker, outcomes, executed, message", [
@@ -524,6 +525,7 @@ def test_the_runtime_backstop_requires_one_timer_to_run_through_the_whole_phase(
 # the `signal` module), so a cancellation or a widening a fixture or the body restores before the phase's
 # end is still an interruption of the bound, and a timer left exactly as armed, or narrowed, is not.
 _LEFT = "left = signal.getitimer(signal.ITIMER_REAL)[0]\n"
+_INDEX_OF = "class {name}:\n    def __index__(self):\n        return {value}\n"
 _INTERFERENCE_CASES = {
     # the validation finding's own probes: the original handler and a legal deadline are restored
     "cancelled-and-restored-in-setup": (
@@ -570,6 +572,37 @@ _INTERFERENCE_CASES = {
         "", "", "import _signal\nh = _signal.getsignal(_signal.SIGALRM)\n_signal.signal(_signal.SIGALRM, lambda *a: None)\n"
         "_signal.signal(_signal.SIGALRM, h)\n", "", {"failed": 1}, True,
         "replaced the SIGALRM handler pytest-timeout installed during call"),
+    # the third validation finding's own probes: the observers read the kernel after the call, never its
+    # arguments -- a negative fraction rounds to zero and stops the timer, and an `__index__` selector that
+    # resolves to ITIMER_REAL re-arms it -- with the handler unchanged and the deadline restored
+    "negative-fraction-cancelled-and-restored-in-body": (
+        "", "", _LEFT + "signal.setitimer(signal.ITIMER_REAL, -0.0000005)\nsignal.setitimer(signal.ITIMER_REAL, left)\n",
+        "", {"failed": 1}, True, "cancelled the pytest-timeout interval timer during call"),
+    "index-selector-widened-and-restored-in-teardown": (
+        "", "", "", _INDEX_OF.format(name="Sel", value="signal.ITIMER_REAL") + _LEFT
+        + "signal.setitimer(Sel(), 1000)\nsignal.setitimer(signal.ITIMER_REAL, left)\n",
+        {"passed": 1, "errors": 1}, True, "re-armed the interval timer to a 1* s deadline during teardown"),
+    # not in the finding: an int-subclass selector whose `__eq__` denies ITIMER_REAL, cancelling in setup
+    "lying-int-selector-cancelled-and-restored-in-setup": (
+        "", "class Lying(int):\n    def __eq__(self, other):\n        return False\n    __hash__ = int.__hash__\n"
+        + _LEFT + "signal.setitimer(Lying(signal.ITIMER_REAL), 0)\nsignal.setitimer(signal.ITIMER_REAL, left)\n",
+        "", "", {"errors": 1}, False, "cancelled the pytest-timeout interval timer during setup"),
+    # not in the finding: an `__index__` signal number swaps the SIGALRM handler and puts it back
+    "index-signalnum-handler-displaced-and-restored-in-body": (
+        "", "", "import _signal\n" + _INDEX_OF.format(name="Num", value="signal.SIGALRM")
+        + "h = _signal.getsignal(signal.SIGALRM)\n_signal.signal(Num(), lambda *a: None)\n_signal.signal(Num(), h)\n",
+        "", {"failed": 1}, True, "replaced the SIGALRM handler pytest-timeout installed during call"),
+    # not in the finding: SIGALRM blocked on the main thread holds the timer's expiry back, then unblocked
+    "sigalrm-blocked-and-unblocked-in-body": (
+        "", "", "signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])\n"
+        "signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])\n", "", {"failed": 1}, True,
+        "blocked SIGALRM, the signal pytest-timeout's interval timer delivers, during call"),
+    # controls, not in the finding: another timer, or another signal's mask, is not the item's bound
+    "virtual-timer-in-body": (
+        "", "", "signal.setitimer(signal.ITIMER_VIRTUAL, 0)\n", "", {"passed": 1}, True, None),
+    "other-signal-blocked-and-unblocked-in-teardown": (
+        "", "", "", "signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])\n"
+        "signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGUSR1])\n", {"passed": 1}, True, None),
     # control, not in the finding: a narrower alarm the kernel reads back within the limit, then restored
     "alarm-narrowed-and-restored-in-body": (
         "", "", _LEFT + "signal.alarm(5)\nsignal.setitimer(signal.ITIMER_REAL, left)\n", "", {"passed": 1}, True, None),

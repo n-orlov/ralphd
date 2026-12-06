@@ -1362,8 +1362,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +12 cases: in-phase cancellation and widening are observed as they happen (cure-01-01-9) -> fast 11651, smoke 9612.
     # +5 cases: the in-phase record is what the kernel enforces after the call, not its argument (cure-01-01-9)
     # -> fast 11656, smoke 9617.
-    "fast": {"tests": 11656, "modules": 635},
-    "smoke": {"tests": 9617, "modules": 504},
+    # +7 cases: the observers read the kernel, never the call's arguments, and SIGALRM masking counts
+    # (cure-01-01-9 second retry) -> fast 11663, smoke 9624.
+    "fast": {"tests": 11663, "modules": 635},
+    "smoke": {"tests": 9624, "modules": 504},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1553,7 +1555,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +10 authorized-scale and whole-phase timer cases (cure-01-01-8 second retry) -> 10010.
     # +12 in-phase timer interference cases (cure-01-01-9) -> 10022.
     # +5 kernel-read interference cases (cure-01-01-9) -> 10027.
-    "component": {"tests": 10027, "modules": 551},
+    # +7 argument-blind and SIGALRM-mask interference cases (cure-01-01-9 second retry) -> 10034.
+    "component": {"tests": 10034, "modules": 551},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
