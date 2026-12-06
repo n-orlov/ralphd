@@ -30,7 +30,9 @@ def l2_stack(tmp_path_factory):
     wheel = build_wheel(tmp_path_factory.mktemp("l2-wheel"))
     images = l2.ImageSet.plan(placement, wheel=wheel, work_dir=tmp_path_factory.mktemp("l2-ctx"))
     images.ensure()
-    with l2.Stack.up(placement, images) as stack:
+    # the stack's own bring-up bound (workers online) is a wait like any other: at the agent class's
+    # scale, 60 s on a fast agent
+    with l2.Stack.up(placement, images, deadline=scaled(60.0)) as stack:
         yield stack
 
 

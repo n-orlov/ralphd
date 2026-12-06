@@ -637,4 +637,8 @@ def test_wait_workers_reports_a_timeout_when_the_body_never_becomes_json(monkeyp
     monkeypatch.setattr(mod, "time", types.SimpleNamespace(
         monotonic=lambda: now[0], sleep=sleep))
     assert mod.wait_workers(2, timeout=1.0) == 1
-    assert "fewer than 2 workers online" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    for stream in (captured.out, captured.err):   # the exec failure shows stderr, a log shows stdout
+        line = json.loads(stream.strip().splitlines()[-1])
+        assert "fewer than 2 workers online" in line["error"]
+        assert "HTTP 200, 0 bytes" in line["last_seen"], "what the controller last answered"
