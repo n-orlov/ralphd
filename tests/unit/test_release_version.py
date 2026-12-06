@@ -15,19 +15,38 @@ import ralphd
 pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-RELEASE = "0.40.2"
+RELEASE = "0.40.1"
 
 
-def test_pyproject_and_the_package_name_the_same_release():
+def test_pyproject_and_the_package_name_the_same_release(capsys):
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text())
     assert meta["project"]["version"] == RELEASE
     assert ralphd.__version__ == RELEASE
+    # Both executables print the release, and `GET /version` serves the same
+    # literal (not a second copy of it).
+    from ralphd.cli.main import build_parser
+    from ralphd.engine.api import API_VERSION
+    from ralphd.engine.main import build_arg_parser
+
+    for parser in (build_parser(), build_arg_parser()):
+        with pytest.raises(SystemExit) as stop:
+            parser.parse_args(["--version"])
+        assert stop.value.code == 0
+        assert capsys.readouterr().out.strip().endswith(RELEASE)
+    api = (ROOT / "src" / "ralphd" / "engine" / "api.py").read_text()
+    assert 'return {"ralphd": __version__, "api": API_VERSION}' in api
+    assert API_VERSION == 1
 
 
 def test_the_api_doc_shows_the_released_version():
     text = (ROOT / "docs" / "api.md").read_text()
     shown = re.search(r'`GET /version` → `\{"ralphd": "([^"]+)"', text)
     assert shown and shown.group(1) == RELEASE
+    # No shipped file spells another package version.
+    for rel in ("pyproject.toml", "src/ralphd/__init__.py", "docs/api.md"):
+        for hit in re.findall(r'(?:__version__ = |^version = |"ralphd": )"([^"]+)"',
+                              (ROOT / rel).read_text(), re.MULTILINE):
+            assert hit == RELEASE, (rel, hit)
 
 
 # v0.39 G: the four documents describe the wave in the present tense.
