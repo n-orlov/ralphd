@@ -517,3 +517,87 @@ def test_the_runtime_backstop_requires_one_timer_to_run_through_the_whole_phase(
     result.assert_outcomes(**outcomes)
     if message:
         result.stdout.fnmatch_lines([f"*{where}: test_x runs with {message}, above the 120 s*"])
+
+
+# What happens to the timer INSIDE a phase counts even when it is put back before the phase ends: the guard
+# observes each call that stops, replaces or re-arms the process interval timer as it happens (calls through
+# the `signal` module), so a cancellation or a widening a fixture or the body restores before the phase's
+# end is still an interruption of the bound, and a timer left exactly as armed, or narrowed, is not.
+_LEFT = "left = signal.getitimer(signal.ITIMER_REAL)[0]\n"
+_INTERFERENCE_CASES = {
+    # the validation finding's own probes: the original handler and a legal deadline are restored
+    "cancelled-and-restored-in-setup": (
+        "", _LEFT + "signal.setitimer(signal.ITIMER_REAL, 0)\nsignal.setitimer(signal.ITIMER_REAL, left)\n", "", "",
+        {"errors": 1}, False, "cancelled the pytest-timeout interval timer during setup"),
+    "widened-and-restored-in-body": (
+        "", "", _LEFT + "signal.setitimer(signal.ITIMER_REAL, 1000)\nsignal.setitimer(signal.ITIMER_REAL, left)\n", "",
+        {"failed": 1}, True, "re-armed the interval timer to a 1* s deadline during call"),
+    "cancelled-with-handler-restored-in-teardown": (
+        "", "", "", "h = signal.getsignal(signal.SIGALRM)\n" + _LEFT
+        + "signal.setitimer(signal.ITIMER_REAL, 0)\nsignal.signal(signal.SIGALRM, signal.SIG_DFL)\n"
+        "signal.signal(signal.SIGALRM, h)\nsignal.setitimer(signal.ITIMER_REAL, left)\n",
+        {"passed": 1, "errors": 1}, True, "cancelled the pytest-timeout interval timer during teardown"),
+    # not in the finding: the handler alone is swapped and put back
+    "handler-displaced-and-restored-in-body": (
+        "", "", "h = signal.getsignal(signal.SIGALRM)\nsignal.signal(signal.SIGALRM, lambda *a: None)\n"
+        "signal.signal(signal.SIGALRM, h)\n", "", {"failed": 1}, True,
+        "replaced the SIGALRM handler pytest-timeout installed during call"),
+    # not in the finding: the same through signal.alarm, which shares the one interval timer
+    "alarm-cancelled-and-restored-in-setup": (
+        "", "signal.alarm(0)\nsignal.alarm(100)\n", "", "", {"errors": 1}, False,
+        "cancelled the pytest-timeout interval timer during setup"),
+    "alarm-widened-and-restored-in-teardown": (
+        "", "", "", "signal.alarm(1000)\nsignal.alarm(100)\n", {"passed": 1, "errors": 1}, True,
+        "re-armed the interval timer to a 1* s deadline during teardown"),
+    # not in the finding: pushed out by a little, still within what the plugin armed plus a few seconds
+    "pushed-out-slightly-and-restored-in-body": (
+        "", "", _LEFT + "signal.setitimer(signal.ITIMER_REAL, left + 30)\nsignal.setitimer(signal.ITIMER_REAL, left)\n",
+        "", {"failed": 1}, True, "re-armed the interval timer to a 15* s deadline during call"),
+    # controls, not in the finding: a timer re-armed with what it had left, or narrowed, is still within the limit
+    "re-armed-with-what-was-left-in-body": (
+        "", "", _LEFT + "signal.setitimer(signal.ITIMER_REAL, left)\n", "", {"passed": 1}, True, None),
+    "narrowed-in-teardown": (
+        "", "", "", "signal.setitimer(signal.ITIMER_REAL, 50)\n", {"passed": 1}, True, None),
+    # control: with the thread method the interval timer is not the item's bound
+    "thread-method-interval-timer-is-not-the-bound": (
+        "timeout_method = thread\n", "signal.setitimer(signal.ITIMER_REAL, 0)\n", "", "", {"passed": 1}, True, None),
+    # control: a later, wider marker alone changes nothing that is enforced
+    "wider-marker-alone-in-teardown": (
+        "", "", "", "request.node.add_marker(pytest.mark.timeout(300), append=False)\n", {"passed": 1}, True, None),
+}
+
+
+def _indented(code: str) -> str:
+    return "".join(f"    {line}\n" for line in code.splitlines()) or "    pass\n"
+
+
+@pytest.mark.parametrize("name", sorted(_INTERFERENCE_CASES))
+def test_the_runtime_backstop_requires_the_timer_to_stay_armed_and_within_the_limit_through_each_phase(
+        pytester, monkeypatch, name):
+    ini, setup, body, teardown, outcomes, executed, message = _INTERFERENCE_CASES[name]
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_interference.py"
+    _plant(pytester, where, (
+        "import signal\nimport pytest\n\n@pytest.fixture(autouse=True)\ndef fx(request):\n"
+        + _indented(setup) + "    yield\n" + _indented(teardown)
+        + "\n\ndef test_x():\n" + _indented(body) + "    print('BODY EXECUTED')\n"), ini=ini)
+    with _contained_timers():
+        result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", "-s", where)
+    result.assert_outcomes(**outcomes)
+    assert ("BODY EXECUTED" in result.stdout.str()) is executed, name
+    if message:
+        result.stdout.fnmatch_lines([f"*{where}: test_x {message}, beyond the 120 s its lane allows*"])
+
+
+def test_the_interference_record_is_per_phase_and_not_judged_below_e2e_only(pytester, monkeypatch):
+    """The same cancellation in an e2e module is not judged, and one phase's record does not leak into the
+    next: a setup that stops and restores the timer fails setup, not the body that follows."""
+    _at_scale_one(monkeypatch)
+    where = "tests/e2e/test_planted_interference_e2e.py"
+    _plant(pytester, where, (
+        "import signal\nimport pytest\n\n@pytest.fixture(autouse=True)\ndef fx():\n"
+        "    left = signal.getitimer(signal.ITIMER_REAL)[0]\n"
+        "    signal.setitimer(signal.ITIMER_REAL, 0)\n    signal.setitimer(signal.ITIMER_REAL, left)\n\n\n"
+        "def test_x():\n    pass\n"))
+    with _contained_timers():
+        pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where).assert_outcomes(passed=1)

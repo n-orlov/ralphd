@@ -984,6 +984,77 @@ _GETSIGNAL, _GETITIMER, _MONOTONIC = signal.getsignal, signal.getitimer, time.mo
 # Clock rounding between the arming and the guard's own reading of it; a re-arm wider than this is judged.
 _DEADLINE_SLACK_S = 0.01
 
+# What happens to the process interval timer AS IT HAPPENS, not only at a phase's ends. Reading the timers at
+# the phase boundaries misses a timer that was cancelled or pushed out inside the phase and put back before it
+# ended, so the `signal` entry points that can change the one SIGALRM slot (`setitimer`, `alarm`, `signal`)
+# are observed: a call that does not come from pytest-timeout's own hooks is recorded on the phase it happens
+# in (`_EVENTS_KEY`, per phase), and the phase is judged on that record as well as on the timers that run at
+# its ends. Only calls through the `signal` module are seen (a module that imported its name before this
+# conftest configured keeps the plain function, as does a ctypes call).
+_EVENTS_KEY = pytest.StashKey[dict]()
+_FRAMES: list = []          # the (item, phase) frames in flight, innermost last (a nested session pushes its own)
+_PLUGIN_CALLS = [0]         # >0 while pytest-timeout's own set_timer / cancel_timer hooks run: not interference
+_REAL_SETITIMER, _REAL_ALARM, _REAL_SIGNAL = signal.setitimer, signal.alarm, signal.signal
+
+
+def _reference_start(item) -> float | None:
+    """When the earliest timer that ran as the current phase began was armed: a deadline re-armed later is
+    counted from there, so pushing it out a little at a time still widens it."""
+    began = item.stash.get(_PHASE_START_KEY, {})
+    armed = item.stash.get(_ARMED_KEY, [])
+    starts = [armed[i].armed_at for i in began if i < len(armed)]
+    return min(starts) if starts else None
+
+
+def _record_interference(kind: str, seconds: float | None = None) -> None:
+    if not _FRAMES or _PLUGIN_CALLS[0]:
+        return
+    item, when = _FRAMES[-1]
+    armed = item.stash.get(_ARMED_KEY, [])
+    if not any(armed[i].method == "signal" for i in item.stash.get(_PHASE_START_KEY, {}) if i < len(armed)):
+        return  # no signal timer of the item's ran as the phase began: the interval timer is not its bound
+    events = item.stash.setdefault(_EVENTS_KEY, {}).setdefault(when, [])
+    if kind == "arm" and seconds:
+        began = _reference_start(item)
+        events.append(("arm", float(seconds) + (_MONOTONIC() - began if began is not None else 0.0)))
+    else:
+        events.append((kind, None))
+
+
+def _observed_setitimer(which, seconds, interval=0.0, /):
+    previous = _REAL_SETITIMER(which, seconds, interval)
+    if which == signal.ITIMER_REAL:
+        _record_interference("arm" if seconds else "cancelled", seconds)
+    return previous
+
+
+def _observed_alarm(seconds, /):
+    previous = _REAL_ALARM(seconds)
+    _record_interference("arm" if seconds else "cancelled", seconds)
+    return previous
+
+
+def _observed_signal(signalnum, handler, /):
+    previous = _REAL_SIGNAL(signalnum, handler)
+    if signalnum == signal.SIGALRM and handler is not previous:
+        _record_interference("displaced")
+    return previous
+
+
+def _observe_signal_calls() -> None:
+    """Install the observers once per process (a nested session and the one that runs it share them)."""
+    if signal.setitimer is not _observed_setitimer:
+        signal.setitimer, signal.alarm, signal.signal = _observed_setitimer, _observed_alarm, _observed_signal
+
+
+@contextlib.contextmanager
+def _phase_frame(item, when: str):
+    _FRAMES.append((item, when))
+    try:
+        yield
+    finally:
+        _FRAMES.remove((item, when))
+
 
 @dataclass
 class _ArmedTimer:
@@ -1058,10 +1129,22 @@ class _TimerGuard:
     deadline is judged there."""
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_timeout_cancel_timer(self, item):
+        _PLUGIN_CALLS[0] += 1  # the plugin's own cancellation is not interference
+        try:
+            return (yield)
+        finally:
+            _PLUGIN_CALLS[0] -= 1
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_timeout_set_timer(self, item, settings):
         handler_before = _GETSIGNAL(signal.SIGALRM)
         threads_before = set(_timeout_timers(item))
-        result = yield
+        _PLUGIN_CALLS[0] += 1  # the plugin's own arming is not interference
+        try:
+            result = yield
+        finally:
+            _PLUGIN_CALLS[0] -= 1
         armed_at = _MONOTONIC()
         handler = _GETSIGNAL(signal.SIGALRM)
         started = [t for t in _timeout_timers(item) if t not in threads_before]
@@ -1085,21 +1168,24 @@ class _TimerGuard:
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_setup(self, item):
         _mark_phase_start(item)
-        return (yield)
+        with _phase_frame(item, "setup"):
+            return (yield)
 
     @pytest.hookimpl(wrapper=True, trylast=True)
     def pytest_runtest_call(self, item):
         _mark_phase_start(item)
-        result = yield  # a body that raised is reported as failed, and is not judged again
-        problem = _timeout_widening_problem(item, "call")  # before the plugin cancels a func_only timer
-        if problem:
-            item.stash[_CALL_PROBLEM_KEY] = problem
+        with _phase_frame(item, "call"):
+            result = yield  # a body that raised is reported as failed, and is not judged again
+            problem = _timeout_widening_problem(item, "call")  # before the plugin cancels a func_only timer
+            if problem:
+                item.stash[_CALL_PROBLEM_KEY] = problem
         return result
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_teardown(self, item, nextitem):
         _mark_phase_start(item)
-        return (yield)
+        with _phase_frame(item, "teardown"):
+            return (yield)
 
 
 def register_timer_guard(config) -> None:
@@ -1108,6 +1194,7 @@ def register_timer_guard(config) -> None:
     the session was started with."""
     if _AUTHORIZED_SCALE_KEY not in config.stash:
         config.stash[_AUTHORIZED_SCALE_KEY] = _event_wait.wait_scale()
+    _observe_signal_calls()
     if config.pluginmanager.get_plugin("timeout") is not None \
             and config.pluginmanager.get_plugin("ralphd-timer-guard") is None:
         config.pluginmanager.register(_TimerGuard(), "ralphd-timer-guard")
@@ -1149,7 +1236,11 @@ def _timeout_widening_problem(item, when: str = "setup") -> str | None:
             settings = plugin._get_item_settings(item)
             if settings.func_only and settings.timeout:
                 timeout, func_only = settings.timeout, True
-    return _tier_layers.timeout_widening_runtime_problem(item.nodeid, timeout, func_only, allowed)
+    problem = _tier_layers.timeout_widening_runtime_problem(item.nodeid, timeout, func_only, allowed)
+    if problem is None:  # the timers that run at the phase's ends are fine: what happened to them in between?
+        problem = _tier_layers.timeout_interference_runtime_problem(
+            item.nodeid, when, item.stash.get(_EVENTS_KEY, {}).get(when, []), allowed, _DEADLINE_SLACK_S)
+    return problem
 
 
 # `_STRIPPED_CHILD_ENV_VARS`: variables a spawned engine must never inherit

@@ -1359,8 +1359,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +9 cases: the timeout guard judges the armed timer (cure-01-01-8) -> fast 11624, smoke 9585.
     # +5 cases: a body timer beside or replacing the item's timer, and a re-armed interval timer (cure-01-01-8 retry) -> fast 11629, smoke 9590.
     # +10 cases: the session's authorized scale, and one timer through the whole phase (cure-01-01-8 second retry) -> fast 11639, smoke 9600.
-    "fast": {"tests": 11639, "modules": 635},
-    "smoke": {"tests": 9600, "modules": 504},
+    # +12 cases: in-phase cancellation and widening are observed as they happen (cure-01-01-9) -> fast 11651, smoke 9612.
+    "fast": {"tests": 11651, "modules": 635},
+    "smoke": {"tests": 9612, "modules": 504},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1548,7 +1549,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +9 armed-timer cases (cure-01-01-8) -> 9995.
     # +5 timer-liveness cases (cure-01-01-8 retry) -> 10000.
     # +10 authorized-scale and whole-phase timer cases (cure-01-01-8 second retry) -> 10010.
-    "component": {"tests": 10010, "modules": 551},
+    # +12 in-phase timer interference cases (cure-01-01-9) -> 10022.
+    "component": {"tests": 10022, "modules": 551},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
