@@ -1364,8 +1364,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> fast 11656, smoke 9617.
     # +7 cases: the observers read the kernel, never the call's arguments, and SIGALRM masking counts
     # (cure-01-01-9 second retry) -> fast 11663, smoke 9624.
-    "fast": {"tests": 11663, "modules": 635},
-    "smoke": {"tests": 9624, "modules": 504},
+    # +12 cases / +1 module: tests/component/docs/test_jenkinsfile_cps_safe.py, the Jenkinsfile never
+    # calls a closure method on a split() String[] (a NotSerializableException in the pipeline state)
+    # -> fast 11675/636, smoke 9636/505.
+    "fast": {"tests": 11675, "modules": 636},
+    "smoke": {"tests": 9636, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1556,7 +1559,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +12 in-phase timer interference cases (cure-01-01-9) -> 10022.
     # +5 kernel-read interference cases (cure-01-01-9) -> 10027.
     # +7 argument-blind and SIGALRM-mask interference cases (cure-01-01-9 second retry) -> 10034.
-    "component": {"tests": 10034, "modules": 551},
+    # +12 cases / +1 module: the Jenkinsfile split()-array guard -> 10046/552.
+    "component": {"tests": 10046, "modules": 552},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

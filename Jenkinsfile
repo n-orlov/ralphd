@@ -126,12 +126,27 @@ def extendedLabel() {
   return (params.EXTENDED_AGENT_LABEL ?: env.RALPHD_CI_EXTENDED_AGENT_LABEL ?: '').trim() ?: dockerAgentLabel()
 }
 
+// The words of a comma or space separated parameter, as a List built by index. Never call a closure
+// method (findAll, each, collect) on the String[] that split() returns: the pipeline's saved state
+// would hold a non-serializable array iterator, and a save while it is live fails the stage with
+// NotSerializableException (a parallel branch's step finishing is enough to trigger one).
+def splitWords(String v) {
+  def parts = v.split(/[\s,]+/) as List
+  def words = []
+  for (int i = 0; i < parts.size(); i++) {
+    if (parts[i]) {
+      words << parts[i]
+    }
+  }
+  return words
+}
+
 // The architectures the extended label's agents span (EXTENDED_ARCHES, space or comma separated
 // agent labels such as `amd64 arm64`). A label naming agents of several architectures needs each
 // one's wheelhouse: Prepare visits `(<extended label>) && <arch>` for each. Empty: one architecture.
 def extendedArches() {
   def v = (params.EXTENDED_ARCHES ?: env.RALPHD_CI_EXTENDED_ARCHES ?: '').trim()
-  return v ? v.split(/[\s,]+/).findAll { it } : []
+  return v ? splitWords(v) : []
 }
 
 // Extra workers the gate's unit and component shards and Lint may also run on (GATE_WORKER_LABEL, else the site's
@@ -146,7 +161,7 @@ def gateWorkerLabel() {
 // site's RALPHD_CI_GATE_WORKER_ARCHES), as EXTENDED_ARCHES is for the extended label. Empty: one.
 def gateWorkerArches() {
   def v = (params.GATE_WORKER_ARCHES ?: env.RALPHD_CI_GATE_WORKER_ARCHES ?: '').trim()
-  return v ? v.split(/[\s,]+/).findAll { it } : []
+  return v ? splitWords(v) : []
 }
 
 // A gate stage's label: its own label, or that or the gate workers when GATE_WORKER_LABEL is set. Only
@@ -161,7 +176,7 @@ def gateLabel(String own) {
 // browser-gate), an arm64 stage id, or a group (gate, extended, arm64, risky). Empty: every stage
 // the build would run anyway.
 def onlyStages() {
-  return (params.ONLY_STAGES ?: '').split(/[\s,]+/).findAll { it }
+  return splitWords(params.ONLY_STAGES ?: '')
 }
 
 // Whether a stage that answers to `names` (its id, its selection and its group) is selected.
@@ -953,7 +968,13 @@ pipeline {
                 known << planned[i].id
                 known << planned[i].selection
               }
-              def unknown = onlyStages().findAll { !known.contains(it) }
+              def named = onlyStages()
+              def unknown = []
+              for (int j = 0; j < named.size(); j++) {
+                if (!known.contains(named[j])) {
+                  unknown << named[j]
+                }
+              }
               if (unknown) {
                 error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
               }
@@ -1147,7 +1168,9 @@ pipeline {
             }
             if (fileExists('ci-summary/counts.txt')) {
               def c = [:]
-              readFile('ci-summary/counts.txt').split('\n').each { line ->
+              def countLines = readFile('ci-summary/counts.txt').split('\n') as List
+              for (int n = 0; n < countLines.size(); n++) {
+                def line = countLines[n]
                 def i = line.indexOf('=')
                 if (i > 0) {
                   c[line.substring(0, i)] = line.substring(i + 1).trim()
