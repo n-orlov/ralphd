@@ -1356,8 +1356,16 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +2 for the docker-config tree-walk probe cases (E.3, E.6) -> fast 11594, smoke 9558.
     # +3 guard cases for the no-absolute-timeout-above-the-global rule and +1 for the scale-only effective-bound case (F.3 cure) -> fast 11598, smoke 9559.
     # +17 runtime timeout-backstop cases in test_scaled_timeouts.py (F.3 cure: an aliased or computed timeout mark) -> fast 11615, smoke 9576.
-    "fast": {"tests": 11615, "modules": 635},
-    "smoke": {"tests": 9576, "modules": 504},
+    # +9 cases: the timeout guard judges the armed timer (cure-01-01-8) -> fast 11624, smoke 9585.
+    # +5 cases: a body timer beside or replacing the item's timer, and a re-armed interval timer (cure-01-01-8 retry) -> fast 11629, smoke 9590.
+    # +10 cases: the session's authorized scale, and one timer through the whole phase (cure-01-01-8 second retry) -> fast 11639, smoke 9600.
+    # +12 cases: in-phase cancellation and widening are observed as they happen (cure-01-01-9) -> fast 11651, smoke 9612.
+    # +5 cases: the in-phase record is what the kernel enforces after the call, not its argument (cure-01-01-9)
+    # -> fast 11656, smoke 9617.
+    # +7 cases: the observers read the kernel, never the call's arguments, and SIGALRM masking counts
+    # (cure-01-01-9 second retry) -> fast 11663, smoke 9624.
+    "fast": {"tests": 11663, "modules": 635},
+    "smoke": {"tests": 9624, "modules": 504},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1542,7 +1550,13 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +2 docker-config tree-walk probe cases (E.3, E.6) -> 9965.
     # +3 guard cases and +1 scale-only effective-bound case (F.3 cure) -> 9969.
     # +17 runtime timeout-backstop cases (F.3 cure) -> 9986.
-    "component": {"tests": 9986, "modules": 551},
+    # +9 armed-timer cases (cure-01-01-8) -> 9995.
+    # +5 timer-liveness cases (cure-01-01-8 retry) -> 10000.
+    # +10 authorized-scale and whole-phase timer cases (cure-01-01-8 second retry) -> 10010.
+    # +12 in-phase timer interference cases (cure-01-01-9) -> 10022.
+    # +5 kernel-read interference cases (cure-01-01-9) -> 10027.
+    # +7 argument-blind and SIGALRM-mask interference cases (cure-01-01-9 second retry) -> 10034.
+    "component": {"tests": 10034, "modules": 551},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

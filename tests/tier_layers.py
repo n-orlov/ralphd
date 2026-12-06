@@ -947,13 +947,13 @@ def ambient_marker_runtime_problem(nodeid: str, has_marker: bool) -> str | None:
 
 def timeout_widening_runtime_problem(nodeid: str, timeout: float | None, func_only: bool | None,
                                      allowed: float) -> str | None:
-    """The setup report hook's check (tests/conftest.py, F.3): a test outside tests/e2e/ whose
-    effective pytest-timeout settings -- the ones pytest-timeout itself resolves for the item from
-    its closest `timeout` marker, the session's `--timeout` and pyproject.toml, so the spelling
-    that applied the marker plays no part -- give it a longer deadline than `allowed` (its lane's
-    bound, pyproject's global `timeout` or the nightly lane's, times the agent class's wait scale)
-    fails, naming its module. No bound (0 or
-    None) and `func_only=True` (fixture time outside the bound) are both longer deadlines."""
+    """The runtime check of tests/conftest.py's report hooks (F.3): a test outside tests/e2e/ whose
+    enforced deadline in a phase -- the shortest of the timers pytest-timeout armed for it that still
+    run, read from the timers themselves, so neither the spelling that applied the marker nor a later
+    change to it plays a part -- is longer than `allowed` (its lane's bound, pyproject's global
+    `timeout` or the nightly lane's, times the agent class's wait scale) fails, naming its module.
+    No running timer (None) and `func_only=True` (fixture time outside the bound) are both longer
+    deadlines."""
     if layer_of(nodeid) == "e2e":
         return None
     module = nodeid.split("::", 1)[0]
@@ -969,3 +969,36 @@ def timeout_widening_runtime_problem(nodeid: str, timeout: float | None, func_on
             f"its lane allows (pyproject `timeout`, or the nightly lane's bound, times "
             f"RALPHD_TEST_WAIT_SCALE) below tests/e2e/: remove the mark, a slower agent gets its "
             f"time from the scale")
+
+
+def timeout_interference_runtime_problem(nodeid: str, when: str, events: list, allowed: float,
+                                         slack: float = 0.0) -> str | None:
+    """The second half of the runtime check (F.3): `events` are the calls a test or fixture made, inside
+    one phase (`when`: setup, call or teardown), that change the process interval timer or its SIGALRM
+    handler -- pytest-timeout's own arming and cancelling are not among them. Each is `(kind, deadline)`:
+    `cancelled` (the interval timer was stopped), `displaced` (another handler took the SIGALRM slot),
+    `masked` (the main thread blocked SIGALRM, so the timer's expiry is held back) or `arm` (re-armed,
+    `deadline` seconds counted from when the bound running at the phase's start was armed). A timer that
+    was interrupted inside the phase did not bound all of it, however it was put back before the phase
+    ended, and a re-arm beyond `allowed` widened it for as long as it stood. A node in tests/e2e/ is not
+    judged."""
+    if layer_of(nodeid) == "e2e":
+        return None
+    stated = None
+    for kind, deadline in events:
+        if kind == "cancelled":
+            stated = "cancelled the pytest-timeout interval timer"
+        elif kind == "displaced":
+            stated = "replaced the SIGALRM handler pytest-timeout installed"
+        elif kind == "masked":
+            stated = "blocked SIGALRM, the signal pytest-timeout's interval timer delivers,"
+        elif kind == "arm" and deadline is not None and deadline > allowed + slack + 1e-6:
+            stated = f"re-armed the interval timer to a {deadline:g} s deadline"
+        if stated:
+            break
+    if stated is None:
+        return None
+    module = nodeid.split("::", 1)[0]
+    return (f"{module}: {nodeid.split('::', 1)[-1]} {stated} during {when}, beyond the {allowed:g} s its lane "
+            f"allows or interrupting it (restoring it before the phase ended does not undo that): below "
+            f"tests/e2e/ the pytest-timeout bound must stay armed and within the limit through each phase")
