@@ -421,3 +421,99 @@ def test_the_runtime_backstop_judges_the_resolved_settings(nodeid, timeout, func
     assert bool(problem) is flagged, (nodeid, timeout, problem)
     if flagged:
         assert problem.startswith(nodeid.split("::")[0] + ": "), problem
+
+
+# The wait scale the guard multiplies in is the one CI started the session with, pinned at configure: a
+# test or fixture that changes `RALPHD_TEST_WAIT_SCALE` (or `event_wait`'s own copy) after the plugin armed
+# its timer neither authorizes a wider bound nor condemns one within the authorized limit.
+_SCALE_FIXTURE = (
+    "import pytest\nfrom tests import event_wait\n\n{marker}"
+    "@pytest.fixture(autouse=True)\n"
+    "def local_scale(monkeypatch):\n"
+    "    {change}\n"
+    "\n\ndef test_x():\n    print('BODY EXECUTED')\n")
+
+
+@pytest.mark.parametrize("name, authorized, marker, change, outcomes, message", [pytest.param(*case, id=case[0]) for case in [
+    # the validation finding's own probes: a fixture-local scale raised after arming must not let a 240 s
+    # timer through a 120 s lane, and one lowered must not reject the legal 120 s timer
+    ("env-raised-after-arming", "1", "pytestmark = pytest.mark.timeout(240)\n\n",
+     "monkeypatch.setenv('RALPHD_TEST_WAIT_SCALE', '2')", {"errors": 1}, "a 240 s pytest-timeout bound, above the 120 s"),
+    ("env-lowered-after-arming", "1", "", "monkeypatch.setenv('RALPHD_TEST_WAIT_SCALE', '0.5')", {"passed": 1}, None),
+    # not in the finding: the same through event_wait's process-wide copy rather than the environment
+    ("process-copy-raised-after-arming", "1", "pytestmark = pytest.mark.timeout(300)\n\n",
+     "monkeypatch.setattr(event_wait, '_PROCESS_SCALE', '3')", {"errors": 1}, "a 300 s pytest-timeout bound, above the 120 s"),
+    # not in the finding: on a slow agent (authorized 2.5) the 300 s timer stays legal when a fixture
+    # resets its own environment to scale 1
+    ("slow-agent-reset-to-one", "2.5", "", "monkeypatch.setenv('RALPHD_TEST_WAIT_SCALE', '1')", {"passed": 1}, None),
+]])
+def test_the_runtime_backstop_judges_against_the_scale_the_session_was_started_with(
+        pytester, monkeypatch, name, authorized, marker, change, outcomes, message):
+    from tests import event_wait
+    monkeypatch.delenv("RALPHD_TEST_WAIT_SCALE", raising=False)
+    monkeypatch.setattr(event_wait, "_PROCESS_SCALE", authorized)
+    where = "tests/component/engine/test_planted_local_scale.py"
+    _plant(pytester, where, _SCALE_FIXTURE.format(marker=marker, change=change))
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", "-s", where)
+    result.assert_outcomes(**outcomes)
+    assert ("BODY EXECUTED" in result.stdout.str()) is ("passed" in outcomes), name
+    if message:
+        result.stdout.fnmatch_lines([f"*{where}: test_x runs with {message}*"])
+
+
+# A phase is bounded only by a timer that ran from the start of the phase to its end: a timer re-armed
+# inside the phase (by hand or through the plugin's own hook) after the one that bounded the item was
+# displaced or cancelled leaves the stretch before it unbounded, however short the new deadline is.
+_REARM_THROUGH_HOOK = (
+    "    request.config.hook.pytest_timeout_set_timer(item=request.node, settings=pytest_timeout.Settings(\n"
+    "        90, {method!r}, False, False))\n")
+_GAP_CASES = {
+    # the validation finding's own probe: a late func_only signal marker displaces the item's signal timer,
+    # so teardown begins with nothing armed, and the fixture re-installs the item's handler at 90 s
+    "signal-body-timer-then-item-handler-rearmed": (
+        "", ("@pytest.fixture(autouse=True)\ndef late(request):\n"
+             "    item_handler = signal.getsignal(signal.SIGALRM)\n"
+             "    request.node.add_marker(pytest.mark.timeout(10, func_only=True), append=False)\n"
+             "    yield\n"
+             "    signal.signal(signal.SIGALRM, item_handler)\n"
+             "    signal.setitimer(signal.ITIMER_REAL, 90)\n"), "",
+        {"passed": 1, "errors": 1}, "no pytest-timeout bound"),
+    # not in the finding: teardown begins bounded, a fixture cancels the item's timer and re-arms 90 s
+    # through the plugin's own hook
+    "teardown-cancelled-then-rearmed-through-hook": (
+        "", "@pytest.fixture(autouse=True)\ndef rearm(request):\n    yield\n"
+        "    request.config.hook.pytest_timeout_cancel_timer(item=request.node)\n"
+        + _REARM_THROUGH_HOOK.format(method="signal"), "",
+        {"passed": 1, "errors": 1}, "no pytest-timeout bound"),
+    # not in the finding: the same with thread timers
+    "thread-teardown-cancelled-then-rearmed-through-hook": (
+        "timeout_method = thread\n", "@pytest.fixture(autouse=True)\ndef rearm(request):\n    yield\n"
+        "    request.config.hook.pytest_timeout_cancel_timer(item=request.node)\n"
+        + _REARM_THROUGH_HOOK.format(method="thread"), "",
+        {"passed": 1, "errors": 1}, "no pytest-timeout bound"),
+    # not in the finding: the body cancels and re-arms, so the body is not bounded throughout
+    "body-cancelled-then-rearmed-through-hook": (
+        "", "", "    request.config.hook.pytest_timeout_cancel_timer(item=request.node)\n"
+        + _REARM_THROUGH_HOOK.format(method="signal"), {"failed": 1}, "no pytest-timeout bound"),
+    # not in the finding: the body re-arms the interval timer the plugin's handler waits on to 1000 s
+    "body-rearms-interval-wider": (
+        "", "", "    signal.setitimer(signal.ITIMER_REAL, 1000)\n", {"failed": 1}, "a 1* s pytest-timeout bound"),
+    # control, not in the finding: a shorter extra timer armed in teardown beside the item's running one
+    "teardown-adds-shorter-timer-beside-item-timer": (
+        "timeout_method = thread\n", "@pytest.fixture(autouse=True)\ndef extra(request):\n    yield\n"
+        + _REARM_THROUGH_HOOK.format(method="thread"), "", {"passed": 1}, None),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_GAP_CASES))
+def test_the_runtime_backstop_requires_one_timer_to_run_through_the_whole_phase(pytester, monkeypatch, name):
+    ini, fixtures, body, outcomes, message = _GAP_CASES[name]
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_gap.py"
+    _plant(pytester, where, ("import signal\nimport pytest\nimport pytest_timeout\n\n" + fixtures
+                             + "\n\ndef test_x(request):\n" + body + "    print('BODY EXECUTED')\n"), ini=ini)
+    with _contained_timers():
+        result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", "-s", where)
+    result.assert_outcomes(**outcomes)
+    if message:
+        result.stdout.fnmatch_lines([f"*{where}: test_x runs with {message}, above the 120 s*"])
