@@ -35,8 +35,11 @@ build's counts: look at the Jenkins build itself.
 
 ### Concurrent builds
 
-Two builds of one branch on one agent get two workspaces (`<job>` and `<job>@2`), and nothing a
-build creates is shared with a neighbour except where it is safe to share:
+One branch runs one build at a time: `options { disableConcurrentBuilds() }` queues a new push or
+parameterised build behind the running one (it does not abort it; `abortPrevious: true` would). Builds of
+different branches, and of other jobs, still run side by side, and two builds on one agent get two
+workspaces (`<job>` and `<job>@2`). Nothing a build creates is shared with a neighbour except where it is
+safe to share:
 
 - `ci/jenkins-reap.sh` removes only the containers labelled with this build's own `BUILD_TAG` or
   `RALPHD_RUN_ID` (both carry the build number and the shard), never by name, never node-wide and
@@ -119,10 +122,28 @@ the pipeline itself holds. Each stage that needs a node asks for one.
 
 | stage | what it does |
 |---|---|
-| Prepare | Decides whether this is a nightly build, reaps leftovers, builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, builds and stashes one for each other architecture the stage labels run on, then builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. Then it reads the shard plan: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section). |
-| Gate | One `parallel` map of self-contained stages, below. A failed shard or lane marks the build red; the others still finish. |
-| Arm64 image | Nightly only, and only when `ARM64_AGENT_LABEL` is set: the arm64 image build and an arm64 worker, below. |
-| Risky paths | The last stage: reports whether the full matrix is required for this branch's diff against main, [below](#the-risky-path-rule). |
+| Prepare | Decides whether this is a nightly build, reaps leftovers and reads both plans: `ci/jenkins-plan.sh` prints one line per shard from [`ci/shard-plan.json`](../ci/shard-plan.json), cut again when a parameter asks for another target or count (next section), and one per extended shard from `ci/extended-plan.json`, on every build. Then it builds the wheelhouse (`ci/jenkins-wheelhouse.sh build`) and stashes it, builds and stashes one for each other architecture the stage labels run on, and builds every image once through `ImageSet` (`ci/jenkins-images.sh`, next section but one) on one node of the image label. A failure is caught (`catchError`): the stage and the build are marked FAILURE, and the stages below still declare themselves, skipped. |
+| Gate | One `parallel` map of self-contained stages, below: every stage any scope can run, in one fixed order. A failed shard or lane marks the build red; the others still finish. |
+| Arm64 image | Nightly only, only when `ARM64_AGENT_LABEL` is set and only after a Prepare that passed: the arm64 image build and an arm64 worker, below. |
+| Risky paths | The last stage: reports whether the full matrix is required for this branch's diff against main, [below](#the-risky-path-rule). Skipped after a failed Prepare. |
+
+**One stage set, one order.** Jenkins' stage view keeps its columns only while every build shows the same
+stages in the same order; a build with another set starts its history again. So Gate declares, on every
+build, every stage any scope can run, in a fixed order: every extended shard of `ci/extended-plan.json`
+first, then Lint, the gate plan's shards, then the other lanes (Browser gate). A stage outside this build's
+scope is still declared and only echoes `skipped: not in this build's scope (<reason>)`, taking no node:
+the reason is `the full matrix is off` (an extended shard on a gate build), `ONLY_STAGES does not select
+it`, or `Prepare failed`. `stage()` is the first step of every branch closure, run or skipped (before `catchError`, before
+`twoTries` asks for a node): parallel branches advance one CPS step at a time, so a branch with one step
+more before its `stage()` creates its stage later and the order moves between a full and a scoped build.
+The stages are therefore created in the map's order, never in the order agents come free, and a retry on
+another agent runs inside the same stage (the unit guard checks every branch maker's first step). Jenkins' own "skipped" marking
+(`Utils.markStageSkippedForConditional`) needs a script approval the controller does not carry, so a
+skipped stage shows green with that one line. Arm64 image and Risky paths are declarative `when` stages
+and show skipped the usual way. A Prepare that fails before it reads the plans (no checkout, no agent)
+leaves Gate only the lanes to declare. The `extendedShards` list (and `CI_NIGHTLY`) still mean the
+extended shards this build runs: the stage labels, the wheelhouse visits and the controller's `N/M` read
+that, never the declared set.
 
 The controller is `post { always }`: a node of its own that checks out, unstashes every
 shard's and lane's results, prints `N/M shards passed`, combines coverage, builds the
@@ -135,10 +156,9 @@ same node or workspace.
 
 **Shard stages** are generated from the plan, one per shard, never written by hand: the
 Jenkinsfile's `shardBranch` makes a closure for each line `ci/jenkins-plan.sh` printed.
-The three selections are `unit`, `component` and `e2e and gate`. The closure takes its
-own `node(<label>)` and, inside it, a stage named by the shard id (`unit-01`,
-`component-07`, `e2e-gate-01`), so a stage's duration is its run, not its wait for a
-node. In that node it checks out the build's commit, hands the workspace back to the
+The three selections are `unit`, `component` and `e2e and gate`. The closure's first step opens a stage named by the shard id (`unit-01`,
+`component-07`, `e2e-gate-01`) and, inside it and its `catchError`, takes its own `node(<label>)` (through `twoTries`), so
+the stage order is the map's and a stage's duration includes its wait for a node. In that node it checks out the build's commit, hands the workspace back to the
 agent (`ci/jenkins-reap.sh`), cleans it (`git clean -ffdx`), and runs
 `ci/jenkins-lane.sh <id> 30 <image> <limits> -- ci/jenkins-tier.sh shard <id>`: a fresh clone
 under `.lanes/<id>/src`, a container as uid 1000, a venv of its own, and that one shard's
@@ -261,7 +281,8 @@ block once: a failed script or test, the block's own bound running out, or the a
 does (`retry` lets a user's abort through). The node blocks are:
 
 - each shard and each fixed lane (lint, the browser lanes);
-- Prepare's own node, which starts again from empty shard plans;
+- Prepare's own node, which reads the plans into lists of its own and sets them whole, so a retry never
+  doubles a shard;
 - each image step's node (`onImageAgent`);
 - each other label's wheelhouse visit, inside that visit's bound.
 
@@ -488,7 +509,8 @@ containers; L2 stacks take fixed names and ports, so they hold the per-node lock
 outside the lane container's `--memory`, so the plan's `l2` shards are the memory bound.
 
 `ONLY_STAGES` runs chosen stages alone after Prepare (a shard, a selection, a group); it is how the one
-slow shard is re-run without the matrix. Their bounds are the ones the old Docker and Browser lanes had.
+slow shard is re-run without the matrix. The other stages are still declared, each skipped, so the stage
+view keeps its columns. Their bounds are the ones the old Docker and Browser lanes had.
 
 **Lane safeguards.** Every pytest lane passes `--max-worker-restart=2` (a
 crashing xdist worker is restarted at most twice, then the controller stops

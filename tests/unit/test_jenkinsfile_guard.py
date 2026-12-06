@@ -202,8 +202,30 @@ def check_stages(jenkinsfile: Path) -> list[str]:
         problems.append("the Gate stage does not run its shards and lanes in parallel")
     if "GATE_LANES.size()" not in gate:
         problems.append("the Gate stage does not add the GATE_LANES")
-    if "for (int i = 0; i < extendedShards.size(); i++)" not in gate:
+    if "for (int i = 0; i < allExtendedShards.size(); i++)" not in gate:
         problems.append("the Gate stage does not add the extended shards")
+    # A stage view keys on the stage names and their order: Gate declares every stage any scope runs, one
+    # stage per branch whatever this build runs (skippedBranch for the rest), the extended ones included.
+    if "skippedBranch(" not in gate or "if (stageSelected" in gate or "if (!why)" in gate:
+        problems.append("the Gate stage leaves out a stage this build does not run instead of declaring it skipped")
+    if "allExtendedShards[i]" not in gate or "extendedShards[i]" in gate.replace("allExtendedShards[i]", ""):
+        problems.append("the Gate stage does not declare every extended shard of the plan")
+    if "disableConcurrentBuilds()" not in _code(jf).split("parameters {")[0]:
+        problems.append("two builds of a branch may run at once (no disableConcurrentBuilds())")
+    skipped = _method(jf, "skippedBranch")
+    if "stage(name)" not in skipped or re.search(r"\b(?:node|authNode|twoTries)\(", skipped):
+        problems.append("skippedBranch does not declare its stage without asking for a node")
+    # Parallel branches advance one CPS step at a time: a branch that takes any step before stage()
+    # (catchError, withEnv, lock) creates its stage a step later than one that does not, and the
+    # stage view's order moves between a full and a scoped build.
+    for maker in ("shardBranch", "laneBranch", "skippedBranch"):
+        body = _method(jf, maker)
+        first = re.search(r"\breturn \{\s*(\S+)", body)
+        if not first or not first.group(1).startswith("stage("):
+            problems.append(f"{maker}: the branch closure's first step is not stage()")
+    arm64_when = _stage(jf, "Arm64 image")
+    if "expression { env.PREPARE_FAILED != 'true' }" not in arm64_when:
+        problems.append("the Arm64 image stage still runs after a failed Prepare")
     if "Checks" not in _stages(jf) or "parallel {" not in jf.split("stage('Checks')")[1].split("stage('Gate')")[0]:
         problems.append("the Gate and the Arm64 image stages do not run side by side under Checks")
     prepare = _stage(jf, "Prepare")
@@ -216,6 +238,15 @@ def check_stages(jenkinsfile: Path) -> list[str]:
         problems.append("the Prepare stage does not build its images once")
     if not re.search(r"\bagent none\b", prepare) or "prepareImages()" not in outside_nodes(prepare):
         problems.append("the Prepare stage holds a node while its image step may wait on the images job")
+    # A failed Prepare is caught, so Gate still declares (skipped) every stage the plans name; the plans are
+    # read before the wheelhouse and the images, the steps most likely to fail.
+    if ("catchError(buildResult: 'FAILURE', stageResult: 'FAILURE')" not in prepare
+            or "env.PREPARE_FAILED = 'true'" not in prepare or "env.PREPARE_FAILED = 'false'" not in prepare
+            or not 0 <= prepare.find("catchError(") < prepare.find("twoTries(")
+            or not prepare.find("prepareImages()") < prepare.find("env.PREPARE_FAILED = 'false'")):
+        problems.append("a failed Prepare is not caught and flagged (PREPARE_FAILED) for Gate to declare its stages skipped")
+    if not 0 <= prepare.find("ci/jenkins-plan.sh") < prepare.find("ci/jenkins-wheelhouse.sh build"):
+        problems.append("the Prepare stage reads the plans after the wheelhouse, so a wheelhouse failure leaves Gate no stage names")
     if prepare.find("ci/jenkins-reap.sh") > prepare.find("git clean"):
         problems.append("the workspace is cleaned before it is handed back to the agent")
     for bad in FORBIDDEN_IN_PIPELINE:
@@ -240,10 +271,11 @@ def check_lanes(jenkinsfile: Path) -> list[str]:
                  "stage(lane.name)", "sh laneCommand(lane)"):
         if want not in lane:
             problems.append(f"laneBranch lacks {want!r}")
-    if not 0 <= lane.find("catchError(") < lane.find("twoTries(") < lane.find("stage(") < lane.find("timeout("):
-        problems.append("laneBranch must nest catchError, twoTries, stage and timeout in that order: "
-                        "a failed lane fails the build, any failure runs it once more on another agent, "
-                        "the bound starts when the node does")
+    if not 0 <= lane.find("stage(") < lane.find("catchError(") < lane.find("twoTries(") < lane.find("timeout("):
+        problems.append("laneBranch must nest stage, catchError, twoTries and timeout in that order: "
+                        "the stage is the branch's first step (a stage view's order), a failed lane fails "
+                        "the build, any failure runs it once more on another agent inside that stage, the "
+                        "bound starts when the node does")
     command = _method(jf, "laneCommand")
     want = ("'ci/jenkins-lane.sh ' + lane.id + ' ' + lane.minutes + ' ' + imageExpr(lane.image) "
             "+ ' ' + lane.opts +\n         ' -- ci/jenkins-tier.sh ' + lane.id")
@@ -338,6 +370,8 @@ def check_arm64_image(jenkinsfile: Path, arm64_script: Path) -> list[str]:
 
 ARM64_WHEN_CONDITIONS = {
     "environment name: 'CI_NIGHTLY', value: 'true'": "nightly",
+    # A failed Prepare leaves the build red; the stage then never asks for its agent.
+    "expression { env.PREPARE_FAILED != 'true' }": "prepared",
     "expression { params.ARM64_AGENT_LABEL?.trim() }": "label",
     # ONLY_STAGES empty (the build's default) selects every stage, so this one is then always met.
     "expression { stageSelected(['arm64-image', 'arm64-worker', 'arm64']) }": "select",
@@ -362,7 +396,8 @@ def _arm64_selected(names: list[str], only: tuple[str, ...]) -> bool:
     return not only or any(n in only for n in names)
 
 
-def _arm64_when_runs(when: str, *, nightly: bool, label: str, only: tuple[str, ...] = ()) -> bool:
+def _arm64_when_runs(when: str, *, nightly: bool, label: str, only: tuple[str, ...] = (),
+                     prepare_failed: bool = False) -> bool:
     """Whether the Arm64 stage's `when` block lets the stage run. The block is read exactly: an
     optional `beforeAgent true`, then one `allOf { ... }` holding the two modelled conditions once
     each and nothing else. Any other line (another condition, `anyOf`, `not`, `expression { false }`)
@@ -375,7 +410,7 @@ def _arm64_when_runs(when: str, *, nightly: bool, label: str, only: tuple[str, .
     conditions = lines[1:-1]
     if sorted(conditions) != sorted(ARM64_WHEN_CONDITIONS):
         return False
-    value = {"nightly": nightly, "label": bool(label.strip()),
+    value = {"nightly": nightly, "label": bool(label.strip()), "prepared": not prepare_failed,
              "select": _arm64_selected(list(ARM64_SELECTORS), only)}
     return all(value[ARM64_WHEN_CONDITIONS[c]] for c in conditions)
 
@@ -437,7 +472,7 @@ def _steps_run(lines: list[str], only: tuple[str, ...] = ()) -> list[str] | None
 
 
 def arm64_stage_scripts(jenkinsfile: Path, *, nightly: bool, label: str,
-                        only: tuple[str, ...] = ()) -> list[str]:
+                        only: tuple[str, ...] = (), prepare_failed: bool = False) -> list[str]:
     """What the Arm64 stage of this Jenkinsfile runs for a build that is (or is not) a full-matrix
     build, with ARM64_AGENT_LABEL set to ``label`` and ONLY_STAGES naming ``only`` (empty: the
     default): the scripts its steps call, in order, or [] when
@@ -448,7 +483,7 @@ def arm64_stage_scripts(jenkinsfile: Path, *, nightly: bool, label: str,
     if "when {" not in stage or "steps {" not in stage:
         return []
     if not _arm64_when_runs(_block(stage, stage.index("when {")), nightly=nightly, label=label,
-                            only=only):
+                            only=only, prepare_failed=prepare_failed):
         return []
     steps = [l.strip() for l in _block(stage, stage.index("steps {")).splitlines() if l.strip()]
     return _steps_run(steps, only) or []
@@ -1013,18 +1048,36 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
 @pytest.mark.parametrize("name,old,new", [
     ("lanes-in-series", "          parallel branches\n", "          echo 'no parallel'\n"),
     ("gate-renamed", "stage('Gate')", "stage('Tiers')"),
-    ("no-reap", "              sh 'ci/jenkins-reap.sh'\n              sh 'git clean -ffdxq'\n              // The wheelhouse",
-     "              sh 'git clean -ffdxq'\n              // The wheelhouse"),
+    ("no-reap", "                sh 'ci/jenkins-reap.sh'\n                sh 'git clean -ffdxq'\n                // The plans first",
+     "                sh 'git clean -ffdxq'\n                // The plans first"),
     ("no-images", "          prepareImages()\n", "          echo 'no images'\n"),
     ("images-inside-a-node", "          prepareImages()\n", "          node(agentLabel()) {\n            prepareImages()\n          }\n"),
-    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A failed step runs once more",
-     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A failed step runs once more"),
+    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A Prepare that fails",
+     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A Prepare that fails"),
     ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"'", "cat ci/shard-plan.json'"),
     ("ghcr-pull", "          prepareImages()\n", "          sh 'docker pull ghcr.io/n-orlov/x'\n"),
     ("unpinned-python", PY_IMAGE, "python:3.12"),
     ("pipeline-agent", "pipeline {\n  agent none\n", "pipeline {\n  agent { label 'x' }\n"),
-    ("extended-shards-dropped", "for (int i = 0; i < extendedShards.size(); i++) {\n                if (stageSelected",
-     "for (int i = 0; i < 0; i++) {\n                if (stageSelected"),
+    ("extended-shards-dropped", "for (int i = 0; i < allExtendedShards.size(); i++) {\n                def why",
+     "for (int i = 0; i < 0; i++) {\n                def why"),
+    # The stage set and order a stage view keys on: every stage declared, whatever this build's scope.
+    ("selection-drops-a-stage", "branches[planShards[i].id] = why ? skippedBranch(planShards[i].id, why) : shardBranch(planShards[i])",
+     "if (!why) {\n                  branches[planShards[i].id] = shardBranch(planShards[i])\n                }"),
+    ("only-running-extended-shards-declared",
+     "branches[allExtendedShards[i].id] = why ? skippedBranch(allExtendedShards[i].id, why) : shardBranch(allExtendedShards[i])",
+     "branches[extendedShards[i].id] = why ? skippedBranch(extendedShards[i].id, why) : shardBranch(extendedShards[i])"),
+    ("concurrent-builds", "    disableConcurrentBuilds()\n", ""),
+    ("catch-before-the-shard-stage",
+     "  return {\n    stage(shard.id) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n",
+     "  return {\n    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(shard.id) {\n"),
+    ("step-before-the-skipped-stage", "  return {\n    stage(name) {\n      echo 'skipped",
+     "  return {\n    echo name\n    stage(name) {\n      echo 'skipped"),
+    ("skipped-stage-takes-a-node", "      echo 'skipped: not in this build", "      node(agentLabel()) { }\n      echo 'skipped: not in this build"),
+    ("prepare-failure-not-caught", "          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n            // A failed step runs once more",
+     "          dir('.') {\n            // A failed step runs once more"),
+    ("prepare-never-passes", "            env.PREPARE_FAILED = 'false'\n", ""),
+    ("plans-after-the-wheelhouse", "                // The plans first,", "                sh 'ci/jenkins-wheelhouse.sh build'\n                // The plans first,"),
+    ("arm64-after-a-failed-prepare", "              expression { env.PREPARE_FAILED != 'true' }\n", ""),
     ("no-extended-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\" extended'", "ci/jenkins-plan.sh \"$PY_IMAGE\"'"),
 ])
 def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
@@ -1038,8 +1091,17 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
      "--pids-limit=4096', first: false, l2: false, io: 'latency-sensitive'],"),
     ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
     ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
-    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      twoTries(name: lane.name",
-     "{\n      twoTries(name: lane.name"),
+    ("no-catch", "    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {",
+     "    stage(lane.name) {\n      {"),
+    ("stage-after-the-node",
+     "    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
+     "        twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n",
+     "    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
+     "      twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n"
+     "        stage(lane.name) {\n"),
+    ("catch-before-the-lane-stage",
+     "  return {\n    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n        twoTries(name: lane.name",
+     "  return {\n    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(lane.name) {\n        twoTries(name: lane.name"),
     ("timeout-around-the-queue", "      twoTries(name: lane.name",
      "      timeout(time: lane.minutes, unit: 'MINUTES') {\n      twoTries(name: lane.name"),
     ("lane-cmd-without-id", "' -- ci/jenkins-tier.sh ' + lane.id", "' -- ci/jenkins-tier.sh lint'"),
@@ -1153,6 +1215,8 @@ def test_the_arm64_stage_runs_the_image_and_the_worker_with_a_label_and_nothing_
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label="") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=True, label=" \t") == []
     assert arm64_stage_scripts(JENKINSFILE, nightly=False, label="arm64") == []
+    # A failed Prepare (the build is already red) never asks for the arm64 agent.
+    assert arm64_stage_scripts(JENKINSFILE, nightly=True, label="arm64", prepare_failed=True) == []
     # The individual selectors run exactly their own check (the group and the default run both).
     pick = lambda *only: arm64_stage_scripts(JENKINSFILE, nightly=True, label="arm64", only=only)
     assert pick("arm64-image") == ["ci/jenkins-reap.sh", "git clean -ffdxq", "ci/jenkins-arm64-image.sh"]
