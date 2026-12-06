@@ -10,6 +10,7 @@ import json
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -577,3 +578,67 @@ def test_the_gate_selects_a_node_that_overlaps_scenarios_on_the_session_stack():
     marks = [ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)
              and any(getattr(t, "id", "") == "pytestmark" for t in n.targets)]
     assert "pytest.mark.gate" in marks[0] and "pytest.mark.docker" in marks[0]
+
+
+def _l2client_module():
+    import importlib.util
+    path = Path(l2.__file__).parent / "images" / "l2client.py"
+    spec = importlib.util.spec_from_file_location("l2client_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("first_bodies", [
+    [b""], [b"", b"<html>starting</html>"], [b"Service Unavailable"]])
+def test_wait_workers_treats_a_body_that_is_not_json_as_a_controller_not_up_yet(
+        monkeypatch, capsys, first_bodies):
+    """The controller container is started and probed at once: until it serves, a reply can be an
+    empty or non-JSON body. wait-workers keeps waiting through those and prints the online list."""
+    import types
+
+    import httpx
+    mod = _l2client_module()
+    bodies = list(first_bodies)
+
+    def handler(request):
+        if bodies:
+            return httpx.Response(200, content=bodies.pop(0))
+        return httpx.Response(200, json={"online": ["worker-a", "worker-b"]})
+
+    monkeypatch.setattr(mod, "client", lambda: httpx.Client(
+        base_url="http://controller:8000", transport=httpx.MockTransport(handler)))
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(
+        monotonic=lambda: now[0], sleep=sleep))
+    assert mod.wait_workers(2, timeout=5.0) == 0
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["online"] == ["worker-a", "worker-b"]
+    assert not bodies
+
+
+def test_wait_workers_reports_a_timeout_when_the_body_never_becomes_json(monkeypatch, capsys):
+    import types
+
+    import httpx
+    mod = _l2client_module()
+    monkeypatch.setattr(mod, "client", lambda: httpx.Client(
+        base_url="http://controller:8000",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b""))))
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(
+        monotonic=lambda: now[0], sleep=sleep))
+    assert mod.wait_workers(2, timeout=1.0) == 1
+    captured = capsys.readouterr()
+    for stream in (captured.out, captured.err):   # the exec failure shows stderr, a log shows stdout
+        line = json.loads(stream.strip().splitlines()[-1])
+        assert "fewer than 2 workers online" in line["error"]
+        assert "HTTP 200, 0 bytes" in line["last_seen"], "what the controller last answered"

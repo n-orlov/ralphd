@@ -208,7 +208,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 |---|---|---|
 | `AGENT_LABEL` | empty (`RALPHD_CI_AGENT_LABEL`) | the unit and component shards, lint, Prepare and the controller, and Browser gate when `IMAGE_REGISTRY` is set; empty means the site's `RALPHD_CI_AGENT_LABEL`, else `ralphd-dedicated` |
 | `DOCKER_AGENT_LABEL` | empty | the e2e-gate shards (they drive a docker host), the one node Prepare builds the images on, and Browser gate while `IMAGE_REGISTRY` is empty; empty means `AGENT_LABEL` |
-| `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its agent was lost (below); empty means the retry asks for the shard's own label again |
+| `FALLBACK_AGENT_LABEL` | empty | the label a shard asks for on its one more try after its first try failed (below), without the node that try failed on; empty means the retry asks for the shard's own label again, without that node |
 | `EXTENDED_AGENT_LABEL` | empty | the extended shards (below); empty means `DOCKER_AGENT_LABEL`, so a site that sets nothing keeps the old placement |
 | `GATE_WORKER_LABEL` | empty (`RALPHD_CI_GATE_WORKER_LABEL`) | extra workers, of any architecture, the gate's unit and component shards and Lint may also run on: each asks for `(<its own label>) \|\| (<workers>)`, so it takes whichever is free first. The e2e-gate shards keep `DOCKER_AGENT_LABEL` (their L2 scenarios ran six times slower on an arm64 worker and timed out) and Browser gate its own label (seven times slower), and Prepare, the controller, the image node and the extended shards placed on `gate` keep theirs. Prepare prepares a wheelhouse on the workers (and on `(<workers>) && <arch>` for each of `GATE_WORKER_ARCHES`), and with a registry the images are published for every architecture that wheelhouse names, so every architecture a gate label spans has both; empty means none |
 | `GATE_WORKER_ARCHES` | empty (`RALPHD_CI_GATE_WORKER_ARCHES`) | the architecture agent labels `GATE_WORKER_LABEL` spans when it names agents of several, as `EXTENDED_ARCHES` is for the extended label; empty means the workers are one architecture |
@@ -223,7 +223,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `SHARD_TARGET_SECONDS` | empty | recorded test seconds per shard: the plan is cut again at this target; empty keeps the plan's own cut (about four minutes) |
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
 | `IMAGE_REGISTRY` | empty | the registry the images job publishes the heavy images to and every agent pulls them from (anonymously: this pipeline never pushes); empty means Prepare builds everything on one node, nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
-| `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent; empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
+| `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent, outside the job workspace (every node block removes its workspace when it ends); empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
 selection: `AGENT_LABEL`, `DOCKER_AGENT_LABEL` for `e2e-gate`, and `EXTENDED_AGENT_LABEL` for the extended plan); nothing about a site is in the
@@ -253,19 +253,81 @@ from its labels; an expression with other than names, `!`, `&&`, `||` and parent
 busy stage holds one slot like a heavy-io one, so an extended browser shard never shares a worker with
 gate work; on the gate's own nodes it takes none, so Browser gate still runs beside it there.
 
-**Retry.** Each shard and lane wraps its node block, and nothing else, in `retry(count: 2, conditions:
-[agent(), nonresumable()])`: an agent lost mid-stage runs that one stage once more on a node the label
-still matches, and a test failure (a non-zero exit) is not an agent loss, so it is never retried.
-A shard's first try always asks for its own label. Its second try asks for `FALLBACK_AGENT_LABEL`
-when that parameter is set, so a shard whose agent was lost is not queued behind the same agents
-again, and for its own label once more when it is empty (the retry count stays at one more try
-either way). A fallback label has to name agents that carry what the shard needs, a docker host for
-the e2e-gate shards, and agents of an architecture Prepare builds a wheelhouse for: the fallback
-label is one of the stage labels Prepare visits. Fixed lanes (lint, the browser lanes)
-keep their own label on the retry. Prepare's node blocks retry the same way, each on its own label: its first
-node (which starts again from empty shard plans), each image step's node (`onImageAgent`) and each other label's
-wheelhouse visit (inside that visit's bound), so one agent that drops off mid-Prepare does not fail the build.
-There is no retry around the Gate stage or a whole lane group.
+**Retry: once more, on another agent, after any failure.** One bad agent (a full disk, a broken docker
+daemon, a dropped connection, a host too loaded for a test's bound) must not fail the build. Every node
+block of the build runs through `twoTries` in the `Jenkinsfile`, which wraps that block, and nothing else,
+in the build's one `retry(count: 2)`. It has no conditions, so any failure of the first try reruns the
+block once: a failed script or test, the block's own bound running out, or the agent lost. An abort never
+does (`retry` lets a user's abort through). The node blocks are:
+
+- each shard and each fixed lane (lint, the browser lanes);
+- Prepare's own node, which starts again from empty shard plans;
+- each image step's node (`onImageAgent`);
+- each other label's wheelhouse visit, inside that visit's bound.
+
+How the second try picks another agent and never waits forever:
+
+1. **The first try** asks for the block's own label. `twoTries` notes the node it ran on (`NODE_NAME`) and
+   the first line of its error.
+2. **The second try** asks for `(<label>) && !"<that node>"`. The node name is quoted as a label expression
+   atom, with `\` and `"` escaped. `<label>` is the block's own label, or `FALLBACK_AGENT_LABEL` for a
+   shard when that parameter is set, so the exclusion is combined with the fallback label. A fallback
+   label has to name agents that carry what the shard needs (a docker host for the e2e-gate shards) and
+   agents of an architecture Prepare builds a wheelhouse for: it is one of the stage labels Prepare visits.
+3. **The wait is bounded.** Jenkins queues a node request with no matching agent forever, so the second
+   try's request sits inside `timeout(RETRY_AGENT_MINUTES + <the block's own bound>)` (20 minutes on top of
+   the shard's, the lane's, `PREPARE_MINUTES`' 60, `IMAGE_MINUTES`' 120 or `OTHER_WHEELHOUSE_MINUTES`' 30).
+   The bound also covers the locks the block takes on that node.
+4. **The fallback.** When that bound runs out with no node placed (the failed agent was the only one of its
+   label), the second try asks for the plain label once more, under the same bound. That may land on the
+   agent that failed, which is better than failing a build an agent that has since recovered could pass.
+   When that is not placed either, the build fails with an error naming the stage and both labels.
+   A failure on a node the retry did get is that failure: there is no third try.
+5. **No retry without a node.** A first try that never got a node (Prepare's wheelhouse visit to a label
+   nothing schedules, whose first wait is bounded too) is not retried. A label nothing can place does
+   not change by waiting again.
+
+The whole stays bounded. Each try carries its own bound. The second try takes at most two bounds of
+`RETRY_AGENT_MINUTES` plus the block's own (one per ask), and the build's 420-minute ceiling still
+applies above all of them.
+
+Each try is a fresh node block. The locks (`ralphd-l2-<node>`, the IO slots) are named per node and taken
+inside the block, so the second try takes those of its own node. The event-wait scale follows the label
+class the try asked for, never the exclusion: `twoTries` hands the body that class (`nodeLabel`), so a
+shard retried on `FALLBACK_AGENT_LABEL` takes the fallback class's scale. A stash is made under the same
+name on both tries, so the second try's replaces the first's and the stage is listed once
+(`stashLane`): the controller reads the second try's results, and a shard records `passed` only from the
+try that passed.
+
+**A flake stays visible.** A stage that passes only on its second try does not fail the build, but it is
+not hidden either. `twoTries` records the stage, the node that failed, the node that passed and the first
+try's error in `retriedStages`. The controller then:
+
+- writes `retried.tsv`, one tab-separated line per retried stage;
+- adds a warning line to the build page listing them, and `retried: <stages>` to the build description;
+- passes the file to `ci/jenkins-report.sh`, which puts a `retried` count and a **Retried stages** table
+  in the CI summary (`ci-summary/retried.tsv`).
+
+A stage that fails on both tries fails the build as before.
+
+There is no retry around the Gate stage or a whole lane group. Two node blocks are not retried: the
+Arm64 image and Risky paths stages, which keep their declarative `agent { label }`, and the
+controller's two post blocks.
+
+**Workspace cleanup.** No agent keeps a build's checkout, venvs, lane directories or reports. Every node
+block ends, pass or fail, by removing its job workspace and its `@tmp` sibling (`cleanJobWorkspace`, in
+`authNode`'s `finally`): it runs after the block's stash or archive, so nothing it removes is still
+needed. Containers write into the workspace as root or the lane's uid, so `ci/jenkins-reap.sh` first
+hands the workspace back. It runs with the container labels cleared, so it removes no container that a
+parallel stage on the same host still runs. The Arm64 image and Risky paths stage agents clean in their
+own `post { cleanup }`. The build's `post { cleanup }` sends the Telegram message first, on a node that
+checks out for the commit subject, and that node's workspace is the last one removed.
+
+The cleanup keeps the per-agent caches beside the workspaces: `WHEELHOUSE_DIR`'s default
+`.ralphd-wheelhouse`, the Allure CLI cache `.ralphd-allure-tool-cache` (the controller sets
+`ALLURE_TOOL_CACHE` there), docker's images and volumes, and every other job's workspace. A cleanup
+that cannot finish says so in the log and never fails the build; the next build's reap and `git clean`
+still start from a clean checkout.
 
 The gate widens with the agents that carry its labels. `AGENT_LABEL` is the label expression the
 unit and component shards ask for, and lint, the controller and Prepare's first node run on it too:
@@ -278,7 +340,7 @@ when set, the lanes' labels, and `ARM64_AGENT_LABEL` on a nightly build) and bui
 there when that node's architecture has none yet. The image step takes nodes of the image label (`onImageAgent`:
 the site's `RALPHD_CI_IMAGE_AGENT_LABEL`, else `DOCKER_AGENT_LABEL`). `DOCKER_AGENT_LABEL` is the label of a docker-capable agent: the image step and the
 e2e-gate shards ask for it (empty means `AGENT_LABEL`). `FALLBACK_AGENT_LABEL` is where a shard
-whose agent was lost asks on its one more try, so Prepare's wheelhouse visit reaches it too. Each
+whose first try failed asks on its one more try, so Prepare's wheelhouse visit reaches it too. Each
 is a job parameter, so widening is a change of those values on the job, never of a file in the
 repository: give `AGENT_LABEL` an expression that matches more
 agents or executors, and every shard stage takes a free slot of it at once. No shard takes a
@@ -438,9 +500,10 @@ sets `RALPHD_TEST_WAIT_SCALE` (the scale of the tests' event-wait bound,
 `docs/testing.md`) on each try of each shard and lane stage from the agent class
 that try's `node()` takes (`AGENT_WAIT_SCALE`, `DOCKER_AGENT_WAIT_SCALE`,
 `FALLBACK_AGENT_WAIT_SCALE`, above), never as one pipeline-wide value: a try
-computes its label once and passes that same label to `node()` and to the scale,
-so a shard retried on `FALLBACK_AGENT_LABEL` takes the fallback class's scale,
-not its first try's. The scale is a function of the label alone (parameters that
+asks for its label once, and `twoTries` asks `node()` for that label (without the
+first try's node on the retry) and hands the same label to the scale, so a shard
+retried on `FALLBACK_AGENT_LABEL` takes the fallback class's scale, not its first
+try's. The scale is a function of the label alone (parameters that
 name the same label are one class, read docker, then fallback, then agent), and
 the lane script passes it into the container.
 
@@ -776,12 +839,15 @@ wheelhouse mounted read-only.
   trends carry over per branch. `scripts/allure_env.sh` writes the commit,
   branch, build and image into each tier's results.
 - **CI summary**: the lint verdict and ruff output, the per-tier counts from
-  `scripts/allure_summary.py`, and every inner bound that ran out (below),
-  rendered as HTML by `ci/jenkins-report.sh`: headline tiles, a tier table,
-  and a collapsible ruff section (open when lint failed). Light/dark, no
-  JavaScript.
+  `scripts/allure_summary.py`, every stage that passed only on its retry on
+  another agent ([Retry](#placement-labels-lock-and-retry)), and every inner
+  bound that ran out (below), rendered as HTML by `ci/jenkins-report.sh`:
+  headline tiles (a `retried` tile among them), a tier table, a **Retried
+  stages** table, and a collapsible ruff section (open when lint failed).
+  Light/dark, no JavaScript.
 - **Build page summary line**: pass/fail/skip/flaky counts, linking to both
-  reports.
+  reports, and a warning line naming each retried stage, its failed node,
+  the node it passed on and the first try's error.
 - **README badges**: `build` (the plugin's own), and `tests` and `lint`, which
   `post { always }` declares on every build ("not run" until the build fills
   them in). Jenkins stays on the tailnet; the homelab's public nginx proxies
@@ -864,8 +930,12 @@ cleanup, the README badge block, and that the images are built in Prepare throug
 by content hash. `tests/component/docs/test_jenkinsfile_gate_guard.py` holds the gate's shape, each
 check against a planted bad file: a shard stage written by hand and not generated from the plan, a
 shard stage without its bound or over 30 minutes, a literal agent label in a `node()`, the global
-lock (and a lock outside the L2 stages), a retry without the agent condition (or around the whole
-gate), a fallback label that is ignored or asked for on the first try or when empty, a shard pytest without `--max-worker-restart` or `--timeout`, a shard closure without checkout
+lock (and a lock outside the L2 stages), a node block not run through `twoTries` or a retry other
+than its one `retry(count: 2)` (one only on a lost agent, a third try, one around the whole gate), a
+second try that may land on the failed node, leaves the node name unquoted, waits unbounded, never falls
+back to the plain label or passes without failing, a pass on the retry not recorded or reported (or one
+that changes the build result), a node block that keeps its workspace or whose cleanup reaches a
+per-agent cache, a fallback label that is ignored or asked for on the first try or when empty, a shard pytest without `--max-worker-restart` or `--timeout`, a shard closure without checkout
 and clean (or one that does not stash in `finally`), a coverage file name shared between shards, and
 nine planted collected nodes that no gate or full-matrix selection picks (the union of the plan's
 markers and the lanes' `-m` expressions must equal the node set of `pytest --collect-only`).

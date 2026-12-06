@@ -17,6 +17,11 @@
 #                          evidence), published as the build's "CI summary"
 #   ci-summary/counts.txt  pass=, fail=, skip=, flaky= lines the Jenkinsfile
 #                          reads for the build page and the README badges
+#   ci-summary/retried.tsv the stages that passed only on their second try, on
+#                          another agent (the Jenkinsfile's twoTries), copied from
+#                          $RETRIED_FILE (default retried.tsv: stage, failed node,
+#                          node it passed on, first error, tab-separated) and
+#                          listed on the summary page as flakes
 #
 # Needs nothing of the agent but docker and a POSIX sh with the few file tools it uses (cp, mv,
 # mkdir, rm, chmod, ls, sed, awk, grep, cat, dirname): no bash, no python3, no java. Every tool
@@ -36,6 +41,7 @@
 set -eu
 
 history_dir=${1:-}
+retried_file=${RETRIED_FILE:-retried.tsv}
 here=$(cd "$(dirname "$0")/.." && pwd)
 : "${PY_IMAGE:?ci/jenkins-report.sh: PY_IMAGE (the pinned python image the merge, summary and counts run in) is not set}"
 ALLURE_IMAGE=${ALLURE_IMAGE:-eclipse-temurin:21.0.8_9-jre-jammy@sha256:db1689535962d757a5adabf57387584ed543d38c0b9d1fe870123ea362ad73b0}
@@ -164,6 +170,11 @@ case "$lint" in
 esac
 fail=$(count fail)
 flaky=$(count flaky)
+retried=0
+if [ -s "$retried_file" ]; then
+  cp "$retried_file" ci-summary/retried.tsv
+  retried=$(grep -c . ci-summary/retried.tsv || true)
+fi
 {
   cat <<'EOF'
 <!doctype html><html><head><meta charset="utf-8"><title>ralphd CI summary</title>
@@ -193,6 +204,7 @@ EOF
   tile skip "$(count skip)" ""
   tile flaky "$flaky" "$([ "${flaky:-0}" -gt 0 ] && echo warn)"
   tile lint "$lint" "$lint_cls"
+  tile retried "$retried" "$([ "$retried" -gt 0 ] && echo warn)"
   echo '</div>'
   echo '<h2>Tests by tier</h2>'
   # The summary's own title is replaced by the page's.
@@ -206,6 +218,15 @@ EOF
     echo '(no ruff output: the lint lane did not reach ruff)'
   fi
   echo '</pre></details>'
+  echo '<h2>Retried stages</h2>'
+  if [ "$retried" -gt 0 ]; then
+    echo '<p>Passed only on a second try, on another agent: flakes the build did not fail for.</p>'
+    echo '<table><thead><tr><th>Stage</th><th>Failed on</th><th>Passed on</th><th>First error</th></tr></thead><tbody>'
+    html_escape < ci-summary/retried.tsv | awk -F '\t' '{ printf "<tr><td>%s</td><td>%s</td><td>%s</td><td><code>%s</code></td></tr>\n", $1, $2, $3, $4 }'
+    echo '</tbody></table>'
+  else
+    echo '<p class="muted">None: no stage passed only on its second try.</p>'
+  fi
   echo '<h2>Inner bounds that ran out</h2>'
   any_expired=0
   for e in .lanes/*/evidence/*.expired; do

@@ -5,3 +5,6 @@ websockets==17.4
 httpx==0.29.0
 PyNaCl==1.6.2
 PyYAML==6.0.4
+# fastapi 0.165 asks for opentelemetry-api>=1.44 but calls _logs.get_logger() positionally, which 1.46.0
+# made keyword-only: under it every request answers 500. Pinned so a base built on any day resolves the same.
+opentelemetry-api==1.46.1

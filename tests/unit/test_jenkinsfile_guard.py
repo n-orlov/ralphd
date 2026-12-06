@@ -240,10 +240,10 @@ def check_lanes(jenkinsfile: Path) -> list[str]:
                  "stage(lane.name)", "sh laneCommand(lane)"):
         if want not in lane:
             problems.append(f"laneBranch lacks {want!r}")
-    if not 0 <= lane.find("catchError(") < lane.find("retry(") < lane.find("node(") < lane.find("timeout("):
-        problems.append("laneBranch must nest catchError, retry, node and timeout in that order: "
-                        "a failed lane fails the build, a lost agent runs it again, the bound "
-                        "starts when the node does")
+    if not 0 <= lane.find("catchError(") < lane.find("twoTries(") < lane.find("stage(") < lane.find("timeout("):
+        problems.append("laneBranch must nest catchError, twoTries, stage and timeout in that order: "
+                        "a failed lane fails the build, any failure runs it once more on another agent, "
+                        "the bound starts when the node does")
     command = _method(jf, "laneCommand")
     want = ("'ci/jenkins-lane.sh ' + lane.id + ' ' + lane.minutes + ' ' + imageExpr(lane.image) "
             "+ ' ' + lane.opts +\n         ' -- ci/jenkins-tier.sh ' + lane.id")
@@ -840,7 +840,11 @@ def check_notify_last(jenkinsfile: Path) -> list[str]:
     first = next((i for i, c in enumerate(calls) if c.startswith("notifyTelegram(")), -1)
     if first < 0:
         problems.append("post { cleanup } does not notify Telegram")
-    elif any(not (c.startswith("def ") or c.startswith("extra:") or c.startswith("node(agentLabel())"))
+    # Besides the message: its node (whose workspace authNode removes after it, last of all) and the checkout
+    # its commit subject is read from, which never stops the message.
+    elif any(not (c.startswith("def ") or c.startswith("extra:") or c.startswith("node(agentLabel())")
+                  or c.startswith("authNode(agentLabel())") or c in ("try {", "checkout scm", "} catch (err) {")
+                  or c.startswith("echo 'no checkout for the Telegram message"))
              for c in calls[:first] + calls[first + 1:]):
         problems.append(f"notifyTelegram is not the last thing in post {{ cleanup }}: {calls}")
     return problems
@@ -1013,8 +1017,8 @@ def _planted_tree(tmp_path: Path, files: dict[str, str]) -> Path:
      "              sh 'git clean -ffdxq'\n              // The wheelhouse"),
     ("no-images", "          prepareImages()\n", "          echo 'no images'\n"),
     ("images-inside-a-node", "          prepareImages()\n", "          node(agentLabel()) {\n            prepareImages()\n          }\n"),
-    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A lost agent runs this step",
-     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A lost agent runs this step"),
+    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A failed step runs once more",
+     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A failed step runs once more"),
     ("no-plan", "ci/jenkins-plan.sh \"$PY_IMAGE\"'", "cat ci/shard-plan.json'"),
     ("ghcr-pull", "          prepareImages()\n", "          sh 'docker pull ghcr.io/n-orlov/x'\n"),
     ("unpinned-python", PY_IMAGE, "python:3.12"),
@@ -1034,10 +1038,10 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
      "--pids-limit=4096', first: false, l2: false, io: 'latency-sensitive'],"),
     ("browser-wrong-image", "id: 'browser-gate', minutes: 30, image: 'browser'", "id: 'browser-gate', minutes: 30, image: 'py'"),
     ("browser-gate-bound-drift", "id: 'browser-gate', minutes: 30", "id: 'browser-gate', minutes: 31"),
-    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        def nodeLabel = laneLabel",
-     "{\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        def nodeLabel = laneLabel"),
-    ("timeout-around-the-queue", "        node(nodeLabel) {\n          stage(lane.name) {",
-     "        timeout(time: lane.minutes, unit: 'MINUTES') {\n        node(nodeLabel) {\n          stage(lane.name) {"),
+    ("no-catch", "catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      twoTries(name: lane.name",
+     "{\n      twoTries(name: lane.name"),
+    ("timeout-around-the-queue", "      twoTries(name: lane.name",
+     "      timeout(time: lane.minutes, unit: 'MINUTES') {\n      twoTries(name: lane.name"),
     ("lane-cmd-without-id", "' -- ci/jenkins-tier.sh ' + lane.id", "' -- ci/jenkins-tier.sh lint'"),
 ])
 def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):
@@ -1421,6 +1425,8 @@ def test_the_badge_check_rejects_a_broken_badge(tmp_path, name, old, new):
     ("notify-in-always", "    always {\n", "    always {\n      notifyTelegram(notifyOn: 'ALL')\n"),
     ("cleanup-not-last", "    cleanup {", "    failure {\n      echo 'red'\n    }\n    cleanup {"),
     ("no-library", "@Library('homelab') _", ""),
+    ("workspace-removed-before-the-message", "          def watched = env.BRANCH_NAME == 'main'",
+     "          deleteDir()\n          def watched = env.BRANCH_NAME == 'main'"),
 ])
 def test_the_notify_check_rejects_a_misplaced_notification(tmp_path, name, old, new):
     # the nightly build's description lost its cells (the parameters keep their ids)
@@ -1528,7 +1534,7 @@ def test_docker_hub_login_is_a_pull_only_wrapper_every_node_goes_through():
     ("config-never-removed", "rm -rf \"$DOCKER_AUTH_CFG\" || true", "true"),
     ("login-script-dropped", "script: 'ci/jenkins-docker-login.sh'", "script: 'true'"),
     ("abort-swallowed", "FlowInterruptedException", "SomethingElse"),
-    ("bare-node", "  authNode(imageAgentLabel()) {", "  node(imageAgentLabel()) {"),
+    ("bare-node", "        authNode(asks[i]) {", "        node(asks[i]) {"),
     ("push-added", "def authNode(String label, Closure body) {",
      "def push() { sh 'docker push x' }\ndef authNode(String label, Closure body) {"),
 ])

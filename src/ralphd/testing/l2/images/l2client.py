@@ -33,20 +33,29 @@ def client() -> httpx.Client:
 def wait_workers(n: int, timeout: float = 60.0) -> int:
     t0 = time.monotonic()
     first_ok = None
+    last = "no reply"
     with client() as c:
         while time.monotonic() - t0 < timeout:
             try:
-                w = c.get("/workers").json()
+                r = c.get("/workers")
+                last = f"HTTP {r.status_code}, {len(r.content)} bytes: {r.text[:200]!r}"
+                w = r.json()
                 if first_ok is None:
                     first_ok = time.monotonic() - t0
                 if len(w.get("online", [])) >= n:
                     print(json.dumps({**w, "controller_ok_s": round(first_ok, 3),
                                       "waited_s": round(time.monotonic() - t0, 3)}))
                     return 0
-            except httpx.HTTPError:
-                pass
+                last = f"{len(w.get('online', []))} online: {w.get('online')}"
+            except (httpx.HTTPError, ValueError) as exc:
+                # A controller that is still starting answers with a transport error or with a
+                # body that is not JSON yet (ValueError): both mean "not up", never a failure.
+                if not isinstance(exc, ValueError):
+                    last = f"{type(exc).__name__}: {exc}"
             time.sleep(0.1)
-    print(json.dumps({"error": f"fewer than {n} workers online after {timeout}s"}))
+    msg = {"error": f"fewer than {n} workers online after {timeout}s", "last_seen": last}
+    print(json.dumps(msg))
+    print(json.dumps(msg), file=sys.stderr)   # the exec failure shows stderr only
     return 1
 
 

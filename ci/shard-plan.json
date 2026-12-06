@@ -285,6 +285,7 @@
     "tests/component/docs/test_host_like_dev_layout_supplemental_run.py": 47.71,
     "tests/component/docs/test_host_like_pytest_script.py": 13.2,
     "tests/component/docs/test_host_scripts_on_a_bare_agent.py": 2.0,
+    "tests/component/docs/test_jenkinsfile_cps_safe.py": 0.2,
     "tests/component/docs/test_jenkinsfile_gate_guard.py": 52.41,
     "tests/component/docs/test_lane_flag_guard.py": 0.03,
     "tests/component/docs/test_llm_profile_examples.py": 0.16,
@@ -823,11 +824,12 @@
     },
     {
      "id": "component-03",
-     "recorded_seconds": 231.6,
+     "recorded_seconds": 231.8,
      "modules": [
       "tests/component/cli/test_cli_auto_resume.py",
       "tests/component/cli/test_cli_model_per_tier.py",
       "tests/component/cli/test_cli_start_infra_budget.py",
+      "tests/component/docs/test_jenkinsfile_cps_safe.py",
       "tests/component/docs/test_rm_force_finishing_docs.py",
       "tests/component/engine/test_cli_version_probe_outcomes.py",
       "tests/component/engine/test_cure_freeze_ordering.py",

@@ -30,6 +30,7 @@ from .docker import (
     OWNER_LABEL,
     ROLE_LABEL,
     Docker,
+    DockerError,
     DockerFactory,
     DockerTimeout,
     label_args,
@@ -320,6 +321,17 @@ class Stack:
         except DockerTimeout as exc:
             raise StackTimeout(str(exc)) from None
 
+    def log_tail(self, role: str, n: int = 40) -> str:
+        """The last ``n`` lines of a container's own log (stdout and stderr), redacted, for an
+        error message. Never raises: a missing container or log says so instead."""
+        try:
+            r = self.dr(role).run("logs", "--tail", str(n), self.name(role), check=False,
+                                  timeout=30)
+        except DockerError as exc:
+            return f"{role} logs: unavailable ({exc})"
+        text = (r.stdout + r.stderr).rstrip() or "(empty)"
+        return self.placement.redact(f"{role} logs (last {n} lines):\n{text}")
+
     def get(self, path: str) -> dict:
         """GET ``path`` on the controller, from inside the cli container."""
         r = self.exec("cli", "python", "/app/l2client.py", "get", path)
@@ -504,8 +516,12 @@ class Stack:
                           f"pool=l2,host={self.placement.endpoint_name(w)}"])
         self._run("cli", [], env={"L2_CONTROLLER": self._url("cli", "controller", "http")})
         self.timings["containers_s"] = round(time.monotonic() - t0, 3)
-        r = self.exec("cli", "python", "/app/l2client.py", "wait-workers", str(len(WORKERS)),
-                      "--timeout", str(self.deadline), timeout=self.deadline + 30)
+        try:
+            r = self.exec("cli", "python", "/app/l2client.py", "wait-workers", str(len(WORKERS)),
+                          "--timeout", str(self.deadline), timeout=self.deadline + 30)
+        except DockerError as exc:
+            # what the controller said about it (a 500 is a traceback in its own log, not in the reply)
+            raise DockerError(f"{exc}\n{self.log_tail('controller')}") from None
         self.timings["workers_online"] = json.loads(r.stdout.strip().splitlines()[-1])
         self.timings["ready_s"] = round(time.monotonic() - t0, 3)
         self.records.emit("stack.up", attempt=self.attempt, timings=self.timings)

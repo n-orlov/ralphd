@@ -1,7 +1,8 @@
 """Guard (PRD E.3, E.4, steer 001): the Jenkinsfile's gate is a set of self-contained stages
 generated from the shard plan (ci/shard-plan.json), each on a parameter-labelled node, bounded,
-retried once on a lost agent and never on a test failure, with a per-resource lock that only the
-L2 stages take, and the union of the gate's and the full matrix's selections is every collected node.
+run once more on another agent after any failure (a pass on that retry reported as retried, never
+hidden), with its job workspace removed when its node block ends, with a per-resource lock that only
+the L2 stages take, and the union of the gate's and the full matrix's selections is every collected node.
 
 Every check returns a list of problems. Each runs against the real files (none) and against a
 planted bad Jenkinsfile (or tier script, or node set) that the same check must reject, one
@@ -26,7 +27,7 @@ from _pytest.mark.expression import Expression
 
 from tests import tier_layers
 
-from tests.jenkinsfile_text import _without_docker_auth, outside_nodes
+from tests.jenkinsfile_text import _close_of, _without_docker_auth, outside_nodes
 
 REPO = Path(__file__).resolve().parents[3]
 JENKINSFILE = REPO / "Jenkinsfile"
@@ -36,12 +37,18 @@ LANE_SCRIPT = REPO / "ci" / "jenkins-lane.sh"
 VENV_SCRIPT = REPO / "ci" / "jenkins-venv.sh"
 WHEELHOUSE_PY = REPO / "ci" / "wheelhouse.py"
 WHEELHOUSE_SH = REPO / "ci" / "jenkins-wheelhouse.sh"
+REPORT_SH = REPO / "ci" / "jenkins-report.sh"
 
 MAX_STAGE_MINUTES = 30
 # An extended shard (ci/extended-plan.json) holds whole e2e or browser modules, so its own bound is
 # larger; the tier arm's inner bounds (600 + 2400 s) and the lane reserve still have to fit inside it.
 MAX_EXTENDED_MINUTES = 60
-RETRY = "retry(count: 2, conditions: [agent(), nonresumable()])"
+# The one retry of the build: twoTries' own, around every node block, on any failure (no conditions).
+RETRY = "retry(count: 2)"
+# The node blocks that run through twoTries, and the label closure each one's tries ask for.
+TWO_TRIES_SITES = {"shardBranch": "shardAttemptLabel(shard, attempt)", "laneBranch": "laneLabel(lane)",
+                   "onImageAgent": "imageAgentLabel()", "prepareOtherWheelhouses": "label",
+                   "Prepare": "agentLabel()"}
 
 
 # --- reading the Jenkinsfile ---------------------------------------------------------------
@@ -139,17 +146,29 @@ def check_stage_bounds(jenkinsfile: Path) -> list[str]:
     return problems
 
 
-def _node_label(body: str) -> str:
-    """The expression a branch method's `node()` takes on one try: the argument itself, or, when the argument
-    is a local name, the right-hand side of that name's one `def <name> = ...` made before the node()."""
-    m = re.search(r"\bnode\(([^()]*(?:\([^()]*\))?[^()]*)\)\s*\{", body)
-    if not m:
-        return ""
-    arg = m.group(1).strip()
-    if re.fullmatch(r"[A-Za-z_]\w*", arg):
-        binds = [b for b in re.finditer(r"\bdef " + arg + r" = ([^\n]+)", body) if b.start() < m.start()]
-        return binds[0].group(1).strip() if len(binds) == 1 else ""
-    return arg
+def _two_tries(body: str) -> dict[str, str] | None:
+    """The one `twoTries(..., label: { int attempt -> <label> }) { String <param> -> <body> }` call in ``body``:
+    its argument text, the label expression its tries ask for, the name its body takes that label by, the body,
+    and the text before and after the call. None when there is not exactly one such call."""
+    calls = list(re.finditer(r"\btwoTries\(", body))
+    if len(calls) != 1:
+        return None
+    at = calls[0].end() - 1
+    args = _call_args(body, at)
+    end = at + len(args) + 2
+    head = re.match(r"\s*\{\s*String ([A-Za-z_]\w*) ->", body[end:])
+    label = re.search(r"\blabel: \{ int attempt -> ([^\n{}]+?) \}", args)
+    if not head or not label:
+        return None
+    close = _close_of(body, body.index("{", end))
+    return {"args": args, "label": label.group(1).strip(), "param": head.group(1),
+            "body": _braces(body, end).split("->", 1)[1], "before": body[:calls[0].start()], "after": body[close + 1:]}
+
+
+def _try_label(body: str) -> str:
+    """The label expression the tries of the one twoTries call in ``body`` ask for ('' without one)."""
+    call = _two_tries(body)
+    return call["label"] if call else ""
 
 
 def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
@@ -163,6 +182,8 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
         problems.append(f"node({m.group(1)}{m.group(2)}{m.group(1)}) names a literal agent label")
     for m in re.finditer(r"\blabel\s+(['\"])(?!\$\{)([^'\"]*)\1", code):
         problems.append(f"agent label {m.group(2)!r} is a literal")
+    for m in re.finditer(r"\blabel: \{ int attempt -> (['\"])(?!\$\{)([^'\"]*)\1 \}", code):
+        problems.append(f"twoTries label {m.group(2)!r} is a literal")
     for want in ("string(name: 'AGENT_LABEL', defaultValue: ''",
                  "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''",
                  "string(name: 'SHARD_TARGET_SECONDS', defaultValue: ''",
@@ -170,7 +191,7 @@ def check_labels_come_from_parameters(jenkinsfile: Path) -> list[str]:
                  "def DEFAULT_AGENT_LABEL = 'ralphd-dedicated'"):
         if want not in code:
             problems.append(f"the Jenkinsfile lacks {want!r}")
-    if _node_label(_method(code, "shardBranch")) != "shardAttemptLabel(shard, ++attempt)":
+    if _try_label(_method(code, "shardBranch")) != "shardAttemptLabel(shard, attempt)":
         problems.append("a shard's node() does not take the label of its plan selection and attempt")
     if "string(name: 'AGENT_LABEL', defaultValue: 'ralphd-dedicated'" in code:
         problems.append("AGENT_LABEL defaults to the dedicated label, so the site's RALPHD_CI_AGENT_LABEL never applies")
@@ -213,18 +234,21 @@ def wait_scale_for_label(jenkinsfile: Path, label: str | None, params: Mapping[s
 def stage_tries(jenkinsfile: Path, method: str, params: Mapping[str, str], *, docker: bool = False,
                 lane: Mapping[str, object] | None = None, tries: int = 2) -> list[tuple[str | None, str | None]]:
     """Per try of a shard stage (`shardBranch`) or a fixed lane (`laneBranch`), as the Jenkinsfile's own text
-    runs it: (the label its `node()` asks for, the label its `waitScaleFor(...)` is given). A try evaluates the
-    `def` bindings inside the retry in order, then the node() argument, then the waitScaleFor argument, and a
-    `++attempt` counts up across tries the way the counter made outside the retry does. An expression this
-    reader does not know is None."""
+    runs it: (the label class its node asks for, the label its `stageWaitScale(...)` is given). The method runs
+    its node block through twoTries: try n evaluates the `label: { int attempt -> ... }` closure with attempt n
+    (twoTries then only excludes the node the first try failed on, so the class stays that label's), hands it
+    to the body as its `String <param> ->` parameter, then evaluates the `def` bindings before the scale and the
+    scale's argument. An expression this reader does not know is None."""
     body = _method(_code(jenkinsfile.read_text()), method)
-    inside = body[body.find(RETRY):] if RETRY in body else ""
-    node = re.search(r"\bnode\(([^()]*(?:\([^()]*\))?[^()]*)\)\s*\{", inside)
-    scale = re.search(r"'RALPHD_TEST_WAIT_SCALE=' \+ (?:waitScaleFor|stageWaitScale)\(([^()]*(?:\([^()]*\))?[^()]*)\)", inside)
-    if not node or not scale:
+    call = _two_tries(body)
+    if not call:
+        return []
+    scale = re.search(r"'RALPHD_TEST_WAIT_SCALE=' \+ (?:waitScaleFor|stageWaitScale)\(([^()]*(?:\([^()]*\))?[^()]*)\)",
+                      call["body"])
+    if not scale:
         return []
     binds = [(b.group(1), b.group(2).strip())
-             for b in re.finditer(r"\bdef ([A-Za-z_]\w*) = ([^\n]+)", inside[:node.start()])]
+             for b in re.finditer(r"\bdef ([A-Za-z_]\w*) = ([^\n]+)", call["body"][:scale.start()])]
     agent = (params.get("AGENT_LABEL") or "").strip() or "ralphd-dedicated"
     docker_label = (params.get("DOCKER_AGENT_LABEL") or "").strip() or agent
     fallback = (params.get("FALLBACK_AGENT_LABEL") or "").strip()
@@ -233,9 +257,8 @@ def stage_tries(jenkinsfile: Path, method: str, params: Mapping[str, str], *, do
     lane = lane or {"l2": False, "image": "py"}
     lane_label = (docker_label if lane["l2"] else
                   docker_label if lane["image"] != "py" and not registry else agent)
-    counter = [0]
 
-    def value(expr: str, env: dict[str, str | None]) -> str | None:
+    def value(expr: str, env: dict[str, str | None], attempt: int) -> str | None:
         expr = expr.strip()
         if expr in env:
             return env[expr]
@@ -243,19 +266,19 @@ def stage_tries(jenkinsfile: Path, method: str, params: Mapping[str, str], *, do
                  "imageAgentLabel()": docker_label, "shardLabel(shard)": own, "laneLabel(lane)": lane_label}
         if expr in fixed:
             return fixed[expr]
-        m = re.fullmatch(r"shardAttemptLabel\(shard, (\+\+)?attempt\)", expr)
+        m = re.fullmatch(r"shardAttemptLabel\(shard, (attempt|\d+)\)", expr)
         if m:
-            if m.group(1):
-                counter[0] += 1
-            return shard_attempt_label(jenkinsfile, counter[0], fallback, own)
+            n = attempt if m.group(1) == "attempt" else int(m.group(1))
+            return shard_attempt_label(jenkinsfile, n, fallback, own)
         return None
 
     out = []
-    for _ in range(tries):
-        env: dict[str, str | None] = {}
+    for attempt in range(1, tries + 1):
+        label = value(call["label"], {}, attempt)
+        env: dict[str, str | None] = {call["param"]: label}
         for name, expr in binds:
-            env[name] = value(expr, env)
-        out.append((value(node.group(1), env), value(scale.group(1), env)))
+            env[name] = value(expr, env, attempt)
+        out.append((label, value(scale.group(1), env, attempt)))
     return out
 
 
@@ -295,7 +318,7 @@ def check_wait_scale_is_per_agent_class(jenkinsfile: Path) -> list[str]:
         for params in SCALE_PARAMS:
             tries = stage_tries(jenkinsfile, method, params, **kind)
             if not tries:
-                problems.append(f"{method} does not set RALPHD_TEST_WAIT_SCALE from waitScaleFor(...) inside its retry")
+                problems.append(f"{method} does not set RALPHD_TEST_WAIT_SCALE from stageWaitScale(<the label twoTries hands its body>)")
                 break
             for n, (node_label, scale_label) in enumerate(tries, 1):
                 got = wait_scale_for_label(jenkinsfile, scale_label, params)
@@ -519,50 +542,197 @@ def check_shard_closure_locks(jenkinsfile: Path) -> list[str]:
     return problems
 
 
-def check_retry_on_a_lost_agent(jenkinsfile: Path) -> list[str]:
-    """A lost agent retries that one stage, or that one Prepare node block, once (the agent condition,
-    around its node block); nothing else retries, so a test failure never does."""
+def _groovy_single_quoted(text: str) -> str:
+    """The value of a Groovy single-quoted string literal's body (``\\`` and the escaped quotes)."""
+    return re.sub(r"\\(.)", r"\1", text)
+
+
+def other_agent_label(jenkinsfile: Path, label: str, failed: str) -> str | None:
+    """What `otherAgentLabel(label, failedNode)` returns, evaluated from the Jenkinsfile's own text: its one
+    return (the label, parenthesised, and the failed node's quoted atom negated, or the plain label when no node
+    failed) and quotedLabelAtom's `"` + name with each `.replace(a, b)` applied in order + `"`. None for a
+    shape this reader does not know."""
+    code = _code(jenkinsfile.read_text())
+    other = " ".join(_method(code, "otherAgentLabel").split())
+    m = re.fullmatch(r"return failedNode \? '((?:[^'\\]|\\.)*)' \+ label \+ '((?:[^'\\]|\\.)*)' \+ "
+                     r"quotedLabelAtom\(failedNode\) : label", other)
+    atom = " ".join(_method(code, "quotedLabelAtom").split())
+    q = re.fullmatch(r"return '((?:[^'\\]|\\.)*)' \+ name((?:\.replace\('(?:[^'\\]|\\.)*', '(?:[^'\\]|\\.)*'\))*)"
+                     r" \+ '((?:[^'\\]|\\.)*)'", atom)
+    if not m or not q:
+        return None
+    if not failed:
+        return label
+    quoted = failed
+    for old, new in re.findall(r"\.replace\('((?:[^'\\]|\\.)*)', '((?:[^'\\]|\\.)*)'\)", q.group(2)):
+        quoted = quoted.replace(_groovy_single_quoted(old), _groovy_single_quoted(new))
+    quoted = _groovy_single_quoted(q.group(1)) + quoted + _groovy_single_quoted(q.group(3))
+    return _groovy_single_quoted(m.group(1)) + label + _groovy_single_quoted(m.group(2)) + quoted
+
+
+def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
+    """Every node block of the build (each shard, each lane, Prepare's own node, each image step's node, each
+    visit to another label's wheelhouse) runs through twoTries, which wraps it in the build's one retry: any
+    failure (no conditions) runs it once more, on `(<label>) && !"<failed node>"`, so on another agent. The
+    second try's wait is bounded and falls back to the plain label once before it fails naming the stage;
+    a first try that never got a node is not retried. A pass on the second try is recorded (retriedStages)
+    and the body is handed the try's label class, never the exclusion. Nothing else retries."""
     code = _code(jenkinsfile.read_text())
     problems = []
-    for name in ("shardBranch", "laneBranch"):
-        body = _method(code, name)
-        if RETRY not in body:
-            problems.append(f"{name} lacks {RETRY}")
+    retries = re.findall(r"\bretry\([^)]*\)", code)
+    if retries != [RETRY]:
+        problems.append(f"the build retries through {retries}, not twoTries' one {RETRY} (any failure, once)")
+    two = _method(code, "twoTries")
+    if RETRY not in two:
+        problems.append(f"twoTries lacks {RETRY}")
+    else:
+        inside = _braces(two, two.index(RETRY))
+        one = inside.find("if (attempt == 1)")
+        first = _braces(inside, one) if one >= 0 else ""
+        rest = inside[inside.index(first, one) + len(first) + 1:] if one >= 0 else ""
+        second = _braces(rest, 0) if rest.lstrip().startswith("else {") else ""
+        if "def label = o.label.call(attempt)" not in inside or "attempt++" not in inside \
+                or not 0 <= two.find("def attempt = 0") < two.find(RETRY):
+            problems.append("twoTries does not ask its label closure for each try's label, counted outside the retry")
+        if not re.search(r"\bnode\(label\) \{\s*failedNode = env\.NODE_NAME\s*body\(label\)", first):
+            problems.append("twoTries' first try does not run the body on a node of its label, noting that node")
+        if not re.search(r"catch \(err\) \{[^}]*throw err\s*\}", first):
+            problems.append("twoTries' first try does not hand its failure on to the retry")
+        if not re.search(r"if \(!failedNode\) \{\s*error\(", second):
+            problems.append("twoTries retries a first try that never got a node (a label nothing schedules)")
+        on_other = "def passedOn = onOtherAgent(o, label, failedNode, body)"
+        record = "retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]"
+        if not 0 <= second.find(on_other) < second.find(record):
+            problems.append("twoTries' second try does not run on another agent and then record the pass as retried")
+    other = _method(code, "onOtherAgent")
+    for want in ("def bound = RETRY_AGENT_MINUTES + o.minutes", "def asks = [otherAgentLabel(label, failedNode)]",
+                 "asks << label"):
+        if want not in other:
+            problems.append(f"onOtherAgent lacks {want!r}")
+    if not re.search(r"timeout\(time: bound, unit: 'MINUTES'\) \{\s*node\(asks\[i\]\) \{\s*"
+                     r"placedOn = env\.NODE_NAME\s*body\(label\)", other):
+        problems.append("the second try's wait for another agent is not bounded, or its body is not given the "
+                        "try's label class")
+    if not re.search(r"if \(placedOn \|\| System\.currentTimeMillis\(\) - started < bound \* 60000L[^)]*\) \{\s*throw err", other):
+        problems.append("the second try moves on to the plain label after a failure on a node (or an abort), "
+                        "not only when no node was placed in time")
+    if not re.search(r"\n\s*error\(o\.name \+", other) or other.rstrip().endswith("return placedOn"):
+        problems.append("a second try that finds no node does not fail naming its stage")
+    bound = re.search(r"@Field def RETRY_AGENT_MINUTES = (\d+)\n", code)
+    if not bound or not 0 < int(bound.group(1)) <= 30:
+        problems.append("RETRY_AGENT_MINUTES is not a bound of 30 minutes or less")
+    if "@Field def retriedStages = []" not in code:
+        problems.append("the build keeps no list of retried stages")
+    cases = [("ralphd-dedicated", "agent-1", '(ralphd-dedicated) && !"agent-1"'),
+             ("a || b", "agent 2", '(a || b) && !"agent 2"'),
+             ("x", 'odd"name\\', '(x) && !"odd\\"name\\\\"'),
+             ("x", "", "x")]
+    for label, failed, want in cases:
+        got = other_agent_label(jenkinsfile, label, failed)
+        if got != want:
+            problems.append(f"otherAgentLabel({label!r}, {failed!r}) is {got!r}, not {want!r}")
+    # Every node block runs through twoTries, which alone holds a node block, and it wraps that block alone.
+    for name, want in TWO_TRIES_SITES.items():
+        body = _stage_body(code, name) if name == "Prepare" else _method(code, name)
+        call = _two_tries(body)
+        if not call:
+            problems.append(f"{name} does not run its node block through one twoTries call")
             continue
-        at = body.index(RETRY)
-        retry_body = _braces(body, at)
-        # Before the node block the retry may only name the label this try asks for (one plain label call
-        # bound to a local), and nothing follows the node block.
-        rest = re.sub(r"^\s*def [A-Za-z_]\w* = (?:shardAttemptLabel\(shard, \+\+attempt\)|laneLabel\(lane\))\n",
-                      "", retry_body)
-        node_at = rest.find("node(")
-        if not rest.lstrip().startswith("node(") or rest[node_at:].count("{") == 0 \
-                or rest[rest.index("{", node_at):].strip() != "{" + _braces(rest, node_at) + "}":
-            problems.append(f"{name}: the retry does not wrap the node block alone")
-        if body.index("node(") < at:
-            problems.append(f"{name}: the node block is outside the retry")
-    # Prepare's own node blocks (its first node, the image steps' node, each other label's wheelhouse visit)
-    # retry the same way: the retry wraps that one node block, nothing before or after it.
-    prepare_sites = (("Prepare", _stage_body(code, "Prepare"), "node(agentLabel())"),
-                     ("onImageAgent", _method(code, "onImageAgent"), "node(imageAgentLabel())"),
-                     ("prepareOtherWheelhouses", _method(code, "prepareOtherWheelhouses"), "node(labels[i])"))
-    for name, body, node in prepare_sites:
-        if RETRY not in body:
-            problems.append(f"{name} lacks {RETRY} around {node}")
-            continue
-        at = body.index(RETRY)
-        retry_body = _braces(body, at)
-        if not retry_body.lstrip().startswith(node + " {") \
-                or retry_body.strip() != node + " {" + _braces(retry_body, retry_body.index(node)) + "}":
-            problems.append(f"{name}: the retry does not wrap {node} alone")
-    if "planShards = []" not in _stage_body(code, "Prepare") or "extendedShards = []" not in _stage_body(code, "Prepare"):
+        if call["label"] != want:
+            problems.append(f"{name}'s tries ask for {call['label']!r}, not {want!r}")
+        if re.search(r"\bnode\(|\btwoTries\(", call["body"]):
+            problems.append(f"{name} takes a node inside its twoTries body")
+        minutes = re.search(r"\bminutes: ([\w.()]+)", call["args"])
+        if not minutes or f"timeout(time: {minutes.group(1)}, unit: 'MINUTES')" not in call["body"]:
+            problems.append(f"{name}'s body is not bounded by the minutes twoTries is told (the retry's bound)")
+        if name in ("shardBranch", "laneBranch"):
+            if call["before"].split() != ["return", "{", "catchError(buildResult:", "'FAILURE',",
+                                          "stageResult:", "'FAILURE')", "{"] \
+                    or set(call["after"].split()) - {"}"}:
+                problems.append(f"{name}: twoTries does not wrap the node block alone inside its catchError")
+        if name == "onImageAgent" and (call["before"].strip() or call["after"].strip()):
+            problems.append("onImageAgent: twoTries does not wrap the node block alone")
+    if "boundFirst: true" not in (_two_tries(_method(code, "prepareOtherWheelhouses")) or {}).get("args", ""):
+        problems.append("a visit to another label's wheelhouse waits for its first node without a bound")
+    nodes = len(re.findall(r"\bnode\(", code))
+    if nodes != len(re.findall(r"\bnode\(", two + other)) + 2:
+        problems.append("a node block outside twoTries (only the controller's two post blocks may hold one)")
+    prepare = _stage_body(code, "Prepare")
+    if "planShards = []" not in prepare or "extendedShards = []" not in prepare:
         problems.append("Prepare's retried node does not start from empty plans (a retry would double every shard)")
+    stash = _method(code, "stashLane")
+    if "if (!stashNames.contains(name))" not in stash:
+        problems.append("a retried stage stashes its name twice (stashNames lists it once, the second try's stash wins)")
     if ".clear()" in code:
         problems.append("Collection.clear() is not on the Jenkins sandbox whitelist (the build fails at Prepare); assign a new list")
-    if len(re.findall(r"\bretry\(", code)) != 2 + len(prepare_sites):
-        problems.append("a retry other than the per-stage and per-Prepare-node ones (the whole lane would rerun)")
     if "--reruns" in code or "flaky_infra" in code:
         problems.append("a test rerun is back in the Jenkinsfile")
+    return problems
+
+
+def check_retried_stages_are_reported(jenkinsfile: Path, report_sh: Path) -> list[str]:
+    """A stage that passed only on its second try stays visible without failing the build: the controller
+    writes retriedStages to retried.tsv (stage, failed node, retry node, first error), adds it to the build page
+    and the build description, and ci/jenkins-report.sh puts it in the CI summary as its own count and table."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    post = _braces(code, code.index("\n  post {"))
+    always = _braces(post, post.index("always {"))
+    if "writeFile file: 'retried.tsv'" not in always:
+        problems.append("the controller does not write the retried stages to retried.tsv")
+    elif always.find("writeFile file: 'retried.tsv'") > always.find("ci/jenkins-report.sh"):
+        problems.append("retried.tsv is written after the CI summary is built")
+    if "retried << r.stage + '\\t' + r.failed + '\\t' + r.node + '\\t' + r.error" not in always:
+        problems.append("a retried.tsv line is not stage, failed node, retry node, first error")
+    if "if (retriedStages) {" not in always or "addSummary(" not in _braces(always, always.index("if (retriedStages) {")):
+        problems.append("the build page does not list the retried stages")
+    if "currentBuild.description" not in always.split("if (retriedStages) {", 1)[-1]:
+        problems.append("the build description does not name the retried stages")
+    if re.search(r"if \(retriedStages\)[^}]*(?:currentBuild\.result|error\(|unstable\()", always, re.S):
+        problems.append("a retried stage changes the build result")
+    script = report_sh.read_text()
+    for want in ("ci-summary/retried.tsv", 'tile retried "$retried"', "<h2>Retried stages</h2>"):
+        if want not in script:
+            problems.append(f"ci/jenkins-report.sh lacks {want!r}")
+    return problems
+
+
+def check_node_blocks_clean_their_workspace(jenkinsfile: Path) -> list[str]:
+    """Every node block removes its job workspace when it ends: authNode runs its body and then, in `finally`,
+    cleanJobWorkspace, which hands the workspace back (ci/jenkins-reap.sh with no container labels, so it reaps
+    no container) and deletes it and its @tmp, never failing the build and never touching the per-agent caches
+    beside it. The two declarative stage agents clean in their post cleanup; the Telegram message goes first in
+    the build's own post cleanup, so the controller's workspace is the last removed."""
+    text = "\n".join(l for l in jenkinsfile.read_text().splitlines() if not l.strip().startswith("//"))
+    problems = []
+    auth = " ".join(_method(text, "authNode").split())
+    if auth != "node(label) { try { withDockerAuth(body) } finally { cleanJobWorkspace() } }":
+        problems.append(f"authNode does not clean the workspace in finally after its body: {auth!r}")
+    clean = _method(text, "cleanJobWorkspace")
+    for want in ("withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID='])", "ci/jenkins-reap.sh", "deleteDir()",
+                 "dir(pwd(tmp: true))", "catch (err)", "throw err", "echo 'workspace cleanup on '"):
+        if want not in clean:
+            problems.append(f"cleanJobWorkspace lacks {want!r}")
+    if re.search(r"\berror\b|currentBuild\.result", clean):
+        problems.append("a cleanup that cannot finish fails the build")
+    if clean.find("ci/jenkins-reap.sh") > clean.find("deleteDir()"):
+        problems.append("cleanJobWorkspace deletes before handing the workspace back from root-owned files")
+    if re.search(r"cleanWs|\.ralphd-wheelhouse|\.ralphd-allure|docker (?:volume|system|image) (?:rm|prune)|rm -rf", clean):
+        problems.append("cleanJobWorkspace reaches past the job workspace (a per-agent cache or docker state)")
+    if re.search(r"\bnode\(", re.sub(r"\ndef authNode\(.*?\n\}\n", "\n", text, flags=re.S)):
+        problems.append("a node block that is not authNode (its workspace would stay)")
+    for stage in ("Arm64 image", "Risky paths"):
+        body = _stage_body(text, stage)
+        if not re.search(r"post \{\s*cleanup \{\s*script \{\s*cleanJobWorkspace\(\)", body):
+            problems.append(f"the {stage} stage agent keeps its workspace (no cleanJobWorkspace in its post cleanup)")
+    post = _braces(text, text.index("\n  post {"))
+    cleanup = _braces(post, post.index("cleanup {"))
+    if not re.search(r"authNode\(agentLabel\(\)\) \{", cleanup) or "notifyTelegram(" not in cleanup \
+            or "deleteDir" in cleanup or "cleanJobWorkspace" in cleanup:
+        problems.append("the build's post cleanup does not send Telegram on a node whose workspace authNode "
+                        "removes after it")
+    if "ALLURE_TOOL_CACHE=' + agentCacheDir('.ralphd-allure-tool-cache')" not in post:
+        problems.append("the Allure CLI cache is kept inside the job workspace, removed each build")
     return problems
 
 
@@ -587,19 +757,18 @@ def shard_attempt_label(jenkinsfile: Path, attempt: int, fallback: str, own: str
 
 def check_fallback_label(jenkinsfile: Path) -> list[str]:
     """FALLBACK_AGENT_LABEL is a string parameter that is empty by default. A shard's first try asks for its
-    own label. Its second try (after the agent condition fired) asks for the fallback label when one is set and
-    for its own label again when it is empty. The retry stays one more try and still wraps the node block alone."""
+    own label. Its second try (after any failure) asks for the fallback label when one is set and for its own
+    label again when it is empty, both without the node the first try failed on (twoTries). Each try asks
+    shardAttemptLabel with its own attempt number, inside twoTries' label closure."""
     code = _code(jenkinsfile.read_text())
     problems = []
     if "string(name: 'FALLBACK_AGENT_LABEL', defaultValue: ''" not in code:
         problems.append("FALLBACK_AGENT_LABEL is not a string parameter with an empty default")
     body = _method(code, "shardBranch")
-    if "def attempt = 0" not in body or body.find("def attempt = 0") > body.find(RETRY):
-        problems.append("a shard's attempt counter is not made outside its retry")
-    if _node_label(body) != "shardAttemptLabel(shard, ++attempt)":
-        problems.append("a shard's node() does not ask shardAttemptLabel for its attempt's label")
-    if not 0 <= body.find(RETRY) < body.find("shardAttemptLabel(shard, ++attempt)"):
-        problems.append("a shard's attempt label is not asked for inside its retry (every try asks again)")
+    if _try_label(body) != "shardAttemptLabel(shard, attempt)":
+        problems.append("a shard's tries do not ask shardAttemptLabel for their attempt's label")
+    if "def label = o.label.call(attempt)" not in _method(code, "twoTries"):
+        problems.append("twoTries does not ask the label closure again on every try")
     cases = [(1, "", "own-label"), (2, "", "own-label"), (1, "fb", "own-label"), (2, "fb", "fb"), (3, "fb", "fb")]
     for attempt, fallback, want in cases:
         got = shard_attempt_label(jenkinsfile, attempt, fallback)
@@ -765,19 +934,19 @@ def check_images_are_built_once_through_imageset(jenkinsfile: Path, tier_script:
     if not re.search(r"\bagent none\b", prepare) or "prepareImages()" not in outside_nodes(prepare):
         problems.append("Prepare runs its image step holding a node (a stage agent or a node block)")
     once = _method(code, "onImageAgent")
-    if (once.count("body()") != 1 or "node(imageAgentLabel())" not in once or "return" in once
-            or len(re.findall(r"\bnode\(", once)) != 1):
+    if (once.count("body()") != 1 or _try_label(once) != "imageAgentLabel()" or "return" in once
+            or re.search(r"\bnode\(", once)):
         problems.append("onImageAgent does not run its part of the image step on one node of the image label")
     images = _method(code, "prepareImages")
-    if re.search(r"\bnode\(", images):
+    if re.search(r"\bnode\(|\btwoTries\(", images):
         problems.append("prepareImages takes a node other than through onImageAgent")
     if images.count("build job:") != outside_nodes(images).count("build job:"):
         problems.append("prepareImages waits on the images job holding a node")
     if "lane.image != 'py' && !imageRegistry()" not in _method(code, "laneLabel") or \
             "return imageAgentLabel()" not in _method(code, "laneLabel"):
         problems.append("a lane that runs a Prepare-built image does not queue on the image label without a registry")
-    if _node_label(_method(code, "laneBranch")) != "laneLabel(lane)":
-        problems.append("a lane's node() does not take laneLabel(lane)")
+    if _try_label(_method(code, "laneBranch")) != "laneLabel(lane)":
+        problems.append("a lane's tries do not ask for laneLabel(lane)")
     if "return dockerAgentLabel()" not in _method(code, "imageAgentLabel"):
         problems.append("the images are not built on the docker agent label, where the docker shards run them")
     if "ci/jenkins-images.sh" not in _method(code, "runImages") or "runImages(" not in _method(code, "prepareImages"):
@@ -826,15 +995,17 @@ def check_wheelhouse_is_delivered_per_architecture(jenkinsfile: Path, wheelhouse
     if "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name')" not in prepare:
         problems.append("Prepare stashes its wheelhouse under a name other than the architecture's")
     others = _method(code, "prepareOtherWheelhouses")
-    for want in ("stageLabels()", "node(labels[i])", "ci/jenkins-wheelhouse.sh arch", "if (!prepared[arch])",
+    for want in ("stageLabels()", "def label = labels[i]", "ci/jenkins-wheelhouse.sh arch", "if (!prepared[arch])",
                  "ci/jenkins-wheelhouse.sh build", "ci/jenkins-wheelhouse.sh stage",
                  "ci/jenkins-wheelhouse.sh stash-name", "ci/jenkins-wheelhouse.sh stash-includes"):
         if want not in others:
             problems.append(f"prepareOtherWheelhouses lacks {want!r}")
     # A node of another label that is never scheduled must not hold Prepare (and its node) forever:
     # the visit sits inside a bounded timeout, and its failure is an error that names the label.
-    bounded = re.search(r"timeout\(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES'\) \{\s*"
-                        r"(?:retry\(count: 2, conditions: \[agent\(\), nonresumable\(\)\]\) \{\s*)?node\(labels\[i\]\)", others)
+    visit = _two_tries(others)
+    bounded = (visit and visit["label"] == "label" and "boundFirst: true" in visit["args"]
+               and "minutes: OTHER_WHEELHOUSE_MINUTES" in visit["args"]
+               and re.match(r"\s*timeout\(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES'\) \{", visit["body"]))
     bound = re.search(r"@Field def OTHER_WHEELHOUSE_MINUTES = (\d+)\n", code)
     if not bounded or not bound or not 0 < int(bound.group(1)) <= 30:
         problems.append("prepareOtherWheelhouses waits for a node of another label without a bound of 30 minutes or less")
@@ -1023,8 +1194,55 @@ def test_only_the_l2_stages_take_a_per_resource_lock():
     assert check_locks(JENKINSFILE) == []
 
 
-def test_a_lost_agent_retries_one_stage_and_nothing_else_is_retried():
-    assert check_retry_on_a_lost_agent(JENKINSFILE) == []
+def test_every_node_block_runs_once_more_on_another_agent_on_any_failure_and_nothing_else_retries():
+    assert check_one_retry_on_another_agent(JENKINSFILE) == []
+
+
+def test_a_stage_that_passed_only_on_its_retry_is_reported_as_retried():
+    assert check_retried_stages_are_reported(JENKINSFILE, REPORT_SH) == []
+
+
+def test_every_node_block_removes_its_job_workspace_and_keeps_the_agent_caches():
+    assert check_node_blocks_clean_their_workspace(JENKINSFILE) == []
+
+
+@pytest.mark.parametrize("name,source,old,new", [
+    ("retried-not-written", "J", "writeFile file: 'retried.tsv'", "echo 'retried.tsv'"),
+    ("retried-line-without-the-error", "J", " + '\\t' + r.error.replace('\\t', ' ')", ""),
+    ("retried-not-on-the-build-page", "J", "addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',",
+     "echo(icon: 'symbol-warning-outline plugin-ionicons-api',"),
+    ("retried-fails-the-build", "J", "            if (retriedStages) {\n              def items = []\n",
+     "            if (retriedStages) {\n              currentBuild.result = 'UNSTABLE'\n              def items = []\n"),
+    ("retried-not-in-the-summary", "R", '<h2>Retried stages</h2>', '<h2>Other</h2>'),
+    ("retried-not-counted", "R", 'tile retried "$retried"', 'tile other "$retried"'),
+])
+def test_a_retried_stage_that_is_not_reported_fails(tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name)
+    jenkinsfile = planted if source == "J" else JENKINSFILE
+    report = planted if source == "R" else REPORT_SH
+    assert check_retried_stages_are_reported(jenkinsfile, report), name
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("no-cleanup-after-the-body", "    } finally {\n      cleanJobWorkspace()\n    }\n", "    } finally {\n    }\n"),
+    ("cleanup-reaps-the-build-containers", "withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID='])", "withEnv([])"),
+    ("cleanup-deletes-the-wheelhouse", "    deleteDir()\n    dir(pwd(tmp: true))",
+     "    deleteDir()\n    sh 'rm -rf ../.ralphd-wheelhouse'\n    dir(pwd(tmp: true))"),
+    ("cleanup-prunes-docker", "    deleteDir()\n    dir(pwd(tmp: true))",
+     "    deleteDir()\n    sh 'docker volume prune -f'\n    dir(pwd(tmp: true))"),
+    ("cleanup-fails-the-build", "    echo 'workspace cleanup on ' + env.NODE_NAME", "    error 'workspace cleanup on ' + env.NODE_NAME"),
+    ("cleanup-swallows-an-abort", "      throw err  // an abort or a timeout, not a cleanup", "      echo 'abort'  // an abort or a timeout, not a cleanup"),
+    ("risky-paths-keeps-its-workspace", "      post {\n        cleanup {\n          script {\n            cleanJobWorkspace()\n          }\n        }\n      }\n    }\n  }\n\n  post {",
+     "    }\n  }\n\n  post {"),
+    ("telegram-after-the-cleanup", "          def watched = env.BRANCH_NAME == 'main'",
+     "          deleteDir()\n          def watched = env.BRANCH_NAME == 'main'"),
+    ("allure-cache-in-the-workspace", "withEnv(['ALLURE_TOOL_CACHE=' + agentCacheDir('.ralphd-allure-tool-cache')])", "withEnv([])"),
+    ("bare-node-keeps-its-workspace", "        authNode(agentLabel()) {\n          checkout scm\n          catchError(",
+     "        node(agentLabel()) {\n          checkout scm\n          catchError("),
+])
+def test_a_node_block_that_keeps_its_workspace_fails(tmp_path, name, old, new):
+    planted = _plant(tmp_path, JENKINSFILE, old, new, name=name, raw=True)  # authNode is what is checked
+    assert check_node_blocks_clean_their_workspace(planted), name
 
 
 def test_a_lost_agent_re_queues_a_shard_on_the_fallback_label_only_when_one_is_set():
@@ -1090,9 +1308,9 @@ def test_the_gate_pytest_selections_are_the_plans_markers_and_the_browser_gate(p
 
 # --- planted bad files ---------------------------------------------------------------------
 
-def _plant(tmp_path: Path, source: Path, old: str, new: str, *, name: str = "planted") -> Path:
+def _plant(tmp_path: Path, source: Path, old: str, new: str, *, name: str = "planted", raw: bool = False) -> Path:
     text = source.read_text()
-    if source.name == "Jenkinsfile":
+    if source.name == "Jenkinsfile" and not raw:
         text = _without_docker_auth(text)  # the anchors are the pipeline's structure, not its login wrapper
     assert old in text, f"{name}: anchor {old!r} not found in {source.name}"
     out = tmp_path / f"{name}-{source.name}"
@@ -1128,9 +1346,10 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("literal-shard-label", "node(nodeLabel) {\n          stage(shard.id)", "node('ralphd-dedicated') {\n          stage(shard.id)"),
-    ("literal-lane-label", "node(nodeLabel) {\n          stage(lane.name)", 'node("ralphd-dedicated") {\n          stage(lane.name)'),
-    ("shard-label-bound-to-a-literal", "def nodeLabel = shardAttemptLabel(shard, ++attempt)", "def nodeLabel = 'ralphd-dedicated'"),
+    ("literal-shard-label", "label: { int attempt -> shardAttemptLabel(shard, attempt) }", "label: { int attempt -> 'ralphd-dedicated' }"),
+    ("literal-lane-label", "label: { int attempt -> laneLabel(lane) }", 'label: { int attempt -> "ralphd-dedicated" }'),
+    ("literal-prepare-label", "label: { int attempt -> agentLabel() }", "label: { int attempt -> 'ralphd-dedicated' }"),
+    ("first-try-on-a-literal-label", "          node(label) {\n", "          node('ralphd-dedicated') {\n"),
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
     ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
@@ -1152,9 +1371,7 @@ def test_a_literal_agent_label_in_a_node_fails(tmp_path, name, old, new):
     ("shard-scale-from-the-first-try-label", "stageWaitScale(nodeLabel),", "stageWaitScale(shardLabel(shard)),"),
     ("shard-scale-asks-for-another-attempt", "stageWaitScale(nodeLabel),", "stageWaitScale(shardAttemptLabel(shard, ++attempt)),"),
     ("shard-scale-from-the-agent-class", "stageWaitScale(nodeLabel),", "stageWaitScale(agentLabel()),"),
-    ("shard-label-made-once-outside-the-retry",
-     "      retry(count: 2, conditions: [agent(), nonresumable()]) {\n        // One label per try: the node() it asks for and the event-wait scale of that class, so a\n        // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.\n        def nodeLabel = shardAttemptLabel(shard, ++attempt)\n",
-     "      def nodeLabel = shardAttemptLabel(shard, ++attempt)\n      retry(count: 2, conditions: [agent(), nonresumable()]) {\n"),
+    ("shard-scale-from-the-first-try-always", "stageWaitScale(nodeLabel),", "stageWaitScale(shardAttemptLabel(shard, 1)),"),
     ("scale-ignores-the-fallback-class", "else if (fallback && fallbackLabel() && label == fallbackLabel())", "else if (false)"),
     ("no-fallback-class-parameter", "string(name: 'FALLBACK_AGENT_WAIT_SCALE', defaultValue: ''", "string(name: 'FALLBACK_AGENT_WAIT_SCALE', defaultValue: '2'"),
     ("no-agent-class-parameter", "string(name: 'AGENT_WAIT_SCALE', defaultValue: '1'", "string(name: 'AGENT_WAIT_SCALE', defaultValue: '2'"),
@@ -1273,28 +1490,54 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("no-retry", RETRY, "echo 'no retry'"),
-    ("retry-without-the-agent-condition", RETRY, "retry(count: 2)"),
-    ("retry-without-conditions-list", RETRY, "retry(count: 2, conditions: [nonresumable()])"),
-    ("work-before-the-lane-node", "        def nodeLabel = laneLabel(lane)\n",
-     "        def nodeLabel = laneLabel(lane)\n        sh 'ci/jenkins-reap.sh'\n"),
-    ("a-lane-rerun-bound-to-the-label", "        def nodeLabel = laneLabel(lane)\n",
-     "        def nodeLabel = runLane(lane)\n"),
-    ("work-after-the-shard-node", "def nodeLabel = shardAttemptLabel(shard, ++attempt)\n        node(nodeLabel) {",
-     "def nodeLabel = shardAttemptLabel(shard, ++attempt)\n        node(nodeLabel) {\n          sh 'true'\n        }\n        node(nodeLabel) {"),
+    ("no-retry", "  retry(count: 2) {\n    attempt++", "  if (true) {\n    attempt++"),
+    ("retry-only-on-a-lost-agent", RETRY, "retry(count: 2, conditions: [agent(), nonresumable()])"),
+    ("retry-more-than-once", RETRY, "retry(count: 3)"),
+    ("retry-on-the-same-node-allowed", "def asks = [otherAgentLabel(label, failedNode)]", "def asks = [label]"),
+    ("excluded-node-unquoted", "' + quotedLabelAtom(failedNode)", "' + failedNode"),
+    ("exclusion-binds-to-the-last-atom", "return failedNode ? '(' + label + ') && !'", "return failedNode ? '' + label + ' && !'"),
+    ("quote-in-a-node-name-unescaped", ".replace('\"', '\\\\\"')", ""),
+    ("second-try-waits-unbounded", "      timeout(time: bound, unit: 'MINUTES') {\n        node(asks[i]) {",
+     "      if (true) {\n        node(asks[i]) {"),
+    ("no-fallback-to-the-plain-label", "    asks << label\n", ""),
+    ("no-node-found-passes-silently", "error(o.name + ': its second try found no node", "echo(o.name + ': its second try found no node"),
+    ("failure-on-the-retry-node-tried-again", "if (placedOn || System.currentTimeMillis()", "if (System.currentTimeMillis()"),
+    ("retry-scale-from-the-exclusion", "          placedOn = env.NODE_NAME\n          body(label)",
+     "          placedOn = env.NODE_NAME\n          body(asks[i])"),
+    ("unscheduled-first-try-retried", "      if (!failedNode) {\n        error(", "      if (false) {\n        error("),
+    ("pass-on-the-retry-not-recorded",
+     "      retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]\n", ""),
+    ("retry-wait-above-30-minutes", "@Field def RETRY_AGENT_MINUTES = 20\n", "@Field def RETRY_AGENT_MINUTES = 600\n"),
+    ("lane-node-outside-twotries",
+     "twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->",
+     "def nodeLabel = laneLabel(lane)\n      node(nodeLabel) {"),
+    ("work-before-the-lane-node", "      twoTries(name: lane.name", "      sh 'ci/jenkins-reap.sh'\n      twoTries(name: lane.name"),
+    ("work-after-the-shard-node", "          }\n      }\n    }\n  }\n}\n\n// A fixed lane",
+     "          }\n      }\n      sh 'true'\n    }\n  }\n}\n\n// A fixed lane"),
+    ("shard-body-unbounded", "timeout(time: shardMinutes(shard), unit: 'MINUTES') {", "if (true) {"),
+    ("image-step-not-retried",
+     "twoTries(name: 'Prepare images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->",
+     "node(imageAgentLabel()) {"),
+    ("prepare-node-not-retried",
+     "twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->",
+     "node(agentLabel()) {"),
+    ("wheelhouse-visit-not-retried",
+     "twoTries(name: 'Prepare wheelhouse (' + label + ')', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,\n"
+     "               label: { int attempt -> label }) { String nodeLabel ->", "node(label) {"),
+    ("retried-stash-listed-twice", "  if (!stashNames.contains(name)) {\n    stashNames << name\n  }", "  stashNames << name"),
+    ("prepare-retry-doubles-the-plan", "              planShards = []\n", ""),
 ])
-def test_a_missing_retry_agent_condition_fails(tmp_path, name, old, new):
+def test_a_retry_that_is_not_once_on_another_agent_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
-    assert check_retry_on_a_lost_agent(planted), name
+    assert check_one_retry_on_another_agent(planted), name
 
 
 @pytest.mark.parametrize("name,old,new", [
     ("fallback-ignored", "attempt > 1 && fallbackLabel()", "false"),
     ("retry-on-the-fallback-label-even-when-empty", "attempt > 1 && fallbackLabel()", "attempt > 1"),
     ("first-try-on-the-fallback-label", "attempt > 1 && fallbackLabel()", "fallbackLabel()"),
-    ("shard-ignores-its-attempt", "def nodeLabel = shardAttemptLabel(shard, ++attempt)", "def nodeLabel = shardLabel(shard)"),
-    ("attempt-counter-inside-the-retry", "      def attempt = 0\n      retry(count: 2",
-     "      retry(count: 2"),
+    ("shard-ignores-its-attempt", "label: { int attempt -> shardAttemptLabel(shard, attempt) }", "label: { int attempt -> shardLabel(shard) }"),
+    ("label-asked-for-the-first-try-only", "o.label.call(attempt)", "o.label.call(1)"),
     ("no-fallback-parameter", "string(name: 'FALLBACK_AGENT_LABEL', defaultValue: ''",
      "string(name: 'FALLBACK_AGENT_LABEL', defaultValue: 'x'"),
     ("fallback-not-prepared", "    labels << fallbackLabel()\n", ""),
@@ -1307,7 +1550,7 @@ def test_a_fallback_label_that_is_ignored_or_used_when_empty_fails(tmp_path, nam
 def test_a_retry_around_the_whole_gate_fails(tmp_path):
     planted = _plant(tmp_path, JENKINSFILE, "          parallel branches\n",
                      f"          {RETRY} {{\n            parallel branches\n          }}\n")
-    assert check_retry_on_a_lost_agent(planted)
+    assert check_one_retry_on_another_agent(planted)
 
 
 @pytest.mark.parametrize("name,old,new", [
@@ -1412,14 +1655,14 @@ def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path)
      "            }\n          }\n"),
     ("image-step-inside-a-node", "          prepareImages()\n",
      "          node(agentLabel()) {\n            prepareImages()\n          }\n"),
-    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A lost agent runs this step",
-     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A lost agent runs this step"),
+    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A failed step runs once more",
+     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A failed step runs once more"),
     ("images-job-awaited-in-a-node", "  onImageAgent {\n    missing = missingImages(plats)\n    if (missing) {",
      "  onImageAgent {\n    build job: imagesJob(), wait: true\n    missing = missingImages(plats)\n    if (missing) {"),
     ("image-step-on-two-nodes-at-once", "      checkout scm\n      sh 'ci/jenkins-reap.sh'\n      sh 'git clean -ffdxq'\n      body()\n",
      "      checkout scm\n      sh 'ci/jenkins-reap.sh'\n      sh 'git clean -ffdxq'\n      node(agentLabel()) {\n        body()\n      }\n"),
     ("browser-lane-off-the-image-agent", "  if (lane.image != 'py' && !imageRegistry()) {\n    return imageAgentLabel()\n  }\n", ""),
-    ("lane-label-bypassed", "def nodeLabel = laneLabel(lane)", "def nodeLabel = agentLabel()"),
+    ("lane-label-bypassed", "label: { int attempt -> laneLabel(lane) }", "label: { int attempt -> agentLabel() }"),
 ])
 def test_a_planted_prepare_that_builds_an_image_on_two_nodes_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
@@ -1485,7 +1728,8 @@ def test_the_wheelhouse_is_delivered_per_architecture():
     ("one-stash-for-every-architecture", JENKINSFILE,
      "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                    includes",
      "stash name: 'wheelhouse',\n                    includes"),
-    ("other-labels-never-visited", JENKINSFILE, "          node(labels[i]) {\n            placed = true", "          node(agentLabel()) {\n            placed = true"),
+    ("other-labels-never-visited", JENKINSFILE, "label: { int attempt -> label }) {", "label: { int attempt -> agentLabel() }) {"),
+    ("other-label-first-wait-unbounded", JENKINSFILE, "boundFirst: true,", "boundFirst: false,"),
     ("every-arch-assumed-prepared", JENKINSFILE, "      if (!prepared[arch]) {", "      if (true) {"),
     ("docker-label-not-a-stage-label", JENKINSFILE, "[agentLabel(), dockerAgentLabel(), imageAgentLabel()]", "[agentLabel()]"),
     ("arm64-label-not-a-stage-label", JENKINSFILE, "    labels << params.ARM64_AGENT_LABEL.trim()\n", ""),
