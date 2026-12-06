@@ -179,9 +179,18 @@ def _plant(pytester, where: str, body: str) -> None:
     target.write_text(body, encoding="utf-8")
 
 
+def _at_scale_one(monkeypatch) -> None:
+    """The nested run judges bounds against the scale CI started this pytest with (a slow lane runs at 3,
+    so its lane bound is 360 s): pin it to 1 so these cases mean the same on every agent."""
+    from tests import event_wait
+    monkeypatch.delenv("RALPHD_TEST_WAIT_SCALE", raising=False)
+    monkeypatch.setattr(event_wait, "_PROCESS_SCALE", "1")
+
+
 @pytest.mark.parametrize("name", sorted(WIDENING_SPELLINGS))
-def test_the_runtime_backstop_fails_a_widened_deadline_below_e2e_however_it_is_spelt(pytester, name):
+def test_the_runtime_backstop_fails_a_widened_deadline_below_e2e_however_it_is_spelt(pytester, monkeypatch, name):
     from tests.component.docs.test_tier_shim_guard import collection_timeout_problems
+    _at_scale_one(monkeypatch)
     where = "tests/component/engine/test_planted_widening.py"
     _plant(pytester, where, WIDENING_SPELLINGS[name])
     result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where)
@@ -198,7 +207,8 @@ def test_the_runtime_backstop_fails_a_widened_deadline_below_e2e_however_it_is_s
      "import pytest\n\n@getattr(pytest.mark, 'timeout')(120)\ndef test_x():\n    pass\n"),
     ("tests/e2e/test_planted_e2e.py", WIDENING_SPELLINGS["aliased-mark-import"]),
 ]])
-def test_the_runtime_backstop_passes_a_bound_within_the_global_and_any_bound_in_e2e(pytester, where, body):
+def test_the_runtime_backstop_passes_a_bound_within_the_global_and_any_bound_in_e2e(pytester, monkeypatch, where, body):
+    _at_scale_one(monkeypatch)
     _plant(pytester, where, body)
     pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where).assert_outcomes(passed=1)
 
