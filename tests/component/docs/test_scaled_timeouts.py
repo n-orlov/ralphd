@@ -148,6 +148,8 @@ _PLANTED_CONFTEST = (
     "import sys\n"
     f"sys.path.insert(0, {str(REPO)!r})\n"
     "from tests.conftest import hermetic_environment, pytest_runtest_makereport, _scale_test_timeout  # noqa: F401\n"
+    "from tests.conftest import register_timer_guard\n"
+    "\n\ndef pytest_configure(config):\n    register_timer_guard(config)\n"
     "\n\ndef pytest_collection_modifyitems(config, items):\n"
     "    for item in items:\n"
     "        _scale_test_timeout(config, item)\n")
@@ -171,9 +173,9 @@ WIDENING_SPELLINGS = {
 }
 
 
-def _plant(pytester, where: str, body: str) -> None:
+def _plant(pytester, where: str, body: str, ini: str = "") -> None:
     pytester.makeconftest(_PLANTED_CONFTEST)
-    pytester.makeini("[pytest]\ntimeout = 120\n")
+    pytester.makeini("[pytest]\ntimeout = 120\n" + ini)
     target = pytester.path / where
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(body, encoding="utf-8")
@@ -185,6 +187,93 @@ def _at_scale_one(monkeypatch) -> None:
     from tests import event_wait
     monkeypatch.delenv("RALPHD_TEST_WAIT_SCALE", raising=False)
     monkeypatch.setattr(event_wait, "_PROCESS_SCALE", "1")
+
+
+# The marker a fixture rewrites after pytest-timeout armed its timer: what is enforced is what was armed.
+_REWRITE_FIXTURE = (
+    "\n@pytest.fixture(autouse=True)\n"
+    "def marker_for_body(request):\n"
+    "    request.node.add_marker(pytest.mark.timeout({late}), append=False)\n")
+
+
+def _marked(initial, late, extra=""):
+    return (f"import pytest\n\npytestmark = pytest.mark.timeout({initial})\n"
+            + (_REWRITE_FIXTURE.format(late=late) if late is not None else "") + extra
+            + "\n\ndef test_x():\n    print('BODY EXECUTED')\n")
+
+
+@pytest.mark.parametrize("name, initial, late, passed, errors", [
+    # the review finding's own probes: the real plugin's armed timer, then a rewritten marker
+    ("widened-then-hidden", 300, 120, 0, 1),
+    ("legal-then-widened", 120, 300, 1, 0),
+    # not in the finding: a bound within the limit stays within it when the marker is later removed
+    # (0 = no bound) or lowered, and a missing bound is not rescued by a later in-limit marker
+    ("legal-then-unbounded", 120, 0, 1, 0),
+    ("legal-then-lowered", 120, 30, 1, 0),
+    ("unbounded-then-legal", 0, 120, 0, 1),
+])
+def test_the_runtime_backstop_judges_the_timer_that_was_armed_not_the_marker_a_fixture_leaves(
+        pytester, monkeypatch, name, initial, late, passed, errors):
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_armed.py"
+    _plant(pytester, where, _marked(initial, late))
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", "-s", where)
+    result.assert_outcomes(passed=passed, errors=errors)
+    assert ("BODY EXECUTED" in result.stdout.str()) is bool(passed), name
+    if errors:
+        result.stdout.fnmatch_lines([f"*{where}: test_x runs with *above the 120 s its lane allows*"])
+
+
+def test_the_armed_timer_is_the_one_the_plugin_reports_to_its_own_hook(pytester, monkeypatch):
+    """The guard reads what `pytest_timeout_set_timer` was called with: observed here by an independent
+    wrapper on the same hook, so the planted cases above are about the real plugin's arming."""
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_probe.py"
+    _plant(pytester, where, _marked(120, 300))
+    seen = []
+
+    class Observe:
+        @pytest.hookimpl(wrapper=True)
+        def pytest_timeout_set_timer(self, item, settings):
+            seen.append(settings.timeout)
+            return (yield)
+
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where, plugins=[Observe()])
+    result.assert_outcomes(passed=1)
+    assert seen == [120]
+
+
+def test_the_runtime_backstop_fails_an_unbounded_teardown(pytester, monkeypatch):
+    """Not in the finding: a fixture that cancels the armed timer before the rest of the item's teardown
+    leaves it with nothing enforcing a deadline, which the teardown report names."""
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_cancelled.py"
+    _plant(pytester, where, (
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef cancel(request):\n"
+        "    yield\n"
+        "    request.config.pluginmanager.hook.pytest_timeout_cancel_timer(item=request.node)\n\ndef test_x():\n    pass\n"))
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where)
+    result.assert_outcomes(passed=1, errors=1)
+    result.stdout.fnmatch_lines([f"*{where}: test_x runs with no pytest-timeout bound, above the 120 s*"])
+
+
+def test_the_runtime_backstop_fails_func_only_set_by_configuration_not_only_by_marker(pytester, monkeypatch):
+    """Not in the finding: `timeout_func_only = true` in the ini leaves setup and teardown unbounded just
+    as the marker does."""
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_ini_func_only.py"
+    _plant(pytester, where, "def test_x():\n    pass\n", ini="timeout_func_only = true\n")
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where)
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines([f"*{where}: test_x* above the 120 s its lane allows*"])
+
+
+def test_a_failing_body_is_not_reported_again_for_the_timer_the_plugin_cancels(pytester, monkeypatch):
+    _at_scale_one(monkeypatch)
+    where = "tests/component/engine/test_planted_failing.py"
+    _plant(pytester, where, "def test_x():\n    assert False\n")
+    result = pytester.runpytest_inprocess(*_PLANTED_ARGS, "--timeout=120", where)
+    result.assert_outcomes(failed=1)
 
 
 @pytest.mark.parametrize("name", sorted(WIDENING_SPELLINGS))

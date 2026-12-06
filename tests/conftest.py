@@ -359,6 +359,7 @@ def pytest_configure(config):
         "fast/smoke -- applied directly to a node (task 048), never "
         "derived, unlike docker/browser/dev-layout",
     )
+    register_timer_guard(config)
 
 
 # --- the smoke and fast tiers (task 004, requirement G.8) ------------------
@@ -943,11 +944,15 @@ def pytest_runtest_makereport(item, call):
     teardown, because a test skipped before its fixtures run (`skipif`, a platform skip) never
     reaches that teardown, but its teardown report is always made."""
     report = yield
-    if call.when == "setup" and not report.failed:
-        problem = _timeout_widening_problem(item)
+    if report.failed:
+        item.stash[_REPORT_FAILED_KEY] = True
+    elif call.when in ("setup", "teardown"):
+        problem = _timeout_widening_problem(item, call.when)
         if problem:
             report.outcome = "failed"
             report.longrepr = problem
+            item.stash[_REPORT_FAILED_KEY] = True  # one report per item: teardown does not repeat it
+            item.stash[_REPORT_FAILED_KEY] = True  # one report per item: teardown does not repeat it
     if call.when == "teardown" and not report.failed:
         problem = _tier_layers.ambient_marker_runtime_problem(
             item.nodeid, item.get_closest_marker("ambient") is not None)
@@ -957,28 +962,71 @@ def pytest_runtest_makereport(item, call):
     return report
 
 
-def _timeout_widening_problem(item) -> str | None:
-    """The backstop to the collection timeout guard (F.3): below e2e, the deadline pytest-timeout
-    itself resolves for this item (its `_get_item_settings`, which reads the closest `timeout`
-    marker however it was spelt or applied, else `--timeout`, else pyproject) may not exceed its
-    lane's bound times the wait scale: pyproject's global `timeout`, or for a node in the nightly
-    lane (`_apply_nightly_lane_timeout`) that lane's bound, as before the layer move. Checked on the setup report, so a widened
-    node fails before its body runs, and a node skipped at setup fails too (the mark is still in
-    its source). A session that runs without a per-test bound (`--timeout=0`, `-p no:timeout`, no
-    ini `timeout`) has nothing to widen."""
+# The timer pytest-timeout ACTUALLY arms for an item, as `_TimerGuard` sees it: (bound, func_only,
+# live). The plugin resolves the item's settings once, when it arms the timer (at the start of the
+# protocol, covering setup, body and teardown; or, with `func_only`, only around the body), so a marker
+# a fixture or the body changes afterwards neither widens nor narrows what is enforced.
+_ARMED_KEY = pytest.StashKey[list]()
+_REPORT_FAILED_KEY = pytest.StashKey[bool]()
+
+
+class _TimerGuard:
+    """Observes `pytest_timeout_set_timer` / `pytest_timeout_cancel_timer`, the plugin's own hooks, so
+    the guard judges the deadline that was armed rather than the item's mutable marker metadata."""
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_timeout_set_timer(self, item, settings):
+        item.stash[_ARMED_KEY] = [settings.timeout, bool(settings.func_only), True]
+        return (yield)
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_timeout_cancel_timer(self, item):
+        armed = item.stash.get(_ARMED_KEY, None)
+        if armed is not None:
+            armed[2] = False
+        return (yield)
+
+
+def register_timer_guard(config) -> None:
+    """Register the observer when pytest-timeout is loaded (its hook specs exist only then, and a
+    conftest-level implementation would fail validation under `-p no:timeout`)."""
+    if config.pluginmanager.get_plugin("timeout") is not None \
+            and config.pluginmanager.get_plugin("ralphd-timer-guard") is None:
+        config.pluginmanager.register(_TimerGuard(), "ralphd-timer-guard")
+
+
+def _timeout_widening_problem(item, when: str = "setup") -> str | None:
+    """The backstop to the collection timeout guard (F.3): below e2e, the timer pytest-timeout armed
+    for this item -- not the item's marker as it reads now, which a fixture may have rewritten -- must
+    exist, cover the item's setup, body and teardown, and not exceed its lane's bound times the wait
+    scale: pyproject's global `timeout`, or for a node in the nightly lane (`_apply_nightly_lane_timeout`)
+    that lane's bound, as before the layer move. Judged on the setup report, so a widened or unbounded
+    node fails before its body runs (a node skipped at setup fails too: the mark is still in its
+    source), and again on the teardown report, which needs the same timer still running (the plugin
+    itself cancels it when the body failed, so a node that already failed is not judged again). A
+    session that runs without a per-test bound (`--timeout=0`, `-p no:timeout`, no ini `timeout`) has
+    nothing to widen."""
     config = item.config
     plugin = config.pluginmanager.get_plugin("timeout")
     ini = config.getini("timeout") if plugin is not None else None
     if not ini or not getattr(config, "_env_timeout", None):
         return None
-    try:
-        settings = plugin._get_item_settings(item)
-    except Exception as exc:  # an unreadable marker cannot be proved within the bound
-        return (f"{item.nodeid.split('::', 1)[0]}: pytest-timeout cannot read the timeout marker of "
-                f"{item.nodeid}: {exc}")
+    if when == "teardown" and item.stash.get(_REPORT_FAILED_KEY, False):
+        return None  # already reported at setup, or the body failed and the plugin cancelled its timer
     lane_bound = item.stash.get(_LANE_BOUND_KEY, float(ini))
-    return _tier_layers.timeout_widening_runtime_problem(
-        item.nodeid, settings.timeout, settings.func_only, _event_wait.scaled(float(lane_bound)))
+    allowed = _event_wait.scaled(float(lane_bound))
+    armed = item.stash.get(_ARMED_KEY, None)
+    if armed is not None and armed[2]:
+        timeout, func_only = armed[0], armed[1]
+    elif when == "teardown":
+        timeout, func_only = None, None  # cancelled before teardown: nothing bounds it
+    else:
+        timeout, func_only = None, None  # nothing armed to cover setup (no bound, or func_only)
+        with contextlib.suppress(Exception):  # only to name the reason: func_only arms later, around the body
+            settings = plugin._get_item_settings(item)
+            if settings.func_only and settings.timeout:
+                timeout, func_only = settings.timeout, True
+    return _tier_layers.timeout_widening_runtime_problem(item.nodeid, timeout, func_only, allowed)
 
 
 # `_STRIPPED_CHILD_ENV_VARS`: variables a spawned engine must never inherit
