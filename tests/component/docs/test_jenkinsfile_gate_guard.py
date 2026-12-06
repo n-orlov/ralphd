@@ -87,6 +87,12 @@ def _stage_body(code: str, name: str) -> str:
 
 # --- the checks ----------------------------------------------------------------------------
 
+# The Gate's one branch per shard of each plan: a stage on every build, in the plan's order, run when it is
+# in this build's scope and otherwise declared and skipped (skippedBranch), so a stage view never resets.
+PLAN_BRANCH = "branches[planShards[i].id] = why ? skippedBranch(planShards[i].id, why) : shardBranch(planShards[i])"
+EXTENDED_BRANCH = ("branches[allExtendedShards[i].id] = why ? skippedBranch(allExtendedShards[i].id, why) : "
+                   "shardBranch(allExtendedShards[i])")
+
 def check_shards_are_generated_from_the_plan(jenkinsfile: Path) -> list[str]:
     """No shard stage is written by hand: the Prepare stage reads the plan through
     ci/jenkins-plan.sh, the Gate stage makes one branch per plan shard, and the only
@@ -96,9 +102,9 @@ def check_shards_are_generated_from_the_plan(jenkinsfile: Path) -> list[str]:
     if "script: 'ci/jenkins-plan.sh \"$PY_IMAGE\"')" not in _stage_body(code, "Prepare"):
         problems.append("the Prepare stage does not read the shard plan (ci/jenkins-plan.sh)")
     gate = _stage_body(code, "Gate")
-    if "branches[planShards[i].id] = shardBranch(planShards[i])" not in gate:
+    if PLAN_BRANCH not in gate:
         problems.append("the Gate stage does not make one branch per plan shard")
-    if "branches[extendedShards[i].id] = shardBranch(extendedShards[i])" not in gate:
+    if EXTENDED_BRANCH not in gate:
         problems.append("the Gate stage does not make one branch per extended plan shard")
     if "ci/jenkins-plan.sh \"$PY_IMAGE\" extended" not in _stage_body(code, "Prepare"):
         problems.append("the Prepare stage does not read the extended plan (ci/jenkins-plan.sh ... extended)")
@@ -646,10 +652,14 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
         if not minutes or f"timeout(time: {minutes.group(1)}, unit: 'MINUTES')" not in call["body"]:
             problems.append(f"{name}'s body is not bounded by the minutes twoTries is told (the retry's bound)")
         if name in ("shardBranch", "laneBranch"):
+            # The stage opens before twoTries asks for a node, so parallel branches declare their stages
+            # in the map's order (a stage view's), and a retry runs inside the same stage.
+            stage = "stage(shard.id)" if name == "shardBranch" else "stage(lane.name)"
             if call["before"].split() != ["return", "{", "catchError(buildResult:", "'FAILURE',",
-                                          "stageResult:", "'FAILURE')", "{"] \
+                                          "stageResult:", "'FAILURE')", "{", stage, "{"] \
                     or set(call["after"].split()) - {"}"}:
-                problems.append(f"{name}: twoTries does not wrap the node block alone inside its catchError")
+                problems.append(f"{name}: twoTries does not wrap the node block alone inside its stage, "
+                                "inside its catchError")
         if name == "onImageAgent" and (call["before"].strip() or call["after"].strip()):
             problems.append("onImageAgent: twoTries does not wrap the node block alone")
     if "boundFirst: true" not in (_two_tries(_method(code, "prepareOtherWheelhouses")) or {}).get("args", ""):
@@ -658,8 +668,9 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
     if nodes != len(re.findall(r"\bnode\(", two + other)) + 2:
         problems.append("a node block outside twoTries (only the controller's two post blocks may hold one)")
     prepare = _stage_body(code, "Prepare")
-    if "planShards = []" not in prepare or "extendedShards = []" not in prepare:
-        problems.append("Prepare's retried node does not start from empty plans (a retry would double every shard)")
+    if ("planShards = gate" not in prepare or "allExtendedShards = full" not in prepare
+            or re.search(r"\b(?:planShards|extendedShards|allExtendedShards) <<", prepare)):
+        problems.append("Prepare's retried node does not set the plans whole from its own lists (a retry would double every shard)")
     stash = _method(code, "stashLane")
     if "if (!stashNames.contains(name))" not in stash:
         problems.append("a retried stage stashes its name twice (stashNames lists it once, the second try's stash wins)")
@@ -1127,10 +1138,10 @@ def selections(jenkinsfile: Path, tier_script: Path, plan: Mapping,
     and the fixed gate lanes, read from the tier script's arm of the lane's id."""
     code = _code(jenkinsfile.read_text())
     out = {f"plan:{name}": sel["marker"] for name, sel in plan["selections"].items()}
-    if "branches[planShards[i].id] = shardBranch(planShards[i])" not in _stage_body(code, "Gate"):
+    if PLAN_BRANCH not in _stage_body(code, "Gate"):
         out = {}                                  # the plan's shards are not run at all
     extended = json.loads(extended_plan.read_text(encoding="utf-8"))
-    if "shardBranch(extendedShards[i])" in _stage_body(code, "Gate"):
+    if "shardBranch(allExtendedShards[i])" in _stage_body(code, "Gate"):
         out.update({f"extended:{name}": sel["marker"] for name, sel in extended["selections"].items()})
     lists = re.findall(r"def GATE_LANES = \[(.*?)\n\]", code, re.S)
     script = tier_script.read_text()
@@ -1290,11 +1301,14 @@ def test_the_six_install_variants_run_in_the_full_matrix(membership):
 def test_the_full_matrix_runs_only_when_extended_or_nightly():
     code = _code(JENKINSFILE.read_text())
     gate = _stage_body(code, "Gate")
-    # The extended shards are put into the gate's map in the same loop, selected by stageSelected.
-    assert "shardBranch(extendedShards[i])" in gate
-    # extendedShards is read from the plan only when CI_NIGHTLY is true (the full matrix).
-    start = code.index("planShards.size() + ' shards in the plan'")
-    assert 0 < code.index("if (env.CI_NIGHTLY == 'true') {", start) - start < code.index("extendedShards << [") - start
+    # Every extended shard is a stage of the gate's map; it runs only in the full matrix (outOfScope skips
+    # it otherwise), and extendedShards, what the build runs, is the extended plan only then.
+    assert EXTENDED_BRANCH in gate
+    assert "outOfScope([allExtendedShards[i].id, allExtendedShards[i].selection, 'extended'], true)" in gate
+    scope = _method(code, "outOfScope")
+    assert "if (ext && env.CI_NIGHTLY != 'true') {" in scope
+    assert "extendedShards = nightly ? full : []" in _stage_body(code, "Prepare")
+    assert "env.CI_NIGHTLY = nightly ? 'true' : 'false'" in code
     assert "params.EXTENDED ||" in code
 
 
@@ -1325,8 +1339,7 @@ HAND_WRITTEN_STAGE = ("          branches['component-99'] = { stage('component-9
 @pytest.mark.parametrize("name,old,new", [
     ("hand-written-shard-stage", "          parallel branches\n", HAND_WRITTEN_STAGE),
     ("shard-stage-in-a-hand-written-loop",
-     "branches[planShards[i].id] = shardBranch(planShards[i])",
-     "branches['unit-01'] = shardBranch(planShards[i])"),
+     PLAN_BRANCH, "branches['unit-01'] = shardBranch(planShards[i])"),
     ("shards-not-from-the-plan", "script: 'ci/jenkins-plan.sh", "script: 'ci/jenkins-nothing.sh"),
 ])
 def test_a_shard_stage_not_generated_from_the_plan_fails(tmp_path, name, old, new):
@@ -1512,8 +1525,14 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
      "twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->",
      "def nodeLabel = laneLabel(lane)\n      node(nodeLabel) {"),
     ("work-before-the-lane-node", "      twoTries(name: lane.name", "      sh 'ci/jenkins-reap.sh'\n      twoTries(name: lane.name"),
-    ("work-after-the-shard-node", "          }\n      }\n    }\n  }\n}\n\n// A fixed lane",
-     "          }\n      }\n      sh 'true'\n    }\n  }\n}\n\n// A fixed lane"),
+    ("work-after-the-shard-node", "        }\n      }\n    }\n  }\n}\n\n// A fixed lane",
+     "        }\n        sh 'true'\n      }\n    }\n  }\n}\n\n// A fixed lane"),
+    ("shard-stage-inside-the-node",
+     "      stage(shard.id) {\n        twoTries(name: shard.id, minutes: shardMinutes(shard),\n"
+     "                 label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->\n",
+     "      twoTries(name: shard.id, minutes: shardMinutes(shard),\n"
+     "                 label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->\n"
+     "        stage(shard.id) {\n"),
     ("shard-body-unbounded", "timeout(time: shardMinutes(shard), unit: 'MINUTES') {", "if (true) {"),
     ("image-step-not-retried",
      "twoTries(name: 'Prepare images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->",
@@ -1525,7 +1544,7 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
      "twoTries(name: 'Prepare wheelhouse (' + label + ')', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,\n"
      "               label: { int attempt -> label }) { String nodeLabel ->", "node(label) {"),
     ("retried-stash-listed-twice", "  if (!stashNames.contains(name)) {\n    stashNames << name\n  }", "  stashNames << name"),
-    ("prepare-retry-doubles-the-plan", "              planShards = []\n", ""),
+    ("prepare-retry-doubles-the-plan", "                  gate << [id: f[0]", "                  planShards << [id: f[0]"),
 ])
 def test_a_retry_that_is_not_once_on_another_agent_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name)
@@ -1655,8 +1674,8 @@ def test_a_planted_prepare_that_builds_an_image_outside_imageset_fails(tmp_path)
      "            }\n          }\n"),
     ("image-step-inside-a-node", "          prepareImages()\n",
      "          node(agentLabel()) {\n            prepareImages()\n          }\n"),
-    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A failed step runs once more",
-     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A failed step runs once more"),
+    ("prepare-holds-a-stage-agent", "      agent none\n      steps {\n        script {\n          // A Prepare that fails",
+     "      agent { label agentLabel() }\n      steps {\n        script {\n          // A Prepare that fails"),
     ("images-job-awaited-in-a-node", "  onImageAgent {\n    missing = missingImages(plats)\n    if (missing) {",
      "  onImageAgent {\n    build job: imagesJob(), wait: true\n    missing = missingImages(plats)\n    if (missing) {"),
     ("image-step-on-two-nodes-at-once", "      checkout scm\n      sh 'ci/jenkins-reap.sh'\n      sh 'git clean -ffdxq'\n      body()\n",
@@ -1705,7 +1724,7 @@ def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source
     ("shard-without-a-wheelhouse", JENKINSFILE, "withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)",
      "withEnv(['WHEELHOUSE=']) {\n                      sh shardCommand(shard)"),
     ("lane-does-not-mount-it", LANE_SCRIPT, '-v "$WHEELHOUSE:$WHEELHOUSE:ro" -e WHEELHOUSE', '-e WHEELHOUSE'),
-    ("prepare-does-not-build-it", JENKINSFILE, "lock').trim()\n              sh 'ci/jenkins-wheelhouse.sh build'\n", "lock').trim()\n"),
+    ("prepare-does-not-build-it", JENKINSFILE, "lock').trim()\n                sh 'ci/jenkins-wheelhouse.sh build'\n", "lock').trim()\n"),
 ])
 def test_a_planted_shard_stage_or_lane_that_installs_without_the_offline_wheelhouse_fails(
         tmp_path, name, source, old, new):
@@ -1726,8 +1745,8 @@ def test_the_wheelhouse_is_delivered_per_architecture():
 @pytest.mark.parametrize("name,source,old,new", [
     ("prepare-skips-the-other-labels", JENKINSFILE, "          prepareOtherWheelhouses(prepared)\n", ""),
     ("one-stash-for-every-architecture", JENKINSFILE,
-     "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                    includes",
-     "stash name: 'wheelhouse',\n                    includes"),
+     "stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),\n                      includes",
+     "stash name: 'wheelhouse',\n                      includes"),
     ("other-labels-never-visited", JENKINSFILE, "label: { int attempt -> label }) {", "label: { int attempt -> agentLabel() }) {"),
     ("other-label-first-wait-unbounded", JENKINSFILE, "boundFirst: true,", "boundFirst: false,"),
     ("every-arch-assumed-prepared", JENKINSFILE, "      if (!prepared[arch]) {", "      if (true) {"),
@@ -1845,8 +1864,7 @@ def test_a_selection_narrowed_so_a_real_layer_is_left_out_fails_the_union(tmp_pa
 
 
 def test_a_gate_that_stops_running_the_plans_shards_fails_the_union(tmp_path, plan, membership):
-    planted = _plant(tmp_path, JENKINSFILE, "branches[planShards[i].id] = shardBranch(planShards[i])",
-                     "echo 'no shards'", name="no-shards")
+    planted = _plant(tmp_path, JENKINSFILE, PLAN_BRANCH, "echo 'no shards'", name="no-shards")
     assert check_union_is_every_collected_node(planted, TIER_SCRIPT, plan, membership)
 
 

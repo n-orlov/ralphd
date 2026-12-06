@@ -365,10 +365,12 @@ def test_the_n_of_m_line_counts_the_gate_and_the_extended_shards_each_once():
 def test_risky_paths_still_runs_when_no_stage_is_selected_and_when_it_is_named():
     text = JENKINSFILE.read_text()
     risky = re.search(r"stage\('Risky paths'\) \{(.*?)steps \{", text, re.S).group(1)
-    assert "expression { stageSelected(['risky']) || onlyStages().isEmpty() }" in risky
+    assert "expression { env.PREPARE_FAILED != 'true' && (stageSelected(['risky']) || onlyStages().isEmpty()) }" in risky
 
 
 def test_a_selection_naming_nothing_is_an_error_not_a_green_empty_build():
     text = JENKINSFILE.read_text()
     assert "which no stage of this build answers to" in text
-    assert "ONLY_STAGES selects no Gate stage" in text
+    # A selection of only other stages (the arm64 ones, Risky paths) still declares every Gate stage, each
+    # skipped, never an empty parallel map.
+    assert "'ONLY_STAGES does not select it'" in text

@@ -22,7 +22,11 @@
 // ci/extended-plan.json (ci/extended_plan.py) on node(EXTENDED_AGENT_LABEL), and the arm64 image
 // and worker. They all start together at the head of the one parallel map, so a cheap stage
 // fails within minutes and the slowest shard, not the sum of the stages, sets the wall time.
-// ONLY_STAGES runs chosen stages alone. The last stage, Risky paths, reports whether
+// ONLY_STAGES runs chosen stages alone. Gate declares every stage any build can run (the extended
+// shards, the lanes, the plan shards), each opened before it asks for a node, in one fixed order, so
+// a stage view never resets: a stage outside this build's scope (the full matrix off, ONLY_STAGES,
+// a failed Prepare) still appears, with a body that says it was skipped. One build of a branch runs
+// at a time (disableConcurrentBuilds); a newer one queues. The last stage, Risky paths, reports whether
 // the diff against main needs that matrix (ci/risky-paths). The controller (post { always })
 // unstashes every shard's results, merges the JUnit XML, combines the per-shard
 // coverage files and prints "N/M shards passed". Reports are Jenkins HTML reports on
@@ -41,8 +45,12 @@ import groovy.transform.Field
 @Field def shardResults = [:]
 // The stashes the controller unstashes: one per shard and lane.
 @Field def stashNames = []
-// What the full matrix's extended shards run, taken from ci/extended-plan.json in Prepare.
+// What the full matrix's extended shards run, taken from ci/extended-plan.json in Prepare: empty
+// unless the full matrix runs in this build.
 @Field def extendedShards = []
+// Every extended shard of ci/extended-plan.json, whether or not this build runs them: the stages Gate
+// declares (a build outside the full matrix shows them skipped).
+@Field def allExtendedShards = []
 
 // Each gate shard stage's bound, in minutes.
 @Field def SHARD_MINUTES = 30
@@ -893,15 +901,18 @@ def stashLane(String id) {
 // its junit and its coverage file (named by the shard id) stashed in `finally`. twoTries
 // wraps the node block alone: any failure runs this shard once more on another node, and
 // the second try's stash and result are the ones the controller reads. Stages are
-// generated from the plan, never written by hand.
+// generated from the plan, never written by hand. The stage opens before twoTries asks for
+// a node: a parallel branch declares its stage when it starts, in the map's order, never when
+// an agent is free, so a stage view shows the same stages in the same order every build, and a
+// retry runs inside the same stage.
 def shardBranch(Map shard) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
       // One label per try: the node() it asks for and the event-wait scale of that class, so a
       // retry on FALLBACK_AGENT_LABEL takes the fallback class's scale, not the first try's.
-      twoTries(name: shard.id, minutes: shardMinutes(shard),
-               label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->
-          stage(shard.id) {
+      stage(shard.id) {
+        twoTries(name: shard.id, minutes: shardMinutes(shard),
+                 label: { int attempt -> shardAttemptLabel(shard, attempt) }) { String nodeLabel ->
             // Per-shard names, so another shard on this host never reaps this one's containers.
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + shard.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + shard.id,
@@ -937,18 +948,19 @@ def shardBranch(Map shard) {
                 run()
               }
             }
-          }
+        }
       }
     }
   }
 }
 
-// A fixed lane (lint, the browser lanes, the full matrix's e2e lane): the same shape.
+// A fixed lane (lint, the browser lanes, the full matrix's e2e lane): the same shape, the stage
+// opened before twoTries, as a shard's.
 def laneBranch(Map lane) {
   return {
     catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-      twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->
-          stage(lane.name) {
+      stage(lane.name) {
+        twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
                      'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)]) {
@@ -984,8 +996,35 @@ def laneBranch(Map lane) {
                 run()
               }
             }
-          }
+        }
       }
+    }
+  }
+}
+
+// Why a Gate stage does not run in this build ('' when it does): Prepare failed, the full matrix
+// is off (an extended shard outside EXTENDED and the nightly timer), or ONLY_STAGES leaves it out.
+// `names` are the stage's id, its selection and its group, as stageSelected reads them.
+def outOfScope(List names, boolean ext) {
+  if (env.PREPARE_FAILED == 'true') {
+    return 'Prepare failed'
+  }
+  if (ext && env.CI_NIGHTLY != 'true') {
+    return 'the full matrix is off'
+  }
+  if (!stageSelected(names)) {
+    return 'ONLY_STAGES does not select it'
+  }
+  return ''
+}
+
+// A Gate stage this build does not run: declared all the same, so every build shows the same
+// stages in the same order, with a body that only says why it was skipped. (Utils.markStageSkippedForConditional
+// would draw it as skipped, but it is not on the sandbox's allow list.)
+def skippedBranch(String name, String why) {
+  return {
+    stage(name) {
+      echo 'skipped: not in this build\'s scope (' + why + ')'
     }
   }
 }
@@ -998,6 +1037,9 @@ pipeline {
     timestamps()
     buildDiscarder(logRotator(numToKeepStr: '30'))
     timeout(time: 420, unit: 'MINUTES')   // ceiling; shards and lanes carry their own
+    // One build of a branch at a time: a newer one queues behind it (the agents and the L2 locks
+    // are shared, and a stage view reads one build's stages after another's).
+    disableConcurrentBuilds()
     // This job's next build of a branch reads allure-history/ (the pattern
     // matches the copier's absolute name).
     copyArtifactPermission('/ralphd/ci/*')
@@ -1068,92 +1110,108 @@ pipeline {
       agent none
       steps {
         script {
-          // A failed step runs once more on another node of the label (twoTries), as a shard does; it starts
-          // from the plans' empty lists, so the retry never doubles a shard.
-          twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->
-            timeout(time: PREPARE_MINUTES, unit: 'MINUTES') {
-              planShards = []
-              extendedShards = []
-              env.GIT_COMMIT = checkout(scm).GIT_COMMIT
-              def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
-              env.CI_NIGHTLY = nightly ? 'true' : 'false'
-              // The scripts read the registry from the environment: the site default reaches them as the parameter does.
-              env.IMAGE_REGISTRY = imageRegistry()
-              // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
-              env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
-              if (nightly) {
-                currentBuild.description = 'nightly'
-              }
-              // The workspace persists between builds: hand back what the last
-              // one's containers wrote, then start from the checkout alone.
-              sh 'ci/jenkins-reap.sh'
-              sh 'git clean -ffdxq'
-              // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
-              // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
-              env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
-              sh 'ci/jenkins-wheelhouse.sh build'
-              sh 'ci/jenkins-wheelhouse.sh stage'
-              stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
-                    includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
-              env.PREPARE_ARCH = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
-              // The gate's shards, from the checked-in plan (cut again when SHARD_TARGET_SECONDS or SHARD_COUNT is set).
-              def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
-              for (int i = 0; i < lines.size(); i++) {
-                def f = lines[i].trim().split('\t')
-                if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
-                  error('the shard plan printed a line that is not a shard: ' + lines[i])
+          // A Prepare that fails ends the build red, but not here: the stage is marked failed, and Gate
+          // still declares every stage it knows from the plans, each skipped ("Prepare failed"), so a
+          // stage view keeps its columns. PREPARE_FAILED stays true until Prepare's last step passed.
+          env.PREPARE_FAILED = 'true'
+          catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+            // A failed step runs once more on another node of the label (twoTries), as a shard does. The plans
+            // are read into lists of their own and set whole, so the retry never doubles a shard, and a retry
+            // that fails before it reads them keeps the first try's.
+            twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->
+              timeout(time: PREPARE_MINUTES, unit: 'MINUTES') {
+                env.GIT_COMMIT = checkout(scm).GIT_COMMIT
+                def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+                env.CI_NIGHTLY = nightly ? 'true' : 'false'
+                // The scripts read the registry from the environment: the site default reaches them as the parameter does.
+                env.IMAGE_REGISTRY = imageRegistry()
+                // The docker tier tags its images ralphd:test-<RALPHD_RUN_ID>.
+                env.RALPHD_RUN_ID = 'ci-' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-')
+                if (nightly) {
+                  currentBuild.description = 'nightly'
                 }
-                // a docker gate shard drives a docker host: heavy-io; a unit or component shard is CPU-heavy:
-                // busy, a slot only on a gate worker (ioExclusion)
-                planShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
-                               io: f[3] == 'true' ? 'heavy-io' : 'busy']
-              }
-              echo planShards.size() + ' shards in the plan'
-              // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement.
-              if (env.CI_NIGHTLY == 'true') {
+                // The workspace persists between builds: hand back what the last
+                // one's containers wrote, then start from the checkout alone.
+                sh 'ci/jenkins-reap.sh'
+                sh 'git clean -ffdxq'
+                // The plans first, before the wheelhouse and the images, so a later failure still leaves Gate
+                // every stage name. The gate's shards, from the checked-in plan (cut again when
+                // SHARD_TARGET_SECONDS or SHARD_COUNT is set).
+                def gate = []
+                def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
+                for (int i = 0; i < lines.size(); i++) {
+                  def f = lines[i].trim().split('\t')
+                  if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                    error('the shard plan printed a line that is not a shard: ' + lines[i])
+                  }
+                  // a docker gate shard drives a docker host: heavy-io; a unit or component shard is CPU-heavy:
+                  // busy, a slot only on a gate worker (ioExclusion)
+                  gate << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                           io: f[3] == 'true' ? 'heavy-io' : 'busy']
+                }
+                // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement. Read on
+                // every build, so Gate declares them all; they run only when the full matrix is on.
+                def full = []
                 def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
                 for (int i = 0; i < ext.size(); i++) {
                   def f = ext[i].trim().split('\t')
                   if (f.size() < 14 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
                     error('the extended plan printed a line that is not a shard: ' + ext[i])
                   }
-                  extendedShards << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
-                                     l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
-                                     pids: f[10], minutes: f[11] as int, placement: f[12], io: f[13], ext: true]
+                  full << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
+                           l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
+                           pids: f[10], minutes: f[11] as int, placement: f[12], io: f[13], ext: true]
                 }
-                echo extendedShards.size() + ' extended shards in the plan'
-              }
-              // A selection naming nothing this build knows is a typing mistake, never a green empty build.
-              def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
-              for (int i = 0; i < GATE_LANES.size(); i++) {
-                known << GATE_LANES[i].id
-              }
-              def planned = planShards + extendedShards
-              for (int i = 0; i < planned.size(); i++) {
-                known << planned[i].id
-                known << planned[i].selection
-              }
-              def named = onlyStages()
-              def unknown = []
-              for (int j = 0; j < named.size(); j++) {
-                if (!known.contains(named[j])) {
-                  unknown << named[j]
+                planShards = gate
+                allExtendedShards = full
+                extendedShards = nightly ? full : []
+                echo planShards.size() + ' shards in the plan'
+                echo allExtendedShards.size() + ' extended shards in the plan' + (nightly ? '' : ' (declared, not run: the full matrix is off)')
+                // A selection naming nothing this build knows is a typing mistake, never a green empty build.
+                def known = ['gate', 'extended', 'arm64', 'risky', 'arm64-image', 'arm64-worker']
+                for (int i = 0; i < GATE_LANES.size(); i++) {
+                  known << GATE_LANES[i].id
                 }
-              }
-              if (unknown) {
-                error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+                def planned = planShards + allExtendedShards
+                for (int i = 0; i < planned.size(); i++) {
+                  known << planned[i].id
+                  known << planned[i].selection
+                }
+                def named = onlyStages()
+                def unknown = []
+                for (int j = 0; j < named.size(); j++) {
+                  if (!known.contains(named[j])) {
+                    unknown << named[j]
+                  }
+                }
+                if (unknown) {
+                  error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
+                }
+                // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
+                // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
+                env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+                sh 'ci/jenkins-wheelhouse.sh build'
+                sh 'ci/jenkins-wheelhouse.sh stage'
+                stash name: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-name').trim(),
+                      includes: sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh stash-includes').trim()
+                env.PREPARE_ARCH = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh arch').trim()
               }
             }
+            // Outside any node from here: each step takes a node of its own label and releases it.
+            // The same wheelhouse, on one node of each other stage label, so an agent of another
+            // architecture has a wheelhouse built for it.
+            def prepared = [:]
+            prepared[env.PREPARE_ARCH] = true
+            prepareOtherWheelhouses(prepared)
+            // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on nodes of the image
+            // label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
+            prepareImages()
+            env.PREPARE_FAILED = 'false'
           }
-          // Outside any node from here: each step takes a node of its own label and releases it.
-          // The same wheelhouse, on one node of each other stage label, so an agent of another
-          // architecture has a wheelhouse built for it.
-          def prepared = [:]
-          prepared[env.PREPARE_ARCH] = true
-          prepareOtherWheelhouses(prepared)
-          // Every image, once per build, through ImageSet (ci/jenkins-images.sh), on nodes of the image
-          // label. The stages that run them queue there, or pull them from IMAGE_REGISTRY.
-          prepareImages()
+          if (env.PREPARE_FAILED == 'true') {
+            echo 'Prepare failed: Gate declares the ' + (planShards.size() + allExtendedShards.size() + GATE_LANES.size()) +
+                 ' stages it knows, each skipped, and the build ends FAILURE'
+          }
         }
       }
     }
@@ -1167,33 +1225,29 @@ pipeline {
           steps {
             script {
               def branches = [:]
-              // The head of the map: the extended shards (the plan lists the longest first), then the
-              // gate's lanes and shards. All start together, beside the Arm64 stage.
-              for (int i = 0; i < extendedShards.size(); i++) {
-                if (stageSelected([extendedShards[i].id, extendedShards[i].selection, 'extended'])) {
-                  branches[extendedShards[i].id] = shardBranch(extendedShards[i])
-                }
+              // Every stage any build of this commit can run, declared in one fixed order, whether
+              // or not this build runs it (outOfScope, skippedBranch): the extended shards (the plan
+              // lists the longest first), then the gate's lanes and shards. All start together,
+              // beside the Arm64 stage.
+              for (int i = 0; i < allExtendedShards.size(); i++) {
+                def why = outOfScope([allExtendedShards[i].id, allExtendedShards[i].selection, 'extended'], true)
+                branches[allExtendedShards[i].id] = why ? skippedBranch(allExtendedShards[i].id, why) : shardBranch(allExtendedShards[i])
               }
               for (int i = 0; i < GATE_LANES.size(); i++) {
-                if (GATE_LANES[i].first && stageSelected([GATE_LANES[i].id, 'gate'])) {
-                  branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+                if (GATE_LANES[i].first) {
+                  def why = outOfScope([GATE_LANES[i].id, 'gate'], false)
+                  branches[GATE_LANES[i].name] = why ? skippedBranch(GATE_LANES[i].name, why) : laneBranch(GATE_LANES[i])
                 }
               }
               for (int i = 0; i < planShards.size(); i++) {
-                if (stageSelected([planShards[i].id, planShards[i].selection, 'gate'])) {
-                  branches[planShards[i].id] = shardBranch(planShards[i])
-                }
+                def why = outOfScope([planShards[i].id, planShards[i].selection, 'gate'], false)
+                branches[planShards[i].id] = why ? skippedBranch(planShards[i].id, why) : shardBranch(planShards[i])
               }
               for (int i = 0; i < GATE_LANES.size(); i++) {
-                if (!GATE_LANES[i].first && stageSelected([GATE_LANES[i].id, 'gate'])) {
-                  branches[GATE_LANES[i].name] = laneBranch(GATE_LANES[i])
+                if (!GATE_LANES[i].first) {
+                  def why = outOfScope([GATE_LANES[i].id, 'gate'], false)
+                  branches[GATE_LANES[i].name] = why ? skippedBranch(GATE_LANES[i].name, why) : laneBranch(GATE_LANES[i])
                 }
-              }
-              if (branches.isEmpty()) {
-                // ONLY_STAGES named only other stages (the arm64 ones, Risky paths); Prepare has
-                // already refused a name that matches nothing at all.
-                echo 'ONLY_STAGES selects no Gate stage'
-                return
               }
               parallel branches
             }
@@ -1212,6 +1266,7 @@ pipeline {
             beforeAgent true
             allOf {
               environment name: 'CI_NIGHTLY', value: 'true'
+              expression { env.PREPARE_FAILED != 'true' }
               expression { params.ARM64_AGENT_LABEL?.trim() }
               expression { stageSelected(['arm64-image', 'arm64-worker', 'arm64']) }
             }
@@ -1262,7 +1317,7 @@ pipeline {
     stage('Risky paths') {
       when {
         beforeAgent true
-        expression { stageSelected(['risky']) || onlyStages().isEmpty() }
+        expression { env.PREPARE_FAILED != 'true' && (stageSelected(['risky']) || onlyStages().isEmpty()) }
       }
       agent { label agentLabel() }
       steps {
