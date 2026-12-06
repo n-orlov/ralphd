@@ -1370,8 +1370,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +4 cases: l2client wait-workers keeps waiting through a controller reply that is not JSON yet
     # -> fast 11679, smoke 9640.
     # +1 case: a failed L2 bring-up carries the tail of the controller's own log -> fast 11680, smoke 9641.
-    "fast": {"tests": 11680, "modules": 636},
-    "smoke": {"tests": 9641, "modules": 505},
+    # +39 cases: every node block runs once more on another agent on any failure, a pass on the retry is
+    # reported, and every node block removes its job workspace (the Jenkinsfile guards) -> fast 11718, smoke 9678.
+    # both -> fast 11719, smoke 9679.
+    "fast": {"tests": 11719, "modules": 636},
+    "smoke": {"tests": 9679, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1409,7 +1412,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # fixes' retry tests, measured -> 1550/83.
     # The Docker Hub login's guard (eight tests in test_jenkinsfile_guard.py), measured -> 1645/83.
     # The native-arch image split's unit guards (Prepare one node at a time, no push from ralphd/ci), measured -> 1653/83.
-    "unit": {"tests": 1653, "modules": 83},
+    # The notify check's workspace-removed-before-the-message arm, measured -> 1654/83.
+    "unit": {"tests": 1654, "modules": 83},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1565,7 +1569,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +12 cases / +1 module: the Jenkinsfile split()-array guard -> 10046/552.
     # +4 cases: the l2client wait-workers startup race -> 10050.
     # +1 case: a failed L2 bring-up carries the controller's log tail -> 10051.
-    "component": {"tests": 10051, "modules": 552},
+    # +38 cases: one retry on another agent for every node block, the retried-stage report and the
+    # workspace cleanup (test_jenkinsfile_gate_guard.py) -> 10088.
+    # both -> 10089.
+    "component": {"tests": 10089, "modules": 552},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

@@ -1,8 +1,10 @@
 """The Jenkinsfile as the structure guards read it.
 
 The Docker Hub login (withDockerAuth, authNode) is a transparent wrapper around the pipeline's nodes and
-stage steps. It is checked on its own (test_docker_hub_login_* in tests/unit/test_jenkinsfile_guard.py);
-every other structure guard reads the pipeline without it, so its stage bodies keep their shape.
+stage steps; authNode also removes the node's job workspace when its block ends. Both are checked on their
+own (test_docker_hub_login_* in tests/unit/test_jenkinsfile_guard.py, the workspace cleanup in
+tests/component/docs/test_jenkinsfile_gate_guard.py); every other structure guard reads the pipeline without
+them, so its stage bodies keep their shape.
 """
 from __future__ import annotations
 
@@ -45,10 +47,10 @@ def _without_docker_auth(code: str) -> str:
 
 def outside_nodes(code: str) -> str:
     """What `code` runs holding no executor: the text without every block that takes a node (`node(…) {`,
-    `authNode(…) {`, `onImageAgent {`, `onNode(…) {`). A step here that waits on another build or a
-    node of its own waits without keeping one this build already holds."""
+    `authNode(…) {`, `twoTries(…) {`, `onImageAgent {`, `onNode(…) {`). A step here that waits on another
+    build or a node of its own waits without keeping one this build already holds."""
     while True:
-        m = re.search(r"\b(?:node|authNode|onNode)\((?:[^()]|\([^()]*\))*\)\s*\{|\bonImageAgent\s*\{", code)
+        m = re.search(r"\b(?:node|authNode|onNode|twoTries)\((?:[^()]|\([^()]*\))*\)\s*\{|\bonImageAgent\s*\{", code)
         if not m:
             return code
         code = code[:m.start()] + code[_close_of(code, m.end() - 1) + 1:]
