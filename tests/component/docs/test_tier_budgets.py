@@ -1369,8 +1369,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> fast 11675/636, smoke 9636/505.
     # +4 cases: l2client wait-workers keeps waiting through a controller reply that is not JSON yet
     # -> fast 11679, smoke 9640.
-    "fast": {"tests": 11679, "modules": 636},
-    "smoke": {"tests": 9640, "modules": 505},
+    # +1 case: a failed L2 bring-up carries the tail of the controller's own log -> fast 11680, smoke 9641.
+    "fast": {"tests": 11680, "modules": 636},
+    "smoke": {"tests": 9641, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1563,7 +1564,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +7 argument-blind and SIGALRM-mask interference cases (cure-01-01-9 second retry) -> 10034.
     # +12 cases / +1 module: the Jenkinsfile split()-array guard -> 10046/552.
     # +4 cases: the l2client wait-workers startup race -> 10050.
-    "component": {"tests": 10050, "modules": 552},
+    # +1 case: a failed L2 bring-up carries the controller's log tail -> 10051.
+    "component": {"tests": 10051, "modules": 552},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
