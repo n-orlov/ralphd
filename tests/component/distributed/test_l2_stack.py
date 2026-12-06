@@ -113,6 +113,23 @@ def test_a_failed_bring_up_still_tears_down_what_it_made(rig):
     assert daemon.objects() == []
 
 
+def test_a_bring_up_the_controller_fails_says_what_the_controller_logged(rig):
+    """A controller answering 500 keeps its traceback in its own log: the bring-up failure carries
+    that log's tail, so the next such failure explains itself."""
+    daemon = rig[0]
+    daemon.fail.append(lambda h, a: Result(1, "", '{"last_seen": "HTTP 500"}')
+                       if a[0] == "exec" and "wait-workers" in a else None)
+    daemon.fail.append(lambda h, a: Result(0, "", "TypeError: get_logger() takes 1 positional\n")
+                       if a[0] == "logs" else None)
+    with pytest.raises(l2.DockerError) as err, up(rig, attempt="att-1"):
+        pass
+    msg = str(err.value)
+    assert "HTTP 500" in msg and "controller logs" in msg and "get_logger()" in msg
+    logs = daemon.commands("logs")
+    assert logs and logs[0][1][-1] == "l2-att-1-controller"
+    assert daemon.objects() == []
+
+
 def test_teardown_that_leaves_an_object_behind_is_an_error_not_a_pass(rig):
     daemon = rig[0]
     daemon.refuse_rm = True
