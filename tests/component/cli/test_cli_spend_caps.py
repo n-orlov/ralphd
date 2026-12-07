@@ -51,12 +51,23 @@ def _template(ctl: Ctl, caps: str) -> None:
 
 
 def test_the_valid_keys_are_the_nine_model_hats_and_total():
-    # (the name predates v0.40.2's tenth hat, `brief`; it is kept so the
-    # node keeps its smoke/fast membership in tests/data/layers/)
+    # (the name predates v0.40.2's tenth hat, `brief` and v0.41's eleventh,
+    # `resolver`; it is kept so the node keeps its smoke/fast membership in
+    # tests/data/layers/)
     assert set(CAP_KEYS) == {"planning", "worker", "verify", "review", "plan_review",
                              "reflect", "router", "steer", "verdict_gate", "brief",
-                             "total"}
-    assert len(CAP_KEYS) == 11
+                             "resolver", "total"}
+    assert len(CAP_KEYS) == 12
+
+
+@pytest.mark.parametrize("level,flag", [
+    ("overall", "--spend-cap"), ("per_approach", "--spend-cap-approach")])
+def test_a_resolver_cap_is_accepted_and_recorded(ctl, level, flag):
+    # v0.41 B.1: `resolver` is a hat cap key like any other.
+    res = _start(ctl, "caps-resolver", flag, "resolver=3")
+    assert res.returncode == 0, res.stderr
+    assert _job(ctl, "caps-resolver")["spend_caps"] == {
+        level: {"resolver": {"usd": 3.0, "source": "flag"}}}
 
 
 @pytest.mark.parametrize("flag", ["--spend-cap", "--spend-cap-approach"])

@@ -33,6 +33,61 @@ def imageRegistry() {
   return (params.IMAGE_REGISTRY ?: env.RALPHD_CI_IMAGE_REGISTRY ?: '').trim()
 }
 
+// The site's dependency cache (docs/ci.md "The dependency cache"): a pip index, an npm registry and the URL
+// that answers 2xx while the cache is up. Each is a build parameter, else the site's RALPHD_CI_* variable.
+def depsPipIndexUrl() {
+  return (params.DEPS_PIP_INDEX_URL ?: env.RALPHD_CI_PIP_INDEX_URL ?: '').trim()
+}
+
+def depsNpmRegistry() {
+  return (params.DEPS_NPM_REGISTRY ?: env.RALPHD_CI_NPM_REGISTRY ?: '').trim()
+}
+
+def depsHealthUrl() {
+  return (params.DEPS_HEALTH_URL ?: env.RALPHD_CI_DEPS_HEALTH_URL ?: '').trim()
+}
+
+// This build's one decision (ci/jenkins-deps-cache.sh, ci/deps_cache.py), taken on its first node: the cache is used only when
+// it is configured and its one bounded health request answered 2xx, or when no health URL is set. Anything
+// else logs one fallback line and the whole build uses the public indexes. Sets CI_DEPS_PIP_INDEX_URL and
+// CI_DEPS_NPM_REGISTRY for every later node of the build (the wheelhouse, the images); empty means the public index.
+// Any later node of the build keeps the first decision. Triggered with DEPS_DECIDED (the Jenkinsfile's Prepare, on
+// a registry miss), the build takes the parent's decision as it is and makes no request of its own.
+def decideDepsCache() {
+  if (env.CI_DEPS_DECIDED == 'true') {
+    return
+  }
+  if (params.DEPS_DECIDED) {
+    // Triggered by a build that already decided (the Jenkinsfile's Prepare): its choice, as it is. No health
+    // request and no site value: an empty index is the public one, so a parent's fallback stays a fallback.
+    env.CI_DEPS_PIP_INDEX_URL = (params.DEPS_PIP_INDEX_URL ?: '').trim()
+    env.CI_DEPS_NPM_REGISTRY = (params.DEPS_NPM_REGISTRY ?: '').trim()
+    env.CI_DEPS_DECIDED = 'true'
+    return
+  }
+  def chosen = [CI_DEPS_PIP_INDEX_URL: '', CI_DEPS_NPM_REGISTRY: '']
+  withEnv(['DEPS_PIP_INDEX_URL=' + depsPipIndexUrl(), 'DEPS_NPM_REGISTRY=' + depsNpmRegistry(),
+           'DEPS_HEALTH_URL=' + depsHealthUrl()]) {
+    try {
+      def lines = sh(returnStdout: true, script: 'ci/jenkins-deps-cache.sh').trim().split('\n')
+      for (int i = 0; i < lines.size(); i++) {
+        def at = lines[i].indexOf('=')
+        if (at > 0 && chosen.containsKey(lines[i].substring(0, at).trim())) {
+          chosen[lines[i].substring(0, at).trim()] = lines[i].substring(at + 1).trim()
+        }
+      }
+    } catch (err) {
+      if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+        throw err  // an abort or a timeout, not a failed check
+      }
+      echo 'dependency cache: the health check could not run (' + err + '); this build uses the public package indexes'
+    }
+  }
+  env.CI_DEPS_PIP_INDEX_URL = chosen.CI_DEPS_PIP_INDEX_URL
+  env.CI_DEPS_NPM_REGISTRY = chosen.CI_DEPS_NPM_REGISTRY
+  env.CI_DEPS_DECIDED = 'true'
+}
+
 def registryAuthId() {
   return (params.REGISTRY_CREDENTIALS_ID ?: env.RALPHD_CI_REGISTRY_CREDENTIALS_ID ?: '').trim()
 }
@@ -120,6 +175,7 @@ def onNode(String label, Closure body) {
       sh 'ci/jenkins-reap.sh'
       sh 'git clean -ffdxq'
       env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+      decideDepsCache()
       sh 'ci/jenkins-wheelhouse.sh build'
       body()
     }
@@ -178,6 +234,14 @@ pipeline {
            description: 'Jenkins username/password credential (a pull-only Docker Hub token) every node logs in with. Empty: anonymous pulls')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
            description: 'Directory the dependency wheelhouses are cached under on each agent. Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
+    string(name: 'DEPS_PIP_INDEX_URL', defaultValue: '',
+           description: 'The pip index of the site dependency cache the wheelhouse and the images build from. Empty: the site default (RALPHD_CI_PIP_INDEX_URL), else the public index')
+    string(name: 'DEPS_NPM_REGISTRY', defaultValue: '',
+           description: 'The npm registry of the site dependency cache the images build from. Empty: the site default (RALPHD_CI_NPM_REGISTRY), else the public registry')
+    string(name: 'DEPS_HEALTH_URL', defaultValue: '',
+           description: 'A URL that answers 2xx while the dependency cache is up. The build asks it once; anything else uses the public indexes for the whole build. Empty: the site default (RALPHD_CI_DEPS_HEALTH_URL), else a configured cache is used unchecked')
+    booleanParam(name: 'DEPS_DECIDED', defaultValue: false,
+                 description: 'Set by the build that triggers this job: DEPS_PIP_INDEX_URL and DEPS_NPM_REGISTRY are that build\'s own dependency-cache decision, used as they are (empty: the public index), with no health check and no site default')
   }
 
   triggers {

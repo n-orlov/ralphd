@@ -1979,6 +1979,30 @@ def supervisor_with_runner(build_runner, **defaults):
     return build
 
 
+def answer_dead_end_parks(sup):
+    """A fake operator for an in-process supervisor: whenever the run waits
+    at a boundary on a `dead_end` park (`inputQuestion.kind: dead_end`,
+    v0.41 A.4 under `dead_end: pause`), it answers through the real
+    `sup.answer()` -- the writer behind `ralphctl answer` -- and the run
+    carries on. Any other park waits exactly as before. Under the default
+    `dead_end: resolve` nothing parks on a dead end it can fall back from,
+    so a flow wrapped with this behaves exactly as it does without it.
+    Returns `sup`."""
+    from ralphd.engine import state as _state
+    real_park = sup._park_until_resumed
+
+    async def park_or_answer() -> float:
+        question = sup.run.read_status().get("inputQuestion")
+        if isinstance(question, dict) and \
+                question.get("kind") == _state.DEAD_END_KIND:
+            sup.answer()
+            return 0.0
+        return await real_park()
+
+    sup._park_until_resumed = park_or_answer
+    return sup
+
+
 @pytest.fixture
 def supervisor():
     """Factory fixture: `supervisor(tmp_path, **cfg)` -> LoopSupervisor, with

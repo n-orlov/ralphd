@@ -58,11 +58,23 @@ class _Review:
         return _ok(json.dumps({"verdict": "verified", "reason": "fine"}))
 
 
+def _escalate(sup, prompt=""):
+    """v0.41 B: under `resolve` the resolver sees an unreachable plan first;
+    this one escalates, so the plan parks as it did before the resolver ran
+    (`test_resolver_actions.py` covers the escalation itself)."""
+    r = IterationResult(exit_code=0)
+    r.final_text = json.dumps({"escalate": {"question": "cannot be replanned"}})
+    r.duration_s = 1.0
+    r.usage = {"input": 1, "output": 1, "totalTokens": 2}
+    return r
+
+
 def _build(tmp_path, tasks, worker, *, phases=None, **cfg):
     review = _Review()
     sup = make_supervisor(
         tmp_path / "run", ScriptedRunner({"worker": worker,
-                                          "review": [review]}),
+                                          "review": [review],
+                                          "resolver": [_escalate]}),
         run_id="phase-gate-worker-edges", cfg_defaults=False,
         max_approaches=1, vigilant=False, on_complete="exit",
         infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
@@ -124,15 +136,32 @@ def test_blocked_with_failures_dispatches_the_open_phase_review(tmp_path):
 
 
 def test_doomed_plan_unverifiable_dispatches_the_open_phase_review(tmp_path):
+    """v0.41 A (SPEC §4.6) retired the behaviour this node was named for: the
+    declared `doomed_plan_unverifiable` edge is no longer taken, because an
+    unreachable plan is a dead end and is never reviewed -- the open phase's
+    review included. The node keeps its id (the shim guard freezes the
+    reference lists) and now asserts the replacement: the plan parks as a
+    dead end before any worker iteration, and no review of any scope runs."""
+    class _Parked(Exception):
+        pass
+
     tasks = [{"id": "001", "title": "t1", "status": "failed", "phase": "one",
               "successCriteria": "c1"},
              {"id": "002", "title": "t2", "status": "pending", "phase": "one",
               "dependsOn": ["001"], "successCriteria": "c2"}]
     sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")])
-    outcome = asyncio.run(sup._step_worker())
-    _assert_redirected(sup, review, outcome, "doomed_plan_unverifiable")
+
+    async def parked():
+        raise _Parked()
+
+    sup._park_until_resumed = parked
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+    assert review.seen == [], "no review runs for an unreachable plan"
+    assert not _events(sup, "phase_gate.due")
+    assert sup.run.read_status()["deadEnd"]["kind"] == "unreachable"
     assert sup.runner.calls.get("worker", 0) == 0, (
-        "a doomed plan routes before any worker iteration")
+        "a doomed plan stops before any worker iteration")
 
 
 def test_petition_held_no_task_bound_dispatches_the_open_phase_review(tmp_path):
@@ -218,8 +247,11 @@ def test_plan_complete_is_refused_while_a_gate_before_the_last_phase_is_not_pass
 
 
 def test_a_plan_complete_reply_reaches_the_ladder_with_the_phase_named(tmp_path):
+    # `pause` keeps the 0.40 stagnation handling this pin describes (covering
+    # node for `resolve`: tests/component/engine/test_dead_end_triggers.py)
     sup, review = _build(tmp_path, _all_done_plan(),
-                         [_reply(verdict="plan_complete")])
+                         [_reply(verdict="plan_complete")],
+                         dead_end="pause")
     sup._phase_review_unresolved.add("one")
     asked = stub_contract_reask(sup)
     outcome = asyncio.run(sup._step_worker())
@@ -234,7 +266,8 @@ def test_stagnation_exhausted_on_a_phased_plan_still_archives_and_replans(tmp_pa
               "successCriteria": "c1"},
              {"id": "002", "title": "t2", "status": "pending", "phase": "two",
               "successCriteria": "c2"}]
-    sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")])
+    sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")],
+                         dead_end="pause")
     outcome = asyncio.run(sup._step_worker())
     assert outcome == ("advance", "replan", "stagnation_exhausted")
     assert review.seen == [], "a stagnant approach is not sent to review"

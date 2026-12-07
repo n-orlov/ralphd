@@ -49,6 +49,13 @@ def _ok(payload: dict) -> IterationResult:
     return r
 
 
+def _escalate(sup, prompt=""):
+    """v0.41 B: under `resolve` the resolver sees an unreachable plan first;
+    this one escalates, so the plan parks as it did before the resolver ran
+    (`test_resolver_actions.py` covers the escalation itself)."""
+    return _ok({"escalate": {"question": "cannot be replanned"}})
+
+
 def _reply(**payload):
     return lambda sup, prompt="": _ok(payload)
 
@@ -75,7 +82,8 @@ def _supervisor(tmp_path, tasks, handlers, *, phases=None, **cfg):
             "phases": phases})
     sup._now_epoch = lambda: FAKE_NOW          # the fake clock
     sup._workspace_head_sha = lambda: HEAD     # a fixed workspace HEAD
-    runner = attach_runner(sup, ScriptedRunner(handlers))
+    runner = attach_runner(sup, ScriptedRunner({"resolver": [_escalate],
+                                                **handlers}))
     return sup, runner
 
 
@@ -140,6 +148,25 @@ def test_an_unchanged_review_state_key_parks_on_every_worker_to_review_edge(
         {"worker": worker, "review": [_reply(verdict="verified")]})
     _hold_terminal_success(sup)
     seeded = copy.deepcopy(sup.run.read_tasks())
+
+    if edge == "doomed_plan_unverifiable":
+        # v0.41 A (SPEC §4.6): the edge stays declared but is no longer taken:
+        # an unreachable plan is a dead end and never reaches the review (or
+        # its state key). The node keeps its id (the shim guard freezes the
+        # reference lists) and asserts the replacement: the worker parks the
+        # dead end, and the review hat is never dispatched.
+        class _Parked(Exception):
+            pass
+
+        async def parked():
+            raise _Parked()
+
+        sup._park_until_resumed = parked
+        with pytest.raises(_Parked):
+            _bounded(sup._step_worker())
+        assert runner.calls.get("review", 0) == 0
+        assert sup.run.read_status()["deadEnd"]["kind"] == "unreachable"
+        return
 
     # first visit: the worker takes the edge, the review judges the state
     # and, with something still blocking terminal success, defers

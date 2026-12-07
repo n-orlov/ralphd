@@ -432,11 +432,6 @@ The per-task recipe:
 4. Push. The plain build runs the gate, and the last stage says whether the diff needs the full matrix
    ([`ci/risky-paths`](ci.md#the-risky-path-rule)).
 
-The product is unchanged by test work: `tests/component/docs/test_product_unchanged.py` lists the non-test
-`src/` files the branch changes against `origin/main` outside `src/ralphd/testing/` and fails on one that
-its allowlist does not name. It never skips: a checkout without `origin/main` fails it, so fetch main
-first (`git fetch origin +refs/heads/main:refs/remotes/origin/main`); every CI lane's clone has it.
-
 ## Verifying a task: `ci/verify-task`
 
 A task is verified on `unit` plus the component shards of the areas its diff touches, never on a

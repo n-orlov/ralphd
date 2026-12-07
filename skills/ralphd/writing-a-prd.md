@@ -155,7 +155,34 @@ leaving a single oversized task for a worker to split later. Update the spec
 inside each task that changes behaviour — never in a separate docs-only task.
 State the iteration budget, the approach budget, the wall-clock window and
 the per-iteration cap, and the peer gate settings, so the run knows its own
-budget without guessing.
+budget without guessing. Order the tasks by cost as well: see
+[Run cheap checks before expensive ones](#run-cheap-checks-before-expensive-ones).
+
+## Run cheap checks before expensive ones
+
+The final gate (the sweep, a full CI lane) is the most expensive check a run
+has, and a failure found there costs a cure pass and a complete re-run. Do not
+let it be the first place a cheap defect is found. Write two rules into the
+plan:
+
+- **Schedule the inexpensive gates as tasks the expensive final gate depends
+  on.** A spec or runbook read against the live behaviour, a config lint, a
+  dry run: each is a task of its own, and the sweep lists it in `dependsOn`.
+  The sweep then cannot start until the cheap checks have passed, so what they
+  can catch is caught before the costly run, not by it.
+- **A behaviour-changing task updates its spec or runbook in the same task.**
+  Never leave the document for a later docs-only task or for the sweep to
+  expose: the task that changes the behaviour owns the paragraph that
+  describes it, and its own verification reads that paragraph against the
+  code it just changed.
+
+The example is a stale paragraph. A task changed a behaviour but left the
+spec paragraph describing the old one; no cheap check read it, so the
+paragraph was first noticed during the final review, after the full sweep had
+passed. The cure edited one paragraph, and the edit made the sweep stale, so
+the whole sweep ran again for a one-paragraph fix. Had the behaviour task
+carried the paragraph, or a cheap spec-against-code task gated the sweep, the
+mismatch would have cost minutes.
 
 ## Clauses that make acceptance unreachable — DO NOT
 

@@ -112,8 +112,8 @@ def test_the_run_detail_draws_one_provider_bar_per_cap_beside_the_hat_bars(tmp_p
     provider = [b for b in bars if b["kind"] == "provider"]
     assert [b["level"] for b in provider] == ["overall", "per_approach"]
     overall = by_key[(AIGW, "overall")]
-    assert overall["label"] == f"{AIGW} (worker, review) overall"
-    assert overall["hats"] == ["worker", "review"] and overall["inert"] is False
+    assert overall["label"] == f"{AIGW} (worker, review, resolver) overall"
+    assert overall["hats"] == ["worker", "review", "resolver"] and overall["inert"] is False
     assert (overall["spend"], overall["cap"], overall["percent"]) == (21.4, 100.0, 21.4)
     # the review hat runs on a subscription harness, so the provider is notional
     assert overall["notional"] is True

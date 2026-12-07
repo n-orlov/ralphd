@@ -12,6 +12,7 @@ from pathlib import Path
 import yaml
 
 from . import privsep
+from .dead_end import DEFAULT_DEAD_END, validate_dead_end_setting
 from .pricing import PricingMap, price_tables
 
 log = logging.getLogger("ralphd.config")
@@ -354,9 +355,14 @@ def _migrate_legacy_model_config(raw: dict) -> dict:
 # the router (`brief_model`/`models["brief"]`), and when nothing names it,
 # it resolves to whatever the router resolves to (`model_for`,
 # `harness_for`, `bundle_for`).
+#
+# `resolver` (v0.41 B): the dead-end resolver. A real entry like the rest;
+# with no `resolver` entry anywhere in the lineup (`model_overrides`/`models`,
+# `harnesses`, `thinking_overrides`) it runs where the `review` hat runs --
+# model, harness and thinking -- never where the worker does.
 MODEL_HATS: tuple[str, ...] = (
     "planning", "worker", "verify", "review", "reflect", "router", "steer",
-    "plan_review", "verdict_gate", "brief")
+    "plan_review", "verdict_gate", "brief", "resolver")
 
 # The agent harnesses a hat can run on. `pi` is the default and the only one
 # every hat has always used; `claude-code` runs the hat on the Claude Code
@@ -564,6 +570,25 @@ class JobConfig:
     # resets per approach instead of an unbounded escape from the
     # 3-iteration no-progress guard.
     worker_repoint_budget_per_approach: int = 3
+    # #335 (PRD D.4): the maximum number of times ONE task may defer behind
+    # other tasks (a worker `verdict: "deferred"` carrying `untilTasks`). The
+    # next deferral is refused through the contract ladder and the task is
+    # back on ordinary progress accounting. Counted per task on its own
+    # record (`deferralRounds`), so it survives a resumed process.
+    defer_behind_tasks_cap: int = 3
+    # v0.41 A: what the engine does at a dead end (`engine/dead_end.py`).
+    # `resolve` (the default) detects it, records it and hands it to the
+    # resolver; `pause` parks `unreachable` and `validation_exhausted` in
+    # `awaiting_input` for the operator instead (graph-fault and stagnation
+    # behave as on 0.40 either way). `dead_end_source` records which layer
+    # set it (`default`, `template`, `flag`, `resume`).
+    dead_end: str = DEFAULT_DEAD_END
+    dead_end_source: str = "default"
+    # v0.41 B: how many times the resolver is dispatched, per run and per
+    # task. When either is spent the next dead end escalates to the operator
+    # without dispatching the resolver. Counted and persisted in status.json.
+    dead_end_resolutions: int = 6
+    dead_end_resolutions_per_task: int = 2
     # Task 020 (PRD requirement L, #101): the opt-in peer VERDICT gate.
     # OFF by default -- `transitions.table_for(vigilant)` (no extra
     # arguments) stays byte-identical to today's table whenever this
@@ -947,6 +972,11 @@ class JobConfig:
         else:
             self.spend_caps = {}
         self._validate_judge_retry_max()
+        self.dead_end = validate_dead_end_setting(self.dead_end)
+        for _key in ("dead_end_resolutions", "dead_end_resolutions_per_task"):
+            _v = getattr(self, _key)
+            if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+                raise ValueError(f"{_key}: {_v!r} is not a non-negative integer")
         # Task 005: fold the `models:` alias into `model_overrides` -- the one
         # table `model_for` actually reads -- exactly once, here, so a
         # JobConfig built directly (tests, the API) behaves identically to
@@ -1098,6 +1128,10 @@ class JobConfig:
                 # v0.40.2: whether worker, task-verify and steer prompts
                 # carry the PRD brief.
                 "prdBrief": self.prd_brief,
+                "deadEnd": self.dead_end,
+                "deadEndSource": self.dead_end_source,
+                "deadEndResolutions": self.dead_end_resolutions,
+                "deadEndResolutionsPerTask": self.dead_end_resolutions_per_task,
             },
             # Task 010: the response-contract re-prompt policy (requirement
             # C). `retryMax` is re-prompts granted after the first attempt
@@ -1170,6 +1204,12 @@ class JobConfig:
             if override := self.model_overrides.get("brief"):
                 return override
             return self.model_for("router")
+        if phase == "resolver":
+            # v0.41 B: the per-hat entry, then whatever `review` resolves to
+            # (never the worker's model).
+            if override := self.model_overrides.get("resolver"):
+                return override
+            return self.model_for("review")
         if phase == "router":
             if self.router_model:
                 return self.router_model
@@ -1201,6 +1241,23 @@ class JobConfig:
         # more (task 006).
         return self.model
 
+    def tier_table_for(self, hat: str) -> dict | None:
+        """`hat`'s own `model_tiers` table, or None when it has none.
+
+        v0.41 B: a resolver with no lineup entry of its own (no
+        `model_tiers['resolver']` and no `model_overrides['resolver']`)
+        borrows review's table, so every tier it is dispatched at resolves
+        to the model review resolves to at that tier -- never the worker's
+        or the bare `model` field. The one reader of this for dispatch is
+        `tiers.default_host_map`; the provisioning table and the spend-cap
+        lineup read it too, so every surface shows the same answer."""
+        raw = self.model_tiers if isinstance(self.model_tiers, dict) else {}
+        table = raw.get(hat)
+        if (hat == "resolver" and not isinstance(table, dict)
+                and not self.model_overrides.get("resolver")):
+            table = raw.get("review")
+        return table if isinstance(table, dict) else None
+
     def harness_for(self, hat: str) -> str:
         """The harness `hat` runs on: its `harnesses` entry for a known hat,
         planning's entry for an unrecognised name (the same degradation
@@ -1210,6 +1267,9 @@ class JobConfig:
         if key == "brief" and not table.get("brief"):
             # v0.40.2: an unconfigured brief hat runs where the router runs.
             return self.harness_for("router")
+        if key == "resolver" and not table.get("resolver"):
+            # v0.41 B: an unconfigured resolver runs where review runs.
+            return self.harness_for("review")
         return table.get(key) or DEFAULT_HARNESS
 
     def billing_for(self, harness: str) -> tuple[str, str] | None:
@@ -1261,6 +1321,9 @@ class JobConfig:
         if override is None and phase == "brief":
             # v0.40.2: the brief hat borrows the router's thinking entry.
             override = self.thinking_overrides.get("router")
+        if override is None and phase == "resolver":
+            # v0.41 B: the resolver borrows review's thinking entry.
+            override = self.thinking_overrides.get("review")
         if override is None:
             return HatBundle(model=model, thinking=self.thinking,
                               harness=harness)
@@ -1324,12 +1387,11 @@ class JobConfig:
         """
         from ralphd.engine import tiers as _tiers
 
-        raw_table = self.model_tiers if isinstance(self.model_tiers, dict) else {}
         rows = []
         for hat in MODEL_HATS:
             fallback = self.bundle_for(hat)
             ladder = {tier: fallback for tier in _tiers.TIERS}
-            tier_table = raw_table.get(hat)
+            tier_table = self.tier_table_for(hat)
             if isinstance(tier_table, dict):
                 _tiers._apply_tier_table(ladder, tier_table, fallback)
             bundles = {tier: ladder[tier] for tier in _tiers.TIERS}

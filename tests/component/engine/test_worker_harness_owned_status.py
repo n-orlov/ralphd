@@ -49,7 +49,12 @@ def _make_sup(tmp_path, tasks, vigilant=False):
                     # disagreeing payload and this module's own subject is
                     # the harness-owned status write, not routing -- off
                     # here keeps the pre-existing deterministic pick.
-                    route_task_selection=False)
+                    route_task_selection=False,
+                    # v0.41 C: this fake agent has no resolver step; a spent
+                    # resolver budget keeps the 0.40 stagnation handling the
+                    # pins here describe (covering node:
+                    # tests/component/engine/test_dead_end_triggers.py)
+                    dead_end_resolutions=0)
     sup = LoopSupervisor(cfg, run, root)
     return sup, run
 

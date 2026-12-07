@@ -25,6 +25,7 @@ Three things are checked:
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -53,10 +54,10 @@ def test_script_embeds_no_hand_maintained_module_list() -> None:
     )
 
 
-def _list_selected() -> list[str]:
+def _list_selected(root: Path = REPO_ROOT) -> list[str]:
     proc = subprocess.run(
-        [str(SCRIPT), "--list"],
-        cwd=REPO_ROOT,
+        [str(root / "scripts" / SCRIPT.name), "--list"],
+        cwd=root,
         capture_output=True,
         text=True,
         check=True,
@@ -82,18 +83,35 @@ def test_known_docs_reading_modules_are_already_selected() -> None:
     assert set(_list_selected()) == expected
 
 
-def _plant(source: str) -> tuple[str, Path]:
+def _copy_tree(tmp_path: Path) -> Path:
+    """The script and every `tests/**/test_*.py` it greps, copied under
+    `tmp_path`: a planted module lands in the copy, never in the live
+    `tests/` tree, where a parallel test walking that tree would race its
+    unlink (a FileNotFoundError mid-`rglob`)."""
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy2(SCRIPT, root / "scripts" / SCRIPT.name)
+    for path in (REPO_ROOT / "tests").rglob("test_*.py"):
+        dest = root / path.relative_to(REPO_ROOT)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, dest)
+    return root
+
+
+def _plant(root: Path, source: str) -> tuple[str, Path]:
     name = f"test_zzz_tmp_discovery_proof_{uuid.uuid4().hex[:8]}.py"
-    path = REPO_ROOT / "tests" / name
+    path = root / "tests" / name
     path.write_text(source)
     return name, path
 
 
-def test_discovery_picks_up_a_module_that_reads_docs_via_split_path_components() -> None:
+def test_discovery_picks_up_a_module_that_reads_docs_via_split_path_components(
+        tmp_path: Path) -> None:
     """The gap the first version of the script had: a module whose source
     never contains the literal string `docs/`, only the path component
     `"docs"`, still reads repository docs and must be selected."""
-    before = set(_list_selected())
+    root = _copy_tree(tmp_path)
+    before = set(_list_selected(root))
     source = (
         '"""Throwaway module planted by '
         "test_discovery_picks_up_a_module_that_reads_docs_via_split_path_components; "
@@ -109,9 +127,9 @@ def test_discovery_picks_up_a_module_that_reads_docs_via_split_path_components()
         "    assert ARCH.read_text().strip()\n"
     )
     assert "docs/" not in source, "the fixture must not contain the slash form"
-    new_name, new_path = _plant(source)
+    new_name, new_path = _plant(root, source)
     try:
-        after = set(_list_selected())
+        after = set(_list_selected(root))
     finally:
         new_path.unlink()
 
@@ -122,14 +140,16 @@ def test_discovery_picks_up_a_module_that_reads_docs_via_split_path_components()
     assert after - before == {f"tests/{new_name}"}
 
 
-def test_discovery_picks_up_a_brand_new_docs_reading_module_with_no_list_edit() -> None:
+def test_discovery_picks_up_a_brand_new_docs_reading_module_with_no_list_edit(
+        tmp_path: Path) -> None:
     """The acceptance fixture the PRD asks for: plant a new module that reads
     `docs/`, change nothing else, and the very next `--list` run must name it
     -- proving the set is computed by grepping tests/ at run time, not typed
     or cached anywhere."""
-    before = set(_list_selected())
+    root = _copy_tree(tmp_path)
+    before = set(_list_selected(root))
     new_name = f"test_zzz_tmp_discovery_proof_{uuid.uuid4().hex[:8]}.py"
-    new_path = REPO_ROOT / "tests" / new_name
+    new_path = root / "tests" / new_name
     assert new_name not in before
 
     new_path.write_text(
@@ -147,7 +167,7 @@ def test_discovery_picks_up_a_brand_new_docs_reading_module_with_no_list_edit() 
         '    assert (REPO_ROOT / "docs/").is_dir()\n'
     )
     try:
-        after = set(_list_selected())
+        after = set(_list_selected(root))
     finally:
         new_path.unlink()
 

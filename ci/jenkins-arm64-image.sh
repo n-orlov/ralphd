@@ -14,6 +14,12 @@
 # POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md "The
 # agent contract"). The Dockerfile reaches `docker build` on its standard input, so there is no
 # scratch file to clean up, and the pipeline's status is docker's.
+#
+# $CI_DEPS_PIP_INDEX_URL and $CI_DEPS_NPM_REGISTRY, Prepare's one decision about the site's dependency
+# cache (ci/deps_cache.py; the Jenkinsfile sets both for every later stage, empty meaning the public
+# index), reach the build as --build-arg PIP_INDEX_URL / NPM_REGISTRY, each only when set: on the
+# fallback the Dockerfile's own ARG defaults, the public indexes, stay in effect. Nothing here asks the
+# cache's health again.
 set -eu
 
 arch=$(uname -m)
@@ -22,6 +28,10 @@ case "$arch" in
   *) echo "ci/jenkins-arm64-image.sh: this agent is $arch, not arm64" >&2; exit 2 ;;
 esac
 
+set --
+if [ -n "${CI_DEPS_PIP_INDEX_URL:-}" ]; then set -- "$@" --build-arg "PIP_INDEX_URL=$CI_DEPS_PIP_INDEX_URL"; fi
+if [ -n "${CI_DEPS_NPM_REGISTRY:-}" ]; then set -- "$@" --build-arg "NPM_REGISTRY=$CI_DEPS_NPM_REGISTRY"; fi
+
 check='RUN test "$(dpkg --print-architecture)" = arm64 && docker --version && google-chrome --version'
 { cat container/Dockerfile; printf '\n%s\n' "$check"; } \
-  | DOCKER_BUILDKIT=1 docker build --progress=plain --platform linux/arm64 -f - --output type=cacheonly .
+  | DOCKER_BUILDKIT=1 docker build --progress=plain --platform linux/arm64 "$@" -f - --output type=cacheonly .

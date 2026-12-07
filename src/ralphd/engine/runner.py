@@ -261,6 +261,22 @@ class AgentRunner(Protocol):
                   ) -> IterationResult: ...
 
 
+def scrubbed_env(extra_env: dict | None = None) -> dict:
+    """A child's environment: this process's, plus `extra_env`, minus every
+    control-plane coordinate."""
+    # Task 003 (#62, requirement A): an iteration never inherits the
+    # coordinates that locate or authenticate to the engine's own
+    # control-plane API, however they got into this process's
+    # environment -- the base `os.environ` (set by `docker run -e`,
+    # fact 5's demonstrated path) AND any `extra_env` override, so a
+    # future LLM-env rotation can't reintroduce them by accident either.
+    # An `until.cmd` poll (#329) gets the same environment a worker does.
+    env = {**os.environ, **(extra_env or {})}
+    for _name in CONTROL_PLANE_ENV_VARS:
+        env.pop(_name, None)
+    return env
+
+
 class _ChildProcessRunner:
     """The child-process path every `AgentRunner` implementation shares.
 
@@ -319,17 +335,8 @@ class _ChildProcessRunner:
     @staticmethod
     def _child_env(extra_env: dict | None) -> dict:
         """The child's environment: this process's, plus `extra_env`, minus
-        every control-plane coordinate."""
-        # Task 003 (#62, requirement A): an iteration never inherits the
-        # coordinates that locate or authenticate to the engine's own
-        # control-plane API, however they got into this process's
-        # environment -- the base `os.environ` (set by `docker run -e`,
-        # fact 5's demonstrated path) AND any `extra_env` override, so a
-        # future LLM-env rotation can't reintroduce them by accident either.
-        env = {**os.environ, **(extra_env or {})}
-        for _name in CONTROL_PLANE_ENV_VARS:
-            env.pop(_name, None)
-        return env
+        every control-plane coordinate (`scrubbed_env`)."""
+        return scrubbed_env(extra_env)
 
     async def _run_child(self, cmd: list[str], env: dict, prompt: str,
                          transcript: Path, result: IterationResult,

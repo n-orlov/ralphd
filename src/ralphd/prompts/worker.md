@@ -587,11 +587,69 @@ for the following iteration; deferring does not count as a stagnating,
 no-progress iteration and does not spend any of this task's own progress
 budget. Both `until` and `reason` are required and must be non-empty, and
 `until` must parse as an ISO-8601 timestamp — a blank `reason`, a missing
-`until`, or an `until` that does not parse, is a contract violation and
-ends the run rather than being silently accepted. Do not use this in place
+`until`, or an `until` that does not parse, is refused through the contract
+ladder: you are asked to repair the report, and one still invalid when the
+ladder is spent applies nothing and counts as an iteration without a verdict. Do not use this in place
 of ordinary work you could actually do right now, or as a way to avoid
 `unsatisfiable`/`skipped` for a task that is genuinely impossible rather
 than merely waiting.
+
+### Deferring on a condition: `until`
+
+Prefer a condition over a guessed time. When the thing you wait for is
+observable — a file appears, an endpoint answers, a build reports success, a
+command exits 0 — report `until` as an object instead of an ISO-8601 time:
+
+{"verdict": "deferred", "until": {"cmd": "<a command that exits 0 once it is true>", "pollEvery": "60s", "max": "2h"}, "reason": "<what you wait for, and why it is observable>"}
+
+The engine runs `cmd` every `pollEvery` (never under 30s; each run is bounded
+to the shorter of `pollEvery` and 60s and is killed if it runs longer, which
+counts as not yet) as the same user, in your workspace, with your scrubbed
+environment. It is not an iteration: it spends no iterations and no progress
+budget and never counts toward stagnation. Exit 0 releases the task. `max`
+(a duration: seconds, or `"30m"`, `"2h"`) bounds the wait; so may the optional
+key `deferredUntil` (an ISO-8601 time) beside the object, and the earlier of
+the two releases the task even if the condition never came true, in which case
+your next prompt says so. Carry at least one of `max` and `deferredUntil`; the
+earlier of them must not be past the job deadline. An empty `cmd`, a
+`pollEvery` under 30s, a report with neither bound and a release past the job
+deadline are each refused through the contract ladder. `cmd` only checks;
+never make it do the work you are waiting for. The string form of `until`
+above still works when nothing observable exists to wait for, and the
+operator can still release a deferred task early.
+
+### Deferring behind tasks: `untilTasks`
+
+When the thing you wait on is other TASKS — a measuring task goes red and the
+fix is its own work, a prerequisite that is not an edge in the plan yet — defer
+behind them instead of fixing the problem inline or guessing a time. Carry
+`untilTasks` (a non-empty list of task ids) in place of `until`, with or
+without `proposed_tasks` in the same report; every id must be a task already in
+the plan or one you propose in this report:
+
+{"verdict": "deferred", "untilTasks": ["<fix task id>", "..."], "reason": "<what is red, and which task fixes it>", "proposed_tasks": [ ... ]}
+
+The harness applies it in ONE write: it inserts your `proposed_tasks`, adds the
+ids to your task's `dependsOn`, moves the task back to `pending` and records
+`deferredReason`. When every task you wait behind is `completed`/`validated`/`superseded`
+the deferral is released and the task is offered again, so re-run your
+measurement then. Deferring behind tasks spends no progress budget, raises no
+tier, runs no verify and does not count toward stagnation (the no-progress
+count stays where it was: neither raised nor reset). It is refused
+through the contract ladder for an unknown id, your own id, an id that would
+close a `dependsOn` cycle, a dead task (`failed`/`skipped`, or blocked behind
+one — a dead task never satisfies a dependency) and an empty list. One task
+may defer behind tasks at most `defer_behind_tasks_cap` times (default 3); the
+next one is refused, the refusal is quoted in your next prompt, and the task
+is back on its ordinary progress budget — do the work or split it. Once a
+task's progress budget is spent it owes a split: a deferral behind tasks is
+refused then, so send the split as `proposed_tasks` without `untilTasks`. Do
+not combine `untilTasks` with a time-string `until`. You may carry an
+object-valued `until` beside `untilTasks` (a condition that can end the wait
+early); the first one met releases the task and the engine records which
+one as `releasedBy` (`tasks`, `condition`, `timeout` or `operator`). When a measuring task goes red, prefer
+`untilTasks` over fixing the problem inline: the fix is its own task, and the
+measurement is re-run once that task is done.
 
 ## Declaring a structured impossibility petition on a single obligation
 

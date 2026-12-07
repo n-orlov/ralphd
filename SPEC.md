@@ -604,6 +604,10 @@ out of scope (#319 item 2).
 | `src/ralphd/engine/ladder.py` | The one rejection ladder's pure half (v0.36 requirement B, §4.2): `decide()` takes whether budget is left, the blocking findings, the stored waivers, whether a finding is incurable, the reviewer's escalation and whether the cure rounds are spent, and names the step -- `exhausted`, `waived`, `park` (with its `inputQuestion` trigger) or `cure`. `LoopSupervisor._run_rejection_ladder()` gathers the facts for `review` and `verdict_gate` alike and carries the step out |
 | `src/ralphd/engine/petitions.py` | Task 065 (requirement N.6, #150): every reader/writer below takes an optional `run` handle; every `LoopSupervisor` production call site passes its own run, so a filing and its adjudication both land in `RunDir.petitions_file` (`<run dir>/petitions.md`), never a tracked workspace file -- `run=None` (every pre-existing test fixture) keeps the historical behaviour below byte-for-byte. Task 010 (requirement C, #112): parses every `<wave>-petitions.md` file under the WORKSPACE's `artifacts/reports/` (`docs/petition-format.md`'s own convention, task 009) into petition dicts (`obligation`, `type`, `evidence`, `adjudication`, `remedy`), finds the OPEN ones (no `Adjudication` field yet), and renders them as a named review-prompt context block (`petitions_review_context`) -- the same treatment `LoopSupervisor._operator_amendment_review_context` gives an operator ruling, joined at the same `_review_extra_context` seam via `LoopSupervisor._petitions_review_context`. Does not adjudicate anything itself -- only review does, through the `petition_adjudications` field `HAT_SCHEMAS["review"]` now accepts. Task 011 (requirement C.3/C.4, #112) adds the run-scope persistence layer: `record_confirmed_adjudications`/`read_confirmed_adjudications` (an authenticated JSON at `RunDir.petition_adjudications_file`, written ONLY by `LoopSupervisor` -- never a worker or review hat process -- through `privsep.write_root_owned_json`, carrying a keyed HMAC-SHA256 over a per-run secret that NO file under the (agent-owned) run dir holds -- it lives in the engine PROCESS's memory for the episode (`_authority`), plus, only where `privsep.separated()` or `$RALPHD_RUN_SECRETS_DIR` names one, a root-owned 0600 file in a root-owned 0700 store OUTSIDE the run dir (`key_store_dir`) so a later episode can still authenticate -- plus an append-only `events.jsonl` witness line per write (`petition_adjudications_recorded`) and the engine's own in-memory memory of the last MAC it wrote, which is the tamper-evidence property: an unkeyed digest stored beside the data it covers is recomputable by anyone who can write the file, and so is a keyed MAC whose key sits in the same agent-owned tree), `confirmed_obligations` (the normalised set, or an empty set + `tampered=True` on any of: a sticky prior `petition_adjudications_tampered` detection, a missing/malformed record the engine did announce writing, a keyed-MAC mismatch, an unkeyed-digest mismatch, a MAC other than the last one this engine process wrote, or a witness mismatch; a record this episode holds no key for at all is read as EMPTY with a `petition_adjudications_unauthenticated` event and is NOT tampering, since destroying trust in the record only ever removes exemptions), `settled_obligations` (#209 §5: the same normalised set over CONFIRMED **and** REFUTED entries, with the identical tampered-means-empty posture, read by `open_unconfirmed_petitions`/`petitions_review_context` alone so an obligation review already ruled on either way is not re-presented as OPEN to a later review pass -- suppression of a rehearing, never an exemption, and never a deletion: the entry, its remedy and its `petition_refuted` event all stay), `downgrade_confirmed_findings` (recategorises a matching `blocking` finding to `residual`, applied inside `LoopSupervisor._review_findings_channel` for every caller), and `tamper_review_context` (surfaces a detected tamper to review's own prompt as a mandatory blocking finding). Task 012 (requirement C.1, #112) adds `duplicate_petition_obligations`/`duplicate_petition_findings`: every normalised obligation with MORE THAN ONE filed petition section across every `<wave>-petitions.md` file (a duplicate filing, or a re-filed petition whose earlier filing was already `REFUTED` -- `docs/petition-format.md`'s single rule covers both) is purely structural, so the engine detects and reports it directly as a `severity: "blocking"` finding, APPENDED unconditionally inside `LoopSupervisor._review_findings_channel` regardless of what review's own findings.json said; `duplicate_petitions_review_context` names the same fact in review's own prompt via `LoopSupervisor._duplicate_petitions_review_context`, joined at `_review_extra_context`. #209 defect 4 adds `refuted_remedy_cure_findings` (the pure DECISION half of turning a REFUTED `substance` remedy into WORK: one blocking-finding-shaped record per entry that clears all seven gates -- REFUTED, a non-blank obligation and remedy, `remedy_type` resolving to `substance` rather than the advice-only `form`, an obligation matching a petition still OPEN on disk, no task already stamped `remedyFor` for it, and (PRD v0.28 requirement C.1/C.2, #276, task 005) `remedy_marker_fold` finding a case-insensitive `Done when:`/`Cured when:` marker in the remedy text with at most `_REMEDY_MAX_CLAUSES` (5) checkable clauses after it -- read by `LoopSupervisor._insert_refuted_remedy_tasks`, which turns each one into ONE cure task through `state.insert_cure_tasks` and emits `PETITION_REMEDY_TASK_EVENT`; until then a `substance` remedy reached the plan nowhere, because the only thing it drove was moving the petitioned task to `failed`, whose sole legal successor is `skipped`). The marker is load-bearing for the SHAPE of what lands on the cure task, not only whether one is built at all: `remedy_marker_fold` splits the remedy at the marker into `(preamble, clauses)`, and the finding this function builds carries `evidence` from the preamble ALONE (plus the `(petition REFUTED for task <id>)` suffix when the obligation names a `failed` task) and `cured_when` from `"; ".join(clauses)` -- the marker's own bound already enforced the clause fits inside `cured_when`'s own bound, so nothing here folds or truncates it a second time. A remedy with no marker at all, an empty clause list, or more than `_REMEDY_MAX_CLAUSES` clauses after the marker clears none of the seven gates and produces no finding here; `transitions.review_remedy_errors` is the companion REFUSAL gate, wired into the review contract ladder exactly like `review_cured_when_errors` is for an overlong `cured_when`, so a worker-facing REFUTED `substance` remedy in either malformed shape is re-asked over by name rather than silently truncated into a `cured_when` built from the whole remedy text (the pre-#276 behaviour). `REMEDY_SHAPE_RULE` is that shape stated for the review hat, rendered by `petitions_review_context` and `LoopSupervisor._midrun_adjudication_extra` -- the two prompts built for a petition adjudication -- and `render_adjudication_only_blocks` (called by `LoopSupervisor.build_prompt` on every template) keeps `review.md`'s own adjudication-only block, delimited by `ADJUDICATION_ONLY_BEGIN`/`ADJUDICATION_ONLY_END`, only in a prompt whose extra block carries that rule, so a review prompt with no open petition states neither. |
 | `src/ralphd/engine/run_record.py` | Task 006 (PRD requirement B.1, #140): builds and renders the run's own terminal record -- `build_run_record()` reads status.json (state/verdict/reason/approach/iterationsUsed/usage), the engine-owned per-approach judge verdicts in `approach-metadata.json` for both the live and every archived approach, falling back to the `approaches/NN/` findings sidecars only for an approach with no metadata entry (`build_approach_history`, task 035), `petition-adjudications.json` (`build_petitions_section`, via `petitions.read_adjudications` -- the RENDER read, which returns EVERY adjudicated entry, REFUTED with its remedy text included, and then merges the `petitions.PETITION_REFUTED_EVENT` witness log for a REFUTED adjudication that reached only that channel; `petitions.read_confirmed_adjudications` is the narrower EXEMPTION read behind `confirmed_obligations`, and the record renders more than it), every consumed steer (`build_steers_section`), every operator ruling under `<config_root>/amendments/` (`build_operator_rulings_section`), and every `notification.sent` event (`build_notifications_section`; a FAILED send emits the distinct `notification.failed` event instead -- task 009, requirement B.1 -- and never appears in this section). `render_run_record_markdown()` renders the identical record for a human -- every top-level section declared in `RECORD_SECTIONS` (plus, on a phased plan only, `PHASED_RECORD_SECTIONS`: the plan phases and a task listing with a phase column, v0.37), including `usage`'s per-direction token fields and its byPhase/byApproach/byTier breakdowns (task 035); `write_run_record()` writes both `artifacts/run-record.json` and `artifacts/run-record.md` and is called by `LoopSupervisor._write_run_record()` from `_finish()` (every entry to `finishing`) and from `_promote_finishing_state()`/`_promote_recorded_finishing_state()` (the later terminal transition that rewrites both). |
+| `src/ralphd/engine/deferral_poll.py` | One `until.cmd` poll of a deferred task (#329): `/bin/sh -c cmd` as the agent uid, in the workspace, with the worker's scrubbed environment, in its own session, bounded to `min(pollEvery, 60 s)` with the whole process group killed past it; `PollRunner` is the seam the loop (and tests) call, and the output tail an event carries is redacted and at most 2 KB. |
+| `src/ralphd/engine/resolver.py` | v0.41 B (§4.6): the dead-end resolver hat's pure half. `build_context` renders the prompt's `## Dead end` block (kind, tasks with criteria, dependencies, dependents, status history and every verify rejection reason, open petitions, numbering, budgets left) from the task table, event log, petitions and budgets alone; `parse_reply` checks a reply against the one resolver contract (exactly one of `plan_edit`, `petition`, `escalate`); `next_task_id` and the budget helpers are shared with the applier; `apply_plan_edit` / `lint_plan_edit` are the Decision 7 lint and the in-memory edit the applier writes in one `tasks.json` write (B.3) |
+| `src/ralphd/prompts/resolver.md` | v0.41 B (§4.6): the `resolver` hat's prompt: the four dead-end kinds and the action that fits each, the four limits of a plan edit, the reply shape. Builtin-only (mount-overridable, not in `PROMPT_NAMES`) |
+| `src/ralphd/engine/dead_end.py` | v0.41 A (§4.6): the dead-end vocabulary and its pure half. The four kinds (`unreachable`, `no_selectable`, `stagnation`, `validation_exhausted`), the `dead_end` setting's values and validation (`resolve` default, `pause`), the `deadEnd` status record, and the park question text; `LoopSupervisor._handle_dead_end` owns the effects |
 | `src/ralphd/engine/contract_enforcement.py` | The re-prompt loop around `contracts.validate_payload` (task 010): malformed JSON, an absent payload, and valid JSON of the wrong shape are all ordinary cases here, re-prompted with the specific validation error up to `contract_retry_max` times, logged loudly to `events.jsonl`, and scored as one agent-fault iteration if the hat never recovers. |
 | `src/ralphd/engine/plan_ingestion.py` | Ingests the planner's file-borne `plan-proposal.json` as untrusted input (task 011): schema validation, then semantic lint (unresolvable `dependsOn`, cycles, duplicate ids, boilerplate `successCriteria`, a task gated on this run's own terminal state), then apply — initialising every task to `pending` regardless of what the planner wrote for `status`. |
 | `src/ralphd/engine/runner.py` | `AgentRunner` + `IterationResult`, and the one child-process path every runner shares: spawn, pump and scrub NDJSON into `output.jsonl`, parse events and usage, scan for the exact sentinels, enforce the iteration timeout and the startup-window watchdog, and kill the process group on every exit path. `PiRunner` spawns one `pi` process; `ClaudeCodeRunner` spawns the `claude-code` wrapper (`python -m ralphd.harness.claude_code`) in a per-call scratch area, links the skills into its config dir, and demuxes the wrapper's raw SDK envelopes into a scrubbed `<stem>.claude.jsonl`. `CodexRunner` is the runner registered for the `codex` harness (`LoopSupervisor._runners`); it takes the hat's tool names as `hat_tools`, never pi extensions, and never imports the Claude Agent SDK. Per call it makes `<stem>.codex-scratch/` with a fresh `codex-home/` (the wrapper's `CODEX_HOME`, holding only `config.toml`), the linked `skills/`, `wrapper.json` and `stderr.log`, spawns `python -m ralphd.harness.codex --config <scratch>/wrapper.json`, removes `codex-home/` and `skills/` in a `finally`, and demuxes the wrapper's raw Codex envelopes into a scrubbed `<stem>.codex.jsonl`. Its `_account_cost` prices each message from the run's `pricing` source: `costUSD` for a rate in the operator map, `costDerivedUSD` for one only a built-in table has, unpriced for no rate, with `costBasis` `metered`. |
@@ -1280,7 +1284,8 @@ crash resumes the same way. It never resumes into the final review.
 **No worker exit reaches the final review past a closed gate (PRD v0.37
 requirement B.7, #313).** While a gate before the last phase is not `passed`,
 each `worker -> review` edge in `transitions.TABLE["worker"]` --
-`verdict_ready`, `blocked_with_failures`, `doomed_plan_unverifiable`,
+`verdict_ready`, `blocked_with_failures`, `doomed_plan_unverifiable` (declared, no longer
+taken: an unreachable plan is a dead end, §4.6),
 `petition_held_no_task_bound` and `unsatisfiable_and_nothing_left` --
 dispatches the phase review of the open phase (`_run_phase_review`, scope
 `"phase"`) instead of the final review, and the dispatch carries the edge's own
@@ -2267,6 +2272,56 @@ consecutive re-poll, capped at 30 minutes: count `2` -> 600s, `3` -> 1200s,
 resets the consecutive-re-poll count to `0`, so the next re-poll after it is
 treated as the first of a fresh run and does not back off.
 
+A worker's `verdict: "deferred"` report carries `until` in one of two shapes. The
+0.40 shape is an ISO-8601 string: it is stored as the task's `deferredUntil`
+deadline and nothing else. The condition shape (#329) is an object
+`{cmd, pollEvery, max}`, optionally with the time key `deferredUntil` beside it.
+Lint, through the contract ladder: `cmd` a non-empty string, `pollEvery` at
+least 30 s (seconds, or `"30s"`/`"5m"`/`"2h"`), at least one of `max` and
+`deferredUntil`, and the earlier of the two no later than the job deadline. One
+`tasks.json` write returns the task to `pending` and records `deferredReason`,
+`deferredUntil` (the release deadline: `pollStartedAt + max`, or the earlier of
+that and the report's `deferredUntil`; it is what keeps the scheduler from
+offering the task) and `deferredCondition`: `cmd`, `pollEvery`, `max`,
+`pollStartedAt`, the absolute `deadlineAt` and `pollCount` (starting at `0`). A
+deferral on a condition spends no progress budget, tier, verify, strike or
+no-progress count, exactly like a time deferral.
+
+The engine polls a condition itself (#329), not through a hat. A poll runs
+`/bin/sh -c cmd` once as the worker's uid, in the workspace, with the worker's
+scrubbed environment (the control-plane variables removed), in its own session,
+bounded to `min(pollEvery, 60 s)`; a poll that runs longer has its whole process
+group killed and counts as not met. Polls fall on the grid `pollStartedAt +
+k * pollEvery`, so a late or overrunning poll never moves the next one; the
+record keeps `pollCount`, `lastPollAt`, `lastExitCode`, `lastOutputTail` and
+`nextPollAt`, so an engine resumed mid-deferral continues on the same schedule.
+A poll is not a hat iteration and spends no iteration, budget or no-progress
+step. Exit 0 releases the task (`releasedBy: "condition"`); reaching `deadlineAt`
+first, that is `max` or `deferredUntil`, releases it as `"timeout"`, and the
+task's next worker prompt says the condition never came true. The deadline is
+checked again when a poll returns, so a poll that finishes at or past
+`deadlineAt` releases the task as `"timeout"` even if it exited 0. The operator's
+`/tasks/{id}/undefer` releases it as `"operator"`. The route only queues the
+release and records when it was accepted; the loop arbitrates it against a
+racing poll or deadline on its own thread before it commits any release. A
+release accepted while a poll runs wins over that poll's result, and one
+accepted before `deadlineAt` wins over the timeout even when the poll returns
+past it: the task is released once, as `"operator"`, with one `task.undeferred`
+and no `task.deferral_condition_met` or `task.deferral_timed_out`. A release
+accepted after `deadlineAt` loses to the timeout and is dropped without an
+event, also when the loop drains it at the selection boundary after another
+task's worker returns: that boundary leaves such a request to the poller, which
+releases the task as `"timeout"`. A report may carry `untilTasks`
+and an object-valued `until` together: the first condition met releases the
+task (`"tasks"` or `"condition"`). The deadline still bounds such a task: once
+`deadlineAt` has passed, tasks found done afterwards do not release it as
+`"tasks"`; it is released as `"timeout"`. An early release by the condition, the
+timeout or the operator removes the `dependsOn` edges the deferral added. A
+time-string `until` is not combined with `untilTasks`. A time-only deferral
+(a string `until`, recorded as `deferredUntil`) is released as on 0.40 when its
+time elapses: the record is cleared, a log line names it, and no
+`task.deferral_released` is emitted, so an 0.40-shaped run emits the same events.
+
 ### 4.6 Steering, pause, interrupt, abort
 
 Steering is a file, not a message queue. Each message lands in
@@ -2395,10 +2450,11 @@ deferring") stores the key the attempt that returned it was dispatched on (its
 arrives, so a HEAD that moved while the review ran, or that only an unanswered
 earlier attempt saw, is judged by the next dispatch), with the verdict and the blockers that held it, under
 `verifiedDeferred`; a later dispatch supersedes it. `_step_review` compares the key
-alone before it dispatches, whichever edge entered it: each of the five
-`worker -> review` edges of `transitions.TABLE["worker"]` (`verdict_ready`,
-`blocked_with_failures`, `doomed_plan_unverifiable`, `petition_held_no_task_bound`
-and `unsatisfiable_and_nothing_left`), and a resume; the stored blockers are context
+alone before it dispatches, whichever edge entered it: each of the
+`worker -> review` edges of `transitions.TABLE["worker"]` that the loop takes
+(`verdict_ready`, `blocked_with_failures`, `petition_held_no_task_bound` and
+`unsatisfiable_and_nothing_left`; the declared `doomed_plan_unverifiable` edge is
+no longer taken, an unreachable plan being a dead end above), and a resume; the stored blockers are context
 for the park question, never part of the comparison, so a steering message the
 `steer` hat consumed without moving HEAD or a task is no change. On the
 petition-held route the worker spends no no-task iteration when the key equals the
@@ -2425,6 +2481,176 @@ operator ruling applies at the top of `review`), dispatches the review normally.
 `outcome: "verified_unchanged_released"`); the run re-enters `review`, which
 compares the key again, so a release with nothing changed parks again without a
 review dispatch. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); `note`, `name`, unknown keys, `secretHandled: false` and a `null` or `[]` value are ignored, so a note sent with the answer is not recorded as a ruling; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver, ruling or `inputAnswer`. A bare `ralphctl unpause` is refused.
+
+**Dead ends (v0.41 A).** The engine, never a hat, detects exactly four kinds of
+dead end. A *dead task* is `failed` or `skipped` and never satisfies a
+`dependsOn` edge; a *blocked task* is a non-terminal task with a dead task
+anywhere in its transitive `dependsOn` (a task waiting on its verifier
+included; a `petitioned` dependency is a hold, not a dead task). `unreachable`:
+the worker loop is about to leave for review (nothing selectable, nothing in
+progress) while a task is blocked; it is checked when nothing is selectable and
+every open task is blocked, when a dependency-graph fault coexists with a
+blocked task, and again at every exit of the worker loop towards review.
+`no_selectable`: nothing is selectable, nothing is blocked and non-terminal
+tasks remain (the `dependsOn` cycle or the edge to an id the plan does not
+hold). `stagnation`: the no-progress guard fires. `validation_exhausted`: a task's validation attempts ran out and it became
+`failed`, detected at that moment (right after the verify that used up the last
+attempt, and again when the worker loop ends, before its budget check), before
+the scheduler picks the next task, whether or not anything depends on it, once
+per task and approach. `stagnation` and `validation_exhausted` are both
+detected before the worker loop's budget check, so one reached on the budget's
+last iteration is still recorded, and a dead-end park reached there holds until
+it is answered. Each detection emits
+`dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json`
+`deadEnd` (`kind`, `tasks`, `approach`, `state`: `resolving` while the resolver
+works, `escalated` once the dead end is with the operator or follows its
+fallback); `deadEnd` is absent when there is none (it is cleared when the worker
+loop starts, when a park is answered and when a validation-exhausted task has
+been handled). **An unreachable plan is never reviewed**: with either setting it
+leaves the worker loop for dead-end handling, never for `review`, and spends no
+cure pass. `job.yaml` `dead_end` (`resolve`, the default, or `pause`; `ralphctl
+start --dead-end`, recorded with `dead_end_source`: `default`, `template`,
+`flag` or `resume`; changeable by `ralphctl resume --dead-end`; shown by
+`ralphctl status`) picks who handles it. With `resolve` the dead end goes to the
+resolver (`LoopSupervisor._dispatch_dead_end_resolver`, below); when nothing
+resolves it, `unreachable` parks, `validation_exhausted` carries on as on 0.40,
+and `no_selectable` and `stagnation` follow their 0.40 fallbacks (the uncharged
+graph-fault replan; archive and replan). With `pause`, `unreachable` and
+`validation_exhausted` park in `awaiting_input`: `pauseReason`:
+review's findings-park key (the identifier table of §5.2's compatibility text), `inputQuestion` with `kind: dead_end`, `trigger:
+dead_end`, `deadEndKind`, `tasks`, a `text` naming the kind and the tasks,
+`expiresAt: null` and `onTimeout: never`. `no_selectable` and `stagnation`
+behave exactly as on 0.40 under `pause`. `ralphctl answer <run>` with no option
+releases the park (`input.answered`, `outcome: "dead_end_released"`) after the
+operator repaired the plan; the worker loop re-reads it from the top, and a plan
+that is still stuck parks again.
+
+**The resolver hat (v0.41 B).** `resolver` is the eleventh `MODEL_HATS` entry.
+It resolves through the lineup like any hat (`model_overrides`/`models`,
+`model_tiers`, `harnesses`, `thinking_overrides`), and a lineup with no `resolver`
+entry runs it where the `review` hat runs, model, harness and thinking, never the
+worker's: with no `model_tiers.resolver` and no `model_overrides.resolver`, it borrows
+`model_tiers.review`, so at every tier it runs on the model review runs on at that
+tier, in dispatch, the provisioning table and the spend-cap lineup alike (`start`
+writes the `review` hat's harness into `harnesses:` for it unless the registry, the
+template or `--harness-for` names `resolver`). It is a row of the provisioning table,
+a valid hat cap key (`--spend-cap resolver=N`, `spend_caps`), and its iterations are
+priced, counted under its own hat and `total`, infra-retried and refunded like any
+other hat's. Its prompt is `prompts/resolver.md` (builtin, mount-overridable, not in
+`PROMPT_NAMES`): it explains the four dead-end kinds and the action that fits each
+(a superseding `plan_edit` for `validation_exhausted` and `unreachable`, a `plan_edit`
+that repairs `dependsOn` for `no_selectable`, a `plan_edit` or an `escalate` for
+`stagnation`, a `petition` for an obligation that is impossible as written), and it
+states in full the four limits of a plan edit: the resolver may not change an existing
+task's `successCriteria`, may not set a task `validated`, `completed`, `done` or `in-progress` (nor any status
+but through `skip`), may
+`skip` only a task that a task inserted in the same edit names in `supersedes`, and must
+re-point every dependent of a skipped task in the same edit; an edit that breaks one is
+refused as a whole and is a contract break. The engine appends a `## Dead end` block to
+the prompt, built by `engine/resolver.py` from the task table, the event log, the open
+petitions and the budgets alone (never from git, so it assembles identically in a
+workspace with no repository): the kind and the approach; for each task involved its
+`successCriteria`, `dependsOn`, dependents, `failureKind`, `validationAttempts`,
+`tierLadderExhausted`, status history (the `task` events) and every verify rejection
+`reason` in order (the `task.verify_rejected` events, below; a run dir recorded before
+that event existed shows the task's latest `validationNotes`); the open petitions; the
+plan's numbering (the highest numeric task id, and the id the first inserted task takes,
+the highest plus one, zero-padded like the plan's ids); and the budgets left
+(`dead_end_resolutions` per run, default 6, and `dead_end_resolutions_per_task` per
+task, default 2, less what `status.json` `deadEndResolutions` records). The resolver's
+contract is its own (`transitions.RESOLVER_SCHEMA`, checked through the one schema
+validator and `transitions.resolver_report_errors`, so a break goes through the existing
+contract ladder): the reply carries exactly one of `plan_edit` (`operations`, a
+non-empty list of `task-insert`, `task-update` and `skip`, with an optional `reason`),
+`petition` (`obligation`, `type`, `evidence`, the worker petition's own fields) or
+`escalate` (`question`); any other shape, a second action, an unknown operation
+(`task-delete` included) or a blank field is a contract break. A blank field is any
+empty or whitespace-only string anywhere under the action, required or optional: an
+optional field (`plan_edit.reason`, a `task-update`'s `justification`, a `changes`
+value, a `dependsOn` entry) may be omitted, never supplied blank.
+
+**What the engine does with the resolver's action (v0.41 B.3-B.7).** The engine
+dispatches the resolver at a dead end (`run_iteration("resolver", ...)`: infra-retried,
+counted and capped like any hat) unless a budget is spent, runs its reply through the
+existing contract ladder (`contract.violation` per refused attempt, `contract.agent_fault`
+when the ladder is exhausted), and then applies the one action. *Budgets* (Decision 9):
+`dead_end_resolutions` per run (default 6) and `dead_end_resolutions_per_task` per task
+(default 2) are charged one per dispatch, to the run and to every task the dead end names,
+in `status.json` `deadEndResolutions` (`{run, tasks: {id: n}}`, absent until the first
+dispatch, read back on a resume and shown by `ralphctl status --json`); a dead end for
+which the run's budget, or the budget of any task it names, is spent escalates without
+dispatching the hat. *`plan_edit`* is linted against Decision 7 by `resolver.
+apply_plan_edit`, on a copy of the task table, and applied through the steer
+application path (`resolver.apply_through_steer`): the steer hat's own tool broker, with
+`source: resolver`, serves one `task-insert` per insert (inserts first, each after the
+inserts it depends on), one `task-update` per update and one `task-update` with `status:
+skipped` and the skip's justification per skip, against a staged copy of the plan; the
+engine then writes the result in ONE `tasks.json` write and replays the audit the tools
+produced, so the edit is logged exactly like a steer with `origin: resolver`: one
+`steer.tool_call` event per operation (`source` and `origin` `resolver`, `op` naming the
+resolver's operation), the status applier's own `amendment_status_applied` per skip
+(`previous` is the status the task held, `source` `steer`, `origin` `resolver`) and the
+usual `task` events. A steer tool that refuses an operation, or a staged plan whose ids,
+statuses or edges differ from the plan the lint approved, writes nothing and is a contract
+break. Row order is not part of that comparison: an insert may depend on an insert the edit
+lists after it, and the written plan keeps the inserts in the order the edit listed them. An inserted task lands `pending` with `origin: resolver`, its `supersedes` list, the
+superseded task's `tier`, `estimatedIterations` and phase, and a criteria baseline. The edit is refused as a
+whole, `tasks.json` untouched and the contract ladder asking again with the reason, when it
+changes an existing task's `successCriteria`; writes a status through `task-update`
+(`validated`, `completed`, `done` and `in-progress` by name; `skip` is the only status
+move a resolver has); skips a task no task inserted in the same edit names in `supersedes`
+(or one whose status cannot move to `skipped`); leaves a dependent of a skipped task
+naming it, or naming no task that supersedes it (a dependent the same edit also skips
+included); uses an operation outside `task-insert`,
+`task-update` and `skip` (`task-delete` included); inserts ids that do not continue the
+plan's numbering (Decision 8: the highest numeric id plus one, then the ids after it,
+zero-padded like the plan's ids and compared as numbers, so `999` and `1000` follow `998`); or breaks a dependency it touches (an id the plan does
+not hold, a self-edge, a cycle). The same lint runs again against the plan as it stands
+when the edit is applied. *`petition`* is filed with `petitions.file_worker_petition`
+(the engine's own writer; an obligation already filed is refused by the ladder) and the
+mid-run adjudication episode is dispatched exactly as for a worker's petition (the review
+hat rules, `_review_verdict` applies the ruling: CONFIRMED is recorded at run scope and
+exempts the obligation, REFUTED is recorded and exempts nothing); the dead end reports
+`edited` only when the ruling changed the plan, otherwise it follows its fallback.
+*`escalate`* parks the run in `awaiting_input` (the dead-end park above: `inputQuestion.
+kind: dead_end`, `text` leading with the resolver's question and followed by the dead-end
+question's own text); `ralphctl answer` (the dead-end release above) resumes the worker
+loop. *Events*: `dead_end.resolved` (`kind`, `action`, `taskIds`, `approach`; for
+`plan_edit` `inserted`, `updated`, `skipped` and the optional `reason`; for `petition`
+`petition`, the obligation that identifies it, and `petitionType`) and
+`dead_end.escalated` (`kind`, `taskIds`, `approach`, `reason`: `resolver` when the
+resolver escalated, with its `question`; `budget` when a budget was spent; `contract` when
+the ladder was exhausted or the edit stopped being valid before it was written). The
+notifier receives every `dead_end.escalated` (for `resolver` as the park's own message).
+A `budget` or `contract` escalation does not park by itself: the kind follows its
+fallback, which parks an `unreachable` plan.
+
+**Where each trigger reaches the resolver (v0.41 C).** Under `dead_end: resolve` every
+detected dead end is handed to the resolver (`_dispatch_dead_end_resolver`) before the
+fallback its kind had on 0.40, at the point that kind is detected. *`validation_exhausted`*:
+right after the verify that used up a task's last attempt, and again at the top of the
+next worker pass, before the scheduler selects a task, so the iteration after the third
+rejection is the resolver, never a worker on another task. A rejection that exhausts a
+task ends the verify batch it occurs in: tasks of that batch still awaiting validation
+keep their status and are verified after the resolver, never before it.
+*`no_selectable`*: at the graph fault, before the uncharged replan; a `plan_edit` after
+which the scheduler has a task to select resumes the worker loop on the same approach (no
+`graph_fault` event, no `graphFaultApproaches` entry), and every other outcome falls
+through to the 0.40 replan at once: a spent budget, an exhausted contract ladder, an edit
+that leaves the graph stuck, and an edit that removes the original fault yet leaves
+nothing selectable (a cycle broken by pointing an edge at a dead task) included. The
+edit stays applied; the replan's planning prompt sees the plan it left. *The no-progress guard*: when it fires, before the archive and
+replan, once per episode of the guard. An episode is an approach plus a counter this
+process holds (`_stagnation_episode`): it ends when the resolver's `plan_edit` (or
+petition ruling that moved the plan), or the operator answering the resolver's
+escalation, resumes the worker loop on the same approach, so the guard firing again
+afterwards is a new episode and may dispatch the resolver again, while the guard firing a
+second time inside the episode that already had its dispatch archives and replans without
+one. A spent per-run or per-task budget escalates (`dead_end.escalated`, reason `budget`)
+and the approach is archived and replanned as on 0.40. The guard's threshold (three
+iterations without progress) and the validation attempt limit are unchanged. Nothing a
+trigger hands the resolver reads git, so a workspace with no repository detects and
+resolves each kind with the same events and the same `tasks.json`.
 
 **The final peer verdict gate shares the key (v0.38 B.3).** When the gate
 (`JobConfig.peer_verdict_gate`) returns a usable verdict (approved or rejected),
@@ -3119,6 +3345,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `verdict` | string \| null | `verified` \| `verified-with-residuals` \| `unverified` \| `unreviewed`; `null` until terminal, and also the value while `state` is the non-terminal `exhausted` hold (a budget exhaustion does not end the approach terminal, see §4.5) -- `verified-with-residuals` (task 012, requirement D.3) is review's own VERIFIED edge written instead of plain `verified` when the settled findings channel carries at least one `severity: "residual"` finding (`LoopSupervisor._review_success_verdict_label`), so a clean approach still reads `verified`; `unverified` is the ordinary negative (review ran and rejected with no approach/budget left, or the run was aborted). A deadline that lands mid-review (self-loop exhaustion) used to write `unreviewed` here too; v0.24 task 009 (requirement B.2, #169) carved that case out to carry `null` instead (`reason` still reads `"deadline during review"`), because the run is resumable and a resumed review may still render a real verdict -- `unreviewed` is written by exactly THREE cases, all in `_finish_tail_unverified` and all reached only when the iteration/wall-clock budget is ALSO exhausted at that point: (a) review ran to completion and its own contract ladder never got a readable verdict claim out of the hat (`LoopSupervisor._review_contract_unrepaired`, GH #209 defect 2), so `reason` reads `"review never produced a parseable contract payload; no verdict was ever scored"` (or names the spent outage budget), since a run with budget left instead retries review -- its `judge_retry_max` judge retries first, then under the infra outage budget (v0.36 F.3) -- and ends `unreviewed` the same way once that budget is spent; (b) #300: review rendered `verified`, but the peer verdict gate produced no verdict at all across its first attempt and every `judge_retry_max` retry (`output_truncated` or `empty_reply`, `LoopSupervisor._park_judge_no_verdict`, §8.4), so `reason` names the gate (`"verdict_gate: no verdict: output truncated, and no budget or wall clock remained to ask again; review's verdict is unchanged and no rejection was recorded"`, or `no verdict: empty reply`), since a run with budget left instead retries the gate under the infra outage budget (v0.36 F.3), and ends `unreviewed` the same way once that budget is spent. and (c) #300: the review hat itself produced no verdict (`stopReason: length` with no text, or an exhausted contract ladder of empty replies, on its first attempt and every `judge_retry_max` retry, `LoopSupervisor._park_judge_no_verdict`, §8.4), so `reason` names review (`"review: no verdict: output truncated, and no budget or wall clock remained to ask again; no rejection was recorded and the recorded review verdict is unchanged"`), since a run with budget left instead retries review under the same outage budget, ending `unreviewed` once it is spent. In cases (b) and (c) the recorded review verdict is left as it is and `gateRejectionEnding` reads `"no_verdict_output_truncated"`: this `unreviewed` is a judging hat's silence, never a rejection. Either way `reason` is not a real rejection reason, and neither writer overrides an actual operator abort (which keeps `unverified`) |
 | `pendingTerminalState` | string | present only while `state` is `finishing`: the terminal state this run is going to become once the reflect window closes (§12.2) |
 | `reason` | string | why a non-succeeded run ended, including the `exhausted` hold's own note (§4.5); **episode-scoped** like `endedAt` |
+| `faultClass` | string | v0.41 requirement H.3: present only on a run that ended on an engine-level infrastructure fault; `"record_write"` when the protected task record could not be written after one repair and retry (state `aborted`, resumable). Episode-scoped: absent on a resumed run |
 | `exhaustedBudget` | string | present only while `state` is `exhausted`: `iterations`, `time` or `approaches`, the budget that ran out, for which `ralphctl resume` needs a top-up of exactly that budget; or (v0.39, #321) `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, the spend cap that was spent (an overall cap on a hat, the overall `total` cap, a per-approach cap on the last approach), for which `ralphctl resume` is refused, naming each cap still spent with its spend, until `ralphctl budget <run> --spend` or `--spend-approach` lifts it (§4.5, §10.4); no `--iterations`/`--timeout`/`--approaches` top-up lifts it; removed when the run resumes |
 | `ending` | string | present only on a run that ended `failed` for a named structural cause rather than a verdict (v0.36 requirement F). `"unschedulable_task_graph"`: a second `dependsOn` cycle or unresolvable edge on the same approach, after the uncharged replan the first one took (§4.2). The rate-limit-ceiling ending: the rate-limit waiting ceiling was reached (§4.2, §8.4); `ralphctl resume --rate-limit-wait +N` resumes it. The refusal ending: the provider refused an iteration (§4.2, §8.2); fix the LLM profile or credentials (`PUT /config/llm`), then `ralphctl resume`. The identifier table in the compatibility text below spells both values. Cleared when a new episode starts (`ralphctl resume`). Absent otherwise |
 | `graphFaultApproaches` | array | `[<approach>, ...]` -- the approaches that already took the uncharged graph-fault replan (v0.36 requirement F.2, §4.2), written by `_self_heal_graph_fault` so a fresh process sees it: a second graph fault on an approach listed here ends the run `failed` with `ending: "unschedulable_task_graph"`. Absent for a run that never had a graph fault |
@@ -3152,6 +3379,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `pauseNote` | string \| null | v0.36 requirement A.3 -- the operator's note given to `ralphctl pause --note` / `POST /pause {"note"}`, written beside `pausedBy`; `null` when none was given or the run is not `paused` |
 | `pauseDetail` | object \| null | always `null` on a v0.36 engine: the provider refusal, the judge no-verdict and the rate-limit ceiling it used to describe no longer stop the run on a pause (v0.36 requirement F; a refusal and the ceiling end `failed` with an `ending`, a judge no-verdict retries under the outage budget, §8.4). A 0.35 run directory can still carry an object here, which `ralphctl status` still renders as its `paused:` line |
 | `inputQuestion` | object \| null | present while `state` is `awaiting_input` (v0.36 requirement C.1), `null` otherwise; written in the same status write as `state`, before the engine waits, and cleared by `resume()`. `kind` (`"findings"` \| `"secret"` \| `"petition_hold"` \| `"verified_unchanged"`; the three non-findings kinds have `trigger` equal to `"commit_secret"`, `"petition_hold"` and `"verified_unchanged"`, an empty `findings`, `expiresAt` `null` and `onTimeout` `"never"`; the secret park carries `judge: null` and the hit's `sha`, `part`, `variable`, `baseSha` and `headSha`; the petition hold carries `judge: null`, `heldTasks` -- each held task with its petition and dependents -- and the question `text`; the unchanged-review park carries `judge` `"review"` or `"verdict_gate"` (the judge that would have been dispatched), `heldTasks` -- each non-terminal task with what blocks it --, `reviewStateKey` (the unchanged key, the `reviewStateKeys` shape) and `text`), `trigger` (on a findings park `"incurable"` \| `"reviewer_escalation"` \| `"cure_rounds_spent"`), `judge` (`"review"` \| `"verdict_gate"` \| `null`), `findings` (one `{id, clause, severity, curable, text}` per blocking finding, `id` = `F<n>` in the judge's finding order, `text` = the finding's evidence), `cureRoundsUsed` / `cureRoundsAllowed` (this approach's cure passes taken -- review's plus the gate's -- and `cure_pass_ceiling`), `approach` / `maxApproaches`, `parkedAt`, `expiresAt` (park time plus the input timeout, 60 minutes by default; `null` when the timeout is `0` and on every non-findings kind), `onTimeout` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`, what the engine does when `expiresAt` passes unanswered, or `"never"` on a non-findings kind) and, only on a park a plan phase's gate raised (PRD v0.37 requirement D.3, §4.2), `planPhase` (the phase's id; `judge` then names the phase review or the phase peer gate, and the answer is carried out inside that phase). A park from the final review or the final peer gate has no `planPhase` key |
+| `deadEnd` | object | v0.41 A -- present only while a detected dead end is being handled or is parked: `{kind, tasks, approach, state}` with `kind` one of `unreachable`, `no_selectable`, `stagnation`, `validation_exhausted` and `state` `resolving` \| `escalated`; absent when there is none (§4.6) |
 | `planPhase` | object \| null | PRD v0.37 requirement F.2/F.3 (#313): the active plan phase, `{id, title, index, count, gate}` -- `id`/`title` of the earliest `phases[]` entry whose gate is not `passed` (the last phase once every earlier gate has passed), `index` its 1-based position of `count` phases, `gate` its gate state (`closed`, `reviewing` or `passed`, §4.2) -- and `null` while the plan has no `phases`. Every `status.json` the engine publishes carries the key: `RunDir.update_status`, the one writer of the file, derives it from the persisted plan on each write, so it is present as an explicit `null` from the first write of initial planning (no `tasks.json` yet) and on a resumed run dir with no phases, never merely missing, and `RunDir.write_tasks` republishes it on every plan write (the new plan, every gate move), so it never disagrees with `tasks.json`; `GET /status` and `ralphctl status --json` carry the same object, and `ralphctl status` prints it as `plan:      phase <index>/<count> <title> · gate <state>` on a phased plan only. The `phase_gate.due`, `phase_gate.passed` and `phase_gate.rejected` events (§5.4) each carry `planPhase`, `approach` and `round`, and `phase_gate.rejected` also the blocking-finding count |
 | `inputAnswer` | object \| null | the answer `LoopSupervisor.answer` accepted (v0.36 requirement C.3) -- `outcome`, `judge`, `approach`, `waived`, `accepted`, `cureRounds`, `approachesGranted` -- written before the park is released and cleared by `_step_paused` as it carries the outcome out; `null` otherwise |
 | `reviewStateKeys` | object | v0.38 B.1 -- `{"<approach>": {"dispatched": key, "verifiedDeferred": {"key": key, "verdict": "VERIFIED", "blockers": [...]}}}`; a `key` is `{"head": "<workspace HEAD sha>", "tasks": [["<task id>", "<status>", <settled>], ...]}` sorted by task id. `dispatched` is written before every final-review attempt, retries included (and drops the earlier `verifiedDeferred`, never `gateJudged`); `gateJudged` (`{"key": key}`) is written when the final peer verdict gate returns a usable verdict (v0.38 B.3), and a gate entry on an equal key parks `verified_unchanged` with `judge: verdict_gate` instead of dispatching, whatever the budget now allows (an earlier record's `cureRoundsAllowed` is ignored); `verifiedDeferred` is written when a VERIFIED verdict defers to the worker and carries that dispatch's own `dispatched` key. A dispatch on a key equal to `verifiedDeferred.key` is not made: it always parks `verified_unchanged`, whatever blockers remain. Absent until the first dispatch |
@@ -3192,6 +3420,12 @@ payload it serves, and the `tasks` counts and `steering: {pending, consumed}`
 summary are synthesized from `tasks.json` and `steering/` on read — the counts
 through the hardened reader of §5.3, which also attaches its
 `tasksStale`/`tasksSource` contract beside them.
+
+`deadEndSetting` (v0.41 A) is host-merged by `ralphctl status` the same way:
+`{value, source}` read from the run's `job.yaml` (`dead_end`, `dead_end_source`),
+present only once something set it (`source` is not `default`; a 0.40 run directory
+records neither and reads `resolve` / `default`, so its output is the one 0.40 printed),
+shown as the `dead end:` line beside the `deadEnd` object of a dead end in progress (§4.6).
 
 `llmHeaders` (v0.20 requirement J, #177, task 047) is host-merged the same
 way: a plain `name -> value` map read from `<config-dir>/llm-wiring.json`
@@ -3564,10 +3798,10 @@ the loop emits a `log` event (`level: error`) carrying `doomedTaskIds` (the full
 set, not only its actionable subset), `deadAncestorIds` (every `failed`/`skipped` task
 reachable by walking `dependsOn` back from a doomed task — the actual dead root cause,
 as opposed to `blocked_by`'s own per-task lists, which stop at the first doomed hop) and
-`planUnverifiable: true`, then takes the declared `doomed_plan_unverifiable` edge straight
-to `review` for a verdict — reusing the mechanism just above rather than a
-dependency-graph replan or a terminal degraded state, because a doomed plan is exactly
-the "work with a hole" shape `blocked_with_failures` already hands a reviewer.
+`planUnverifiable: true`, then handles the plan as an `unreachable` dead end (v0.41 A,
+§4.6): it is recorded, handed to the dead-end handling and never reviewed. Before v0.41 it took
+the declared `doomed_plan_unverifiable` edge straight to `review`; the edge stays declared in
+`transitions.TABLE["worker"]` but the loop no longer takes it.
 
 **A `petitioned` dependency is held, not doomed (v0.19 requirement C.1, #149,
 task 013).** `state.task_blocked_by(..., include_petitioned=True)` widens the
@@ -3916,6 +4150,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | type | fields | emitted when |
 |---|---|---|
 | `state` | `state`, `resumed` | the loop enters `running` (with `resumed`), and once with the terminal state |
+| `run.fault` | `faultClass`, `reason`, `path` | v0.41 requirement H.3: the protected task record could not be written even after one repair and retry; `faultClass` is `"record_write"`. The `state` event that follows is `aborted`, and `status.json` carries the same `faultClass` and `reason`; `ralphctl resume` continues the run |
 | `siblings.reaped` | `state`, `count`, `errors` (and `error` when the listing failed) | v0.38 requirement E.1 (#319): the run reached a terminal state (`succeeded`, `failed`, `aborted`, `exhausted`) with docker access and the engine removed the containers labelled `ralphd.run=<run>` and `ralphd.role=sibling`; `count` is how many were removed, `errors` maps each container id it could not remove to the reason. Never emitted by a run without docker access |
 | `phase` | `phase`, `approach` | a `planning`/`worker`/`review` phase starts; `reflect` carries no approach |
 | `planning.warning` | `approach`, `warning` | v0.23 requirement F.1 (#222, task 022): the accepted-proposal path (`_step_planning`) surfaces one entry of `plan_ingestion.PlanIngestionResult.warnings` -- until this task accumulated but never read by anything at runtime, so `normalize_task_tiers`' degenerate-all-`hard`-tier warning and `normalize_task_estimated_iterations`' defaulted-estimate warning were invisible outside a unit test. One `log` event (`level: "warning"`) plus one of this event per warning string; a proposal that produces no warning emits neither |
@@ -3926,7 +4161,13 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `signal` | `signal` (`COMPLETE` \| `VERIFIED` \| `taskVerified`), `taskId` | a sentinel was accepted |
 | `progress_claim` | `taskId`, `corroborated`, `deltaSize` | a worker's `progress` block (§4.5) was accepted alongside `no_verdict` -- `corroborated` iff `commit`/`file` evidence lined up with a nonzero workspace-fingerprint delta, or `external` evidence was the first of a consecutive run of tree-delta-free claims on that task; `deltaSize` is `_progress_claim_delta_size()`'s own count of changed paths (task 012, PRD requirement A.2, #156) |
 | `task.repoll_backoff` | `taskId`, `consecutiveCount`, `backoffSeconds`, `deferredUntil` | the SECOND or later consecutive re-poll on this task (PRD v0.29 requirement A.1-A.4, #279, task 001; §4.5's re-poll definition) -- `LoopSupervisor._apply_engine_repoll_backoff` deferred the task back to `pending` instead of letting the ordinary no-progress witness formula see this pass; `consecutiveCount` is the ladder position (`2`, `3`, `4`, ...), `backoffSeconds` is `min(600 * 2 ** (consecutiveCount - 2), 1800)` |
-| `deferred_wait` | `taskId`, `until`, `deadlineAt`, `boundedBy` (`"until"` \| `"deadlineAt"` \| `"steering"` \| `"abort"` \| `"undefer"`), `sleptUntil`, `waitedS` | nothing is runnable and at least one `pending` task carries `deferredUntil` (§4.5's `"deferred"` verdict, task 021) -- the engine sleeps until the earliest `deferredUntil`, bounded by the job's own `deadlineAt`; `boundedBy` names what actually ended the sleep (`"undefer"` when an operator's `POST /tasks/{task_id}/undefer` release cut it short) (v0.20 requirement C.1, #156, task 022) |
+| `deferred_wait` | `taskId`, `until`, `deadlineAt`, `boundedBy` (`"until"` \| `"poll"` \| `"deadlineAt"` \| `"steering"` \| `"abort"` \| `"undefer"`), `sleptUntil`, `waitedS` | nothing is runnable and at least one `pending` task carries `deferredUntil` (§4.5's `"deferred"` verdict, task 021) -- the engine sleeps until the earliest `deferredUntil` (or, for a condition deferral, its next poll, `"poll"`), bounded by the job's own `deadlineAt`; `boundedBy` names what actually ended the sleep (`"undefer"` when an operator's `POST /tasks/{task_id}/undefer` release cut it short) (v0.20 requirement C.1, #156, task 022) |
+| `task.deferred_until_tasks` | `task`, `ids`, `round`, `proposed`, `reason` | a worker's `verdict: "deferred"` carrying `untilTasks` (#335) was applied in one `tasks.json` write: the report's `proposed_tasks` were inserted (`proposed` lists their ids), `ids` were added to the task's `dependsOn`, and the task went back to `pending` with `deferredReason`, `deferredBehind` (the ids) and `deferralRounds` (`round`, the task's own count). It spends no progress budget, raises no tier, runs no verify and adds no strike; the approach's no-progress count is left exactly where it stood (neither raised nor reset). A task whose progress budget is spent owes a forced split, so the forced split gate refuses its deferral behind tasks through the contract ladder and nothing is written |
+| `task.deferral_released` | `taskId`, `releasedBy` (`"tasks"` \| `"condition"` \| `"timeout"` \| `"operator"`), `ids` (with `"tasks"`) | a deferral ended and the loop cleared its record before the next selection. `"tasks"`: every id an `untilTasks` deferral waits behind satisfies a dependency (`completed`/`validated`/`superseded`/a settled petition; `deferralRounds` stays, it is the cap's counter). `"condition"`: an `until.cmd` poll exited 0 (#329). `"timeout"`: `max` or `deferredUntil` passed first. `"operator"`: `POST /tasks/{task_id}/undefer`. A time-only deferral (a plain `deferredUntil`) is released as on 0.40, with a log line and no `task.deferral_released`. When a deferral was behind tasks too, an early release also drops the `dependsOn` edges it added |
+| `task.deferral_poll` | `taskId`, `pollCount`, `at`, `exitCode` (`null` when killed), `timedOut`, `outputTail` | one `until.cmd` poll ran (#329); `at` is its slot on the `pollStartedAt + k * pollEvery` grid and `outputTail` is the last 2 KB of its output with known secrets redacted |
+| `task.deferral_condition_met` | `taskId`, `exitCode` (`0`), `outputTail`, `pollCount` | the poll exited 0 and released the task; `outputTail` is at most 2 KB, redacted |
+| `task.deferral_timed_out` | `taskId`, `lastExitCode`, `outputTail`, `pollCount`, `deadlineAt` | the condition never came true before `deadlineAt`; the task is released and its record keeps `deferralTimedOut` for its next prompt; `outputTail` is the last poll's, at most 2 KB, redacted |
+| `task.deferral_refused` | `taskId`, `rounds`, `cap` | the task had already deferred behind tasks `defer_behind_tasks_cap` times (job config, default `3`); the report went back through the contract ladder and the refusal is recorded in `status.json`'s `lastRefusedWorkerSplit` for the worker's next prompt. The task is on ordinary progress accounting |
 | `task.undeferred` | `taskId`, `until`, `reason`, `by` (`"operator"`) | the loop applied an operator's `POST /tasks/{task_id}/undefer`: the task's `deferredUntil`/`deferredReason` were cleared (`until`/`reason` are the cleared values) before the next task selection; a release whose task was no longer deferred emits nothing and writes nothing. `state.task_transition_history` renders it as an operator cut (`kind: "undeferred"`, cause `operator: undeferred (...)`), distinct from a deferral expiring |
 | `steering.received` | `file` | a steering message was stored |
 | `steering.consumed` | `file`, `iteration` | an actionable phase finished cleanly with it (§4.6) |
@@ -3954,6 +4195,8 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `operator_escalation` | `approach`, `reason` (the escalating park's own key -- review's, the gate's or a plan phase gate's `phase_gate_operator_input_needed`, which also carries `planPhase`, §5.2's identifier table; all carry `replanAvailable`), `escalation`, and -- v0.23 requirement A.7 (#224, task 017; cure task cure-01-04, F04, widens the scope below) -- six more fields on EVERY review ladder park (an `awaiting_input` park, whichever trigger held it; a pause handed no `cure_preview` builds these off `LoopSupervisor._effective_cure_preview`'s own fresh `state.cure_pass_preview` walk over the current tasks and its blocking findings) -- never on any other park in this list: `taskIdsValidatedToPending` (`state.cure_pass_preview`'s own `reopenedTaskIds`, `[]` when nothing would be reopened), `insertCount` (that same preview's `insertCount`, still counted even when nothing would be reopened), `costSpentThisApproach`/`tokensSpentThisApproach` (`usage.byApproach[str(approach)]`'s own `state.format_cost` text and `totalTokens`, both possibly `null` for an approach with no usage yet), `approachOfMax` (`"approach <n> of <N>"`), and `hubLink` -- `JobConfig.hub_base_url` (optional, `RALPHD_HUB_BASE_URL` or a job.yaml `hub_base_url:` key, unconfigured by default, same shape as `notifier_url`) joined with `"/#/run/<runId>"` when configured, else the hub's own default loopback host with no port (`"http://127.0.0.1/#/run/<runId>"` -- the engine has no channel to learn the port `ralphctl ui --port` chose), never the bare relative fragment F04 named as not actionable from a phone notification. Task 007 (v0.26, #269) adds a SEVENTH field to that same widened set, `nextStepIfUnanswered` -- `"cure_pass"` \| `"archive_and_replan"` \| `"finishing"` (cure task cure-01-05, PRD v0.27 requirement C.4, DoD 3, adds the third value), `LoopSupervisor._review_cure_pass_available(approach)`'s own fresh, read-only verdict at the moment of pausing (never inferred from `taskIdsValidatedToPending`/`insertCount` above -- a reviewer-requested gate can be curable while reopening nothing), refined by `replan_available`/`approach < cfg.max_approaches` when no cure pass is available -- `"archive_and_replan"` when a fresh approach is still budgeted, `"finishing"` when this pause fires on the run's own LAST approach, since the archive/replan-or-finish tail (`_step_review`/`_step_verdict_gate`) then ends the run instead of starting a new one -- so the hub's own `parkedQuestion.consequence` (below) can name which of the three an unanswered pause is about to take without re-deriving it. Task 011 (v0.27 requirement C.4, #275), extended by cure task cure-01-05 and widened once more by task 003 (this wave): the six-item preview itself now names the edge `nextStepIfUnanswered` names, not the raw findings' own reopen prediction, whenever those two disagree -- exactly when `LoopSupervisor._review_cure_pass_available` says no, whatever the reason: the approach's own cure-round allowance already spent (`LoopSupervisor._cure_pass_ceiling_spent`; a same-set or superset rejection is not a reason on its own, since with rounds left it spends a round and cures, v0.36 requirement C.2), OR the findings were never curable at all (a mixed set, an all-incurable set, a criteria-tamper finding) -- reads `taskIdsValidatedToPending: []`/`insertCount: 0` here, never the real reopen/insert numbers a cure pass over the identical findings would have produced (task 003: before this task, a mixed/all-incurable set's own preview still read its "honest partial" `state.cure_pass_preview` reopen/insert count computed off the findings themselves -- one slot per finding whether or not that finding was itself curable -- even though no cure pass ever ran over it either; `_review_cure_pass_available` alone, not a narrower "was this structurally curable" gate first, is what this task's zeroing now keys off). The `escalation` text names the live lever that would change the outcome (`ralphctl budget <run> --cure-passes +N|N`, v0.27 requirement C.3, task 010) ONLY when the spent allowance is that actual cause -- never for a mixed/all-incurable set, which raising the allowance cannot fix. The delivered notification digest (`LoopSupervisor._operator_escalation_digest_text`) carries that note on exactly the same condition as the `escalation` text, and the note contrasts the cure edge with the edge an unanswered pause takes -- archive-and-replan while an approach is left, finishing the run on the last one. A park whose trigger is `cure_rounds_spent` names it too, on both surfaces, when the approach's cure-round allowance is what refuses its all-curable rejection a cure pass. The gate's park now carries this SAME six-item payload too (before task 011 it carried none): the gate's own C.1 park fires ONLY when the current approach's shared cure-round allowance is spent (task 002, this wave: for every blocking-set shape, not only the all-curable one), so its preview is always the zeroed `taskIdsValidatedToPending: []`/`insertCount: 0`; its text and its delivered notification digest both name `--cure-passes` only for an all-curable rejection (raising the ceiling cannot cure a mixed/all-incurable one, so that note is never appended to either surface for it) -- but (cure-01-05) `nextStepIfUnanswered` still reads `"finishing"`, never `"archive_and_replan"`, on this pause's own last approach, and (task 002) for ANY mixed/all-incurable rejection whatever approaches remain. The rendered `escalation` text for every one of these pauses also names each blocking finding's own `cured_when` verbatim, beside its `clause`/`evidence` (cure task cure-01-04, F04) | the engine paused or parked itself (§4.6): a rejection ladder park (§4.2), or one of the non-findings holds below; `reason` tells them apart. A no-progress approach, dependency-graph faults and a broken review channel raise no escalation (v0.36 requirements F, §4.2). v0.36 requirement B: review's park key names review's rejection-ladder park (§4.2, state `awaiting_input`) -- a rejection whose unwaived blocking findings include a `curable: false` one, that the reviewer escalated with `raise_operator_gate`, or that arrives with the approach's cure rounds spent holds, ON by default (`JobConfig.operator_input_needed_pause`), with `replanAvailable` recording whether an unanswered park would replan or end the approach budget. v0.27 requirement C.1 (task 008) adds the gate's park key: the peer verdict gate's park by the same ladder, for every blocking-set shape -- all-curable, mixed and all-incurable alike -- when a blocking finding is `curable: false` or the approach's `cure_pass_ceiling` allowance is spent. The 0.35 discretionary gate, repeated-signature park and per-ruling re-park are gone: nothing else raises this event for a rejection. Task 001 (PRD requirement A, #269): for review's park, this event's own `escalation` field always keeps the FULL text above, unedited; the notification actually POSTED for either park reason is a separate, bounded DIGEST (§4.6) that never carries a finding's evidence. Task 002 (#269 follow-on): each finding's own `resolve with:` `ralphctl amend` invocation -- present on the FULL text of every pause reason in this list, never only the two the digest above covers -- now names the finding by id (`F<n>`, matching the `Finding <n> (...)` header immediately above it) plus its own `clause`, instead of repeating that finding's `evidence` a second time inside the `--waive` argument; the evidence still appears exactly once, on the finding's own `evidence:` line, never inside the resolve command too |
 | `input.parked` | `kind`, `trigger`, `judge`, `findings`, `cureRoundsUsed`, `cureRoundsAllowed`, `approach`, `maxApproaches`, `expiresAt`, `onTimeout`, and `planPhase` on a phase gate's park (the `inputQuestion` fields, §5.2 -- `parkedAt` is the event's own `ts`) | v0.36 requirement C.1/H.2: the run entered `awaiting_input` on a findings question (§4.1), or (v0.38 A.5, B.2/B.3) on a `petition_hold` or `verified_unchanged` question. Emitted once per park, at the park site, after `status.json` already reads `state: "awaiting_input"`. A findings park emits it after the `operator_escalation` event that carries the full escalation text. A `petition_hold` or `verified_unchanged` park emits NO `operator_escalation` event: its order is the `status.json` write, `run.paused` (`reason` is the park kind), `input.parked`, a `log` event, then one notification attempt (§12.3a); its payload is the whole `inputQuestion` except `parkedAt` -- the findings fields with `findings: []`, `judge` `null` or `review`/`verdict_gate`, `expiresAt: null`, `onTimeout: never`, plus `heldTasks`, `text` and (`verified_unchanged`) `reviewStateKey`, and never `planPhase` or `timeoutAtPark` |
 | `input.answered` | `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, and `planPhase` when the question was a phase gate's | v0.36 requirement C: `LoopSupervisor.answer` accepted an answer to an `awaiting_input` findings question (`ralphctl answer`, the hub panel or `POST /answer`). Emitted once, after the waivers and the note's ruling were written and `inputAnswer` was persisted, just before the park is released. A `petition_hold` park's answer emits `outcome: "petition_hold_released"`, `kind`, `approach` and `heldTaskIds` only; a `verified_unchanged` park's emits `outcome: "verified_unchanged_released"`, `kind` and `approach` only (a `secret` park's: `outcome: "secret_handled"`, `kind`, `approach`, `baseSha`). Those answers write no waiver, no ruling and no `inputAnswer`, and carry no `judge`, `waived`, `accepted`, `cureRounds`, `approachesGranted`, `waiverFiles` or `rulingFile`: the event is emitted, then `resume()` clears the park (`run.unpaused`) |
+| `task.verify_rejected` | `taskId`, `attempt`, `reason` | v0.41 B: a verify rejection of a task was recorded (one per rejection; the task record keeps only the latest `validationNotes`); the resolver's prompt lists every one |
+| `dead_end.detected` | `kind`, `taskIds`, `approach`, and `blockedTaskIds` / `deadTaskIds` (`unreachable`) or `faultKind` (`no_selectable`) | v0.41 A: the engine detected one of the four dead-end kinds (§4.6); status.json `deadEnd` is set in the same step |
 | `verdict_gate.no_verdict` | `hat`, `approach`, `reason` (`"output_truncated"` \| `"empty_reply"`, `"unparseable_reply"`, `"judge_crashed"` or `"judge_timed_out"` for a phase-scoped peer gate, §4.2), `parked` (always `false` since v0.36 F.3), and `outcome` (`"retry"` \| `"spent"` \| `"abort"`) unless no budget remained | the peer verdict gate had no verdict after every retry (§8.4); the fault is an infra fault under the outage budget: `outcome` says whether the gate is asked again after a backoff or the spent budget ends the run `unreviewed`; with no budget left the run ends `unreviewed` at once and `outcome` is absent |
 | `review.no_verdict` | `hat`, `approach`, `reason` (`"output_truncated"` \| `"empty_reply"`, or `"unreadable_verdict"` \| `"unusable_findings"` \| `"judge_crashed"` \| `"judge_timed_out"` for a phase review, §4.2), `parked` (always `false` since v0.36 F.3), and `outcome` unless no budget remained | the review hat had no verdict after every retry (§8.4); the same outage-budget route as `verdict_gate.no_verdict`. Nothing is recorded for the approach: no `approach.verdict_recorded` is emitted |
 | `review.contract_fault` | `guard` (the unreadable-verdict or the unusable-findings guard, both spelled in §5.2's identifier table), `approach`, `errors` (at most three validation errors) | review's contract ladder was exhausted over an unreadable verdict claim or an unusable findings channel (v0.36 F.3, §4.2); an `infra_retry` (`judgeFault: true`) follows, and review is asked again after the backoff or the spent budget ends the run `failed`, `unreviewed` |
@@ -4313,7 +4556,9 @@ Every field:
 | `thinking_overrides` | map hat→setting | `{}` | per-hat thinking/reasoning table (task 007, §4.7), same key vocabulary as `model_overrides` but never merged into it -- a model ref and its thinking setting are two independent axes. Each entry is either a plain `pi --thinking` string (the same vocabulary `thinking` speaks) or a provider-shaped object (`{thinking: ...}`/`{effort: ...}`); read together with `model_overrides` by `JobConfig.bundle_for`/`tiers.resolve_bundle` into a hat's `(model, thinking)` bundle. `job.yaml`-only |
 | `model_tiers` | map hat→tier→leaf | `{}` | the hat x tier host map's own job.yaml surface (task 002, §4.7): one leaf per `(hat, tier)` rung a job.yaml wants to name explicitly, `hat`/`tier` drawn from `MODEL_HATS`/`tiers.TIERS` (`trivial\|normal\|hard`) and `leaf` shaped like a `model_overrides` entry widened with an optional `model` key (`{model: ..., thinking: ...}`/`{model: ..., effort: ...}`, or a plain ref string). A rung this table leaves unset falls through to `bundle_for`'s already-resolved bundle for that hat, so a job.yaml naming only `model`/`models` still collapses every rung to the same bundle -- see §4.7. Settable in `job.yaml` directly, or from `start` with the repeatable `--model-for-tier HAT:TIER=REF` flag (task 004, §10.2), which merges rung by rung into this table over the `--template`'s and the registry's own `model_tiers:` key |
 | `harnesses` | map hat→harness | `{}` | the agent harness each hat runs on, one of `pi\|claude-code\|codex` (§4.7); `hat` is drawn from `MODEL_HATS`. An absent hat runs on `pi`, and an unrecognised hat name follows `planning`. A hat's tiers all share its harness. `start` writes the resolved map with every hat in `MODEL_HATS`, merging per hat, weakest to strongest: the LLM profile's `harness:` (§7.1) < the registry `config.yaml`'s `harnesses:` < the `--template`'s `harnesses:` < the repeatable `--harness-for HAT=NAME` flag (§10.2); an unknown hat or harness name in any layer exits `2`. `resume` replays the written map unchanged, and a job.yaml with no `harnesses:` key resolves every hat to `pi` |
-| `spend_caps` | map level→hat→entry | `{}` | optional spend caps in USD (#321): two maps, `overall` (the run so far) and `per_approach` (one approach), each from a hat name to `{usd, source}`. A hat name is one of `MODEL_HATS` (`planning`, `worker`, `verify`, `review`, `plan_review`, `reflect`, `router`, `steer`, `verdict_gate`) or the pseudo-hat `total` (every hat together), or a provider name matching `^[a-z0-9][a-z0-9._-]*$` (the provider half of a pi `provider/model` ref, e.g. `aigw-openai`), a key spelled as a hat name being that hat; any other key, level or a zero, negative or non-numeric amount is refused with the valid hat names, `total` and the provider shape. `source` is the layer that set the entry: `registry`, `template`, `flag` or `budget` (`ralphctl budget <run> --spend HAT=+USD|USD|none` and `--spend-approach` top up, set or remove an entry and write `budget`, so the change survives a `resume`; removing the last entry removes the key; the unpriceable refusal below applies to them too). `start` resolves per hat and per level, weakest to strongest: the registry `config.yaml`'s `spend_caps:` < the `--template`'s `spend_caps:` < the repeatable `--spend-cap HAT=USD` (overall) and `--spend-cap-approach HAT=USD` (per approach) flags (§10.2), so a flag for one hat replaces only that one entry; the registry and template layers write a bare number (`review: 20`). `start` writes the resolved map, and the engine reads caps from this key and nowhere else. A run with no caps writes no `spend_caps:` key and behaves as before. A provider cap from the registry or a template may name a provider that no model of the resolved lineup (each hat's plain model and every tier leaf) runs on: `start` accepts it and records it with its source, and it is inert (no iteration is charged to that provider, so it never exhausts and no `spend.exhausted` names it). `start` exits `2` when `--spend-cap` or `--spend-cap-approach` names such a provider, listing the providers in use, every hat name and `total`. `start` also exits `2` when a cap names a hat whose resolved model (its plain model and every tier leaf) has no rate in the operator `pricing:` map or the `price_strategy` table, a model declared in `free:` counting as priced: the message names the hat, its model and `no price in the pricing chain`. A `total` cap is refused when any hat of the lineup is unpriceable, naming each; a provider cap is refused when any lineup model on that provider is unpriceable, naming each hat and model. Both refusals come before any run directory exists, and `ralphctl budget --spend` and `PATCH /config/budget` refuse a provider no lineup model is on the same way as the flags (exit `2`, `422`), whether the spec sets, tops up or removes its cap, so an inert registry or template cap on an unused provider cannot be removed through `budget`, and refuse one set or topped up while a lineup model on that provider is unpriceable, naming each hat and model (exit `2`, `422`) |
+| `spend_caps` | map level→hat→entry | `{}` | optional spend caps in USD (#321): two maps, `overall` (the run so far) and `per_approach` (one approach), each from a hat name to `{usd, source}`. A hat name is one of `MODEL_HATS` (`planning`, `worker`, `verify`, `review`, `plan_review`, `reflect`, `router`, `steer`, `verdict_gate`, `brief`, `resolver`) or the pseudo-hat `total` (every hat together), or a provider name matching `^[a-z0-9][a-z0-9._-]*$` (the provider half of a pi `provider/model` ref, e.g. `aigw-openai`), a key spelled as a hat name being that hat; any other key, level or a zero, negative or non-numeric amount is refused with the valid hat names, `total` and the provider shape. `source` is the layer that set the entry: `registry`, `template`, `flag` or `budget` (`ralphctl budget <run> --spend HAT=+USD|USD|none` and `--spend-approach` top up, set or remove an entry and write `budget`, so the change survives a `resume`; removing the last entry removes the key; the unpriceable refusal below applies to them too). `start` resolves per hat and per level, weakest to strongest: the registry `config.yaml`'s `spend_caps:` < the `--template`'s `spend_caps:` < the repeatable `--spend-cap HAT=USD` (overall) and `--spend-cap-approach HAT=USD` (per approach) flags (§10.2), so a flag for one hat replaces only that one entry; the registry and template layers write a bare number (`review: 20`). `start` writes the resolved map, and the engine reads caps from this key and nowhere else. A run with no caps writes no `spend_caps:` key and behaves as before. A provider cap from the registry or a template may name a provider that no model of the resolved lineup (each hat's plain model and every tier leaf) runs on: `start` accepts it and records it with its source, and it is inert (no iteration is charged to that provider, so it never exhausts and no `spend.exhausted` names it). `start` exits `2` when `--spend-cap` or `--spend-cap-approach` names such a provider, listing the providers in use, every hat name and `total`. `start` also exits `2` when a cap names a hat whose resolved model (its plain model and every tier leaf) has no rate in the operator `pricing:` map or the `price_strategy` table, a model declared in `free:` counting as priced: the message names the hat, its model and `no price in the pricing chain`. A `total` cap is refused when any hat of the lineup is unpriceable, naming each; a provider cap is refused when any lineup model on that provider is unpriceable, naming each hat and model. Both refusals come before any run directory exists, and `ralphctl budget --spend` and `PATCH /config/budget` refuse a provider no lineup model is on the same way as the flags (exit `2`, `422`), whether the spec sets, tops up or removes its cap, so an inert registry or template cap on an unused provider cannot be removed through `budget`, and refuse one set or topped up while a lineup model on that provider is unpriceable, naming each hat and model (exit `2`, `422`) |
+| `dead_end_resolutions` / `dead_end_resolutions_per_task` | non-negative integers | `6` / `2` | v0.41 B (§4.6): how many times the resolver is dispatched per run and per task; a spent budget escalates the next dead end without dispatching it. Shown in `GET /config` as `deadEndResolutions` / `deadEndResolutionsPerTask` |
+| `dead_end` | `resolve` \| `pause` | `resolve` | v0.41 A (§4.6): who handles a dead end. `resolve` hands it to the resolver; `pause` parks `unreachable` and `validation_exhausted` in `awaiting_input` for the operator (`no_selectable` and `stagnation` behave as on 0.40 under `pause`; under `resolve` the resolver sees them first, a productive plan edit continues the same approach, and only an unresolved one takes the 0.40 graph-fault replan or archive and replan). `dead_end_source` (`default` \| `template` \| `flag` \| `resume`) records which layer set it; an unknown value is refused (`start --dead-end` exits 2 naming the choices) |
 | `api_token` | string \| null | `null` | bearer token the API requires; `RALPHD_API_TOKEN` (how `start --api-token` delivers it) overrides |
 | `infra_startup_timeout_s` | float | `150.0` | how long a phase may run with **zero** parseable pi events before the engine kills it as an infra fault instead of waiting out `iteration_timeout_s` |
 | `infra_retry_backoff_s` | list[float] | `[2, 5, 15, 30, 60, 120, 300]` | sleep before each retry of the same phase after an infra-classified failure; the last value repeats. Fast at the start on purpose — a 30-second gateway blip should cost seconds, not minutes |
@@ -4634,7 +4879,10 @@ since the path is a property of one product's repository), `network` and
 default; `ralphctl start --no-route-tasks` is the CLI-flag opt-out, same
 shape as `operator_input_needed_pause`'s own disable flag above), plus
 `prd_brief` (v0.40.2, §4.8 -- ON by default; `ralphctl start
---no-prd-brief` is the CLI-flag opt-out, the same shape), plus the
+--no-prd-brief` is the CLI-flag opt-out, the same shape), plus
+`dead_end` (v0.41 A, §4.6 -- `resolve` by default, `pause` the opt-out;
+`ralphctl start --dead-end` is the flag, a template's `dead_end:` key the
+middle layer, and the layer that set it is recorded as `dead_end_source`), plus the
 three image supply keys `image`, `base_image` and
 `dockerfile` (settled as one unit, §3.2), plus three
 path-valued keys resolved relative to the template directory: `skills` (a list of
@@ -5399,7 +5647,9 @@ the file exists (a file found through `PATH` counts even without its exec bit, s
 non-executable CLI is never "not found") is `claude_code_version_probe_failed` or
 `codex_version_probe_failed`, whose message says what happened ("timed out after
 30 s", or the OSError text) and never says "too old". `*_version_probe_failed` and
-`*_version_probe_empty` match the `cli-probe` infra family (§8.3), so the fault
+`*_version_probe_empty` match the `cli-probe` infra family (§8.3), the first row
+of the signature table, so a CLI path that happens to hold a status number or
+another family's word still reads as `cli-probe`, and the fault
 classifier reads them as a transient infra fault under the outage ladder, never
 `refused`: `*_version_too_old` is produced only for a version read below the minimum
 or output present and unparseable. `cli_version` returns a
@@ -6509,6 +6759,7 @@ returns immediately.
 | `--peer-verdict-gate` | off | opt-in, genuinely blind peer verdict gate (PRD requirement L, #101): a second peer model re-verifies completed work before terminal success; `JobConfig.peer_verdict_gate`, same unset-stays-out-of-`job.yaml` shape as `--peer-plan-review` above |
 | `--mid-plan-review` | off | opt-in mid-plan review episode (PRD requirement K.2, #169): once per approach, once a declared fraction of the plan has already validated, run one review episode scoped to those requirements, opening cure tasks from its findings through the existing cure machinery; `JobConfig.mid_plan_review`, same unset-stays-out-of-`job.yaml` shape as `--peer-plan-review` above |
 | `--input-timeout MINUTES` | template `input_timeout`, else registry `input_timeout_min`, else `60` | v0.36 requirement E.1: the input timeout in minutes, written to job.yaml as `input_timeout_min` (§4.5). `0` = never; a negative value exits `2` |
+| `--dead-end resolve\|pause` | template `dead_end`, else `resolve` | v0.41 A (§4.6): what the run does at a dead end; written to job.yaml as `dead_end` with its source. An unknown value exits 2 naming the choices. `resume --dead-end` changes it (source `resume`); `ralphctl status` shows the value, its source and the dead end in progress |
 | `--no-operator-input-needed-pause` | on (disable flag) | the rejection ladder's park (v0.36 requirement B; PRD A.1, #224): ON by default, unlike the two peer gates above -- a rejection with an incurable finding, a reviewer escalation or spent cure rounds holds in `awaiting_input` with `pauseReason: "operator_input_needed"`; turning it off resolves the park at once with its unanswered outcome (D.3: the input timeout fires at the moment of the park); `JobConfig.operator_input_needed_pause`, resolved by the `_TEMPLATE_SCALAR_FIELDS` loop (§6.7) so job.yaml always carries an explicit `true`/`false`, unlike the two peer gates. The SAME flag also gates the peer verdict gate's own mirror edge (v0.27 requirement C.1, task 008; widened by cure task 002 to every blocking-set shape): a `verdict_gate` rejection parks with `pauseReason: "verdict_gate_operator_input_needed"` when a blocking finding is incurable or the current approach's cure-round allowance (`cure_pass_ceiling` plus its top-ups, shared with review) is already spent, whether the rejection is all-curable, mixed, or all-incurable, disabled by the same flag |
 | `--no-prd-brief` | on (disable flag) | v0.40.2: disables the PRD brief (§4.8) -- by default the `brief` hat summarises the PRD once per PRD content and worker, task-verify and steer prompts carry the summary; this flag (or a `job.yaml` `prd_brief: false` key) leaves them without it. `JobConfig.prd_brief`, resolved by the same `_TEMPLATE_SCALAR_FIELDS` loop as `--no-route-tasks` below, so job.yaml always carries an explicit `true`/`false`; no `resume` equivalent |
 | `--no-route-tasks` | on (disable flag) | task 003 (#278 B.5): disables router-assisted task selection -- by default, once `scheduler.pending_candidates` finds 2+ runnable tasks, the router picks which one to work next; this flag (or a `job.yaml` `route_task_selection: false` key) restores `scheduler.select_next_task`'s own fully deterministic pick unconditionally. `JobConfig.route_task_selection`, resolved by the SAME `_TEMPLATE_SCALAR_FIELDS` loop as `--no-operator-input-needed-pause` above, so job.yaml always carries an explicit `true`/`false`; no `resume` equivalent -- `resume` never rewrites this key, so the value a run started with is replayed unchanged on every later resume |
@@ -6581,6 +6832,11 @@ and, on the terminal event, polls `/status` one last time, exiting `0` only
 when `verdict == "verified"` and `1` otherwise. That final poll falls back to
 `status.json` on disk, because `on-complete exit` tears the API down the
 instant it emits the terminal event and a fresh connection can lose the race.
+Whatever the API does at that moment (refused, reset, a truncated or
+unparseable answer) the verdict is the persisted one, so a verified job exits `0` even
+when the API was gone. With the API silent and no readable
+`status.json` there is no verdict to mirror: the exit is `1` and the message
+names the run directory. `resume --no-detach` follows the same rule.
 
 `ralphctl resume <id>` starts a fresh container over an existing run dir. The
 engine detects the pre-existing `tasks.json` and completed iterations at
@@ -7184,7 +7440,7 @@ validation-failed / in-progress flags) beside the rendered cells.
 | code | meaning | examples |
 |------|---------|----------|
 | `0` | success | including a fallback that served on-disk data |
-| `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing unverified; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
+| `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing unverified, or finishing with the API gone and no readable `status.json` in the run dir; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
 | `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
 | `3` | run or profile not found | no such run dir; an unknown `--template`; an unknown LLM profile name |
 | `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream` |
@@ -8788,6 +9044,36 @@ never a second code path. Proved in a real container by
 --user 1000:1000` write attempt refused with `Permission denied`); the
 degrade and the elevate/restore bracketing are covered at the fast-lane tier
 by `tests/component/container/test_engine_uid_boundary.py`.
+
+**Raised windows are serialised, and a lost record write is a resumable fault
+(v0.41 requirements H.2-H.3).** The effective uid is one value for the whole
+process (`setresuid` is broadcast to every thread), and the engine writes
+records from `asyncio.to_thread` as well as from the loop, so
+`privsep.root_for_write()` is a process-wide critical section: one re-entrant
+lock plus a depth counter. Windows on different threads run one after another,
+and a window nested on one thread restores the agent uid only at the outermost
+exit, so no body ever runs with the uid dropped out from under it. The
+separation check (`privsep.separated()`, which reads the live credentials and
+so answers False while any window holds the raise) runs only once the lock is
+held, and only for the outermost window: a second thread waits for the first
+window's restore and then raises for itself, and a nested window yields
+`elevated=True` without re-checking. Nothing
+about who may be root changes: the raise still happens only inside the engine
+process and the agent uid is restored the moment the last window closes. When
+a write of the protected task record meets `PermissionError`,
+`privsep.write_protected_tasks_json()` re-asserts the record directory's owner
+and mode (root, `0700`) and retries the write once. A second failure raises
+`privsep.RecordWriteFault` (a `BaseException`, so no `except Exception` on the
+way up can carry on as if the plan had been saved), and `run_job()` ends the
+run `aborted` with `faultClass: "record_write"` and a `reason` on
+`status.json`, a `run.fault` event carrying the same `faultClass`, no reflect
+iteration and no verdict on the work. It is an infrastructure fault:
+`ralphctl resume` continues the same approach from the last record that landed,
+and the resumed episode starts without the `faultClass` key. Proved at the
+component tier by `tests/component/container/test_privsep_thread_race.py`
+(real threads over a fake privilege layer),
+`tests/component/container/test_privsep_record_write.py` and
+`tests/component/engine/test_record_write_fault.py`.
 
 **An operator ruling review must honour, unforgeable from inside (#26).**
 Review trusts nothing the run itself produced — `tasks.json`, commit

@@ -209,8 +209,8 @@ which several tests read; copied, not hardlinked, because the lane hands its
 tree to uid 1000 and a shared pack would then belong to it in the workspace
 too, which `fs.protected_hardlinks` stops the next lane from linking), gives that clone
 `origin/main` (fetched afresh from `origin` into the workspace, since a branch build's checkout
-fetches only its own branch and a local clone carries no remote-tracking ref; the product-unchanged
-guard below fails without it), mounts it at the same path inside the container, and runs the
+fetches only its own branch and a local clone carries no remote-tracking ref; tests that
+compare with it fail without it), mounts it at the same path inside the container, and runs the
 tier as uid 1000 (`ci/jenkins-lane-entry.sh`, `setpriv`; several tests
 expect a uid-1000 account, as a ralphd job image has), with the host's docker
 group added when the socket is mounted; `ci/jenkins-reap.sh` hands the files
@@ -244,6 +244,9 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
 | `IMAGE_REGISTRY` | empty | the registry the images job publishes the heavy images to and every agent pulls them from (anonymously: this pipeline never pushes); empty means Prepare builds everything on one node, nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
 | `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent, outside the job workspace (every node block removes its workspace when it ends); empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
+| `DEPS_PIP_INDEX_URL` | empty (`RALPHD_CI_PIP_INDEX_URL`) | the pip index of the site's dependency cache that the wheelhouse build and the job image builds use while the cache is healthy (see "The dependency cache"); empty means the site's `RALPHD_CI_PIP_INDEX_URL`, else the public index |
+| `DEPS_NPM_REGISTRY` | empty (`RALPHD_CI_NPM_REGISTRY`) | the npm registry of that cache, used by the image builds; empty means the site's `RALPHD_CI_NPM_REGISTRY`, else the public registry |
+| `DEPS_HEALTH_URL` | empty (`RALPHD_CI_DEPS_HEALTH_URL`) | the URL Prepare asks once to learn whether the cache is up (2xx: yes); empty means the site's `RALPHD_CI_DEPS_HEALTH_URL`, else a configured cache is used unchecked |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
 selection: `AGENT_LABEL`, `DOCKER_AGENT_LABEL` for `e2e-gate`, and `EXTENDED_AGENT_LABEL` for the extended plan); nothing about a site is in the
@@ -592,6 +595,9 @@ always wins:
   build images; used unless a `DOCKER_AGENT_LABEL` parameter is given.
 - `RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`: the node that builds the arm64 half of each image natively when a build
   needs arm64 (default `arm64 && docker`).
+- `RALPHD_CI_PIP_INDEX_URL`, `RALPHD_CI_NPM_REGISTRY` and `RALPHD_CI_DEPS_HEALTH_URL`: the defaults of
+  `DEPS_PIP_INDEX_URL`, `DEPS_NPM_REGISTRY` and `DEPS_HEALTH_URL`, a site's dependency cache and the URL that tells
+  whether it is up (below, "The dependency cache").
 - `RALPHD_CI_IMAGES_JOB`: the absolute path of the images job (below). Required with a registry; no default.
 - `RALPHD_CI_REGISTRY_CREDENTIALS_ID`: the username/password credential the images job pushes with
   (`withRegistryPush`, `ci/jenkins-registry-login.sh`), in the half and Merge steps only. Keep it in a credential
@@ -606,16 +612,18 @@ It calls `python -m ralphd.testing.l2 images`, which plans these images through 
   tree's wheel;
 - the two lane images, `lane-browser` (`ci/browser/Dockerfile`) and `lane-docker-tier`
   (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI), the directory being the build context;
-- the job base, `job-base`: `container/Dockerfile` up to its copy of the checkout (system packages,
-  node, the agents, the browser), then the `[project] dependencies` of `pyproject.toml` and the tail's
-  pinned `pip install`s with their ARGs (`job_base_recipe`). Its context is that derived recipe and the
+- the job base, `job-base`: `container/Dockerfile`'s head, its `runtime` stage (system packages, node, the
+  agents, the browser), then the `[project] dependencies` of `pyproject.toml` and the tail's pinned installs,
+  installed in the recipe's own `pip-packages` stage with its ARGs and copied in (`job_base_recipe`). Its
+  context is that derived recipe and the
   dependency list only, so its tag moves with the recipe's head, a pin or the base digest, never with a
   source change: most builds pull it.
 
 The docker tier's modules build the product image `ralphd:test-<RALPHD_RUN_ID>` from `container/Dockerfile`.
 With `RALPHD_TEST_JOB_BASE` set (Prepare sets it to the `job-base` ref, `ci/jenkins-lane.sh` passes it on)
-the first module of a shard pulls the base and builds only the recipe's tail on it (the copy of the
-checkout, the ralphd install and what follows, natively on the shard's node) into
+the first module of a shard pulls the base and builds only the recipe's tail on it (`job_tail_recipe`: the
+`pip-packages` stage and the final stage, with the base standing in for `runtime`, so only ralphd itself is
+installed, natively on the shard's node) into
 `ralphd:test-<RALPHD_RUN_ID>-job`; every module of the shard tags that as its own base
 (`tests/docker_image_share.py`). Before, each of the fourteen modules built the whole recipe: 640 to 1050
 seconds of setup per module on an arm64 phone against seconds of test calls. The shard's exit trap removes
@@ -757,6 +765,86 @@ or leaves out a stage label (`ARM64_AGENT_LABEL` and `FALLBACK_AGENT_LABEL` amon
 another label's node that is unbounded, bounded above 30 minutes, or fails without naming the label. It also fails a stage of the
 Jenkinsfile outside Prepare, or a `ci/*.sh` script, that builds a wheelhouse, and an Arm64 stage
 that runs the worker without the looked-up `WHEELHOUSE`.
+
+### The dependency cache
+
+A site may run a package cache near its agents (a PyPI index and an npm registry). The repository names none: the
+site gives its addresses as `RALPHD_CI_PIP_INDEX_URL`, `RALPHD_CI_NPM_REGISTRY` and `RALPHD_CI_DEPS_HEALTH_URL` in
+the Jenkins environment, and a build parameter of the same meaning (`DEPS_PIP_INDEX_URL`, `DEPS_NPM_REGISTRY`,
+`DEPS_HEALTH_URL`) wins over the site value, as for every other setting here (`params.X ?: env.RALPHD_CI_X` in the
+Jenkinsfile and in `ci/images.Jenkinsfile`).
+
+**One health check per build.** Prepare takes one decision, `ci/jenkins-deps-cache.sh` running `ci/deps_cache.py
+decide` in a container of the pinned python image on the host network, before the wheelhouse is built:
+
+- neither an index nor a registry is configured: no request is made and the public indexes are used;
+- a cache is configured and no health URL is: the cache is used, unchecked;
+- both are configured: one GET of the health URL, bounded to 10 seconds in total (connecting, the status line and
+  every header: a server that trickles its answer is cut off at the bound, not each time it pauses), a redirect
+  never followed (a 3xx is the answer, and it is not a 2xx). A 2xx uses the cache for the whole build. Any other
+  status, a refused connection, an answer not complete within the bound, or a check that could not run logs one
+  fallback line (`dependency cache: health check failed (...);
+  this build uses the public package indexes`) and the whole build uses the public indexes. A retried Prepare keeps
+  the first decision, so the build asks once.
+
+The images job (`ci/images.Jenkinsfile`) is a build of its own. When Prepare runs it on a registry miss, Prepare
+hands over its decision as the `DEPS_PIP_INDEX_URL` and `DEPS_NPM_REGISTRY` parameters with `DEPS_DECIDED` set, and
+the images job uses them as they are: no health request, no site value, and an empty index is the public one, so a
+build that fell back stays on the public indexes in the job it triggers. Run on its own (no `DEPS_DECIDED`), the
+images job takes its own decision once, on its first node, the same way.
+
+The decision is two environment values for every later step, `CI_DEPS_PIP_INDEX_URL` and `CI_DEPS_NPM_REGISTRY`
+(empty: the public index). No step after Prepare asks the cache's health again: each takes these two values as
+they are. They are passed explicitly to every install path:
+
+- the wheelhouse: `ci/jenkins-wheelhouse.sh build` gives `ci/wheelhouse.py build` `--index-url` (and runs that
+  container on the host network when it is set);
+- the images: `ci/jenkins-images.sh` hands both to ImageSet, which adds `--build-arg NPM_REGISTRY=...` (and
+  `--build-arg PIP_INDEX_URL=...`) to each build whose Dockerfile declares that ARG, in `ci/images.Jenkinsfile` as
+  well as in Prepare's image step. A pushed build that carries one is pushed with `--provenance=false`, because a
+  provenance attestation records the build arguments;
+- `container/Dockerfile` (the job image, and the job base ImageSet derives from it) and `ci/browser/Dockerfile`
+  run their npm installs in a stage of their own, `npm-packages`, which takes `ARG NPM_REGISTRY` defaulting to
+  `https://registry.npmjs.org`; `container/Dockerfile` runs its pip install (ralphd, the agent SDK and its pins) in
+  a stage of its own too, `pip-packages`, which takes `ARG PIP_INDEX_URL` defaulting to `https://pypi.org/simple`
+  and installs under a prefix. So a build with no argument, a local `docker build` and the published product image
+  use the public indexes. The image copies the installed packages out of those stages (`COPY --from=npm-packages`
+  into node's global prefix, `/usr`, and `COPY --from=pip-packages` into `/usr/local`). A build argument is
+  recorded with its value in the history of every `RUN` of the stage that declares it, and an image's history is
+  its final stage's lineage: only `npm-packages` declares the registry and only `pip-packages` the index, so a
+  cache URL never reaches the image's config (its history, `ENV` or `LABEL`), and the npm lockfile that records
+  where each package came from is left behind with its stage. The job base keeps the recipe's `pip-packages` stage
+  with its ARGs, the dependency list in place of the checkout, and a final stage that copies the prefix in, so it
+  installs from the chosen index and its config names none either. `ci/browser/Dockerfile` installs nothing from
+  pip's index;
+- the images job's base recipes (`src/ralphd/testing/l2/images/*.base.Dockerfile`: `base-controller`,
+  `base-worker`, `base-cli` and the six install-variant bases, `base-worker-pipuser` among them) run every pip
+  install and download in a stage of their own, `pip-packages`, which takes `ARG PIP_INDEX_URL` defaulting to
+  `https://pypi.org/simple` and passes it to each pip call as `--index-url`. The base copies what that stage
+  installed (a prefix into `/usr/local`, a venv, a user base into `~/.local`, the downloaded wheels of an offline
+  install) and declares no index itself, so ImageSet's `--build-arg PIP_INDEX_URL=...` (the published half and a
+  node's own build alike) reaches the installs and never the base's config. The thin tops install only the wheel,
+  offline;
+- the Arm64 image stage: `ci/jenkins-arm64-image.sh` adds `--build-arg PIP_INDEX_URL=...` and
+  `--build-arg NPM_REGISTRY=...` to its build of `container/Dockerfile`, each only when set, so on the fallback the
+  Dockerfile's public ARG defaults stay in effect (the build's result is discarded, never published);
+- the docker tier: `ci/jenkins-lane.sh` passes `CI_DEPS_PIP_INDEX_URL` into a lane as `RALPHD_TEST_PIP_INDEX_URL`,
+  which only the job tail's build reads (`tests/docker_image_share.py`, the tail of `container/Dockerfile` on the
+  job base): it becomes that build's `--build-arg PIP_INDEX_URL=...`, left out when empty, so the tail's
+  `pip-packages` default, the public index, stays in effect on the fallback.
+
+Neither setting is a hash input: the wheelhouse's lock hash (`ci/wheelhouse.py key`) and an image's tag
+(`tree_hash`, the Dockerfile and the context) are the same with or without a cache, so a cache never splits a tag or
+a wheelhouse. `tests/component/docs/test_ci_deps_cache.py` pins the decision (healthy, down, not configured,
+parameter over site value, a redirect not followed, a trickled answer cut off at the bound), the images job taking
+Prepare's decision, the ARG defaults, the final stage's lineage declaring no index argument and no `ENV`/`LABEL`
+naming one, the pip index reaching the job image, the job base and its tail, every base recipe and every base
+build (published and local, a cache chosen and the fallback, with the same tags), and the hash inputs;
+`tests/component/docs/test_host_scripts_on_a_bare_agent.py` runs the Arm64 image, lane and image step scripts
+against a fake docker for a chosen cache and the fallback, and `tests/component/engine/test_docker_image_share.py`
+the job tail's build. The Prepare
+fallback is shown by a build of the gate with an unreachable `DEPS_HEALTH_URL` while a cache is configured: its
+console carries the fallback line and the build is green on the public indexes.
 
 ## The shard plan
 
@@ -961,8 +1049,6 @@ per-agent cache, a fallback label that is ignored or asked for on the first try 
 and clean (or one that does not stash in `finally`), a coverage file name shared between shards, and
 nine planted collected nodes that no gate or full-matrix selection picks (the union of the plan's
 markers and the lanes' `-m` expressions must equal the node set of `pytest --collect-only`).
-`tests/component/docs/test_product_unchanged.py` holds the product to its allowlist of changed `src/` files against
-`origin/main`, and fails rather than skips in a checkout without that ref.
 `tests/component/docs/test_merge_junit.py` holds the merge. `tests/component/engine/test_run_bounded_timeout_marker.py` holds
 `scripts/run_bounded.sh` to the behaviour above.
 

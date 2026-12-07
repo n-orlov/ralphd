@@ -88,7 +88,11 @@ def _propose(sup, tasks: list[dict]) -> IterationResult:
 
 _supervisor = scripted_supervisor(
     run_id="v036-self-heal", iterations=40, vigilant=False,
-    on_complete="exit", infra_outage_budget_s=1000.0)
+    on_complete="exit", infra_outage_budget_s=1000.0,
+    # v0.41 C: `pause` keeps the 0.40 stagnation and graph-fault handling
+    # these pins describe; the same flows under `resolve` are
+    # tests/component/engine/test_dead_end_triggers.py.
+    dead_end="pause")
 
 
 # ===========================================================================
@@ -202,7 +206,7 @@ def test_a_progressed_approach_that_stalls_replans_like_a_silent_one(tmp_path):
     sup = make_supervisor(
         tmp_path / "run", run_id="v036-progressed", workspace=workspace,
         iterations=30, max_approaches=3, vigilant=False, on_complete="exit",
-        tasks=[_task()], status={"state": "running"},
+        dead_end="pause", tasks=[_task()], status={"state": "running"},
         runner_factory=lambda s: None)
     sup.runner = type("R", (), {
         "interrupt": lambda self: False,
@@ -249,7 +253,7 @@ def _spent_split_child_supervisor(tmp_path: Path, **cfg):
     return make_supervisor(
         tmp_path / "run", run_id="v036-spent-child", cfg_defaults=False,
         prd=True, vigilant=False, iterations=10, contract_retry_max=1,
-        tasks=[parent, child],
+        dead_end="pause", tasks=[parent, child],
         status={"state": "running",
                 "progressBudget": {"taskId": "c1", "used": 3, "budget": 3}},
         runner=_MustNotRun(), **{"max_approaches": 3, **cfg})

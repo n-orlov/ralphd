@@ -16,6 +16,7 @@ gets exactly the same kind of adjudication a plan with an unresolved
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import hashlib
 import json
@@ -26,6 +27,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,12 +39,15 @@ from . import answer as answering
 from . import commit_scan
 from . import contract_enforcement
 from . import contracts
+from . import dead_end as dead_end_mod
+from . import deferral_poll
 from . import findings
 from . import hat_tools
 from . import ladder
 from . import petitions
 from . import plan_ingestion
 from . import prd_brief
+from . import resolver as resolver_mod
 from . import privsep
 from . import spend_caps as spend_caps_mod
 from . import redact
@@ -362,6 +367,8 @@ class LoopSupervisor:
         # `none` it returns exactly the operator map (or None) as before.
         pricing = resolve_pricing(cfg.pricing, cfg.price_strategy)
         self.runner = PiRunner(workspace, pricing=pricing)
+        # #329: the seam an `until.cmd` poll goes through (tests script it).
+        self._poll_runner = deferral_poll.run_poll
         # v0.39 (#321): the chain an unpriced iteration on a capped hat is
         # counted through (`spend_caps.counted_spend`).
         self._pricing = pricing
@@ -424,6 +431,13 @@ class LoopSupervisor:
         # requests`) at its selection boundary, so tasks.json is only ever
         # written from the loop's own flow.
         self._undefer_requests: list[str] = []
+        # E.3: when each queued release was accepted (the run's clock, first
+        # request per task), so the poller can arbitrate an operator release
+        # against a racing `until.cmd` result or deadline on the loop thread
+        # (`_operator_undefer_wins`). The lock covers the queue and this map:
+        # the API thread appends while the loop drains.
+        self._undefer_accepted_at: dict[str, float] = {}
+        self._undefer_lock = threading.Lock()
         self._abort_reason: str | None = None
         # Task 003 (#11): operator-initiated abort/interrupt bookkeeping,
         # consulted by classify_fault(operator_abort=...) so a SIGINT the
@@ -479,6 +493,10 @@ class LoopSupervisor:
         # stays blocked across several worker iterations in a row does not
         # grow notes.md by one duplicate line per iteration.
         self._blocked_notes_written: set[str] = set()
+        # v0.41 C: the stagnation episode of this process (see
+        # `_dispatch_dead_end_resolver`).
+        self._stagnation_episode = 0
+        self._stagnation_resolved_episodes: set[tuple] = set()
         # GH #209 defect 6: `_apply_operator_status_rulings()` runs at every
         # worker and review step boundary, not only once per engine episode,
         # so a ruling the engine keeps REFUSING (an illegal transition the
@@ -1412,8 +1430,12 @@ class LoopSupervisor:
         """#292: queue an operator's release of `task_id` from its deferral
         and ring the wake bell. Writes nothing: `_apply_undefer_requests`
         applies it on the loop at the next selection boundary (immediately,
-        when the loop is parked in the deferred wait)."""
-        self._undefer_requests.append(str(task_id))
+        when the loop is parked in the deferred wait). The acceptance time
+        is recorded for the poller's arbitration (E.3)."""
+        tid = str(task_id)
+        with self._undefer_lock:
+            self._undefer_requests.append(tid)
+            self._undefer_accepted_at.setdefault(tid, self._now_epoch())
         self._deferred_wake.set()
 
     def _undefer_pending_for(self, tasks_doc: dict) -> bool:
@@ -1425,25 +1447,89 @@ class LoopSupervisor:
                    and t.get("deferredUntil")
                    for t in tasks_doc.get("tasks", []))
 
-    def _apply_undefer_requests(self) -> list[str]:
+    def _operator_undefer_wins(self, task_id: str,
+                               trigger_epoch: float | None) -> bool:
+        """E.3: arbitrate a queued operator release of `task_id` against a
+        competing release the poller is about to commit, on the loop thread.
+        `trigger_epoch` is when the competing trigger fired: the deadline for
+        a timeout, or None for a poll result being applied now (any release
+        already queued was accepted before it). The operator wins when a
+        release is queued for the task and was accepted strictly before the
+        trigger; a release accepted after the deadline loses to the timeout
+        and drains later as a no-op."""
+        with self._undefer_lock:
+            if task_id not in self._undefer_requests:
+                return False
+            accepted = self._undefer_accepted_at.get(task_id)
+        return (trigger_epoch is None or accepted is None
+                or accepted < trigger_epoch)
+
+    def _undefer_lost_to_deadline(self, tasks_doc: dict, task_id: str,
+                                  accepted: float | None) -> bool:
+        """E.3: True when `task_id` is a pending `until.cmd` deferral whose
+        release deadline (`deadlineAt`, else `deferredUntil`) is at or
+        before the moment the operator's release was accepted. Such a
+        release lost to the timeout, wherever it is drained: the selection
+        boundary must not apply it as `"operator"` before the poller
+        commits the timeout."""
+        if accepted is None:
+            return False
+        for t in tasks_doc.get("tasks", []):
+            if not (isinstance(t, dict) and str(t.get("id")) == task_id):
+                continue
+            cond = t.get(self.DEFERRED_CONDITION_FIELD)
+            if (t.get("status", "pending") != "pending"
+                    or not isinstance(cond, dict)
+                    or not t.get("deferredUntil")):
+                return False
+            deadline = self._parse_iso_epoch(
+                cond.get("deadlineAt") or t["deferredUntil"])
+            return deadline <= accepted
+        return False
+
+    def _apply_undefer_requests(self, only: str | None = None) -> list[str]:
         """#292: drain the queued releases on the loop thread, before the
         next task selection. Each one clears the task's `deferredUntil`/
         `deferredReason` and emits `task.undeferred` (`taskId`, the cleared
         `until` and `reason`, `by: "operator"`). A release whose task is no
         longer deferred emits nothing and writes nothing -- when none of the
         queued releases still applies, tasks.json is not rewritten at all.
-        Returns the ids actually released."""
+        Returns the ids actually released. `only` drains just that task's
+        requests (the poller's E.3 arbitration) and leaves the rest queued
+        for the selection boundary. A full drain leaves queued a request
+        that lost to an `until.cmd` deadline (`_undefer_lost_to_deadline`):
+        the poller, which runs right after it, releases that task as the
+        timeout and drains the request as a no-op."""
         if not self._undefer_requests:
             return []
-        queued, self._undefer_requests = self._undefer_requests, []
         doc = self.run.read_tasks()
+        with self._undefer_lock:
+            if not self._undefer_requests:
+                return []
+            if only is None:
+                held = {tid for tid in self._undefer_requests
+                        if self._undefer_lost_to_deadline(
+                            doc, tid, self._undefer_accepted_at.get(tid))}
+                queued = [x for x in self._undefer_requests if x not in held]
+                self._undefer_requests = [x for x in self._undefer_requests
+                                          if x in held]
+            else:
+                queued = [x for x in self._undefer_requests if x == only]
+                self._undefer_requests = [x for x in self._undefer_requests
+                                          if x != only]
+            for tid in queued:
+                self._undefer_accepted_at.pop(tid, None)
+        if not queued:
+            return []
         released: list[tuple[str, object, object]] = []
         for tid in dict.fromkeys(queued):
             for t in doc.get("tasks", []):
                 if (isinstance(t, dict) and str(t.get("id")) == tid
                         and t.get("deferredUntil")):
-                    released.append((t.get("id"), t.pop("deferredUntil"),
-                                     t.pop("deferredReason", None)))
+                    until = t.get("deferredUntil")
+                    reason = t.get("deferredReason")
+                    self._clear_deferral_record(t, drop_behind_edges=True)
+                    released.append((t.get("id"), until, reason))
                     break
         if not released:
             return []
@@ -1451,7 +1537,28 @@ class LoopSupervisor:
         for tid, until, reason in released:
             self.run.emit("task.undeferred", taskId=tid, until=until,
                           reason=reason, by="operator")
+            self.run.emit("task.deferral_released", taskId=tid,
+                          releasedBy="operator")
         return [str(r[0]) for r in released]
+
+    def _clear_deferral_record(self, task: dict, *,
+                               drop_behind_edges: bool) -> None:
+        """Remove every deferral field from `task` in place (the caller
+        writes). `drop_behind_edges`: an `untilTasks` deferral ended by
+        something other than its tasks also drops the `dependsOn` edges the
+        deferral itself added, or the task would stay blocked behind tasks
+        it no longer waits for."""
+        for f in ("deferredUntil", "deferredReason",
+                  self.DEFERRED_CONDITION_FIELD, self.DEFERRED_BEHIND_FIELD):
+            task.pop(f, None)
+        added = task.pop(self.DEFERRED_BEHIND_ADDED_FIELD, None)
+        if drop_behind_edges and added:
+            kept = [d for d in (task.get("dependsOn") or [])
+                    if d not in added]
+            if kept:
+                task["dependsOn"] = kept
+            else:
+                task.pop("dependsOn", None)
 
     def pause(self, note: str | None = None) -> None:
         """Hold the loop at the next iteration boundary (`POST /pause`,
@@ -1630,6 +1737,11 @@ class LoopSupervisor:
             return self._answer_petition_hold(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches)
+        if isinstance(question, dict) and question.get("kind") == (
+                state.DEAD_END_KIND):
+            return self._answer_dead_end(
+                question, secret_handled, waive=waive, accept=accept,
+                cure_rounds=cure_rounds, approaches=approaches)
         if secret_handled:
             raise answering.AnswerRefused(
                 "--secret-handled answers a `secret` question, and this run's "
@@ -1694,6 +1806,28 @@ class LoopSupervisor:
                   "heldTaskIds": [e.get("taskId") for e in
                                   question.get("heldTasks") or []]}
         self.run.emit("input.answered", **record)
+        self.resume()
+        return record
+
+    def _answer_dead_end(self, question: dict, secret_handled: bool,
+                         **others) -> dict:
+        """v0.41 A: `ralphctl answer <run>` with no option releases a
+        `dead_end` park after the operator repaired the plan. The worker
+        loop re-reads it from the top: a plan that is still stuck parks
+        again."""
+        if secret_handled or any(
+                v not in (None, [], ()) for v in others.values()):
+            raise answering.AnswerRefused(
+                "this run is parked on a dead end; repair the plan "
+                f"(`ralphctl steer {self.cfg.run_id} ...`), then run "
+                f"`ralphctl answer {self.cfg.run_id}` with no options")
+        record = {"outcome": "dead_end_released",
+                  "kind": state.DEAD_END_KIND,
+                  "deadEndKind": question.get("deadEndKind"),
+                  "approach": question.get("approach"),
+                  "tasks": list(question.get("tasks") or [])}
+        self.run.emit("input.answered", **record)
+        self._clear_dead_end()
         self.resume()
         return record
 
@@ -2752,7 +2886,11 @@ class LoopSupervisor:
                          # approach, not bookkeeping (see this task's
                          # commit message and `artifacts/reports/task-020-
                          # requirement-l-rejection-semantics.md`).
-                         "verdict_gate")
+                         "verdict_gate",
+                         # v0.41 B: the dead-end resolver does real
+                         # reasoning work over the plan: an infra-classified
+                         # fault is retried and refunded like the others.
+                         "resolver")
 
     async def run_iteration(self, phase: str, extra: str = "",
                              prompt_name: str | None = None,
@@ -4998,6 +5136,42 @@ class LoopSupervisor:
         method's own share of "freeze on the spot", the other half of the
         one call path the commit that adds this branch names.
         """
+        try:
+            state = await self._run_job_body()
+        except privsep.RecordWriteFault as fault:
+            state = self._end_on_record_write_fault(fault)
+        self._reap_siblings_at_terminal(state)
+        return state
+
+    def _end_on_record_write_fault(self, fault: "privsep.RecordWriteFault") -> str:
+        """H.3: the protected task record could not be written even after the
+        directory was repaired and the write retried once
+        (`privsep.write_protected_tasks_json`). The run ends `aborted` with
+        `faultClass: "record_write"` on status.json and on a `run.fault`
+        event -- an infrastructure fault, not a verdict on the work: no
+        reflect iteration runs, and `ralphctl resume` continues the same
+        approach from the last record that did land (the next engine start
+        re-asserts the record directory before anything else)."""
+        reason = (f"infra fault: record_write -- {fault}. The task record is "
+                  f"unchanged on disk; `ralphctl resume` continues the run.")
+        self._abort_reason = reason
+        self._pending_terminal = None
+        log.error("%s", reason)
+        self.run.emit("run.fault", faultClass=privsep.RecordWriteFault.FAULT_CLASS,
+                      reason=reason, path=str(fault.path))
+        self.run.emit("log", level="error", message=reason)
+        self.run.emit("state", state="aborted")
+        self.run.update_status(
+            state="aborted", verdict="unverified", phase=None,
+            currentIteration=None,
+            pendingTerminalState=None, endedAt=utcnow(), reason=reason,
+            faultClass=privsep.RecordWriteFault.FAULT_CLASS)
+        self._write_run_record()
+        return "aborted"
+
+    async def _run_job_body(self) -> str:
+        """`run_job()`'s body: everything except the sibling reap and the
+        `record_write` fault ending (H.3)."""
         status = self.run.read_status()
         if status.get("state") == "finishing":
             state = self._promote_recorded_finishing_state(status)
@@ -5018,7 +5192,6 @@ class LoopSupervisor:
                     state = settled
                     break
             self._promote_finishing_state()
-        self._reap_siblings_at_terminal(state)
         return state
 
     # v0.38 E.1 (#319 item 1): the states a run ends in on its own, the
@@ -6415,6 +6588,9 @@ class LoopSupervisor:
                                # Task 022 (#30): the ending fields are
                                # episode-scoped -- see _previous_endings.
                                endedAt=None, reason=None,
+                               # H.3: the `record_write` fault belongs to the
+                               # episode it ended; a resumed one starts clean.
+                               faultClass=REMOVE_STATUS_KEY,
                                # Task 005 (#173): folded into the matching
                                # previousEndings entry by _previous_endings
                                # (called above, before this write), and the
@@ -7788,6 +7964,18 @@ class LoopSupervisor:
         errors = transitions.worker_deferred_report_errors(payload)
         if errors:
             return errors
+        if not isinstance(payload, dict) or payload.get("verdict") != "deferred":
+            # A contract re-ask answered with another verdict: this ladder
+            # is repairing a deferral report, so say so rather than apply
+            # a half-formed one.
+            return ["this reply is being checked as a `verdict: "
+                    "\"deferred\"` report; answer with a valid one"]
+        if "untilTasks" in payload:
+            return self._apply_worker_deferred_until_tasks(
+                payload, assigned_task_id)
+        if isinstance(payload.get("until"), dict):
+            return self._apply_worker_deferred_until_condition(
+                payload, assigned_task_id)
         # v0.20 task 022 (PRD requirement C.1, #156): an `until` past the
         # job's own `deadlineAt` is refused HERE, at the contract -- never
         # written to the task's record -- because task 022's own sleep
@@ -7828,6 +8016,7 @@ class LoopSupervisor:
         current["status"] = "pending"
         current["deferredUntil"] = until
         current["deferredReason"] = reason
+        current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(assigned_task_id, old_status, "pending",
                                deferredUntil=until, deferredReason=reason)
@@ -7837,6 +8026,417 @@ class LoopSupervisor:
                       f"{until}: {reason} (task 021, requirement C.1, "
                       "#156); moved behind every runnable task"))
         return []
+
+    # E.4 (#329): the per-task record of an object-valued `until`.
+    DEFERRED_CONDITION_FIELD = "deferredCondition"
+    # E.3: set when a condition deferral ended because its bound passed, so
+    # the task's next worker prompt can say the condition never came true.
+    DEFERRAL_TIMED_OUT_FIELD = "deferralTimedOut"
+
+    def _deferred_condition_record(self, payload: dict):
+        """E.1/E.4 (#329): the `(release_epoch, deferredCondition record)`
+        of a report carrying an object-valued `until`, or an error string.
+        The release deadline is the EARLIER of `pollStartedAt + max` and
+        `deferredUntil`; it must not pass the job's own deadline."""
+        until = payload["until"]
+        started = self._now_epoch()
+        candidates: list[float] = []
+        if until.get("max") is not None:
+            candidates.append(
+                started + transitions.parse_until_duration_s(until["max"]))
+        if payload.get("deferredUntil") is not None:
+            candidates.append(self._parse_iso_epoch(payload["deferredUntil"]))
+        release = min(candidates)
+        deadline_at = utc_from_epoch(self._deadline_epoch)
+        if release > self._deadline_epoch:
+            return (f"verdict 'deferred': the earlier of 'until.max' and "
+                    f"'deferredUntil' ({utc_from_epoch(release)}) must be "
+                    f"no later than the job deadline ({deadline_at})")
+        release_at = utc_from_epoch(release)
+        return release, {
+            "cmd": until["cmd"],
+            "pollEvery": transitions.parse_until_duration_s(
+                until["pollEvery"]),
+            **({"max": transitions.parse_until_duration_s(until["max"])}
+               if until.get("max") is not None else {}),
+            "pollStartedAt": utc_from_epoch(started),
+            "deadlineAt": release_at,
+            "pollCount": 0,
+        }
+
+    def _apply_worker_deferred_until_condition(
+            self, payload: dict, assigned_task_id: str | None) -> list[str]:
+        """E.1/E.4 (#329): a worker's `verdict: "deferred"` carrying an
+        object-valued `until: {cmd, pollEvery, max}` (alone or with
+        `deferredUntil`). The release deadline is the EARLIER of
+        `pollStartedAt + max` and `deferredUntil`; it must not pass the
+        job's own deadline (refused through the contract ladder, naming the
+        deadline). One `tasks.json` write moves the task to `pending` and
+        records `deferredUntil` (the release deadline, which is what keeps
+        the scheduler from offering the task and what the time release acts
+        on), `deferredReason` and `deferredCondition` -- the condition plus
+        `pollStartedAt`, the absolute `deadlineAt` and a `pollCount`
+        starting at 0. Spends nothing, exactly like a time deferral. Polling
+        itself is the engine's job, not this report's."""
+        if not assigned_task_id:
+            return ["verdict 'deferred' requires a task assigned this "
+                    "iteration to defer -- there is no separate task_id "
+                    "field for this verdict"]
+        built = self._deferred_condition_record(payload)
+        if isinstance(built, str):
+            return [built]
+        release, condition = built
+        release_at = utc_from_epoch(release)
+        tasks_data = self.run.read_tasks()
+        current = next((t for t in tasks_data.get("tasks", [])
+                        if isinstance(t, dict)
+                        and t.get("id") == assigned_task_id), None)
+        if current is None:
+            return [f"deferred: assigned task_id {assigned_task_id!r} not "
+                    "found in tasks.json"]
+        reason = payload.get("reason")
+        old_status = current.get("status", "pending")
+        current["status"] = "pending"
+        current["deferredUntil"] = release_at
+        current["deferredReason"] = reason
+        current[self.DEFERRED_CONDITION_FIELD] = condition
+        current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
+        self.run.write_tasks(tasks_data)
+        self._emit_task_status(assigned_task_id, old_status, "pending",
+                               deferredUntil=release_at,
+                               deferredReason=reason)
+        self.run.emit(
+            "log", level="info",
+            message=(f"worker deferred task {assigned_task_id!r} on a "
+                     f"condition (until {release_at}): {reason} (E.1, "
+                     "#329); moved behind every runnable task"))
+        return []
+
+    # #335: the per-task deferral-behind-tasks record. `deferredBehind` is the
+    # list of ids the task currently waits behind (present only while the
+    # deferral is open; the same ids are in its `dependsOn`, which is what
+    # actually keeps the scheduler from offering it), `deferralRounds` is how
+    # many such deferrals the task has made in its life (the cap's counter).
+    DEFERRED_BEHIND_FIELD = "deferredBehind"
+    DEFERRAL_ROUNDS_FIELD = "deferralRounds"
+    # The ids the deferral itself added to `dependsOn` (not ones the task
+    # already depended on): an early release by another condition removes
+    # exactly these, so the task is not left blocked behind the tasks it no
+    # longer waits for.
+    DEFERRED_BEHIND_ADDED_FIELD = "deferredBehindAdded"
+
+    def _apply_worker_deferred_until_tasks(
+            self, payload: dict, assigned_task_id: str | None) -> list[str]:
+        """#335 (PRD D.1-D.4): a worker's `verdict: "deferred"` carrying
+        `untilTasks` -- the assigned task waits behind those tasks.
+
+        Everything is checked first (lint, cap, the split budget for
+        proposals in the same report) and a refusal changes nothing; a
+        clean report is then ONE `tasks.json` write that inserts the
+        report's `proposed_tasks`, adds the ids to the task's `dependsOn`,
+        moves it to `pending` and records `deferredBehind`,
+        `deferralRounds` and `deferredReason`. Errors go back through the
+        existing contract ladder (the caller's `extra_validate`).
+
+        Spends nothing: no progress budget, no tier raise (the effective
+        tier stays on the record), no verify, no strike, no stagnation (the
+        caller leaves `stagnant` exactly as it stood, unlike a time
+        deferral, which resets it). A task whose progress budget is spent
+        never reaches here: the forced split gate refuses the report
+        first (`_apply_forced_split_report`)."""
+        if not assigned_task_id:
+            return ["verdict 'deferred' requires a task assigned this "
+                    "iteration to defer -- there is no separate task_id "
+                    "field for this verdict"]
+        tasks_data = self.run.read_tasks()
+        tasks = tasks_data.get("tasks", [])
+        current = next((t for t in tasks if isinstance(t, dict)
+                        and t.get("id") == assigned_task_id), None)
+        if current is None:
+            return [f"deferred: assigned task_id {assigned_task_id!r} not "
+                    "found in tasks.json"]
+        proposed = payload.get("proposed_tasks")
+        proposed = proposed if isinstance(proposed, list) else []
+        existing_ids = {t.get("id") for t in tasks if isinstance(t, dict)}
+        errors: list[str] = []
+        if proposed:
+            errors += plan_ingestion.lint_worker_split(
+                proposed, assigned_task_id=assigned_task_id,
+                existing_ids=existing_ids)
+        merged = [t for t in tasks if isinstance(t, dict)] + [
+            {"id": t.get("id"), "status": "pending",
+             "dependsOn": list(t.get("dependsOn") or [])}
+            for t in proposed if isinstance(t, dict) and t.get("id")]
+        dead = {str(t.get("id")) for t in merged
+                if t.get("status") in state.TASK_DEPENDENCY_DEAD_STATUSES}
+        dead |= set(state.task_blocked_by(merged))
+        errors += plan_ingestion.lint_until_tasks(
+            payload.get("untilTasks"), assigned_task_id=assigned_task_id,
+            tasks=tasks, proposed_tasks=proposed, dead_ids=dead)
+        condition_built = None
+        if isinstance(payload.get("until"), dict):
+            # #329/#335: the condition rides with the tasks; the first one
+            # met releases the task.
+            condition_built = self._deferred_condition_record(payload)
+            if isinstance(condition_built, str):
+                errors.append(condition_built)
+        if errors:
+            return errors
+        rounds = int(current.get(self.DEFERRAL_ROUNDS_FIELD) or 0)
+        cap = self.cfg.defer_behind_tasks_cap
+        if rounds >= cap:
+            message = (
+                f"deferral behind tasks refused: task {assigned_task_id!r} "
+                f"has already deferred {rounds} time(s) and the per-task "
+                f"cap (`defer_behind_tasks_cap`) is {cap}. It is back on "
+                "its ordinary progress budget -- do the work, report a "
+                "progress claim, or split it with `proposed_tasks`.")
+            self._record_refused_worker_split(assigned_task_id, [message])
+            self.run.emit("task.deferral_refused", taskId=assigned_task_id,
+                          rounds=rounds, cap=cap)
+            return [message]
+        usage = dict(self.run.read_status().get("workerSplitProposals") or {})
+        used = int(usage.get(str(self._approach), 0))
+        budget = self.cfg.worker_split_budget_per_approach
+        if proposed and used + len(proposed) > budget:
+            return [f"worker's proposed_tasks split was refused: approach "
+                    f"{self._approach} has already used {used}/{budget} of "
+                    f"its split budget and this proposal would add "
+                    f"{len(proposed)} more"]
+        inserted = (state.insert_worker_split_rows(
+            tasks_data, proposed, assigned_task_id) if proposed else [])
+        ids = list(dict.fromkeys(payload["untilTasks"]))
+        depends = [d for d in (current.get("dependsOn") or [])]
+        added = [i for i in ids if i not in depends]
+        current["dependsOn"] = depends + added
+        old_status = current.get("status", "pending")
+        reason = payload.get("reason")
+        rounds += 1
+        current["status"] = "pending"
+        current[self.DEFERRED_BEHIND_FIELD] = ids
+        current[self.DEFERRED_BEHIND_ADDED_FIELD] = added
+        current[self.DEFERRAL_ROUNDS_FIELD] = rounds
+        current["deferredReason"] = reason
+        current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
+        if condition_built is not None:
+            release, condition = condition_built
+            current["deferredUntil"] = utc_from_epoch(release)
+            current[self.DEFERRED_CONDITION_FIELD] = condition
+        self.run.write_tasks(tasks_data)
+        if inserted:
+            usage[str(self._approach)] = used + len(inserted)
+            self.run.update_status(workerSplitProposals=usage)
+        self._emit_task_status(assigned_task_id, old_status, "pending",
+                               deferredReason=reason)
+        self.run.emit("task.deferred_until_tasks", task=assigned_task_id,
+                      ids=ids, round=rounds, proposed=inserted,
+                      reason=reason)
+        return []
+
+    def _apply_deferred_behind_releases(self) -> list[str]:
+        """#335 (PRD D.5): release every task whose `untilTasks` deferral is
+        over -- each id it waits behind satisfies a dependency (`completed`,
+        `validated`, or a settled petition) -- before the next selection. The
+        record's `deferredBehind` and `deferredReason` are cleared in one
+        write and `task.deferral_released` names `releasedBy: "tasks"`. A
+        task whose wait cannot end (an id went dead) is left alone: it is
+        blocked, which the engine's ordinary doom handling already owns.
+        Writes nothing when nothing is released."""
+        doc = self.run.read_tasks()
+        tasks = doc.get("tasks", [])
+        status_by_id = {str(t.get("id")): t.get("status", "pending")
+                        for t in tasks if isinstance(t, dict)}
+        settled = self._settled_petitioned_ids(doc)
+        released: list[tuple[str, list]] = []
+        now = self._now_epoch()
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            behind = t.get(self.DEFERRED_BEHIND_FIELD)
+            if not isinstance(behind, list) or t.get("status") != "pending":
+                continue
+            cond = t.get(self.DEFERRED_CONDITION_FIELD)
+            if isinstance(cond, dict) and t.get("deferredUntil") and (
+                    self._parse_iso_epoch(cond.get("deadlineAt")
+                                          or t["deferredUntil"]) <= now):
+                # A combined deferral whose bound (`max`/`deferredUntil`)
+                # has already passed timed out BEFORE these tasks were seen
+                # done: the first condition met wins (#329, Decision 10),
+                # so `_poll_deferral_conditions` releases it as a timeout.
+                continue
+            if all(state.task_dependency_satisfied(
+                    i, status_by_id.get(str(i)), settled) for i in behind):
+                # Also ends a combined deferral's condition and time bound:
+                # the first condition met releases the task (#329).
+                self._clear_deferral_record(t, drop_behind_edges=False)
+                released.append((str(t.get("id")), list(behind)))
+        if not released:
+            return []
+        self.run.write_tasks(doc)
+        for tid, behind in released:
+            self.run.emit("task.deferral_released", taskId=tid,
+                          releasedBy="tasks", ids=behind)
+        return [r[0] for r in released]
+
+    # -- #329 (PRD E.2-E.6): polling an `until.cmd` ------------------------
+
+    @staticmethod
+    def _condition_slot_after(cond: dict, after: float, parse) -> float:
+        """The first poll slot strictly after `after`: the grid is
+        `pollStartedAt + k * pollEvery` (k >= 1), so a late poll never
+        moves the schedule."""
+        start = parse(cond["pollStartedAt"])
+        every = float(cond["pollEvery"])
+        k = max(1, int((after - start) // every) + 1)
+        return start + k * every
+
+    def _condition_next_poll_epoch(self, cond: dict) -> float:
+        """When the next poll of `cond` is due: its persisted `nextPollAt`,
+        else the first slot (`pollStartedAt + pollEvery`)."""
+        if cond.get("nextPollAt"):
+            return self._parse_iso_epoch(cond["nextPollAt"])
+        return (self._parse_iso_epoch(cond["pollStartedAt"])
+                + float(cond["pollEvery"]))
+
+    def _release_condition_deferral(self, task_id: str, *, by: str,
+                                    fields: dict) -> bool:
+        """Release `task_id` from a condition deferral in ONE write and emit
+        the matching events. `by` is `condition` (the poll exited 0) or
+        `timeout` (`max`/`deferredUntil` passed first). Returns False when
+        the task is no longer in that deferral (nothing is written)."""
+        doc = self.run.read_tasks()
+        task = next((t for t in doc.get("tasks", [])
+                     if isinstance(t, dict) and str(t.get("id")) == task_id
+                     and isinstance(t.get(self.DEFERRED_CONDITION_FIELD),
+                                    dict)), None)
+        if task is None:
+            return False
+        cond = task[self.DEFERRED_CONDITION_FIELD]
+        last_exit = fields.get("exitCode", cond.get("lastExitCode"))
+        tail = fields.get("outputTail", cond.get("lastOutputTail", ""))
+        pollcount = int(fields.get("pollCount", cond.get("pollCount") or 0))
+        deadline_at = cond.get("deadlineAt")
+        self._clear_deferral_record(task, drop_behind_edges=True)
+        if by == "timeout":
+            task[self.DEFERRAL_TIMED_OUT_FIELD] = {
+                "cmd": cond.get("cmd"), "deadlineAt": deadline_at,
+                "lastExitCode": last_exit, "pollCount": pollcount}
+        self.run.write_tasks(doc)
+        # E.3: an operator release that lost the arbitration (accepted after
+        # the deadline, or after this release) is moot: drain it as a no-op.
+        self._apply_undefer_requests(only=task_id)
+        if by == "condition":
+            self.run.emit("task.deferral_condition_met", taskId=task_id,
+                          exitCode=last_exit, outputTail=tail,
+                          pollCount=pollcount)
+        else:
+            self.run.emit("task.deferral_timed_out", taskId=task_id,
+                          lastExitCode=last_exit, outputTail=tail,
+                          pollCount=pollcount, deadlineAt=deadline_at)
+        self.run.emit("task.deferral_released", taskId=task_id,
+                      releasedBy=by)
+        return True
+
+    async def _poll_deferral_conditions(
+            self, force: dict[str, str] | None = None) -> list[str]:
+        """E.2-E.6 (#329): act on every pending task deferred on an
+        `until.cmd`. A task past its release deadline (`max` or
+        `deferredUntil`, whichever came first) is released as a timeout;
+        one whose next poll is due is polled once -- as the worker uid, in
+        the workspace, with the worker's scrubbed environment, bounded by
+        `min(pollEvery, 60s)` -- and released when the command exits 0.
+        A poll is not a hat iteration: it spends no iteration, no budget
+        and no stagnation step, and runs outside any hat. `force` maps a
+        task id to `"poll"` or `"timeout"` for the deferred wait, which
+        slept to exactly that moment (so a fake clock need not move).
+        Returns the ids released."""
+        force = force or {}
+        doc = self.run.read_tasks()
+        due = [t for t in doc.get("tasks", [])
+               if isinstance(t, dict)
+               and t.get("status", "pending") == "pending"
+               and isinstance(t.get(self.DEFERRED_CONDITION_FIELD), dict)
+               and t.get("deferredUntil")]
+        released: list[str] = []
+        for t in due:
+            tid = str(t.get("id"))
+            cond = t[self.DEFERRED_CONDITION_FIELD]
+            now = self._now_epoch()
+            deadline = self._parse_iso_epoch(
+                cond.get("deadlineAt") or t["deferredUntil"])
+            next_at = self._condition_next_poll_epoch(cond)
+            mode = force.get(tid)
+            # E.3: an operator release queued before this task's deadline
+            # wins over the timeout and over a poll not yet run.
+            if self._operator_undefer_wins(tid, deadline):
+                if self._apply_undefer_requests(only=tid):
+                    released.append(tid)
+                continue
+            if mode == "timeout" or (mode is None and deadline <= now):
+                if self._release_condition_deferral(tid, by="timeout",
+                                                    fields={}):
+                    released.append(tid)
+                continue
+            if not (mode == "poll" or next_at <= now):
+                continue
+            at = max(next_at, now)
+            bound = deferral_poll.poll_bound_s(cond["pollEvery"])
+            try:
+                result = await self._poll_runner(
+                    cond["cmd"], cwd=self.workspace, bound_s=bound,
+                    extra_env=current_env())
+            except Exception as exc:  # a broken poll is a poll not met
+                result = deferral_poll.PollResult(
+                    None, False, f"poll runner failed: {exc!r}")
+            tail = deferral_poll.output_tail(result.output)
+            count = int(cond.get("pollCount") or 0) + 1
+            self.run.emit("task.deferral_poll", taskId=tid, pollCount=count,
+                          at=utc_from_epoch(at), exitCode=result.exit_code,
+                          timedOut=result.timed_out, outputTail=tail)
+            # The deadline is checked again once the poll returns: a poll
+            # that started in time but finished at or past the deadline
+            # came too late, whatever it exited with -- the release is the
+            # timeout, carrying this poll's exit code and tail.
+            late = max(self._now_epoch(), at) >= deadline
+            # E.3: the triggers are arbitrated here, on the loop thread,
+            # before any release is committed. An operator release queued
+            # while the poll ran was accepted before this result is applied,
+            # so it wins over the poll's result; against a deadline the poll
+            # overran it wins only if accepted before that deadline. The
+            # losing trigger emits nothing.
+            if self._operator_undefer_wins(tid, deadline if late else None):
+                if self._apply_undefer_requests(only=tid):
+                    released.append(tid)
+                continue
+            if late:
+                if self._release_condition_deferral(
+                        tid, by="timeout",
+                        fields={"exitCode": result.exit_code,
+                                "outputTail": tail, "pollCount": count}):
+                    released.append(tid)
+                continue
+            if result.exit_code == 0:
+                if self._release_condition_deferral(
+                        tid, by="condition",
+                        fields={"exitCode": 0, "outputTail": tail,
+                                "pollCount": count}):
+                    released.append(tid)
+                continue
+            fresh = self.run.read_tasks()
+            current = next((x for x in fresh.get("tasks", [])
+                            if isinstance(x, dict)
+                            and str(x.get("id")) == tid), None)
+            live = (current or {}).get(self.DEFERRED_CONDITION_FIELD)
+            if not isinstance(live, dict):
+                continue  # released (operator, tasks) while the poll ran
+            live.update(
+                pollCount=count, lastPollAt=utc_from_epoch(at),
+                lastExitCode=result.exit_code, lastOutputTail=tail,
+                nextPollAt=utc_from_epoch(
+                    self._condition_slot_after(live, at,
+                                               self._parse_iso_epoch)))
+            self.run.write_tasks(fresh)
+        return released
 
     def _apply_engine_repoll_backoff(self, task_id: str,
                                      consecutive_count: int,
@@ -7993,15 +8593,25 @@ class LoopSupervisor:
         already does.
         """
         deferred = self._pending_deferred_tasks(tasks_doc)
-        earliest_task, earliest_epoch = min(
-            ((t, self._parse_iso_epoch(t["deferredUntil"])) for t in deferred),
-            key=lambda pair: pair[1])
+
+        def _wake(t: dict) -> tuple[float, str]:
+            until_epoch = self._parse_iso_epoch(t["deferredUntil"])
+            cond = t.get(self.DEFERRED_CONDITION_FIELD)
+            if isinstance(cond, dict):
+                # #329: a condition task also wakes for its next poll.
+                next_poll = self._condition_next_poll_epoch(cond)
+                if next_poll < until_epoch:
+                    return next_poll, "poll"
+            return until_epoch, "until"
+
+        earliest_task, (earliest_epoch, wake_kind) = min(
+            ((t, _wake(t)) for t in deferred), key=lambda pair: pair[1][0])
         deadline_epoch = self._deadline_epoch
         if earliest_epoch <= deadline_epoch:
-            bound_epoch, bounded_by = earliest_epoch, "until"
+            bound_epoch, bounded_by = earliest_epoch, wake_kind
         else:
             bound_epoch, bounded_by = deadline_epoch, "deadlineAt"
-        wait_s = max(0.0, bound_epoch - time.time())
+        wait_s = max(0.0, bound_epoch - self._now_epoch())
         # Cleared right before the race starts (never earlier, never
         # inside the race): a steer that arrived and was already handled
         # through the top-of-pass `pending_steering()` check before this
@@ -8053,15 +8663,28 @@ class LoopSupervisor:
                              "its own deferral is left untouched (task 028a, "
                              "requirement K.1/K.2, #267); re-entering dispatch")))
             return True
+        if bounded_by == "poll":
+            await self._poll_deferral_conditions(
+                force={str(earliest_task.get("id")): "poll"})
+            return True
         if bounded_by != "until":
             return False
+        if isinstance(earliest_task.get(self.DEFERRED_CONDITION_FIELD), dict):
+            # #329: the bound of a condition deferral passed first.
+            await self._poll_deferral_conditions(
+                force={str(earliest_task.get("id")): "timeout"})
+            return True
         tasks_data = self.run.read_tasks()
         for t in tasks_data.get("tasks", []):
             if t.get("id") == earliest_task.get("id"):
-                t.pop("deferredUntil", None)
-                t.pop("deferredReason", None)
+                self._clear_deferral_record(t, drop_behind_edges=True)
                 break
         self.run.write_tasks(tasks_data)
+        # v0.41 K.1: a time-only deferral is released exactly as on 0.40 --
+        # this log line and no `task.deferral_released` -- so an 0.40-shaped
+        # run emits the same events. (`untilTasks` and `until` releases name
+        # their `releasedBy`; a combined deferral's time bound is the
+        # condition path's `timeout`.)
         self.run.emit(
             "log", level="info",
             message=(f"deferred task {earliest_task.get('id')!r}'s "
@@ -8347,6 +8970,19 @@ class LoopSupervisor:
                 "\n## Why the previous attempt was rejected\n\n"
                 f"- **validationAttempts**: {attempts}\n"
                 f"- **validationNotes**: {notes}\n")
+        timed_out = task.get(self.DEFERRAL_TIMED_OUT_FIELD)
+        if isinstance(timed_out, dict):
+            block += (
+                "\n## Your deferral condition never came true\n\n"
+                "You deferred this task on a condition (`until.cmd`: "
+                f"`{timed_out.get('cmd', '')}`) and the engine released it "
+                f"at its bound ({timed_out.get('deadlineAt', '')}) without "
+                "the command ever exiting 0 (last exit code: "
+                f"{timed_out.get('lastExitCode')}). Do not assume what you "
+                "were waiting for happened: check it yourself now, and if "
+                "it did not, do not defer on the same guess again -- "
+                "report what blocks you (a petition, or `untilTasks` behind "
+                "a task that fixes it).\n")
         # Task 002 (PRD requirement A.2): a `review-cure`-origin task
         # (`state.is_review_cure_origin`) is engine-inserted output from a
         # REFUTED review finding, not an ordinary planner task -- its
@@ -8577,7 +9213,8 @@ class LoopSupervisor:
         if (isinstance(existing, dict)
                 and existing.get("taskId") == assigned_task_id
                 and isinstance(existing.get("errors"), list)):
-            merged = [*existing["errors"], *merged]
+            merged = [*existing["errors"],
+                      *[e for e in merged if e not in existing["errors"]]]
         self.run.update_status(**{self.REFUSED_WORKER_SPLIT_STATUS_KEY: {
             "taskId": assigned_task_id, "errors": merged}})
 
@@ -8751,6 +9388,17 @@ class LoopSupervisor:
         voluntary channel further down its own dispatch (it clears its
         local `proposed_split_tasks` the moment this returns clean).
         """
+        if (isinstance(payload, dict) and payload.get("verdict") == "deferred"
+                and "untilTasks" in payload):
+            # #335: a deferral behind tasks would move the task to
+            # `pending` and keep it, while this gate supersedes it in
+            # favour of its split -- the two cannot both apply, and the
+            # existing gate wins. Refused whole, nothing written.
+            return [
+                f"task {assigned_task_id!r}'s progress budget is spent, so "
+                "it owes a split: a deferral behind tasks (`untilTasks`) is "
+                "refused until then. Report the split as `proposed_tasks` "
+                "without `untilTasks` (PRD requirement B.1, #156; #335)"]
         proposed = (payload.get("proposed_tasks")
                    if isinstance(payload, dict) else None)
         if not isinstance(proposed, list) or not proposed:
@@ -9822,7 +10470,11 @@ class LoopSupervisor:
                 continue
             if not isinstance(payload, dict):
                 continue
-            if contracts.validate_payload(hat, payload):
+            if hat == resolver_mod.HAT:
+                # the resolver's contract is its own (not a HAT_SCHEMAS key)
+                if resolver_mod.parse_reply(json.dumps(payload))[1]:
+                    continue
+            elif contracts.validate_payload(hat, payload):
                 continue
             return payload
         return None
@@ -11543,6 +12195,11 @@ class LoopSupervisor:
         # make an approach that already gained commits before the restart
         # look, wrongly, like it never gained any.
         approach_start_head = self._approach_start_head(approach)
+        self._clear_dead_end()
+        # v0.41 A: set when the no-progress guard fires, so the `stagnation`
+        # dead end is detected after the loop even when the guard fired on
+        # the last iteration the budget allows.
+        stagnation_fired = False
         while self.budget_left():
             await self._gate()
             # GH #209 defect 6: re-read the read-only amendments mount and
@@ -11581,6 +12238,11 @@ class LoopSupervisor:
             # #292: an operator's release from a deferral lands here, on the
             # loop thread, before this pass selects a task.
             self._apply_undefer_requests()
+            # #335: an `untilTasks` deferral whose tasks are done ends here.
+            self._apply_deferred_behind_releases()
+            # #329: due `until.cmd` polls and condition timeouts run here,
+            # outside any hat, before `tasks_before` is read.
+            await self._poll_deferral_conditions()
             # Task 012 (requirement I, #98): unsettled operator steering is
             # ABSOLUTE TOP PRIORITY -- above a validation-failed retry
             # (guard 1 of this same while loop, computed a few lines below
@@ -11619,6 +12281,15 @@ class LoopSupervisor:
                     return outcome
                 continue
             tasks_before = self.run.read_tasks()
+            # v0.41 A: a task whose validation attempts ran out is a dead end
+            # of kind `validation_exhausted`, detected here -- before the
+            # scheduler picks the next task -- whether or not anything
+            # depends on it yet. Handled once per task and approach.
+            outcome = await self._detect_validation_exhausted(tasks_before)
+            if outcome is not None:
+                if outcome != "fallback":
+                    continue
+                tasks_before = self.run.read_tasks()
             # Task 116 (#60 pillar 3, fact 9): the HARNESS -- not the agent
             # -- decides which task a worker iteration works on, through
             # the pure scheduler (task 115) applied to the plan as it
@@ -11715,12 +12386,30 @@ class LoopSupervisor:
                             "no-progress iterations and a stagnation "
                             "verdict (task 007, requirement D, #99)"),
                         **doom_fault)
-                    if self._open_gate_before_last() is None:
-                        self._advance("worker", "review",
-                                      "doomed_plan_unverifiable")
-                    verdict_ready = True
-                    guard_ready = "doomed_plan_unverifiable"
-                    break
+                    # v0.41 A: an unreachable plan is never reviewed. It is a
+                    # dead end of kind `unreachable`: recorded, then handed to
+                    # the resolver (`dead_end: resolve`) or parked for the
+                    # operator (`pause`, or a resolver that has nothing to
+                    # offer). Either way the pass is re-entered from the top.
+                    await self._handle_unreachable(
+                        doom_fault["doomedTaskIds"],
+                        doom_fault["deadAncestorIds"])
+                    continue
+                # v0.41 A: a dependency-graph fault (below) is the
+                # `no_selectable` dead end only while nothing is blocked; a
+                # plan that also holds a blocked task, or whose only open
+                # tasks are blocked ones waiting on their verifier, is
+                # unreachable, and an unreachable plan is never reviewed.
+                unreachable_ids = self._unreachable_task_ids(tasks_before)
+                if unreachable_ids[0] and (
+                        self._unschedulable_cycle_fault(tasks_before)
+                        is not None
+                        or self._unresolvable_edge_fault(tasks_before)
+                        is not None
+                        or self._only_blocked_remain(
+                            tasks_before, unreachable_ids[0])):
+                    await self._handle_unreachable(*unreachable_ids)
+                    continue
                 # Task 002 (PRD requirement E, #206): a THIRD safety net,
                 # checked right after `_doomed_plan_fault` -- reached only
                 # when that method's fail/skip/petitioned-ancestor doom
@@ -11749,8 +12438,11 @@ class LoopSupervisor:
                             "grinding through no-progress iterations "
                             "(task 002, requirement E, #206; v0.36 F.2)"),
                         **cycle_fault)
-                    return self._self_heal_graph_fault(
+                    healed = await self._self_heal_graph_fault(
                         "cycle", cycle_fault)
+                    if healed is not None:
+                        return healed
+                    continue
                 # Review cure cure-01-03 (PRD requirement E.1/E.2, #206's
                 # second defect): a FOURTH safety net, checked right after
                 # `_unschedulable_cycle_fault` -- reached only when neither
@@ -11777,8 +12469,11 @@ class LoopSupervisor:
                             "(review cure cure-01-03, requirement "
                             "E.1/E.2, #206; v0.36 F.2)"),
                         **edge_fault)
-                    return self._self_heal_graph_fault(
+                    healed = await self._self_heal_graph_fault(
                         "edge", edge_fault)
+                    if healed is not None:
+                        return healed
+                    continue
                 if blocked_by:
                     new_ids = sorted(set(blocked_by) - self._blocked_notes_written)
                     if new_ids:
@@ -12705,7 +13400,12 @@ class LoopSupervisor:
                 # malformed `proposed_tasks` (wrong type) already falls into
                 # the generic `elif schema_errors:` re-ask ladder below, same
                 # as any other schema violation on this payload.
-                if not schema_errors and proposed_split_tasks:
+                # #335: a `deferred` report carrying `untilTasks` applies its
+                # `proposed_tasks` itself, in the one write that also adds
+                # the edges (`_apply_worker_deferred_until_tasks`).
+                if (not schema_errors and proposed_split_tasks
+                        and not (verdict == "deferred"
+                                 and "untilTasks" in payload)):
                     self._apply_worker_proposed_tasks(
                         proposed_split_tasks, assigned_id, approach)
                     tasks_after = self.run.read_tasks()
@@ -12973,6 +13673,22 @@ class LoopSupervisor:
                     # run actually ends. `enforce_contract` already
                     # emitted the `contract.violation`/`contract.
                     # agent_fault` events for the record.
+                elif (verdict == "deferred" and forced_split_required
+                      and isinstance(payload, dict)
+                      and "untilTasks" in payload):
+                    # #335: the forced split gate above refused this
+                    # deferral behind tasks (`_apply_forced_split_report`)
+                    # and its ladder ran out -- a task whose progress budget
+                    # is spent owes a split, and deferring it is no way
+                    # around that gate. Nothing is applied; this pass falls
+                    # through to the ordinary stagnation bookkeeping like
+                    # every other exhausted ladder.
+                    self.run.emit(
+                        "log", level="warning",
+                        message=(
+                            f"task {assigned_id!r}'s deferral behind tasks "
+                            "was not applied: its progress budget is spent "
+                            "and the forced split it owes never arrived"))
                 elif verdict == "deferred":
                     # v0.20 task 021 (PRD requirement C.1, #156): same
                     # ladder shape as "unsatisfiable"/"complete"/
@@ -13016,7 +13732,18 @@ class LoopSupervisor:
                         self._record_worker_iteration_verdict(
                             worker_iter_n, "deferred", assigned_id)
                         tasks_after = self.run.read_tasks()
-                        stagnant = 0
+                        accepted = (enforcement.payload
+                                    if isinstance(enforcement.payload, dict)
+                                    else payload)
+                        # #335 (PRD D.2): a deferral behind tasks "does not
+                        # count toward stagnation" -- the counter is left
+                        # exactly where it stood, neither raised nor reset
+                        # (the `continue` below skips the bookkeeping that
+                        # would raise it). Bounded by
+                        # `defer_behind_tasks_cap`, so it is no escape from
+                        # the no-progress guard.
+                        if "untilTasks" not in accepted:
+                            stagnant = 0
                         contract_progress = True
                         self._advance("worker", "worker",
                                      "worker_deferred_reordered")
@@ -13191,15 +13918,35 @@ class LoopSupervisor:
                     self._advance("worker", "verify",
                                  "completed_task_pending_verification")
                     any_failed = False
+                    exhausted_now = False
                     for task in pending_verify:
                         if self.budget_left():
                             await self._gate()
                             ok = await self._verify_task(task)
                             any_failed = any_failed or not ok
+                            # v0.41 C: a rejection that used up the task's
+                            # last validation attempt ends this verify
+                            # batch, so the next iteration is the resolver;
+                            # the tasks still awaiting validation keep their
+                            # status and are verified on a later pass.
+                            if not ok and self._task_validation_exhausted(
+                                    task.get("id")):
+                                exhausted_now = True
+                                break
                     self._advance(
                         "verify", "worker",
                         "verify_failed_retry_same_task" if any_failed
                         else "verify_passed_next_task")
+                    # v0.41 A: a verify that just used up a task's last
+                    # validation attempt is the `validation_exhausted` dead
+                    # end, detected at that moment -- before the scheduler
+                    # picks the next task, and before the budget check that
+                    # would otherwise end the loop first.
+                    exhausted_outcome = await self._detect_validation_exhausted(
+                        self.run.read_tasks())
+                    if exhausted_outcome in ("parked", "edited") or (
+                            exhausted_now and exhausted_outcome is not None):
+                        continue
                 # Re-read after any verification-driven status updates
                 tasks_after = self.run.read_tasks()
 
@@ -13526,8 +14273,26 @@ class LoopSupervisor:
                 # the failing iteration's own `result` in hand.
                 self._record_stagnation_signature(
                     approach, self._blocker_signature(result))
+                stagnation_fired = True
                 break
 
+        # v0.41 A: what the last pass left behind is detected before the
+        # budget check below, so a dead end reached on the last iteration
+        # the budget allows is still recorded (and, under `pause`, parked):
+        # a task the last verify exhausted, and the stagnation guard firing.
+        await self._detect_validation_exhausted(self.run.read_tasks())
+        await self._hold_dead_end_park()
+        if stagnation_fired:
+            # v0.41 C: the resolver is dispatched (once per episode) before
+            # the archive-and-replan. A productive plan edit, or an operator
+            # answering the resolver's question, resumes this same approach
+            # in a new episode; any other outcome follows the 0.40 path.
+            stagnation_outcome = await self._handle_dead_end(
+                dead_end_mod.KIND_STAGNATION,
+                self._open_task_ids(self.run.read_tasks()))
+            if stagnation_outcome in ("edited", "parked"):
+                await self._hold_dead_end_park()
+                return ("advance", "worker", "no_verdict_yet")
         if not self.budget_left():
             # Task 015 (requirement E.1, #169): a job whose worker loop
             # ran out of budget with every task already completed --
@@ -13550,11 +14315,23 @@ class LoopSupervisor:
             # (the planning prompt folds in the archived handoff). With no
             # approach left `_step_replan` holds `exhausted` with
             # `exhaustedBudget: approaches`.
+            # v0.41 A: the guard firing is the `stagnation` dead end,
+            # detected just above. The archive-and-replan below is its
+            # handling under `pause`, and what follows a resolver that did
+            # nothing.
             self._archive_approach(approach)
             return ("advance", "replan", "stagnation_exhausted")
         # PRD v0.37 requirement B.7: no worker exit reaches the final review
         # past a closed gate. The edge's own reason rides on the phase
         # review's dispatch, and the loop stays in `worker` afterwards.
+        # v0.41 A: the worker loop is about to leave for review. A plan that
+        # still holds a blocked task (a non-terminal task with a failed or
+        # skipped task in its transitive `dependsOn`) is unreachable, and an
+        # unreachable plan is never reviewed: it is handed to dead-end
+        # handling instead (the resolver, or a park), and the worker loop
+        # then re-reads the plan from the top.
+        if await self._leave_for_unreachable(self.run.read_tasks()):
+            return ("advance", "worker", "no_verdict_yet")
         open_gate = self._open_gate_before_last()
         if open_gate is not None:
             outcome = await self._run_phase_review(open_gate, edge=guard_ready)
@@ -16676,6 +17453,14 @@ class LoopSupervisor:
             if answered.get("planPhase"):
                 return await self._carry_out_phase_input_answer(answered)
             return self._carry_out_input_answer(answered)
+        opening_question = opening.get("inputQuestion")
+        if (isinstance(opening_question, dict)
+                and opening_question.get("kind") == state.DEAD_END_KIND):
+            # v0.41 A: a restarted engine over a dead-end park (released by
+            # `answer`) re-reads the plan at the worker, which parks again if
+            # it is still stuck. Never review: nothing was rejected.
+            self._advance("paused", "worker", "paused_resumed_dead_end")
+            return ("advance", "worker", "paused_resumed_dead_end")
         if reason == self.PHASE_GATE_PARK_REASON:
             # released with no answer: the phase is due again.
             self._advance("paused", "worker", "paused_resumed_phase_gate")
@@ -18673,7 +19458,498 @@ class LoopSupervisor:
                  "on this approach ends the run.\n")
         return text
 
-    def _self_heal_graph_fault(self, kind: str, fault: dict) -> tuple:
+    # -- dead ends (v0.41 A) -------------------------------------------------
+    def _open_task_ids(self, tasks_doc: dict) -> list[str]:
+        """Ids of the tasks a stalled approach still has open: every task
+        that is not in a terminal status."""
+        out = []
+        for t in tasks_doc.get("tasks") or []:
+            if not isinstance(t, dict) or t.get("id") in (None, ""):
+                continue
+            if t.get("status", "pending") in ("pending", "in-progress",
+                                              "validation-failed",
+                                              "awaiting-validation"):
+                out.append(str(t["id"]))
+        return sorted(out)
+
+    @staticmethod
+    def _graph_fault_task_ids(kind: str, fault: dict) -> list[str]:
+        """The tasks a graph fault names: the ones on the cycle (or holding
+        the unresolved edge) and the dependents it blocks."""
+        key = "cycleTaskIds" if kind == "cycle" else "unresolvedTaskIds"
+        ids = list(fault.get(key) or []) + list(
+            fault.get("dependentTaskIds") or [])
+        return sorted({str(i) for i in ids})
+
+    def _dead_end_seen_exhausted(self) -> set:
+        """`(approach, task id)` pairs a `validation_exhausted` dead end was
+        already detected for, read back once per process from the event log
+        so a restarted engine does not detect the same task twice."""
+        seen = getattr(self, "_validation_exhausted_seen", None)
+        if seen is None:
+            seen = set()
+            for ev in state.read_events(
+                    self.run.root, types=(dead_end_mod.DETECTED_EVENT,)):
+                if ev.get("kind") == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
+                    for tid in ev.get("taskIds") or []:
+                        seen.add((ev.get("approach"), str(tid)))
+            self._validation_exhausted_seen = seen
+        return seen
+
+    def _new_validation_exhausted_ids(self, tasks_doc: dict) -> list[str]:
+        """Tasks that are `failed` with `failureKind: validation-exhausted`
+        and not yet detected on this approach. They are marked seen here, so
+        a pass that parks on them does not park again after the answer."""
+        seen = self._dead_end_seen_exhausted()
+        fresh = []
+        for t in tasks_doc.get("tasks") or []:
+            if (isinstance(t, dict) and t.get("id") not in (None, "")
+                    and t.get("status") == "failed"
+                    and t.get("failureKind")
+                    == TASK_FAILURE_VALIDATION_EXHAUSTED
+                    and (self._approach, str(t["id"])) not in seen):
+                fresh.append(str(t["id"]))
+        for tid in fresh:
+            seen.add((self._approach, tid))
+        return sorted(fresh)
+
+    def _task_validation_exhausted(self, task_id) -> bool:
+        """True when `task_id` is `failed` with `failureKind:
+        validation-exhausted` in the plan as it stands on disk."""
+        for t in self.run.read_tasks().get("tasks") or []:
+            if isinstance(t, dict) and str(t.get("id")) == str(task_id):
+                return (t.get("status") == "failed"
+                        and t.get("failureKind")
+                        == TASK_FAILURE_VALIDATION_EXHAUSTED)
+        return False
+
+    async def _detect_validation_exhausted(self, tasks_doc: dict) -> str | None:
+        """Detect and handle the `validation_exhausted` dead end for every
+        task whose validation attempts ran out since the last check. `None`
+        when there is none, else `_handle_dead_end`'s outcome."""
+        exhausted_ids = self._new_validation_exhausted_ids(tasks_doc)
+        if not exhausted_ids:
+            return None
+        return await self._handle_dead_end(
+            dead_end_mod.KIND_VALIDATION_EXHAUSTED, exhausted_ids)
+
+    async def _hold_dead_end_park(self) -> None:
+        """Wait out a dead-end park the worker loop can no longer reach its
+        own boundary gate for (its budget is spent): the park holds until
+        the operator answers it, exactly as at any other boundary."""
+        status = self.run.read_status()
+        question = status.get("inputQuestion")
+        if (status.get("state") == AWAITING_INPUT_STATE
+                and isinstance(question, dict)
+                and question.get("kind") == state.DEAD_END_KIND):
+            await self._gate()
+
+    @staticmethod
+    def _unreachable_task_ids(tasks_doc: dict) -> tuple[list[str], list[str]]:
+        """`(blocked ids, dead ids)`: every non-terminal task with a failed
+        or skipped task anywhere in its transitive `dependsOn`, and the dead
+        tasks reachable from them. A petitioned dependency is a hold, not a
+        dead end, so it blocks nothing here."""
+        tasks = tasks_doc.get("tasks") or []
+        blocked = state.task_blocked_by(tasks)
+        if not blocked:
+            return [], []
+        depends_on: dict[str, list[str]] = {}
+        status_by_id: dict[str, str] = {}
+        for t in tasks:
+            if not isinstance(t, dict) or t.get("id") in (None, ""):
+                continue
+            tid = str(t["id"])
+            status_by_id[tid] = t.get("status", "pending")
+            raw = t.get("dependsOn")
+            depends_on[tid] = ([str(d) for d in raw]
+                               if isinstance(raw, list) else [])
+        dead: set[str] = set()
+        seen: set[str] = set(blocked)
+        stack = list(blocked)
+        while stack:
+            for dep in depends_on.get(stack.pop(), []):
+                if dep in seen:
+                    continue
+                seen.add(dep)
+                if status_by_id.get(dep) in state.TASK_DEPENDENCY_DEAD_STATUSES:
+                    dead.add(dep)
+                else:
+                    stack.append(dep)
+        return sorted(blocked), sorted(dead)
+
+    def _only_blocked_remain(self, tasks_doc: dict,
+                             blocked_ids: list[str]) -> bool:
+        """True when every task still open (pending, in progress, failed
+        validation, waiting on its verifier, or an unsettled petition) is
+        blocked: no worker iteration and no verify can carry the plan to
+        its end."""
+        settled = self._settled_petitioned_ids(tasks_doc)
+        open_ids = {
+            str(t["id"]) for t in tasks_doc.get("tasks") or []
+            if isinstance(t, dict) and t.get("id") not in (None, "")
+            and (t.get("status", "pending") in (
+                "pending", "in-progress", "validation-failed",
+                state.TASK_STATUS_AWAITING_VALIDATION)
+                 or (t.get("status") == "petitioned"
+                     and str(t["id"]) not in settled))}
+        return bool(open_ids) and open_ids <= set(blocked_ids)
+
+    async def _handle_unreachable(self, blocked_ids: list[str],
+                                  dead_ids: list[str]) -> str:
+        """The `unreachable` dead end: recorded, then handed to the resolver
+        (`resolve`) or parked (`pause`, or a resolver with nothing to
+        offer). Never reviewed."""
+        return await self._handle_dead_end(
+            dead_end_mod.KIND_UNREACHABLE,
+            sorted(set(blocked_ids) | set(dead_ids)),
+            extra={"blockedTaskIds": list(blocked_ids),
+                   "deadTaskIds": list(dead_ids)})
+
+    async def _leave_for_unreachable(self, tasks_doc: dict) -> bool:
+        """At an exit of the worker loop towards review: True when the plan
+        holds a blocked task, after handling the `unreachable` dead end (a
+        park is waited out here); the caller re-enters the worker loop
+        instead of reviewing."""
+        blocked_ids, dead_ids = self._unreachable_task_ids(tasks_doc)
+        if not blocked_ids:
+            return False
+        if await self._handle_unreachable(blocked_ids, dead_ids) == "parked":
+            await self._hold_dead_end_park()
+        return True
+
+    def _clear_dead_end(self) -> None:
+        """`deadEnd` is absent when there is none."""
+        if dead_end_mod.STATUS_KEY in self.run.read_status():
+            self.run.update_status(
+                **{dead_end_mod.STATUS_KEY: state.REMOVE_STATUS_KEY})
+
+    def _set_dead_end_state(self, kind: str, task_ids, state_name: str) -> None:
+        self.run.update_status(**{dead_end_mod.STATUS_KEY: dead_end_mod.record(
+            kind, task_ids, self._approach, state_name)})
+
+    def _resolver_context(self, kind: str, task_ids,
+                          detail: dict | None = None) -> str:
+        """v0.41 B: the `## Dead end` block `resolver.build_context` renders
+        from the task table, the event log, the open petitions and the
+        budgets. Reads nothing from git, so it assembles identically in a
+        workspace with no repository."""
+        tasks_doc = self.run.read_tasks()
+        tasks = tasks_doc.get("tasks") or []
+        events = state.read_events(
+            self.run.root,
+            types=(resolver_mod.TASK_EVENT, resolver_mod.REJECTED_EVENT))
+        open_petitions = petitions.open_unconfirmed_petitions(
+            self.workspace, self.run, contract_text=self._contract_text(),
+            tasks=tasks)
+        return resolver_mod.build_context(
+            kind=kind, task_ids=task_ids, tasks_doc=tasks_doc, events=events,
+            open_petitions=open_petitions, approach=self._approach,
+            run_limit=self.cfg.dead_end_resolutions,
+            task_limit=self.cfg.dead_end_resolutions_per_task,
+            status=self.run.read_status(), detail=detail)
+
+    def _resolver_prompt(self, kind: str, task_ids,
+                         detail: dict | None = None) -> str:
+        """v0.41 B: the resolver's whole prompt for a dead end -- `prompts/
+        resolver.md` (overlay and mounted copies honoured like every hat's),
+        `_resolver_context`'s `## Dead end` block and the usual `## Job
+        context`."""
+        return self.build_prompt(
+            resolver_mod.HAT, extra=self._resolver_context(
+                kind, task_ids, detail),
+            prompt_name=resolver_mod.PROMPT_NAME)
+
+    def _resolver_budget_spent(self, task_ids: list[str]) -> bool:
+        """True when this dead end has no resolver dispatch left: the run's
+        (`dead_end_resolutions`) or any named task's
+        (`dead_end_resolutions_per_task`) is used up."""
+        left = resolver_mod.budgets_left(
+            self.cfg.dead_end_resolutions,
+            self.cfg.dead_end_resolutions_per_task, self.run.read_status(),
+            task_ids)
+        return left["run"] <= 0 or any(n <= 0 for n in left["perTask"].values())
+
+    def _count_resolver_dispatch(self, task_ids: list[str]) -> None:
+        """Charge one dispatch to the run and to every task the dead end
+        names, in `status.json` `deadEndResolutions` (read back on resume)."""
+        used_run, per_task = resolver_mod.budget_counters(
+            self.run.read_status())
+        for tid in task_ids:
+            per_task[tid] = per_task.get(tid, 0) + 1
+        self.run.update_status(**{resolver_mod.BUDGET_STATUS_KEY: {
+            "run": used_run + 1, "tasks": per_task}})
+
+    def _resolver_semantic_errors(self, payload: dict) -> list[str]:
+        """The half of the resolver's contract the schema cannot express:
+        exactly one well-formed action (`transitions.resolver_report_errors`),
+        then Decision 7's lint of a `plan_edit` against the plan as it stands, a
+        `petition` against an obligation already filed. Never writes."""
+        shape = transitions.resolver_report_errors(payload)
+        if shape:
+            return shape
+        edit = payload.get(transitions.RESOLVER_ACTION_PLAN_EDIT)
+        if isinstance(edit, dict):
+            return resolver_mod.lint_plan_edit(
+                edit, self.run.read_tasks(), vigilant=bool(self.cfg.vigilant))
+        filed = payload.get(transitions.RESOLVER_ACTION_PETITION)
+        if isinstance(filed, dict):
+            already = petitions.filed_petition_for_obligation(
+                self.workspace, filed["obligation"], run=self.run)
+            if already is not None:
+                return [petitions.duplicate_petition_error(already)]
+        return []
+
+    async def _escalate_dead_end(self, kind: str, task_ids: list[str],
+                                 reason: str,
+                                 question: str | None = None) -> None:
+        """`dead_end.escalated` (`kind`, `taskIds`, `approach`, `reason`:
+        `resolver` | `budget` | `contract`, and the resolver's `question`),
+        and the notifier hears of it. An escalation the resolver asked for
+        parks the run with its question; a spent budget or an exhausted
+        contract ladder escalates and leaves the kind to its fallback (an
+        `unreachable` plan parks there)."""
+        extra = {"question": question} if question else {}
+        self.run.emit(resolver_mod.ESCALATED_EVENT, kind=kind,
+                      taskIds=list(task_ids), approach=self._approach,
+                      reason=reason, **extra)
+        if reason == "resolver":
+            self._park_for_dead_end(kind, task_ids, asked=question)
+            return
+        self._notify_input_event(
+            f"run {self.cfg.run_id}: dead end ({kind}) escalated to the "
+            f"operator, reason: {reason}. Tasks involved: "
+            f"{', '.join(task_ids) or 'none'}")
+
+    async def _dispatch_dead_end_resolver(
+            self, kind: str, task_ids: list[str]) -> str | None:
+        """The seam every detected dead end reaches. Dispatches the resolver
+        (`_run_resolver`) for the kinds in `RESOLVER_DISPATCH_KINDS`. A
+        `stagnation` dead end dispatches it once per stagnation episode: the
+        guard firing again inside the episode that already had its resolver
+        follows the 0.40 archive-and-replan. An episode ends when the
+        resolver (or the operator it escalated to) resumed the approach."""
+        if kind not in self.RESOLVER_DISPATCH_KINDS:
+            return None
+        episode = None
+        if kind == dead_end_mod.KIND_STAGNATION:
+            episode = (self._approach, self._stagnation_episode)
+            if episode in self._stagnation_resolved_episodes:
+                return None
+            self._stagnation_resolved_episodes.add(episode)
+        outcome = await self._run_resolver(kind, task_ids)
+        if episode is not None and outcome in ("edited", "parked"):
+            # the approach resumes: the next time the guard fires is a new
+            # episode and may dispatch the resolver again
+            self._stagnation_episode += 1
+        return outcome
+
+    async def _run_resolver(
+            self, kind: str, task_ids: list[str]) -> str | None:
+        """The resolver at a dead end. `"edited"` when a productive plan edit
+        (or a petition ruling that changed the plan) resumed the approach,
+        `"parked"` when the resolver escalated and the run waits in
+        `awaiting_input`, `None` when nothing was done (a spent budget, an
+        exhausted contract ladder, a petition that settled nothing) and the
+        dead end follows its fallback. A spent budget escalates without
+        dispatching the hat."""
+        ids = sorted(str(t) for t in task_ids)
+        if self._resolver_budget_spent(ids):
+            await self._escalate_dead_end(kind, ids, "budget")
+            return None
+        if not self.budget_left():
+            return None
+        self._count_resolver_dispatch(ids)
+        await self._gate()
+        result = await self.run_iteration(
+            resolver_mod.HAT, extra=self._resolver_context(kind, ids),
+            prompt_name=resolver_mod.PROMPT_NAME, tier=tiers.DEFAULT_TIER)
+        if result is None:
+            return None
+        event_loop = asyncio.get_running_loop()
+
+        def respond(attempt: int, prior_errors: list[str] | None):
+            if attempt == 0:
+                return last_nonblank_line(result.final_text)
+            raw, _usage = asyncio.run_coroutine_threadsafe(
+                self._ask_contract_fix(
+                    resolver_mod.HAT, prior_errors or [],
+                    final_text=result.final_text), event_loop).result()
+            return last_nonblank_line(raw)
+
+        enforcement = await asyncio.to_thread(
+            contract_enforcement.enforce_contract, resolver_mod.HAT, respond,
+            max_retries=self.cfg.contract_retry_max, state=self.run,
+            extra_validate=self._resolver_semantic_errors,
+            schema=transitions.RESOLVER_SCHEMA)
+        if not enforcement.ok or enforcement.payload is None:
+            await self._escalate_dead_end(kind, ids, "contract")
+            return None
+        payload = enforcement.payload
+        action = resolver_mod.action_of(payload)
+        body = payload[action]
+        if action == transitions.RESOLVER_ACTION_ESCALATE:
+            await self._escalate_dead_end(kind, ids, "resolver",
+                                          question=body["question"])
+            return "parked"
+        if action == transitions.RESOLVER_ACTION_PETITION:
+            return await self._resolver_petition(kind, ids, body)
+        return await self._apply_resolver_plan_edit(kind, ids, body)
+
+    async def _apply_resolver_plan_edit(self, kind: str, ids: list[str],
+                                        plan_edit: dict) -> str | None:
+        """Apply an accepted `plan_edit` through the steer application path
+        (`resolver.apply_through_steer`: the steer hat's own tool broker,
+        `source: resolver`, against a staged copy of the plan) in ONE
+        `tasks.json` write, then replay the steer audit it produced (one
+        `steer.tool_call` per operation, the status applier's own
+        `amendment_status_applied` per skip, each with `origin: resolver`),
+        the usual `task` events and `dead_end.resolved`. The edit is linted
+        again against the plan as it stands now; a refusal at this point is
+        a contract break and writes nothing."""
+        doc, summary, events, errors = resolver_mod.apply_through_steer(
+            self.run, plan_edit, vigilant=bool(self.cfg.vigilant))
+        if errors:
+            self.run.emit("contract.violation", hat=resolver_mod.HAT,
+                          errors=errors)
+            await self._escalate_dead_end(kind, ids, "contract")
+            return None
+        self.run.write_tasks(doc)
+        for event_type, fields in events:
+            self.run.emit(event_type, **fields)
+        self._emit_task_changes()
+        self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
+                      action=transitions.RESOLVER_ACTION_PLAN_EDIT,
+                      taskIds=list(ids), approach=self._approach,
+                      inserted=summary["inserted"],
+                      updated=summary["updated"], skipped=summary["skipped"],
+                      **({"reason": plan_edit["reason"]}
+                         if plan_edit.get("reason") else {}))
+        return "edited"
+
+    async def _resolver_petition(self, kind: str, ids: list[str],
+                                 body: dict) -> str | None:
+        """File the resolver's petition through the existing petition
+        mechanism (`file_worker_petition`, the engine's own write path) and
+        dispatch the adjudication a worker's petition gets (the mid-run
+        episode: the review hat rules, `_review_verdict` applies the ruling).
+        `"edited"` when the ruling moved the plan, else `None`."""
+        errors = petitions.file_worker_petition(
+            self.workspace, body["obligation"], body["type"],
+            body["evidence"], run=self.run)
+        if errors:
+            self.run.emit("contract.violation", hat=resolver_mod.HAT,
+                          errors=errors)
+            await self._escalate_dead_end(kind, ids, "contract")
+            return None
+        before = json.dumps(self.run.read_tasks(), sort_keys=True)
+        await self._maybe_run_midrun_adjudication_episode()
+        self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
+                      action=transitions.RESOLVER_ACTION_PETITION,
+                      taskIds=list(ids), approach=self._approach,
+                      petition=body["obligation"], petitionType=body["type"])
+        moved = json.dumps(self.run.read_tasks(), sort_keys=True) != before
+        return "edited" if moved else None
+
+    # The kinds whose detection point dispatches the resolver: all four, each
+    # reached from its own trigger (v0.41 C) before the fallback it had on
+    # 0.40 (the scheduler's next pick, the graph-fault replan, the
+    # archive-and-replan, the park).
+    RESOLVER_DISPATCH_KINDS = dead_end_mod.DEAD_END_KINDS
+
+    async def _handle_dead_end(self, kind: str, task_ids,
+                               extra: dict | None = None) -> str:
+        """Record a detected dead end and route it. Returns `"parked"` (the
+        run waits in `awaiting_input`), `"edited"` (a resolver changed the
+        plan; the caller re-reads it) or `"fallback"` (the caller follows
+        the behaviour the kind had on 0.40). `unreachable` never falls back:
+        it is never reviewed, so it parks."""
+        ids = sorted(str(t) for t in task_ids)
+        mode = getattr(self.cfg, "dead_end", dead_end_mod.DEFAULT_DEAD_END)
+        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
+                      approach=self._approach, **(extra or {}))
+        if mode == dead_end_mod.SETTING_PAUSE:
+            self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+            if kind in dead_end_mod.PAUSE_PARKED_KINDS:
+                self._park_for_dead_end(kind, ids)
+                return "parked"
+            return "fallback"
+        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_RESOLVING)
+        outcome = await self._dispatch_dead_end_resolver(kind, ids)
+        if outcome == "edited":
+            self._clear_dead_end()
+            return "edited"
+        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+        if outcome == "parked":
+            return "parked"
+        if kind == dead_end_mod.KIND_UNREACHABLE:
+            self._park_for_dead_end(kind, ids)
+            return "parked"
+        if kind == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
+            self._clear_dead_end()
+        return "fallback"
+
+    def _park_for_dead_end(self, kind: str, task_ids: list[str],
+                           asked: str | None = None) -> None:
+        """Park the run in `awaiting_input` (`pauseReason:
+        operator_input_needed`, `inputQuestion.kind: dead_end`) with a
+        question naming the kind and the tasks. The question never expires:
+        the operator repairs the plan and `ralphctl answer`s, and the run
+        re-reads it from the top of the worker loop (a plan that is still
+        stuck parks again). No review verdict stands behind this park, so
+        it emits no `operator_escalation` event."""
+        status = self.run.read_status()
+        current = status.get("state")
+        if current == "finishing" or current in TERMINAL_STATES:
+            return
+        self._pause.clear()
+        self.run.emit("log", message="paused at next iteration boundary")
+        approach = self._approach or 1
+        question = state.build_input_question(
+            judge=None, trigger=state.DEAD_END_INPUT_TRIGGER, blocking=[],
+            cure_rounds_used=self._cure_passes_for_approach(approach),
+            cure_rounds_allowed=self._cure_rounds_allowed(approach),
+            approach=approach, max_approaches=self.cfg.max_approaches,
+            parked_at_epoch=self._now_epoch(),
+            timeout_min=getattr(self.cfg, "input_timeout_min", None),
+            kind=state.DEAD_END_KIND)
+        text = dead_end_mod.question_text(kind, task_ids, self.cfg.run_id)
+        if asked:
+            # the resolver escalated: its question leads, the way out follows
+            text = f"{asked}\n\n{text}"
+        question.update({"deadEndKind": kind, "tasks": list(task_ids),
+                         "text": text})
+        self.run.update_status(
+            state=AWAITING_INPUT_STATE,
+            pauseReason=state.OPERATOR_INPUT_NEEDED_PAUSE_REASON,
+            pauseDetail=None, inputQuestion=question)
+        self._emit_run_paused(state.OPERATOR_INPUT_NEEDED_PAUSE_REASON)
+        self.run.emit("input.parked", **{k: v for k, v in question.items()
+                                         if k != "parkedAt"})
+        self.run.emit("log", message=(
+            f"run state recorded `{AWAITING_INPUT_STATE}` on status.json "
+            f"(dead end: {kind}; tasks {', '.join(task_ids) or 'none'}); "
+            f"`ralphctl answer {self.cfg.run_id}` releases it after the "
+            "plan is repaired"))
+        if self.notifier is not None:
+            self._notify_input_event(
+                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+
+    def _graph_fault_resolved(self) -> bool:
+        """True when the plan as it stands holds a selectable task: what a
+        resolver's plan edit must achieve at a `no_selectable` dead end to
+        resume the worker loop. An edit that only removes the original
+        fault (a cycle broken by pointing an edge at a dead task, say) and
+        still leaves nothing for the scheduler to pick falls through to the
+        graph-fault path."""
+        doc = self.run.read_tasks()
+        tasks = doc.get("tasks") or []
+        return scheduler.select_next_task(
+            tasks, phases=doc.get("phases"),
+            settled=self._settled_petitioned_ids(doc)) is not None
+
+    async def _self_heal_graph_fault(self, kind: str,
+                                     fault: dict) -> tuple | None:
         """v0.36 requirement F.2: a `dependsOn` cycle (`kind == "cycle"`)
         or an edge to an id that is not in the plan (`"edge"`) heals
         itself. The FIRST graph fault on an approach replans that SAME
@@ -18684,12 +19960,33 @@ class LoopSupervisor:
         on the same approach (`graphFaultApproaches` on status.json, so a
         fresh process sees it too) ends the run `failed` with
         `ending: unschedulable_task_graph` through the tail. The engine
-        never parks on a graph fault any more."""
+        never parks on a graph fault any more (a resolver that escalated
+        has parked the run before this replan, and the operator's answer
+        resumes the worker loop).
+
+        v0.41 C: under `dead_end: resolve` the resolver is dispatched first;
+        see the `no_selectable` branch below."""
         approach = self._approach
         seen = [int(a) for a in
                 (self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY)
                  or [])]
         edges = self._graph_fault_edges(kind, fault)
+        # v0.41 A: the graph fault is the `no_selectable` dead end. Its
+        # handling (the uncharged replan, then a failed run) is unchanged
+        # under both `dead_end` settings.
+        # v0.41 C: the resolver is dispatched before the replan below. A
+        # plan edit that leaves a task selectable resumes this same
+        # approach (`None`: the caller re-enters the worker loop); anything
+        # else, a spent budget included, falls through to the replan.
+        outcome = await self._handle_dead_end(
+            dead_end_mod.KIND_NO_SELECTABLE,
+            self._graph_fault_task_ids(kind, fault),
+            extra={"faultKind": kind})
+        if outcome == "parked":
+            await self._hold_dead_end_park()
+            return None
+        if outcome == "edited" and self._graph_fault_resolved():
+            return None
         edge_text = ", ".join(
             f"{e.get('from')} -> {e.get('to')}" for e in edges) or "(none)"
         self.run.update_status(health="degraded")
@@ -21496,6 +22793,7 @@ class LoopSupervisor:
         # nothing extra on every other pass that reaches it a second time
         # through one of the two pre-existing sites.
         became_petitioned = False
+        rejection: tuple[int, str] | None = None
         for t in tasks_data.get("tasks", []):
             if t["id"] == tid:
                 attempts = t.get("validationAttempts", 0) + 1
@@ -21513,6 +22811,7 @@ class LoopSupervisor:
                             "reason", "").strip() or (
                             "Verifier ran to completion and reported "
                             "verdict: \"rejected\" with no reason given.")
+                    rejection = (attempts, str(t["validationNotes"]))
                     # Task 014 (#61's stagnation input): this validation
                     # failure landed while the task's effective tier was
                     # already at `tiers.TOP_TIER` -- there is nowhere left
@@ -21599,6 +22898,12 @@ class LoopSupervisor:
                 break
         self.run.write_tasks(tasks_data)
         self._emit_task_changes()
+        if rejection is not None:
+            # v0.41 B: every rejection's reason is kept on the event log
+            # (the task record carries only the latest), so a dead end's
+            # resolver is shown every one (`engine/resolver.py`).
+            self.run.emit(resolver_mod.REJECTED_EVENT, taskId=tid,
+                          attempt=rejection[0], reason=rejection[1])
         if became_petitioned:
             # Task 009 (PRD requirement C.1, #187): the transition into
             # `petitioned` THIS call just wrote, above, is the trigger

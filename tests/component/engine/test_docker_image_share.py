@@ -180,6 +180,7 @@ def test_without_the_variable_nothing_runs_and_the_caller_builds(tmp_path, monke
 def test_the_base_is_pulled_and_only_the_recipes_tail_is_built_on_it(tmp_path, monkeypatch,
                                                                       repo):
     monkeypatch.setenv(share.JOB_BASE_ENV, BASE_REF)
+    monkeypatch.delenv(share.PIP_INDEX_ENV, raising=False)
     monkeypatch.setattr(share.tempfile, "gettempdir", lambda: str(tmp_path))
     docker, log = _stub_docker(tmp_path, have=set())
     assert share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
@@ -213,6 +214,54 @@ def test_a_base_that_cannot_be_pulled_fails_instead_of_building(tmp_path, monkey
         share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
                                   repo=repo)
     assert "build" not in log.read_text()
+
+
+
+# --- the pip index CI chose reaches the job tail's build (RALPHD_TEST_PIP_INDEX_URL) ---------------------------
+CACHE_PIP = "http://cache.example.invalid/pypi/simple"
+
+
+@pytest.fixture
+def real_repo(tmp_path):
+    """A checkout whose container/Dockerfile is the real one: its tail installs ralphd in the pip-packages stage,
+    which declares the pip index ARG (public default)."""
+    r = tmp_path / "real-repo"
+    (r / "container").mkdir(parents=True)
+    (r / "container" / "Dockerfile").write_text(
+        (Path(__file__).resolve().parents[3] / "container" / "Dockerfile").read_text())
+    return r
+
+
+@pytest.mark.parametrize("chosen", [CACHE_PIP, "", None], ids=["cache", "fallback", "unset"])
+def test_the_job_tail_build_takes_the_chosen_pip_index_and_its_public_default_on_fallback(
+        tmp_path, monkeypatch, real_repo, chosen):
+    monkeypatch.setenv(share.JOB_BASE_ENV, BASE_REF)
+    monkeypatch.setattr(share.tempfile, "gettempdir", lambda: str(tmp_path))
+    if chosen is None:
+        monkeypatch.delenv(share.PIP_INDEX_ENV, raising=False)
+    else:
+        monkeypatch.setenv(share.PIP_INDEX_ENV, chosen)
+    docker, log = _stub_docker(tmp_path, have={BASE_REF})
+    assert share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job",
+                                     repo=real_repo) is True
+    [build] = [c for c in log.read_text().splitlines() if c.startswith("build ")]
+    words = build.split()
+    assert words[:3] == ["build", "-q", "-f"] and words[-3:] == ["-t", "ralphd:test-x-job", str(real_repo)]
+    given = [words[i + 1] for i, w in enumerate(words) if w == "--build-arg"]
+    assert given == ([f"PIP_INDEX_URL={CACHE_PIP}"] if chosen else []), build
+    recipe = (tmp_path / "recipe").read_text()
+    assert recipe.startswith(f"FROM {BASE_REF} AS runtime\nFROM runtime AS pip-packages\n")
+    assert "ARG PIP_INDEX_URL=https://pypi.org/simple\n" in recipe  # what the fallback leaves in effect
+    assert '--index-url "${PIP_INDEX_URL}"' in recipe
+
+
+def test_a_job_tail_that_declares_no_pip_index_gets_no_argument(tmp_path, monkeypatch, repo):
+    monkeypatch.setenv(share.JOB_BASE_ENV, BASE_REF)
+    monkeypatch.setenv(share.PIP_INDEX_ENV, CACHE_PIP)
+    monkeypatch.setattr(share.tempfile, "gettempdir", lambda: str(tmp_path))
+    docker, log = _stub_docker(tmp_path, have={BASE_REF})
+    assert share.job_image_from_base(docker, "ralphd:test-x-base", run_tag="ralphd:test-x-job", repo=repo)
+    assert "--build-arg" not in log.read_text()
 
 
 # --- which docker-tier fixtures take the prebuilt base, and that they still build without it -------

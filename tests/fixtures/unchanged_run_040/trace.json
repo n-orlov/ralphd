@@ -1,0 +1,354 @@
+{
+ "events": [
+  {
+   "type": "notifier.unconfigured"
+  },
+  {
+   "type": "engine.started"
+  },
+  {
+   "resumed": true,
+   "state": "running",
+   "type": "state"
+  },
+  {
+   "message": "resuming existing run-dir state: approach 1, 1 iteration(s) already recorded; skipping planning",
+   "type": "log"
+  },
+  {
+   "newStatus": "in-progress",
+   "oldStatus": "pending",
+   "taskId": "001",
+   "type": "task"
+  },
+  {
+   "model": null,
+   "number": 2,
+   "phase": "worker",
+   "type": "iteration.start"
+  },
+  {
+   "error": null,
+   "exitCode": 0,
+   "faultClass": null,
+   "interrupted": false,
+   "number": 2,
+   "phase": "worker",
+   "sawComplete": false,
+   "sawVerified": false,
+   "type": "iteration.end"
+  },
+  {
+   "newStatus": "pending",
+   "oldStatus": null,
+   "taskId": "002",
+   "type": "task"
+  },
+  {
+   "newStatus": "awaiting-validation",
+   "oldStatus": "in-progress",
+   "taskId": "001",
+   "type": "task"
+  },
+  {
+   "runEmpty": false,
+   "runOpened": false,
+   "runPath": "<run>/petitions.md",
+   "type": "petitions_paths_read",
+   "workspaceEmpty": false,
+   "workspaceOpened": false,
+   "workspacePath": "<run>/artifacts/reports/run-petitions.md"
+  },
+  {
+   "model": null,
+   "number": 3,
+   "phase": "verify",
+   "type": "iteration.start"
+  },
+  {
+   "error": null,
+   "exitCode": 0,
+   "faultClass": null,
+   "interrupted": false,
+   "number": 3,
+   "phase": "verify",
+   "sawComplete": false,
+   "sawVerified": false,
+   "type": "iteration.end"
+  },
+  {
+   "signal": "taskVerified",
+   "taskId": "001",
+   "type": "signal"
+  },
+  {
+   "boundedBy": "until",
+   "deadlineAt": "<timestamp>",
+   "sleptUntil": "<timestamp>",
+   "taskId": "002",
+   "type": "deferred_wait",
+   "until": "<timestamp>"
+  },
+  {
+   "level": "info",
+   "message": "deferred task '002''s wait elapsed (<timestamp>); cleared and offered to the scheduler again (task 022, requirement C.1, #156)",
+   "type": "log"
+  },
+  {
+   "newStatus": "in-progress",
+   "oldStatus": "pending",
+   "taskId": "002",
+   "type": "task"
+  },
+  {
+   "model": null,
+   "number": 4,
+   "phase": "worker",
+   "type": "iteration.start"
+  },
+  {
+   "error": null,
+   "exitCode": 0,
+   "faultClass": null,
+   "interrupted": false,
+   "number": 4,
+   "phase": "worker",
+   "sawComplete": false,
+   "sawVerified": false,
+   "type": "iteration.end"
+  },
+  {
+   "newStatus": "validated",
+   "oldStatus": "awaiting-validation",
+   "taskId": "001",
+   "type": "task"
+  },
+  {
+   "newStatus": "awaiting-validation",
+   "oldStatus": "in-progress",
+   "taskId": "002",
+   "type": "task"
+  },
+  {
+   "runEmpty": false,
+   "runOpened": false,
+   "runPath": "<run>/petitions.md",
+   "type": "petitions_paths_read",
+   "workspaceEmpty": false,
+   "workspaceOpened": false,
+   "workspacePath": "<run>/artifacts/reports/run-petitions.md"
+  },
+  {
+   "model": null,
+   "number": 5,
+   "phase": "verify",
+   "type": "iteration.start"
+  },
+  {
+   "error": null,
+   "exitCode": 0,
+   "faultClass": null,
+   "interrupted": false,
+   "number": 5,
+   "phase": "verify",
+   "sawComplete": false,
+   "sawVerified": false,
+   "type": "iteration.end"
+  },
+  {
+   "signal": "taskVerified",
+   "taskId": "002",
+   "type": "signal"
+  },
+  {
+   "signal": "COMPLETE",
+   "type": "signal"
+  },
+  {
+   "approach": 1,
+   "phase": "review",
+   "type": "phase"
+  },
+  {
+   "runEmpty": false,
+   "runOpened": false,
+   "runPath": "<run>/petitions.md",
+   "type": "petitions_paths_read",
+   "workspaceEmpty": false,
+   "workspaceOpened": false,
+   "workspacePath": "<run>/artifacts/reports/run-petitions.md"
+  },
+  {
+   "model": null,
+   "number": 6,
+   "phase": "review",
+   "type": "iteration.start"
+  },
+  {
+   "error": null,
+   "exitCode": 0,
+   "faultClass": null,
+   "interrupted": false,
+   "number": 6,
+   "phase": "review",
+   "sawComplete": false,
+   "sawVerified": false,
+   "type": "iteration.end"
+  },
+  {
+   "newStatus": "validated",
+   "oldStatus": "awaiting-validation",
+   "taskId": "002",
+   "type": "task"
+  },
+  {
+   "approach": 1,
+   "blocking": 0,
+   "channel": "review",
+   "findingsChannel": false,
+   "residual": 0,
+   "type": "approach.verdict_recorded",
+   "verdict": "verified"
+  },
+  {
+   "signal": "VERIFIED",
+   "type": "signal"
+  },
+  {
+   "state": "succeeded",
+   "type": "state"
+  }
+ ],
+ "final": "succeeded",
+ "finalStatus": {
+  "approach": 1,
+  "iteration": 6,
+  "iterationsUsed": 6,
+  "pauseReason": null,
+  "phase": null,
+  "reason": null,
+  "state": "succeeded",
+  "verdict": "verified"
+ },
+ "finalStatusKeys": [
+  "approach",
+  "approachStartHeads",
+  "currentIteration",
+  "deadlineAt",
+  "endedAt",
+  "health",
+  "infraWait",
+  "infraWaitTotalS",
+  "inputQuestion",
+  "iteration",
+  "iterationsBudget",
+  "iterationsUsed",
+  "maxApproaches",
+  "onComplete",
+  "pauseDetail",
+  "pauseReason",
+  "pausedTotalS",
+  "phase",
+  "planPhase",
+  "previousEndings",
+  "rateLimitWait",
+  "reason",
+  "reviewStateKeys",
+  "spend",
+  "startedAt",
+  "state",
+  "unconsumedSteering",
+  "updatedAt",
+  "usage",
+  "verdict"
+ ],
+ "hats": [
+  "worker",
+  "verify",
+  "worker",
+  "verify",
+  "review"
+ ],
+ "statusPublications": [
+  {
+   "approach": null,
+   "iteration": null,
+   "iterationsUsed": null,
+   "pauseReason": null,
+   "phase": null,
+   "reason": null,
+   "state": "running",
+   "verdict": null
+  },
+  {
+   "approach": 1,
+   "iteration": null,
+   "iterationsUsed": null,
+   "pauseReason": null,
+   "phase": null,
+   "reason": null,
+   "state": "running",
+   "verdict": null
+  },
+  {
+   "approach": 1,
+   "iteration": 2,
+   "iterationsUsed": 2,
+   "pauseReason": null,
+   "phase": "worker",
+   "reason": null,
+   "state": "running",
+   "verdict": null
+  },
+  {
+   "approach": 1,
+   "iteration": 3,
+   "iterationsUsed": 3,
+   "pauseReason": null,
+   "phase": "verify",
+   "reason": null,
+   "state": "running",
+   "verdict": null
+  },
+  {
+   "approach": 1,
+   "iteration": 4,
+   "iterationsUsed": 4,
+   "pauseReason": null,
+   "phase": "worker",
+   "reason": null,
+   "state": "running",
+   "verdict": null
+  },
+  {
+   "approach": 1,
+   "iteration": 5,
+   "iterationsUsed": 5,
+   "pauseReason": null,
+   "phase": "verify",
+   "reason": null,
+   "state": "running",
+   "verdict": null
+  },
+  {
+   "approach": 1,
+   "iteration": 6,
+   "iterationsUsed": 6,
+   "pauseReason": null,
+   "phase": "review",
+   "reason": null,
+   "state": "running",
+   "verdict": null
+  },
+  {
+   "approach": 1,
+   "iteration": 6,
+   "iterationsUsed": 6,
+   "pauseReason": null,
+   "phase": null,
+   "reason": null,
+   "state": "succeeded",
+   "verdict": "verified"
+  }
+ ]
+}

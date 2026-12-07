@@ -197,6 +197,15 @@ def default_host_map(cfg: JobConfig) -> dict[str, dict[str, HatBundle]]:
         if hat in MODEL_HATS and isinstance(tier_table, Mapping):
             _apply_tier_table(host_map[hat], tier_table, cfg.bundle_for(hat))
 
+    # v0.41 B: a resolver with no lineup entry of its own borrows review's
+    # tier table (`JobConfig.tier_table_for`), so it runs on review's model
+    # at every tier, with its own (review-inherited) harness and thinking.
+    if not isinstance(raw_table.get("resolver"), Mapping):
+        borrowed = cfg.tier_table_for("resolver")
+        if borrowed:
+            _apply_tier_table(host_map["resolver"], borrowed,
+                              cfg.bundle_for("resolver"))
+
     # Pass 2: everything left -- an unrecognised hat key -- borrows
     # `UNRECOGNISED_HAT_FALLBACK`'s ladder, filling only the rungs pass 1
     # (a correctly-spelled `planning` entry, if configured) left untouched.

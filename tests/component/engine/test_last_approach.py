@@ -162,7 +162,11 @@ _supervisor_worker = supervisor_with_runner(
     lambda sup: _NoopRunner(),
     run_id="task012-stagnation-last-approach", cfg_defaults=False,
     prd="# task 012 fixture PRD\n\nDo the thing.\n", status={"state": "running"},
-    tasks=[_task()], max_approaches=1, vigilant=False, iterations=20)
+    tasks=[_task()], max_approaches=1, vigilant=False, iterations=20,
+    # v0.41 C: `pause` keeps the 0.40 stagnation handling these pins
+    # describe (covering node for `resolve`:
+    # tests/component/engine/test_dead_end_triggers.py)
+    dead_end="pause")
 
 
 # ===========================================================================
@@ -1097,7 +1101,8 @@ def _progressing_approach_supervisor(tmp_path: Path, **cfg_kw) -> LoopSupervisor
     kw = {"run_id": "task018-progressing-approach", "vigilant": False,
           "on_complete": "exit", "iterations": 20,
           "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0,
-          "infra_outage_budget_s": 1000.0, "max_approaches": 3, **cfg_kw}
+          "infra_outage_budget_s": 1000.0, "max_approaches": 3,
+          "dead_end": "pause", **cfg_kw}
     cfg = loop_mod.JobConfig(**kw)
     sup = LoopSupervisor(cfg, run, workspace)
     sup._approach = 1

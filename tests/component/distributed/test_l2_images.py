@@ -295,9 +295,19 @@ def test_the_real_job_recipe_splits_with_nothing_copied_into_its_head():
     the derived recipe and the dependency list."""
     repo = Path(__file__).resolve().parents[3]
     head, tail = images_mod.split_job_recipe((repo / images_mod.JOB_DOCKERFILE).read_text())
-    assert not any(st.split(None, 1)[0].upper() in ("COPY", "ADD")
-                   for st in images_mod._instructions(head))
-    assert tail.split(None, 1)[0] == "COPY" and "/opt/ralphd" in tail.splitlines()[0]
+    steps = images_mod._instructions(head)
+    stage_names = {st.split()[3] for st in steps
+                   if st.split()[0].upper() == "FROM" and len(st.split()) >= 4 and st.split()[2].upper() == "AS"}
+    for st in steps:
+        if st.split(None, 1)[0].upper() in ("COPY", "ADD"):
+            # only a copy out of one of the head's own stages (the npm packages), never of the context
+            assert st.split()[0].upper() == "COPY" and st.split()[1].startswith("--from="), st
+            assert st.split()[1][len("--from="):] in stage_names, st
+    # the tail is the stage that first copies the checkout, built FROM the head's last stage, and onward
+    last = [st.split() for st in steps if st.split()[0].upper() == "FROM"][-1]
+    assert tail.split()[:2] == ["FROM", last[3]], (tail.splitlines()[0], last)
+    first_copy = next(st for st in images_mod._instructions(tail) if images_mod._copies_context(st))
+    assert "/opt/ralphd" in first_copy, first_copy
 
 
 def test_a_lane_image_is_tagged_by_the_hash_of_its_directory_and_base(tmp_path):

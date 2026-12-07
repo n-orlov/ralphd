@@ -1,0 +1,898 @@
+"""#329 (PRD E.2-E.6): the engine polls a deferred task's `until.cmd` and
+releases the task.
+
+Everything here is scripted: a fake clock the loop reads through
+`_now_epoch`, a scripted poll runner standing in for the real exec, fake hats,
+and (for the exec itself) a fake spawn. Nothing sleeps.
+
+* exit 0 releases (`releasedBy: "condition"`), anything else does not; a poll
+  killed for running past `min(pollEvery, 60s)` counts as not met and the next
+  poll keeps the schedule;
+* the exec is the worker's: agent uid, workspace cwd, scrubbed environment,
+  its own process group killed on an over-bound poll; polling is not a hat
+  iteration, an iteration spend or a stagnation step;
+* reaching `max`/`deferredUntil` first releases with `releasedBy: "timeout"`
+  and the next worker prompt says the condition never came true; the
+  operator's `/tasks/{id}/undefer` releases early with `releasedBy:
+  "operator"`;
+* a resumed engine keeps polling on the same schedule; the events carry the
+  last exit code and a redacted output tail of at most 2 KB;
+* `untilTasks` and `until` together: the first condition met releases;
+* an operator undefer accepted (through the real route) while a poll runs
+  wins over that poll's exit 0 and over a deadline the poll overruns:
+  exactly one release, `releasedBy: "operator"`, and no event for the losing
+  trigger; one accepted after the deadline loses to the timeout, also when
+  the selection boundary drains it after another task's worker.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import os
+import re
+import signal
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ralphd.engine import deferral_poll, redact
+from ralphd.engine.api import create_app
+from ralphd.engine.config import CONTROL_PLANE_ENV_VARS
+from ralphd.engine.deferral_poll import PollResult
+from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.runner import IterationResult, PiRunner
+from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
+from tests.conftest import scripted_supervisor
+
+M = "001"
+OTHER = "002"
+FIX = "003"
+CMD = "test -f build/done.marker"
+REASON = "the staging build must finish before this can be measured"
+NOW = 1_900_000_000.0
+
+
+def _ok(text: str) -> IterationResult:
+    r = IterationResult(exit_code=0)
+    r.final_text = text
+    r.duration_s = 5.0
+    r.usage = {"input": 10, "output": 5, "totalTokens": 15}
+    return r
+
+
+def _reply(payload: dict) -> IterationResult:
+    return _ok("this task must wait.\n" + json.dumps(payload))
+
+
+def _complete(task_id: str) -> IterationResult:
+    return _ok(json.dumps({"verdict": "complete", "task_id": task_id}))
+
+
+def _verified(sup, prompt) -> IterationResult:
+    return _ok(json.dumps({"verdict": "verified"}))
+
+
+def _assigned(prompt: str) -> str:
+    return re.search(r"- \*\*id\*\*: (\S+)", prompt).group(1)
+
+
+def _complete_assigned(sup, prompt) -> IterationResult:
+    return _complete(_assigned(prompt))
+
+
+def _tasks(*ids: str) -> list[dict]:
+    rows = []
+    for i, tid in enumerate(ids):
+        rows.append({"id": tid, "title": f"task {tid}",
+                     "status": "in-progress" if i == 0 else "pending",
+                     "successCriteria": f"{tid} works"})
+    return rows
+
+
+def _cond(every="30s", max_="2h", **extra) -> dict:
+    return {"cmd": CMD, "pollEvery": every, "max": max_, **extra}
+
+
+def _defer(until=None, **extra) -> dict:
+    payload = {"verdict": "deferred", "reason": REASON, **extra}
+    if until is not None:
+        payload["until"] = until
+    return payload
+
+
+class Clock:
+    def __init__(self, now: float = NOW):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Polls:
+    """The scripted poll runner: each call pops the next scripted result
+    (the last one repeats) and records how it was called."""
+
+    def __init__(self, *script, on_call=None):
+        self.script = list(script)
+        self.calls: list[dict] = []
+        self.on_call = on_call
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        self.calls.append({"cmd": cmd, "cwd": cwd, "bound_s": bound_s,
+                           "extra_env": extra_env})
+        if self.on_call:
+            self.on_call(len(self.calls))
+        step = self.script[min(len(self.calls) - 1, len(self.script) - 1)]
+        return step if isinstance(step, PollResult) else PollResult(*step)
+
+
+def _exit(code: int, output: str = "") -> PollResult:
+    return PollResult(code, False, output)
+
+
+_supervisor = scripted_supervisor(run_id="e2-until-poller", iterations=30,
+                                  max_approaches=1, vigilant=False,
+                                  on_complete="exit",
+                                  infra_outage_budget_s=1000.0)
+
+
+def _sup(root: Path, handlers: dict, tasks: list[dict], polls: Polls,
+         clock: Clock, **cfg_kw) -> LoopSupervisor:
+    RunDir(root=root).update_status(state="starting")
+    sup = _supervisor(root, handlers, **cfg_kw)
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
+    sup.iterations_used = 1
+    sup._now_epoch = clock  # type: ignore[method-assign]
+    sup._deadline_epoch = NOW + 10**9
+    sup._poll_runner = polls
+    return sup
+
+
+def _go(sup: LoopSupervisor) -> str:
+    return asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+
+
+def _events(root: Path, *names: str) -> list[dict]:
+    p = root / "events.jsonl"
+    if not p.exists():
+        return []
+    rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+    return [r for r in rows if not names or r.get("type") in names
+            or r.get("event") in names]
+
+
+def _record(sup: LoopSupervisor, task_id: str = M) -> dict:
+    return next(t for t in sup.run.read_tasks()["tasks"]
+                if t["id"] == task_id)
+
+
+def _at(seconds: float) -> str:
+    return utc_from_epoch(NOW + seconds)
+
+
+def _event_type(row: dict) -> str:
+    return row.get("type") or row.get("event")
+
+
+# -- E.2: exit 0 releases, anything else does not -------------------------------
+
+
+def _basic(tmp_path, *script, until=None, handlers=None, **kw):
+    clock = Clock()
+    polls = Polls(*script)
+
+    def other_done(sup, prompt):
+        clock.now = NOW + 31  # the first poll is due once a worker returns
+        return _complete(_assigned(prompt))
+
+    sup = _sup(tmp_path / "run", handlers or {
+        "worker": [lambda s, p: _reply(_defer(until or _cond())),
+                   other_done, _complete_assigned],
+        "review": [_verified],
+    }, _tasks(M, OTHER), polls, clock, **kw)
+    return sup, polls, _go(sup)
+
+
+def test_exit_zero_releases_and_a_nonzero_exit_does_not(tmp_path):
+    sup, polls, state = _basic(tmp_path, _exit(1), _exit(2), _exit(0))
+    assert state == "succeeded", sup.run.read_status()
+    assert len(polls.calls) == 3
+    events = _events(sup.run.root)
+    kinds = [_event_type(e) for e in events]
+    polled = [e for e in events if _event_type(e) == "task.deferral_poll"]
+    assert [e["exitCode"] for e in polled] == [1, 2, 0]
+    # the two failed polls released nothing: the only release is the third
+    released = [e for e in events
+                if _event_type(e) == "task.deferral_released"]
+    assert [(e["taskId"], e["releasedBy"]) for e in released] == [
+        (M, "condition")]
+    assert kinds.index("task.deferral_released") > max(
+        i for i, k in enumerate(kinds) if k == "task.deferral_poll")
+    assert [_event_type(e) for e in events
+            if _event_type(e) == "task.deferral_condition_met"]
+    assert "deferredCondition" not in _record(sup)
+    assert "deferredUntil" not in _record(sup)
+    assert _record(sup)["status"] == "completed"
+
+
+def test_a_poll_that_overruns_its_bound_is_not_met_and_keeps_the_schedule(
+        tmp_path):
+    killed = PollResult(None, True, "still running")
+    sup, polls, state = _basic(tmp_path, killed, _exit(0))
+    assert state == "succeeded", sup.run.read_status()
+    # the bound the loop hands the runner is min(pollEvery, 60s)
+    assert polls.calls[0]["bound_s"] == 30.0
+    polled = _events(sup.run.root, "task.deferral_poll")
+    assert polled[0]["timedOut"] is True and polled[0]["exitCode"] is None
+    # not met, and the next poll is on the pollEvery grid, not pushed back
+    assert [e["at"] for e in polled] == [_at(31), _at(60)]
+    assert [e["taskId"] for e in _events(
+        sup.run.root, "task.deferral_released")] == [M]
+
+
+def test_the_poll_bound_is_capped_at_sixty_seconds(tmp_path):
+    sup, polls, state = _basic(tmp_path, _exit(0), until=_cond("5m"),
+                               handlers=None)
+    assert state == "succeeded", sup.run.read_status()
+    assert polls.calls[0]["bound_s"] == 60.0
+    assert deferral_poll.poll_bound_s(45) == 45.0
+    assert deferral_poll.poll_bound_s(30) == 30.0
+
+
+# -- E.3: the poll is the worker's exec, and not a hat iteration -----------------
+
+
+def test_the_loop_polls_in_the_workspace_with_the_workers_environment(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("RALPHD_CONTROL_TOKEN", "must-not-reach-a-poll")
+    sup, polls, state = _basic(tmp_path, _exit(0))
+    assert state == "succeeded", sup.run.read_status()
+    call = polls.calls[0]
+    assert call["cmd"] == CMD
+    assert Path(call["cwd"]) == Path(sup.workspace)
+
+
+def test_run_poll_spawns_as_the_agent_in_the_workspace_scrubbed(
+        tmp_path, monkeypatch):
+    seen: dict = {}
+
+    class _Stream:
+        async def read(self, n):
+            return b""
+
+    class _Proc:
+        pid = 987_654
+        returncode = 0
+        stdout = _Stream()
+
+        async def wait(self):
+            return 0
+
+    async def fake_spawn(*argv, **kw):
+        seen["argv"], seen["kw"] = argv, kw
+        return _Proc()
+
+    for name in CONTROL_PLANE_ENV_VARS:
+        monkeypatch.setenv(name, "control-plane-value")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(deferral_poll, "agent_child_kwargs",
+                        lambda: {"user": 4321, "group": 4321})
+    result = asyncio.run(deferral_poll.run_poll(
+        CMD, cwd=tmp_path, bound_s=30.0, extra_env={"LLM_NOTE": "kept"}))
+    assert result.exit_code == 0 and not result.timed_out
+    kw = seen["kw"]
+    assert seen["argv"] == ("/bin/sh", "-c", CMD)
+    assert kw["user"] == 4321 and kw["group"] == 4321
+    assert kw["cwd"] == str(tmp_path)
+    assert kw["start_new_session"] is True
+    assert kw["env"] == PiRunner._child_env({"LLM_NOTE": "kept"})
+    assert not set(CONTROL_PLANE_ENV_VARS) & set(kw["env"])
+    assert kw["env"]["LLM_NOTE"] == "kept"
+
+
+def test_run_poll_kills_the_whole_process_group_past_its_bound(
+        tmp_path, monkeypatch):
+    signalled: list[tuple[int, int]] = []
+
+    class _Stream:
+        async def read(self, n):
+            await asyncio.Event().wait()  # a command that never finishes
+
+    class _Proc:
+        pid = 987_655
+        returncode = None
+        stdout = _Stream()
+
+        async def wait(self):
+            self.returncode = -9
+            return -9
+
+    async def fake_spawn(*argv, **kw):
+        return _Proc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(os, "killpg",
+                        lambda pgid, sig: signalled.append((pgid, sig)))
+    result = asyncio.run(deferral_poll.run_poll(
+        CMD, cwd=tmp_path, bound_s=0.0))
+    assert result.exit_code is None and result.timed_out
+    assert signalled == [(987_655, signal.SIGKILL)]
+
+
+def test_run_poll_reports_a_real_exit_code_and_output(tmp_path):
+    ok = asyncio.run(deferral_poll.run_poll(
+        "pwd; exit 0", cwd=tmp_path, bound_s=30.0))
+    bad = asyncio.run(deferral_poll.run_poll(
+        "echo not-yet; exit 3", cwd=tmp_path, bound_s=30.0))
+    assert ok.exit_code == 0 and str(tmp_path) in ok.output
+    assert bad.exit_code == 3 and "not-yet" in bad.output
+
+
+def test_polling_is_not_a_hat_iteration_a_spend_or_a_stagnation_step(
+        tmp_path):
+    # seven failed polls before the release: far more than the
+    # three-pass no-progress guard, which would end this one-approach run
+    sup, polls, state = _basic(tmp_path, *([_exit(1)] * 7 + [_exit(0)]))
+    assert state == "succeeded", sup.run.read_status()
+    assert len(polls.calls) == 8
+    # the hats that ran: three worker passes and the final review -- no
+    # hat ran for any of the eight polls, and none was charged for one
+    assert sup.runner.calls == {"worker": 3, "review": 1}
+    assert sup.iterations_used == 1 + sum(sup.runner.calls.values())
+    assert _record(sup)["status"] == "completed"
+    assert _events(sup.run.root, "deferred_wait")
+
+
+# -- E.4: timeout, the prompt, and the operator -----------------------------------
+
+
+def test_reaching_max_releases_by_timeout_and_the_prompt_says_so(tmp_path):
+    prompts: list[str] = []
+
+    def retry(sup, prompt):
+        prompts.append(prompt)
+        return _complete(_assigned(prompt))
+
+    sup, polls, state = _basic(
+        tmp_path, _exit(1, "marker missing"), until=_cond("30s", "1m"),
+        handlers={"worker": [lambda s, p: _reply(_defer(_cond("30s", "1m"))),
+                             _complete_assigned, retry],
+                  "review": [_verified]})
+    assert state == "succeeded", sup.run.read_status()
+    released = _events(sup.run.root, "task.deferral_released")
+    assert [(e["taskId"], e["releasedBy"]) for e in released] == [
+        (M, "timeout")]
+    timed_out = _events(sup.run.root, "task.deferral_timed_out")
+    assert len(timed_out) == 1
+    assert timed_out[0]["lastExitCode"] == 1
+    assert "marker missing" in timed_out[0]["outputTail"]
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert prompts and "never came true" in prompts[0]
+
+
+def test_reaching_deferred_until_first_releases_by_timeout(tmp_path):
+    bound = utc_from_epoch(NOW + 45)
+    sup, polls, state = _basic(
+        tmp_path, _exit(1), until=_cond("30s", "2h"),
+        handlers={"worker": [
+            lambda s, p: _reply(_defer(_cond("30s", "2h"),
+                                       deferredUntil=bound)),
+            _complete_assigned, _complete_assigned],
+            "review": [_verified]})
+    assert state == "succeeded", sup.run.read_status()
+    assert [e["releasedBy"] for e in _events(
+        sup.run.root, "task.deferral_released")] == ["timeout"]
+    assert _events(sup.run.root, "task.deferral_timed_out")[0][
+        "deadlineAt"] == bound
+
+
+def test_a_poll_that_returns_past_the_deadline_releases_by_timeout(tmp_path):
+    """The poll is due at +30s and starts in time, but returns at +46s, past
+    a +45s deadline -- and exits 0. Too late: the release is the timeout,
+    carrying that poll's exit code, never the condition."""
+    bound = utc_from_epoch(NOW + 45)
+    clock = Clock()
+
+    def slow_poll(n):
+        clock.now = NOW + 46  # the poll ran from +31 to +46
+
+    polls = Polls(_exit(0, "ready, but late"), on_call=slow_poll)
+
+    def other_done(sup, prompt):
+        clock.now = NOW + 31
+        return _complete(_assigned(prompt))
+
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "2h"),
+                                              deferredUntil=bound)),
+                   other_done, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER), polls, clock)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    assert len(polls.calls) == 1
+    assert [e["at"] for e in _events(sup.run.root, "task.deferral_poll")] == [
+        _at(31)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    (timed_out,) = _events(sup.run.root, "task.deferral_timed_out")
+    assert timed_out["lastExitCode"] == 0
+    assert timed_out["deadlineAt"] == bound
+    assert "ready, but late" in timed_out["outputTail"]
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert _record(sup)["deferralTimedOut"]["lastExitCode"] == 0
+
+
+def test_the_operators_undefer_releases_early_by_operator(tmp_path):
+    clock = Clock()
+    polls = Polls(_exit(1))
+
+    def other_done(sup, prompt):
+        sup.request_undefer(M)
+        return _complete(_assigned(prompt))
+
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond())), other_done,
+                   _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER), polls, clock)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    released = _events(sup.run.root, "task.deferral_released")
+    assert [(e["taskId"], e["releasedBy"]) for e in released] == [
+        (M, "operator")]
+    assert polls.calls == []
+    assert "deferredCondition" not in _record(sup)
+    assert _events(sup.run.root, "task.undeferred")[0]["by"] == "operator"
+
+
+# -- E.3: an operator undefer racing a poll result or a deadline ------------------
+
+
+class RoutedPolls(Polls):
+    """A scripted poll runner that, while the poll runs, moves the fake clock
+    to `accept_at`, POSTs the real `/tasks/{id}/undefer` route, then moves the
+    clock to `return_at` before the poll returns."""
+
+    def __init__(self, clock: Clock, result: PollResult, *, accept_at: float,
+                 return_at: float):
+        super().__init__(result)
+        self.clock, self.accept_at, self.return_at = clock, accept_at, return_at
+        self.sup: LoopSupervisor | None = None
+        self.answers: list[tuple[int, dict]] = []
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        sup = self.sup
+        self.clock.now = NOW + self.accept_at
+        app = create_app(sup.cfg, sup.run, sup)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://engine") as client:
+            resp = await client.post(f"/tasks/{M}/undefer")
+        self.answers.append((resp.status_code, resp.json()))
+        # the route only queued it: nothing is released while the poll runs
+        assert "deferredCondition" in _record(sup)
+        result = await super().__call__(cmd, cwd=cwd, bound_s=bound_s,
+                                        extra_env=extra_env)
+        self.clock.now = NOW + self.return_at
+        return result
+
+
+def _race(tmp_path, polls: RoutedPolls, clock: Clock, *, bound=None):
+    def other_done(sup, prompt):
+        clock.now = NOW + 31  # the first poll (+30s) is due
+        return _complete(_assigned(prompt))
+
+    extra = {"deferredUntil": utc_from_epoch(NOW + bound)} if bound else {}
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "2h"), **extra)),
+                   other_done, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER), polls, clock)
+    polls.sup = sup
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    assert polls.answers == [(200, {"undeferring": True, "taskId": M})]
+    assert len(polls.calls) == 1
+    return sup
+
+
+def _released_once_by_operator(sup: LoopSupervisor) -> None:
+    root = sup.run.root
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, "operator")]
+    (undeferred,) = _events(root, "task.undeferred")
+    assert undeferred["taskId"] == M and undeferred["by"] == "operator"
+    assert not _events(root, "task.deferral_condition_met")
+    assert not _events(root, "task.deferral_timed_out")
+    record = _record(sup)
+    for field in ("deferredUntil", "deferredCondition", "deferralTimedOut"):
+        assert field not in record
+
+
+def test_an_undefer_accepted_during_a_poll_beats_its_exit_zero(tmp_path):
+    """The operator's release is accepted at +35s, while the +31s poll runs;
+    the poll then returns exit 0 at +36s. The operator asked first: one
+    release by operator, no condition-met event."""
+    clock = Clock()
+    polls = RoutedPolls(clock, _exit(0, "ready"), accept_at=35, return_at=36)
+    sup = _race(tmp_path, polls, clock)
+    _released_once_by_operator(sup)
+    # the poll itself did run and is recorded as a poll, nothing more
+    assert [e["exitCode"] for e in _events(sup.run.root,
+                                            "task.deferral_poll")] == [0]
+
+
+def test_an_undefer_accepted_before_the_deadline_beats_the_overrunning_poll(
+        tmp_path):
+    """Deadline +45s. The +31s poll is still running when the release is
+    accepted at +40s, and returns at +46s, past the deadline. The operator's
+    earlier request wins over the later deadline: no timed-out event and no
+    `deferralTimedOut` note for the next prompt."""
+    clock = Clock()
+    polls = RoutedPolls(clock, _exit(0, "late"), accept_at=40, return_at=46)
+    sup = _race(tmp_path, polls, clock, bound=45)
+    _released_once_by_operator(sup)
+
+
+def test_an_undefer_accepted_after_the_deadline_loses_to_the_timeout(
+        tmp_path):
+    """The control for the case above: the release is accepted at +46s,
+    after the +45s deadline fired. The deadline came first, so the release
+    is the timeout and the operator's request drains as a no-op."""
+    clock = Clock()
+    polls = RoutedPolls(clock, _exit(1, "not yet"), accept_at=46,
+                        return_at=47)
+    sup = _race(tmp_path, polls, clock, bound=45)
+    root = sup.run.root
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(root, "task.deferral_timed_out")) == 1
+    assert not _events(root, "task.undeferred")
+    assert sup._undefer_requests == []
+
+
+def _post_undefer_from_a_worker(sup: LoopSupervisor) -> tuple[int, dict]:
+    """POST the real `/tasks/{id}/undefer` route from a fake hat, which runs
+    while the loop's own event loop is busy: the client gets its own loop in
+    a thread, the way an operator's request arrives on the API thread."""
+    async def post():
+        app = create_app(sup.cfg, sup.run, sup)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://engine") as client:
+            resp = await client.post(f"/tasks/{M}/undefer")
+        return resp.status_code, resp.json()
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, post()).result(timeout=10)
+
+
+@pytest.mark.parametrize("accept_at,winner", [(46, "timeout"),
+                                              (44, "operator")])
+def test_an_undefer_accepted_while_another_worker_runs_is_arbitrated_by_deadline(
+        tmp_path, accept_at, winner):
+    """Deadline +45s, first poll due at +60s, so no poll runs. While the
+    other task's worker runs, the release is accepted through the real route
+    at `accept_at`; that worker returns at +46s, past the deadline, and the
+    selection boundary drains the queue. Accepted at +46s, after the
+    deadline, the request loses to the timeout (SPEC 4.5): one timed-out
+    release, no `task.undeferred`. Accepted at +44s it came first and wins:
+    one release by operator, no timed-out event."""
+    clock = Clock()
+    polls = Polls(_exit(1))
+    answers: list[tuple[int, dict]] = []
+
+    def other_worker(sup, prompt):
+        clock.now = NOW + accept_at
+        answers.append(_post_undefer_from_a_worker(sup))
+        clock.now = NOW + 46
+        return _complete(_assigned(prompt))
+
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+                       _cond("60s", "2h"),
+                       deferredUntil=utc_from_epoch(NOW + 45))),
+                   other_worker, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER), polls, clock)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    assert answers == [(200, {"undeferring": True, "taskId": M})]
+    assert polls.calls == []
+    root = sup.run.root
+    if winner == "operator":
+        _released_once_by_operator(sup)
+        return
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, "timeout")]
+    (timed_out,) = _events(root, "task.deferral_timed_out")
+    assert timed_out["taskId"] == M
+    assert not _events(root, "task.undeferred")
+    assert _record(sup)["deferralTimedOut"]["deadlineAt"] == _at(45)
+    assert sup._undefer_requests == []
+
+
+# -- E.5: resume ---------------------------------------------------------------------
+
+
+def test_a_resumed_engine_keeps_polling_on_the_same_schedule(tmp_path):
+    root = tmp_path / "run"
+    clock = Clock()
+    holder: dict = {}
+
+    def stop_after_two(n):
+        if n == 2:
+            holder["sup"]._abort_reason = "test: engine stopped"
+
+    polls1 = Polls(_exit(1), _exit(1), on_call=stop_after_two)
+    sup1 = _sup(root, {"worker": [lambda s, p: _reply(_defer(_cond()))],
+                       "review": [_verified]}, _tasks(M), polls1, clock)
+    holder["sup"] = sup1
+    _go(sup1)
+    assert len(polls1.calls) == 2
+    stopped = _record(sup1)
+    assert stopped["status"] == "pending"
+    cond = stopped["deferredCondition"]
+    assert cond["pollCount"] == 2 and cond["nextPollAt"] == _at(90)
+    assert cond["lastExitCode"] == 1
+
+    # a new engine process on the same run directory: the clock stands where
+    # the first one left it, and the schedule continues from the record
+    clock.now = NOW + 60
+    polls2 = Polls(_exit(0))
+    sup2 = _sup(root, {"worker": [_complete_assigned], "review": [_verified]},
+                [], polls2, clock)
+    atomic_write_json(sup2.run.tasks_file,
+                      {"version": 1, "tasks": [stopped]})
+    assert _go(sup2) == "succeeded", sup2.run.read_status()
+    assert len(polls2.calls) == 1
+    polled = _events(root, "task.deferral_poll")
+    assert [(e["pollCount"], e["at"]) for e in polled] == [
+        (1, _at(30)), (2, _at(60)), (3, _at(90))]
+    assert _record(sup2)["status"] == "completed"
+
+
+# -- E.6: events carry the last exit code and a redacted tail --------------------------
+
+
+def test_events_carry_a_redacted_output_tail_of_at_most_2kb(
+        tmp_path, monkeypatch):
+    secret = "s3cr3t-token-value-for-the-test"
+    monkeypatch.setattr(redact, "_map", {secret: "test:secret"})
+    noisy = ("x" * 5000) + f" Authorization: {secret} " + ("y" * 3000)
+    sup, polls, state = _basic(
+        tmp_path, _exit(1, noisy), _exit(0, f"ready {secret}"))
+    assert state == "succeeded", sup.run.read_status()
+    raw = (sup.run.root / "events.jsonl").read_text()
+    assert secret not in raw
+    first = _events(sup.run.root, "task.deferral_poll")[0]
+    assert len(first["outputTail"].encode()) <= 2048
+    assert first["outputTail"].endswith("y" * 100)
+    met = _events(sup.run.root, "task.deferral_condition_met")[0]
+    assert met["exitCode"] == 0
+    assert "[REDACTED:test:secret]" in met["outputTail"]
+    assert secret not in json.dumps(sup.run.read_tasks())
+
+
+def test_a_secret_at_the_edge_of_the_tail_is_redacted_before_it_is_cut(
+        monkeypatch):
+    secret = "edge-secret-0123456789"
+    monkeypatch.setattr(redact, "_map", {secret: "test:secret"})
+    # the secret begins just inside the last 2048 bytes and ends past them
+    text = secret + ("z" * (deferral_poll.OUTPUT_TAIL_MAX_BYTES - 5))
+    tail = deferral_poll.output_tail(text)
+    assert secret[:6] not in tail
+    assert len(tail.encode()) <= deferral_poll.OUTPUT_TAIL_MAX_BYTES
+
+
+def test_a_tail_cut_inside_a_multibyte_character_stays_within_2kb(
+        tmp_path):
+    """Three-byte characters: 2048 is not a multiple of 3, so the cut lands
+    inside one. The split character is dropped, never replaced by a 3-byte
+    U+FFFD that would push the tail past the cap -- in the poll events and in
+    both release events."""
+    wide = "\u20ac" * 1000  # 3000 bytes of the euro sign
+    assert len(deferral_poll.output_tail(wide).encode("utf-8")) <= 2048
+    assert len(deferral_poll.output_tail("a" + wide).encode("utf-8")) <= 2048
+    assert len(deferral_poll.output_tail("ab" + wide).encode("utf-8")) <= 2048
+    assert deferral_poll.output_tail(wide).endswith("\u20ac" * 600)
+    assert "\ufffd" not in deferral_poll.output_tail(wide)
+
+    met_sup, _, state = _basic(tmp_path / "met", _exit(1, "x" + wide),
+                               _exit(0, wide))
+    assert state == "succeeded", met_sup.run.read_status()
+    timed_sup, _, state = _basic(
+        tmp_path / "timed", _exit(1, wide), until=_cond("30s", "1m"),
+        handlers={"worker": [lambda s, p: _reply(_defer(_cond("30s", "1m"))),
+                             _complete_assigned, _complete_assigned],
+                  "review": [_verified]})
+    assert state == "succeeded", timed_sup.run.read_status()
+    (met,) = _events(met_sup.run.root, "task.deferral_condition_met")
+    (timed,) = _events(timed_sup.run.root, "task.deferral_timed_out")
+    tails = [met["outputTail"], timed["outputTail"]] + [
+        e["outputTail"] for root in (met_sup.run.root, timed_sup.run.root)
+        for e in _events(root, "task.deferral_poll")]
+    for tail in tails:
+        assert len(tail.encode("utf-8")) <= deferral_poll.OUTPUT_TAIL_MAX_BYTES
+        assert "\ufffd" not in tail
+        assert tail.endswith("\u20ac" * 600)
+
+
+# -- E.7 + Decision 10: both conditions, the first one met releases ------------------
+
+
+def _both(tmp_path, polls, clock, fix_step, *, on_sup=None, on_verify=None,
+          prompts=None):
+    """001 defers on `untilTasks` [003] (proposed in the same report) and an
+    `until` condition, under vigilant verification: 003 has to be completed
+    AND validated to release 001 through `untilTasks`. `order` records each
+    worker dispatch, with 003's status when 001 is dispatched again, and each
+    verify with the polls run so far."""
+    order: list[str] = []
+    fix_calls: list[int] = []
+
+    def defer(sup, prompt):
+        order.append(M)
+        return _reply(_defer(_cond("30s", "5m"), untilTasks=[FIX],
+                             proposed_tasks=[
+                                 {"id": FIX, "title": "fix the red measurement",
+                                  "successCriteria": "the measurement is green"}]))
+
+    def worker(sup, prompt):
+        tid = _assigned(prompt)
+        if tid == FIX:
+            order.append(FIX)
+            fix_calls.append(1)
+            return fix_step(sup, prompt, len(fix_calls))
+        status = {t["id"]: t["status"]
+                  for t in sup.run.read_tasks()["tasks"]}
+        order.append(f"{M}:fix={status[FIX]}")
+        if prompts is not None:
+            prompts.append(prompt)
+        return _complete(tid)
+
+    def verify(sup, prompt):
+        (t,) = [t for t in sup.run.read_tasks()["tasks"]
+                if t["status"] == "awaiting-validation"]
+        order.append(f"verify:{t['id']}:polls={len(polls.calls)}")
+        if on_verify is not None:
+            on_verify(t["id"])
+        return _ok(json.dumps({"task_id": t["id"], "verdict": "verified"}))
+
+    sup = _sup(tmp_path / "run", {
+        "worker": [defer, worker], "verify": [verify],
+        "review": [_verified]}, _tasks(M), polls, clock, vigilant=True)
+    if on_sup is not None:
+        on_sup(sup)
+    return sup, order, _go(sup)
+
+
+def test_the_condition_met_first_releases_a_task_also_behind_tasks(tmp_path):
+    """The poll exits 0 while the fix task 003 is still `pending` (never
+    dispatched): 001 is released by the condition and re-runs before 003.
+    Waiting for both would run 003 first."""
+    clock = Clock()
+    seen: list[str] = []
+    holder: dict = {}
+
+    def fix_status_at_poll(n):
+        seen.append(next(t["status"] for t in
+                         holder["sup"].run.read_tasks()["tasks"]
+                         if t["id"] == FIX))
+
+    polls = Polls(_exit(0, "ready"), on_call=fix_status_at_poll)
+
+    def fix_step(sup, prompt, n):
+        return _complete(FIX)
+
+    def hook(sup):
+        holder["sup"] = sup
+        emit = sup.run.emit
+
+        def emit_and_tick(kind, **fields):
+            emit(kind, **fields)
+            if kind == "task.deferred_until_tasks":
+                # the deferral is on disk (pollStartedAt = NOW): the first
+                # poll slot passes before the next dispatch pass
+                clock.now = NOW + 31
+
+        sup.run.emit = emit_and_tick
+
+    sup, order, state = _both(tmp_path, polls, clock, fix_step, on_sup=hook)
+    assert state == "succeeded", sup.run.read_status()
+    assert seen == ["pending"]
+    released = _events(sup.run.root, "task.deferral_released")
+    assert [(e["taskId"], e["releasedBy"]) for e in released] == [
+        (M, "condition")]
+    # 001 re-ran before 003 was ever dispatched
+    assert order[:3] == [M, f"{M}:fix=pending", f"verify:{M}:polls=1"], order
+    assert order.index(f"{M}:fix=pending") < order.index(FIX)
+    assert _record(sup)["status"] == "validated"
+    assert "deferredBehind" not in _record(sup)
+    assert FIX not in (_record(sup).get("dependsOn") or [])
+
+
+def test_the_fix_task_validating_first_releases_by_tasks(tmp_path):
+    """Every poll exits non-zero. 003's first attempt is unfinished and the
+    clock reaches the first poll slot, so a real poll runs (and fails) before
+    003 completes and is validated; that validation releases 001 by
+    `untilTasks`. Waiting for both would leave 001 deferred until its
+    timeout."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+
+    def fix_step(sup, prompt, n):
+        if n == 1:
+            clock.now = NOW + 31  # the first poll slot passes mid-fix
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        clock.now = NOW + 40  # completed before the next slot (+60)
+        return _complete(FIX)
+
+    sup, order, state = _both(tmp_path, polls, clock, fix_step)
+    assert state == "succeeded", sup.run.read_status()
+    # a non-zero poll ran before 003 was validated
+    verify_fix = next(o for o in order if o.startswith(f"verify:{FIX}:"))
+    assert int(verify_fix.rsplit("=", 1)[1]) >= 1, order
+    polled = _events(sup.run.root, "task.deferral_poll")
+    assert polled and all(e["exitCode"] == 1 for e in polled)
+    released = _events(sup.run.root, "task.deferral_released")
+    assert [(e["taskId"], e["releasedBy"]) for e in released] == [
+        (M, "tasks")]
+    assert f"{M}:fix=validated" in order, order
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+    assert _record(sup)["status"] == "validated"
+    assert _record(sup, FIX)["status"] == "validated"
+    assert "deferredCondition" not in _record(sup)
+    assert "deferredUntil" not in _record(sup)
+
+
+def test_a_bound_passed_before_the_fix_validates_releases_by_timeout(
+        tmp_path):
+    """Every poll exits non-zero and 001's `max` (+5m) passes at +300s; 003
+    is validated only at +301s. The timeout came first, so 001 is released
+    by `timeout` (with `task.deferral_timed_out`), never by `untilTasks`,
+    and its next prompt says the condition never came true. Checking the
+    tasks before the expired bound would release it by `tasks`."""
+    clock = Clock()
+    polls = Polls(_exit(2, "still red"))
+    prompts: list[str] = []
+
+    def fix_step(sup, prompt, n):
+        if n == 1:
+            clock.now = NOW + 31  # the first poll slot passes mid-fix
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        clock.now = NOW + 40  # completed before the next slot (+60)
+        return _complete(FIX)
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 301  # validated just past the +300s max
+
+    sup, order, state = _both(tmp_path, polls, clock, fix_step,
+                              on_verify=on_verify, prompts=prompts)
+    assert state == "succeeded", sup.run.read_status()
+    polled = _events(sup.run.root, "task.deferral_poll")
+    assert polled and all(e["exitCode"] == 2 for e in polled)
+    assert f"{M}:fix=validated" in order, order
+    released = _events(sup.run.root, "task.deferral_released")
+    assert [(e["taskId"], e["releasedBy"]) for e in released] == [
+        (M, "timeout")]
+    (timed_out,) = _events(sup.run.root, "task.deferral_timed_out")
+    assert timed_out["taskId"] == M
+    assert timed_out["lastExitCode"] == 2
+    assert timed_out["deadlineAt"] == _at(300)
+    assert "still red" in timed_out["outputTail"]
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert prompts and "never came true" in prompts[0]
+    assert _record(sup)["status"] == "validated"
+    assert "deferredBehind" not in _record(sup)
+
+
+def test_untiltasks_with_a_time_string_until_is_still_refused():
+    from ralphd.engine import transitions
+    errors = transitions.worker_deferred_report_errors(
+        {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
+         "until": "2099-01-01T00:00:00Z"})
+    assert errors and "not both" in errors[0]
+    assert transitions.worker_deferred_report_errors(
+        {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
+         "until": _cond()}) == []
+    # the condition is linted as it is alone: a bound is required
+    assert transitions.worker_deferred_report_errors(
+        {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
+         "until": {"cmd": CMD, "pollEvery": "30s"}})

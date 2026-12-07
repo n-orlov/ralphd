@@ -16,6 +16,10 @@
 # image agent's buildx must build both (a multi-platform builder). $L2_IMAGE_ROLES, when set, is a space-separated list of the roles and lane images
 # to build instead of all of them (the arm64 worker builds only those its test runs).
 #
+# $CI_DEPS_PIP_INDEX_URL and $CI_DEPS_NPM_REGISTRY, the build's decision about the site's dependency cache
+# (ci/deps_cache.py; empty: the public index), are passed to ImageSet, which gives them to each build as
+# --build-arg PIP_INDEX_URL / NPM_REGISTRY where the Dockerfile declares them. They are no part of a tag's hash.
+#
 # It runs through ci/jenkins-step.sh in a throwaway container of $PY_IMAGE as the lane uid, with a
 # docker CLI, the agent's socket, and a venv made offline from the wheelhouse (ci/jenkins-wheelhouse.sh
 # locate, mounted read-only): the agent needs no python. The container works on a clean checkout of
@@ -65,7 +69,8 @@ git -C "$work/src" checkout --quiet --detach "$commit"
 # The docker options of the container, in one positional list: the socket and its group, the
 # registry, the wheelhouse (ci/jenkins-step.sh mounts it read-only), the docker CLI and its config.
 set -- -v "$sock:/var/run/docker.sock" --group-add "$(ls -lnL "$sock" | awk '{print $4}')" \
-  -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" -e PY_IMAGE="$image" -e RALPHD_L2_FORCE="${IMAGES_FORCE:-}"
+  -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" -e PY_IMAGE="$image" -e RALPHD_L2_FORCE="${IMAGES_FORCE:-}" \
+  -e CI_DEPS_PIP_INDEX_URL="${CI_DEPS_PIP_INDEX_URL:-}" -e CI_DEPS_NPM_REGISTRY="${CI_DEPS_NPM_REGISTRY:-}"
 if [ -n "${IMAGE_REGISTRY:-}" ]; then
   # --network host: the registry is named by the host's resolver (a tailnet name does not resolve
   # through the container's default one), and without it ImageSet would find every tag absent

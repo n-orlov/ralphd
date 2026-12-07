@@ -83,6 +83,7 @@ ralphctl start --prd <file|-> [options]
 | `--peer-verdict-gate` | off | opt-in, genuinely blind peer verdict gate (task 020, PRD requirement L, #101): a second, independent peer model re-verifies completed work before terminal success. Written to the run's `job.yaml` as `peer_verdict_gate` and visible in `GET /config` (`flags.peerVerdictGate`); no `resume` equivalent, for the same reason `--peer-plan-review` has none |
 | `--mid-plan-review` | off | opt-in mid-plan review episode (task 022, PRD requirement K.2, #169): once per approach, once a declared fraction (`loop.MID_PLAN_REVIEW_FRACTION`) of the plan has already reached terminal-success, run one review iteration scoped to those requirements, opening a cure task per blocking finding through the existing cure machinery (`state.insert_cure_tasks`, the same path an ordinary review's own cure pass takes). Written to the run's `job.yaml` as `mid_plan_review` and visible in `GET /config` (`flags.midPlanReview`); no `resume` equivalent, for the same reason the two peer gates above have none |
 | `--input-timeout MINUTES` | template `input_timeout`, else the registry's `input_timeout_min`, else `60` | the input timeout: how long a run parked in `awaiting_input` waits for `ralphctl answer` before the engine takes the park's timeout outcome (see `ralphctl answer` below). `0` = never; a negative value exits `2`. Written to the run's `job.yaml` as `input_timeout_min` (always explicit); `ralphctl budget <run> --input-timeout N|+N` changes it live |
+| `--dead-end resolve\|pause` | template `dead_end`, else `resolve` | v0.41 A: what the run does at a dead end. `resolve` (default) hands it to the resolver; `pause` parks `unreachable` and `validation_exhausted` in `awaiting_input` for you (`no_selectable` and `stagnation` behave as on 0.40 under `pause`; under `resolve` the resolver sees them first and, when it has nothing to offer or its budget is spent, they follow the 0.40 replan). Written to job.yaml as `dead_end` with `dead_end_source` (`default`, `template`, `flag`, `resume`); an unknown value exits 2 naming the choices. `ralphctl resume <run> --dead-end resolve\|pause` changes it, and `ralphctl status` shows it (`dead end:  pause (source flag)`) once something set it (a run on the default prints no such line and has no `deadEndSetting` key under `--json`), with the dead end in progress, if any. `ralphctl status --json` carries how many times the resolver was dispatched as `deadEndResolutions` (`{run, tasks}`, v0.41 B.6; the budgets are `dead_end_resolutions`, default 6, and `dead_end_resolutions_per_task`, default 2, and a spent one escalates the next dead end to you without dispatching the resolver) |
 | `--no-operator-input-needed-pause` | on (this is the disable flag) | the rejection ladder's park (v0.36 requirement B; PRD A.1, #224): ON by default, unlike the two peer gates above -- a rejection with an incurable blocking finding, a reviewer escalation or spent cure rounds holds in `awaiting_input` with review's park key on `pauseReason` (SPEC.md §5.2's identifier table spells it), so an operator can answer it (`ralphctl answer <run-id>`; a ruling recorded with `ralphctl rule` does not answer it and a bare `ralphctl unpause` is refused) before that spend happens. This flag resolves the park at once with the outcome an unanswered park takes (archive and replan while an approach is left, else the `exhausted` (`approaches`) hold). The SAME flag also gates the peer verdict gate's own mirror (v0.27 requirement C.1, task 008; widened by cure task 002, this wave, to every blocking-set shape): a `verdict_gate` rejection parks with the gate's park key on `pauseReason` when a blocking finding is incurable or the current approach's cure rounds (`cure_pass_ceiling` plus any `budget --cure-passes` top-up, shared with review) are already spent -- whether the rejection's blocking findings are all curable, mixed, or all non-curable -- disabled by this same flag. Written to the run's `job.yaml` as `operator_input_needed_pause` (always an explicit `true`/`false`, unlike the two peer gates) and visible in `GET /config` (`flags.operatorInputNeededPause`); a `--template`'s own `operator_input_needed_pause:` key (SPEC.md §6.7) supplies the default when the flag is absent; no `resume` equivalent, for the same reason `--peer-plan-review`/`--peer-verdict-gate` have none |
 | `--model <id>` | profile default | model used by any hat with no per-hat override; falls back to the `--template`'s value, then the registry's `model` (`ralphctl config`), then the `--llm` profile's own `model:`. `router` (task 018, requirement E; rung order corrected task 003, #278 B.6) resolves `router_model` first, then the dedicated per-hat table entry (`model_overrides["router"]`/`models.router`), then the worker hat's own `trivial` tier (`model_tiers["worker"]["trivial"]`) when configured, then `model`; see `routerModel`/`routerTimeoutS` under `GET /config` (`docs/api.md`). `--fast-model` and `--model-strategy` (and `ralphctl config set model_strategy`/`fast_model`) are retired (task 006): the parser still recognises the flag names (hidden from `--help`) only so `start` can refuse them with exit `2` naming this `models:`/`model_overrides:` replacement, never a silent no-op; a job.yaml still carrying either legacy key from before task 006 is translated into an equivalent per-hat table at engine load time, never ignored |
 | `--no-route-tasks` | on (this is the disable flag) | task 003's router-assisted task-selection opt-out (#278 B.5): by default, once `engine.scheduler.pending_candidates` finds 2+ runnable tasks, the router picks which one to work next (`LoopSupervisor._route_task_selection`); this flag (or a `job.yaml` `route_task_selection: false` key) restores the fully deterministic pick, `engine.scheduler.select_next_task`'s own order, unconditionally. Written to the run's `job.yaml` as `route_task_selection` (always an explicit `true`/`false`) and visible in `GET /config`; no `resume` equivalent -- `resume` never rewrites this key, so the value a run started with is replayed unchanged on every later resume |
@@ -119,7 +120,7 @@ ralphctl start --prd <file|-> [options]
 | `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json`; `resume` reuses it. Falls back to the registry's `network` (`ralphctl config`) if set. |
 | `--api-token <t\|auto>` | none | require bearer auth on **every** route (`auto` generates + stores); a **network control** (who on the network the operator exposed the port to may call the API at all) — it was **never a container boundary** and is orthogonal to the mutating-only control token `start` always provisions regardless of this flag (task 005/#62, requirement A — see `docs/api.md`'s "container boundary" section for the code-derived detail) |
 | `--env KEY=VAL` | — | extra container env (repeatable) |
-| `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code mirrors the job verdict (0 verified / 1 otherwise). An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
+| `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code mirrors the job verdict (0 verified / 1 otherwise). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits 0 or 1 whatever the API does at exit. With the API gone and no readable `status.json` there is no verdict to mirror: the command exits 1 and names the run directory. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
 
 Credentials (`--creds <dir>`) — **env-file convention**: prepare every credential
 set the job needs as a `<name>.env` file (`KEY=value` lines) in one directory:
@@ -2051,12 +2052,23 @@ makes while the record is unreadable, below), so record it first and then run `r
 released and the worker re-reads the plan (a hold the ruling did not move parks
 again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park, so record rulings with `amend`. A bare `ralphctl unpause` is refused.
 
+A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
+`pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on under
+`--dead-end pause` (`unreachable`, `validation_exhausted`), and on `resolve` when an
+`unreachable` plan is left unresolved. `inputQuestion.deadEndKind` and `.tasks` name the
+kind and the tasks, `.text` repeats them, and it never expires. An `unreachable` plan is
+never reviewed. Repair the plan (`ralphctl steer <run> ...`, or an edit of the tasks it
+names), then run `ralphctl answer <run>` with no options: the park is released and the
+worker re-reads the plan (a plan that is still stuck parks again). `--waive`, `--accept`,
+`--cure-rounds`, `--approaches` and `--secret-handled` are refused. `ralphctl status`
+shows the setting (`dead end:  pause (source flag)`) and the dead end in progress.
+
 A **`verified_unchanged` question** (`inputQuestion.kind: verified_unchanged`,
 `trigger: verified_unchanged`; v0.38 B.2) is what the final review parks the run
 on when it would be dispatched on the review state key (workspace HEAD plus the
 sorted `(task id, status, settled)` triples) a deferred VERIFIED already judged,
-whichever of the five `worker -> review` edges (`verdict_ready`,
-`blocked_with_failures`, `doomed_plan_unverifiable`, `petition_held_no_task_bound`,
+whichever of the `worker -> review` edges (`verdict_ready`,
+`blocked_with_failures`, `petition_held_no_task_bound`,
 `unsatisfiable_and_nothing_left`) entered it. The final peer verdict gate parks the
 same way (`judge: verdict_gate`) when it would be dispatched on the key its own
 earlier verdict judged, whatever the budget now allows: the key is compared
@@ -2511,8 +2523,9 @@ Release a **deferred** task now instead of waiting out its `deferredUntil`
 (a worker's `verdict: "deferred"` report, or the engine's own re-poll
 backoff). Posts `POST /tasks/<task-id>/undefer` through the same `api()` path
 as `steer` and `retry`, and writes nothing host-side: the engine's loop
-thread clears `deferredUntil`/`deferredReason` at its next selection boundary
-and emits `task.undeferred`, ending a deferred wait at once (its
+thread clears the deferral (`deferredUntil`, `deferredReason`, a condition's
+`deferredCondition`) at its next selection boundary and emits `task.undeferred`
+and `task.deferral_released` (`releasedBy: "operator"`), ending a deferred wait at once (its
 `deferred_wait` event reads `boundedBy: "undefer"`). Prints
 `undeferring task <id> (released at the loop's next selection)`.
 
@@ -3709,7 +3722,7 @@ settable levels.
 maps, `overall` (the run so far) and `per_approach` (one approach), each from a
 hat name or provider name to a positive USD amount. The hat names are
 `planning`, `worker`, `verify`, `review`, `plan_review`, `reflect`, `router`,
-`steer`, `verdict_gate` and `total` (every hat together). A provider name is
+`steer`, `verdict_gate`, `brief`, `resolver` and `total` (every hat together). A provider name is
 the provider half of a `provider/model` ref and matches
 `^[a-z0-9][a-z0-9._-]*$`, for example `aigw-openai`; a key spelled as a hat
 name is that hat. Anything else is refused with the hat names, `total` and the

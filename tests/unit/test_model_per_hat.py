@@ -45,7 +45,7 @@ import pytest
 from ralphd.engine.config import (DEFAULT_HAT_MODEL_REF, MODEL_HATS,
                                   UNRECOGNISED_HAT_FALLBACK, JobConfig)
 
-HATS = MODEL_HATS  # ("planning", "worker", "verify", "review", "reflect", "router", "steer", "plan_review", "verdict_gate", "brief")
+HATS = MODEL_HATS  # ("planning", "worker", "verify", "review", "reflect", "router", "steer", "plan_review", "verdict_gate", "brief", "resolver")
 
 
 # --------------------------------------------------------- the two constants
@@ -60,7 +60,7 @@ def test_the_two_constants_are_named_and_kept_apart():
     assert UNRECOGNISED_HAT_FALLBACK in MODEL_HATS
     assert set(MODEL_HATS) == {"planning", "worker", "verify", "review",
                                "reflect", "router", "steer", "plan_review",
-                               "verdict_gate", "brief"}
+                               "verdict_gate", "brief", "resolver"}
 
 
 # ------------------------------------------------- absent-table equivalence

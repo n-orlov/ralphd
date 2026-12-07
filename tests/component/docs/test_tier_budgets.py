@@ -1378,8 +1378,78 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> fast 11729, smoke 9680.
     # +3 cases: stage() is every Gate branch closure's first step (a step before it moves the order)
     # -> fast 11732.
-    "fast": {"tests": 11732, "modules": 636},
-    "smoke": {"tests": 9680, "modules": 505},
+    # +19 tests / +1 module (tests/component/docs/test_ci_deps_cache.py: the site dependency cache), measured
+    # `-m fast --collect-only` -> 11739/636, `-m smoke` -> 9687/505.
+    # +6 cases (test_ci_deps_cache.py: a redirect not followed, the images job taking Prepare's decision,
+    # no provenance on a cached push, the stage lineage of the two Dockerfiles and the job base, the recipe
+    # split at the checkout), measured the same way -> fast 11745, smoke 9693.
+    # +7 cases (test_ci_deps_cache.py: the health request bounded in total time (2), every pip install of the
+    # job image, the job base and its tail taking the index (3), the browser image installing nothing from pip,
+    # the job tail's lineage), measured the same way -> fast 11752, smoke 9700.
+    # +5 cases (test_writing_a_prd_skill.py: the cheap-checks-first section, its two rules, its example and the
+    # pointer from Budget and shape), measured the same way -> fast 11757, smoke 9705.
+    # +4 cases / +1 module (test_privsep_thread_race.py: the fake privilege layer and the two strict-xfail
+    # interleavings of root_for_write), measured the same way -> fast 11761/637, smoke 9709/506.
+    # H.2-H.3: +3 cases in test_privsep_thread_race.py (the strict xfails became plain passes, plus the eight-
+    # thread stress, the three-deep nesting and the exception-in-a-nested-window cases), +4 cases / +1 module
+    # (test_privsep_record_write.py), +3 cases / +1 module (test_record_write_fault.py), measured the same way
+    # -> fast 11804/639, smoke 9752/508.
+    # H.2 retry: +1 case in test_privsep_thread_race.py (the second writer waits under the real separation
+    # check), measured the same way -> fast 11805/639, smoke 9753/508.
+    # F: +1 case (test_cli_start_nodetach.py: the API and the persisted status both gone), measured the same
+    # way -> fast 11806/639, smoke 9754/508.
+    # D: +22 cases / +1 module (test_deferred_until_tasks.py), measured the same way -> fast 11828/640,
+    # smoke 9776/509.
+    # D retry: +4 cases in test_deferred_until_tasks.py (the stagnation count, the spent-budget
+    # split gate x3; the cap's accounting case is rewritten in place), measured the same way ->
+    # fast 11832/640, smoke 9780/509.
+    # E.1 (008): +13 cases / +2 modules (test_deferred_until_condition.py, test_prompt_worker_deferral_
+    # guidance.py), measured the same way -> fast 11845/642, smoke 9793/511.
+    # E.2-E.6 (009): +17 cases / +1 module (test_deferred_until_poller.py) plus the new source file's
+    # own automatic case, measured the same way -> fast 11863/643, smoke 9811/512.
+    # 009 retry: +2 cases in test_deferred_until_poller.py (a poll returning past the deadline, a tail cut
+    # inside a multibyte character), measured the same way -> fast 11865/643, smoke 9813/512.
+    # 009 retry 2: +1 case (a combined deferral's bound passed before its
+    # fix validated is a timeout), measured the same way -> fast 11866/643,
+    # smoke 9814/512.
+    # A (010): +23 cases / +2 modules (test_dead_end_detection.py,
+    # test_cli_dead_end.py), +5 cases in test_spec_stop_states.py (the dead-end kind
+    # vocabulary is not a retired name) plus the new source file's own automatic case,
+    # measured the same way -> fast 11895/645, smoke 9843/514.
+    # A (010) retry: +6 cases in test_dead_end_detection.py (the last-iteration
+    # detections, the blocked task waiting on its verifier, the cycle beside a blocked
+    # task), measured the same way -> fast 11901/645, smoke 9849/514.
+    # A (010) retry, red-lane cure: +10 cases in test_cli_version_probe_outcomes.py (a
+    # probe failure is cli-probe whatever the CLI path holds) -> fast 11911/645, smoke 9859/514.
+    # B.1-B.2 (011) retry: +3 cases in test_resolver_hat.py (a review tier override
+    # reaches the resolver in the host map and the live dispatch; an explicit entry
+    # ignores it), measured the same way -> fast 11987/646, smoke 9935/515.
+    # Task 011 retry 2: +7 resolver blank-field contract nodes in test_resolver_hat.py.
+    # B.3-B.7 (012): +32 cases / +1 module (tests/component/engine/test_resolver_actions.py), measured the same way.
+    # 012 retry: +4 cases in test_resolver_actions.py (steer-path audit parity x2, ids across a
+    # digit boundary, a skipped dependent re-pointed), measured `-m fast --collect-only` -> 12030.
+    # 012 retry 2: +2 cases in test_resolver_actions.py (an insert depending on a
+    # later-listed insert, applied and run) -> 12032.
+    # 017 (E.3 cure): +3 operator-undefer race cases in test_deferred_until_poller.py -> 12035.
+    # 017 retry: +2 cases (an undefer drained at the worker boundary vs the deadline) -> 12037.
+    # C (013): +16 cases / +1 module (tests/component/engine/test_dead_end_triggers.py), measured
+    # `-m fast --collect-only`.
+    # 013 retry: +2 cases in test_dead_end_triggers.py (an exhausting rejection ends the verify
+    # batch; a no_selectable edit that selects nothing falls through), measured the same way -> 12055.
+    # 014 (K/G pre-sweep): +12 cases / +2 modules (tests/component/engine/test_unchanged_run_guard.py,
+    # test_rundir_compat_040.py; +8 cases in tests/unit/test_release_version.py), measured
+    # `-m fast --collect-only` -> 12067.
+    "fast": {"tests": 12067, "modules": 650},
+    # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
+    # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
+    # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
+    # 017 retry: +2 cases in test_deferred_until_poller.py -> 9985.
+    # C (013): +16 cases / +1 module (tests/component/engine/test_dead_end_triggers.py), measured
+    # `-m smoke --collect-only`.
+    # 013 retry: +2 cases in test_dead_end_triggers.py (an exhausting rejection ends the verify
+    # batch; a no_selectable edit that selects nothing falls through), measured the same way -> 10003.
+    # 014: +12 cases / +2 modules, measured `-m smoke --collect-only` -> 10015.
+    "smoke": {"tests": 10015, "modules": 519},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1421,7 +1491,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The fixed stage set's unit guards (every stage declared, skipped stages take no node, Prepare's
     # caught failure, disableConcurrentBuilds), measured -> 1663/83; stage() first in every Gate
     # branch closure, measured -> 1666/83.
-    "unit": {"tests": 1666, "modules": 83},
+    # E.1 (008): +2 cases / +1 module (test_prompt_worker_deferral_guidance.py), measured the same way -> 1673/84.
+    # E.2-E.6 (009): +1 case (the ambient-home allowlist guard parametrizes over every source file, so the new
+    # src/ralphd/engine/deferral_poll.py adds one), measured the same way -> 1674/84.
+    # A (010): +1 case (the same guard, for the new src/ralphd/engine/dead_end.py), measured the same way -> 1675/84.
+    # 014: +8 cases in tests/unit/test_release_version.py, measured `-m unit --collect-only` -> 1699.
+    "unit": {"tests": 1699, "modules": 84},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1581,7 +1656,38 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # workspace cleanup (test_jenkinsfile_gate_guard.py) -> 10088.
     # both -> 10089.
     # +1 case: a shard's stage opened inside its node (the fixed stage order's planted arm) -> 10090.
-    "component": {"tests": 10090, "modules": 552},
+    # +19 tests / +1 module (test_ci_deps_cache.py), measured `-m component --collect-only` -> 10097/552.
+    # +6 cases (test_ci_deps_cache.py: the redirect, the images job, provenance, the stage lineage, the
+    # split), measured the same way -> 10103.
+    # +7 cases (test_ci_deps_cache.py: the total-time bound, the pip index of the job image, its base and tail,
+    # the browser image, the tail's lineage), measured the same way -> 10110.
+    # +4 cases / +1 module (test_privsep_thread_race.py), measured the same way -> 10114/553.
+    # +10 cases / +2 modules (H.2-H.3, as above), measured the same way -> 10157/555.
+    # H.2 retry: +1 case (as above), measured the same way -> 10158/555.
+    # F: +1 case (as above), measured the same way -> 10159/555.
+    # D: +22 cases / +1 module (as above), measured the same way -> 10181/556.
+    # D retry: +4 cases (as above), measured the same way -> 10185/556.
+    # E.1 (008): +11 cases / +1 module (test_deferred_until_condition.py), measured the same way -> 10196/557.
+    # E.2-E.6 (009): +17 cases / +1 module (test_deferred_until_poller.py), measured the same way -> 10213/558.
+    # 009 retry: +2 cases (as above), measured the same way -> 10215/558.
+    # 009 retry 2: +1 case (as above), measured the same way -> 10216/558.
+    # A (010): +28 cases / +2 modules (as above), measured the same way -> 10244/560.
+    # A (010) retry: +6 cases (as above), measured the same way -> 10250/560.
+    # A (010) retry, red-lane cure: +10 cases (as above) -> 10260/560.
+    # B.1-B.2 (011) retry: +3 cases (as above), measured the same way -> 10320/561.
+    # Task 011 retry 2: +7 resolver blank-field contract nodes in test_resolver_hat.py.
+    # B.3-B.7 (012): +32 cases / +1 module (test_resolver_actions.py), measured the same way -> 10359/562.
+    # 012 retry: +4 cases in test_resolver_actions.py -> 10363.
+    # 012 retry 2: +2 cases in test_resolver_actions.py -> 10365.
+    # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 10368.
+    # 017 retry: +2 cases in test_deferred_until_poller.py -> 10370.
+    # C (013): +16 cases / +1 module (tests/component/engine/test_dead_end_triggers.py), measured
+    # `-m component --collect-only`.
+    # 013 retry: +2 cases in test_dead_end_triggers.py (an exhausting rejection ends the verify
+    # batch; a no_selectable edit that selects nothing falls through), measured the same way -> 10388.
+    # 014: +4 cases / +2 modules (test_unchanged_run_guard.py, test_rundir_compat_040.py), measured
+    # `-m component --collect-only` -> 10392.
+    "component": {"tests": 10392, "modules": 565},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

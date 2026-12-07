@@ -530,6 +530,10 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # at `worker`, which re-reads the plan after the operator's `amend`
         # ruling (no verdict is pending behind that park).
         T("worker", "paused_resumed_petition_hold"),
+        # v0.41 A: the same for a `dead_end` park (the plan the operator
+        # repaired is re-read from the top of the worker loop; no verdict is
+        # pending behind it).
+        T("worker", "paused_resumed_dead_end"),
         # v0.36 requirement C.3: an ANSWER to the findings park
         # (`LoopSupervisor.answer`) leaves `paused` by the outcome it chose,
         # from the judge's own position over the SAME unarchived approach: a
@@ -1681,7 +1685,18 @@ HAT_SCHEMAS: dict[str, dict] = {
                                  "plan_complete", "deferred"]},
             "task_id": {"type": "string"},
             "reason": {"type": "string"},
-            "until": {"type": "string"},
+            # `until` is the 0.40 ISO-8601 string (a time), or (E.1, #329) a
+            # `{cmd, pollEvery, max}` object -- a condition the engine
+            # polls. The object's fields are checked semantically by
+            # `worker_deferred_report_errors`; `deferredUntil` is the
+            # optional time bound that rides with the object form.
+            "until": {"type": ["string", "object"]},
+            "deferredUntil": {"type": "string"},
+            # #335 (PRD D): OPTIONAL, only meaningful on `verdict:
+            # "deferred"` -- the task ids the assigned task waits behind
+            # (see `worker_deferred_report_errors`, `plan_ingestion.
+            # lint_until_tasks`). Only the outer TYPE is checked here.
+            "untilTasks": {"type": "array"},
             "notes": {"type": "string"},
             # Task 021 (requirement N, #102): an OPTIONAL split proposal --
             # "the assigned task is too big; here is how I'd break it up" --
@@ -2205,20 +2220,124 @@ def worker_unsatisfiable_report_errors(payload: Any) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+UNTIL_POLL_EVERY_MIN_S = 30.0
+
+
+def parse_until_duration_s(value: Any) -> float | None:
+    """Seconds for an `until.pollEvery`/`until.max` value: a positive number
+    (seconds) or a string such as `"30s"`, `"5m"`, `"2h"` (a bare numeric
+    string is seconds). None when it is none of those."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().lower()
+    factor = {"s": 1.0, "m": 60.0, "h": 3600.0}.get(text[-1], None)
+    number = text[:-1] if factor is not None else text
+    try:
+        seconds = float(number) * (factor or 1.0)
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _until_condition_errors(until: dict, payload: dict) -> list[str]:
+    """E.1: the lint of an object-valued `until: {cmd, pollEvery, max}`
+    (the run-deadline half lives in the loop, which knows the deadline)."""
+    errors: list[str] = []
+    extra = sorted(set(until) - {"cmd", "pollEvery", "max"})
+    if extra:
+        errors.append(f"verdict 'deferred': 'until' has unexpected "
+                      f"field(s) {extra!r}; it is {{cmd, pollEvery, max}}")
+    cmd = until.get("cmd")
+    if not isinstance(cmd, str) or not cmd.strip():
+        errors.append("verdict 'deferred': 'until.cmd' must be a "
+                      "non-empty string")
+    poll_every = parse_until_duration_s(until.get("pollEvery"))
+    if poll_every is None:
+        errors.append("verdict 'deferred': 'until.pollEvery' must be a "
+                      "duration of at least 30s (seconds, or \"30s\", "
+                      "\"5m\", \"2h\")")
+    elif poll_every < UNTIL_POLL_EVERY_MIN_S:
+        errors.append(f"verdict 'deferred': 'until.pollEvery' must be at "
+                      f"least {UNTIL_POLL_EVERY_MIN_S:.0f}s, got "
+                      f"{until.get('pollEvery')!r}")
+    has_max = until.get("max") is not None
+    if has_max and parse_until_duration_s(until.get("max")) is None:
+        errors.append("verdict 'deferred': 'until.max' must be a positive "
+                      "duration (seconds, or \"30m\", \"2h\")")
+    deferred_until = payload.get("deferredUntil")
+    has_time = deferred_until is not None
+    if has_time:
+        if not isinstance(deferred_until, str) or not deferred_until.strip():
+            errors.append("verdict 'deferred' requires 'deferredUntil' to "
+                          "be a non-empty ISO-8601 timestamp")
+        else:
+            try:
+                datetime.fromisoformat(
+                    deferred_until.strip().replace("Z", "+00:00"))
+            except ValueError:
+                errors.append("verdict 'deferred' requires 'deferredUntil' "
+                              "to be a valid ISO-8601 timestamp, got "
+                              f"{deferred_until!r}")
+    if not has_max and not has_time:
+        errors.append("verdict 'deferred': an 'until' condition needs a "
+                      "bound -- carry 'until.max' or 'deferredUntil' (or "
+                      "both); the earlier releases the task if the "
+                      "condition never comes true")
+    return errors
+
+
 def worker_deferred_report_errors(payload: Any) -> list[str]:
     """Errors in a worker's `verdict: "deferred"` report, or an empty list
     when the report is well-formed. A payload that does not claim
     `verdict == "deferred"` at all is never in violation here -- the same
     "nothing proposed, nothing to check" shape every sibling check in this
     module uses.
+
+    `until` is either the 0.40 ISO-8601 string, or (E.1, #329) an object
+    `{cmd, pollEvery, max}` that may ride with the optional time key
+    `deferredUntil`.
     """
     if not isinstance(payload, dict) or payload.get("verdict") != "deferred":
         return []
     errors = []
+    if "untilTasks" in payload:
+        # #335: a task deferral. `until` is not required (the tasks are the
+        # release condition) and the two are not combined here.
+        until_tasks = payload.get("untilTasks")
+        if (not isinstance(until_tasks, list) or not until_tasks
+                or any(not isinstance(i, str) or not i.strip()
+                       for i in until_tasks)):
+            errors.append("verdict 'deferred' requires 'untilTasks' to be a "
+                          "non-empty list of task ids")
+        until = payload.get("until")
+        if isinstance(until, dict):
+            # #329/#335: both conditions at once -- the first one met
+            # releases the task. The condition is linted like any other.
+            errors += _until_condition_errors(until, payload)
+        elif until is not None:
+            errors.append("verdict 'deferred' carries 'untilTasks' or a "
+                          "time-string 'until', not both -- 'untilTasks' "
+                          "combines only with an object-valued 'until' "
+                          "({cmd, pollEvery, max}), with 'deferredUntil' "
+                          "beside it for a time bound")
+        reason = payload.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append("verdict 'deferred' requires a non-empty reason")
+        return errors
     until = payload.get("until")
-    if not isinstance(until, str) or not until.strip():
+    if isinstance(until, dict):
+        errors += _until_condition_errors(until, payload)
+    elif not isinstance(until, str) or not until.strip():
         errors.append("verdict 'deferred' requires a non-empty ISO-8601 'until'")
     else:
+        if payload.get("deferredUntil") is not None:
+            errors.append("verdict 'deferred': 'deferredUntil' rides only "
+                          "with an object-valued 'until' (a string 'until' "
+                          "is already the time)")
         try:
             datetime.fromisoformat(until.strip().replace("Z", "+00:00"))
         except ValueError:
@@ -2675,6 +2794,179 @@ def verdict_gate_report_errors(payload: Any) -> list[str]:
     reason = payload.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         return ["verdict 'rejected' requires a non-empty reason"]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# v0.41 B: the dead-end resolver's own contract. The resolver is not a state
+# of the step table above (a dead end is handled where the engine detects
+# it, `LoopSupervisor._handle_dead_end`), so it has no `HATS`/`HAT_SCHEMAS`
+# entry: its schema is passed to `contract_enforcement.enforce_contract` as
+# the `schema=` override (the `MIDRUN_REVIEW_SCHEMA` precedent), through the
+# same one validator `contracts.py` holds, and `resolver_report_errors` is
+# its semantic half. The reply carries EXACTLY ONE of three action keys,
+# the closed set of PRD v0.41 Decision 6; any other shape is a contract
+# break that goes through the existing contract ladder.
+#
+#   plan_edit  {"operations": [...], "reason": "..."}: a batch of
+#              `task-insert` ({"op", "task": {...}}), `task-update`
+#              ({"op", "taskId", "changes": {...}}) and `skip`
+#              ({"op", "taskId", "justification"}) operations. Whether the
+#              edit is allowed (Decision 7) is the applier's lint, not this
+#              shape check's.
+#   petition   {"obligation", "type", "evidence"}: the worker petition's own
+#              three fields, against a named PRD clause.
+#   escalate   {"question": "..."}: a question for the operator.
+# ---------------------------------------------------------------------------
+
+RESOLVER_ACTION_PLAN_EDIT = "plan_edit"
+RESOLVER_ACTION_PETITION = "petition"
+RESOLVER_ACTION_ESCALATE = "escalate"
+RESOLVER_ACTIONS = (RESOLVER_ACTION_PLAN_EDIT, RESOLVER_ACTION_PETITION,
+                    RESOLVER_ACTION_ESCALATE)
+RESOLVER_OPS = ("task-insert", "task-update", "skip")
+
+RESOLVER_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "plan_edit": {
+            "type": "object",
+            "required": ["operations"],
+            "properties": {
+                "operations": {"type": "array"},
+                "reason": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "petition": {
+            "type": "object",
+            "required": ["obligation", "type", "evidence"],
+            "properties": {
+                "obligation": {"type": "string"},
+                "type": {"type": "string",
+                          "enum": list(petitions.PETITION_TYPES)},
+                "evidence": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "escalate": {
+            "type": "object",
+            "required": ["question"],
+            "properties": {"question": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    "additionalProperties": False,
+}
+
+
+def _resolver_operation_errors(index: int, op: Any) -> list[str]:
+    where = f"plan_edit.operations[{index}]"
+    if not isinstance(op, dict):
+        return [f"{where} must be an object"]
+    kind = op.get("op")
+    if kind not in RESOLVER_OPS:
+        return [f"{where}.op {kind!r} is not one of {', '.join(RESOLVER_OPS)} "
+                f"(a resolver restructures the plan with task-insert, "
+                f"task-update and skip only)"]
+    allowed = {"task-insert": {"op", "task"},
+               "task-update": {"op", "taskId", "changes", "justification"},
+               "skip": {"op", "taskId", "justification"}}[kind]
+    errors = []
+    extra = sorted(set(op) - allowed)
+    if extra:
+        errors.append(f"{where}: unexpected field(s) {extra!r} for {kind}")
+    if kind == "task-insert":
+        task = op.get("task")
+        if not isinstance(task, dict):
+            errors.append(f"{where}.task must be an object")
+        else:
+            for field in ("id", "title", "successCriteria"):
+                value = task.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    errors.append(f"{where}.task.{field} must be a "
+                                  "non-empty string")
+            for field in ("dependsOn", "supersedes"):
+                value = task.get(field)
+                if value is not None and not (
+                        isinstance(value, list)
+                        and all(isinstance(v, str) and v for v in value)):
+                    errors.append(f"{where}.task.{field} must be a list of "
+                                  "task ids")
+        return errors
+    task_id = op.get("taskId")
+    if not isinstance(task_id, str) or not task_id.strip():
+        errors.append(f"{where}.taskId must be a non-empty string")
+    if kind == "task-update":
+        changes = op.get("changes")
+        if not isinstance(changes, dict) or not changes:
+            errors.append(f"{where}.changes must be a non-empty object")
+    else:
+        justification = op.get("justification")
+        if not isinstance(justification, str) or not justification.strip():
+            errors.append(f"{where}.justification must be a non-empty string")
+    return errors
+
+
+def resolver_report_errors(payload: Any) -> list[str]:
+    """Errors in a resolver reply, or an empty list when it carries exactly
+    one well-formed action. Layered on `RESOLVER_SCHEMA`'s own pass (the one
+    schema validator runs first); this is the half that restricted schema
+    engine cannot express: exactly one of the three action keys, a
+    non-empty batch of well-formed operations, and no blank string anywhere
+    under the action, required field or optional."""
+    if not isinstance(payload, dict):
+        return ["$: expected object"]
+    present = [a for a in RESOLVER_ACTIONS if a in payload]
+    if len(present) != 1:
+        return [f"a resolver reply carries exactly one action, one of "
+                f"{', '.join(RESOLVER_ACTIONS)}; got "
+                f"{', '.join(present) if present else 'none'}"]
+    action = present[0]
+    errors = _resolver_action_errors(action, payload[action])
+    flagged = {e.split(" ", 1)[0].rstrip(":") for e in errors}
+    errors.extend(f"{where} must not be blank"
+                  for where in _resolver_blank_strings(payload[action], action)
+                  if where not in flagged)
+    return errors
+
+
+def _resolver_action_errors(action: str, body: Any) -> list[str]:
+    if action == RESOLVER_ACTION_PLAN_EDIT:
+        operations = body.get("operations")
+        if not isinstance(operations, list) or not operations:
+            return ["plan_edit.operations must be a non-empty list"]
+        errors: list[str] = []
+        for index, op in enumerate(operations):
+            errors.extend(_resolver_operation_errors(index, op))
+        return errors
+    if action == RESOLVER_ACTION_PETITION:
+        errors = []
+        for field in ("obligation", "evidence"):
+            value = body.get(field)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"petition.{field} must be a non-empty string")
+        return errors
+    question = body.get("question")
+    if not isinstance(question, str) or not question.strip():
+        return ["escalate.question must be a non-empty string"]
+    return []
+
+
+def _resolver_blank_strings(value: Any, where: str) -> list[str]:
+    """Every path under a resolver action whose string is empty or
+    whitespace. A blank field is a contract break whether or not the field
+    is required: an optional field (`plan_edit.reason`, a `task-update`'s
+    `justification`, a `changes` value, a `dependsOn` entry) may be omitted,
+    never supplied blank."""
+    if isinstance(value, str):
+        return [] if value.strip() else [where]
+    if isinstance(value, dict):
+        return [p for k, v in value.items()
+                for p in _resolver_blank_strings(v, f"{where}.{k}")]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value)
+                for p in _resolver_blank_strings(v, f"{where}[{i}]")]
     return []
 
 

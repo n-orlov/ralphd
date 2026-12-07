@@ -71,11 +71,32 @@ def _name(n: str) -> str:
     return rf"(?i)(?<![\w.]){re.escape(n)}(?!\w)"
 
 
+# v0.41 A reuses one retired spelling as a different thing: `stagnation` is also
+# the name of a dead-end kind (`engine/dead_end.py`). That use is exempt, and only
+# that use: the token is backticked and sits within 60 characters of another of
+# the four dead-end kind names, so it is spelled as the kind vocabulary
+# (`unreachable`, `no_selectable`, `stagnation`, `validation_exhausted`). Every
+# other occurrence of the token stays a finding, in any role.
+DEAD_END_KIND_NEIGHBOURS = re.compile(
+    r"`(?:unreachable|no_selectable|validation_exhausted)`")
+
+
+def _is_the_dead_end_kind(text: str, m: re.Match) -> bool:
+    if m.group(0).lower() != "stagnation":
+        return False
+    if text[max(0, m.start() - 1):m.start()] != "`" or text[m.end():m.end() + 1] != "`":
+        return False
+    window = text[max(0, m.start() - 60):m.end() + 60]
+    return bool(DEAD_END_KIND_NEIGHBOURS.search(window))
+
+
 def retired_wording(text: str) -> list[str]:
     """Every occurrence of a retired name in `text`, as "<name>: <context>"."""
     found = []
     for name in RETIRED:
         for m in re.finditer(_name(name), text):
+            if _is_the_dead_end_kind(text, m):
+                continue
             ctx = " ".join(text[max(0, m.start() - 60):m.end() + 40].split())
             found.append(f"{name}: ...{ctx}...")
     return found
@@ -217,6 +238,24 @@ def test_the_checker_flags_the_retired_names(old):
 ])
 def test_the_checker_passes_other_identifiers_and_role_names(new):
     assert retired_wording(new) == [], new
+
+
+@pytest.mark.parametrize("kind_text", [
+    "A dead end is one of `unreachable`, `no_selectable`, `stagnation` or "
+    "`validation_exhausted`.",
+    "`no_selectable` and `stagnation` behave as on 0.40 either way.",
+])
+def test_the_dead_end_kind_vocabulary_is_not_a_retired_name(kind_text):
+    assert retired_wording(kind_text) == [], kind_text
+
+
+@pytest.mark.parametrize("still_retired", [
+    "A `paused` run whose `pauseReason` is `stagnation` waits for `resume`.",
+    "The dead end handler: the run stops on `stagnation` and waits.",
+    "`stagnation` alone, in a list of one.",
+])
+def test_the_dead_end_exemption_is_only_the_kind_vocabulary(still_retired):
+    assert retired_wording(still_retired), still_retired
 
 
 def test_only_spec_5_2_compat_text_is_cut():

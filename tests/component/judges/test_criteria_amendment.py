@@ -130,6 +130,10 @@ def _worker_supervisor(tmp_path: Path, task: dict) -> tuple[LoopSupervisor, RunD
         run_id="task006-criteria-amendment", iterations=10, max_approaches=3,
         vigilant=True, on_complete="exit", infra_retry_backoff_s=[0.0],
         infra_retry_backoff_max_s=0.0, infra_outage_budget_s=1000.0,
+        # v0.41 C: this script has no resolver step; a spent resolver budget
+        # leaves a dead end on the handling these pins describe (covering
+        # node: tests/component/engine/test_dead_end_triggers.py)
+        dead_end_resolutions=0,
         model_overrides={"worker": "prov/worker-model-x",
                          "review": "prov/review-model-y"})
     sup = LoopSupervisor(cfg, run, root)

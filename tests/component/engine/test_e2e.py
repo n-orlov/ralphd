@@ -23,7 +23,7 @@ import pytest
 
 from tests.conftest import RALPHD_ENGINE, wait_hold_entered
 from tests.event_wait import scaled
-from tests.flowlib import wait_engine_exit
+from tests.flowlib import answer_dead_end_parks, wait_engine_exit
 
 
 # --------------------------------------------------------------------------
@@ -923,6 +923,9 @@ def test_vigilant_three_strikes_are_labelled_and_routed_to_review(engine_factory
              "iterations": 20, "max_approaches": 1},
         stub_env={"STUB_VERIFY_FAILS": "999"},
     )
+    # v0.41 A.4: under `dead_end: pause` each exhausted task parks the run;
+    # the operator answers it and the run carries on as before.
+    answer_dead_end_parks(e)
     assert wait_engine_exit(e, timeout=120) == 0
 
     status = json.loads((e.run_dir / "status.json").read_text())

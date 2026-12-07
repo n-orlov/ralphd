@@ -466,10 +466,13 @@ def _deck_phase3g_shaped_supervisor(tmp_path):
          "status": "in-progress",
          "successCriteria": "the targeted validation run exits 0"},
     ]})
+    # v0.41 C: `pause` keeps the 0.40 stagnation handling this pin describes
+    # (covering node for `resolve`:
+    # tests/component/engine/test_dead_end_triggers.py)
     cfg = JobConfig(run_id="deck-phase3g-shaped", iterations=900,
                     max_approaches=12, vigilant=False, on_complete="exit",
                     infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-                    infra_outage_budget_s=1000.0)
+                    infra_outage_budget_s=1000.0, dead_end="pause")
     sup = LoopSupervisor(cfg, run, root)
     sup._approach = 2
     sup.iterations_used = 134  # this pass is iteration 135

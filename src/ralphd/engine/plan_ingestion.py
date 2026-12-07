@@ -3160,6 +3160,64 @@ def lint_own_terminal_state(payload: dict) -> list[str]:
     return errors
 
 
+def lint_until_tasks(until_tasks: Any, *, assigned_task_id: str | None,
+                     tasks: list, proposed_tasks: list | None = None,
+                     dead_ids: set | frozenset = frozenset()) -> list[str]:
+    """#335 (PRD D.3): the lint for a worker's `untilTasks` -- "defer the
+    assigned task behind these tasks". Every refusal names the offending id
+    so the worker's re-ask (the existing contract ladder) can correct it.
+
+    * non-empty list of non-empty string ids;
+    * every id is a task already in the plan (`tasks`) or proposed in the
+      same report (`proposed_tasks`);
+    * no id is the assigned task itself;
+    * no id is dead: `dead_ids` is the caller's derivation (a `failed` or
+      `skipped` task, or one `state.task_blocked_by` marks blocked behind
+      one) -- a dead task never satisfies a `dependsOn` edge, so waiting on
+      it would doom the deferred task;
+    * the new edges close no `dependsOn` cycle, checked through the SAME
+      `validate_dependency_edges` the other `dependsOn` writers use, over
+      the plan as it stands once the report's own proposed tasks are in it.
+
+    Pure: reads nothing, writes nothing."""
+    if not assigned_task_id:
+        return ["untilTasks: no task was assigned this iteration -- there "
+                "is nothing to defer"]
+    if (not isinstance(until_tasks, list) or not until_tasks
+            or any(not isinstance(i, str) or not i.strip()
+                   for i in until_tasks)):
+        return ["untilTasks: must be a non-empty list of task ids"]
+    ids = list(dict.fromkeys(until_tasks))
+    proposed = [t for t in (proposed_tasks or []) if isinstance(t, dict)]
+    merged = [t for t in tasks if isinstance(t, dict)] + [
+        {"id": t.get("id"), "status": "pending",
+         "dependsOn": list(t.get("dependsOn") or [])}
+        for t in proposed if t.get("id")]
+    assigned = next((t for t in merged
+                     if str(t.get("id")) == str(assigned_task_id)), {})
+    errors: list[str] = []
+    for tid in ids:
+        if tid == assigned_task_id:
+            errors.append(f"untilTasks: {tid!r} is the task being deferred "
+                          "-- a task cannot wait on itself")
+        elif tid in dead_ids:
+            errors.append(f"untilTasks: task {tid!r} is dead (failed, "
+                          "skipped, or blocked behind one) and never "
+                          "satisfies a dependency")
+        elif not any(str(t.get("id")) == tid for t in merged):
+            errors.append(f"untilTasks: unknown task {tid!r} -- it is "
+                          "neither in the plan nor proposed in this report")
+    if errors:
+        return errors
+    existing = [d for d in (assigned.get("dependsOn") or [])
+                if isinstance(d, str)]
+    _accepted, rejected = validate_dependency_edges(
+        merged, str(assigned_task_id),
+        existing + [i for i in ids if i not in existing])
+    return [f"untilTasks: {r['reason']}" for r in rejected
+            if r["edge"] in ids]
+
+
 def lint_worker_split(proposed_tasks: Any, *, assigned_task_id: str | None,
                        existing_ids: set) -> list[str]:
     """Requirement N (#102): the semantic + shape lint for a worker's

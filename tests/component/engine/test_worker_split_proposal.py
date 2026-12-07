@@ -432,6 +432,10 @@ def _run_resumed(root: Path, handlers: dict, tasks: list[dict],
           "on_complete": "exit", "infra_retry_backoff_s": [0.0],
           "infra_retry_backoff_max_s": 0.0, "infra_outage_budget_s": 1000.0,
           "worker_split_budget_per_approach": 100,
+          # v0.41 C: no resolver step in this script; a spent resolver budget
+          # keeps the 0.40 stagnation handling these pins describe (covering
+          # node: tests/component/engine/test_dead_end_triggers.py)
+          "dead_end_resolutions": 0,
           **cfg_kw}
     sup = LoopSupervisor(JobConfig(run_id="v014-worker-split-run", **kw), run, root)
     agent = _ScriptedAgent(handlers)
@@ -464,6 +468,10 @@ def _run_resumed_to_exhausted(root: Path, handlers: dict, tasks: list[dict],
           "on_complete": "exit", "infra_retry_backoff_s": [0.0],
           "infra_retry_backoff_max_s": 0.0, "infra_outage_budget_s": 1000.0,
           "worker_split_budget_per_approach": 100,
+          # v0.41 C: no resolver step in this script; a spent resolver budget
+          # keeps the 0.40 stagnation handling these pins describe (covering
+          # node: tests/component/engine/test_dead_end_triggers.py)
+          "dead_end_resolutions": 0,
           **cfg_kw}
     sup = LoopSupervisor(JobConfig(run_id="v014-worker-split-run", **kw), run, root)
     agent = _ScriptedAgent(handlers)

@@ -319,7 +319,38 @@ Task deferral is an attribute, not a task status. A `pending` task can carry
 `deferredUntil`/`deferredReason` (from a worker's `verdict: "deferred"` report or
 the engine's re-poll backoff, capped at the job deadline). The scheduler skips
 the task until then, and `ralphctl undefer` or the hub's **Undefer now** button
-clears it early. Likewise `progressBudget` tracks the in-progress task's
+clears it early. A worker can instead defer on a condition (`until: {cmd,
+pollEvery, max}`, #329, optionally with `deferredUntil`): the task keeps a
+`deferredCondition` record (`cmd`, `pollEvery`, `max`, `pollStartedAt`, the
+absolute `deadlineAt`, `pollCount`) and its `deferredUntil` is the release
+deadline, the earlier of `pollStartedAt + max` and `deferredUntil`, which must
+not pass the job deadline. A string `until` keeps the 0.40 behaviour and
+records no condition. The engine itself polls the condition, outside any hat
+(`deferral_poll.run_poll`, reached through the loop's `_poll_runner` seam):
+`/bin/sh -c cmd` as the agent uid, in the workspace, with the worker's scrubbed
+environment, in its own session so an over-bound poll (`min(pollEvery, 60s)`)
+has its whole process group killed. Polls fall on the `pollStartedAt + k *
+pollEvery` grid, with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
+and `lastOutputTail` persisted on `deferredCondition`, so a resumed engine
+continues on the same schedule. Exit 0, the deadline (`releasedBy: "timeout"`,
+`deferralTimedOut` kept for the task's next prompt) or the operator's undefer
+releases it. The undefer route only queues the release with its acceptance
+time; the loop arbitrates it against a racing poll or deadline on its own
+thread, so a release accepted during a poll or before the deadline releases the
+task once as `"operator"` and the losing trigger emits nothing. One accepted
+after the deadline loses to the timeout, at the selection boundary too. An `untilTasks` deferral may carry an object-valued `until` too and
+the first condition met releases it. A worker can also defer a task behind other tasks
+(`untilTasks`, #335): one `tasks.json` write inserts the report's
+`proposed_tasks`, adds the ids to the task's `dependsOn` and records
+`deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it
+(`task.deferral_released`, `releasedBy: "tasks"`) once every id satisfies a
+dependency (`completed`, `validated`, `superseded` or a settled petition). A
+time-only deferral is released as on 0.40, with no `task.deferral_released`.
+A task may do this `defer_behind_tasks_cap` (default 3) times, and none of it
+spends progress budget, tier, verify or strikes; the no-progress count is
+left where it stood, neither raised nor reset. A task whose progress budget
+is spent owes a forced split first: the forced split gate refuses its
+deferral behind tasks and writes nothing. Likewise `progressBudget` tracks the in-progress task's
 corroborated-progress allowance without changing its status.
 
 An **iteration** is a numbered agent invocation with its own transcript; its
@@ -549,14 +580,77 @@ dependency. The re-point is linted and capped by
 tool can also repair it. That tool refuses a `dependsOn` write to a claimed task
 (`in-progress` or `validation-failed`) and records the refusal on the steering
 ledger. If the whole
-actionable remainder is doomed, the run goes to review
-(`doomed_plan_unverifiable`). Two other graph conditions are
+actionable remainder is doomed, the plan is an `unreachable` dead end (below):
+it is recorded and handled, never reviewed; the declared
+`doomed_plan_unverifiable` edge is no longer taken. Two other graph conditions are
 dependency-graph faults: a `dependsOn` cycle among pending tasks, and an edge
 naming an ID that is not in the plan. The first on an approach is an uncharged
 replan of the same approach, whose planning prompt names the offending edges
 (`graphFaultApproaches` records it). A second on the same approach ends the run
 `failed` with `ending: unschedulable_task_graph`; `ralphctl resume` continues it
 once the graph is repaired. Neither parks the run.
+
+**Dead ends (v0.41 A).** The engine detects exactly four kinds, each at its own
+loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._handle_dead_end`
+the effects): `unreachable` (the worker loop is about to leave for review while a task
+is blocked, a task being blocked when it is non-terminal, a task waiting on its
+verifier included, with a `failed` or `skipped` task in its transitive `dependsOn`;
+a graph fault beside a blocked task is `unreachable` too, and every exit towards
+review checks it), `no_selectable` (the graph-fault case above, with nothing
+blocked), `stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's validation attempts ran out and
+it became `failed`, detected right after the verify that used up the last attempt,
+before the scheduler picks the next task, once per task and approach); `stagnation` and
+`validation_exhausted` are detected before the worker loop's budget check, so the budget's
+last iteration still records them. Each emits
+`dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json` `deadEnd`
+(`kind`, `tasks`, `approach`, `state`: `resolving` | `escalated`); the key is absent when
+there is no dead end. An unreachable plan never enters review, whatever the setting, and
+spends no cure pass. `job.yaml` `dead_end` is `resolve` (default) or `pause` (`ralphctl
+start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). With `pause`,
+`unreachable` and `validation_exhausted` park in `awaiting_input` (`pauseReason` is the findings park's key,
+`inputQuestion.kind: dead_end`, a question naming the kind and
+the tasks, never expiring); `ralphctl answer <run>` releases it and the worker loop
+re-reads the plan, parking again if it is still stuck. Under `pause`, `no_selectable` and
+`stagnation` keep their 0.40 behaviour. With `resolve`, every dead end goes to the
+resolver first, at the point it is detected (v0.41 C): `validation_exhausted` right after
+the verify that exhausted the task (ending that verify batch), before the scheduler picks
+another; `no_selectable` before the graph-fault replan; the no-progress guard once per
+episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
+same approach (after the guard, in a new episode; at `no_selectable` only when the
+scheduler then has a task to select); whatever else comes back, a spent budget included,
+follows the kind's 0.40 fallback, and an `unreachable` plan parks.
+
+The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
+`prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
+the lineup names it, with its own spend cap key and provisioning row. It is shown the
+dead end: the kind, each task involved with its `successCriteria`, `dependsOn`,
+dependents, status history and every verify rejection reason (the
+`task.verify_rejected` events), the open petitions, the plan's numbering and the
+budgets left (`dead_end_resolutions`, `dead_end_resolutions_per_task`), all from
+the run's own records and never from git. Its contract is its own, not a step of the
+transition table: the reply carries exactly one of `plan_edit` (`task-insert`,
+`task-update`, `skip` operations), `petition` or `escalate`, and any other shape is
+a contract break that goes through the existing contract ladder. A plan edit
+restructures and never relaxes: it may not change a `successCriteria`, set a task
+`validated`, `completed`, `done` or `in-progress` (or any status but through `skip`), `skip` a task that no insert in the same edit
+`supersedes`, or leave a skipped task's dependent un-re-pointed.
+
+The engine applies the reply. A `plan_edit` is linted by `resolver.apply_plan_edit`
+on a copy of the task table (the four refusals, the closed operation set, ids that
+continue the plan's numbering as numbers, intact dependencies) and, when clean, applied by
+`resolver.apply_through_steer` through the steer hat's own tool broker (`source:
+resolver`) against a staged plan, written in ONE `tasks.json` write and logged as a steer
+(`steer.tool_call` per operation, `source`/`origin` `resolver`; the status applier's own
+`amendment_status_applied` per skip, with the status the task held as `previous`;
+inserted tasks carry `origin: resolver`); a refused edit changes nothing and goes through
+the contract ladder, whose exhaustion escalates. A
+`petition` is filed with `petitions.file_worker_petition` and adjudicated by the
+mid-run adjudication episode, as a worker's is. An `escalate` parks the run in
+`awaiting_input` with the resolver's question. The per-run and per-task budgets are
+counted in `status.json` `deadEndResolutions` and read back on resume; a spent one
+escalates (`dead_end.escalated`, reason `budget`) without dispatching the hat. The
+events are `dead_end.resolved` and `dead_end.escalated` (reason `resolver`, `budget`
+or `contract`), and the notifier receives every escalation.
 
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task
@@ -601,9 +695,8 @@ expires) naming the non-terminal tasks that held the earlier VERIFIED and what
 blocks each. A changed HEAD or a changed task status dispatches the review as
 before. `ralphctl answer <run>` releases the park and the run re-enters `review`,
 so a release with nothing changed parks again with no review dispatch. The key is
-compared on every `worker -> review` edge (`verdict_ready`, `blocked_with_failures`,
-`doomed_plan_unverifiable`, `petition_held_no_task_bound`,
-`unsatisfiable_and_nothing_left`) and by the final peer verdict gate against the key
+compared on every `worker -> review` edge the loop takes (`verdict_ready`, `blocked_with_failures`,
+`petition_held_no_task_bound`, `unsatisfiable_and_nothing_left`) and by the final peer verdict gate against the key
 its own earlier verdict judged (`judge: verdict_gate`, re-entering `verdict_gate`).
 The phase review is not keyed.
 
@@ -1182,7 +1275,8 @@ The classifier ([`faults.py`](../src/ralphd/engine/faults.py)) returns `infra`,
   text, and the relevant stream-abort shapes.
 
 `_run_iteration_with_infra_retry` wraps the phases in `INFRA_RETRY_PHASES`:
-planning, worker, review, verify, reflect, plan_review, and verdict_gate.
+planning, worker, review, verify, reflect, plan_review, verdict_gate, and
+resolver.
 
 - **Rate-limit wait.** A `rate_limit` attempt is refunded. The wrapper waits until
   the window's `resetsAt` plus jitter, or 15 minutes when no reset is known, then
@@ -1852,7 +1946,15 @@ fully to the agent identity. This applies to both the pi and Claude Code harness
 and to `on_complete_cmd`, all spawned through
 [`agent_child_kwargs`](../src/ralphd/engine/privsep.py). Ordinary agent-UID signals
 therefore cannot kill the supervisor. The engine raises its effective UID back to
-0 only inside `root_for_write()` for specific writes and reads. If started without
+0 only inside `root_for_write()` for specific writes and reads; those windows are
+serialised by one process-wide re-entrant lock and a depth counter, so threads
+never interleave and a nested window restores only at its outermost exit; the
+separation check runs under that lock, for the outermost window only, so a
+waiting thread never mistakes another window's raise for "no boundary". A
+protected task-record write that meets `PermissionError` re-asserts the record
+directory's owner and mode and retries once; a second failure ends the run
+`aborted` with fault class `record_write` (status and the `run.fault` event), an
+infrastructure fault that `resume` continues. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.
