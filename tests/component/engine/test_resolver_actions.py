@@ -338,6 +338,62 @@ def test_skipping_a_task_and_its_dependent_still_re_points_the_dependent(
     assert by_id["005"]["dependsOn"] == ["004"]
 
 
+def _forward_reference_edit() -> dict:
+    """An insert listed BEFORE the insert it depends on: 003 supersedes 001
+    and depends on 004, which the edit lists second."""
+    return _edit(_insert("003", supersedes=("001",), deps=("004",)),
+                 _insert("004", supersedes=()),
+                 _repoint("002", ["003"]), _skip("001"))
+
+
+def test_an_insert_depending_on_a_later_listed_insert_is_applied_in_one_write(
+        tmp_path):
+    """The steer path stages inserts in dependency order (004 before 003),
+    so its rows differ in ORDER from the plan the lint approved; ids,
+    statuses and edges are identical, so the edit is written once, in the
+    order the edit listed its inserts, and nothing escalates."""
+    sup = _supervisor(tmp_path)
+    _park_recorder(sup)  # an escalation would park: fail fast, never hang
+    attach_runner(sup, ScriptedRunner({
+        "resolver": [_reply(_forward_reference_edit())]}))
+    writes: list[dict] = []
+    real = sup.run.write_tasks
+    sup.run.write_tasks = lambda doc: (writes.append(json.loads(json.dumps(doc))),
+                                       real(doc))[1]
+
+    assert _dispatch(sup) == "edited"
+
+    assert len(writes) == 1, "a plan_edit is one tasks.json write"
+    assert [t["id"] for t in writes[0]["tasks"]] == ["001", "002", "003", "004"]
+    by_id = _tasks(sup)
+    assert by_id["001"]["status"] == "skipped"
+    assert by_id["002"]["dependsOn"] == ["003"]
+    assert by_id["003"]["dependsOn"] == ["004"]
+    assert (by_id["003"]["origin"], by_id["004"]["origin"]) == (
+        "resolver", "resolver")
+    assert _events(sup, "dead_end.escalated") == []
+    assert _events(sup, "contract.violation") == []
+    [resolved] = _events(sup, resolver_mod.RESOLVED_EVENT)
+    assert resolved["action"] == "plan_edit"
+
+
+def test_a_forward_referencing_edit_unblocks_the_sweep_and_the_run_reaches_it(
+        tmp_path):
+    sup = _supervisor(tmp_path)
+    _park_recorder(sup)  # an escalation would park: fail fast, never hang
+    attach_runner(sup, ScriptedRunner({
+        "resolver": [_reply(_forward_reference_edit())],
+        "worker": [_worker_completing]}))
+
+    outcome = asyncio.run(sup._step_worker())
+
+    assert outcome[1] == "review", "the sweep ran, then the plan is complete"
+    done = [e["taskId"] for e in _events(sup, "task")
+            if e.get("newStatus") == "completed"]
+    assert done.index("004") < done.index("003") < done.index("002")
+    assert _tasks(sup)["002"]["status"] == "completed"
+
+
 def test_ids_that_restart_the_numbering_are_refused_and_the_ladder_asks_again(
         tmp_path):
     sup = _supervisor(tmp_path)

@@ -2578,7 +2578,8 @@ resolver's operation), the status applier's own `amendment_status_applied` per s
 (`previous` is the status the task held, `source` `steer`, `origin` `resolver`) and the
 usual `task` events. A steer tool that refuses an operation, or a staged plan whose ids,
 statuses or edges differ from the plan the lint approved, writes nothing and is a contract
-break. An inserted task lands `pending` with `origin: resolver`, its `supersedes` list, the
+break. Row order is not part of that comparison: an insert may depend on an insert the edit
+lists after it, and the written plan keeps the inserts in the order the edit listed them. An inserted task lands `pending` with `origin: resolver`, its `supersedes` list, the
 superseded task's `tier`, `estimatedIterations` and phase, and a criteria baseline. The edit is refused as a
 whole, `tasks.json` untouched and the contract ladder asking again with the reason, when it
 changes an existing task's `successCriteria`; writes a status through `task-update`

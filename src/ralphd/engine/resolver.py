@@ -544,10 +544,24 @@ def _insert_order(ops: list[dict]) -> list[dict]:
     return ordered
 
 
-def _graph_shape(doc: dict) -> list[tuple[str, str, list[str]]]:
-    return [(str(t.get("id")), str(t.get("status", "pending")),
-             [str(d) for d in t.get("dependsOn") or []])
-            for t in doc.get("tasks") or [] if isinstance(t, dict)]
+def _graph_shape(doc: dict) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Each task's status and dependency set, keyed by id. Row order is not
+    part of the shape: the steer path stages inserts in dependency order,
+    which may differ from the order the edit listed them in."""
+    return {str(t.get("id")): (str(t.get("status", "pending")),
+                               tuple(sorted({str(d) for d in
+                                             t.get("dependsOn") or []})))
+            for t in doc.get("tasks") or [] if isinstance(t, dict)}
+
+
+def _in_order_of(doc: dict, reference: dict) -> None:
+    """Reorder `doc`'s task rows in place to `reference`'s row order (the
+    plan the lint approved, inserts in the order the edit listed them).
+    Only called once both hold the same ids."""
+    position = {str(t.get("id")): i for i, t in
+                enumerate(reference.get("tasks") or []) if isinstance(t, dict)}
+    doc["tasks"] = sorted(doc.get("tasks") or [],
+                          key=lambda t: position[str(t.get("id"))])
 
 
 def apply_through_steer(run: Any, plan_edit: dict, *, vigilant: bool
@@ -640,6 +654,8 @@ def apply_through_steer(run: Any, plan_edit: dict, *, vigilant: bool
         errors.append("the steer application path produced a plan other "
                       "than the one the lint approved (an edge or a status "
                       "differs); nothing was written")
+    if not errors:
+        _in_order_of(doc, trial)
     if errors:
         return None, summary, [], errors
     return doc, summary, staged.events, []
