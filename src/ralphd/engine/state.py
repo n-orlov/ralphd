@@ -11438,6 +11438,12 @@ class RunDir:
     # does not otherwise import `asyncio`, and a bare attribute is enough
     # for `add_steering` below to ring the bell when one is registered.
     _wake_event: object | None = field(default=None, repr=False, compare=False)
+    # Called with the document about to be written, by `write_tasks`, so the
+    # loop can stamp when a deferral's dependencies came to be satisfied (the
+    # first-release-wins arbitration reads the stamp). `None` until the loop
+    # registers itself (`set_tasks_write_hook`).
+    _tasks_write_hook: object | None = field(default=None, repr=False,
+                                             compare=False)
 
     def __post_init__(self) -> None:
         for sub in ("steering", "iterations", "approaches", "artifacts"):
@@ -11831,6 +11837,8 @@ class RunDir:
         reader that is not the engine (`privsep.write_protected_tasks_json`).
         `read_tasks`/`read_tasks_result` below read only the protected copy.
         """
+        if self._tasks_write_hook is not None:
+            self._tasks_write_hook(data)
         privsep.write_protected_tasks_json(
             self.protected_tasks_file, self.tasks_file, data)
         # PRD v0.37 F.2: `status.json`'s `planPhase` follows the plan --
@@ -12277,6 +12285,11 @@ class RunDir:
         if self._wake_event is not None:
             self._wake_event.set()
         return fname
+
+    def set_tasks_write_hook(self, hook) -> None:
+        """Register the one callable `write_tasks` hands every document to
+        before it lands (see `_tasks_write_hook`)."""
+        self._tasks_write_hook = hook
 
     def set_wake_event(self, event) -> None:
         """v0.25 task 028a (PRD requirement K.1/K.2, #267): register the

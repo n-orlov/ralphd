@@ -425,6 +425,10 @@ class LoopSupervisor:
         # it without a new seam of its own.
         self._deferred_wake = asyncio.Event()
         self.run.set_wake_event(self._deferred_wake)
+        # Decision 10: stamp the moment a deferral's `untilTasks` came to be
+        # satisfied, on every tasks.json write, so the first trigger met wins
+        # whenever the loop gets round to observing it.
+        self.run.set_tasks_write_hook(self._stamp_deferral_satisfaction)
         # #292: task ids an operator asked to release from a deferral
         # (`POST /tasks/{id}/undefer`). The API handler only appends here and
         # rings the bell above; the loop applies them (`_apply_undefer_
@@ -1447,44 +1451,136 @@ class LoopSupervisor:
                    and t.get("deferredUntil")
                    for t in tasks_doc.get("tasks", []))
 
-    def _operator_undefer_wins(self, task_id: str,
-                               trigger_epoch: float | None) -> bool:
-        """E.3: arbitrate a queued operator release of `task_id` against a
-        competing release the poller is about to commit, on the loop thread.
-        `trigger_epoch` is when the competing trigger fired: the deadline for
-        a timeout, or None for a poll result being applied now (any release
-        already queued was accepted before it). The operator wins when a
-        release is queued for the task and was accepted strictly before the
-        trigger; a release accepted after the deadline loses to the timeout
-        and drains later as a no-op."""
+    # Decision 10 / D.5 / E.3-E.6: a deferral with more than one way out is
+    # released by the FIRST trigger actually met. Each trigger carries the
+    # moment it became true -- `tasks`: the write that made every id it waits
+    # behind satisfy a dependency (stamped on the record); `timeout`: the
+    # bound (`max`/`deferredUntil`); `operator`: when the API accepted the
+    # request; `condition`: when the poll's exit 0 was in hand -- and the
+    # loop compares those moments, never which consumer happens to look
+    # first or what the clock says at the boundary where it looks. Equal
+    # moments go to the earlier name here: a bound reached at the very
+    # moment something else became true has passed, and a request accepted
+    # at that moment came too late, as before.
+    _TRIGGER_TIE_ORDER = ("timeout", "tasks", "operator", "condition")
+
+    def _stamp_deferral_satisfaction(self, doc: dict) -> None:
+        """`RunDir.write_tasks` hook: stamp, in the document about to be
+        written, the moment every id a pending deferral waits behind first
+        satisfied a dependency (`deferredBehindSatisfiedAt`), and clear the
+        stamp when one of them stops satisfying. The write that makes the
+        tasks done is the moment they were done, however much later the
+        loop looks at the deferral. A failure to read the petition state
+        leaves the document unstamped (the observation time stands in)."""
+        tasks = doc.get("tasks") if isinstance(doc, dict) else None
+        if not isinstance(tasks, list):
+            return
+        waiting = [t for t in tasks if isinstance(t, dict)
+                   and isinstance(t.get(self.DEFERRED_BEHIND_FIELD), list)
+                   and t.get("status", "pending") == "pending"]
+        if not waiting:
+            return
+        try:
+            status_by_id = {str(t.get("id")): t.get("status", "pending")
+                            for t in tasks if isinstance(t, dict)}
+            settled = self._settled_petitioned_ids(doc)
+        except Exception:
+            return
+        stamp = datetime.fromtimestamp(
+            self._now_epoch(), timezone.utc).isoformat(
+                timespec="milliseconds").replace("+00:00", "Z")
+        for t in waiting:
+            behind = t[self.DEFERRED_BEHIND_FIELD]
+            met = bool(behind) and all(
+                state.task_dependency_satisfied(
+                    i, status_by_id.get(str(i)), settled) for i in behind)
+            if not met:
+                t.pop(self.DEFERRED_BEHIND_SATISFIED_FIELD, None)
+            elif not t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD):
+                t[self.DEFERRED_BEHIND_SATISFIED_FIELD] = stamp
+
+    def _behind_satisfied_epoch(self, task: dict, status_by_id: dict,
+                                settled) -> float | None:
+        """When the `tasks` trigger of `task`'s deferral became true: the
+        stamped moment, else now (a record the engine never stamped, e.g.
+        one written by 0.41.0). None while any id is not satisfied."""
+        behind = task.get(self.DEFERRED_BEHIND_FIELD)
+        if (not isinstance(behind, list) or not behind
+                or task.get("status", "pending") != "pending"):
+            return None
+        if not all(state.task_dependency_satisfied(
+                i, status_by_id.get(str(i)), settled) for i in behind):
+            return None
+        stamp = task.get(self.DEFERRED_BEHIND_SATISFIED_FIELD)
+        if stamp:
+            try:
+                return self._parse_iso_epoch(str(stamp))
+            except ValueError:
+                pass
+        return self._now_epoch()
+
+    def _condition_bound_epoch(self, task: dict) -> float | None:
+        """The release bound of a pending `until.cmd` deferral (`deadlineAt`,
+        else `deferredUntil`), or None when `task` has no such deferral."""
+        cond = task.get(self.DEFERRED_CONDITION_FIELD)
+        if (task.get("status", "pending") != "pending"
+                or not isinstance(cond, dict) or not task.get("deferredUntil")):
+            return None
+        return self._parse_iso_epoch(
+            cond.get("deadlineAt") or task["deferredUntil"])
+
+    def _queued_undefer_epoch(self, task_id: str) -> float | None:
+        """When the operator's queued release of `task_id` was accepted (the
+        run's clock), None when none is queued. A request queued without a
+        recorded acceptance time sorts before everything."""
         with self._undefer_lock:
             if task_id not in self._undefer_requests:
-                return False
+                return None
             accepted = self._undefer_accepted_at.get(task_id)
-        return (trigger_epoch is None or accepted is None
-                or accepted < trigger_epoch)
+        return float("-inf") if accepted is None else accepted
 
-    def _undefer_lost_to_deadline(self, tasks_doc: dict, task_id: str,
-                                  accepted: float | None) -> bool:
-        """E.3: True when `task_id` is a pending `until.cmd` deferral whose
-        release deadline (`deadlineAt`, else `deferredUntil`) is at or
-        before the moment the operator's release was accepted. Such a
-        release lost to the timeout, wherever it is drained: the selection
-        boundary must not apply it as `"operator"` before the poller
-        commits the timeout."""
+    def _first_release_trigger(
+            self, task: dict, *, status_by_id: dict, settled, now: float,
+            accepted: float | None = None, condition_at: float | None = None,
+            force_timeout: bool = False) -> tuple[str, float] | None:
+        """The trigger that released `task`'s deferral first among those
+        already met, as `(name, epoch)`; None when none has been. `accepted`
+        is the operator request's acceptance time, `condition_at` the moment
+        a poll's exit 0 was in hand, `force_timeout` a bound the deferred
+        wait slept to exactly (met without the clock having moved)."""
+        met: dict[str, float] = {}
+        tasks_at = self._behind_satisfied_epoch(task, status_by_id, settled)
+        if tasks_at is not None:
+            met["tasks"] = tasks_at
+        bound = self._condition_bound_epoch(task)
+        if bound is not None and (force_timeout or bound <= now):
+            met["timeout"] = bound
+        if accepted is not None:
+            met["operator"] = accepted
+        if condition_at is not None:
+            met["condition"] = condition_at
+        if not met:
+            return None
+        name = min(met, key=lambda k: (met[k],
+                                       self._TRIGGER_TIE_ORDER.index(k)))
+        return name, met[name]
+
+    def _undefer_lost(self, tasks_doc: dict, task_id: str,
+                      accepted: float | None, *, status_by_id: dict,
+                      settled) -> bool:
+        """E.3: True when a release other than the operator's -- the bound
+        of an `until.cmd` deferral, or the tasks it waits behind -- was met
+        at or before the moment the operator's request was accepted. Such a
+        request lost, wherever it is drained: the selection boundary must not
+        apply it as `"operator"` before the winning consumer commits."""
         if accepted is None:
             return False
         for t in tasks_doc.get("tasks", []):
-            if not (isinstance(t, dict) and str(t.get("id")) == task_id):
-                continue
-            cond = t.get(self.DEFERRED_CONDITION_FIELD)
-            if (t.get("status", "pending") != "pending"
-                    or not isinstance(cond, dict)
-                    or not t.get("deferredUntil")):
-                return False
-            deadline = self._parse_iso_epoch(
-                cond.get("deadlineAt") or t["deferredUntil"])
-            return deadline <= accepted
+            if isinstance(t, dict) and str(t.get("id")) == task_id:
+                win = self._first_release_trigger(
+                    t, status_by_id=status_by_id, settled=settled,
+                    now=self._now_epoch())
+                return win is not None and win[1] <= accepted
         return False
 
     def _apply_undefer_requests(self, only: str | None = None) -> list[str]:
@@ -1497,19 +1593,26 @@ class LoopSupervisor:
         Returns the ids actually released. `only` drains just that task's
         requests (the poller's E.3 arbitration) and leaves the rest queued
         for the selection boundary. A full drain leaves queued a request
-        that lost to an `until.cmd` deadline (`_undefer_lost_to_deadline`):
-        the poller, which runs right after it, releases that task as the
-        timeout and drains the request as a no-op."""
+        that lost to another trigger of the same deferral (`_undefer_lost`:
+        the `until.cmd` bound passed, or the tasks it waits behind were done,
+        at or before the request was accepted): the consumer that owns that
+        trigger, which runs right after it, releases the task and drains the
+        request as a no-op."""
         if not self._undefer_requests:
             return []
         doc = self.run.read_tasks()
+        status_by_id = {str(t.get("id")): t.get("status", "pending")
+                        for t in doc.get("tasks", []) if isinstance(t, dict)}
+        settled = (self._settled_petitioned_ids(doc) if only is None
+                   else frozenset())
         with self._undefer_lock:
             if not self._undefer_requests:
                 return []
             if only is None:
                 held = {tid for tid in self._undefer_requests
-                        if self._undefer_lost_to_deadline(
-                            doc, tid, self._undefer_accepted_at.get(tid))}
+                        if self._undefer_lost(
+                            doc, tid, self._undefer_accepted_at.get(tid),
+                            status_by_id=status_by_id, settled=settled)}
                 queued = [x for x in self._undefer_requests if x not in held]
                 self._undefer_requests = [x for x in self._undefer_requests
                                           if x in held]
@@ -1525,7 +1628,9 @@ class LoopSupervisor:
         for tid in dict.fromkeys(queued):
             for t in doc.get("tasks", []):
                 if (isinstance(t, dict) and str(t.get("id")) == tid
-                        and t.get("deferredUntil")):
+                        and (t.get("deferredUntil")
+                             or isinstance(t.get(self.DEFERRED_BEHIND_FIELD),
+                                           list))):
                     until = t.get("deferredUntil")
                     reason = t.get("deferredReason")
                     self._clear_deferral_record(t, drop_behind_edges=True)
@@ -1549,7 +1654,8 @@ class LoopSupervisor:
         deferral itself added, or the task would stay blocked behind tasks
         it no longer waits for."""
         for f in ("deferredUntil", "deferredReason",
-                  self.DEFERRED_CONDITION_FIELD, self.DEFERRED_BEHIND_FIELD):
+                  self.DEFERRED_CONDITION_FIELD, self.DEFERRED_BEHIND_FIELD,
+                  self.DEFERRED_BEHIND_SATISFIED_FIELD):
             task.pop(f, None)
         added = task.pop(self.DEFERRED_BEHIND_ADDED_FIELD, None)
         if drop_behind_edges and added:
@@ -8124,6 +8230,10 @@ class LoopSupervisor:
     # exactly these, so the task is not left blocked behind the tasks it no
     # longer waits for.
     DEFERRED_BEHIND_ADDED_FIELD = "deferredBehindAdded"
+    # When every id the deferral waits behind first satisfied a dependency
+    # (stamped by the engine on the write that made it so, cleared if one of
+    # them stops satisfying): the dated `tasks` trigger of the arbitration.
+    DEFERRED_BEHIND_SATISFIED_FIELD = "deferredBehindSatisfiedAt"
 
     def _apply_worker_deferred_until_tasks(
             self, payload: dict, assigned_task_id: str | None) -> list[str]:
@@ -8234,11 +8344,15 @@ class LoopSupervisor:
         return []
 
     def _apply_deferred_behind_releases(self) -> list[str]:
-        """#335 (PRD D.5): release every task whose `untilTasks` deferral is
-        over -- each id it waits behind satisfies a dependency (`completed`,
-        `validated`, or a settled petition) -- before the next selection. The
-        record's `deferredBehind` and `deferredReason` are cleared in one
-        write and `task.deferral_released` names `releasedBy: "tasks"`. A
+        """#335 (PRD D.5), arbitrated by Decision 10: release every task
+        whose `untilTasks` deferral is over -- each id it waits behind
+        satisfies a dependency (`completed`, `validated`, or a settled
+        petition) -- before the next selection, unless another trigger of the
+        same deferral was met FIRST: the bound passed before the tasks were
+        done (`_poll_deferral_conditions` releases that as a timeout), or an
+        operator's request was accepted before they were (released here as
+        `operator`). Which moment the loop happens to observe them at does
+        not matter: the tasks count from the write that made them done. A
         task whose wait cannot end (an id went dead) is left alone: it is
         blocked, which the engine's ordinary doom handling already owns.
         Writes nothing when nothing is released."""
@@ -8247,36 +8361,50 @@ class LoopSupervisor:
         status_by_id = {str(t.get("id")): t.get("status", "pending")
                         for t in tasks if isinstance(t, dict)}
         settled = self._settled_petitioned_ids(doc)
-        released: list[tuple[str, list]] = []
         now = self._now_epoch()
+        released: list[str] = []
         for t in tasks:
-            if not isinstance(t, dict):
+            if (not isinstance(t, dict)
+                    or not isinstance(t.get(self.DEFERRED_BEHIND_FIELD), list)
+                    or t.get("status") != "pending"):
                 continue
-            behind = t.get(self.DEFERRED_BEHIND_FIELD)
-            if not isinstance(behind, list) or t.get("status") != "pending":
+            tid = str(t.get("id"))
+            win = self._first_release_trigger(
+                t, status_by_id=status_by_id, settled=settled, now=now,
+                accepted=self._queued_undefer_epoch(tid))
+            if win is None:
                 continue
-            cond = t.get(self.DEFERRED_CONDITION_FIELD)
-            if isinstance(cond, dict) and t.get("deferredUntil") and (
-                    self._parse_iso_epoch(cond.get("deadlineAt")
-                                          or t["deferredUntil"]) <= now):
-                # A combined deferral whose bound (`max`/`deferredUntil`)
-                # has already passed timed out BEFORE these tasks were seen
-                # done: the first condition met wins (#329, Decision 10),
-                # so `_poll_deferral_conditions` releases it as a timeout.
-                continue
-            if all(state.task_dependency_satisfied(
-                    i, status_by_id.get(str(i)), settled) for i in behind):
-                # Also ends a combined deferral's condition and time bound:
-                # the first condition met releases the task (#329).
-                self._clear_deferral_record(t, drop_behind_edges=False)
-                released.append((str(t.get("id")), list(behind)))
-        if not released:
-            return []
+            if win[0] == "tasks" and self._release_behind(tid):
+                released.append(tid)
+            elif win[0] == "operator" and self._apply_undefer_requests(
+                    only=tid):
+                released.append(tid)
+        return released
+
+    def _release_behind(self, task_id: str) -> bool:
+        """Release `task_id` from its `untilTasks` deferral because the tasks
+        it waits behind are done: ONE write clearing the deferral record,
+        then `task.deferral_released` naming `releasedBy: "tasks"`. A queued
+        operator request that lost to this release drains as a no-op, so a
+        later deferral of the task is not released by a stale request. False
+        (nothing written) when the task is no longer in that deferral."""
+        doc = self.run.read_tasks()
+        task = next((t for t in doc.get("tasks", [])
+                     if isinstance(t, dict) and str(t.get("id")) == task_id
+                     and t.get("status") == "pending"
+                     and isinstance(t.get(self.DEFERRED_BEHIND_FIELD),
+                                    list)), None)
+        if task is None:
+            return False
+        behind = list(task[self.DEFERRED_BEHIND_FIELD])
+        # Also ends a combined deferral's condition and time bound: the
+        # first condition met releases the task (#329).
+        self._clear_deferral_record(task, drop_behind_edges=False)
         self.run.write_tasks(doc)
-        for tid, behind in released:
-            self.run.emit("task.deferral_released", taskId=tid,
-                          releasedBy="tasks", ids=behind)
-        return [r[0] for r in released]
+        self._apply_undefer_requests(only=task_id)
+        self.run.emit("task.deferral_released", taskId=task_id,
+                      releasedBy="tasks", ids=behind)
+        return True
 
     # -- #329 (PRD E.2-E.6): polling an `until.cmd` ------------------------
 
@@ -8337,6 +8465,18 @@ class LoopSupervisor:
                       releasedBy=by)
         return True
 
+    def _commit_release(self, task_id: str, trigger: str, *,
+                        fields: dict) -> bool:
+        """Commit the release of `task_id` by the trigger that won the
+        arbitration -- and only that one: `operator`, `tasks`, `condition`
+        or `timeout`. True when a release was written."""
+        if trigger == "operator":
+            return bool(self._apply_undefer_requests(only=task_id))
+        if trigger == "tasks":
+            return self._release_behind(task_id)
+        return self._release_condition_deferral(task_id, by=trigger,
+                                                fields=fields)
+
     async def _poll_deferral_conditions(
             self, force: dict[str, str] | None = None) -> list[str]:
         """E.2-E.6 (#329): act on every pending task deferred on an
@@ -8352,6 +8492,9 @@ class LoopSupervisor:
         Returns the ids released."""
         force = force or {}
         doc = self.run.read_tasks()
+        status_by_id = {str(t.get("id")): t.get("status", "pending")
+                        for t in doc.get("tasks", []) if isinstance(t, dict)}
+        settled = self._settled_petitioned_ids(doc)
         due = [t for t in doc.get("tasks", [])
                if isinstance(t, dict)
                and t.get("status", "pending") == "pending"
@@ -8362,19 +8505,17 @@ class LoopSupervisor:
             tid = str(t.get("id"))
             cond = t[self.DEFERRED_CONDITION_FIELD]
             now = self._now_epoch()
-            deadline = self._parse_iso_epoch(
-                cond.get("deadlineAt") or t["deferredUntil"])
             next_at = self._condition_next_poll_epoch(cond)
             mode = force.get(tid)
-            # E.3: an operator release queued before this task's deadline
-            # wins over the timeout and over a poll not yet run.
-            if self._operator_undefer_wins(tid, deadline):
-                if self._apply_undefer_requests(only=tid):
-                    released.append(tid)
-                continue
-            if mode == "timeout" or (mode is None and deadline <= now):
-                if self._release_condition_deferral(tid, by="timeout",
-                                                    fields={}):
+            # E.3 / Decision 10: a trigger already met before this poll could
+            # run -- the bound, the tasks it waits behind, an operator
+            # request -- releases the task; the earliest one wins.
+            win = self._first_release_trigger(
+                t, status_by_id=status_by_id, settled=settled, now=now,
+                accepted=self._queued_undefer_epoch(tid),
+                force_timeout=mode == "timeout")
+            if win is not None:
+                if self._commit_release(tid, win[0], fields={}):
                     released.append(tid)
                 continue
             if not (mode == "poll" or next_at <= now):
@@ -8393,35 +8534,14 @@ class LoopSupervisor:
             self.run.emit("task.deferral_poll", taskId=tid, pollCount=count,
                           at=utc_from_epoch(at), exitCode=result.exit_code,
                           timedOut=result.timed_out, outputTail=tail)
-            # The deadline is checked again once the poll returns: a poll
-            # that started in time but finished at or past the deadline
-            # came too late, whatever it exited with -- the release is the
-            # timeout, carrying this poll's exit code and tail.
-            late = max(self._now_epoch(), at) >= deadline
-            # E.3: the triggers are arbitrated here, on the loop thread,
-            # before any release is committed. An operator release queued
-            # while the poll ran was accepted before this result is applied,
-            # so it wins over the poll's result; against a deadline the poll
-            # overran it wins only if accepted before that deadline. The
-            # losing trigger emits nothing.
-            if self._operator_undefer_wins(tid, deadline if late else None):
-                if self._apply_undefer_requests(only=tid):
-                    released.append(tid)
-                continue
-            if late:
-                if self._release_condition_deferral(
-                        tid, by="timeout",
-                        fields={"exitCode": result.exit_code,
-                                "outputTail": tail, "pollCount": count}):
-                    released.append(tid)
-                continue
-            if result.exit_code == 0:
-                if self._release_condition_deferral(
-                        tid, by="condition",
-                        fields={"exitCode": 0, "outputTail": tail,
-                                "pollCount": count}):
-                    released.append(tid)
-                continue
+            # The triggers are arbitrated here, on the loop thread, before
+            # any release is committed, each by the moment it became true.
+            # The poll's exit 0 is in hand now; a poll that finished at or
+            # past the bound came too late (the release is the timeout,
+            # carrying this poll's exit code and tail); an operator request
+            # accepted while it ran, or tasks that finished meanwhile, came
+            # first. The losing trigger emits nothing.
+            done = max(self._now_epoch(), at)
             fresh = self.run.read_tasks()
             current = next((x for x in fresh.get("tasks", [])
                             if isinstance(x, dict)
@@ -8429,6 +8549,21 @@ class LoopSupervisor:
             live = (current or {}).get(self.DEFERRED_CONDITION_FIELD)
             if not isinstance(live, dict):
                 continue  # released (operator, tasks) while the poll ran
+            win = self._first_release_trigger(
+                current,
+                status_by_id={str(x.get("id")): x.get("status", "pending")
+                              for x in fresh.get("tasks", [])
+                              if isinstance(x, dict)},
+                settled=self._settled_petitioned_ids(fresh), now=done,
+                accepted=self._queued_undefer_epoch(tid),
+                condition_at=done if result.exit_code == 0 else None)
+            if win is not None:
+                if self._commit_release(
+                        tid, win[0],
+                        fields={"exitCode": result.exit_code,
+                                "outputTail": tail, "pollCount": count}):
+                    released.append(tid)
+                continue
             live.update(
                 pollCount=count, lastPollAt=utc_from_epoch(at),
                 lastExitCode=result.exit_code, lastOutputTail=tail,

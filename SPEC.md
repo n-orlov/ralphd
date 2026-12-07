@@ -2310,12 +2310,28 @@ past it: the task is released once, as `"operator"`, with one `task.undeferred`
 and no `task.deferral_condition_met` or `task.deferral_timed_out`. A release
 accepted after `deadlineAt` loses to the timeout and is dropped without an
 event, also when the loop drains it at the selection boundary after another
-task's worker returns: that boundary leaves such a request to the poller, which
-releases the task as `"timeout"`. A report may carry `untilTasks`
-and an object-valued `until` together: the first condition met releases the
-task (`"tasks"` or `"condition"`). The deadline still bounds such a task: once
-`deadlineAt` has passed, tasks found done afterwards do not release it as
-`"tasks"`; it is released as `"timeout"`. An early release by the condition, the
+task's worker returns: that boundary leaves such a request to the consumer that owns the
+winning trigger, which releases the task as `"timeout"` (or `"tasks"`). A report may carry `untilTasks`
+and an object-valued `until` together, and a deferral then has several ways
+out: the tasks, the condition, the bound and the operator. The first one
+actually met releases it, judged by the moment each became true and never by
+which consumer looks first or by the clock at the boundary where the loop
+looks: the tasks count from the write that made every one of them satisfy a
+dependency (the engine stamps it on the record as `deferredBehindSatisfiedAt`
+on that write and clears the stamp if one of them stops satisfying), the bound
+from `deadlineAt`, the operator from the moment the route accepted the request,
+and a poll's exit 0 from the moment the result was in hand. So tasks done at
++299 s release the task as `"tasks"` although the bound (+300 s) has passed by
+the time the loop observes it, and a request accepted after the tasks were done
+loses to them and is dropped without an event, as does one that lost to the
+bound. Moments that are equal go to the bound, then the tasks, then the
+operator, then the poll. Only the winning release is committed and recorded: one
+write and one `task.deferral_released`, with `task.undeferred`,
+`task.deferral_condition_met` or `task.deferral_timed_out` only for the winner,
+and a request that lost is drained with that release, so a later deferral of the
+task is not released by it. A record without the stamp (one written before the
+engine stamped it) counts its tasks from the moment the loop observes them.
+An early release by the condition, the
 timeout or the operator removes the `dependsOn` edges the deferral added. A
 time-string `until` is not combined with `untilTasks`. A time-only deferral
 (a string `until`, recorded as `deferredUntil`) is released as on 0.40 when its
@@ -4162,8 +4178,8 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `progress_claim` | `taskId`, `corroborated`, `deltaSize` | a worker's `progress` block (§4.5) was accepted alongside `no_verdict` -- `corroborated` iff `commit`/`file` evidence lined up with a nonzero workspace-fingerprint delta, or `external` evidence was the first of a consecutive run of tree-delta-free claims on that task; `deltaSize` is `_progress_claim_delta_size()`'s own count of changed paths (task 012, PRD requirement A.2, #156) |
 | `task.repoll_backoff` | `taskId`, `consecutiveCount`, `backoffSeconds`, `deferredUntil` | the SECOND or later consecutive re-poll on this task (PRD v0.29 requirement A.1-A.4, #279, task 001; §4.5's re-poll definition) -- `LoopSupervisor._apply_engine_repoll_backoff` deferred the task back to `pending` instead of letting the ordinary no-progress witness formula see this pass; `consecutiveCount` is the ladder position (`2`, `3`, `4`, ...), `backoffSeconds` is `min(600 * 2 ** (consecutiveCount - 2), 1800)` |
 | `deferred_wait` | `taskId`, `until`, `deadlineAt`, `boundedBy` (`"until"` \| `"poll"` \| `"deadlineAt"` \| `"steering"` \| `"abort"` \| `"undefer"`), `sleptUntil`, `waitedS` | nothing is runnable and at least one `pending` task carries `deferredUntil` (§4.5's `"deferred"` verdict, task 021) -- the engine sleeps until the earliest `deferredUntil` (or, for a condition deferral, its next poll, `"poll"`), bounded by the job's own `deadlineAt`; `boundedBy` names what actually ended the sleep (`"undefer"` when an operator's `POST /tasks/{task_id}/undefer` release cut it short) (v0.20 requirement C.1, #156, task 022) |
-| `task.deferred_until_tasks` | `task`, `ids`, `round`, `proposed`, `reason` | a worker's `verdict: "deferred"` carrying `untilTasks` (#335) was applied in one `tasks.json` write: the report's `proposed_tasks` were inserted (`proposed` lists their ids), `ids` were added to the task's `dependsOn`, and the task went back to `pending` with `deferredReason`, `deferredBehind` (the ids) and `deferralRounds` (`round`, the task's own count). It spends no progress budget, raises no tier, runs no verify and adds no strike; the approach's no-progress count is left exactly where it stood (neither raised nor reset). A task whose progress budget is spent owes a forced split, so the forced split gate refuses its deferral behind tasks through the contract ladder and nothing is written |
-| `task.deferral_released` | `taskId`, `releasedBy` (`"tasks"` \| `"condition"` \| `"timeout"` \| `"operator"`), `ids` (with `"tasks"`) | a deferral ended and the loop cleared its record before the next selection. `"tasks"`: every id an `untilTasks` deferral waits behind satisfies a dependency (`completed`/`validated`/`superseded`/a settled petition; `deferralRounds` stays, it is the cap's counter). `"condition"`: an `until.cmd` poll exited 0 (#329). `"timeout"`: `max` or `deferredUntil` passed first. `"operator"`: `POST /tasks/{task_id}/undefer`. A time-only deferral (a plain `deferredUntil`) is released as on 0.40, with a log line and no `task.deferral_released`. When a deferral was behind tasks too, an early release also drops the `dependsOn` edges it added |
+| `task.deferred_until_tasks` | `task`, `ids`, `round`, `proposed`, `reason` | a worker's `verdict: "deferred"` carrying `untilTasks` (#335) was applied in one `tasks.json` write: the report's `proposed_tasks` were inserted (`proposed` lists their ids), `ids` were added to the task's `dependsOn`, and the task went back to `pending` with `deferredReason`, `deferredBehind` (the ids), `deferralRounds` (`round`, the task's own count) and, once every id satisfies a dependency, `deferredBehindSatisfiedAt` (when they first did). It spends no progress budget, raises no tier, runs no verify and adds no strike; the approach's no-progress count is left exactly where it stood (neither raised nor reset). A task whose progress budget is spent owes a forced split, so the forced split gate refuses its deferral behind tasks through the contract ladder and nothing is written |
+| `task.deferral_released` | `taskId`, `releasedBy` (`"tasks"` \| `"condition"` \| `"timeout"` \| `"operator"`), `ids` (with `"tasks"`) | a deferral ended and the loop cleared its record before the next selection. `"tasks"`: every id an `untilTasks` deferral waits behind satisfies a dependency (`completed`/`validated`/`superseded`/a settled petition; `deferralRounds` stays, it is the cap's counter). `"condition"`: an `until.cmd` poll exited 0 (#329). `"timeout"`: `max` or `deferredUntil` passed first. `"operator"`: `POST /tasks/{task_id}/undefer`. When a deferral has several ways out the first one actually met wins (§4.5): each counts from the moment it became true, so only one release is committed and recorded, whichever order the loop observes them in. A time-only deferral (a plain `deferredUntil`) is released as on 0.40, with a log line and no `task.deferral_released`. When a deferral was behind tasks too, an early release also drops the `dependsOn` edges it added |
 | `task.deferral_poll` | `taskId`, `pollCount`, `at`, `exitCode` (`null` when killed), `timedOut`, `outputTail` | one `until.cmd` poll ran (#329); `at` is its slot on the `pollStartedAt + k * pollEvery` grid and `outputTail` is the last 2 KB of its output with known secrets redacted |
 | `task.deferral_condition_met` | `taskId`, `exitCode` (`0`), `outputTail`, `pollCount` | the poll exited 0 and released the task; `outputTail` is at most 2 KB, redacted |
 | `task.deferral_timed_out` | `taskId`, `lastExitCode`, `outputTail`, `pollCount`, `deadlineAt` | the condition never came true before `deadlineAt`; the task is released and its record keeps `deferralTimedOut` for its next prompt; `outputTail` is the last poll's, at most 2 KB, redacted |

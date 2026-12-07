@@ -17,7 +17,9 @@ and (for the exec itself) a fake spawn. Nothing sleeps.
   "operator"`;
 * a resumed engine keeps polling on the same schedule; the events carry the
   last exit code and a redacted output tail of at most 2 KB;
-* `untilTasks` and `until` together: the first condition met releases;
+* `untilTasks` and `until` together: the first condition met releases,
+  judged by the moment each became true -- never by which consumer looks first
+  or by the clock at the boundary that does (Decision 10);
 * an operator undefer accepted (through the real route) while a poll runs
   wins over that poll's exit 0 and over a deadline the poll overruns:
   exactly one release, `releasedBy: "operator"`, and no event for the losing
@@ -896,3 +898,267 @@ def test_untiltasks_with_a_time_string_until_is_still_refused():
     assert transitions.worker_deferred_report_errors(
         {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
          "until": {"cmd": CMD, "pollEvery": "30s"}})
+
+
+# -- Decision 10: the first trigger actually met wins, whenever it is observed --
+
+
+def _fix_validated_hook(sup: LoopSupervisor, then) -> None:
+    """Run `then()` right after the engine writes the fix task 003 as
+    `validated` (its verified `signal`) and before the loop's next selection
+    boundary: the window an operator's request or the clock can land in."""
+    emit = sup.run.emit
+    fired: list[int] = []
+
+    def emit_then(kind, **fields):
+        emit(kind, **fields)
+        if kind == "signal" and fields.get("taskId") == FIX and not fired:
+            fired.append(1)
+            assert next(t for t in sup.run.read_tasks()["tasks"]
+                        if t["id"] == FIX)["status"] == "validated"
+            then()
+
+    sup.run.emit = emit_then
+
+
+def _one_release(sup: LoopSupervisor, by: str) -> None:
+    """Exactly one release of `M`, by `by`, and no event for any loser."""
+    root = sup.run.root
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, by)]
+    for name, trigger in (("task.undeferred", "operator"),
+                          ("task.deferral_condition_met", "condition"),
+                          ("task.deferral_timed_out", "timeout")):
+        assert len(_events(root, name)) == (1 if by == trigger else 0), name
+    assert sup._undefer_requests == []
+    record = _record(sup)
+    for field in ("deferredUntil", "deferredCondition", "deferredBehind",
+                  "deferredBehindSatisfiedAt"):
+        assert field not in record, field
+    assert ("deferralTimedOut" in record) == (by == "timeout")
+
+
+def test_tasks_done_before_an_accepted_undefer_release_by_tasks(tmp_path):
+    """The fix task 003 is validated at +35s; the operator's request is
+    accepted (real route) at +40s, before the loop reaches a selection
+    boundary. The tasks were done first: one release by `tasks`, the request
+    drains as a no-op, no `task.undeferred`, and no poll runs."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    answers: list[tuple[int, dict]] = []
+
+    def on_sup(sup):
+        def operator_asks():
+            clock.now = NOW + 40
+            answers.append(_post_undefer_from_a_worker(sup))
+        _fix_validated_hook(sup, operator_asks)
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 35
+
+    sup, order, state = _both(
+        tmp_path, polls, clock, lambda s, p, n: _complete(FIX),
+        on_sup=on_sup, on_verify=on_verify)
+    assert state == "succeeded", sup.run.read_status()
+    assert answers == [(200, {"undeferring": True, "taskId": M})]
+    _one_release(sup, "tasks")
+    assert polls.calls == []
+    assert f"{M}:fix=validated" in order, order
+
+
+def test_tasks_done_before_the_bound_release_by_tasks_when_seen_after_it(
+        tmp_path):
+    """The fix task is validated at +299s, `max` is +300s, and the loop's
+    next selection boundary is at +301s. The tasks came first, so the
+    release is `tasks`, not `timeout`, though the bound has passed by the
+    time anything looks."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    prompts: list[str] = []
+
+    def on_sup(sup):
+        _fix_validated_hook(sup, lambda: setattr(clock, "now", NOW + 301))
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 299
+
+    sup, order, state = _both(
+        tmp_path, polls, clock, lambda s, p, n: _complete(FIX),
+        on_sup=on_sup, on_verify=on_verify, prompts=prompts)
+    assert state == "succeeded", sup.run.read_status()
+    _one_release(sup, "tasks")
+    assert polls.calls == []
+    assert not any("Your deferral condition never came true" in p
+                   for p in prompts)
+
+
+def test_an_undefer_accepted_before_the_tasks_were_done_releases_by_operator(
+        tmp_path):
+    """The control the other way round: the request is accepted at +20s,
+    while the fix task's worker runs, and the fix is validated only at +50s.
+    The operator asked first: one release by operator, none by tasks."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    answers: list[tuple[int, dict]] = []
+
+    def fix_step(sup, prompt, n):
+        clock.now = NOW + 20
+        answers.append(_post_undefer_from_a_worker(sup))
+        return _complete(FIX)
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 50
+
+    sup, order, state = _both(tmp_path, polls, clock, fix_step,
+                              on_verify=on_verify)
+    assert state == "succeeded", sup.run.read_status()
+    assert answers == [(200, {"undeferring": True, "taskId": M})]
+    _one_release(sup, "operator")
+
+
+def _arbiter(tmp_path, *, satisfied, bound, accepted, now,
+             poll_exit=None) -> LoopSupervisor:
+    """001 deferred behind 003 and on a condition, as the applier leaves it.
+    003 is made `validated` at `satisfied` seconds (None: the record is one
+    the engine never stamped), the operator's request is accepted at
+    `accepted` (None: none), and the clock then reads `now`."""
+    clock = Clock()
+    polls = Polls(_exit(0, "ready") if poll_exit is None
+                  else _exit(poll_exit, "scripted"))
+    tasks = _tasks(M, FIX)
+    tasks[0].update(
+        status="pending", dependsOn=[FIX], deferredBehind=[FIX],
+        deferredBehindAdded=[FIX], deferredReason=REASON,
+        deferredUntil=_at(bound),
+        deferredCondition={"cmd": CMD, "pollEvery": 30, "max": 300,
+                           "pollStartedAt": _at(0), "deadlineAt": _at(bound)})
+    sup = _sup(tmp_path / "run", {}, tasks, polls, clock)
+    sup.run.write_tasks({"version": 1, "tasks": tasks})
+    if satisfied is None:
+        sup.run.set_tasks_write_hook(None)
+    clock.now = NOW + (satisfied if satisfied is not None else 0)
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "validated"
+    sup.run.write_tasks(doc)
+    if accepted is not None:
+        clock.now = NOW + accepted
+        sup.request_undefer(M)
+    clock.now = NOW + now
+    sup._polls = polls  # type: ignore[attr-defined]
+    sup._clock = clock  # type: ignore[attr-defined]
+    return sup
+
+
+def _consume(sup: LoopSupervisor, order: tuple[str, ...]) -> None:
+    for step in order:
+        if step == "operator":
+            sup._apply_undefer_requests()
+        elif step == "tasks":
+            sup._apply_deferred_behind_releases()
+        else:
+            asyncio.run(sup._poll_deferral_conditions())
+
+
+_BOUNDARY = ("operator", "tasks", "poll")
+_ORDERS = [_BOUNDARY, tuple(reversed(_BOUNDARY))]
+# (satisfied, bound, accepted, now, winner): every moment in seconds.
+_CASES = [
+    pytest.param(35, 300, None, 61, "tasks", id="tasks-before-a-due-poll"),
+    pytest.param(299, 300, None, 301, "tasks", id="tasks-1s-before-bound"),
+    pytest.param(300, 300, None, 301, "timeout", id="tasks-at-the-bound"),
+    pytest.param(301, 300, None, 305, "timeout", id="bound-before-tasks"),
+    pytest.param(35, 300, 40, 61, "tasks", id="tasks-then-operator"),
+    pytest.param(40, 300, 35, 61, "operator", id="operator-then-tasks"),
+    pytest.param(35, 300, 35, 61, "tasks", id="tasks-and-operator-tie"),
+    pytest.param(301, 300, 299, 305, "operator", id="operator-then-bound"),
+    pytest.param(50, 300, 310, 320, "tasks", id="tasks-bound-operator"),
+    pytest.param(301, 300, 302, 305, "timeout", id="bound-tasks-operator"),
+    pytest.param(None, 300, None, 305, "timeout", id="unstamped-seen-late"),
+    pytest.param(None, 300, None, 100, "tasks", id="unstamped-seen-early"),
+]
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+@pytest.mark.parametrize("satisfied,bound,accepted,now,winner", _CASES)
+def test_the_earliest_trigger_wins_whichever_consumer_looks_first(
+        tmp_path, satisfied, bound, accepted, now, winner, order):
+    """Every trigger counts from the moment it became true, so the winner is
+    the same whatever order the operator, tasks and poll consumers run in
+    and however late the boundary is. Equal moments go to the bound, then
+    the tasks, then the operator."""
+    sup = _arbiter(tmp_path, satisfied=satisfied, bound=bound,
+                   accepted=accepted, now=now)
+    _consume(sup, order)
+    _one_release(sup, winner)
+    assert sup._polls.calls == []   # a release already met needs no poll
+
+
+def test_tasks_finishing_while_a_poll_runs_beat_that_polls_exit_zero(tmp_path):
+    """The tasks become done at +50s while the +31s poll is running; the
+    poll's exit 0 is in hand at +61s. The tasks came first: one release by
+    `tasks`, no condition-met event (the poll itself is recorded as a poll)."""
+    sup = _arbiter(tmp_path, satisfied=None, bound=300, accepted=None, now=31)
+    sup.run.set_tasks_write_hook(sup._stamp_deferral_satisfaction)
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "pending"
+    sup.run.write_tasks(doc)
+    clock, polls = sup._clock, sup._polls
+
+    async def poll_while_tasks_finish(cmd, *, cwd, bound_s, extra_env=None):
+        clock.now = NOW + 50
+        d = sup.run.read_tasks()
+        next(t for t in d["tasks"] if t["id"] == FIX)["status"] = "validated"
+        sup.run.write_tasks(d)
+        clock.now = NOW + 61
+        return await polls(cmd, cwd=cwd, bound_s=bound_s,
+                           extra_env=extra_env)
+
+    sup._poll_runner = poll_while_tasks_finish
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "tasks")
+    assert len(polls.calls) == 1
+    assert [e["exitCode"] for e in _events(sup.run.root,
+                                            "task.deferral_poll")] == [0]
+
+
+def test_an_undone_dependency_clears_the_satisfied_stamp_and_a_later_one_restamps(
+        tmp_path):
+    """The stamp records when EVERY id the deferral waits behind first
+    satisfied a dependency: one that stops satisfying (a reopened task)
+    clears it, and the moment it is satisfied again is the new one."""
+    sup = _arbiter(tmp_path, satisfied=35, bound=300, accepted=None, now=40)
+
+    def stamp() -> str | None:
+        return _record(sup).get("deferredBehindSatisfiedAt")
+
+    def set_fix(status: str, at: int) -> None:
+        sup._clock.now = NOW + at
+        doc = sup.run.read_tasks()
+        next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = status
+        sup.run.write_tasks(doc)
+
+    assert stamp().startswith(utc_from_epoch(NOW + 35)[:-1])
+    set_fix("pending", 50)
+    assert stamp() is None
+    set_fix("completed", 90)
+    assert stamp().startswith(utc_from_epoch(NOW + 90)[:-1])
+    set_fix("completed", 120)  # a later write keeps the first moment
+    assert stamp().startswith(utc_from_epoch(NOW + 90)[:-1])
+
+
+def test_a_lost_request_does_not_release_a_later_deferral_of_the_task(
+        tmp_path):
+    """An operator request that lost to the tasks is drained with that
+    release: the task deferring again afterwards is not released by it."""
+    sup = _arbiter(tmp_path, satisfied=35, bound=300, accepted=40, now=61)
+    _consume(sup, _BOUNDARY)
+    _one_release(sup, "tasks")
+    doc = sup.run.read_tasks()
+    m = next(t for t in doc["tasks"] if t["id"] == M)
+    m.update(deferredUntil=_at(900), deferredReason=REASON)
+    sup.run.write_tasks(doc)
+    assert sup._apply_undefer_requests() == []
+    assert _record(sup)["deferredUntil"] == _at(900)

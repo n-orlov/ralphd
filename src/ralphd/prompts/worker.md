@@ -647,7 +647,10 @@ refused then, so send the split as `proposed_tasks` without `untilTasks`. Do
 not combine `untilTasks` with a time-string `until`. You may carry an
 object-valued `until` beside `untilTasks` (a condition that can end the wait
 early); the first one met releases the task and the engine records which
-one as `releasedBy` (`tasks`, `condition`, `timeout` or `operator`). When a measuring task goes red, prefer
+one as `releasedBy` (`tasks`, `condition`, `timeout` or `operator`). "First"
+is judged by when each became true, not by when the engine looks: tasks that
+were done before the bound passed release the task as `tasks` even if the
+engine only notices after the bound. When a measuring task goes red, prefer
 `untilTasks` over fixing the problem inline: the fix is its own task, and the
 measurement is re-run once that task is done.
 
