@@ -4297,9 +4297,13 @@ class LoopSupervisor:
             #    out of inner plumbing) -- ralphctl/asyncio asked this
             #    coroutine to stop, so honour it.
             cur = asyncio.current_task()
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)) or (
+            if isinstance(exc, (KeyboardInterrupt, SystemExit,
+                                privsep.RecordWriteFault)) or (
                     isinstance(exc, asyncio.CancelledError)
                     and cur is not None and cur.cancelling() > 0):
+                # H.3: a record write that could not land is the run's
+                # resumable `record_write` fault (`run_job()`), never one
+                # more failed iteration.
                 raise
             # an engine-side iteration failure (stream error, OS error,
             # a stray cancellation) must cost one iteration, not the
@@ -5410,8 +5414,12 @@ class LoopSupervisor:
         reflect iteration runs, and `ralphctl resume` continues the same
         approach from the last record that did land (the next engine start
         re-asserts the record directory before anything else)."""
-        reason = (f"infra fault: record_write -- {fault}. The task record is "
-                  f"unchanged on disk; `ralphctl resume` continues the run.")
+        # A post-commit failure (the replacement landed, a later step of the
+        # same write failed) leaves THAT write on disk, so the reason names
+        # the last write that landed rather than claiming nothing changed.
+        reason = (f"infra fault: record_write -- {fault}. The task record "
+                  f"holds the last write that landed; `ralphctl resume` "
+                  f"continues the run.")
         self._abort_reason = reason
         self._pending_terminal = None
         log.error("%s", reason)
@@ -5440,7 +5448,11 @@ class LoopSupervisor:
                 finally:
                     # E.2: a poll is the loop's own, not any call's; none
                     # outlives the job.
-                    await self._abandon_condition_polls()
+                    late = await self._abandon_condition_polls()
+                if late is not None:
+                    # H.3: a poll's record write that could not land is the
+                    # run's `record_write` fault, however late it surfaced.
+                    raise late
                 if not (self.cfg.reflect and state != EXHAUSTED_STATE):
                     break
                 spent = await self._run_reflection()
@@ -8829,10 +8841,10 @@ class LoopSupervisor:
                 for waiter in waiters:
                     waiter.cancel()
                 await asyncio.gather(*waiters, return_exceptions=True)
-            self._raise_poll_failure()
+            await self._raise_poll_failure()
             if not finished():
                 self._start_due_condition_polls({}, released)
-        self._raise_poll_failure()
+        await self._raise_poll_failure()
         for fut, tid in owned.items():
             if not fut.cancelled() and fut.exception() is None and fut.result():
                 released.append(tid)
@@ -8866,25 +8878,48 @@ class LoopSupervisor:
             self._poll_failures.append(fut.exception())
         self._poll_bell.set()
 
-    def _raise_poll_failure(self) -> None:
-        """Raise the first failure a poll left behind (its runner faults are
-        already a not-met poll; this is a fault recording it)."""
-        if self._poll_failures:
-            failure = self._poll_failures.pop(0)
-            self._poll_failures.clear()
-            raise failure
+    async def _raise_poll_failure(self) -> None:
+        """Raise a failure a poll left behind (its runner faults are already
+        a not-met poll; this is a fault recording it).
 
-    async def _abandon_condition_polls(self) -> None:
+        H.3: the protected record's write fault (`privsep.RecordWriteFault`)
+        outranks every other failure. When one is queued it is the one
+        raised, whatever failed before it; an ordinary failure (a one-off
+        event-append `OSError`, say) is raised only once no poll still
+        running could queue one -- those polls are waited for first (each
+        is bounded; `asyncio.wait` never cancels them) -- so a sibling
+        poll's fault never hides the record that could not land."""
+        if not self._poll_failures:
+            return
+        if not self._queued_record_write_fault():
+            running = [f for f in self._poll_futures.values() if not f.done()]
+            if running:
+                await asyncio.wait(running)
+        failure = self._queued_record_write_fault() or self._poll_failures[0]
+        self._poll_failures.clear()
+        raise failure
+
+    def _queued_record_write_fault(self) -> "privsep.RecordWriteFault | None":
+        """The first protected-record write fault a poll left queued."""
+        return next((f for f in self._poll_failures
+                     if isinstance(f, privsep.RecordWriteFault)), None)
+
+    async def _abandon_condition_polls(
+            self) -> "privsep.RecordWriteFault | None":
         """The run is ending: no poll outlives it. Each runner kills its
-        process group on cancel."""
+        process group on cancel. Returns a protected-record write fault a
+        finished poll left queued and nobody raised (H.3): the caller ends
+        the run on it rather than letting it vanish with the queue."""
         futures = list(self._poll_futures.values())
         for fut in futures:
             fut.cancel()
         if futures:
             await asyncio.gather(*futures, return_exceptions=True)
+        late = self._queued_record_write_fault()
         self._poll_futures.clear()
         self._poll_future_ids.clear()
         self._poll_failures.clear()
+        return late
 
     def _condition_poll_pass(
             self, force: dict[str, str], *, skip: set[str],
@@ -9061,7 +9096,11 @@ class LoopSupervisor:
         poll is not a hat iteration and does not wait for one. Re-entrant:
         only the outermost entry runs the ticker. A fault in the ticker is
         logged, never raised into the iteration; the selection boundary
-        repeats the same poll pass and meets the same fault itself."""
+        repeats the same poll pass and meets the same fault itself. The one
+        exception is the protected record's write fault (H.3,
+        `privsep.RecordWriteFault`): the poll's record could not land, so
+        the iteration beside it does not carry on -- the fault is raised
+        here and ends the run `aborted` with `faultClass: record_write`."""
         self._poll_beside_depth += 1
         if self._poll_beside_depth > 1:
             try:
@@ -9080,6 +9119,8 @@ class LoopSupervisor:
                                                   return_exceptions=True)
             finally:
                 self._poll_beside_depth -= 1
+            if isinstance(outcome, privsep.RecordWriteFault):
+                raise outcome
             if isinstance(outcome, Exception):
                 self.run.emit(
                     "log", level="warning",

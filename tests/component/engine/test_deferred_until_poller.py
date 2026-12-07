@@ -3595,3 +3595,919 @@ def test_a_resumed_engine_that_missed_a_slot_polls_late_and_keeps_the_grid(
     _pass_at(again, clock, 45_000_000)
     assert len(polls.calls) == 1
     _assert_one_timeout(again, _at_us(45_000_000), 1)
+
+
+# -- H.3: a protected-record write that cannot land, during a condition poll ----------
+
+
+def _fail_record_writes_from_poll(monkeypatch, polls_arm_at: int,
+                                  armed: dict, *, failures: int = 2,
+                                  lock: bool = False):
+    """After poll number `polls_arm_at` starts, the next `failures` attempts
+    to write the protected record raise PermissionError (the write, then its
+    one repair-and-retry); every other write is the real one. With `lock`,
+    the last failed attempt also leaves the record's directory mode 000 --
+    unreadable, not only unwritable, at the engine's own uid. Returns the
+    list of the failed attempts."""
+    from ralphd.engine import privsep
+    real = privsep._write_protected_once
+    failed: list = []
+
+    def write(protected_path, view_path, text):
+        if armed.get("on") and len(failed) < failures:
+            failed.append(protected_path)
+            if lock and len(failed) == failures:
+                os.chmod(protected_path.parent, 0)
+            raise PermissionError(13, "record write failed")
+        return real(protected_path, view_path, text)
+
+    monkeypatch.setattr(privsep, "_write_protected_once", write)
+    return failed
+
+
+def _record_write_run(tmp_path, monkeypatch, script, *, arm_at: int,
+                      offsets=(31, 61, 91), lock: bool = False):
+    """An active worker beside a `30s / 5m` condition deferral; the record
+    write that follows poll `arm_at` fails twice. Returns (supervisor,
+    polls, failed attempts, the outcome of `run_job()`)."""
+    clock = Clock()
+    armed: dict = {}
+
+    def arm(index):
+        if index == arm_at:
+            armed["on"] = True
+
+    polls = Polls(*script, on_call=arm)
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    _active_worker(sup, clock, polls, offsets, [])
+    failed = _fail_record_writes_from_poll(monkeypatch, arm_at, armed,
+                                           lock=lock)
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    return sup, polls, failed, outcome
+
+
+def _assert_record_write_fault(sup, failed, outcome):
+    status = sup.run.read_status()
+    assert failed == [sup.run.protected_tasks_file] * 2
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert len(_events(sup.run.root, "run.fault")) == 1
+    assert _events(sup.run.root, "run.fault")[0]["faultClass"] == "record_write"
+
+
+def _resume_after_fault(sup, clock_at: float):
+    """A new engine process on the same run directory; its handlers finish
+    both tasks. Returns the supervisor (not yet run) and the record the
+    fault left on disk."""
+    left = json.loads(sup.run.protected_tasks_file.read_text())
+    clock = sup._clock
+    clock.now = NOW + clock_at
+    again = _supervisor(sup.run.root, {
+        "worker": [_complete_assigned, _complete_assigned],
+        "review": [_verified]})
+    again.iterations_used = 1
+    again._now_epoch = clock  # type: ignore[method-assign]
+    again._deadline_epoch = NOW + 10**9
+    again._poll_runner = sup._polls
+    return again, left
+
+
+def test_an_exhausted_record_write_in_a_poll_beside_a_worker_is_the_fault(
+        tmp_path, monkeypatch):
+    """The release a successful poll commits (exit 0 at +31s) cannot be
+    written, even after the repair: the supervisor sees `record_write`, not
+    an iteration that went on beside it. One run.fault, no release event,
+    and the record on disk is the last committed one."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(0, "ready")], arm_at=1)
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _events(sup.run.root, "task.deferral_released")
+    assert "deferredCondition" in _record(sup)
+
+
+def test_an_exhausted_record_write_of_a_failed_polls_bookkeeping_is_the_fault(
+        tmp_path, monkeypatch):
+    """Beyond the probe: the poll does not release, it records its own
+    bookkeeping (pollCount, lastPollAt, nextPollAt) -- that write is the one
+    that fails twice. Same fault, and the committed record has no trace of
+    the poll that could not be recorded."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=1)
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _record(sup)["deferredCondition"].get("pollCount")
+    assert not _record(sup)["deferredCondition"].get("lastPollAt")
+
+
+def test_an_exhausted_record_write_of_a_later_poll_keeps_the_earlier_one(
+        tmp_path, monkeypatch):
+    """Beyond the probe: the first poll (+30s) is recorded; the write after
+    the second (+60s) fails twice. The fault ends the run and the last
+    committed record is the first poll's."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=2)
+    _assert_record_write_fault(sup, failed, outcome)
+    assert _record(sup)["deferredCondition"]["pollCount"] == 1
+    assert len(_events(sup.run.root, "task.deferral_poll")) == 2
+
+
+def test_resume_after_a_poll_record_write_fault_uses_the_committed_record(
+        tmp_path, monkeypatch):
+    """The resumed engine reads the record the fault left (the first poll
+    recorded, the second not), picks the same deferral up on its grid and
+    finishes the run."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet"), _exit(1, "no"),
+                                _exit(0, "ready")], arm_at=2)
+    _assert_record_write_fault(sup, failed, outcome)
+    monkeypatch.undo()
+    again, left = _resume_after_fault(sup, 91)
+    committed = next(t for t in left["tasks"] if t["id"] == M)
+    assert committed["deferredCondition"]["pollCount"] == 1
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+
+
+# H.3: a sibling poll's failure never hides the record write that could not land.
+
+
+def _fail_one_poll_event(sup: LoopSupervisor, task_id: str) -> list:
+    """`task_id`'s next `task.deferral_poll` event append raises OSError once
+    (a one-off journal fault); every other event is the real one."""
+    real = sup.run.emit
+    failed: list = []
+
+    def emit(type_, **data):
+        if (type_ == "task.deferral_poll" and data.get("taskId") == task_id
+                and not failed):
+            failed.append(task_id)
+            raise OSError(5, "event append failed")
+        return real(type_, **data)
+
+    sup.run.emit = emit  # type: ignore[method-assign]
+    return failed
+
+
+class GatedPolls(Polls):
+    """`Polls` whose call number `gated` waits for `gate` before returning:
+    a poll still running when a sibling poll has already failed."""
+
+    def __init__(self, *script, gated: int, on_call=None):
+        super().__init__(*script, on_call=on_call)
+        self.gated = gated
+        self.gate: asyncio.Event | None = None
+
+    async def __call__(self, cmd, **kw):
+        result = await super().__call__(cmd, **kw)
+        if len(self.calls) == self.gated:
+            self.gate = self.gate or asyncio.Event()
+            await self.gate.wait()
+        return result
+
+
+def _two_polls_run(tmp_path, monkeypatch, *, record_at: int, emit_fails: str,
+                   beside: bool = True, gated: int | None = None,
+                   lock: bool = False):
+    """Two `30s / 5m` condition deferrals (M, then OTHER) whose polls fall due
+    together at +31s: beside an active FIX worker (`beside`), or at the
+    selection boundary after FIX's worker returned. Poll `record_at` (1 = M,
+    2 = OTHER) is followed by a record write that fails twice; the poll event
+    of task `emit_fails` fails to append once. Returns (supervisor, failed
+    record attempts, failed event appends, the outcome of `run_job()`)."""
+    clock = Clock()
+    armed: dict = {}
+
+    def arm(index):
+        if index == record_at:
+            armed["on"] = True
+
+    script = (_exit(1, "not yet"),)
+    polls = (GatedPolls(*script, gated=gated, on_call=arm) if gated
+             else Polls(*script, on_call=arm))
+
+    def fix_done(s, p):
+        clock.now = NOW + 31  # both polls are due once this worker returns
+        return _complete_assigned(s, p)
+
+    defer = lambda s, p: _reply(_defer(_cond("30s", "5m")))  # noqa: E731
+    sup = _sup(tmp_path / "run", {
+        "worker": [defer, defer, _complete_assigned if beside else fix_done,
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER, FIX), polls, clock)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    if beside:
+        async def release_gate():
+            if gated and polls.gate is not None:
+                polls.gate.set()
+            await _let_callbacks_run()
+
+        _active_worker(sup, clock, polls, (31, 61), [], tail=release_gate)
+    failed = _fail_record_writes_from_poll(monkeypatch, record_at, armed,
+                                           lock=lock)
+    appends = _fail_one_poll_event(sup, emit_fails)
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    return sup, failed, appends, outcome
+
+
+def test_a_sibling_polls_event_fault_before_it_never_hides_the_record_fault(
+        tmp_path, monkeypatch):
+    """The finding: two polls due beside an active worker; the first's poll
+    event fails to append (a one-off OSError), the second's record write
+    fails on both attempts. The supervisor sees `record_write` -- aborted,
+    one run.fault -- not a warning and a succeeded run. Neither poll reached
+    the committed record."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M)
+    assert appends == [M]
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _record(sup, OTHER)["deferredCondition"].get("pollCount")
+    assert not _record(sup, M)["deferredCondition"].get("pollCount")
+
+
+def test_a_sibling_polls_event_fault_after_it_never_hides_the_record_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the order reversed -- the first poll's record
+    write is the one that fails twice, the second poll's event append fails
+    after it. Still `record_write`, once."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=1, emit_fails=OTHER)
+    assert appends == [OTHER]
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _record(sup, M)["deferredCondition"].get("pollCount")
+
+
+def test_a_record_fault_from_a_poll_still_running_outranks_an_earlier_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the first poll's event append fails while the
+    second poll is still running (its command has not returned). That poll
+    returns later in the worker's iteration and its record write fails
+    twice: the fault is still the run's `record_write` ending."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M, gated=2)
+    assert appends == [M] and sup._polls.gate is not None
+    _assert_record_write_fault(sup, failed, outcome)
+    assert len(_events(sup.run.root, "task.deferral_poll")) == 1
+
+
+def test_at_the_selection_boundary_a_sibling_fault_never_hides_the_record_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: no hat beside -- both polls run at the selection
+    boundary after FIX's worker returned. The first poll's event append
+    fails, the second's record write fails twice: `record_write`, not an
+    engine crash on the OSError; resume reads the committed record (neither
+    poll recorded) and finishes the run."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M, beside=False)
+    assert appends == [M]
+    _assert_record_write_fault(sup, failed, outcome)
+    monkeypatch.undo()
+    again, left = _resume_after_fault(sup, 31)
+    for tid in (M, OTHER):
+        committed = next(t for t in left["tasks"] if t["id"] == tid)
+        assert not committed["deferredCondition"].get("pollCount")
+    sup._polls.script[:] = [_exit(0, "ready")]
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+
+
+def test_a_record_fault_still_queued_when_the_job_ends_is_the_fault(tmp_path):
+    """Beyond the finding: a poll whose record write failed twice finished
+    after the last caller that would raise it (the job core already chose an
+    ending, beside a sibling poll's ordinary fault). Abandoning the polls
+    does not drop it: the run ends `record_write`, with one run.fault."""
+    from ralphd.engine import privsep
+    sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
+               Polls(_exit(1)), Clock())
+    fault = privsep.RecordWriteFault(sup.run.protected_tasks_file,
+                                     PermissionError(13, "denied"))
+
+    async def core():
+        sup._poll_failures.extend([OSError(5, "event append failed"), fault])
+        return "succeeded"
+
+    sup._run_job_core = core  # type: ignore[method-assign]
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    status = sup.run.read_status()
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert len(_events(sup.run.root, "run.fault")) == 1
+    assert sup._poll_failures == []
+
+
+# H.3: the fault ending never reads the record the failed write left unreadable.
+
+
+def _locked_fault(sup, failed, outcome, planned: dict) -> None:
+    """The record_write ending with the record's directory left mode 000:
+    aborted, one run.fault, and status.json still publishes the plan phase
+    it published before the fault (`planned`) rather than re-deriving it
+    from a record nothing can read."""
+    assert os.stat(sup.run.protected_tasks_dir).st_mode & 0o777 == 0
+    _assert_record_write_fault(sup, failed, outcome)
+    status = sup.run.read_status()
+    assert status["verdict"] == "unverified" and status["endedAt"]
+    assert status["planPhase"] == planned.get("planPhase")
+
+
+def _engine_start(run_root: Path) -> None:
+    """What `engine/main.py` runs on a resumed run dir before anything reads
+    the record: re-assert the record directory."""
+    from ralphd.engine import privsep
+    privsep.migrate_task_record(RunDir(run_root))
+
+
+def _blocked_engine_start(run_root: Path) -> None:
+    """A start whose migration is blocked (task 020): it raises the
+    resumable record_write fault instead of returning with an empty mount
+    for startup to plan into."""
+    from ralphd.engine import privsep
+    with pytest.raises(privsep.RecordWriteFault) as raised:
+        _engine_start(run_root)
+    assert raised.value.FAULT_CLASS == "record_write"
+
+
+def test_an_unreadable_record_after_a_poll_write_fault_still_ends_record_write(
+        tmp_path, monkeypatch):
+    """The finding: a failed poll's bookkeeping write beside an active worker
+    fails on both attempts and leaves the record's directory unreadable. The
+    supervisor still ends the run aborted with faultClass record_write and
+    one run.fault -- the status write does not re-read the record."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=1, lock=True)
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+
+
+def test_an_unreadable_record_after_a_poll_release_write_fault_is_the_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the write that fails is the release a successful
+    poll commits (exit 0), beside the worker. Same ending; no release event,
+    and once the directory is readable again the committed record still
+    holds the deferral."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(0, "ready")], arm_at=1, lock=True)
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+    assert not _events(sup.run.root, "task.deferral_released")
+    _engine_start(sup.run.root)
+    assert "deferredCondition" in _record(sup)
+
+
+def test_an_unreadable_record_at_the_selection_boundary_is_the_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: no hat beside -- two polls at the selection
+    boundary, the first's event append fails once and the second's record
+    write fails twice, leaving the directory unreadable. Still record_write,
+    once, not an engine crash on the PermissionError."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M, beside=False,
+        lock=True)
+    assert appends == [M]
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+
+
+def test_resume_after_an_unreadable_record_fault_uses_the_committed_record(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the first poll is recorded, the write after the
+    second fails twice and locks the directory. The next engine start
+    re-asserts the directory; the resumed engine reads the record the fault
+    left (one poll recorded), polls on and finishes the run."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet"), _exit(1, "no"),
+                                _exit(0, "ready")], arm_at=2, lock=True)
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+    monkeypatch.undo()
+    _engine_start(sup.run.root)
+    again, left = _resume_after_fault(sup, 91)
+    committed = next(t for t in left["tasks"] if t["id"] == M)
+    assert committed["deferredCondition"]["pollCount"] == 1
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+
+
+# H.3: the legacy-to-mount migration reads the authoritative record, never the view.
+
+
+def _post_commit_timeout_fault(tmp_path, monkeypatch):
+    """A `30s / 1m` condition deferral beside an active worker, in the legacy
+    layout (no record mount). The +30s poll fails; past the +60s deadline the
+    timeout release is written: its replacement LANDS, the chmod after it
+    fails, and the one repaired retry fails too, leaving the record directory
+    mode 000 -- a post-commit `record_write` fault. The committed record holds
+    the timeout; the agent-readable view, never refreshed, still holds the
+    deferral. Returns (supervisor, the legacy record directory)."""
+    from ralphd.engine import privsep
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "1m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    _active_worker(sup, clock, polls, (31, 61, 91), [])
+    real_write, real_chmod = privsep._write_protected_once, os.chmod
+    seen = {"attempts": 0, "landed": 0, "chmod_failed": 0, "arm": False}
+
+    def releases_by_timeout(obj) -> bool:
+        return any(isinstance(t, dict) and t.get("id") == M
+                   and "deferralTimedOut" in t
+                   for t in (obj or {}).get("tasks", []))
+
+    def chmod(path, mode, *a, **kw):
+        if seen["arm"] and Path(path) == sup.run.protected_tasks_file:
+            seen["arm"] = False
+            seen["chmod_failed"] += 1
+            raise PermissionError(13, "chmod refused", str(path))
+        return real_chmod(path, mode, *a, **kw)
+
+    def write(protected_path, view_path, obj):
+        if not releases_by_timeout(obj):
+            return real_write(protected_path, view_path, obj)
+        seen["attempts"] += 1
+        if seen["attempts"] == 1:
+            seen["arm"] = True       # the replacement lands, its chmod fails
+            try:
+                return real_write(protected_path, view_path, obj)
+            finally:
+                seen["landed"] = int(protected_path.exists())
+        real_chmod(protected_path.parent, 0)
+        raise PermissionError(13, "record write failed")
+
+    monkeypatch.setattr(privsep, "_write_protected_once", write)
+    monkeypatch.setattr(privsep.os, "chmod", chmod)
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    monkeypatch.undo()
+    legacy = sup.run.protected_tasks_dir
+    assert seen == {"attempts": 2, "landed": 1, "chmod_failed": 1,
+                    "arm": False}
+    status = sup.run.read_status()
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert os.stat(legacy).st_mode & 0o777 == 0
+    os.chmod(legacy, 0o700)
+    committed = next(t for t in json.loads(
+        (legacy / "tasks.json").read_text())["tasks"] if t["id"] == M)
+    os.chmod(legacy, 0)
+    assert committed["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in committed
+    stale = next(t for t in json.loads(sup.run.tasks_file.read_text())[
+        "tasks"] if t["id"] == M)
+    assert "deferredCondition" in stale and "deferralTimedOut" not in stale
+    return sup, legacy
+
+
+def _mount(tmp_path, monkeypatch) -> Path:
+    from ralphd.engine import privsep
+    mount = tmp_path / "record-mount"
+    mount.mkdir()
+    monkeypatch.setenv(privsep.TASK_RECORD_DIR_ENV, str(mount))
+    return mount
+
+
+def _m(doc: dict) -> dict:
+    return next(t for t in doc["tasks"] if t["id"] == M)
+
+
+def test_an_unreadable_legacy_record_is_repaired_and_migrated_not_reseeded(
+        tmp_path, monkeypatch):
+    """The finding: resume into an empty mount while the legacy directory is
+    mode 000 after a post-commit condition-poll write fault. Startup repairs
+    the directory first, lifts the committed record (the persisted timeout,
+    no deferral) and never seeds from the stale public view; the resumed
+    engine loads that timeout, never polls again and finishes the run."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    polled = len(sup._polls.calls)
+    mount = _mount(tmp_path, monkeypatch)
+    _engine_start(sup.run.root)
+    migrated = _m(json.loads((mount / "tasks.json").read_text()))
+    assert migrated["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in migrated
+    assert not legacy.exists()
+    again, left = _resume_after_fault(sup, 91)
+    assert _m(left)["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in _m(left)
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+    assert len(sup._polls.calls) == polled
+    final = _record(again)
+    assert final["status"] == "completed"
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in final and "deferredUntil" not in final
+    assert not _events(again.run.root, "task.deferral_released")
+
+
+def test_a_failed_legacy_repair_leaves_the_mount_unseeded(tmp_path,
+                                                          monkeypatch):
+    """The finding: after the same post-commit fault the legacy directory
+    cannot be repaired, so the committed record stays unreadable. The mount
+    is not seeded from the stale view, the legacy directory is not removed,
+    and a later start that can repair it still lifts the committed timeout."""
+    from ralphd.engine import privsep
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real = privsep._repair_protected_tasks_dir
+
+    def refuse(path):
+        if Path(path) == legacy:
+            raise PermissionError(13, "repair refused")
+        real(path)
+
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", refuse)
+    _blocked_engine_start(sup.run.root)
+    assert not (mount / "tasks.json").exists()
+    assert legacy.exists()
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", real)
+    _engine_start(sup.run.root)
+    migrated = _m(json.loads((mount / "tasks.json").read_text()))
+    assert "deferredCondition" not in migrated
+    assert migrated["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+def _engine_entrypoint(tmp_path, monkeypatch, sup, built: list):
+    """Wire the engine's own entry point (`ralphd.engine.main.amain`, whose
+    return value is the process exit code) onto `sup`'s run directory: the
+    job's config dir, the env a container sets, and -- for the supervisor
+    `amain()` builds, if it gets that far -- the scripted hats that finish
+    both tasks, the fake clock at +91s and the scripted poll runner. Every
+    supervisor built is appended to `built`. Returns `amain`."""
+    from ralphd.engine import config as config_mod
+    from ralphd.engine import main as main_mod
+    from ralphd.engine import skills as skills_mod
+    from tests.conftest import (
+        DEFAULT_SUPERVISOR_CFG,
+        ScriptedRunner,
+        _no_backoff,
+        _patch_sleep_for_this_test,
+        attach_runner,
+    )
+    cfg_dir, ws = tmp_path / "cfg", tmp_path / "ws"
+    cfg_dir.mkdir(exist_ok=True)
+    ws.mkdir(exist_ok=True)
+    (cfg_dir / "prd.md").write_text("# PRD\n\nDo the thing.\n")
+    (cfg_dir / "job.yaml").write_text(json.dumps({
+        "run_id": "e2-until-poller", "on_complete": "exit", "iterations": 30,
+        "max_approaches": 1, "vigilant": False,
+        "infra_outage_budget_s": 1000.0, **DEFAULT_SUPERVISOR_CFG}))
+    for mod in (config_mod, main_mod, skills_mod):
+        monkeypatch.setattr(mod, "CONFIG_DIR", cfg_dir)
+    monkeypatch.setenv("RALPHD_RUN_DIR", str(sup.run.root))
+    monkeypatch.setenv("RALPHD_WORKSPACE_DIR", str(ws))
+    monkeypatch.setenv("RALPHD_PORT", "0")
+    monkeypatch.setenv("RALPHD_BIND", "127.0.0.1")
+    for var in ("RALPHD_HOST_WORKSPACE", "RALPHD_HOST_WORKSPACES",
+                "RALPHD_HOST_RUN_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    clock, polls = sup._clock, sup._polls
+
+    class _Resumed(LoopSupervisor):
+        def __init__(self, cfg, run, workspace):
+            super().__init__(cfg, run, workspace)
+            attach_runner(self, ScriptedRunner({
+                "worker": [_complete_assigned, _complete_assigned],
+                "review": [_verified]}))
+            self._wait_out_backoff = _no_backoff  # type: ignore[method-assign]
+            clock.now = NOW + 91
+            self._now_epoch = clock  # type: ignore[method-assign]
+            self._deadline_epoch = NOW + 10**9
+            self._poll_runner = polls
+            built.append(self)
+
+    monkeypatch.setattr(main_mod, "LoopSupervisor", _Resumed)
+    _patch_sleep_for_this_test()
+    return lambda: asyncio.run(asyncio.wait_for(main_mod.amain(), 30.0))
+
+
+def test_a_denied_legacy_repair_ends_the_real_startup_with_record_write(
+        tmp_path, monkeypatch):
+    """The finding (cure-01-01-7's verifier, at the real entry point): a
+    0.40 run dir in the legacy layout -- its committed record holds the
+    condition deferral's timeout, the stale view still holds the deferral --
+    resumed into an empty record mount while the legacy directory is mode
+    0500 and its repair (chmod) is denied.
+
+    The engine's startup ends with the resumable record_write fault: exit 1,
+    state aborted, faultClass record_write, exactly one run.fault, no
+    supervisor built so no planner ran, and no replacement plan written. The
+    mount stays empty, and the legacy record and the view are byte-for-byte
+    unchanged.
+
+    Once repair is allowed, the next start through the same entry point
+    migrates the original record, loads its timeout (never polls again and
+    never restores the deferral), resumes the same approach without
+    planning and finishes the run; only then is the legacy directory gone."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    polled = len(sup._polls.calls)
+    os.chmod(legacy, 0o500)
+    source = (legacy / "tasks.json").read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    mount = _mount(tmp_path, monkeypatch)
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    real_chmod = os.chmod
+    deny = {"on": True, "refused": 0}
+
+    def chmod(path, mode, *a, **kw):
+        if deny["on"] and Path(path) == legacy:
+            deny["refused"] += 1
+            raise PermissionError(1, "chmod refused", str(path))
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    assert deny["refused"] >= 1
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass"), status["verdict"]) == (
+        "aborted", "record_write", "unverified")
+    assert status["endedAt"] and "record_write" in status["reason"]
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+    assert not [e for e in new if _event_type(e) in (
+        "iteration", "iteration.start", "phase", "task.status")]
+    assert list(mount.iterdir()) == []
+    assert (legacy / "tasks.json").read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    assert os.stat(legacy).st_mode & 0o777 == 0o500
+    assert status.get("approach") == before.get("approach")
+
+    deny["on"] = False
+    mark = len(_events(sup.run.root))
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    assert not legacy.exists()
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    assert not [e for e in new if _event_type(e) == "run.fault"]
+    assert "planning" not in again.runner.phases_seen
+    assert again.runner.phases_seen.count("worker") >= 1
+    assert len(sup._polls.calls) == polled
+    final = _m(json.loads((mount / "tasks.json").read_text()))
+    assert final["status"] == "completed"
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in final and "deferredUntil" not in final
+    assert not _events(again.run.root, "task.deferral_released")
+
+
+@pytest.mark.parametrize("mode,record,error", [
+    (0o100, "plan", PermissionError(13, "chmod refused")),
+    (0o755, "plan", PermissionError(1, "chown refused")),
+    (0o700, "plan", OSError(30, "read-only file system")),
+    (0o100, "none", PermissionError(13, "chmod refused"))],
+    ids=["searchable-only-0100", "readable-0755", "readable-erofs",
+         "no-record-file-0100"])
+def test_any_failed_legacy_repair_leaves_the_mount_unseeded(
+        tmp_path, monkeypatch, mode, record, error):
+    """Beyond the finding: the legacy repair fails while the record behind
+    it can still be read (a mode-0100 directory is searchable; 0755/0700 are
+    readable), or is not even there. A repair that failed vouches for
+    nothing, so neither the legacy record nor the view seeds the mount, the
+    view is not refreshed, the legacy directory stays -- and a later start
+    whose repair succeeds migrates the committed record."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    committed = {"version": 1, "tasks": _tasks(M, FIX)}
+    if record == "plan":
+        atomic_write_json(legacy / "tasks.json", committed)
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    view = (root / "tasks.json").read_bytes()
+    os.chmod(legacy, mode)
+    mount = _mount(tmp_path, monkeypatch)
+    real = privsep._repair_protected_tasks_dir
+
+    def refuse(path):
+        if Path(path) == legacy:
+            raise error
+        real(path)
+
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", refuse)
+    _blocked_engine_start(root)
+    assert not (mount / "tasks.json").exists()
+    assert (root / "tasks.json").read_bytes() == view
+    assert legacy.exists()
+    assert os.stat(legacy).st_mode & 0o777 == mode
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", real)
+    _engine_start(root)
+    seeded = json.loads((mount / "tasks.json").read_text())
+    assert seeded == (committed if record == "plan"
+                      else {"version": 1, "tasks": _tasks(M)})
+    assert not legacy.exists()
+
+
+@pytest.mark.parametrize("record", [
+    '{"version": 1}', '{"version": 1, "tasks": null}', "[]",
+    '{"version": 1, "tasks": {"001": {}}}', "DIR"],
+    ids=["no-tasks-field", "null-tasks", "not-an-object", "tasks-not-a-list",
+         "record-is-a-directory"])
+def test_a_present_legacy_record_that_is_no_plan_is_not_absent(
+        tmp_path, monkeypatch, record):
+    """Beyond the finding: the legacy record exists and reads, but is not a
+    task record (no `tasks` list), or the record path is a directory. That
+    is present, not known absent: the stale view does not seed the mount and
+    the legacy directory stays."""
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    if record == "DIR":
+        (legacy / "tasks.json").mkdir()
+    else:
+        (legacy / "tasks.json").write_text(record)
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    mount = _mount(tmp_path, monkeypatch)
+    _blocked_engine_start(root)
+    assert not (mount / "tasks.json").exists()
+    assert legacy.exists()
+
+
+@pytest.mark.parametrize("repairable", [True, False],
+                         ids=["repaired", "repair-refused"])
+def test_a_mount_record_that_cannot_be_ruled_out_is_never_overwritten(
+        tmp_path, monkeypatch, repairable):
+    """Beyond the finding: the mount already holds a record but its directory
+    is mode 000, so the record cannot be seen. Startup repairs the mount and
+    looks again; if the repair fails the record still is not known absent.
+    Either way the legacy record does not overwrite it."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    atomic_write_json(legacy / "tasks.json",
+                      {"version": 1, "tasks": _tasks(M, FIX)})
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    mount = _mount(tmp_path, monkeypatch)
+    kept = {"version": 1, "tasks": _tasks(FIX)}
+    atomic_write_json(mount / "tasks.json", kept)
+    os.chmod(mount, 0)
+    if not repairable:
+        real = privsep._repair_protected_tasks_dir
+
+        def refuse(path):
+            if Path(path) == mount:
+                raise PermissionError(13, "repair refused")
+            real(path)
+
+        monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", refuse)
+        _blocked_engine_start(root)
+        os.chmod(mount, 0o700)
+        assert legacy.exists()
+    else:
+        # Task 020: the legacy record differs from the mounted one, so it
+        # was never copied and verified -- it is kept, unchanged.
+        _engine_start(root)
+        assert json.loads((legacy / "tasks.json").read_text()) == {
+            "version": 1, "tasks": _tasks(M, FIX)}
+    assert json.loads((mount / "tasks.json").read_text()) == kept
+
+
+def test_a_legacy_record_already_verified_in_the_mount_is_removed(
+        tmp_path, monkeypatch):
+    """Task 020: a start that committed the mounted copy but stopped before
+    removing the legacy directory left two equal records. The next start
+    finds the mounted record reading as exactly the legacy one, and only
+    then removes the legacy directory."""
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    plan = {"version": 1, "tasks": _tasks(M, FIX)}
+    atomic_write_json(legacy / "tasks.json", plan)
+    mount = _mount(tmp_path, monkeypatch)
+    atomic_write_json(mount / "tasks.json", plan)
+    _engine_start(root)
+    assert not legacy.exists()
+    assert json.loads((mount / "tasks.json").read_text()) == plan
+
+
+def test_a_migrated_copy_that_does_not_verify_keeps_the_source(
+        tmp_path, monkeypatch):
+    """Task 020: the migrating write lands a copy that does not read back as
+    the legacy record. The copy is withdrawn, the start ends with the
+    record_write fault and the legacy record stays; the next start migrates
+    it intact."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    plan = {"version": 1, "tasks": _tasks(M, FIX)}
+    atomic_write_json(legacy / "tasks.json", plan)
+    source = (legacy / "tasks.json").read_bytes()
+    mount = _mount(tmp_path, monkeypatch)
+    real = privsep.write_protected_tasks_json
+
+    def torn(protected_path, view_path, obj):
+        real(protected_path, view_path, obj)
+        Path(protected_path).write_text('{"version": 1, "tasks": []}')
+
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", torn)
+    _blocked_engine_start(root)
+    assert not (mount / "tasks.json").exists()
+    assert (legacy / "tasks.json").read_bytes() == source
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", real)
+    _engine_start(root)
+    assert json.loads((mount / "tasks.json").read_text()) == plan
+    assert not legacy.exists()
+
+
+def test_an_absent_legacy_record_still_seeds_the_mount_from_the_view(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the authoritative source is known to be absent (a
+    run that predates the protected record -- only the run-root file), so the
+    view is the seed."""
+    root = tmp_path / "run"
+    root.mkdir()
+    plan = {"version": 1, "tasks": _tasks(M)}
+    atomic_write_json(root / "tasks.json", plan)
+    mount = _mount(tmp_path, monkeypatch)
+    _engine_start(root)
+    assert json.loads((mount / "tasks.json").read_text()) == plan
+
+
+def test_a_legacy_dir_with_no_record_file_is_absent_so_the_view_seeds(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the legacy directory exists but holds no record
+    file -- known absent, not unreadable -- so the view seeds the mount."""
+    root = tmp_path / "run"
+    (root / ".tasks-protected").mkdir(parents=True)
+    plan = {"version": 1, "tasks": _tasks(M)}
+    atomic_write_json(root / "tasks.json", plan)
+    mount = _mount(tmp_path, monkeypatch)
+    _engine_start(root)
+    assert json.loads((mount / "tasks.json").read_text()) == plan
+
+
+def test_a_corrupt_legacy_record_is_not_absent_so_the_mount_stays_unseeded(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the legacy record exists but is not a document --
+    present and unusable is not "absent", so the stale view does not seed."""
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    (legacy / "tasks.json").write_text("{not json")
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    mount = _mount(tmp_path, monkeypatch)
+    _blocked_engine_start(root)
+    assert not (mount / "tasks.json").exists()
+    assert legacy.exists()
+
+
+def _phased_plan() -> dict:
+    phase = lambda pid, gate: {"id": pid, "title": pid, "reviewFocus": "",  # noqa: E731
+                               "gate": gate, "rounds": 0, "startHead": None,
+                               "records": []}
+    task = lambda tid, pid, status: {  # noqa: E731
+        "id": tid, "title": tid, "successCriteria": f"{tid} is done",
+        "status": status, "dependsOn": [], "phase": pid}
+    return {"version": 1, "phases": [phase("one", "passed"),
+                                     phase("two", "closed")],
+            "tasks": [task("101", "one", "validated"),
+                      task(M, "two", "pending")]}
+
+
+def test_a_status_write_over_an_unreadable_record_keeps_the_last_good_phase(
+        tmp_path):
+    """Beyond the finding, at the one status writer: with the record's
+    directory unreadable, `update_status` lands -- the engine's own record
+    read serves the last good record (never `{}`, never the agent's view),
+    so the published phase stays the one that record names."""
+    run = RunDir(tmp_path / "run")
+    run.write_tasks(_phased_plan())
+    before = run.update_status(state="running")["planPhase"]
+    assert before["id"] == "two"
+    os.chmod(run.protected_tasks_dir, 0)
+    try:
+        status = run.update_status(state="aborted", faultClass="record_write")
+        assert (status["state"], status["planPhase"]) == ("aborted", before)
+        assert run.read_status()["faultClass"] == "record_write"
+        assert [t["id"] for t in run.read_tasks()["tasks"]] == ["101", M]
+    finally:
+        os.chmod(run.protected_tasks_dir, 0o700)
+
+
+def test_a_status_write_whose_record_read_raises_keeps_the_published_phase(
+        tmp_path, monkeypatch):
+    """Beyond the finding: whatever makes the record read itself raise an
+    OSError, the status write still lands and keeps the `planPhase` this
+    file already published -- the run's fault ending never depends on a
+    record it could not write."""
+    run = RunDir(tmp_path / "run")
+    run.write_tasks(_phased_plan())
+    before = run.update_status(state="running")["planPhase"]
+
+    def unreadable():
+        raise PermissionError(13, "record unreadable")
+
+    monkeypatch.setattr(run, "read_tasks", unreadable)
+    status = run.update_status(state="aborted", faultClass="record_write")
+    assert (status["state"], status["planPhase"]) == ("aborted", before)
+    assert run.read_status()["planPhase"] == before

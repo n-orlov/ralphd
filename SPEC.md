@@ -9215,13 +9215,54 @@ and mode (root, `0700`) and retries the write once. A second failure raises
 way up can carry on as if the plan had been saved), and `run_job()` ends the
 run `aborted` with `faultClass: "record_write"` and a `reason` on
 `status.json`, a `run.fault` event carrying the same `faultClass`, no reflect
-iteration and no verdict on the work. It is an infrastructure fault:
-`ralphctl resume` continues the same approach from the last record that landed,
-and the resumed episode starts without the `faultClass` key. Proved at the
+iteration and no verdict on the work. The write may be a condition poll's
+(`until.cmd`), beside another active hat or at the selection boundary: a
+poll's recording or release that ends in the fault is raised (beside a hat, at
+the end of that hat's iteration), never logged and carried on, and that
+iteration is not recorded as a failed one. The fault outranks any other poll
+failure: when several polls fail together it is the one raised, an ordinary
+failure of a sibling poll (a one-off event-append `OSError`, say) is raised
+only once no poll still running could end in the fault, and a fault still
+queued when the job ends is raised then. The fault ending never depends on
+reading the record the failed write left behind: when the record directory is
+left unreadable, even unsearchable, the engine's own record read serves the
+last good record (never `{}` and never the agent-readable view), and the
+`status.json` write keeps the `planPhase` it already published if the record
+cannot be read at all, so the run still ends `aborted` with
+`faultClass: "record_write"` and one `run.fault`. It is an infrastructure fault:
+`ralphctl resume` continues the same approach from the last record that landed.
+Engine start re-asserts the record directory's owner and mode before anything
+reads it, the run-directory location included when there is no record mount,
+and the resumed episode starts without the `faultClass` key. When a resume
+moves a record that still lives in the run-directory location into an empty
+record mount, startup repairs that directory first and then lifts the record
+it holds; it seeds the mount from the agent-readable view only when the
+authoritative record is known to be absent (its directory or file does not
+exist). A record that exists but cannot be read, does not parse, or holds no
+`tasks` list is not absent, so a failed repair leaves the mount unseeded and
+the run-directory record in place rather than restoring a deferral the
+committed record had already released. A repair that fails leaves the mount
+unseeded and the agent-readable view unrefreshed even when the record behind
+it can still be read (a directory that is searchable but not listable, for
+example), and even when that directory holds no record file; a mount whose own record cannot be
+ruled out is never overwritten. Each of these unseeded outcomes is a blocked
+migration, and it ends the engine's startup before the API listens and before
+any hat runs: exit status 1, the run `aborted` with
+`faultClass: "record_write"` and one `run.fault`, the approach unchanged, no
+planner started and no replacement plan written. The mount stays empty and the
+run-directory record and the view are left byte for byte as they were, so a
+`ralphctl resume` whose repair succeeds migrates the original record and
+resumes the same approach. The run-directory location is removed only after
+the mounted record is committed and verified: it must read back as exactly the
+record it was copied from, or the run-directory record must be known to be
+absent. A migrated copy that does not read back as written is withdrawn and
+ends startup with the same fault, and a run-directory record that cannot be
+read, or differs from the record already in the mount, is kept. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`
 (real threads over a fake privilege layer),
 `tests/component/container/test_privsep_record_write.py` and
-`tests/component/engine/test_record_write_fault.py`.
+`tests/component/engine/test_record_write_fault.py` and, for a condition poll
+beside an active worker, `tests/component/engine/test_deferred_until_poller.py`.
 
 **An operator ruling review must honour, unforgeable from inside (#26).**
 Review trusts nothing the run itself produced — `tasks.json`, commit

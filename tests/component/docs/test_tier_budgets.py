@@ -1498,7 +1498,27 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # beside a worker, a killed poll on an odd origin, a resumed slot before
     # the deadline, a missed slot polled late), measured collect -> fast
     # 12470.
-    "fast": {"tests": 12470, "modules": 651},
+    # cure-01-01-6: +4 test_deferred_until_poller.py nodes (an exhausted
+    # protected-record write during a condition poll beside a worker: the
+    # release, the bookkeeping, a later poll, resume), measured collect ->
+    # fast 12474.
+    # cure-01-01-6 retry: +5 test_deferred_until_poller.py nodes (a sibling
+    # poll's fault never hides the record_write fault: before it, after it,
+    # still running, at the selection boundary, queued at job end),
+    # measured collect -> fast 12479.
+    # cure-01-01-6 second retry: +6 test_deferred_until_poller.py nodes (the
+    # record_write ending over an unreadable record dir: bookkeeping, release,
+    # selection boundary, resume, the status write twice), measured collect -> fast 12485.
+    # cure-01-01-7: +5 test_deferred_until_poller.py nodes (the legacy-to-mount
+    # migration: repair first, seed only from a known-absent record), measured collect -> fast 12490.
+    # cure-01-01-7 retry: +7 test_deferred_until_poller.py nodes (a present
+    # legacy record that is no plan; a mount record that cannot be ruled out),
+    # measured collect -> fast 12497.
+    # cure-01-01-7 retry 2: +4 test_deferred_until_poller.py nodes (any failed
+    # legacy repair leaves the mount unseeded), measured collect -> fast 12501.
+    # Task 020: +3 test_deferred_until_poller.py nodes (a denied legacy repair
+    # ends the real startup; verified-before-removal), measured collect -> fast 12504.
+    "fast": {"tests": 12504, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1536,7 +1556,21 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # 018: the +18 poller tests (the docs nodes are not smoke) -> smoke 10328.
     # 019: the same +38 -> smoke 10366.
     # cure-01-01-3: the same +7 -> smoke 10373.
-    "smoke": {"tests": 10373, "modules": 520},
+    # cure-01-01-6: the same +4 -> smoke 10377.
+    # cure-01-01-6 retry: the same +5 -> smoke 10382.
+    # cure-01-01-6 second retry: +6 test_deferred_until_poller.py nodes (the
+    # record_write ending over an unreadable record dir: bookkeeping, release,
+    # selection boundary, resume, the status write twice), measured collect -> smoke 10388.
+    # cure-01-01-7: +5 test_deferred_until_poller.py nodes (the legacy-to-mount
+    # migration: repair first, seed only from a known-absent record), measured collect -> smoke 10393.
+    # cure-01-01-7 retry: +7 test_deferred_until_poller.py nodes (a present
+    # legacy record that is no plan; a mount record that cannot be ruled out),
+    # measured collect -> smoke 10400.
+    # cure-01-01-7 retry 2: +4 test_deferred_until_poller.py nodes (any failed
+    # legacy repair leaves the mount unseeded), measured collect -> smoke 10404.
+    # Task 020: +3 test_deferred_until_poller.py nodes (a denied legacy repair
+    # ends the real startup; verified-before-removal), measured collect -> smoke 10407.
+    "smoke": {"tests": 10407, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1806,7 +1840,17 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # 018: the same +18 and +3 -> component 10750.
     # 019: the same +38 -> component 10788.
     # cure-01-01-3: the same +7 -> component 10795.
-    "component": {"tests": 10795, "modules": 566},
+    # cure-01-01-6: the same +4 -> component 10799.
+    # cure-01-01-6 retry: the same +5 -> component 10804.
+    # cure-01-01-6 second retry: +6 test_deferred_until_poller.py nodes (the
+    # record_write ending over an unreadable record dir: bookkeeping, release,
+    # selection boundary, resume, the status write twice), measured collect -> component 10810.
+    # cure-01-01-7: +5 test_deferred_until_poller.py nodes (the legacy-to-mount
+    # migration: repair first, seed only from a known-absent record), measured collect -> component 10815.
+    # cure-01-01-7 retry: +7 test_deferred_until_poller.py nodes -> component 10822.
+    # cure-01-01-7 retry 2: +4 test_deferred_until_poller.py nodes -> component 10826.
+    # Task 020: +3 test_deferred_until_poller.py nodes -> component 10829.
+    "component": {"tests": 10829, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

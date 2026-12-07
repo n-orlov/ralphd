@@ -2022,7 +2022,22 @@ waiting thread never mistakes another window's raise for "no boundary". A
 protected task-record write that meets `PermissionError` re-asserts the record
 directory's owner and mode and retries once; a second failure ends the run
 `aborted` with fault class `record_write` (status and the `run.fault` event), an
-infrastructure fault that `resume` continues. If started without
+infrastructure fault that `resume` continues. That ending never re-reads a record
+the failure left unreadable (the engine's record read serves the last good record,
+and the status write keeps its published `planPhase`), and engine start re-asserts
+the record directory's owner and mode before anything reads it. A resume that moves
+a record from the run-directory location into an empty record mount repairs that
+directory first and seeds the mount from the agent-readable view only when the
+authoritative record is known to be absent (no directory or file), never when it
+exists but cannot be read, parsed or holds no `tasks` list. If that repair fails,
+the mount stays unseeded and the view unrefreshed even when the record is still
+readable. An unseeded mount is a blocked migration: startup ends before the API
+listens and before any hat runs, with the run `aborted` and fault class
+`record_write` (one `run.fault`, the approach unchanged, both copies left as they
+were), and the next start whose repair succeeds migrates the original record. The
+run-directory location is removed only after the mounted copy reads back as
+exactly the record it came from (or that record is known to be absent); a copy
+that does not verify is withdrawn and ends startup the same way. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.
