@@ -1854,7 +1854,9 @@ and to `on_complete_cmd`, all spawned through
 therefore cannot kill the supervisor. The engine raises its effective UID back to
 0 only inside `root_for_write()` for specific writes and reads; those windows are
 serialised by one process-wide re-entrant lock and a depth counter, so threads
-never interleave and a nested window restores only at its outermost exit. A
+never interleave and a nested window restores only at its outermost exit; the
+separation check runs under that lock, for the outermost window only, so a
+waiting thread never mistakes another window's raise for "no boundary". A
 protected task-record write that meets `PermissionError` re-asserts the record
 directory's owner and mode and retries once; a second failure ends the run
 `aborted` with fault class `record_write` (status and the `run.fault` event), an

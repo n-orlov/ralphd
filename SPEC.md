@@ -8798,7 +8798,12 @@ records from `asyncio.to_thread` as well as from the loop, so
 `privsep.root_for_write()` is a process-wide critical section: one re-entrant
 lock plus a depth counter. Windows on different threads run one after another,
 and a window nested on one thread restores the agent uid only at the outermost
-exit, so no body ever runs with the uid dropped out from under it. Nothing
+exit, so no body ever runs with the uid dropped out from under it. The
+separation check (`privsep.separated()`, which reads the live credentials and
+so answers False while any window holds the raise) runs only once the lock is
+held, and only for the outermost window: a second thread waits for the first
+window's restore and then raises for itself, and a nested window yields
+`elevated=True` without re-checking. Nothing
 about who may be root changes: the raise still happens only inside the engine
 process and the agent uid is restored the moment the last window closes. When
 a write of the protected task record meets `PermissionError`,

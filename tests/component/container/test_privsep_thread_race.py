@@ -16,6 +16,11 @@ timing. H.2 serialises the windows (a process-wide re-entrant lock plus a depth
 counter): the two interleaving tests below passed as strict xfails while the
 race existed and now pass outright, and the stress and nesting tests that
 follow fail with the lock or the depth counter reverted.
+
+The fake layer holds the whole real/effective/saved triple and the REAL
+`privsep.separated()` reads it: while one window is open that check answers
+False, so a window that consulted it before taking the lock would run its body
+unraised -- the second-writer test below fails on exactly that ordering.
 """
 
 from __future__ import annotations
@@ -47,28 +52,43 @@ def _yield_until(predicate, spins: int = 20000) -> bool:
 
 
 class FakePrivilegeLayer:
-    """The process's effective uid, held once for all threads."""
+    """The process's real/effective/saved uid triple, held once for all
+    threads -- exactly the shape `separate_engine_identity()` leaves a
+    separated engine in (real and saved root, effective the agent's)."""
 
     def __init__(self) -> None:
-        self.euid = AGENT_UID
+        self.ruid, self.euid, self.suid = 0, AGENT_UID, 0
         self.calls: list[tuple[int, int, int]] = []
         self.raises = 0
+
+    def getresuid(self) -> tuple[int, int, int]:
+        return self.ruid, self.euid, self.suid
 
     def setresuid(self, ruid: int, euid: int, suid: int) -> None:
         self.calls.append((ruid, euid, suid))
         os.sched_yield()  # a scheduling point on every uid change
-        self.euid = euid
+        if ruid != -1:
+            self.ruid = ruid
+        if suid != -1:
+            self.suid = suid
+        if euid != -1:
+            self.euid = euid
         if euid == 0:
             self.raises += 1  # counted once the raise has taken effect
 
 
 @pytest.fixture
 def layer(monkeypatch) -> FakePrivilegeLayer:
+    """Fake process credentials under the REAL `privsep.separated()`: it
+    reads them through `os.getresuid()`, so while any window is open it
+    answers False exactly as it does on a live engine. Only the account
+    lookup is pinned (no `agent` account need exist on the test host)."""
     fake = FakePrivilegeLayer()
-    monkeypatch.setattr(privsep, "separated", lambda: True)
     monkeypatch.setattr(privsep, "agent_identity",
                         lambda: SimpleNamespace(uid=AGENT_UID, gid=AGENT_UID))
+    monkeypatch.setattr(privsep.os, "getresuid", fake.getresuid)
     monkeypatch.setattr(privsep.os, "setresuid", fake.setresuid)
+    assert privsep.separated() is True  # the resting shape is separated
     return fake
 
 
@@ -116,7 +136,8 @@ def test_a_thread_in_its_window_keeps_root_when_another_thread_restores(
         try:
             a_in.wait(_BOUND)
             b_started.set()
-            with privsep.root_for_write():
+            with privsep.root_for_write() as elevated:
+                seen["b_elevated"] = elevated
                 a_restored.wait(_BOUND)
                 seen["b_inside_window"] = layer.euid
         except BaseException as exc:  # pragma: no cover - surfaced below
@@ -131,15 +152,72 @@ def test_a_thread_in_its_window_keeps_root_when_another_thread_restores(
     assert not errors
     assert "b_inside_window" in seen
     # B is still inside its raised window: it must still be root.
+    assert seen["b_elevated"] is True
     assert seen["b_inside_window"] == 0
 
 
 def test_an_outer_window_keeps_root_after_a_nested_window_exits(layer):
-    with privsep.root_for_write():
-        with privsep.root_for_write():
+    with privsep.root_for_write() as outer:
+        with privsep.root_for_write() as inner:
+            assert (outer, inner) == (True, True)
             assert layer.euid == 0
         assert layer.euid == 0
     assert layer.euid == AGENT_UID
+
+
+def test_a_second_writer_waits_for_the_first_restore_and_stays_root(layer):
+    """H.2 under the real separation check: while thread A holds the raise,
+    `separated()` reads euid 0 and answers False, so a writer that consulted
+    it before taking the lock would skip the wait and run unraised. Thread B
+    must instead block until A's window has closed, report `elevated=True`,
+    and read root at its entry and at its last line -- not the agent uid A's
+    restore left behind."""
+    a_in, b_calling = threading.Event(), threading.Event()
+    order: list[str] = []
+    seen: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def thread_a() -> None:
+        try:
+            with privsep.root_for_write() as elevated:
+                seen["a_elevated"] = elevated
+                a_in.set()
+                b_calling.wait(_BOUND)
+                # B is now calling root_for_write(); give it every chance to
+                # get in while A's window is open.
+                _yield_until(lambda: "b_enter" in order, spins=200000)
+                order.append("a_exit")
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    def thread_b() -> None:
+        try:
+            a_in.wait(_BOUND)
+            b_calling.set()
+            with privsep.root_for_write() as elevated:
+                order.append("b_enter")
+                seen["b_elevated"] = elevated
+                seen["b_at_entry"] = layer.euid
+                # Let A finish (or not) before B's last checkpoint.
+                _yield_until(lambda: "a_exit" in order, spins=200000)
+                seen["b_at_exit"] = layer.euid
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=thread_a),
+               threading.Thread(target=thread_b)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(_BOUND * 3)
+    assert not errors
+    assert not any(t.is_alive() for t in threads)
+    assert seen["a_elevated"] is True
+    assert order == ["a_exit", "b_enter"]  # B waited for A's window to close
+    assert seen["b_elevated"] is True
+    assert (seen["b_at_entry"], seen["b_at_exit"]) == (0, 0)
+    assert layer.euid == AGENT_UID
+    assert layer.raises == 2  # each window raised once, one after the other
 
 
 def test_concurrent_windows_on_many_threads_never_see_a_dropped_uid(layer):
@@ -186,9 +264,10 @@ def test_concurrent_windows_on_many_threads_never_see_a_dropped_uid(layer):
 def test_a_nested_raise_restores_only_at_the_outermost_exit(layer):
     """H.2: three levels deep on one thread; the agent uid comes back
     exactly once, at the outermost exit, and each inner exit leaves root."""
-    with privsep.root_for_write():
-        with privsep.root_for_write():
-            with privsep.root_for_write():
+    with privsep.root_for_write() as one:
+        with privsep.root_for_write() as two:
+            with privsep.root_for_write() as three:
+                assert (one, two, three) == (True, True, True)
                 assert layer.euid == 0
             assert layer.euid == 0
         assert layer.euid == 0

@@ -310,6 +310,8 @@ _write_root_owned_json_warned = False
 # is held.
 _window_lock = threading.RLock()
 _window_depth = 0
+# The agent uid the outermost open window restores on exit.
+_window_restore_uid = -1
 
 
 @contextlib.contextmanager
@@ -332,12 +334,7 @@ def root_for_write() -> Iterator[bool]:
     a file the engine's EFFECTIVE uid cannot open either, which is the whole
     reason the read has to borrow the same raise).
     """
-    if not separated():
-        yield False
-        return
-    agent = agent_identity()
-    assert agent is not None  # separated() is False without one
-    global _window_depth
+    global _window_depth, _window_restore_uid
     # H.2: the effective uid is one value for the whole process, so a window
     # is a process-wide critical section. The re-entrant lock makes windows
     # on different threads run one after another (the second thread waits
@@ -347,16 +344,39 @@ def root_for_write() -> Iterator[bool]:
     # the body that was still open. Nothing here widens who may be root: the
     # raise still happens only inside the engine process, never across a
     # fork, and the agent uid is restored the moment the last window closes.
+    #
+    # The separation check runs only AFTER the lock is held, and only for
+    # the outermost window. `separated()` reads the live credentials, and
+    # while any window is open the effective uid is 0, so it answers False:
+    # checked before the lock, a second thread would skip the wait and run
+    # its body unraised (then see the agent uid once the first window
+    # closed), and a nested window would report `elevated=False`. Under the
+    # lock at depth 0 no window is open, so the check sees the true resting
+    # credentials; at depth > 0 this thread already holds the raise.
     with _window_lock:
         if _window_depth == 0:
-            os.setresuid(0, 0, 0)
-        _window_depth += 1
-        try:
-            yield True
-        finally:
-            _window_depth -= 1
-            if _window_depth == 0:
-                os.setresuid(0, agent.uid, 0)
+            if not separated():
+                raised = False
+            else:
+                agent = agent_identity()
+                assert agent is not None  # separated() is False without one
+                os.setresuid(0, 0, 0)
+                _window_restore_uid = agent.uid
+                raised = True
+        else:
+            raised = True  # nested inside this thread's open raised window
+        if raised:
+            _window_depth += 1
+            try:
+                yield True
+            finally:
+                _window_depth -= 1
+                if _window_depth == 0:
+                    os.setresuid(0, _window_restore_uid, 0)
+            return
+    # The documented degrade (no boundary): nothing is raised, so nothing
+    # needs serialising, and the body runs outside the lock as it always did.
+    yield False
 
 
 def write_root_owned_json(path: Path, obj: Any) -> None:
