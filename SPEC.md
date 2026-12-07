@@ -2339,9 +2339,15 @@ which consumer looks first or by the clock at the boundary where the loop
 looks: the tasks count from the moment the write that made every one of them
 satisfy a dependency landed on the record (the engine stamps it as
 `deferredBehindSatisfiedAt`, read from the clock at the instant the authoritative
-record replaced the old one -- before the agent-readable view copy is refreshed,
-so a slow refresh moves nothing -- and written again; a request accepted or a
-bound reached while the write was still landing comes before the tasks; it clears the stamp if one of them stops satisfying), the
+record first replaced the old one and written into the record at once, inside the
+same write, before the record's chmod and before the agent-readable view copy is
+refreshed -- so neither a slow or interrupted refresh nor a repair-and-retry of
+the write moves it, and a resumed engine reads that moment; nothing is stamped
+before the write, so the stamp never predates the record's landing, and an engine
+stopped between the replacement and the stamped write leaves the record unstamped,
+the resumed loop counting the tasks from when it observes them; a request accepted
+or a bound reached while the write was still landing comes before the tasks; it
+clears the stamp if one of them stops satisfying), the
 bound from `deadlineAt`, the operator from the moment the route accepted the
 request, and a poll's exit 0 from the moment the result was in hand (read as
 soon as the poll returns, before the loop records the poll, so a request

@@ -11441,10 +11441,12 @@ class RunDir:
     # Called with the document about to be written, by `write_tasks`, so the
     # loop can stamp when a deferral's dependencies came to be satisfied (the
     # first-release-wins arbitration reads the stamp). It may return a
-    # callable, which `write_tasks` runs once the record has landed; when
-    # that returns True it changed the document (the stamp, now the moment
-    # the write committed) and `write_tasks` writes it again. `None` until
-    # the loop registers itself (`set_tasks_write_hook`).
+    # callable, which `write_tasks` runs with the clock read at the first
+    # replacement of the protected record (`privsep.on_record_landed`);
+    # when that returns True it changed the document (stamped the moment
+    # the record committed) and the write lands it at once, before the view
+    # refresh. `None` until the loop registers itself
+    # (`set_tasks_write_hook`).
     _tasks_write_hook: object | None = field(default=None, repr=False,
                                              compare=False)
 
@@ -11844,19 +11846,28 @@ class RunDir:
                      if self._tasks_write_hook is not None else None)
         landed: list[float] = []
         clock = getattr(at_commit, "now", None)
-        if callable(clock):
+        if callable(at_commit) and callable(clock):
             # The moment the authoritative record committed is read at the
-            # `os.replace` onto the protected path, before the view copy is
-            # refreshed: a slow refresh must not move it.
-            with privsep.on_record_landed(lambda: landed.append(clock())):
+            # FIRST `os.replace` of this content onto the protected path --
+            # before its chmod and the view refresh, and never again on a
+            # repair-and-retry: a slow refresh or a retry must not move it.
+            # The hook stamps that moment into `data`, and the write lands
+            # the stamped record before the view refresh, so an
+            # interruption after the replacement leaves it on disk.
+            def on_landed() -> bool:
+                if not landed:
+                    landed.append(clock())
+                return bool(at_commit(landed[0]))
+
+            with privsep.on_record_landed(on_landed):
                 privsep.write_protected_tasks_json(
                     self.protected_tasks_file, self.tasks_file, data)
         else:
             privsep.write_protected_tasks_json(
                 self.protected_tasks_file, self.tasks_file, data)
-        if callable(at_commit) and at_commit(landed[-1] if landed else None):
-            # The hook re-stamped the document with the moment the record
-            # landed (see `_tasks_write_hook`): land that too.
+        if callable(at_commit) and not landed and at_commit(None):
+            # The write path reported no landing (a substituted writer):
+            # the hook stamped the clock as read now; land that too.
             privsep.write_protected_tasks_json(
                 self.protected_tasks_file, self.tasks_file, data)
         # PRD v0.37 F.2: `status.json`'s `planPhase` follows the plan --

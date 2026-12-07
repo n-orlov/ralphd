@@ -1747,3 +1747,24 @@ def test_the_lifecycle_flowchart_sends_a_judge_entered_with_a_blocked_task_to_de
         exits = [ln for ln in chart.splitlines()
                  if re.match(rf"\s*{judge}\s*-->\|.*\|\s*DeadEnd\b", ln)]
         assert exits and all("blocked" in ln for ln in exits), judge
+
+
+# -- cure-01-01-2 retry: the tasks stamp is the record's first landing, ------
+# -- written before the view refresh, never a moment before the landing ------
+
+_STAMP_DOCS = (("SPEC.md", "`deferredBehindSatisfiedAt`, read from the clock"),
+               ("docs/solution-tech-spec.md", "stamped on the record as `deferredBehindSatisfiedAt`"),
+               ("docs/api.md", "recorded on the task as `deferredBehindSatisfiedAt`"))
+
+
+@pytest.mark.parametrize("rel,anchor", _STAMP_DOCS, ids=[r for r, _ in _STAMP_DOCS])
+def test_the_tasks_stamp_docs_name_the_first_landing_written_before_the_refresh(rel, anchor):
+    # the code: `RunDir.write_tasks` keeps the first `on_record_landed` moment, and
+    # `privsep._write_protected_once` lands the stamped record before the chmod/view
+    flat = " ".join((REPO_ROOT / rel).read_text().split())
+    near = flat[max(0, flat.index(anchor) - 300):][:1200]
+    assert re.search(r"first (replaced|landed)", near), (rel, near)
+    assert re.search(r"repair-and-retry", near), (rel, near)
+    assert re.search(r"before the (agent-readable )?view", near), (rel, near)
+    assert re.search(r"never (predates|a moment before) the (record's )?landing", near), (rel, near)
+    assert not re.search(r"then written again|and written again", near), (rel, near)

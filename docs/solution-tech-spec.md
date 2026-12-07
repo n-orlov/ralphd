@@ -356,7 +356,7 @@ after the deadline loses to the timeout, at the selection boundary too. An `unti
 the first condition met releases it: every trigger counts from the moment it
 became true (the tasks from the moment the write that made them done landed,
 stamped on the record as `deferredBehindSatisfiedAt` to the microsecond from
-the clock read at the instant the authoritative record replaced the old one, before the view copy is refreshed, then written again; the bound; the
+the clock read at the instant the authoritative record first replaced the old one, written into the record within the same write, before its chmod and before the view refresh, so a repair-and-retry or an interrupted refresh keeps it and the stamp never predates the landing (a stop between the replacement and the stamped write leaves no stamp, and the resumed loop counts the tasks from when it observes them); the bound; the
 operator's acceptance; a poll's exit 0 as soon as the poll returns, before it is
 recorded; a bound is recorded as `deferredUntil`/`deadlineAt` at the instant
 given, to the microsecond when it is not a whole second, and so are a

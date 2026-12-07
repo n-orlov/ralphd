@@ -1465,7 +1465,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # left unreachable while parked is never reviewed or judged) -> 12308.
     # cure-01-01-2: +7 poller tests at 486af1c10, left unbumped there (the
     # ratchet red) -> fast 12315, smoke 10229, component 10640.
-    "fast": {"tests": 12315, "modules": 651},
+    # cure-01-01-2 retry: +11 poller tests, +3 docs tests -> fast 12329,
+    # smoke 10240, component 10654.
+    "fast": {"tests": 12329, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1496,7 +1498,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-05 retry 2: +9 smoke cases in test_docs_semantics.py and
     # test_review_state_key_edges.py (a plan left unreachable while parked is never
     # reviewed) -> 10222.
-    "smoke": {"tests": 10229, "modules": 520},
+    "smoke": {"tests": 10240, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1758,7 +1760,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-05 retry 2: +10 cases in test_docs_semantics.py and +13 in
     # test_review_state_key_edges.py (a plan left unreachable while parked is never reviewed
     # or judged) -> 10633.
-    "component": {"tests": 10640, "modules": 566},
+    "component": {"tests": 10654, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
