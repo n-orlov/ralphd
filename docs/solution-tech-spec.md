@@ -319,7 +319,13 @@ Task deferral is an attribute, not a task status. A `pending` task can carry
 `deferredUntil`/`deferredReason` (from a worker's `verdict: "deferred"` report or
 the engine's re-poll backoff, capped at the job deadline). The scheduler skips
 the task until then, and `ralphctl undefer` or the hub's **Undefer now** button
-clears it early. Likewise `progressBudget` tracks the in-progress task's
+clears it early. A worker can also defer a task behind other tasks
+(`untilTasks`, #335): one `tasks.json` write inserts the report's
+`proposed_tasks`, adds the ids to the task's `dependsOn` and records
+`deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it
+(`task.deferral_released`, `releasedBy: "tasks"`) once every id has completed.
+A task may do this `defer_behind_tasks_cap` (default 3) times, and none of it
+spends progress budget, tier, verify, strikes or the no-progress count. Likewise `progressBudget` tracks the in-progress task's
 corroborated-progress allowance without changing its status.
 
 An **iteration** is a numbered agent invocation with its own transcript; its

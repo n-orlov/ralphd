@@ -1682,6 +1682,11 @@ HAT_SCHEMAS: dict[str, dict] = {
             "task_id": {"type": "string"},
             "reason": {"type": "string"},
             "until": {"type": "string"},
+            # #335 (PRD D): OPTIONAL, only meaningful on `verdict:
+            # "deferred"` -- the task ids the assigned task waits behind
+            # (see `worker_deferred_report_errors`, `plan_ingestion.
+            # lint_until_tasks`). Only the outer TYPE is checked here.
+            "untilTasks": {"type": "array"},
             "notes": {"type": "string"},
             # Task 021 (requirement N, #102): an OPTIONAL split proposal --
             # "the assigned task is too big; here is how I'd break it up" --
@@ -2215,6 +2220,22 @@ def worker_deferred_report_errors(payload: Any) -> list[str]:
     if not isinstance(payload, dict) or payload.get("verdict") != "deferred":
         return []
     errors = []
+    if "untilTasks" in payload:
+        # #335: a task deferral. `until` is not required (the tasks are the
+        # release condition) and the two are not combined here.
+        until_tasks = payload.get("untilTasks")
+        if (not isinstance(until_tasks, list) or not until_tasks
+                or any(not isinstance(i, str) or not i.strip()
+                       for i in until_tasks)):
+            errors.append("verdict 'deferred' requires 'untilTasks' to be a "
+                          "non-empty list of task ids")
+        if payload.get("until") is not None:
+            errors.append("verdict 'deferred' carries 'untilTasks' or "
+                          "'until', not both")
+        reason = payload.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append("verdict 'deferred' requires a non-empty reason")
+        return errors
     until = payload.get("until")
     if not isinstance(until, str) or not until.strip():
         errors.append("verdict 'deferred' requires a non-empty ISO-8601 'until'")

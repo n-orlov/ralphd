@@ -564,6 +564,12 @@ class JobConfig:
     # resets per approach instead of an unbounded escape from the
     # 3-iteration no-progress guard.
     worker_repoint_budget_per_approach: int = 3
+    # #335 (PRD D.4): the maximum number of times ONE task may defer behind
+    # other tasks (a worker `verdict: "deferred"` carrying `untilTasks`). The
+    # next deferral is refused through the contract ladder and the task is
+    # back on ordinary progress accounting. Counted per task on its own
+    # record (`deferralRounds`), so it survives a resumed process.
+    defer_behind_tasks_cap: int = 3
     # Task 020 (PRD requirement L, #101): the opt-in peer VERDICT gate.
     # OFF by default -- `transitions.table_for(vigilant)` (no extra
     # arguments) stays byte-identical to today's table whenever this

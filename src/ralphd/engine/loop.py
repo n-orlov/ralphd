@@ -7826,6 +7826,15 @@ class LoopSupervisor:
         errors = transitions.worker_deferred_report_errors(payload)
         if errors:
             return errors
+        if not isinstance(payload, dict) or payload.get("verdict") != "deferred":
+            # A contract re-ask answered with another verdict: this ladder
+            # is repairing a deferral report, so say so rather than apply
+            # a half-formed one.
+            return ["this reply is being checked as a `verdict: "
+                    "\"deferred\"` report; answer with a valid one"]
+        if "untilTasks" in payload:
+            return self._apply_worker_deferred_until_tasks(
+                payload, assigned_task_id)
         # v0.20 task 022 (PRD requirement C.1, #156): an `until` past the
         # job's own `deadlineAt` is refused HERE, at the contract -- never
         # written to the task's record -- because task 022's own sleep
@@ -7875,6 +7884,139 @@ class LoopSupervisor:
                       f"{until}: {reason} (task 021, requirement C.1, "
                       "#156); moved behind every runnable task"))
         return []
+
+    # #335: the per-task deferral-behind-tasks record. `deferredBehind` is the
+    # list of ids the task currently waits behind (present only while the
+    # deferral is open; the same ids are in its `dependsOn`, which is what
+    # actually keeps the scheduler from offering it), `deferralRounds` is how
+    # many such deferrals the task has made in its life (the cap's counter).
+    DEFERRED_BEHIND_FIELD = "deferredBehind"
+    DEFERRAL_ROUNDS_FIELD = "deferralRounds"
+
+    def _apply_worker_deferred_until_tasks(
+            self, payload: dict, assigned_task_id: str | None) -> list[str]:
+        """#335 (PRD D.1-D.4): a worker's `verdict: "deferred"` carrying
+        `untilTasks` -- the assigned task waits behind those tasks.
+
+        Everything is checked first (lint, cap, the split budget for
+        proposals in the same report) and a refusal changes nothing; a
+        clean report is then ONE `tasks.json` write that inserts the
+        report's `proposed_tasks`, adds the ids to the task's `dependsOn`,
+        moves it to `pending` and records `deferredBehind`,
+        `deferralRounds` and `deferredReason`. Errors go back through the
+        existing contract ladder (the caller's `extra_validate`).
+
+        Spends nothing: no progress budget, no tier raise (the effective
+        tier stays on the record), no verify, no strike, no stagnation (the
+        caller resets `stagnant` like every deferral)."""
+        if not assigned_task_id:
+            return ["verdict 'deferred' requires a task assigned this "
+                    "iteration to defer -- there is no separate task_id "
+                    "field for this verdict"]
+        tasks_data = self.run.read_tasks()
+        tasks = tasks_data.get("tasks", [])
+        current = next((t for t in tasks if isinstance(t, dict)
+                        and t.get("id") == assigned_task_id), None)
+        if current is None:
+            return [f"deferred: assigned task_id {assigned_task_id!r} not "
+                    "found in tasks.json"]
+        proposed = payload.get("proposed_tasks")
+        proposed = proposed if isinstance(proposed, list) else []
+        existing_ids = {t.get("id") for t in tasks if isinstance(t, dict)}
+        errors: list[str] = []
+        if proposed:
+            errors += plan_ingestion.lint_worker_split(
+                proposed, assigned_task_id=assigned_task_id,
+                existing_ids=existing_ids)
+        merged = [t for t in tasks if isinstance(t, dict)] + [
+            {"id": t.get("id"), "status": "pending",
+             "dependsOn": list(t.get("dependsOn") or [])}
+            for t in proposed if isinstance(t, dict) and t.get("id")]
+        dead = {str(t.get("id")) for t in merged
+                if t.get("status") in state.TASK_DEPENDENCY_DEAD_STATUSES}
+        dead |= set(state.task_blocked_by(merged))
+        errors += plan_ingestion.lint_until_tasks(
+            payload.get("untilTasks"), assigned_task_id=assigned_task_id,
+            tasks=tasks, proposed_tasks=proposed, dead_ids=dead)
+        if errors:
+            return errors
+        rounds = int(current.get(self.DEFERRAL_ROUNDS_FIELD) or 0)
+        cap = self.cfg.defer_behind_tasks_cap
+        if rounds >= cap:
+            message = (
+                f"deferral behind tasks refused: task {assigned_task_id!r} "
+                f"has already deferred {rounds} time(s) and the per-task "
+                f"cap (`defer_behind_tasks_cap`) is {cap}. It is back on "
+                "its ordinary progress budget -- do the work, report a "
+                "progress claim, or split it with `proposed_tasks`.")
+            self._record_refused_worker_split(assigned_task_id, [message])
+            self.run.emit("task.deferral_refused", taskId=assigned_task_id,
+                          rounds=rounds, cap=cap)
+            return [message]
+        usage = dict(self.run.read_status().get("workerSplitProposals") or {})
+        used = int(usage.get(str(self._approach), 0))
+        budget = self.cfg.worker_split_budget_per_approach
+        if proposed and used + len(proposed) > budget:
+            return [f"worker's proposed_tasks split was refused: approach "
+                    f"{self._approach} has already used {used}/{budget} of "
+                    f"its split budget and this proposal would add "
+                    f"{len(proposed)} more"]
+        inserted = (state.insert_worker_split_rows(
+            tasks_data, proposed, assigned_task_id) if proposed else [])
+        ids = list(dict.fromkeys(payload["untilTasks"]))
+        depends = [d for d in (current.get("dependsOn") or [])]
+        current["dependsOn"] = depends + [i for i in ids if i not in depends]
+        old_status = current.get("status", "pending")
+        reason = payload.get("reason")
+        rounds += 1
+        current["status"] = "pending"
+        current[self.DEFERRED_BEHIND_FIELD] = ids
+        current[self.DEFERRAL_ROUNDS_FIELD] = rounds
+        current["deferredReason"] = reason
+        self.run.write_tasks(tasks_data)
+        if inserted:
+            usage[str(self._approach)] = used + len(inserted)
+            self.run.update_status(workerSplitProposals=usage)
+        self._emit_task_status(assigned_task_id, old_status, "pending",
+                               deferredReason=reason)
+        self.run.emit("task.deferred_until_tasks", task=assigned_task_id,
+                      ids=ids, round=rounds, proposed=inserted,
+                      reason=reason)
+        return []
+
+    def _apply_deferred_behind_releases(self) -> list[str]:
+        """#335 (PRD D.5): release every task whose `untilTasks` deferral is
+        over -- each id it waits behind satisfies a dependency (`completed`,
+        `validated`, or a settled petition) -- before the next selection. The
+        record's `deferredBehind` and `deferredReason` are cleared in one
+        write and `task.deferral_released` names `releasedBy: "tasks"`. A
+        task whose wait cannot end (an id went dead) is left alone: it is
+        blocked, which the engine's ordinary doom handling already owns.
+        Writes nothing when nothing is released."""
+        doc = self.run.read_tasks()
+        tasks = doc.get("tasks", [])
+        status_by_id = {str(t.get("id")): t.get("status", "pending")
+                        for t in tasks if isinstance(t, dict)}
+        settled = self._settled_petitioned_ids(doc)
+        released: list[tuple[str, list]] = []
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            behind = t.get(self.DEFERRED_BEHIND_FIELD)
+            if not isinstance(behind, list) or t.get("status") != "pending":
+                continue
+            if all(state.task_dependency_satisfied(
+                    i, status_by_id.get(str(i)), settled) for i in behind):
+                t.pop(self.DEFERRED_BEHIND_FIELD, None)
+                t.pop("deferredReason", None)
+                released.append((str(t.get("id")), list(behind)))
+        if not released:
+            return []
+        self.run.write_tasks(doc)
+        for tid, behind in released:
+            self.run.emit("task.deferral_released", taskId=tid,
+                          releasedBy="tasks", ids=behind)
+        return [r[0] for r in released]
 
     def _apply_engine_repoll_backoff(self, task_id: str,
                                      consecutive_count: int,
@@ -8615,7 +8757,8 @@ class LoopSupervisor:
         if (isinstance(existing, dict)
                 and existing.get("taskId") == assigned_task_id
                 and isinstance(existing.get("errors"), list)):
-            merged = [*existing["errors"], *merged]
+            merged = [*existing["errors"],
+                      *[e for e in merged if e not in existing["errors"]]]
         self.run.update_status(**{self.REFUSED_WORKER_SPLIT_STATUS_KEY: {
             "taskId": assigned_task_id, "errors": merged}})
 
@@ -11619,6 +11762,8 @@ class LoopSupervisor:
             # #292: an operator's release from a deferral lands here, on the
             # loop thread, before this pass selects a task.
             self._apply_undefer_requests()
+            # #335: an `untilTasks` deferral whose tasks are done ends here.
+            self._apply_deferred_behind_releases()
             # Task 012 (requirement I, #98): unsettled operator steering is
             # ABSOLUTE TOP PRIORITY -- above a validation-failed retry
             # (guard 1 of this same while loop, computed a few lines below
@@ -12743,7 +12888,12 @@ class LoopSupervisor:
                 # malformed `proposed_tasks` (wrong type) already falls into
                 # the generic `elif schema_errors:` re-ask ladder below, same
                 # as any other schema violation on this payload.
-                if not schema_errors and proposed_split_tasks:
+                # #335: a `deferred` report carrying `untilTasks` applies its
+                # `proposed_tasks` itself, in the one write that also adds
+                # the edges (`_apply_worker_deferred_until_tasks`).
+                if (not schema_errors and proposed_split_tasks
+                        and not (verdict == "deferred"
+                                 and "untilTasks" in payload)):
                     self._apply_worker_proposed_tasks(
                         proposed_split_tasks, assigned_id, approach)
                     tasks_after = self.run.read_tasks()

@@ -5548,6 +5548,19 @@ def insert_worker_split_tasks(run: "RunDir", proposed_tasks: list,
     refusal. Returns the ids actually inserted, in order.
     """
     data = run.read_tasks()
+    inserted = insert_worker_split_rows(data, proposed_tasks, assigned_task_id)
+    if inserted:
+        run.write_tasks(data)
+    return inserted
+
+
+def insert_worker_split_rows(data: dict, proposed_tasks: list,
+                             assigned_task_id: str) -> list:
+    """The document-only half of `insert_worker_split_tasks`: append the
+    stamped rows to `data["tasks"]` in memory and return the inserted ids,
+    leaving the write to the caller -- so a caller that must land the rows
+    together with another edit (`untilTasks`' deferral, #335) does it in ONE
+    `tasks.json` write."""
     tasks = data.setdefault("tasks", [])
     existing_ids = {t.get("id") for t in tasks if isinstance(t, dict)}
     parent_phase = (_task_phase(tasks, assigned_task_id)
@@ -5570,8 +5583,6 @@ def insert_worker_split_tasks(run: "RunDir", proposed_tasks: list,
         tasks.append(new_task)
         existing_ids.add(tid)
         inserted.append(tid)
-    if inserted:
-        run.write_tasks(data)
     return inserted
 
 

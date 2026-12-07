@@ -593,6 +593,31 @@ of ordinary work you could actually do right now, or as a way to avoid
 `unsatisfiable`/`skipped` for a task that is genuinely impossible rather
 than merely waiting.
 
+### Deferring behind tasks: `untilTasks`
+
+When the thing you wait on is other TASKS — a measuring task goes red and the
+fix is its own work, a prerequisite that is not an edge in the plan yet — defer
+behind them instead of fixing the problem inline or guessing a time. Carry
+`untilTasks` (a non-empty list of task ids) in place of `until`, with or
+without `proposed_tasks` in the same report; every id must be a task already in
+the plan or one you propose in this report:
+
+{"verdict": "deferred", "untilTasks": ["<fix task id>", "..."], "reason": "<what is red, and which task fixes it>", "proposed_tasks": [ ... ]}
+
+The harness applies it in ONE write: it inserts your `proposed_tasks`, adds the
+ids to your task's `dependsOn`, moves the task back to `pending` and records
+`deferredReason`. When every task you wait behind is `completed`/`validated`
+the deferral is released and the task is offered again, so re-run your
+measurement then. Deferring behind tasks spends no progress budget, raises no
+tier, runs no verify and does not count toward stagnation. It is refused
+through the contract ladder for an unknown id, your own id, an id that would
+close a `dependsOn` cycle, a dead task (`failed`/`skipped`, or blocked behind
+one — a dead task never satisfies a dependency) and an empty list. One task
+may defer behind tasks at most `defer_behind_tasks_cap` times (default 3); the
+next one is refused, the refusal is quoted in your next prompt, and the task
+is back on its ordinary progress budget — do the work or split it. Do not
+combine `untilTasks` with `until`.
+
 ## Declaring a structured impossibility petition on a single obligation
 
 `verdict: "unsatisfiable"` above ends your whole task. Sometimes only ONE
