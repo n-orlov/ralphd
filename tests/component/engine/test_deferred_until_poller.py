@@ -2799,9 +2799,11 @@ def test_the_slot_after_a_poll_is_the_next_grid_slot_at_every_index(
 
 def _exact_slot_us(start_us: int, every: float, k: int) -> int:
     """Slot `k` of the ORIGINAL grid in whole microseconds: the cadence as
-    written times `k`, in exact decimal arithmetic, rounded once."""
-    offset = Decimal(repr(every)) * k * 1_000_000
-    return start_us + int(offset.quantize(Decimal(1), ROUND_HALF_EVEN))
+    written times `k` plus the start, in exact decimal arithmetic, the
+    absolute sum rounded once (NOW is a whole second, so rounding the sum
+    relative to NOW rounds the absolute moment the same way)."""
+    moment = start_us + Decimal(repr(every)) * k * 1_000_000
+    return int(moment.quantize(Decimal(1), ROUND_HALF_EVEN))
 
 
 @pytest.mark.parametrize("every", [31.2345674, 31.2345676, 30.0000004,
@@ -2879,6 +2881,118 @@ def test_a_cadence_rounding_up_polls_its_second_exact_slot_not_a_us_late(
         assert rec["deferredCondition"]["lastPollAt"] == _at_us(31_234_568)
         assert rec["deferredCondition"]["nextPollAt"] == _at_us(62_469_135)
     assert _m_polls(sup) == [_at_us(31_234_568), _at_us(62_469_135)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+def test_a_half_microsecond_tie_on_an_odd_origin_rounds_the_absolute_slot(
+        tmp_path):
+    """The verifier's probe (cure-01-01-4, attempt 2): the deferral starts
+    at +0.700001s and polls every 34.5067895s, so slot 3 is exactly
+    +104.2203695s -- a half-microsecond tie. The due check rounds that
+    absolute moment half-to-even to +104.220370s; rounding the offset
+    first (103520368.5us -> 103520368us) and then adding the odd origin
+    lands on +104.220369s, a microsecond early. With `max` putting the
+    deadline on that same exact slot, the second failed poll persists
+    +104.220370s, +104.220369s polls nothing, and at +104.220370s the
+    deadline wins the tie: one release, by `timeout`, after two polls."""
+    clock = Clock(NOW + 0.700001)
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+            _cond(34.5067895, "103.5203685s"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls,
+                   (35.20679, 69.71358, 104.220369, 104.22037), seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    first = seen[0][1]["deferredCondition"]
+    assert first["pollStartedAt"] == _at_us(700_001)
+    assert first["deadlineAt"] == _at_us(104_220_370)
+    assert [n for n, _ in seen] == [1, 2, 2, 2]
+    for _, rec in seen[1:3]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(69_713_580)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(104_220_370)
+    assert "deferredUntil" not in seen[3][1]
+    assert _m_polls(sup) == [_at_us(35_206_790), _at_us(69_713_580)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+@pytest.mark.parametrize("every", [34.5067895, 45.0000025, 30.0000015,
+                                   30.0000005])
+@pytest.mark.parametrize("start_us", [1, 700_001, 999_999, 2])
+def test_half_microsecond_ties_round_the_absolute_slot_at_every_index(
+        tmp_path, every, start_us):
+    """The same rule at every half-microsecond tie up to slot 600: with an
+    odd (or even) origin and a cadence whose odd multiples end in .5us,
+    each slot is the ABSOLUTE `start + k * pollEvery` rounded half-to-even
+    once -- the moment the due check compares -- never the offset rounded
+    and then shifted by the origin. A poll on slot k, a microsecond before
+    or after it persists the first such slot strictly after it, and a `max`
+    of exactly k cadences puts the deadline on that same slot."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    cond = {"pollStartedAt": _at_us(start_us), "pollEvery": every}
+    parse = sup._parse_iso_epoch
+    ties = 0
+    for k in range(1, 601):
+        exact = start_us + Decimal(repr(every)) * k * 1_000_000
+        slot_k = int(exact.quantize(Decimal(1), ROUND_HALF_EVEN))
+        ties += exact != exact.to_integral_value()
+        slot_next = _exact_slot_us(start_us, every, k + 1)
+        on = sup._condition_slot_after(cond, NOW + slot_k / 1e6, parse)
+        assert sup._bound_iso(on) == _at_us(slot_next), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot_k - 1) / 1e6, parse)
+        assert sup._bound_iso(before) == _at_us(slot_k), k
+        after = sup._condition_slot_after(
+            cond, NOW + (slot_k + 1) / 1e6, parse)
+        assert sup._bound_iso(after) == _at_us(slot_next), k
+    assert ties == 300
+    for k in (1, 2, 3, 7, 599):
+        sup._now_epoch = Clock(NOW + start_us / 1e6)  # type: ignore
+        release, rec = sup._deferred_condition_record(
+            {"until": _cond(every, f"{Decimal(repr(every)) * k}s")})
+        assert rec["deadlineAt"] == _at_us(_exact_slot_us(start_us, every,
+                                                          k)), k
+        assert rec["deadlineAt"] == sup._bound_iso(release), k
+
+
+def test_a_tie_rounding_down_polls_the_slot_rather_than_a_us_late(tmp_path):
+    """The other direction of the half-microsecond tie: the deferral starts
+    at +0.000001s and polls every 30.0000015s, so slot 1 is exactly
+    +30.0000025s, which the due check rounds to +30.000002s (rounding the
+    offset first gives +30.000003s, a microsecond LATE). `max` of 30.000002s
+    puts the deadline at +30.000003s: the poll at +30.000002s runs on its
+    slot, exits 0 and releases the task by its condition before the
+    deadline, once -- it never waits into the deadline and times out."""
+    clock = Clock(NOW + 0.000001)
+    polls = Polls(_exit(0, "ready"))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+            _cond(30.0000015, "30.000002s"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, (30.000001, 30.000002, 30.000003),
+                   seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    assert seen[0][1]["deferredCondition"]["deadlineAt"] == _at_us(30_000_003)
+    assert sup._condition_next_poll_epoch(
+        seen[0][1]["deferredCondition"]) == pytest.approx(
+            NOW + 30.000002, abs=1e-7)
+    assert [n for n, _ in seen] == [0, 1, 1]
+    assert "deferredUntil" in seen[0][1]
+    assert all("deferredUntil" not in rec for _, rec in seen[1:])
+    assert _m_polls(sup) == [_at_us(30_000_002)]
     assert [(e["taskId"], e["releasedBy"]) for e in _events(
         sup.run.root, "task.deferral_released")] == [(M, "condition")]
     assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1

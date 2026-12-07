@@ -8265,8 +8265,14 @@ class LoopSupervisor:
         started = self._now_epoch()
         candidates: list[float] = []
         if until.get("max") is not None:
-            candidates.append(
-                started + transitions.parse_until_duration_s(until["max"]))
+            # `pollStartedAt + max` on the same exact footing as the poll
+            # grid: the persisted start (whole microseconds) plus `max` as
+            # written, rounded once -- so a `max` that is k cadences long
+            # puts the deadline exactly on slot k, where it wins the tie.
+            candidates.append(self._offset_moment_us(
+                int(self._moment_us(started)), self._exact_seconds_us(
+                    transitions.parse_until_duration_s(until["max"])))
+                / 1_000_000)
         if payload.get("deferredUntil") is not None:
             candidates.append(self._parse_iso_epoch(payload["deferredUntil"]))
         release = min(candidates)
@@ -8554,20 +8560,37 @@ class LoopSupervisor:
         """`(pollStartedAt, pollEvery)` of `cond` in microseconds: the start
         as a whole microsecond (it is persisted at that resolution), the
         cadence EXACT (the accepted number as written, a rational), so slot
-        `k` of the original grid is `start + k * pollEvery`, rounded once to
-        the microsecond the due check compares at (`_condition_slot_us`).
+        `k` of the original grid is the absolute `start + k * pollEvery`,
+        rounded once to the microsecond the due check compares at
+        (`_condition_slot_us`).
         Rounding the cadence before multiplying drifts the grid: a
         31.2345674 s cadence put slot 2 at +62.469134 s, not +62.469135 s."""
         start_us = int(cls._moment_us(parse(cond["pollStartedAt"])))
-        every_us = Fraction(Decimal(repr(float(cond["pollEvery"])))) \
-            * 1_000_000
-        return start_us, every_us
+        return start_us, cls._exact_seconds_us(cond["pollEvery"])
 
     @staticmethod
-    def _condition_slot_us(start_us: int, every_us: Fraction, k: int) -> int:
+    def _exact_seconds_us(seconds: float) -> Fraction:
+        """An accepted duration (`pollEvery`, `max`) in microseconds, EXACT:
+        the number as written (its shortest repr), never the binary float."""
+        return Fraction(Decimal(repr(float(seconds)))) * 1_000_000
+
+    @staticmethod
+    def _offset_moment_us(start_us: int, offset_us: Fraction) -> int:
+        """The absolute moment `start + offset` in whole microseconds, the
+        exact sum rounded ONCE half-to-even like `_moment_us` rounds a
+        moment the due check compares. Rounding the offset before adding
+        the start is not the same at a half-microsecond tie when the start
+        is odd: +0.700001s + 103.5203685s is exactly +104.2203695s, which
+        the due check rounds to +104.220370s, while 0.700001 +
+        round(103.5203685) lands on +104.220369s, a microsecond early."""
+        return round(start_us + offset_us)
+
+    @classmethod
+    def _condition_slot_us(cls, start_us: int, every_us: Fraction,
+                           k: int) -> int:
         """Slot `k` of the original grid in whole microseconds: the exact
-        `start + k * pollEvery`, rounded half-to-even like `_moment_us`."""
-        return start_us + round(every_us * k)
+        absolute `start + k * pollEvery`, rounded once."""
+        return cls._offset_moment_us(start_us, every_us * k)
 
     @classmethod
     def _condition_slot_after(cls, cond: dict, after: float, parse) -> float:
