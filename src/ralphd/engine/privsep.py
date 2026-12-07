@@ -65,6 +65,7 @@ import os
 import pwd
 import shutil
 import stat
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -304,6 +305,12 @@ def provision_control_credentials() -> None:
 
 _write_root_owned_json_warned = False
 
+# H.2: the one lock and depth counter every `root_for_write()` window shares
+# (see its body). `_window_depth` is only ever touched while `_window_lock`
+# is held.
+_window_lock = threading.RLock()
+_window_depth = 0
+
 
 @contextlib.contextmanager
 def root_for_write() -> Iterator[bool]:
@@ -330,11 +337,26 @@ def root_for_write() -> Iterator[bool]:
         return
     agent = agent_identity()
     assert agent is not None  # separated() is False without one
-    os.setresuid(0, 0, 0)
-    try:
-        yield True
-    finally:
-        os.setresuid(0, agent.uid, 0)
+    global _window_depth
+    # H.2: the effective uid is one value for the whole process, so a window
+    # is a process-wide critical section. The re-entrant lock makes windows
+    # on different threads run one after another (the second thread waits
+    # for the first one's restore before it raises), and the depth counter
+    # makes a window nested on the same thread restore the agent uid only at
+    # the OUTERMOST exit -- an inner exit used to drop the uid out from under
+    # the body that was still open. Nothing here widens who may be root: the
+    # raise still happens only inside the engine process, never across a
+    # fork, and the agent uid is restored the moment the last window closes.
+    with _window_lock:
+        if _window_depth == 0:
+            os.setresuid(0, 0, 0)
+        _window_depth += 1
+        try:
+            yield True
+        finally:
+            _window_depth -= 1
+            if _window_depth == 0:
+                os.setresuid(0, agent.uid, 0)
 
 
 def write_root_owned_json(path: Path, obj: Any) -> None:
@@ -557,9 +579,9 @@ def migrate_task_record(run) -> None:
                     break
     if doc is not None:
         # Outside the borrow above on purpose: `write_protected_tasks_json`
-        # takes its own (`root_for_write` is not re-entrant -- the inner
-        # exit would restore the effective uid to the agent's and leave the
-        # outer body unelevated). This write already protects `record_dir`
+        # takes its own window (`root_for_write` is re-entrant since H.2, so
+        # nesting would be safe too; this just keeps each window short).
+        # This write already protects `record_dir`
         # itself (`_ensure_protected_tasks_dir`), so the `else` below is
         # deliberately skipped on this branch.
         write_protected_tasks_json(target, Path(run.root) / TASK_RECORD_FILENAME,
@@ -615,6 +637,28 @@ def _ensure_protected_tasks_dir(path: Path, *, elevated: bool) -> None:
         os.chmod(path, 0o700)
 
 
+class RecordWriteFault(BaseException):
+    """H.3: the protected task record could not be written even after the
+    directory's owner and mode were re-asserted and the write retried once.
+
+    A `BaseException` on purpose (the precedent is the loop's own
+    `_SpendCapSpent`): the record is the run's authoritative state, so no
+    `except Exception`/`except OSError` between the write and `run_job()` may
+    swallow the failure and carry on as if the plan had been saved.
+    `run_job()` ends the run `aborted` with fault class `record_write`, a
+    resumable infrastructure fault.
+    """
+
+    FAULT_CLASS = "record_write"
+
+    def __init__(self, path: Path, cause: BaseException) -> None:
+        self.path = Path(path)
+        self.cause = cause
+        super().__init__(f"the protected task record at {self.path} could "
+                         f"not be written after one repair and retry: "
+                         f"{cause!r}")
+
+
 def write_protected_tasks_json(protected_path: Path, view_path: Path,
                                 obj: Any) -> None:
     """Write `obj` as JSON to `protected_path` -- the authoritative task
@@ -642,8 +686,42 @@ def write_protected_tasks_json(protected_path: Path, view_path: Path,
     (`privsep.separated()` is False) -- the test suite's own unprivileged
     engine, exactly like `write_root_owned_json`'s documented degrade.
     """
-    global _write_root_owned_json_warned
     text = json.dumps(obj, indent=2) + "\n"
+    try:
+        _write_protected_once(protected_path, view_path, text)
+        return
+    except PermissionError as first:
+        log.warning("protected record write to %s met %r; re-asserting the "
+                    "directory's owner and mode and retrying once",
+                    protected_path, first)
+        cause: PermissionError = first
+    try:
+        _repair_protected_tasks_dir(protected_path.parent)
+        _write_protected_once(protected_path, view_path, text)
+    except PermissionError as second:
+        raise RecordWriteFault(protected_path, second) from cause
+    except OSError as second:
+        # The repair itself failed (a chown the kernel refused): same fault.
+        raise RecordWriteFault(protected_path, second) from cause
+
+
+def _repair_protected_tasks_dir(path: Path) -> None:
+    """Re-assert the record directory's owner and mode (root, 0700 under the
+    uid boundary) -- the repair the one retry of a failed record write runs.
+    Without a boundary there is no owner to assert; the directory is only
+    made writable for the process's own uid."""
+    with root_for_write() as elevated:
+        # Recreates a missing or planted entry, then (elevated) chowns root
+        # and chmods 0700 -- the same assertion every write starts with.
+        _ensure_protected_tasks_dir(path, elevated=elevated)
+        if not elevated:
+            os.chmod(path, 0o700)
+
+
+def _write_protected_once(protected_path: Path, view_path: Path,
+                          text: str) -> None:
+    """One attempt at `write_protected_tasks_json`'s writes."""
+    global _write_root_owned_json_warned
     protected_dir = protected_path.parent
     tmp = protected_path.with_suffix(protected_path.suffix + ".tmp")
     with root_for_write() as elevated:

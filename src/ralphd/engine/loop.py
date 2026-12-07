@@ -4998,6 +4998,42 @@ class LoopSupervisor:
         method's own share of "freeze on the spot", the other half of the
         one call path the commit that adds this branch names.
         """
+        try:
+            state = await self._run_job_body()
+        except privsep.RecordWriteFault as fault:
+            state = self._end_on_record_write_fault(fault)
+        self._reap_siblings_at_terminal(state)
+        return state
+
+    def _end_on_record_write_fault(self, fault: "privsep.RecordWriteFault") -> str:
+        """H.3: the protected task record could not be written even after the
+        directory was repaired and the write retried once
+        (`privsep.write_protected_tasks_json`). The run ends `aborted` with
+        `faultClass: "record_write"` on status.json and on a `run.fault`
+        event -- an infrastructure fault, not a verdict on the work: no
+        reflect iteration runs, and `ralphctl resume` continues the same
+        approach from the last record that did land (the next engine start
+        re-asserts the record directory before anything else)."""
+        reason = (f"infra fault: record_write -- {fault}. The task record is "
+                  f"unchanged on disk; `ralphctl resume` continues the run.")
+        self._abort_reason = reason
+        self._pending_terminal = None
+        log.error("%s", reason)
+        self.run.emit("run.fault", faultClass=privsep.RecordWriteFault.FAULT_CLASS,
+                      reason=reason, path=str(fault.path))
+        self.run.emit("log", level="error", message=reason)
+        self.run.emit("state", state="aborted")
+        self.run.update_status(
+            state="aborted", verdict="unverified", phase=None,
+            currentIteration=None,
+            pendingTerminalState=None, endedAt=utcnow(), reason=reason,
+            faultClass=privsep.RecordWriteFault.FAULT_CLASS)
+        self._write_run_record()
+        return "aborted"
+
+    async def _run_job_body(self) -> str:
+        """`run_job()`'s body: everything except the sibling reap and the
+        `record_write` fault ending (H.3)."""
         status = self.run.read_status()
         if status.get("state") == "finishing":
             state = self._promote_recorded_finishing_state(status)
@@ -5018,7 +5054,6 @@ class LoopSupervisor:
                     state = settled
                     break
             self._promote_finishing_state()
-        self._reap_siblings_at_terminal(state)
         return state
 
     # v0.38 E.1 (#319 item 1): the states a run ends in on its own, the
@@ -6415,6 +6450,9 @@ class LoopSupervisor:
                                # Task 022 (#30): the ending fields are
                                # episode-scoped -- see _previous_endings.
                                endedAt=None, reason=None,
+                               # H.3: the `record_write` fault belongs to the
+                               # episode it ended; a resumed one starts clean.
+                               faultClass=REMOVE_STATUS_KEY,
                                # Task 005 (#173): folded into the matching
                                # previousEndings entry by _previous_endings
                                # (called above, before this write), and the

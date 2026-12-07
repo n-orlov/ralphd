@@ -1852,7 +1852,13 @@ fully to the agent identity. This applies to both the pi and Claude Code harness
 and to `on_complete_cmd`, all spawned through
 [`agent_child_kwargs`](../src/ralphd/engine/privsep.py). Ordinary agent-UID signals
 therefore cannot kill the supervisor. The engine raises its effective UID back to
-0 only inside `root_for_write()` for specific writes and reads. If started without
+0 only inside `root_for_write()` for specific writes and reads; those windows are
+serialised by one process-wide re-entrant lock and a depth counter, so threads
+never interleave and a nested window restores only at its outermost exit. A
+protected task-record write that meets `PermissionError` re-asserts the record
+directory's owner and mode and retries once; a second failure ends the run
+`aborted` with fault class `record_write` (status and the `run.fault` event), an
+infrastructure fault that `resume` continues. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.

@@ -1390,8 +1390,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # pointer from Budget and shape), measured the same way -> fast 11757, smoke 9705.
     # +4 cases / +1 module (test_privsep_thread_race.py: the fake privilege layer and the two strict-xfail
     # interleavings of root_for_write), measured the same way -> fast 11761/637, smoke 9709/506.
-    "fast": {"tests": 11794, "modules": 637},
-    "smoke": {"tests": 9742, "modules": 506},
+    # H.2-H.3: +3 cases in test_privsep_thread_race.py (the strict xfails became plain passes, plus the eight-
+    # thread stress, the three-deep nesting and the exception-in-a-nested-window cases), +4 cases / +1 module
+    # (test_privsep_record_write.py), +3 cases / +1 module (test_record_write_fault.py), measured the same way
+    # -> fast 11804/639, smoke 9752/508.
+    "fast": {"tests": 11804, "modules": 639},
+    "smoke": {"tests": 9752, "modules": 508},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1599,7 +1603,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +7 cases (test_ci_deps_cache.py: the total-time bound, the pip index of the job image, its base and tail,
     # the browser image, the tail's lineage), measured the same way -> 10110.
     # +4 cases / +1 module (test_privsep_thread_race.py), measured the same way -> 10114/553.
-    "component": {"tests": 10147, "modules": 553},
+    # +10 cases / +2 modules (H.2-H.3, as above), measured the same way -> 10157/555.
+    "component": {"tests": 10157, "modules": 555},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
