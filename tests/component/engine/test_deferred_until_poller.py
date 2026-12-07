@@ -3351,3 +3351,247 @@ def test_a_record_without_a_usable_exact_cadence_reads_poll_every(tmp_path):
     assert sup._condition_every_us(
         {**base, "pollEveryUs": "36000004.50000000001"}) == Decimal(
             "36000004.50000000001")
+
+
+# -- a deadline between slots, with a dead deferral-added dependency -----------
+#
+# The review probe of cure-01-01 (at 7b1978c3d): `untilTasks` plus an
+# `until.cmd` polled every 30.1s with `max` 45s, and the task it waits behind
+# dead. After the failed poll at +30.1s the record must name the next grid
+# slot, +60.2s, never +30.1s again, so no extra poll at +30.2s can win as
+# `condition` over the +45s deadline -- live, beside a worker, and after a
+# resume. The deadline releases the task once, by `timeout`, and the dead
+# dependency the deferral added neither parks the plan as unreachable nor
+# keeps gating the released task.
+
+
+def _dead_fix_handlers(sup_ref: dict, assigned: list[str]) -> dict:
+    """Workers that record which task each pass was given. The released
+    task's own pass stops the engine (FIX stays dead, so the plan would
+    otherwise end on a no-task pass); any other task completes."""
+
+    def worker(sup, prompt):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        tid = found.group(1) if found else None
+        assigned.append(tid)
+        if tid in (M, None):
+            sup_ref["sup"]._abort_reason = "test: the released task ran"
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        return _complete(tid)
+
+    return {"worker": [worker] * 6, "review": [_verified]}
+
+
+def _dead_fix_deferral(tmp_path, polls: Polls, clock: Clock, cond: dict, *,
+                       dead: str = "failed", others=(),
+                       assigned: list | None = None) -> LoopSupervisor:
+    """M deferred behind FIX (an edge the deferral adds) and on `cond`,
+    pollStartedAt at the clock; then FIX dies."""
+    ref: dict = {}
+    sup = _sup(tmp_path / "run",
+               _dead_fix_handlers(ref, assigned if assigned is not None
+                                  else []),
+               _tasks(M, FIX, *others), polls, clock)
+    ref["sup"] = sup
+    assert sup._apply_worker_deferred_report(
+        _defer(cond, untilTasks=[FIX]), M) == []
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = dead
+    sup.run.write_tasks(doc)
+    rec = _record(sup)
+    assert rec["deferredBehindAdded"] == [FIX] and FIX in rec["dependsOn"]
+    return sup
+
+
+def _resume_engine(sup: LoopSupervisor, clock: Clock, polls: Polls,
+                   assigned: list[str]) -> LoopSupervisor:
+    """A new engine process on the same run directory: only the record
+    survives."""
+    ref: dict = {}
+    again = _supervisor(sup.run.root, _dead_fix_handlers(ref, assigned))
+    ref["sup"] = again
+    again.iterations_used = 1
+    again._now_epoch = clock  # type: ignore[method-assign]
+    again._deadline_epoch = NOW + 10**9
+    again._poll_runner = polls
+    return again
+
+
+def _assert_one_timeout(sup: LoopSupervisor, deadline: str,
+                        last_exit) -> None:
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    [timed_out] = _events(sup.run.root, "task.deferral_timed_out")
+    assert timed_out["deadlineAt"] == deadline
+    assert timed_out["lastExitCode"] == last_exit
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert not _events(sup.run.root, "task.undeferred")
+    assert not _events(sup.run.root, "dead_end.detected")
+    rec = _record(sup)
+    assert "deferredCondition" not in rec and "deferredUntil" not in rec
+    # only the edge the deferral added is gone: FIX gates M no longer
+    assert FIX not in (rec.get("dependsOn") or [])
+
+
+def _pass_at(sup: LoopSupervisor, clock: Clock, offset_us: int) -> None:
+    clock.now = NOW + offset_us / 1e6
+    asyncio.run(sup._poll_deferral_conditions())
+
+
+@pytest.mark.parametrize("dead", ["failed", "skipped"])
+def test_a_failed_poll_records_the_next_slot_and_the_deadline_wins_live(
+        tmp_path, dead):
+    """The probe, live: the failed poll at +30.1s persists +60.2s; +30.2s
+    and +44.999999s poll nothing and release nothing; the engine's own
+    loop then releases the task at the +45s deadline, once, by
+    `timeout` -- although the dependency it waited behind is dead -- and
+    the task is offered to a worker."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"), _exit(0, "ready"))
+    assigned: list[str] = []
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"),
+                             dead=dead, assigned=assigned)
+    _pass_at(sup, clock, 30_100_000)
+    cond = _on_disk(sup)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(30_100_000)
+    assert cond["nextPollAt"] == _at_us(60_200_000)
+    assert cond["deadlineAt"] == _at_us(45_000_000)
+    for offset_us in (30_200_000, 44_999_999):
+        _pass_at(sup, clock, offset_us)
+        assert len(polls.calls) == 1
+        assert "deferredCondition" in _record(sup), offset_us
+    _go(sup)
+    assert len(polls.calls) == 1
+    assert _m_polls(sup) == [_at_us(30_100_000)]
+    _assert_one_timeout(sup, _at_us(45_000_000), 1)
+    assert assigned == [M]
+
+
+def test_a_resumed_engine_honours_the_recorded_slot_and_the_deadline_wins(
+        tmp_path):
+    """The probe after a resume: the first engine records the failed
+    +30.1s poll and stops; a new engine on the same run directory reads
+    +60.2s from the record, polls nothing at +30.2s or +44.999999s, and its
+    own loop releases the task at +45s, once, by `timeout`."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"), _exit(0, "ready"))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"))
+    _pass_at(sup, clock, 30_100_000)
+    assert _on_disk(sup)["deferredCondition"]["nextPollAt"] == _at_us(
+        60_200_000)
+    assigned: list[str] = []
+    again = _resume_engine(sup, clock, polls, assigned)
+    for offset_us in (30_200_000, 44_999_999):
+        _pass_at(again, clock, offset_us)
+        assert len(polls.calls) == 1
+        assert "deferredCondition" in _record(again), offset_us
+    _go(again)
+    assert len(polls.calls) == 1
+    _assert_one_timeout(again, _at_us(45_000_000), 1)
+    assert assigned == [M]
+
+
+def test_beside_a_worker_the_deadline_between_slots_wins_over_a_dead_dep(
+        tmp_path):
+    """Beyond the probe: the dependency is dead and another task's worker
+    is active across +30.1, +30.2, +44.999999, +45 and +45.5s. One poll
+    runs, at +30.1s; the record names +60.2s until the deadline; at +45s
+    the task is released by `timeout` then and there, once, and the
+    released task is the next one offered."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"), _exit(0, "ready"))
+    assigned: list[str] = []
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"),
+                             others=(OTHER,), assigned=assigned)
+    seen: list = []
+    _active_worker(sup, clock, polls,
+                   (30.1, 30.2, 44.999999, 45, 45.5), seen, task=OTHER)
+    _go(sup)
+    assert [n for n, _ in seen] == [1, 1, 1, 1, 1]
+    for _, rec in seen[:3]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(30_100_000)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(60_200_000)
+    assert all("deferredCondition" not in rec for _, rec in seen[3:])
+    assert _m_polls(sup) == [_at_us(30_100_000)]
+    _assert_one_timeout(sup, _at_us(45_000_000), 1)
+    assert assigned == [OTHER, M]
+
+
+def test_a_killed_poll_on_an_odd_origin_resumes_to_a_timeout_at_the_us(
+        tmp_path):
+    """Beyond the probe: the grid starts at +0.400001s (slots +30.500001,
+    +60.600001s) and the bound is +50.400001s. The first poll is killed
+    for overrunning; it persists +60.600001s. A resumed engine polls and
+    releases nothing at +50.400000s; at +50.400001s the deadline releases
+    the task once, by `timeout`, carrying the killed poll's exit code."""
+    clock = Clock(NOW + 0.400001)
+    polls = Polls(PollResult(None, True, "still running"), _exit(0))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "50s"))
+    assert _on_disk(sup)["deferredCondition"]["pollStartedAt"] == _at_us(
+        400_001)
+    _pass_at(sup, clock, 30_500_000)
+    assert not polls.calls  # a microsecond before the first slot
+    _pass_at(sup, clock, 30_500_001)
+    cond = _on_disk(sup)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(30_500_001)
+    assert cond["lastExitCode"] is None
+    assert cond["nextPollAt"] == _at_us(60_600_001)
+    assert cond["deadlineAt"] == _at_us(50_400_001)
+    again = _resume_engine(sup, clock, polls, [])
+    _pass_at(again, clock, 50_400_000)
+    assert len(polls.calls) == 1 and "deferredCondition" in _record(again)
+    _pass_at(again, clock, 50_400_001)
+    _pass_at(again, clock, 50_400_002)
+    assert len(polls.calls) == 1
+    _assert_one_timeout(again, _at_us(50_400_001), None)
+
+
+def test_a_resumed_engine_polls_a_slot_due_before_the_deadline_never_early(
+        tmp_path):
+    """Beyond the probe: the bound (+75s) lies after the second slot. A
+    resumed engine reads +60.2s from the record: +60.199999s polls nothing,
+    +60.2s polls (and fails), persisting +90.3s -- the first slot strictly
+    after it -- and +75s, between that slot and the next, releases the task
+    once, by `timeout`, with the dependency dead."""
+    clock = Clock()
+    polls = Polls(_exit(1, "no"), _exit(2, "still no"), _exit(0, "ready"))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "75s"))
+    _pass_at(sup, clock, 30_100_000)
+    again = _resume_engine(sup, clock, polls, [])
+    _pass_at(again, clock, 60_199_999)
+    assert len(polls.calls) == 1
+    _pass_at(again, clock, 60_200_000)
+    assert len(polls.calls) == 2
+    cond = _on_disk(again)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(60_200_000)
+    assert cond["nextPollAt"] == _at_us(90_300_000)
+    _pass_at(again, clock, 74_999_999)
+    assert len(polls.calls) == 2 and "deferredCondition" in _record(again)
+    _pass_at(again, clock, 75_000_000)
+    assert len(polls.calls) == 2
+    assert _m_polls(again) == [_at_us(30_100_000), _at_us(60_200_000)]
+    _assert_one_timeout(again, _at_us(75_000_000), 2)
+
+
+def test_a_resumed_engine_that_missed_a_slot_polls_late_and_keeps_the_grid(
+        tmp_path):
+    """Beyond the probe: the engine stopped before the +30.1s slot was
+    polled. Resumed at +31.7s, it polls once then (late, never early) and
+    persists +60.2s -- the first grid slot strictly after the poll, not
+    +61.8s and not +31.7s again -- so +31.8s and +44.999999s poll nothing,
+    and +45s releases the task once, by `timeout`."""
+    clock = Clock()
+    polls = Polls(_exit(1, "no"), _exit(0, "ready"))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"))
+    again = _resume_engine(sup, clock, polls, [])
+    _pass_at(again, clock, 31_700_000)
+    assert len(polls.calls) == 1
+    cond = _on_disk(again)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(31_700_000)
+    assert cond["nextPollAt"] == _at_us(60_200_000)
+    for offset_us in (31_800_000, 44_999_999):
+        _pass_at(again, clock, offset_us)
+    assert len(polls.calls) == 1
+    _pass_at(again, clock, 45_000_000)
+    assert len(polls.calls) == 1
+    _assert_one_timeout(again, _at_us(45_000_000), 1)

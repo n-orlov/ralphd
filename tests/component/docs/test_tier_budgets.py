@@ -1493,7 +1493,12 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # minute-form probe, non-durations x19, an infinite pollEvery refused,
     # the persisted exact cadence and deadline), measured collect -> fast
     # 12463.
-    "fast": {"tests": 12463, "modules": 651},
+    # cure-01-01-3: +7 test_deferred_until_poller.py nodes (a deadline
+    # between slots with a dead deferral-added dependency: live x2, resumed,
+    # beside a worker, a killed poll on an odd origin, a resumed slot before
+    # the deadline, a missed slot polled late), measured collect -> fast
+    # 12470.
+    "fast": {"tests": 12470, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1530,7 +1535,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-4 retry 2: the same +18 -> smoke 10310.
     # 018: the +18 poller tests (the docs nodes are not smoke) -> smoke 10328.
     # 019: the same +38 -> smoke 10366.
-    "smoke": {"tests": 10366, "modules": 520},
+    # cure-01-01-3: the same +7 -> smoke 10373.
+    "smoke": {"tests": 10373, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1799,7 +1805,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-5: the same +5 -> component 10729.
     # 018: the same +18 and +3 -> component 10750.
     # 019: the same +38 -> component 10788.
-    "component": {"tests": 10788, "modules": 566},
+    # cure-01-01-3: the same +7 -> component 10795.
+    "component": {"tests": 10795, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
