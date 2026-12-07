@@ -2539,7 +2539,8 @@ other hat's. Its prompt is `prompts/resolver.md` (builtin, mount-overridable, no
 that repairs `dependsOn` for `no_selectable`, a `plan_edit` or an `escalate` for
 `stagnation`, a `petition` for an obligation that is impossible as written), and it
 states in full the four limits of a plan edit: the resolver may not change an existing
-task's `successCriteria`, may not set a task `validated`, `done` or `in-progress`, may
+task's `successCriteria`, may not set a task `validated`, `completed`, `done` or `in-progress` (nor any status
+but through `skip`), may
 `skip` only a task that a task inserted in the same edit names in `supersedes`, and must
 re-point every dependent of a skipped task in the same edit; an edit that breaks one is
 refused as a whole and is a contract break. The engine appends a `## Dead end` block to

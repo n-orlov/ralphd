@@ -23,7 +23,9 @@ ladder is exhausted the run escalates to the operator):
    in a task you insert.
 2. **You may not set any task to `validated`, `done` or `in-progress`.** Those
    statuses are earned (a verifier validates, the harness starts work); a
-   `task-update` whose `changes` carry one of them is refused.
+   `task-update` whose `changes` carry one of them is refused, and so is one
+   that carries `completed` or any other status: `skip` is the only status move
+   you have.
 3. **You may `skip` only a task that a task inserted in the same edit names in
    its `supersedes` list.** Skipping is how a dead task is replaced by new work
    that delivers the same obligation, in one write. A `skip` with no superseding

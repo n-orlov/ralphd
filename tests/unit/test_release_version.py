@@ -1,4 +1,4 @@
-"""v0.39 G, v0.40 G: the package version is the one this wave ships, in both places a
+"""v0.39 G, v0.40 G, v0.41 G: the package version is the one this wave ships, in both places a
 build reads it (`pyproject.toml` and `ralphd.__version__`), and the version
 `docs/api.md` shows for `GET /version` is the same one."""
 
@@ -15,7 +15,7 @@ import ralphd
 pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-RELEASE = "0.40.3"
+RELEASE = "0.41.0"
 
 
 def test_pyproject_and_the_package_name_the_same_release(capsys):
@@ -102,3 +102,67 @@ def test_the_documents_describe_provider_spend_caps(doc):
     text = (ROOT / doc).read_text()
     missing = [n for n in PROVIDER_NEEDLES[doc] if n not in text]
     assert not missing, f"{doc} does not mention {missing}"
+
+
+# v0.41 G: the documents describe dead ends, the resolver, the new deferral
+# conditions, the --no-detach exit, the record_write fault and the dependency
+# cache in the present tense, each name spelled exactly as the code spells it.
+DEAD_END_NEEDLES = {
+    "SPEC.md": ["--dead-end", "dead_end", "dead_end_resolutions", "deadEnd",
+                "dead_end.detected", "dead_end.resolved", "dead_end.escalated",
+                "`resolver`", "defer_behind_tasks_cap", "untilTasks", "until",
+                "releasedBy", "task.deferred_until_tasks",
+                "task.deferral_released", "task.deferral_condition_met",
+                "task.deferral_timed_out", "record_write"],
+    "docs/cli.md": ["--dead-end", "dead_end", "dead_end_resolutions", "deadEnd",
+                    "releasedBy", "task.deferral_released", "--no-detach",
+                    "status.json"],
+    "docs/api.md": ["dead_end", "dead_end_resolutions", "deadEnd",
+                    "dead_end.detected", "dead_end.resolved",
+                    "dead_end.escalated", "defer_behind_tasks_cap",
+                    "untilTasks", "until", "releasedBy",
+                    "task.deferred_until_tasks", "task.deferral_released",
+                    "task.deferral_condition_met", "task.deferral_timed_out",
+                    "record_write"],
+    "docs/solution-tech-spec.md": ["dead_end", "record_write",
+                                   "dead_end.detected", "dead_end.resolved",
+                                   "dead_end.escalated"],
+    "docs/ci.md": ["DEPS_PIP_INDEX_URL", "DEPS_NPM_REGISTRY", "DEPS_HEALTH_URL",
+                   "RALPHD_CI_PIP_INDEX_URL", "RALPHD_CI_NPM_REGISTRY",
+                   "RALPHD_CI_DEPS_HEALTH_URL"],
+    "src/ralphd/prompts/worker.md": ["untilTasks", "until", "releasedBy",
+                                     "defer_behind_tasks_cap"],
+    "src/ralphd/prompts/resolver.md": ["plan_edit", "petition", "escalate",
+                                       "supersedes", "unreachable",
+                                       "no_selectable", "stagnation",
+                                       "validation_exhausted"],
+}
+
+
+@pytest.mark.parametrize("doc", sorted(DEAD_END_NEEDLES))
+def test_the_documents_describe_dead_ends_deferrals_and_the_new_settings(doc):
+    text = (ROOT / doc).read_text()
+    missing = [n for n in DEAD_END_NEEDLES[doc] if n not in text]
+    assert not missing, f"{doc} does not mention {missing}"
+
+
+# Every one of the fifteen names is spelled in the documents exactly as the
+# code spells it: each is found in the source (not merely in the prose).
+FIFTEEN_NAMES = ("--dead-end", "dead_end", "dead_end_resolutions",
+                 "defer_behind_tasks_cap", "untilTasks", "until", "releasedBy",
+                 "record_write", "dead_end.detected", "dead_end.resolved",
+                 "dead_end.escalated", "task.deferred_until_tasks",
+                 "task.deferral_released", "task.deferral_condition_met",
+                 "task.deferral_timed_out")
+DOCUMENTS = ("SPEC.md", "docs/cli.md", "docs/api.md",
+             "docs/solution-tech-spec.md", "docs/ci.md",
+             "src/ralphd/prompts/worker.md", "src/ralphd/prompts/resolver.md")
+
+
+def test_the_fifteen_names_are_spelled_as_the_code_spells_them():
+    src = "\n".join(p.read_text() for p in sorted((ROOT / "src" / "ralphd").rglob("*"))
+                    if p.suffix in (".py", ".md") and p.is_file())
+    docs = "\n".join((ROOT / d).read_text() for d in DOCUMENTS)
+    for name in FIFTEEN_NAMES:
+        assert name in src, f"{name} is not spelled in the code"
+        assert name in docs, f"{name} is not documented"

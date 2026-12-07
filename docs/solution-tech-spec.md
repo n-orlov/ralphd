@@ -630,7 +630,7 @@ transition table: the reply carries exactly one of `plan_edit` (`task-insert`,
 `task-update`, `skip` operations), `petition` or `escalate`, and any other shape is
 a contract break that goes through the existing contract ladder. A plan edit
 restructures and never relaxes: it may not change a `successCriteria`, set a task
-`validated`, `done` or `in-progress`, `skip` a task that no insert in the same edit
+`validated`, `completed`, `done` or `in-progress` (or any status but through `skip`), `skip` a task that no insert in the same edit
 `supersedes`, or leave a skipped task's dependent un-re-pointed.
 
 The engine applies the reply. A `plan_edit` is linted by `resolver.apply_plan_edit`

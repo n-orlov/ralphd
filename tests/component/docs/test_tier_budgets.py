@@ -1436,7 +1436,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m fast --collect-only`.
     # 013 retry: +2 cases in test_dead_end_triggers.py (an exhausting rejection ends the verify
     # batch; a no_selectable edit that selects nothing falls through), measured the same way -> 12055.
-    "fast": {"tests": 12055, "modules": 648},
+    # 014 (K/G pre-sweep): +12 cases / +2 modules (tests/component/engine/test_unchanged_run_guard.py,
+    # test_rundir_compat_040.py; +8 cases in tests/unit/test_release_version.py), measured
+    # `-m fast --collect-only` -> 12067.
+    "fast": {"tests": 12067, "modules": 650},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1445,7 +1448,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m smoke --collect-only`.
     # 013 retry: +2 cases in test_dead_end_triggers.py (an exhausting rejection ends the verify
     # batch; a no_selectable edit that selects nothing falls through), measured the same way -> 10003.
-    "smoke": {"tests": 10003, "modules": 517},
+    # 014: +12 cases / +2 modules, measured `-m smoke --collect-only` -> 10015.
+    "smoke": {"tests": 10015, "modules": 519},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1491,7 +1495,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # E.2-E.6 (009): +1 case (the ambient-home allowlist guard parametrizes over every source file, so the new
     # src/ralphd/engine/deferral_poll.py adds one), measured the same way -> 1674/84.
     # A (010): +1 case (the same guard, for the new src/ralphd/engine/dead_end.py), measured the same way -> 1675/84.
-    "unit": {"tests": 1691, "modules": 84},
+    # 014: +8 cases in tests/unit/test_release_version.py, measured `-m unit --collect-only` -> 1699.
+    "unit": {"tests": 1699, "modules": 84},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1680,7 +1685,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # `-m component --collect-only`.
     # 013 retry: +2 cases in test_dead_end_triggers.py (an exhausting rejection ends the verify
     # batch; a no_selectable edit that selects nothing falls through), measured the same way -> 10388.
-    "component": {"tests": 10388, "modules": 563},
+    # 014: +4 cases / +2 modules (test_unchanged_run_guard.py, test_rundir_compat_040.py), measured
+    # `-m component --collect-only` -> 10392.
+    "component": {"tests": 10392, "modules": 565},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
