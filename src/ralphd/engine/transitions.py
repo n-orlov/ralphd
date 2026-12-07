@@ -1681,7 +1681,13 @@ HAT_SCHEMAS: dict[str, dict] = {
                                  "plan_complete", "deferred"]},
             "task_id": {"type": "string"},
             "reason": {"type": "string"},
-            "until": {"type": "string"},
+            # `until` is the 0.40 ISO-8601 string (a time), or (E.1, #329) a
+            # `{cmd, pollEvery, max}` object -- a condition the engine
+            # polls. The object's fields are checked semantically by
+            # `worker_deferred_report_errors`; `deferredUntil` is the
+            # optional time bound that rides with the object form.
+            "until": {"type": ["string", "object"]},
+            "deferredUntil": {"type": "string"},
             # #335 (PRD D): OPTIONAL, only meaningful on `verdict:
             # "deferred"` -- the task ids the assigned task waits behind
             # (see `worker_deferred_report_errors`, `plan_ingestion.
@@ -2210,12 +2216,86 @@ def worker_unsatisfiable_report_errors(payload: Any) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+UNTIL_POLL_EVERY_MIN_S = 30.0
+
+
+def parse_until_duration_s(value: Any) -> float | None:
+    """Seconds for an `until.pollEvery`/`until.max` value: a positive number
+    (seconds) or a string such as `"30s"`, `"5m"`, `"2h"` (a bare numeric
+    string is seconds). None when it is none of those."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().lower()
+    factor = {"s": 1.0, "m": 60.0, "h": 3600.0}.get(text[-1], None)
+    number = text[:-1] if factor is not None else text
+    try:
+        seconds = float(number) * (factor or 1.0)
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _until_condition_errors(until: dict, payload: dict) -> list[str]:
+    """E.1: the lint of an object-valued `until: {cmd, pollEvery, max}`
+    (the run-deadline half lives in the loop, which knows the deadline)."""
+    errors: list[str] = []
+    extra = sorted(set(until) - {"cmd", "pollEvery", "max"})
+    if extra:
+        errors.append(f"verdict 'deferred': 'until' has unexpected "
+                      f"field(s) {extra!r}; it is {{cmd, pollEvery, max}}")
+    cmd = until.get("cmd")
+    if not isinstance(cmd, str) or not cmd.strip():
+        errors.append("verdict 'deferred': 'until.cmd' must be a "
+                      "non-empty string")
+    poll_every = parse_until_duration_s(until.get("pollEvery"))
+    if poll_every is None:
+        errors.append("verdict 'deferred': 'until.pollEvery' must be a "
+                      "duration of at least 30s (seconds, or \"30s\", "
+                      "\"5m\", \"2h\")")
+    elif poll_every < UNTIL_POLL_EVERY_MIN_S:
+        errors.append(f"verdict 'deferred': 'until.pollEvery' must be at "
+                      f"least {UNTIL_POLL_EVERY_MIN_S:.0f}s, got "
+                      f"{until.get('pollEvery')!r}")
+    has_max = until.get("max") is not None
+    if has_max and parse_until_duration_s(until.get("max")) is None:
+        errors.append("verdict 'deferred': 'until.max' must be a positive "
+                      "duration (seconds, or \"30m\", \"2h\")")
+    deferred_until = payload.get("deferredUntil")
+    has_time = deferred_until is not None
+    if has_time:
+        if not isinstance(deferred_until, str) or not deferred_until.strip():
+            errors.append("verdict 'deferred' requires 'deferredUntil' to "
+                          "be a non-empty ISO-8601 timestamp")
+        else:
+            try:
+                datetime.fromisoformat(
+                    deferred_until.strip().replace("Z", "+00:00"))
+            except ValueError:
+                errors.append("verdict 'deferred' requires 'deferredUntil' "
+                              "to be a valid ISO-8601 timestamp, got "
+                              f"{deferred_until!r}")
+    if not has_max and not has_time:
+        errors.append("verdict 'deferred': an 'until' condition needs a "
+                      "bound -- carry 'until.max' or 'deferredUntil' (or "
+                      "both); the earlier releases the task if the "
+                      "condition never comes true")
+    return errors
+
+
 def worker_deferred_report_errors(payload: Any) -> list[str]:
     """Errors in a worker's `verdict: "deferred"` report, or an empty list
     when the report is well-formed. A payload that does not claim
     `verdict == "deferred"` at all is never in violation here -- the same
     "nothing proposed, nothing to check" shape every sibling check in this
     module uses.
+
+    `until` is either the 0.40 ISO-8601 string, or (E.1, #329) an object
+    `{cmd, pollEvery, max}` that may ride with the optional time key
+    `deferredUntil`.
     """
     if not isinstance(payload, dict) or payload.get("verdict") != "deferred":
         return []
@@ -2237,9 +2317,15 @@ def worker_deferred_report_errors(payload: Any) -> list[str]:
             errors.append("verdict 'deferred' requires a non-empty reason")
         return errors
     until = payload.get("until")
-    if not isinstance(until, str) or not until.strip():
+    if isinstance(until, dict):
+        errors += _until_condition_errors(until, payload)
+    elif not isinstance(until, str) or not until.strip():
         errors.append("verdict 'deferred' requires a non-empty ISO-8601 'until'")
     else:
+        if payload.get("deferredUntil") is not None:
+            errors.append("verdict 'deferred': 'deferredUntil' rides only "
+                          "with an object-valued 'until' (a string 'until' "
+                          "is already the time)")
         try:
             datetime.fromisoformat(until.strip().replace("Z", "+00:00"))
         except ValueError:

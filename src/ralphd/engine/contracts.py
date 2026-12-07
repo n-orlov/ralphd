@@ -49,7 +49,16 @@ _TYPE_CHECKS: dict[str, tuple[type, ...]] = {
 }
 
 
-def _check_type(value: Any, expected: str, path: str) -> list[str]:
+def _check_type(value: Any, expected: str | list, path: str) -> list[str]:
+    if isinstance(expected, list):
+        # A union (`"type": ["string", "object"]`): the value must satisfy
+        # at least one member. Used by the worker report's `until`, which is
+        # an ISO-8601 string (0.40 shape) or a `{cmd, pollEvery, max}`
+        # object (E.1).
+        if any(not _check_type(value, e, path) for e in expected):
+            return []
+        return [f"{path}: expected one of {list(expected)!r}, got "
+                f"{type(value).__name__}"]
     checkers = _TYPE_CHECKS.get(expected)
     if checkers is None:  # pragma: no cover - schemas are authored, not user input
         return [f"{path}: unknown schema type {expected!r}"]
@@ -72,7 +81,8 @@ def _validate_against(schema: dict, payload: Any, path: str) -> list[str]:
         if errors:
             return errors  # wrong type -- nothing below is meaningful
 
-    if expected_type == "object" or (expected_type is None and isinstance(payload, dict)):
+    if (expected_type == "object" or isinstance(expected_type, list)
+            or (expected_type is None and isinstance(payload, dict))):
         if not isinstance(payload, dict):
             return errors  # already reported above via _check_type
         properties: dict = schema.get("properties", {})

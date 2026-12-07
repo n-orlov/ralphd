@@ -2267,6 +2267,22 @@ consecutive re-poll, capped at 30 minutes: count `2` -> 600s, `3` -> 1200s,
 resets the consecutive-re-poll count to `0`, so the next re-poll after it is
 treated as the first of a fresh run and does not back off.
 
+A worker's `verdict: "deferred"` report carries `until` in one of two shapes. The
+0.40 shape is an ISO-8601 string: it is stored as the task's `deferredUntil`
+deadline and nothing else. The condition shape (#329) is an object
+`{cmd, pollEvery, max}`, optionally with the time key `deferredUntil` beside it.
+Lint, through the contract ladder: `cmd` a non-empty string, `pollEvery` at
+least 30 s (seconds, or `"30s"`/`"5m"`/`"2h"`), at least one of `max` and
+`deferredUntil`, and the earlier of the two no later than the job deadline. One
+`tasks.json` write returns the task to `pending` and records `deferredReason`,
+`deferredUntil` (the release deadline: `pollStartedAt + max`, or the earlier of
+that and the report's `deferredUntil`; it is what keeps the scheduler from
+offering the task) and `deferredCondition`: `cmd`, `pollEvery`, `max`,
+`pollStartedAt`, the absolute `deadlineAt` and `pollCount` (starting at `0`). A
+deferral on a condition spends no progress budget, tier, verify, strike or
+no-progress count, exactly like a time deferral. `untilTasks` and `until` are
+not combined.
+
 ### 4.6 Steering, pause, interrupt, abort
 
 Steering is a file, not a message queue. Each message lands in

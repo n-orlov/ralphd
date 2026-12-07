@@ -7835,6 +7835,9 @@ class LoopSupervisor:
         if "untilTasks" in payload:
             return self._apply_worker_deferred_until_tasks(
                 payload, assigned_task_id)
+        if isinstance(payload.get("until"), dict):
+            return self._apply_worker_deferred_until_condition(
+                payload, assigned_task_id)
         # v0.20 task 022 (PRD requirement C.1, #156): an `until` past the
         # job's own `deadlineAt` is refused HERE, at the contract -- never
         # written to the task's record -- because task 022's own sleep
@@ -7883,6 +7886,75 @@ class LoopSupervisor:
             message=(f"worker deferred task {assigned_task_id!r} until "
                       f"{until}: {reason} (task 021, requirement C.1, "
                       "#156); moved behind every runnable task"))
+        return []
+
+    # E.4 (#329): the per-task record of an object-valued `until`.
+    DEFERRED_CONDITION_FIELD = "deferredCondition"
+
+    def _apply_worker_deferred_until_condition(
+            self, payload: dict, assigned_task_id: str | None) -> list[str]:
+        """E.1/E.4 (#329): a worker's `verdict: "deferred"` carrying an
+        object-valued `until: {cmd, pollEvery, max}` (alone or with
+        `deferredUntil`). The release deadline is the EARLIER of
+        `pollStartedAt + max` and `deferredUntil`; it must not pass the
+        job's own deadline (refused through the contract ladder, naming the
+        deadline). One `tasks.json` write moves the task to `pending` and
+        records `deferredUntil` (the release deadline, which is what keeps
+        the scheduler from offering the task and what the time release acts
+        on), `deferredReason` and `deferredCondition` -- the condition plus
+        `pollStartedAt`, the absolute `deadlineAt` and a `pollCount`
+        starting at 0. Spends nothing, exactly like a time deferral. Polling
+        itself is the engine's job, not this report's."""
+        if not assigned_task_id:
+            return ["verdict 'deferred' requires a task assigned this "
+                    "iteration to defer -- there is no separate task_id "
+                    "field for this verdict"]
+        until = payload["until"]
+        started = self._now_epoch()
+        candidates: list[float] = []
+        if until.get("max") is not None:
+            candidates.append(
+                started + transitions.parse_until_duration_s(until["max"]))
+        if payload.get("deferredUntil") is not None:
+            candidates.append(self._parse_iso_epoch(payload["deferredUntil"]))
+        release = min(candidates)
+        deadline_at = utc_from_epoch(self._deadline_epoch)
+        if release > self._deadline_epoch:
+            return [f"verdict 'deferred': the earlier of 'until.max' and "
+                    f"'deferredUntil' ({utc_from_epoch(release)}) must be "
+                    f"no later than the job deadline ({deadline_at})"]
+        tasks_data = self.run.read_tasks()
+        current = next((t for t in tasks_data.get("tasks", [])
+                        if isinstance(t, dict)
+                        and t.get("id") == assigned_task_id), None)
+        if current is None:
+            return [f"deferred: assigned task_id {assigned_task_id!r} not "
+                    "found in tasks.json"]
+        reason = payload.get("reason")
+        release_at = utc_from_epoch(release)
+        old_status = current.get("status", "pending")
+        current["status"] = "pending"
+        current["deferredUntil"] = release_at
+        current["deferredReason"] = reason
+        current[self.DEFERRED_CONDITION_FIELD] = {
+            "cmd": until["cmd"],
+            "pollEvery": transitions.parse_until_duration_s(
+                until["pollEvery"]),
+            **({"max": transitions.parse_until_duration_s(until["max"])}
+               if until.get("max") is not None else {}),
+            "pollStartedAt": utc_from_epoch(started),
+            "deadlineAt": release_at,
+            "pollCount": 0,
+        }
+        self.run.write_tasks(tasks_data)
+        self._emit_task_status(assigned_task_id, old_status, "pending",
+                               deferredUntil=release_at,
+                               deferredReason=reason)
+        self.run.emit(
+            "log", level="info",
+            message=(f"worker deferred task {assigned_task_id!r} on a "
+                     f"condition (until {release_at}): {reason} (E.1, "
+                     "#329); moved behind every runnable task"))
         return []
 
     # #335: the per-task deferral-behind-tasks record. `deferredBehind` is the

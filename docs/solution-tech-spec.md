@@ -319,7 +319,13 @@ Task deferral is an attribute, not a task status. A `pending` task can carry
 `deferredUntil`/`deferredReason` (from a worker's `verdict: "deferred"` report or
 the engine's re-poll backoff, capped at the job deadline). The scheduler skips
 the task until then, and `ralphctl undefer` or the hub's **Undefer now** button
-clears it early. A worker can also defer a task behind other tasks
+clears it early. A worker can instead defer on a condition (`until: {cmd,
+pollEvery, max}`, #329, optionally with `deferredUntil`): the task keeps a
+`deferredCondition` record (`cmd`, `pollEvery`, `max`, `pollStartedAt`, the
+absolute `deadlineAt`, `pollCount`) and its `deferredUntil` is the release
+deadline, the earlier of `pollStartedAt + max` and `deferredUntil`, which must
+not pass the job deadline. A string `until` keeps the 0.40 behaviour and
+records no condition. A worker can also defer a task behind other tasks
 (`untilTasks`, #335): one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
 `deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it
