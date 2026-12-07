@@ -11440,8 +11440,11 @@ class RunDir:
     _wake_event: object | None = field(default=None, repr=False, compare=False)
     # Called with the document about to be written, by `write_tasks`, so the
     # loop can stamp when a deferral's dependencies came to be satisfied (the
-    # first-release-wins arbitration reads the stamp). `None` until the loop
-    # registers itself (`set_tasks_write_hook`).
+    # first-release-wins arbitration reads the stamp). It may return a
+    # callable, which `write_tasks` runs once the record has landed; when
+    # that returns True it changed the document (the stamp, now the moment
+    # the write committed) and `write_tasks` writes it again. `None` until
+    # the loop registers itself (`set_tasks_write_hook`).
     _tasks_write_hook: object | None = field(default=None, repr=False,
                                              compare=False)
 
@@ -11837,10 +11840,15 @@ class RunDir:
         reader that is not the engine (`privsep.write_protected_tasks_json`).
         `read_tasks`/`read_tasks_result` below read only the protected copy.
         """
-        if self._tasks_write_hook is not None:
-            self._tasks_write_hook(data)
+        at_commit = (self._tasks_write_hook(data)
+                     if self._tasks_write_hook is not None else None)
         privsep.write_protected_tasks_json(
             self.protected_tasks_file, self.tasks_file, data)
+        if callable(at_commit) and at_commit():
+            # The hook re-stamped the document with the moment the record
+            # landed (see `_tasks_write_hook`): land that too.
+            privsep.write_protected_tasks_json(
+                self.protected_tasks_file, self.tasks_file, data)
         # PRD v0.37 F.2: `status.json`'s `planPhase` follows the plan --
         # every gate move and every new plan is a `write_tasks`, so the sync
         # lives here. Written only when it changed and only into a status

@@ -340,11 +340,14 @@ thread, so a release accepted during a poll or before the deadline releases the
 task once as `"operator"` and the losing trigger emits nothing. One accepted
 after the deadline loses to the timeout, at the selection boundary too. An `untilTasks` deferral may carry an object-valued `until` too and
 the first condition met releases it: every trigger counts from the moment it
-became true (the tasks from the write that made them done, stamped on the
-record as `deferredBehindSatisfiedAt` to the microsecond; the bound; the
+became true (the tasks from the moment the write that made them done landed,
+stamped on the record as `deferredBehindSatisfiedAt` to the microsecond from
+the clock read once the write has landed, then written again; the bound; the
 operator's acceptance; a poll's exit 0 as soon as the poll returns, before it is
 recorded), compared to the microsecond, never from which consumer looks first or the
-clock at the boundary, and only the winner is committed and recorded. A worker can also defer a task behind other tasks
+clock at the boundary. A trigger counts once its moment is at or before the
+clock read as the loop arbitrates (a bound passed while a failed poll was
+being recorded is met), and only the winner is committed and recorded. A worker can also defer a task behind other tasks
 (`untilTasks`, #335): one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
 `deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it

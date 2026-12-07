@@ -1332,3 +1332,109 @@ def test_a_petition_confirmed_before_an_undefer_release_by_tasks(
     sup._clock.now = NOW + 61
     _consume(sup, order)
     _one_release(sup, "tasks")
+
+
+# -- Decision 10, retry 2: a trigger is met when its moment is at or before ----
+# -- the clock as the loop arbitrates, and the tasks count from the commit -----
+
+
+def test_a_failed_poll_then_the_bound_then_an_undefer_releases_by_timeout(
+        tmp_path):
+    """Review probe: the poll returns exit 7 at +39s, the bound passes at
+    +40s, and the real route accepts an undefer at +41s while the poll is
+    recorded. The bound came first: one release by `timeout`, carrying the
+    poll's exit code, no `task.undeferred`, the request drained."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39, code=7)
+    _while_the_poll_is_recorded(sup, lambda: _route_undefer(sup, 41))
+    assert asyncio.run(sup._poll_deferral_conditions()) == [M]
+    _one_release(sup, "timeout")
+    assert _record(sup)["deferralTimedOut"]["lastExitCode"] == 7
+
+
+def test_a_failed_poll_then_the_bound_then_the_tasks_releases_by_timeout(
+        tmp_path):
+    """The same rule against the tasks: exit 7 at +39s, the bound at +40s,
+    the fix task validated at +41s while the poll is recorded. Timeout."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39, code=7)
+    _while_the_poll_is_recorded(sup, lambda: _validate_fix(sup, 41))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "timeout")
+
+
+def test_a_failed_poll_before_an_undefer_before_the_bound_is_operator(
+        tmp_path):
+    """The bound not yet passed when the request arrives: exit 7 at +39s,
+    the undefer at +39.5s, the bound at +40s. The operator came first."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39, code=7)
+    _while_the_poll_is_recorded(sup, lambda: _route_undefer(sup, 39.5))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "operator")
+
+
+def _validate_fix_landing(sup: LoopSupervisor, monkeypatch, *, begins: float,
+                          lands: float, meanwhile=None) -> None:
+    """Validate the fix task in a write that begins at `begins` seconds and
+    whose record lands at `lands`; `meanwhile()` runs in between, while the
+    authoritative record still shows the fix task pending."""
+    from ralphd.engine import privsep
+    real = privsep.write_protected_tasks_json
+    state = {"first": True}
+
+    def slow_write(protected, view, obj):
+        if state["first"]:
+            state["first"] = False
+            assert next(t for t in sup.run.read_tasks()["tasks"]
+                        if t["id"] == FIX)["status"] == "pending"
+            if meanwhile is not None:
+                meanwhile()
+            sup._clock.now = NOW + lands
+        real(protected, view, obj)
+
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", slow_write)
+    _validate_fix(sup, begins)
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", real)
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_accepted_while_the_tasks_write_lands_releases_by_operator(
+        tmp_path, monkeypatch, order):
+    """Review probe: the write validating the fix task begins at +35s and
+    lands at +37s; the real route accepts an undefer at +36s, while the
+    authoritative record still shows the fix pending. The operator came
+    first: one release by `operator` with one `task.undeferred`."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix_landing(sup, monkeypatch, begins=35, lands=37,
+                          meanwhile=lambda: _route_undefer(sup, 36))
+    assert _record(sup)["deferredBehindSatisfiedAt"] == _at(37)[:-1] + (
+        ".000000Z")
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "operator")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_bound_passed_while_the_tasks_write_lands_releases_by_timeout(
+        tmp_path, monkeypatch, order):
+    """The same rule against the bound: the write begins at +35s, the bound
+    passes at +36s, the record lands at +37s. The timeout came first."""
+    sup = _waiting(tmp_path, bound=36, now=30)
+    _validate_fix_landing(sup, monkeypatch, begins=35, lands=37)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_after_the_tasks_write_landed_releases_by_tasks(
+        tmp_path, monkeypatch, order):
+    """And no later than the commit: the write begins at +35s and lands at
+    +37s, the request is accepted at +38s. The tasks came first."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix_landing(sup, monkeypatch, begins=35, lands=37)
+    _route_undefer(sup, 38)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")

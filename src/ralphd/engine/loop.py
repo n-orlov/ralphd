@@ -1464,29 +1464,38 @@ class LoopSupervisor:
     # at that moment came too late, as before.
     _TRIGGER_TIE_ORDER = ("timeout", "tasks", "operator", "condition")
 
-    def _stamp_deferral_satisfaction(self, doc: dict) -> None:
+    def _stamp_deferral_satisfaction(self, doc: dict):
         """`RunDir.write_tasks` hook: stamp, in the document about to be
         written, the moment every id a pending deferral waits behind first
         satisfied a dependency (`deferredBehindSatisfiedAt`), and clear the
-        stamp when one of them stops satisfying. The write that makes the
-        tasks done is the moment they were done, however much later the
-        loop looks at the deferral. A failure to read the petition state
-        leaves the document unstamped (the observation time stands in)."""
+        stamp when one of them stops satisfying. The tasks were done when
+        the write that makes them done COMMITTED, however much later the
+        loop looks at the deferral -- not when that write began: an
+        operator request accepted while the write was still landing came
+        first. So a newly stamped document is stamped twice: before the
+        write (what a crash between the two writes leaves behind), and
+        again by the returned callable, which `write_tasks` runs once the
+        record has landed; it re-stamps with the clock read right then and
+        returns True when that changed the document (`write_tasks` then
+        writes it again). Returns None when nothing was newly stamped. A
+        failure to read the petition state leaves the document unstamped
+        (the observation time stands in)."""
         tasks = doc.get("tasks") if isinstance(doc, dict) else None
         if not isinstance(tasks, list):
-            return
+            return None
         waiting = [t for t in tasks if isinstance(t, dict)
                    and isinstance(t.get(self.DEFERRED_BEHIND_FIELD), list)
                    and t.get("status", "pending") == "pending"]
         if not waiting:
-            return
+            return None
         try:
             status_by_id = {str(t.get("id")): t.get("status", "pending")
                             for t in tasks if isinstance(t, dict)}
             settled = self._settled_petitioned_ids(doc)
         except Exception:
-            return
+            return None
         stamp = self._moment_iso(self._now_epoch())
+        fresh: list[dict] = []
         for t in waiting:
             behind = t[self.DEFERRED_BEHIND_FIELD]
             met = bool(behind) and all(
@@ -1496,6 +1505,20 @@ class LoopSupervisor:
                 t.pop(self.DEFERRED_BEHIND_SATISFIED_FIELD, None)
             elif not t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD):
                 t[self.DEFERRED_BEHIND_SATISFIED_FIELD] = stamp
+                fresh.append(t)
+        if not fresh:
+            return None
+
+        def at_commit() -> bool:
+            committed = self._moment_iso(self._now_epoch())
+            changed = False
+            for t in fresh:
+                if t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD) != committed:
+                    t[self.DEFERRED_BEHIND_SATISFIED_FIELD] = committed
+                    changed = True
+            return changed
+
+        return at_commit
 
     @staticmethod
     def _moment_iso(epoch: float) -> str:
@@ -1560,6 +1583,11 @@ class LoopSupervisor:
         is the operator request's acceptance time, `condition_at` the moment
         a poll's exit 0 was in hand, `force_timeout` a bound the deferred
         wait slept to exactly (met without the clock having moved)."""
+        # A trigger is met when its moment is at or before NOW -- the clock
+        # read here, as the loop arbitrates, never an earlier read the
+        # caller made: a bound that passed while a poll was being recorded
+        # has passed, and its moment still decides against the others.
+        now = max(now, self._now_epoch())
         met: dict[str, float] = {}
         tasks_at = self._behind_satisfied_epoch(task, status_by_id, settled)
         if tasks_at is not None:
@@ -8557,7 +8585,10 @@ class LoopSupervisor:
             # carrying this poll's exit code and tail); an operator request
             # accepted while it ran, or tasks that finished meanwhile, came
             # first; one accepted after `done` (while the poll was being
-            # recorded) came too late. The losing trigger emits nothing.
+            # recorded) came too late. Whether the bound has passed is read
+            # from the clock NOW, not at `done`: a failed poll at +39s, a
+            # bound at +40s and a request at +41s is a timeout. The losing
+            # trigger emits nothing.
             fresh = self.run.read_tasks()
             current = next((x for x in fresh.get("tasks", [])
                             if isinstance(x, dict)
@@ -8570,7 +8601,8 @@ class LoopSupervisor:
                 status_by_id={str(x.get("id")): x.get("status", "pending")
                               for x in fresh.get("tasks", [])
                               if isinstance(x, dict)},
-                settled=self._settled_petitioned_ids(fresh), now=done,
+                settled=self._settled_petitioned_ids(fresh),
+                now=self._now_epoch(),
                 accepted=self._queued_undefer_epoch(tid),
                 condition_at=done if result.exit_code == 0 else None)
             if win is not None:
