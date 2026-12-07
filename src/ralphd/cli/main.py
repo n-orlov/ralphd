@@ -11,6 +11,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -2947,20 +2948,35 @@ def cmd_start(args):
         # let that crash or hang the CLI — fall through to the status.json
         # fallback below instead of a hard failure.
         _follow_events(args, run_id, fatal=False)
-        # The final /status poll can hit that very same race (a fresh
-        # connection right as the server is torn down): fall back to the
-        # run dir's status.json, which the engine writes before emitting the
-        # terminal event, rather than raising/crashing on a reset/refused
-        # connection.
-        try:
-            status = api(run_id, "GET", "/status")
-        except SystemExit:
-            status = _read_json(rdir / "status.json", {})
-            _report_dead_container_before_bind(container, rdir)
-        except (ConnectionError, OSError, TimeoutError):
-            status = _read_json(rdir / "status.json", {})
-            _report_dead_container_before_bind(container, rdir)
-        sys.exit(0 if status.get("verdict") == "verified" else 1)
+        sys.exit(_no_detach_exit_code(run_id, rdir, container))
+
+
+def _no_detach_exit_code(run_id: str, rdir: Path, container: str) -> int:
+    """The exit code of `start`/`resume --no-detach` once its event stream
+    ended: 0 when the job's verdict is `verified`, 1 for any other final
+    verdict (#337).
+
+    The final `/status` read can land right as the container exits, when the
+    API is gone or answers only half a response (refused, reset, truncated,
+    unparseable). Whatever the API does there, the verdict is read from the
+    run's persisted `status.json`, which the engine writes before it emits the
+    terminal event. Only when the API gives no answer AND no persisted status
+    can be read is there no verdict to mirror: that exits 1 naming the run
+    directory, never 0."""
+    status = None
+    try:
+        status = api(run_id, "GET", "/status")
+    except (SystemExit, OSError, TimeoutError, ValueError,
+            http.client.HTTPException):
+        pass
+    if isinstance(status, dict) and status:
+        return 0 if status.get("verdict") == "verified" else 1
+    status = _read_json(rdir / "status.json", {})
+    if not isinstance(status, dict) or not status:
+        _report_dead_container_before_bind(container, rdir)
+        die(1, f"run {run_id}: the API is gone and no readable status.json "
+               f"was persisted in {rdir}; the job's verdict is unknown")
+    return 0 if status.get("verdict") == "verified" else 1
 
 
 # Recorded states that mean the job is over, so `stop`/`rm --force` may take
@@ -3094,7 +3110,8 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                             and _terminal_event_ends_stream(run_id, ev)):
                         return
             return
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException):
             if connected:
                 # We were already receiving events — the API almost
                 # certainly died right at job completion, most likely after
@@ -3775,13 +3792,7 @@ def cmd_resume(args):
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:
         _follow_events(args, run_id, fatal=False)
-        try:
-            status = api(run_id, "GET", "/status")
-        except SystemExit:
-            status = _read_json(rdir / "status.json", {})
-        except (ConnectionError, OSError, TimeoutError):
-            status = _read_json(rdir / "status.json", {})
-        sys.exit(0 if status.get("verdict") == "verified" else 1)
+        sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
 
 # ---------------------------------------------------------------- observation
