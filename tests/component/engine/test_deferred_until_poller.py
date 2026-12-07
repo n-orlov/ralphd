@@ -35,6 +35,7 @@ import json
 import os
 import re
 import signal
+from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 
 import httpx
@@ -2794,3 +2795,91 @@ def test_the_slot_after_a_poll_is_the_next_grid_slot_at_every_index(
         after = sup._condition_slot_after(
             cond, NOW + (slot_k + 1) / 1_000_000, parse)
         assert sup._bound_iso(after) == _at_us(slot_k + every_us), k
+
+
+def _exact_slot_us(start_us: int, every: float, k: int) -> int:
+    """Slot `k` of the ORIGINAL grid in whole microseconds: the cadence as
+    written times `k`, in exact decimal arithmetic, rounded once."""
+    offset = Decimal(repr(every)) * k * 1_000_000
+    return start_us + int(offset.quantize(Decimal(1), ROUND_HALF_EVEN))
+
+
+@pytest.mark.parametrize("every", [31.2345674, 31.2345676, 30.0000004,
+                                   47.1234567891, 30.0000005, 59.9999996])
+@pytest.mark.parametrize("start_us", [0, 400_000, 123_457])
+def test_a_sub_microsecond_cadence_stays_on_the_original_grid(
+        tmp_path, every, start_us):
+    """The same rule for an accepted cadence finer than a microsecond: the
+    slots are `start + k * pollEvery` rounded once at the due check's
+    microsecond precision, never `k` times a cadence rounded first (that
+    drifts by up to k/2 microseconds: 31.2345674s put slot 2 at +62.469134s
+    instead of +62.469135s). A poll recorded on slot k, one microsecond
+    before it, or one after it persists the first original-grid slot
+    strictly after the recorded poll time, at every index up to 600."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    cond = {"pollStartedAt": _at_us(start_us), "pollEvery": every}
+    parse = sup._parse_iso_epoch
+    first = sup._condition_next_poll_epoch(cond)
+    assert sup._bound_iso(first) == _at_us(_exact_slot_us(start_us, every, 1))
+    for k in range(1, 601):
+        slot_k = _exact_slot_us(start_us, every, k)
+        slot_next = _exact_slot_us(start_us, every, k + 1)
+        on = sup._condition_slot_after(cond, NOW + slot_k / 1e6, parse)
+        assert sup._bound_iso(on) == _at_us(slot_next), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot_k - 1) / 1e6, parse)
+        assert sup._bound_iso(before) == _at_us(slot_k), k
+        after = sup._condition_slot_after(
+            cond, NOW + (slot_k + 1) / 1e6, parse)
+        assert sup._bound_iso(after) == _at_us(slot_next), k
+
+
+def test_a_deadline_on_the_second_exact_slot_of_a_sub_us_cadence_times_out(
+        tmp_path):
+    """The verifier's probe (cure-01-01-4, attempt 1): poll every
+    31.2345674s with the deadline at +62.469135s, the original grid's second
+    slot at microsecond precision. The first poll (+31.234567s) fails and
+    persists +62.469135s; +62.469134s polls nothing; at +62.469135s the
+    deadline and the slot coincide and the deadline wins (tie order), so the
+    task is released once by `timeout` without a second poll."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), _exit(0, "ready"),
+        cond=_cond(31.2345674, "62.469135s"),
+        offsets=(31.234567, 62.469134, 62.469135))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 1]
+    for _, rec in seen[:2]:
+        cond = rec["deferredCondition"]
+        assert cond["deadlineAt"] == _at_us(62_469_135)
+        assert cond["lastPollAt"] == _at_us(31_234_567)
+        assert cond["nextPollAt"] == _at_us(62_469_135)
+    assert "deferredUntil" not in seen[2][1]
+    assert _m_polls(sup) == [_at_us(31_234_567)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+def test_a_cadence_rounding_up_polls_its_second_exact_slot_not_a_us_late(
+        tmp_path):
+    """The other direction of the same drift: 31.2345676s rounds up to
+    31234568us, so the rounded cadence would put slot 2 at +62.469136s; the
+    original grid holds it at +62.469135s. The first poll (+31.234568s)
+    fails, persists +62.469135s, +62.469134s polls nothing, and the poll at
+    +62.469135s succeeds and releases the task by its condition, once."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), _exit(0, "ready"),
+        cond=_cond(31.2345676, "5m"),
+        offsets=(31.234568, 62.469134, 62.469135))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 2]
+    for _, rec in seen[:2]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(31_234_568)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(62_469_135)
+    assert _m_polls(sup) == [_at_us(31_234_568), _at_us(62_469_135)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1
+    assert not _events(sup.run.root, "task.deferral_timed_out")

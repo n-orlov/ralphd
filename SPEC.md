@@ -2300,9 +2300,13 @@ bounded to `min(pollEvery, 60 s)`; a poll that runs longer has its whole process
 group killed and counts as not met. Polls fall on the grid `pollStartedAt +
 k * pollEvery`, so a late or overrunning poll never moves the next one: after a
 poll that does not release, `nextPollAt` is the first grid slot strictly after
-its recorded `lastPollAt`, chosen in whole microseconds (the resolution both are
-persisted and compared at), so a poll on its own slot of a 30.1 s grid at
-+30.1 s is next polled at +60.2 s, never again at +30.1 s; the
+its recorded `lastPollAt`, at the whole-microsecond resolution both are
+persisted and compared at. Slot `k` is the exact `pollStartedAt + k * pollEvery`
+(the accepted cadence as written, a sub-microsecond fraction included) rounded
+once to the microsecond, never `k` times a pre-rounded cadence, so the grid does
+not drift: a poll on its own slot of a 30.1 s grid at +30.1 s is next polled at
++60.2 s, never again at +30.1 s, and the second slot of a 31.2345674 s grid is
++62.469135 s, not +62.469134 s; the
 record keeps `pollCount`, `lastPollAt`, `lastExitCode`, `lastOutputTail` and
 `nextPollAt`, so an engine resumed mid-deferral continues on the same schedule.
 A poll is not a hat iteration and spends no iteration, budget or no-progress

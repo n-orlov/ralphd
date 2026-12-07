@@ -330,8 +330,9 @@ records no condition. The engine itself polls the condition, outside any hat
 `/bin/sh -c cmd` as the agent uid, in the workspace, with the worker's scrubbed
 environment, in its own session so an over-bound poll (`min(pollEvery, 60s)`)
 has its whole process group killed. Polls fall on the `pollStartedAt + k *
-pollEvery` grid (slot indices in integer microseconds; `nextPollAt` is the
-first slot strictly after the recorded `lastPollAt`), with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
+pollEvery` grid (`_condition_slot_us`: the exact start plus `k` times the
+cadence as written, a `Fraction`, rounded once to the microsecond; `nextPollAt`
+is the first such slot strictly after the recorded `lastPollAt`), with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
 and `lastOutputTail` persisted on `deferredCondition`, so a resumed engine
 continues on the same schedule. The loop keeps that schedule while a hat
 iteration is awaited (`_condition_polls_beside` runs a ticker around the

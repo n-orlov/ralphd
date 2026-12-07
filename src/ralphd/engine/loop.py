@@ -32,6 +32,8 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Callable
 
@@ -8548,39 +8550,56 @@ class LoopSupervisor:
     # -- #329 (PRD E.2-E.6): polling an `until.cmd` ------------------------
 
     @classmethod
-    def _condition_grid_us(cls, cond: dict, parse) -> tuple[int, int]:
-        """`(pollStartedAt, pollEvery)` of `cond` in whole microseconds: the
-        resolution `nextPollAt`/`lastPollAt` are persisted at and the due
-        check compares at (`_moment_us`), so slot arithmetic is exact
-        integer arithmetic on the original grid, never a raw float."""
+    def _condition_grid_us(cls, cond: dict, parse) -> tuple[int, Fraction]:
+        """`(pollStartedAt, pollEvery)` of `cond` in microseconds: the start
+        as a whole microsecond (it is persisted at that resolution), the
+        cadence EXACT (the accepted number as written, a rational), so slot
+        `k` of the original grid is `start + k * pollEvery`, rounded once to
+        the microsecond the due check compares at (`_condition_slot_us`).
+        Rounding the cadence before multiplying drifts the grid: a
+        31.2345674 s cadence put slot 2 at +62.469134 s, not +62.469135 s."""
         start_us = int(cls._moment_us(parse(cond["pollStartedAt"])))
-        every_us = max(1, round(float(cond["pollEvery"]) * 1_000_000))
+        every_us = Fraction(Decimal(repr(float(cond["pollEvery"])))) \
+            * 1_000_000
         return start_us, every_us
+
+    @staticmethod
+    def _condition_slot_us(start_us: int, every_us: Fraction, k: int) -> int:
+        """Slot `k` of the original grid in whole microseconds: the exact
+        `start + k * pollEvery`, rounded half-to-even like `_moment_us`."""
+        return start_us + round(every_us * k)
 
     @classmethod
     def _condition_slot_after(cls, cond: dict, after: float, parse) -> float:
         """The first poll slot strictly after `after`: the grid is
         `pollStartedAt + k * pollEvery` (k >= 1), so a late poll never
         moves the schedule. `after` is taken at the precision it is
-        recorded at (`lastPollAt`, whole microseconds) and the slot index
-        is chosen in integer microseconds: flooring a float delta put a
-        poll on its own slot at +30.1 s of a 30.1 s grid (30.0999.../30.1
-        floors to 0), so `nextPollAt` equalled `lastPollAt` and the same
-        slot was polled twice."""
+        recorded at (`lastPollAt`, whole microseconds) and the slot is
+        chosen with exact arithmetic on the original grid: flooring a float
+        delta put a poll on its own slot at +30.1 s of a 30.1 s grid
+        (30.0999.../30.1 floors to 0), so `nextPollAt` equalled `lastPollAt`
+        and the same slot was polled twice."""
         start_us, every_us = cls._condition_grid_us(cond, parse)
         after_us = int(cls._moment_us(after))
-        k = max(1, (after_us - start_us) // every_us + 1)
-        return (start_us + k * every_us) / 1_000_000
+        k = max(1, math.floor((after_us - start_us) / every_us) + 1)
+        # Rounding each slot to the microsecond can move it across `after`;
+        # settle on the first rounded slot strictly after it.
+        while k > 1 and cls._condition_slot_us(start_us, every_us,
+                                               k - 1) > after_us:
+            k -= 1
+        while cls._condition_slot_us(start_us, every_us, k) <= after_us:
+            k += 1
+        return cls._condition_slot_us(start_us, every_us, k) / 1_000_000
 
     def _condition_next_poll_epoch(self, cond: dict) -> float:
         """When the next poll of `cond` is due: its persisted `nextPollAt`,
         else the first slot (`pollStartedAt + pollEvery`, on the same
-        microsecond grid)."""
+        exact grid)."""
         if cond.get("nextPollAt"):
             return self._parse_iso_epoch(cond["nextPollAt"])
         start_us, every_us = self._condition_grid_us(cond,
                                                      self._parse_iso_epoch)
-        return (start_us + every_us) / 1_000_000
+        return self._condition_slot_us(start_us, every_us, 1) / 1_000_000
 
     def _release_condition_deferral(self, task_id: str, *, by: str,
                                     fields: dict) -> bool:
