@@ -6892,15 +6892,19 @@ answers to one question, so the most specific level that answers it at all
 settles all three (§3.2).
 
 `--no-detach` turns `start` into a blocking call: it follows the event stream
-and, on the terminal event, polls `/status` one last time, exiting `0` only
-when `verdict == "verified"` and `1` otherwise. That final poll falls back to
-`status.json` on disk, because `on-complete exit` tears the API down the
-instant it emits the terminal event and a fresh connection can lose the race.
-Whatever the API does at that moment (refused, reset, a truncated or
-unparseable answer) the verdict is the persisted one, so a verified job exits `0` even
-when the API was gone. With the API silent and no readable
-`status.json` there is no verdict to mirror: the exit is `1` and the message
-names the run directory. `resume --no-detach` follows the same rule.
+and, on the terminal event, reads the job's status one last time, exiting `0`
+for any final supervisor verdict (`verified`, `unverified`, `unreviewed`): the
+exit code says the supervisor finished and its verdict was read, and the
+verdict itself is in the streamed events and the run's status. That final read
+falls back to `status.json` on disk, because `on-complete exit` tears the API
+down the instant it emits the terminal event and a fresh connection can lose
+the race. Whatever the API does at that moment (refused, reset, a truncated or
+unparseable answer) the verdict is the persisted one, so a job with a final
+verdict exits `0` even when the API was gone. When neither the API nor a
+readable `status.json` reports a verdict there is nothing to read (a run held
+`exhausted` carries none yet): the exit is
+`1` and the message names the run directory. `resume --no-detach` follows the
+same rule.
 
 `ralphctl resume <id>` starts a fresh container over an existing run dir. The
 engine detects the pre-existing `tasks.json` and completed iterations at
@@ -7504,7 +7508,7 @@ validation-failed / in-progress flags) beside the rendered cells.
 | code | meaning | examples |
 |------|---------|----------|
 | `0` | success | including a fallback that served on-disk data |
-| `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing unverified, or finishing with the API gone and no readable `status.json` in the run dir; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
+| `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing with neither the API nor a readable `status.json` in the run dir reporting a verdict; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
 | `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
 | `3` | run or profile not found | no such run dir; an unknown `--template`; an unknown LLM profile name |
 | `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream` |

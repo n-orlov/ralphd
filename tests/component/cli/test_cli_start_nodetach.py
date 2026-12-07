@@ -63,7 +63,8 @@ def _wait_for_supervisor(run_dir: Path, timeout: float | None = None) -> dict:
 
 def _shutdown_before_final_read(monkeypatch, run_dir: Path, *,
                                 dying_api: bool = False,
-                                drop_persisted_status: bool = False) -> None:
+                                drop_persisted_status: bool = False,
+                                persisted_status: dict | None = None) -> None:
     """Sequence, on purpose, the API's death before the CLI's final read.
 
     The supervisor SIGKILLs the engine `--kill-grace` after the terminal state
@@ -76,7 +77,9 @@ def _shutdown_before_final_read(monkeypatch, run_dir: Path, *,
     `dying_api` puts what a container's published port can still be at that
     moment on the API's address: a listener that accepts the read and answers
     half a response, then hangs up. `drop_persisted_status` removes
-    status.json, so no verdict survives anywhere."""
+    status.json, so no verdict survives anywhere. `persisted_status` replaces
+    status.json's content once the engine is gone (what a run that ended
+    `failed` with the verdict `unverified` leaves behind)."""
     from ralphd.cli import main as cli
 
     follow = cli._follow_events
@@ -89,6 +92,8 @@ def _shutdown_before_final_read(monkeypatch, run_dir: Path, *,
             _wait_for_supervisor(run_dir)
             if drop_persisted_status:
                 (run_dir / "status.json").unlink()
+            if persisted_status is not None:
+                (run_dir / "status.json").write_text(json.dumps(persisted_status))
             if dying_api:
                 servers.append(_half_answering_api(
                     json.loads((run_dir / "host.json").read_text())["apiUrl"]))
@@ -182,101 +187,105 @@ def test_no_detach_exits_nonzero_when_stub_never_verifies(ctl):
     _wait_for_supervisor(run_dir)
     status = json.loads((run_dir / "status.json").read_text())
     assert status["verdict"] != "verified", status
+    # budget exhausted: a held, resumable run (`exhausted`), no final verdict
+    assert status["state"] == "exhausted" and not status.get("verdict"), status
     assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
 
 
-# -- a slow engine bind must not end the --no-detach wait (E.3) ---------------
+@pytest.mark.parametrize("verdict", ["unverified", "unreviewed"])
+def test_no_detach_exits_zero_on_a_final_verdict_that_is_not_verified(
+        ctl, monkeypatch, verdict):
+    """The supervisor ended the run `failed` with a final verdict that is not
+    `verified`, and the API is gone at the final read: the exit is still 0 (the
+    supervisor finished, its verdict was read from the persisted status)."""
+    run_id = f"nodetach-final-{verdict}"
+    run_dir = ctl.registry / "runs" / run_id
+    servers = _shutdown_before_final_read(
+        monkeypatch, run_dir, dying_api=True,
+        persisted_status={"state": "failed", "verdict": verdict})
+    try:
+        res = ctl.run("start", "--prd", str(ctl.prd), "--run-id", run_id,
+                      "--llm", "none", "--on-complete", "exit", "--no-detach",
+                      "--iterations", "10",
+                      env={**_live_env(), "STUB_TASKS": "1", "STUB_SLEEP": "0"})
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+    assert json.loads((run_dir / "status.json").read_text())["verdict"] == verdict
+    assert res.returncode == 0, (res.returncode, res.stdout, res.stderr)
+    assert "Traceback" not in res.stderr, res.stderr
+
+
+# -- the exit rule itself: any final verdict exits 0, no verdict exits 1 -----
 #
-# `_follow_events(fatal=False)` used to give a never-connected event stream a
-# fixed 12 tries (~4 s) and then fall through to status.json. An engine slower
-# than that to bind its API (seen on a slow CI agent) made `start
-# --no-detach` exit 1 while its job was still running and later verified.
-# These drive the follower in-process with no real clock: its sleeps are
-# recorded, and the API binds only once the follower, past its short window,
-# asks whether the container still runs -- so it connects only if it keeps
-# retrying then. With the container gone it gives up after the short window.
+# Driven in-process on `_no_detach_exit_code` with a scripted `api` and a real
+# run directory: no engine, no clock, no retry. The two sources are the API's
+# `/status` and the persisted `status.json`.
 
-_SHORT_TRIES = 12
-
-
-def _events_server():
-    """A bound-but-not-yet-listening `/events` server answering one request
-    with a terminal `state` event, and a callable that starts it."""
-    import http.server
-    import socket
-    import threading
-
-    class Events(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            ev = {"id": 1, "ts": "t", "type": "state", "state": "succeeded"}
-            body = f"data: {json.dumps(ev)}\n\n".encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *a):
-            pass
-
-    with socket.socket() as s:  # a port nothing listens on until `start()`
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    started = []
-
-    def start():
-        if started:
-            return
-        srv = http.server.HTTPServer(("127.0.0.1", port), Events)
-        t = threading.Thread(target=srv.handle_request, daemon=True)
-        t.start()
-        started.append((srv, t))
-
-    return port, start, started
-
-
-def _follow_late(monkeypatch, tmp_path, liveness: str):
-    import argparse
-
+def _exit_code(monkeypatch, tmp_path, *, api_answer, persisted):
+    """What `_no_detach_exit_code` returns (or the SystemExit code) for an API
+    that answers `api_answer` (an exception instance is raised) and a run dir
+    whose status.json holds `persisted` (None: no file, a str: raw text)."""
     from ralphd.cli import main as cli
 
-    port, start_api, started = _events_server()
-    monkeypatch.setattr(cli, "host_meta", lambda run_id: {
-        "apiUrl": f"http://127.0.0.1:{port}", "container": "c" * 64})
-    monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
-    monkeypatch.setattr(cli, "_terminal_event_ends_stream", lambda run_id, ev: True)
-    slept = []
-    monkeypatch.setattr(cli.time, "sleep", slept.append)
-    asked = []
+    rdir = tmp_path / "run"
+    rdir.mkdir()
+    if isinstance(persisted, str):
+        (rdir / "status.json").write_text(persisted)
+    elif persisted is not None:
+        (rdir / "status.json").write_text(json.dumps(persisted))
 
-    def container_liveness(name):
-        asked.append(name)
-        if liveness == "running":
-            start_api()  # the engine finally binds, after the short window
-        return liveness
+    def api(run_id, method, path, *a, **kw):
+        if isinstance(api_answer, BaseException):
+            raise api_answer
+        return api_answer
 
-    monkeypatch.setattr(cli, "_container_liveness", container_liveness)
+    monkeypatch.setattr(cli, "api", api)
+    monkeypatch.setattr(cli, "_report_dead_container_before_bind",
+                        lambda container, rdir: None)
     try:
-        cli._follow_events(argparse.Namespace(json=True), "late-bind", fatal=False)
-    finally:
-        for srv, t in started:
-            t.join(timeout=10)
-            srv.server_close()
-    return slept, asked
+        return cli._no_detach_exit_code("rid", rdir, "c" * 64), None
+    except SystemExit as e:
+        return e.code, rdir
 
 
-def test_no_detach_follower_waits_out_a_slow_api_bind_while_the_container_runs(
-        monkeypatch, tmp_path, capsys):
-    slept, asked = _follow_late(monkeypatch, tmp_path, "running")
-    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
-    assert [e.get("state") for e in printed] == ["succeeded"], (printed, slept)
-    assert asked == ["c" * 64], asked
-    assert len(slept) == _SHORT_TRIES, slept  # 11 short waits, then one while it runs
+@pytest.mark.parametrize("verdict", ["verified", "unverified", "unreviewed"])
+@pytest.mark.parametrize("api_answer", [
+    ConnectionRefusedError("refused"), ValueError("unparseable"), {}])
+def test_no_detach_exit_is_zero_for_any_final_verdict_in_the_persisted_status(
+        monkeypatch, tmp_path, api_answer, verdict):
+    code, _ = _exit_code(monkeypatch, tmp_path, api_answer=api_answer,
+                         persisted={"state": "failed", "verdict": verdict})
+    assert code == 0, (api_answer, verdict, code)
 
 
-def test_no_detach_follower_still_falls_through_when_the_container_is_gone(
-        monkeypatch, tmp_path, capsys):
-    slept, asked = _follow_late(monkeypatch, tmp_path, "exited")
-    assert capsys.readouterr().out == ""
-    assert asked == ["c" * 64], asked
-    assert len(slept) == _SHORT_TRIES - 1, slept
+@pytest.mark.parametrize("verdict", ["verified", "unverified", "unreviewed"])
+def test_no_detach_exit_is_zero_for_any_final_verdict_the_api_reports(
+        monkeypatch, tmp_path, verdict):
+    # the API answers and no status.json exists at all
+    code, _ = _exit_code(monkeypatch, tmp_path,
+                         api_answer={"state": "failed", "verdict": verdict},
+                         persisted=None)
+    assert code == 0, (verdict, code)
+
+
+def test_no_detach_exit_reads_the_persisted_verdict_when_the_api_answers_without_one(
+        monkeypatch, tmp_path):
+    code, _ = _exit_code(monkeypatch, tmp_path,
+                         api_answer={"state": "succeeded"},
+                         persisted={"state": "failed", "verdict": "unverified"})
+    assert code == 0, code
+
+
+@pytest.mark.parametrize("persisted", [
+    None, "{not json", "[]", {"state": "exhausted"},
+    {"state": "failed", "verdict": ""}])
+@pytest.mark.parametrize("api_answer", [
+    ConnectionRefusedError("refused"), {"state": "exhausted"}])
+def test_no_detach_exit_is_nonzero_naming_the_run_dir_when_no_source_has_a_verdict(
+        monkeypatch, tmp_path, capsys, api_answer, persisted):
+    code, rdir = _exit_code(monkeypatch, tmp_path, api_answer=api_answer,
+                            persisted=persisted)
+    assert code not in (0, None), (api_answer, persisted, code)
+    assert str(rdir) in capsys.readouterr().err

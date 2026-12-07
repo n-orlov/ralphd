@@ -2981,32 +2981,41 @@ def cmd_start(args):
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
 
+def _final_verdict(status) -> str | None:
+    """The supervisor's final verdict a status document carries (`verified`,
+    `unverified`, `unreviewed`, ...), or `None` when it carries none."""
+    if not isinstance(status, dict):
+        return None
+    verdict = status.get("verdict")
+    return verdict if isinstance(verdict, str) and verdict else None
+
+
 def _no_detach_exit_code(run_id: str, rdir: Path, container: str) -> int:
     """The exit code of `start`/`resume --no-detach` once its event stream
-    ended: 0 when the job's verdict is `verified`, 1 for any other final
-    verdict (#337).
+    ended: 0 whenever the supervisor reached a final verdict, `verified` or
+    not (#337). The verdict itself is in the job's status and the final event
+    stream; the exit code says only that the supervisor finished and its
+    verdict was read.
 
     The final `/status` read can land right as the container exits, when the
     API is gone or answers only half a response (refused, reset, truncated,
     unparseable). Whatever the API does there, the verdict is read from the
     run's persisted `status.json`, which the engine writes before it emits the
-    terminal event. Only when the API gives no answer AND no persisted status
-    can be read is there no verdict to mirror: that exits 1 naming the run
-    directory, never 0."""
+    terminal event. Only when neither source reports a verdict is there
+    nothing to read: that exits 1 naming the run directory, never 0."""
     status = None
     try:
         status = api(run_id, "GET", "/status")
     except (SystemExit, OSError, TimeoutError, ValueError,
             http.client.HTTPException):
         pass
-    if isinstance(status, dict) and status:
-        return 0 if status.get("verdict") == "verified" else 1
-    status = _read_json(rdir / "status.json", {})
-    if not isinstance(status, dict) or not status:
-        _report_dead_container_before_bind(container, rdir)
-        die(1, f"run {run_id}: the API is gone and no readable status.json "
-               f"was persisted in {rdir}; the job's verdict is unknown")
-    return 0 if status.get("verdict") == "verified" else 1
+    if _final_verdict(status) is not None:
+        return 0
+    if _final_verdict(_read_json(rdir / "status.json", {})) is not None:
+        return 0
+    _report_dead_container_before_bind(container, rdir)
+    die(1, f"run {run_id}: neither the API nor a readable status.json in "
+           f"{rdir} reports the job's verdict")
 
 
 # Recorded states that mean the job is over, so `stop`/`rm --force` may take
