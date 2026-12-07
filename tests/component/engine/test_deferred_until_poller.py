@@ -1162,3 +1162,173 @@ def test_a_lost_request_does_not_release_a_later_deferral_of_the_task(
     sup.run.write_tasks(doc)
     assert sup._apply_undefer_requests() == []
     assert _record(sup)["deferredUntil"] == _at(900)
+
+
+# -- Decision 10, retry: each moment is the one the trigger became true at, ----
+# -- to the microsecond, never a later clock read --------------------------------
+
+
+def _waiting(tmp_path, *, bound: float, now: float) -> LoopSupervisor:
+    """001 deferred behind 003 (not yet done) and on a condition whose first
+    poll is due at +30s, the satisfaction stamp hook live, clock at `now`."""
+    sup = _arbiter(tmp_path, satisfied=None, bound=bound, accepted=None,
+                   now=now)
+    sup.run.set_tasks_write_hook(sup._stamp_deferral_satisfaction)
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "pending"
+    sup.run.write_tasks(doc)
+    assert "deferredBehindSatisfiedAt" not in _record(sup)
+    return sup
+
+
+def _validate_fix(sup: LoopSupervisor, at: float) -> None:
+    sup._clock.now = NOW + at
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "validated"
+    sup.run.write_tasks(doc)
+
+
+def _route_undefer(sup: LoopSupervisor, at: float) -> None:
+    sup._clock.now = NOW + at
+    assert _post_undefer_from_a_worker(sup) == (
+        200, {"undeferring": True, "taskId": M})
+
+
+def _poll_returns_at(sup: LoopSupervisor, at: float, code: int = 0) -> None:
+    """The scripted poll's result is in hand at `at` seconds."""
+    clock, polls = sup._clock, sup._polls
+
+    async def runner(cmd, *, cwd, bound_s, extra_env=None):
+        result = await polls(cmd, cwd=cwd, bound_s=bound_s,
+                             extra_env=extra_env)
+        clock.now = NOW + at
+        return PollResult(code, False, result.output)
+
+    sup._poll_runner = runner
+
+
+def _while_the_poll_is_recorded(sup: LoopSupervisor, then) -> None:
+    """Run `then()` while the loop emits `task.deferral_poll`: after the
+    poll's result is in hand and before any release is committed."""
+    emit = sup.run.emit
+
+    def emit_then(kind, **fields):
+        if kind == "task.deferral_poll":
+            then()
+        emit(kind, **fields)
+
+    sup.run.emit = emit_then
+
+
+def test_a_poll_in_hand_before_the_bound_wins_though_recording_it_crosses_it(
+        tmp_path):
+    """Review probe: the poll's exit 0 is in hand at +39s, the bound is +40s,
+    and the clock reads +41s by the time the poll event has been emitted. The
+    condition came first: one release by `condition`, no timeout."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39)
+    _while_the_poll_is_recorded(
+        sup, lambda: setattr(sup._clock, "now", NOW + 41))
+    assert asyncio.run(sup._poll_deferral_conditions()) == [M]
+    _one_release(sup, "condition")
+    assert "deferralTimedOut" not in _record(sup)
+
+
+def test_a_poll_in_hand_a_millisecond_before_the_bound_wins(tmp_path):
+    """The same rule below a second: the result is in hand at +39.9995s, the
+    clock reads +40.0005s once the poll is recorded. Still `condition`."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39.9995)
+    _while_the_poll_is_recorded(
+        sup, lambda: setattr(sup._clock, "now", NOW + 40.0005))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "condition")
+
+
+def test_an_undefer_accepted_while_the_poll_is_recorded_loses_to_its_exit_zero(
+        tmp_path):
+    """The poll's exit 0 is in hand at +31s; the operator's request reaches
+    the real route at +31.5s, while the loop records the poll. The condition
+    came first: one release by `condition`, no `task.undeferred`, and the
+    request is drained with it."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _poll_returns_at(sup, 31)
+    _while_the_poll_is_recorded(sup, lambda: _route_undefer(sup, 31.5))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "condition")
+
+
+def test_tasks_done_while_the_poll_is_recorded_lose_to_its_exit_zero(tmp_path):
+    """The poll's exit 0 is in hand at +31s; the fix task is validated at
+    +31.5s, while the poll is recorded. The condition came first."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _poll_returns_at(sup, 31)
+    _while_the_poll_is_recorded(sup, lambda: _validate_fix(sup, 31.5))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "condition")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_600us_before_the_tasks_were_done_releases_by_operator(
+        tmp_path, order):
+    """Review probe: the real route accepts the request at +35.000200s and
+    the fix task is validated at +35.000800s. The operator came first, by
+    600 microseconds: one release by `operator` with one `task.undeferred`,
+    whichever consumer looks first at the +61s boundary."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _route_undefer(sup, 35.0002)
+    _validate_fix(sup, 35.0008)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "operator")
+    assert sup._polls.calls == []
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_tasks_done_600us_before_an_undefer_release_by_tasks(tmp_path, order):
+    """The other way round: validated at +35.000200s, the request accepted
+    at +35.000800s. The tasks came first: one release by `tasks`, no
+    `task.undeferred`, the request drained."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix(sup, 35.0002)
+    _route_undefer(sup, 35.0008)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+def test_the_satisfaction_stamp_keeps_the_microsecond(tmp_path):
+    """The stamp is written at the resolution the arbitration compares at:
+    reading it back gives the moment the write made the tasks done."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix(sup, 35.000123)
+    stamp = _record(sup)["deferredBehindSatisfiedAt"]
+    assert stamp == _at(35)[:-1] + ".000123Z"
+    assert sup._moment_us(sup._parse_iso_epoch(stamp)) == sup._moment_us(
+        NOW + 35.000123)
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_petition_confirmed_before_an_undefer_release_by_tasks(
+        tmp_path, order):
+    """The fix task is `petitioned` and review CONFIRMS its petition at +35s,
+    which settles it (it now satisfies a dependency); the operator's request
+    is accepted at +40s and the loop looks at +61s. The settlement is
+    stamped on the write that applies it, so the tasks came first: one
+    release by `tasks`, no `task.undeferred`."""
+    from ralphd.engine import petitions
+    sup = _waiting(tmp_path, bound=300, now=30)
+    doc = sup.run.read_tasks()
+    fix = next(t for t in doc["tasks"] if t["id"] == FIX)
+    fix["status"] = "petitioned"
+    sup.run.write_tasks(doc)
+    sup._clock.now = NOW + 35
+    ruling = [{"obligation": petitions.task_petition_obligation(fix),
+               "adjudication": "CONFIRMED"}]
+    petitions.record_confirmed_adjudications(sup.run, ruling)
+    assert sup._apply_confirmed_petition_adjudications(ruling) == [FIX]
+    assert _record(sup)["deferredBehindSatisfiedAt"].startswith(_at(35)[:-1])
+    _route_undefer(sup, 40)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")

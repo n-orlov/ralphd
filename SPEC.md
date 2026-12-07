@@ -2320,7 +2320,10 @@ looks: the tasks count from the write that made every one of them satisfy a
 dependency (the engine stamps it on the record as `deferredBehindSatisfiedAt`
 on that write and clears the stamp if one of them stops satisfying), the bound
 from `deadlineAt`, the operator from the moment the route accepted the request,
-and a poll's exit 0 from the moment the result was in hand. So tasks done at
+and a poll's exit 0 from the moment the result was in hand (read as soon as the
+poll returns, before the loop records the poll, so a request accepted or a bound
+reached while the poll is being recorded comes after it). Moments are compared
+to the microsecond, the resolution the stamp is written at. So tasks done at
 +299 s release the task as `"tasks"` although the bound (+300 s) has passed by
 the time the loop observes it, and a request accepted after the tasks were done
 loses to them and is dropped without an event, as does one that lost to the

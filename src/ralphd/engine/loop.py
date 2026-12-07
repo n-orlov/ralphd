@@ -1486,9 +1486,7 @@ class LoopSupervisor:
             settled = self._settled_petitioned_ids(doc)
         except Exception:
             return
-        stamp = datetime.fromtimestamp(
-            self._now_epoch(), timezone.utc).isoformat(
-                timespec="milliseconds").replace("+00:00", "Z")
+        stamp = self._moment_iso(self._now_epoch())
         for t in waiting:
             behind = t[self.DEFERRED_BEHIND_FIELD]
             met = bool(behind) and all(
@@ -1498,6 +1496,20 @@ class LoopSupervisor:
                 t.pop(self.DEFERRED_BEHIND_SATISFIED_FIELD, None)
             elif not t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD):
                 t[self.DEFERRED_BEHIND_SATISFIED_FIELD] = stamp
+
+    @staticmethod
+    def _moment_iso(epoch: float) -> str:
+        """A trigger moment as ISO-8601 UTC to the microsecond: the
+        resolution the arbitration compares at, so a stamp read back sorts
+        exactly where the moment it records does."""
+        return datetime.fromtimestamp(epoch, timezone.utc).isoformat(
+            timespec="microseconds").replace("+00:00", "Z")
+
+    @staticmethod
+    def _moment_us(epoch: float) -> float:
+        """A trigger moment in whole microseconds (the stamp's resolution);
+        -inf (a request with no recorded acceptance) stays -inf."""
+        return epoch if epoch == float("-inf") else float(round(epoch * 1e6))
 
     def _behind_satisfied_epoch(self, task: dict, status_by_id: dict,
                                 settled) -> float | None:
@@ -1561,7 +1573,7 @@ class LoopSupervisor:
             met["condition"] = condition_at
         if not met:
             return None
-        name = min(met, key=lambda k: (met[k],
+        name = min(met, key=lambda k: (self._moment_us(met[k]),
                                        self._TRIGGER_TIE_ORDER.index(k)))
         return name, met[name]
 
@@ -8529,6 +8541,10 @@ class LoopSupervisor:
             except Exception as exc:  # a broken poll is a poll not met
                 result = deferral_poll.PollResult(
                     None, False, f"poll runner failed: {exc!r}")
+            # The moment the poll's result is in hand: read before anything
+            # else runs (the tail, the poll event, the re-read of tasks.json),
+            # so time spent recording the poll never counts against it.
+            done = max(self._now_epoch(), at)
             tail = deferral_poll.output_tail(result.output)
             count = int(cond.get("pollCount") or 0) + 1
             self.run.emit("task.deferral_poll", taskId=tid, pollCount=count,
@@ -8536,12 +8552,12 @@ class LoopSupervisor:
                           timedOut=result.timed_out, outputTail=tail)
             # The triggers are arbitrated here, on the loop thread, before
             # any release is committed, each by the moment it became true.
-            # The poll's exit 0 is in hand now; a poll that finished at or
-            # past the bound came too late (the release is the timeout,
+            # The poll's exit 0 was in hand at `done`; a poll that finished
+            # at or past the bound came too late (the release is the timeout,
             # carrying this poll's exit code and tail); an operator request
             # accepted while it ran, or tasks that finished meanwhile, came
-            # first. The losing trigger emits nothing.
-            done = max(self._now_epoch(), at)
+            # first; one accepted after `done` (while the poll was being
+            # recorded) came too late. The losing trigger emits nothing.
             fresh = self.run.read_tasks()
             current = next((x for x in fresh.get("tasks", [])
                             if isinstance(x, dict)

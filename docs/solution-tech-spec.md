@@ -341,8 +341,9 @@ task once as `"operator"` and the losing trigger emits nothing. One accepted
 after the deadline loses to the timeout, at the selection boundary too. An `untilTasks` deferral may carry an object-valued `until` too and
 the first condition met releases it: every trigger counts from the moment it
 became true (the tasks from the write that made them done, stamped on the
-record as `deferredBehindSatisfiedAt`; the bound; the operator's acceptance; a
-poll's exit 0 once in hand), never from which consumer looks first or the
+record as `deferredBehindSatisfiedAt` to the microsecond; the bound; the
+operator's acceptance; a poll's exit 0 as soon as the poll returns, before it is
+recorded), compared to the microsecond, never from which consumer looks first or the
 clock at the boundary, and only the winner is committed and recorded. A worker can also defer a task behind other tasks
 (`untilTasks`, #335): one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
