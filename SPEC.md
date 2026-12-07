@@ -2299,7 +2299,9 @@ checked again when a poll returns, so a poll that finishes at or past
 `deadlineAt` releases the task as `"timeout"` even if it exited 0. The operator's
 `/tasks/{id}/undefer` releases it as `"operator"`. A report may carry `untilTasks`
 and an object-valued `until` together: the first condition met releases the
-task (`"tasks"` or `"condition"`), and an early release by the condition, the
+task (`"tasks"` or `"condition"`). The deadline still bounds such a task: once
+`deadlineAt` has passed, tasks found done afterwards do not release it as
+`"tasks"`; it is released as `"timeout"`. An early release by the condition, the
 timeout or the operator removes the `dependsOn` edges the deferral added. A
 time-string `until` is not combined with `untilTasks`.
 

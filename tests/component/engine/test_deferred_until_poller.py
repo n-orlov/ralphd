@@ -546,7 +546,8 @@ def test_a_tail_cut_inside_a_multibyte_character_stays_within_2kb(
 # -- E.7 + Decision 10: both conditions, the first one met releases ------------------
 
 
-def _both(tmp_path, polls, clock, fix_step, *, on_sup=None):
+def _both(tmp_path, polls, clock, fix_step, *, on_sup=None, on_verify=None,
+          prompts=None):
     """001 defers on `untilTasks` [003] (proposed in the same report) and an
     `until` condition, under vigilant verification: 003 has to be completed
     AND validated to release 001 through `untilTasks`. `order` records each
@@ -571,12 +572,16 @@ def _both(tmp_path, polls, clock, fix_step, *, on_sup=None):
         status = {t["id"]: t["status"]
                   for t in sup.run.read_tasks()["tasks"]}
         order.append(f"{M}:fix={status[FIX]}")
+        if prompts is not None:
+            prompts.append(prompt)
         return _complete(tid)
 
     def verify(sup, prompt):
         (t,) = [t for t in sup.run.read_tasks()["tasks"]
                 if t["status"] == "awaiting-validation"]
         order.append(f"verify:{t['id']}:polls={len(polls.calls)}")
+        if on_verify is not None:
+            on_verify(t["id"])
         return _ok(json.dumps({"task_id": t["id"], "verdict": "verified"}))
 
     sup = _sup(tmp_path / "run", {
@@ -665,6 +670,48 @@ def test_the_fix_task_validating_first_releases_by_tasks(tmp_path):
     assert _record(sup, FIX)["status"] == "validated"
     assert "deferredCondition" not in _record(sup)
     assert "deferredUntil" not in _record(sup)
+
+
+def test_a_bound_passed_before_the_fix_validates_releases_by_timeout(
+        tmp_path):
+    """Every poll exits non-zero and 001's `max` (+5m) passes at +300s; 003
+    is validated only at +301s. The timeout came first, so 001 is released
+    by `timeout` (with `task.deferral_timed_out`), never by `untilTasks`,
+    and its next prompt says the condition never came true. Checking the
+    tasks before the expired bound would release it by `tasks`."""
+    clock = Clock()
+    polls = Polls(_exit(2, "still red"))
+    prompts: list[str] = []
+
+    def fix_step(sup, prompt, n):
+        if n == 1:
+            clock.now = NOW + 31  # the first poll slot passes mid-fix
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        clock.now = NOW + 40  # completed before the next slot (+60)
+        return _complete(FIX)
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 301  # validated just past the +300s max
+
+    sup, order, state = _both(tmp_path, polls, clock, fix_step,
+                              on_verify=on_verify, prompts=prompts)
+    assert state == "succeeded", sup.run.read_status()
+    polled = _events(sup.run.root, "task.deferral_poll")
+    assert polled and all(e["exitCode"] == 2 for e in polled)
+    assert f"{M}:fix=validated" in order, order
+    released = _events(sup.run.root, "task.deferral_released")
+    assert [(e["taskId"], e["releasedBy"]) for e in released] == [
+        (M, "timeout")]
+    (timed_out,) = _events(sup.run.root, "task.deferral_timed_out")
+    assert timed_out["taskId"] == M
+    assert timed_out["lastExitCode"] == 2
+    assert timed_out["deadlineAt"] == _at(300)
+    assert "still red" in timed_out["outputTail"]
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert prompts and "never came true" in prompts[0]
+    assert _record(sup)["status"] == "validated"
+    assert "deferredBehind" not in _record(sup)
 
 
 def test_untiltasks_with_a_time_string_until_is_still_refused():

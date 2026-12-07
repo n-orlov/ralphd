@@ -8136,11 +8136,21 @@ class LoopSupervisor:
                         for t in tasks if isinstance(t, dict)}
         settled = self._settled_petitioned_ids(doc)
         released: list[tuple[str, list]] = []
+        now = self._now_epoch()
         for t in tasks:
             if not isinstance(t, dict):
                 continue
             behind = t.get(self.DEFERRED_BEHIND_FIELD)
             if not isinstance(behind, list) or t.get("status") != "pending":
+                continue
+            cond = t.get(self.DEFERRED_CONDITION_FIELD)
+            if isinstance(cond, dict) and t.get("deferredUntil") and (
+                    self._parse_iso_epoch(cond.get("deadlineAt")
+                                          or t["deferredUntil"]) <= now):
+                # A combined deferral whose bound (`max`/`deferredUntil`)
+                # has already passed timed out BEFORE these tasks were seen
+                # done: the first condition met wins (#329, Decision 10),
+                # so `_poll_deferral_conditions` releases it as a timeout.
                 continue
             if all(state.task_dependency_satisfied(
                     i, status_by_id.get(str(i)), settled) for i in behind):
