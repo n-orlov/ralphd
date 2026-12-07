@@ -612,6 +612,16 @@ def migrate_task_record(run) -> None:
     A mount whose own record cannot be ruled out (an unreadable mount
     directory that the repair could not fix) is never overwritten.
 
+    Task 020: every one of those unseeded outcomes is a blocked migration,
+    and it raises `RecordWriteFault` without touching either copy: the
+    engine's startup (`engine.main.amain()`) ends the run `aborted` with
+    fault class `record_write` before any hat runs, so no planner can write
+    a replacement plan into the empty mount. The legacy directory is removed
+    only once the mounted record is committed and verified -- it reads back
+    as exactly the legacy record (or the legacy record is known absent); a
+    legacy record that differs from the mounted one, or cannot be read, is
+    kept.
+
     Both are closed the same way: whenever this function is not itself
     about to perform the migrating write (which already protects the
     directory), it re-protects `record_dir` directly before returning --
@@ -688,9 +698,24 @@ def migrate_task_record(run) -> None:
                 # not absent, so the view does not stand in for it.
                 unseeded = True
     if unseeded and doc is None:
+        # H.3 (task 020): a blocked migration ends this start. Startup does
+        # not go on with an empty mount -- a planner would write a
+        # replacement plan into it, and a later start would take that plan
+        # for the migrated record. Neither copy is touched: the legacy
+        # directory and the view stay exactly as they are, the mount stays
+        # empty, and the caller (`engine.main.amain()`) ends the run
+        # `aborted` with fault class `record_write`, before any hat runs.
+        # `ralphctl resume` starts the migration again once the directory
+        # can be repaired.
         log.error("the authoritative task record (%s or %s) could not be "
                   "read; the record mount stays unseeded rather than seeded "
                   "from the public view", target, sources[0])
+        blocked = MigrationBlocked(
+            f"the authoritative task record in {legacy_dir} could not be "
+            f"migrated into {record_dir}"
+            + (" (the legacy record directory could not be repaired)"
+               if repair_failed else ""))
+        raise RecordWriteFault(target, blocked, message=str(blocked))
     if doc is not None:
         # Outside the borrow above on purpose: `write_protected_tasks_json`
         # takes its own window (`root_for_write` is re-entrant since H.2, so
@@ -700,6 +725,22 @@ def migrate_task_record(run) -> None:
         # deliberately skipped on this branch.
         write_protected_tasks_json(target, Path(run.root) / TASK_RECORD_FILENAME,
                                     doc)
+        # H.3 (task 020): verify the committed copy before anything can
+        # remove its source. A copy that does not read back as the document
+        # just written is withdrawn, so the next start migrates again from
+        # the untouched legacy record.
+        with root_for_write():
+            try:
+                landed = json.loads(target.read_text())
+            except (OSError, ValueError) as exc:
+                landed = exc
+            if landed != doc:
+                with contextlib.suppress(OSError):
+                    target.unlink()
+                blocked = MigrationBlocked(
+                    f"the migrated task record at {target} did not read "
+                    f"back as written ({landed!r:.200})")
+                raise RecordWriteFault(target, blocked, message=str(blocked))
         log.info("migrated the authoritative task record into %s", target)
     else:
         # Either the record is already migrated (the ordinary resume case)
@@ -709,15 +750,45 @@ def migrate_task_record(run) -> None:
         # function returns and anything else gets a chance to run.
         # H.3: the repair a failed write's retry runs (owner and mode;
         # without a boundary, the mode alone), so a directory a
-        # `record_write` fault left unusable is usable again on resume.
-        _repair_protected_tasks_dir(record_dir)
+        # `record_write` fault left unusable is usable again on resume. A
+        # directory that cannot be re-asserted ends the start the same way a
+        # blocked migration does (task 020).
+        try:
+            _repair_protected_tasks_dir(record_dir)
+        except OSError as exc:
+            raise RecordWriteFault(target, exc, message=(
+                f"the task record directory {record_dir} could not be "
+                f"re-asserted at startup: {exc!r}")) from exc
+    if not legacy_dir.exists():
+        return
     with root_for_write():
-        if _record_presence(target) and legacy_dir.exists():
-            try:
-                shutil.rmtree(legacy_dir)
-            except OSError as exc:  # pragma: no cover - best effort
-                log.warning("could not remove the superseded record dir %s: %r",
-                            legacy_dir, exc)
+        # H.3 (task 020): the legacy directory is removed only when what it
+        # holds is already safe in the mount -- its record is known absent,
+        # or it reads as exactly the committed, verified mounted record.
+        # A legacy record that cannot be read (a repair that failed), or
+        # that differs from the mounted one, stays where it is.
+        legacy = _read_legacy_record(sources[0])
+        try:
+            mounted = json.loads(target.read_text())
+        except (OSError, ValueError):
+            mounted = None
+        if repair_failed or mounted is None or (
+                legacy is not _ABSENT and legacy != mounted):
+            log.warning("kept the legacy record dir %s: its record is not "
+                        "known to match the mounted record at %s",
+                        legacy_dir, target)
+            return
+        try:
+            shutil.rmtree(legacy_dir)
+        except OSError as exc:  # pragma: no cover - best effort
+            log.warning("could not remove the superseded record dir %s: %r",
+                        legacy_dir, exc)
+
+
+class MigrationBlocked(OSError):
+    """H.3 (task 020): the cause a blocked startup migration carries inside
+    its `RecordWriteFault` -- the authoritative record could not be lifted
+    into the record mount, and nothing was changed."""
 
 
 def _reject_planted_entry(path: Path) -> None:
@@ -767,12 +838,13 @@ class RecordWriteFault(BaseException):
 
     FAULT_CLASS = "record_write"
 
-    def __init__(self, path: Path, cause: BaseException) -> None:
+    def __init__(self, path: Path, cause: BaseException, *,
+                 message: str | None = None) -> None:
         self.path = Path(path)
         self.cause = cause
-        super().__init__(f"the protected task record at {self.path} could "
-                         f"not be written after one repair and retry: "
-                         f"{cause!r}")
+        super().__init__(message or (
+            f"the protected task record at {self.path} could not be "
+            f"written after one repair and retry: {cause!r}"))
 
 
 _record_commit = threading.local()

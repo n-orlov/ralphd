@@ -2031,7 +2031,13 @@ directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it
 exists but cannot be read, parsed or holds no `tasks` list. If that repair fails,
 the mount stays unseeded and the view unrefreshed even when the record is still
-readable. If started without
+readable. An unseeded mount is a blocked migration: startup ends before the API
+listens and before any hat runs, with the run `aborted` and fault class
+`record_write` (one `run.fault`, the approach unchanged, both copies left as they
+were), and the next start whose repair succeeds migrates the original record. The
+run-directory location is removed only after the mounted copy reads back as
+exactly the record it came from (or that record is known to be absent); a copy
+that does not verify is withdrawn and ends startup the same way. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.

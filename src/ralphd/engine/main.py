@@ -193,6 +193,36 @@ async def _run_on_complete_cmd(cfg: JobConfig, run: RunDir, final_state: str) ->
                  message=f"on_complete_cmd failed to run: {exc!r}")
 
 
+def _end_startup_on_record_write_fault(cfg: JobConfig, run: RunDir,
+                                       fault: privsep.RecordWriteFault) -> None:
+    """H.3 (task 020): end a start whose record migration was blocked with
+    the same resumable `record_write` fault a failed record write ends a
+    running job with (`LoopSupervisor._end_on_record_write_fault`): state
+    `aborted`, `faultClass: "record_write"`, one `run.fault` event. The
+    approach and every counter in status.json stay as they were, so
+    `ralphctl resume` continues the same approach once the record directory
+    can be repaired. Nothing here reads or writes the task record."""
+    reason = (f"infra fault: record_write -- {fault}. The authoritative task "
+              f"record was left where it is and nothing was planned; "
+              f"`ralphctl resume` migrates it once its directory can be "
+              f"repaired.")
+    log.error("%s", reason)
+    print(f"ralphd-engine: {reason}", file=sys.stderr)
+    run.emit("run.fault", faultClass=privsep.RecordWriteFault.FAULT_CLASS,
+             reason=reason, path=str(fault.path))
+    run.emit("log", level="error", message=reason)
+    run.emit("state", state="aborted")
+    run.update_status(runId=cfg.run_id, state="aborted", verdict="unverified",
+                      phase=None, currentIteration=None,
+                      pendingTerminalState=None, endedAt=utcnow(),
+                      reason=reason,
+                      faultClass=privsep.RecordWriteFault.FAULT_CLASS)
+    # The shutdown funnel's own release (`amain()`'s last steps): a mount the
+    # migration re-protected is handed back so a host-side `ralphctl rm` can
+    # still remove it.
+    privsep.release_protected_tasks_dir(run)
+
+
 async def amain() -> int:
     _configure_logging()
     cfg = JobConfig.load()
@@ -225,7 +255,16 @@ async def amain() -> int:
     # (the documented degrade). This is what lets the read path trust the
     # protected copy alone, with no fallback onto an agent-writable
     # location.
-    privsep.migrate_task_record(run)
+    try:
+        privsep.migrate_task_record(run)
+    except privsep.RecordWriteFault as fault:
+        # H.3 (task 020): the authoritative record could not be migrated
+        # (or its directory re-asserted). Startup ends here, before the API
+        # listens and before any hat exists: no planner may write a
+        # replacement plan into an empty mount.
+        _end_startup_on_record_write_fault(cfg, run, fault)
+        lock_fh.close()
+        return 1
     # Task 005 (requirement C, #202's third instance): chown the petition
     # MAC key store's mount point root-owned before anything else runs --
     # same placement rationale as `migrate_task_record` above (before the

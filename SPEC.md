@@ -9245,7 +9245,19 @@ committed record had already released. A repair that fails leaves the mount
 unseeded and the agent-readable view unrefreshed even when the record behind
 it can still be read (a directory that is searchable but not listable, for
 example), and even when that directory holds no record file; a mount whose own record cannot be
-ruled out is never overwritten. Proved at the
+ruled out is never overwritten. Each of these unseeded outcomes is a blocked
+migration, and it ends the engine's startup before the API listens and before
+any hat runs: exit status 1, the run `aborted` with
+`faultClass: "record_write"` and one `run.fault`, the approach unchanged, no
+planner started and no replacement plan written. The mount stays empty and the
+run-directory record and the view are left byte for byte as they were, so a
+`ralphctl resume` whose repair succeeds migrates the original record and
+resumes the same approach. The run-directory location is removed only after
+the mounted record is committed and verified: it must read back as exactly the
+record it was copied from, or the run-directory record must be known to be
+absent. A migrated copy that does not read back as written is withdrawn and
+ends startup with the same fault, and a run-directory record that cannot be
+read, or differs from the record already in the mount, is kept. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`
 (real threads over a fake privilege layer),
 `tests/component/container/test_privsep_record_write.py` and
