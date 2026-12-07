@@ -9216,9 +9216,14 @@ way up can carry on as if the plan had been saved), and `run_job()` ends the
 run `aborted` with `faultClass: "record_write"` and a `reason` on
 `status.json`, a `run.fault` event carrying the same `faultClass`, no reflect
 iteration and no verdict on the work. The write may be a condition poll's
-(`until.cmd`) beside another active hat: a poll's recording or release that
-ends in the fault is raised at the end of that hat's iteration, never logged
-and carried on, and that iteration is not recorded as a failed one. It is an infrastructure fault:
+(`until.cmd`), beside another active hat or at the selection boundary: a
+poll's recording or release that ends in the fault is raised (beside a hat, at
+the end of that hat's iteration), never logged and carried on, and that
+iteration is not recorded as a failed one. The fault outranks any other poll
+failure: when several polls fail together it is the one raised, an ordinary
+failure of a sibling poll (a one-off event-append `OSError`, say) is raised
+only once no poll still running could end in the fault, and a fault still
+queued when the job ends is raised then. It is an infrastructure fault:
 `ralphctl resume` continues the same approach from the last record that landed,
 and the resumed episode starts without the `faultClass` key. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`

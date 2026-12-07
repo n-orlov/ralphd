@@ -3724,3 +3724,168 @@ def test_resume_after_a_poll_record_write_fault_uses_the_committed_record(
     assert committed["deferredCondition"]["pollCount"] == 1
     assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
     assert again.run.read_status().get("faultClass") is None
+
+
+# H.3: a sibling poll's failure never hides the record write that could not land.
+
+
+def _fail_one_poll_event(sup: LoopSupervisor, task_id: str) -> list:
+    """`task_id`'s next `task.deferral_poll` event append raises OSError once
+    (a one-off journal fault); every other event is the real one."""
+    real = sup.run.emit
+    failed: list = []
+
+    def emit(type_, **data):
+        if (type_ == "task.deferral_poll" and data.get("taskId") == task_id
+                and not failed):
+            failed.append(task_id)
+            raise OSError(5, "event append failed")
+        return real(type_, **data)
+
+    sup.run.emit = emit  # type: ignore[method-assign]
+    return failed
+
+
+class GatedPolls(Polls):
+    """`Polls` whose call number `gated` waits for `gate` before returning:
+    a poll still running when a sibling poll has already failed."""
+
+    def __init__(self, *script, gated: int, on_call=None):
+        super().__init__(*script, on_call=on_call)
+        self.gated = gated
+        self.gate: asyncio.Event | None = None
+
+    async def __call__(self, cmd, **kw):
+        result = await super().__call__(cmd, **kw)
+        if len(self.calls) == self.gated:
+            self.gate = self.gate or asyncio.Event()
+            await self.gate.wait()
+        return result
+
+
+def _two_polls_run(tmp_path, monkeypatch, *, record_at: int, emit_fails: str,
+                   beside: bool = True, gated: int | None = None):
+    """Two `30s / 5m` condition deferrals (M, then OTHER) whose polls fall due
+    together at +31s: beside an active FIX worker (`beside`), or at the
+    selection boundary after FIX's worker returned. Poll `record_at` (1 = M,
+    2 = OTHER) is followed by a record write that fails twice; the poll event
+    of task `emit_fails` fails to append once. Returns (supervisor, failed
+    record attempts, failed event appends, the outcome of `run_job()`)."""
+    clock = Clock()
+    armed: dict = {}
+
+    def arm(index):
+        if index == record_at:
+            armed["on"] = True
+
+    script = (_exit(1, "not yet"),)
+    polls = (GatedPolls(*script, gated=gated, on_call=arm) if gated
+             else Polls(*script, on_call=arm))
+
+    def fix_done(s, p):
+        clock.now = NOW + 31  # both polls are due once this worker returns
+        return _complete_assigned(s, p)
+
+    defer = lambda s, p: _reply(_defer(_cond("30s", "5m")))  # noqa: E731
+    sup = _sup(tmp_path / "run", {
+        "worker": [defer, defer, _complete_assigned if beside else fix_done,
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER, FIX), polls, clock)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    if beside:
+        async def release_gate():
+            if gated and polls.gate is not None:
+                polls.gate.set()
+            await _let_callbacks_run()
+
+        _active_worker(sup, clock, polls, (31, 61), [], tail=release_gate)
+    failed = _fail_record_writes_from_poll(monkeypatch, record_at, armed)
+    appends = _fail_one_poll_event(sup, emit_fails)
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    return sup, failed, appends, outcome
+
+
+def test_a_sibling_polls_event_fault_before_it_never_hides_the_record_fault(
+        tmp_path, monkeypatch):
+    """The finding: two polls due beside an active worker; the first's poll
+    event fails to append (a one-off OSError), the second's record write
+    fails on both attempts. The supervisor sees `record_write` -- aborted,
+    one run.fault -- not a warning and a succeeded run. Neither poll reached
+    the committed record."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M)
+    assert appends == [M]
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _record(sup, OTHER)["deferredCondition"].get("pollCount")
+    assert not _record(sup, M)["deferredCondition"].get("pollCount")
+
+
+def test_a_sibling_polls_event_fault_after_it_never_hides_the_record_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the order reversed -- the first poll's record
+    write is the one that fails twice, the second poll's event append fails
+    after it. Still `record_write`, once."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=1, emit_fails=OTHER)
+    assert appends == [OTHER]
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _record(sup, M)["deferredCondition"].get("pollCount")
+
+
+def test_a_record_fault_from_a_poll_still_running_outranks_an_earlier_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the first poll's event append fails while the
+    second poll is still running (its command has not returned). That poll
+    returns later in the worker's iteration and its record write fails
+    twice: the fault is still the run's `record_write` ending."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M, gated=2)
+    assert appends == [M] and sup._polls.gate is not None
+    _assert_record_write_fault(sup, failed, outcome)
+    assert len(_events(sup.run.root, "task.deferral_poll")) == 1
+
+
+def test_at_the_selection_boundary_a_sibling_fault_never_hides_the_record_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: no hat beside -- both polls run at the selection
+    boundary after FIX's worker returned. The first poll's event append
+    fails, the second's record write fails twice: `record_write`, not an
+    engine crash on the OSError; resume reads the committed record (neither
+    poll recorded) and finishes the run."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M, beside=False)
+    assert appends == [M]
+    _assert_record_write_fault(sup, failed, outcome)
+    monkeypatch.undo()
+    again, left = _resume_after_fault(sup, 31)
+    for tid in (M, OTHER):
+        committed = next(t for t in left["tasks"] if t["id"] == tid)
+        assert not committed["deferredCondition"].get("pollCount")
+    sup._polls.script[:] = [_exit(0, "ready")]
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+
+
+def test_a_record_fault_still_queued_when_the_job_ends_is_the_fault(tmp_path):
+    """Beyond the finding: a poll whose record write failed twice finished
+    after the last caller that would raise it (the job core already chose an
+    ending, beside a sibling poll's ordinary fault). Abandoning the polls
+    does not drop it: the run ends `record_write`, with one run.fault."""
+    from ralphd.engine import privsep
+    sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
+               Polls(_exit(1)), Clock())
+    fault = privsep.RecordWriteFault(sup.run.protected_tasks_file,
+                                     PermissionError(13, "denied"))
+
+    async def core():
+        sup._poll_failures.extend([OSError(5, "event append failed"), fault])
+        return "succeeded"
+
+    sup._run_job_core = core  # type: ignore[method-assign]
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    status = sup.run.read_status()
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert len(_events(sup.run.root, "run.fault")) == 1
+    assert sup._poll_failures == []
