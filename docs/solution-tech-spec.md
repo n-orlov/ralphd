@@ -337,7 +337,8 @@ continues on the same schedule. Exit 0, the deadline (`releasedBy: "timeout"`,
 releases it. The undefer route only queues the release with its acceptance
 time; the loop arbitrates it against a racing poll or deadline on its own
 thread, so a release accepted during a poll or before the deadline releases the
-task once as `"operator"` and the losing trigger emits nothing. An `untilTasks` deferral may carry an object-valued `until` too and
+task once as `"operator"` and the losing trigger emits nothing. One accepted
+after the deadline loses to the timeout, at the selection boundary too. An `untilTasks` deferral may carry an object-valued `until` too and
 the first condition met releases it. A worker can also defer a task behind other tasks
 (`untilTasks`, #335): one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records

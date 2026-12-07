@@ -21,12 +21,14 @@ and (for the exec itself) a fake spawn. Nothing sleeps.
 * an operator undefer accepted (through the real route) while a poll runs
   wins over that poll's exit 0 and over a deadline the poll overruns:
   exactly one release, `releasedBy: "operator"`, and no event for the losing
-  trigger; one accepted after the deadline loses to the timeout.
+  trigger; one accepted after the deadline loses to the timeout, also when
+  the selection boundary drains it after another task's worker.
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import os
 import re
@@ -543,6 +545,64 @@ def test_an_undefer_accepted_after_the_deadline_loses_to_the_timeout(
         root, "task.deferral_released")] == [(M, "timeout")]
     assert len(_events(root, "task.deferral_timed_out")) == 1
     assert not _events(root, "task.undeferred")
+    assert sup._undefer_requests == []
+
+
+def _post_undefer_from_a_worker(sup: LoopSupervisor) -> tuple[int, dict]:
+    """POST the real `/tasks/{id}/undefer` route from a fake hat, which runs
+    while the loop's own event loop is busy: the client gets its own loop in
+    a thread, the way an operator's request arrives on the API thread."""
+    async def post():
+        app = create_app(sup.cfg, sup.run, sup)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://engine") as client:
+            resp = await client.post(f"/tasks/{M}/undefer")
+        return resp.status_code, resp.json()
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, post()).result(timeout=10)
+
+
+@pytest.mark.parametrize("accept_at,winner", [(46, "timeout"),
+                                              (44, "operator")])
+def test_an_undefer_accepted_while_another_worker_runs_is_arbitrated_by_deadline(
+        tmp_path, accept_at, winner):
+    """Deadline +45s, first poll due at +60s, so no poll runs. While the
+    other task's worker runs, the release is accepted through the real route
+    at `accept_at`; that worker returns at +46s, past the deadline, and the
+    selection boundary drains the queue. Accepted at +46s, after the
+    deadline, the request loses to the timeout (SPEC 4.5): one timed-out
+    release, no `task.undeferred`. Accepted at +44s it came first and wins:
+    one release by operator, no timed-out event."""
+    clock = Clock()
+    polls = Polls(_exit(1))
+    answers: list[tuple[int, dict]] = []
+
+    def other_worker(sup, prompt):
+        clock.now = NOW + accept_at
+        answers.append(_post_undefer_from_a_worker(sup))
+        clock.now = NOW + 46
+        return _complete(_assigned(prompt))
+
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+                       _cond("60s", "2h"),
+                       deferredUntil=utc_from_epoch(NOW + 45))),
+                   other_worker, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER), polls, clock)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    assert answers == [(200, {"undeferring": True, "taskId": M})]
+    assert polls.calls == []
+    root = sup.run.root
+    if winner == "operator":
+        _released_once_by_operator(sup)
+        return
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, "timeout")]
+    (timed_out,) = _events(root, "task.deferral_timed_out")
+    assert timed_out["taskId"] == M
+    assert not _events(root, "task.undeferred")
+    assert _record(sup)["deferralTimedOut"]["deadlineAt"] == _at(45)
     assert sup._undefer_requests == []
 
 

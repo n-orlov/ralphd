@@ -1174,7 +1174,9 @@ commits anything: a release accepted while a poll runs beats that poll's
 result, and one accepted before the deadline beats the timeout, so the task is
 released once by `"operator"` and the losing trigger emits no
 `task.deferral_condition_met` or `task.deferral_timed_out`. A release accepted
-after the deadline loses to the timeout and is dropped. A task's transition history
+after the deadline loses to the timeout and is dropped, also when it is
+drained at the selection boundary after another task's worker: the task is
+released as `"timeout"` and no `task.undeferred` is emitted. A task's transition history
 (`state.task_transition_history`) lists the release as an operator cut
 (`kind: "undeferred"`, cause `operator: undeferred (was deferred until ...)`),
 never as a deferral expiring.

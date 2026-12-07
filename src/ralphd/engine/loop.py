@@ -1460,6 +1460,29 @@ class LoopSupervisor:
         return (trigger_epoch is None or accepted is None
                 or accepted < trigger_epoch)
 
+    def _undefer_lost_to_deadline(self, tasks_doc: dict, task_id: str,
+                                  accepted: float | None) -> bool:
+        """E.3: True when `task_id` is a pending `until.cmd` deferral whose
+        release deadline (`deadlineAt`, else `deferredUntil`) is at or
+        before the moment the operator's release was accepted. Such a
+        release lost to the timeout, wherever it is drained: the selection
+        boundary must not apply it as `"operator"` before the poller
+        commits the timeout."""
+        if accepted is None:
+            return False
+        for t in tasks_doc.get("tasks", []):
+            if not (isinstance(t, dict) and str(t.get("id")) == task_id):
+                continue
+            cond = t.get(self.DEFERRED_CONDITION_FIELD)
+            if (t.get("status", "pending") != "pending"
+                    or not isinstance(cond, dict)
+                    or not t.get("deferredUntil")):
+                return False
+            deadline = self._parse_iso_epoch(
+                cond.get("deadlineAt") or t["deferredUntil"])
+            return deadline <= accepted
+        return False
+
     def _apply_undefer_requests(self, only: str | None = None) -> list[str]:
         """#292: drain the queued releases on the loop thread, before the
         next task selection. Each one clears the task's `deferredUntil`/
@@ -1469,19 +1492,31 @@ class LoopSupervisor:
         queued releases still applies, tasks.json is not rewritten at all.
         Returns the ids actually released. `only` drains just that task's
         requests (the poller's E.3 arbitration) and leaves the rest queued
-        for the selection boundary."""
+        for the selection boundary. A full drain leaves queued a request
+        that lost to an `until.cmd` deadline (`_undefer_lost_to_deadline`):
+        the poller, which runs right after it, releases that task as the
+        timeout and drains the request as a no-op."""
+        if not self._undefer_requests:
+            return []
+        doc = self.run.read_tasks()
         with self._undefer_lock:
             if not self._undefer_requests:
                 return []
             if only is None:
-                queued, self._undefer_requests = self._undefer_requests, []
+                held = {tid for tid in self._undefer_requests
+                        if self._undefer_lost_to_deadline(
+                            doc, tid, self._undefer_accepted_at.get(tid))}
+                queued = [x for x in self._undefer_requests if x not in held]
+                self._undefer_requests = [x for x in self._undefer_requests
+                                          if x in held]
             else:
                 queued = [x for x in self._undefer_requests if x == only]
                 self._undefer_requests = [x for x in self._undefer_requests
                                           if x != only]
             for tid in queued:
                 self._undefer_accepted_at.pop(tid, None)
-        doc = self.run.read_tasks()
+        if not queued:
+            return []
         released: list[tuple[str, object, object]] = []
         for tid in dict.fromkeys(queued):
             for t in doc.get("tasks", []):

@@ -2309,7 +2309,9 @@ accepted before `deadlineAt` wins over the timeout even when the poll returns
 past it: the task is released once, as `"operator"`, with one `task.undeferred`
 and no `task.deferral_condition_met` or `task.deferral_timed_out`. A release
 accepted after `deadlineAt` loses to the timeout and is dropped without an
-event. A report may carry `untilTasks`
+event, also when the loop drains it at the selection boundary after another
+task's worker returns: that boundary leaves such a request to the poller, which
+releases the task as `"timeout"`. A report may carry `untilTasks`
 and an object-valued `until` together: the first condition met releases the
 task (`"tasks"` or `"condition"`). The deadline still bounds such a task: once
 `deadlineAt` has passed, tasks found done afterwards do not release it as
