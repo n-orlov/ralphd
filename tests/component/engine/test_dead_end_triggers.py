@@ -200,6 +200,38 @@ def test_the_iteration_after_the_third_rejection_is_the_resolver(tmp_path):
     assert "deadEnd" not in _status(sup)
 
 
+def test_an_exhausting_rejection_ends_the_verify_batch_for_the_resolver(
+        tmp_path):
+    """003 is already waiting on its verifier when 001's last attempt is
+    rejected in the same verify batch: the iteration right after that
+    rejection is the resolver, not the verify of 003."""
+    plan = _exhaustion_plan()
+    plan[2] = _task("003", "awaiting-validation")
+    sup = _supervisor(tmp_path, plan, vigilant=True)
+    runner = attach_runner(sup, ScriptedRunner({
+        "worker": [_completing_worker], "verify": [_verify_rejecting_001],
+        "resolver": [_reply(_supersede_001())],
+        "review": [_reply({"verdict": "verified"})]}))
+
+    outcome = asyncio.run(sup._step_worker())
+
+    assert runner.phases_seen[:3] == ["worker", "verify", "resolver"], \
+        runner.phases_seen
+    rejections = [(e["taskId"], e["attempt"])
+                  for e in _events(sup, "task.verify_rejected")]
+    assert rejections == [("001", 3)]
+    assert runner.phases_seen.count("resolver") == 1
+    # the resolver ran before 003's verify, so 003 was still waiting on it
+    first_verified = runner.phases_seen.index("verify", 2)
+    assert runner.phases_seen.index("resolver") < first_verified
+    # 003 kept its status through the resolver and was verified afterwards
+    assert outcome[1] == "review"
+    by_id = _tasks(sup)
+    assert by_id["003"]["status"] == "validated"
+    assert by_id["001"]["status"] == "skipped"
+    assert by_id["002"]["dependsOn"] == ["004"]
+
+
 # -- unreachable ---------------------------------------------------------------
 
 def test_under_resolve_an_unreachable_plan_dispatches_the_resolver_not_review(
@@ -260,6 +292,34 @@ def test_a_plan_edit_that_leaves_the_graph_stuck_falls_through_to_the_replan(
 
     assert outcome == ("advance", "replan", "unschedulable_task_graph")
     assert runner.phases_seen == ["resolver"]
+    [fault] = _events(sup, "graph_fault")
+    assert fault["kind"] == "cycle" and fault["repeated"] is False
+    assert _status(sup)["graphFaultApproaches"] == [1]
+
+
+def test_an_edit_that_removes_the_fault_but_selects_nothing_falls_through(
+        tmp_path):
+    """Pointing 002 at the already-failed 003 breaks the cycle yet leaves
+    the scheduler nothing to pick: the edit is applied, and the graph-fault
+    replan follows at once -- no second resolver for the plan it left
+    unreachable."""
+    plan = _cycle_plan() + [_task("003", "failed",
+                                  failureKind="requirement-unmet")]
+    sup = _supervisor(tmp_path, plan)
+    runner = attach_runner(sup, ScriptedRunner({
+        "resolver": [_reply(_edit(_repoint("002", ["003"])))],
+        "worker": [_completing_worker]}))
+    _park_recorder(sup)  # a park (a second dead end) fails fast, never waits
+
+    outcome = asyncio.run(sup._step_worker())
+
+    assert outcome == ("advance", "replan", "unschedulable_task_graph")
+    assert runner.phases_seen == ["resolver"]
+    assert _tasks(sup)["002"]["dependsOn"] == ["003"]
+    [resolved] = _events(sup, "dead_end.resolved")
+    assert resolved["kind"] == "no_selectable"
+    assert [e["kind"] for e in _events(sup, "dead_end.detected")] == [
+        "no_selectable"]
     [fault] = _events(sup, "graph_fault")
     assert fault["kind"] == "cycle" and fault["repeated"] is False
     assert _status(sup)["graphFaultApproaches"] == [1]

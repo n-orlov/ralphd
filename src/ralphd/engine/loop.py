@@ -13915,11 +13915,21 @@ class LoopSupervisor:
                     self._advance("worker", "verify",
                                  "completed_task_pending_verification")
                     any_failed = False
+                    exhausted_now = False
                     for task in pending_verify:
                         if self.budget_left():
                             await self._gate()
                             ok = await self._verify_task(task)
                             any_failed = any_failed or not ok
+                            # v0.41 C: a rejection that used up the task's
+                            # last validation attempt ends this verify
+                            # batch, so the next iteration is the resolver;
+                            # the tasks still awaiting validation keep their
+                            # status and are verified on a later pass.
+                            if not ok and self._task_validation_exhausted(
+                                    task.get("id")):
+                                exhausted_now = True
+                                break
                     self._advance(
                         "verify", "worker",
                         "verify_failed_retry_same_task" if any_failed
@@ -13929,8 +13939,10 @@ class LoopSupervisor:
                     # end, detected at that moment -- before the scheduler
                     # picks the next task, and before the budget check that
                     # would otherwise end the loop first.
-                    if (await self._detect_validation_exhausted(
-                            self.run.read_tasks())) in ("parked", "edited"):
+                    exhausted_outcome = await self._detect_validation_exhausted(
+                        self.run.read_tasks())
+                    if exhausted_outcome in ("parked", "edited") or (
+                            exhausted_now and exhausted_outcome is not None):
                         continue
                 # Re-read after any verification-driven status updates
                 tasks_after = self.run.read_tasks()
@@ -19498,6 +19510,16 @@ class LoopSupervisor:
             seen.add((self._approach, tid))
         return sorted(fresh)
 
+    def _task_validation_exhausted(self, task_id) -> bool:
+        """True when `task_id` is `failed` with `failureKind:
+        validation-exhausted` in the plan as it stands on disk."""
+        for t in self.run.read_tasks().get("tasks") or []:
+            if isinstance(t, dict) and str(t.get("id")) == str(task_id):
+                return (t.get("status") == "failed"
+                        and t.get("failureKind")
+                        == TASK_FAILURE_VALIDATION_EXHAUSTED)
+        return False
+
     async def _detect_validation_exhausted(self, tasks_doc: dict) -> str | None:
         """Detect and handle the `validation_exhausted` dead end for every
         task whose validation attempts ran out since the last check. `None`
@@ -19911,17 +19933,17 @@ class LoopSupervisor:
                 f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
 
     def _graph_fault_resolved(self) -> bool:
-        """True when the plan as it stands holds no graph fault any more, or
-        a task is selectable: what a resolver's plan edit must achieve at a
-        `no_selectable` dead end to resume the worker loop."""
+        """True when the plan as it stands holds a selectable task: what a
+        resolver's plan edit must achieve at a `no_selectable` dead end to
+        resume the worker loop. An edit that only removes the original
+        fault (a cycle broken by pointing an edge at a dead task, say) and
+        still leaves nothing for the scheduler to pick falls through to the
+        graph-fault path."""
         doc = self.run.read_tasks()
         tasks = doc.get("tasks") or []
-        if scheduler.select_next_task(
-                tasks, phases=doc.get("phases"),
-                settled=self._settled_petitioned_ids(doc)) is not None:
-            return True
-        return (self._unschedulable_cycle_fault(doc) is None
-                and self._unresolvable_edge_fault(doc) is None)
+        return scheduler.select_next_task(
+            tasks, phases=doc.get("phases"),
+            settled=self._settled_petitioned_ids(doc)) is not None
 
     async def _self_heal_graph_fault(self, kind: str,
                                      fault: dict) -> tuple | None:
@@ -19950,7 +19972,7 @@ class LoopSupervisor:
         # handling (the uncharged replan, then a failed run) is unchanged
         # under both `dead_end` settings.
         # v0.41 C: the resolver is dispatched before the replan below. A
-        # plan edit that leaves the graph schedulable resumes this same
+        # plan edit that leaves a task selectable resumes this same
         # approach (`None`: the caller re-enters the worker loop); anything
         # else, a spent budget included, falls through to the replan.
         outcome = await self._handle_dead_end(

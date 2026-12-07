@@ -52,8 +52,11 @@ You are dispatched at the moment the engine detects the dead end, before the run
 falls back to what it would do without you: before the scheduler picks another task
 (`validation_exhausted`), before the dependency-graph replan (`no_selectable`) and
 before the approach is archived and replanned (`stagnation`, once per stagnation
-episode). A `plan_edit` that gets the plan moving resumes the same approach. If it
-does not, and the dead end comes back, the budgets left in the `## Dead end` block
+episode). A `plan_edit` that gets the plan moving resumes the same approach. At
+`no_selectable` that means the scheduler has a task to select once your edit is
+applied: an edit that removes the cycle by pointing an edge at a failed or skipped
+task leaves nothing selectable and goes straight to the replan. If it does not, and
+the dead end comes back, the budgets left in the `## Dead end` block
 decide whether you are asked again: a spent budget sends the run on to its fallback
 (a replan, or the operator).
 

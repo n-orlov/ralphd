@@ -611,10 +611,11 @@ the tasks, never expiring); `ralphctl answer <run>` releases it and the worker l
 re-reads the plan, parking again if it is still stuck. Under `pause`, `no_selectable` and
 `stagnation` keep their 0.40 behaviour. With `resolve`, every dead end goes to the
 resolver first, at the point it is detected (v0.41 C): `validation_exhausted` right after
-the verify that exhausted the task, before the scheduler picks another; `no_selectable`
-before the graph-fault replan; the no-progress guard once per episode of it, before the
-archive and replan. A `plan_edit` resumes the worker loop on the same approach (after the
-guard, in a new episode); whatever else comes back, a spent budget included,
+the verify that exhausted the task (ending that verify batch), before the scheduler picks
+another; `no_selectable` before the graph-fault replan; the no-progress guard once per
+episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
+same approach (after the guard, in a new episode; at `no_selectable` only when the
+scheduler then has a task to select); whatever else comes back, a spent budget included,
 follows the kind's 0.40 fallback, and an `unreachable` plan parks.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,

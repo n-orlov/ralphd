@@ -2626,12 +2626,16 @@ detected dead end is handed to the resolver (`_dispatch_dead_end_resolver`) befo
 fallback its kind had on 0.40, at the point that kind is detected. *`validation_exhausted`*:
 right after the verify that used up a task's last attempt, and again at the top of the
 next worker pass, before the scheduler selects a task, so the iteration after the third
-rejection is the resolver, never a worker on another task. *`no_selectable`*: at the graph
-fault, before the uncharged replan; a `plan_edit` that leaves the plan with a selectable
-task or with no graph fault resumes the worker loop on the same approach (no `graph_fault`
-event, no `graphFaultApproaches` entry), and every other outcome, a spent budget, an
-exhausted contract ladder or an edit that leaves the graph stuck included, falls through
-to the 0.40 replan. *The no-progress guard*: when it fires, before the archive and
+rejection is the resolver, never a worker on another task. A rejection that exhausts a
+task ends the verify batch it occurs in: tasks of that batch still awaiting validation
+keep their status and are verified after the resolver, never before it.
+*`no_selectable`*: at the graph fault, before the uncharged replan; a `plan_edit` after
+which the scheduler has a task to select resumes the worker loop on the same approach (no
+`graph_fault` event, no `graphFaultApproaches` entry), and every other outcome falls
+through to the 0.40 replan at once: a spent budget, an exhausted contract ladder, an edit
+that leaves the graph stuck, and an edit that removes the original fault yet leaves
+nothing selectable (a cycle broken by pointing an edge at a dead task) included. The
+edit stays applied; the replan's planning prompt sees the plan it left. *The no-progress guard*: when it fires, before the archive and
 replan, once per episode of the guard. An episode is an approach plus a counter this
 process holds (`_stagnation_episode`): it ends when the resolver's `plan_edit` (or
 petition ruling that moved the plan), or the operator answering the resolver's
