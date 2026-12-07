@@ -289,3 +289,153 @@ def test_no_detach_exit_is_nonzero_naming_the_run_dir_when_no_source_has_a_verdi
                             persisted=persisted)
     assert code not in (0, None), (api_answer, persisted, code)
     assert str(rdir) in capsys.readouterr().err
+
+
+# -- a source the CLI cannot read reports no verdict, it never raises -------
+#
+# The rule: with neither source reporting a verdict the exit is nonzero and
+# names the run directory -- whatever shape the unreadable source has. The
+# undecodable status.json is the case a real probe hit (UnicodeDecodeError
+# escaped the final read); the others are the same rule on other shapes.
+
+def _write_raw_status(rdir: Path, content) -> None:
+    target = rdir / "status.json"
+    if content == "<dir>":
+        target.mkdir()
+    elif isinstance(content, bytes):
+        target.write_bytes(content)
+    else:
+        target.write_text(content)
+
+
+_UNREADABLE_STATUS = [
+    pytest.param(b'{"state": "failed", "verdict": "unverified"\xff\xfe}',
+                 id="invalid-utf8"),
+    pytest.param(b"\xff\xfe\x00{", id="binary-garbage"),
+    pytest.param("<dir>", id="status-json-is-a-directory"),
+    pytest.param("[" * 200000 + "]" * 200000, id="nesting-too-deep"),
+    pytest.param(b"", id="empty-file"),
+]
+
+
+@pytest.mark.parametrize("content", _UNREADABLE_STATUS)
+@pytest.mark.parametrize("api_answer", [
+    SystemExit(1),  # what `api()` does on an HTTP 503: die(1, ...)
+    ConnectionResetError("reset"),
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    RecursionError("too deep"),
+    {"state": "failed"}])
+def test_no_detach_exit_is_nonzero_naming_the_run_dir_when_status_json_is_unreadable(
+        monkeypatch, tmp_path, capsys, api_answer, content):
+    from ralphd.cli import main as cli
+
+    rdir = tmp_path / "run"
+    rdir.mkdir()
+    _write_raw_status(rdir, content)
+
+    def api(run_id, method, path, *a, **kw):
+        if isinstance(api_answer, BaseException):
+            raise api_answer
+        return api_answer
+
+    monkeypatch.setattr(cli, "api", api)
+    monkeypatch.setattr(cli, "_report_dead_container_before_bind",
+                        lambda container, rdir: None)
+    with pytest.raises(SystemExit) as exc:
+        cli._no_detach_exit_code("rid", rdir, "c" * 64)
+    assert exc.value.code not in (0, None), (api_answer, exc.value.code)
+    assert str(rdir) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("api_answer", [
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    RecursionError("too deep"), KeyError("apiUrl")])
+def test_no_detach_exit_is_zero_when_an_unreadable_api_answer_meets_a_persisted_verdict(
+        monkeypatch, tmp_path, api_answer):
+    code, _ = _exit_code(monkeypatch, tmp_path, api_answer=api_answer,
+                         persisted={"state": "failed", "verdict": "unverified"})
+    assert code == 0, (api_answer, code)
+
+
+@pytest.mark.parametrize("content", _UNREADABLE_STATUS)
+def test_no_detach_exit_is_zero_when_the_api_reports_a_verdict_beside_an_unreadable_file(
+        monkeypatch, tmp_path, content):
+    from ralphd.cli import main as cli
+
+    rdir = tmp_path / "run"
+    rdir.mkdir()
+    _write_raw_status(rdir, content)
+    monkeypatch.setattr(cli, "api", lambda *a, **kw: {"verdict": "unreviewed"})
+    assert cli._no_detach_exit_code("rid", rdir, "c" * 64) == 0
+
+
+def test_no_detach_names_the_run_dir_even_when_the_dead_container_report_fails(
+        monkeypatch, tmp_path, capsys):
+    from ralphd.cli import main as cli
+
+    rdir = tmp_path / "run"
+    rdir.mkdir()
+
+    def boom(container, rdir):
+        raise OSError("docker inspect broke")
+
+    monkeypatch.setattr(cli, "api", lambda *a, **kw: {})
+    monkeypatch.setattr(cli, "_report_dead_container_before_bind", boom)
+    with pytest.raises(SystemExit) as exc:
+        cli._no_detach_exit_code("rid", rdir, "c" * 64)
+    assert exc.value.code not in (0, None)
+    assert str(rdir) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("persisted, expected", [
+    ({"state": "failed", "verdict": "unverified"}, 0), (None, 1)])
+def test_no_detach_a_broken_event_stream_still_reaches_the_status_read(
+        monkeypatch, tmp_path, capsys, persisted, expected):
+    """A follower that blows up on a line it cannot decode (the API dying
+    mid-event) does not decide the exit: the final status read does."""
+    from ralphd.cli import main as cli
+
+    def follow(args, run_id, fatal=True):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(cli, "_follow_events", follow)
+    cli._follow_to_the_end(object(), "rid")  # returns: the stream just ended
+    code, rdir = _exit_code(monkeypatch, tmp_path,
+                            api_answer=ConnectionRefusedError("refused"),
+                            persisted=persisted)
+    assert code == expected, code
+    if expected:
+        assert str(rdir) in capsys.readouterr().err
+
+
+def test_no_detach_exits_nonzero_naming_the_run_dir_when_status_json_is_undecodable(
+        ctl, monkeypatch):
+    """The black-box shape of the finding: the API is gone (half an answer)
+    at the final read and the persisted status.json is not UTF-8."""
+    run_id = "nodetach-undecodable"
+    run_dir = ctl.registry / "runs" / run_id
+    from ralphd.cli import main as cli
+
+    servers = _shutdown_before_final_read(monkeypatch, run_dir, dying_api=True)
+    inner = cli._follow_events
+
+    def then_garble(*args, **kwargs):
+        try:
+            return inner(*args, **kwargs)
+        finally:
+            (run_dir / "status.json").write_bytes(
+                b'{"state": "failed", "verdict": "unverified"\xff}')
+
+    monkeypatch.setattr(cli, "_follow_events", then_garble)
+    try:
+        res = ctl.run("start", "--prd", str(ctl.prd), "--run-id", run_id,
+                      "--llm", "none", "--on-complete", "exit", "--no-detach",
+                      "--iterations", "10",
+                      env={**_live_env(), "STUB_TASKS": "1", "STUB_SLEEP": "0"})
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+    assert res.returncode not in (0, None), (res.returncode, res.stdout, res.stderr)
+    assert str(run_dir) in res.stderr, res.stderr
+    assert "Traceback" not in res.stderr, res.stderr

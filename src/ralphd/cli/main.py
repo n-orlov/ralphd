@@ -2977,7 +2977,7 @@ def cmd_start(args):
         # stream cut off before the terminal event is fully delivered. Don't
         # let that crash or hang the CLI — fall through to the status.json
         # fallback below instead of a hard failure.
-        _follow_events(args, run_id, fatal=False)
+        _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
 
@@ -2990,6 +2990,32 @@ def _final_verdict(status) -> str | None:
     return verdict if isinstance(verdict, str) and verdict else None
 
 
+def _follow_to_the_end(args, run_id: str) -> None:
+    """Follow the event stream of a `--no-detach` run until it ends.
+
+    The stream is a progress view, never the source of the exit code: however
+    it ends -- the terminal event, a cut connection, or a line the CLI cannot
+    decode or parse as the API dies -- the CLI goes on to the final status
+    read in `_no_detach_exit_code`, so a broken stream cannot turn a final
+    verdict into a traceback or swallow the no-verdict message."""
+    try:
+        _follow_events(args, run_id, fatal=False)
+    except Exception:  # noqa: BLE001 -- the exit code comes from the status read
+        pass
+
+
+def _persisted_verdict(rdir: Path) -> str | None:
+    """The final verdict the run's persisted `status.json` carries, or `None`
+    whenever the file reports none: absent, unreadable (a directory, no
+    permission), not UTF-8, not JSON, not an object, or no verdict in it. A
+    file the CLI cannot read reports nothing; it never raises."""
+    try:
+        return _final_verdict(json.loads((rdir / "status.json").read_bytes()
+                                         .decode("utf-8")))
+    except Exception:  # noqa: BLE001 -- any unreadable file is "no verdict"
+        return None
+
+
 def _no_detach_exit_code(run_id: str, rdir: Path, container: str) -> int:
     """The exit code of `start`/`resume --no-detach` once its event stream
     ended: 0 whenever the supervisor reached a final verdict, `verified` or
@@ -2999,21 +3025,25 @@ def _no_detach_exit_code(run_id: str, rdir: Path, container: str) -> int:
 
     The final `/status` read can land right as the container exits, when the
     API is gone or answers only half a response (refused, reset, truncated,
-    unparseable). Whatever the API does there, the verdict is read from the
-    run's persisted `status.json`, which the engine writes before it emits the
-    terminal event. Only when neither source reports a verdict is there
-    nothing to read: that exits 1 naming the run directory, never 0."""
+    an error status, unparseable). Whatever the API does there, the verdict is
+    read from the run's persisted `status.json`, which the engine writes
+    before it emits the terminal event. A source that cannot be read at all
+    reports no verdict rather than raising. Only when neither source reports
+    a verdict is there nothing to read: that exits 1 naming the run
+    directory, never 0, and never as a traceback."""
     status = None
     try:
         status = api(run_id, "GET", "/status")
-    except (SystemExit, OSError, TimeoutError, ValueError,
-            http.client.HTTPException):
+    except (SystemExit, Exception):  # noqa: BLE001 -- any failed read is "no verdict"
         pass
     if _final_verdict(status) is not None:
         return 0
-    if _final_verdict(_read_json(rdir / "status.json", {})) is not None:
+    if _persisted_verdict(rdir) is not None:
         return 0
-    _report_dead_container_before_bind(container, rdir)
+    try:
+        _report_dead_container_before_bind(container, rdir)
+    except Exception:  # noqa: BLE001 -- a diagnostic never replaces the message below
+        pass
     die(1, f"run {run_id}: neither the API nor a readable status.json in "
            f"{rdir} reports the job's verdict")
 
@@ -3834,7 +3864,7 @@ def cmd_resume(args):
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:
-        _follow_events(args, run_id, fatal=False)
+        _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
 

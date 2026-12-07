@@ -6898,12 +6898,15 @@ exit code says the supervisor finished and its verdict was read, and the
 verdict itself is in the streamed events and the run's status. That final read
 falls back to `status.json` on disk, because `on-complete exit` tears the API
 down the instant it emits the terminal event and a fresh connection can lose
-the race. Whatever the API does at that moment (refused, reset, a truncated or
-unparseable answer) the verdict is the persisted one, so a job with a final
-verdict exits `0` even when the API was gone. When neither the API nor a
-readable `status.json` reports a verdict there is nothing to read (a run held
-`exhausted` carries none yet): the exit is
-`1` and the message names the run directory. `resume --no-detach` follows the
+the race. Whatever the API does at that moment (refused, reset, an error
+status, a truncated or unparseable answer) the verdict is the persisted one, so
+a job with a final verdict exits `0` even when the API was gone. A source the
+CLI cannot read reports no verdict, it never raises: a `status.json` that is
+missing, not UTF-8, not JSON, not an object or not a file at all, and an event
+stream that breaks mid-line, all lead to the same rule. When neither the API
+nor a readable `status.json` reports a verdict there is nothing to read (a run
+held `exhausted` carries none yet): the exit is `1` and the message names the
+run directory, never a traceback. `resume --no-detach` follows the
 same rule.
 
 `ralphctl resume <id>` starts a fresh container over an existing run dir. The
