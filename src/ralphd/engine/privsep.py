@@ -581,7 +581,14 @@ def migrate_task_record(run) -> None:
     """
     record_dir = task_record_dir()
     if record_dir is None:
-        return                      # degrade: nothing to migrate into
+        # Degrade: nothing to migrate into. H.3: still re-assert the
+        # run-dir record directory, when there is one, before anything reads
+        # it -- a `record_write` fault may have left it unusable, and resume
+        # continues from the record inside it.
+        legacy_dir = legacy_protected_tasks_dir(run.root)
+        if legacy_dir.is_dir() and not legacy_dir.is_symlink():
+            _repair_protected_tasks_dir(legacy_dir)
+        return
     target = record_dir / TASK_RECORD_FILENAME
     legacy_dir = legacy_protected_tasks_dir(run.root)
     sources = (legacy_dir / TASK_RECORD_FILENAME,
@@ -613,8 +620,10 @@ def migrate_task_record(run) -> None:
         # -- either way nobody has asserted this directory's ownership in
         # THIS process yet, so do it now, unconditionally, before this
         # function returns and anything else gets a chance to run.
-        with root_for_write() as elevated:
-            _ensure_protected_tasks_dir(record_dir, elevated=elevated)
+        # H.3: the repair a failed write's retry runs (owner and mode;
+        # without a boundary, the mode alone), so a directory a
+        # `record_write` fault left unusable is usable again on resume.
+        _repair_protected_tasks_dir(record_dir)
     with root_for_write():
         if target.exists() and legacy_dir.exists():
             try:

@@ -3601,10 +3601,13 @@ def test_a_resumed_engine_that_missed_a_slot_polls_late_and_keeps_the_grid(
 
 
 def _fail_record_writes_from_poll(monkeypatch, polls_arm_at: int,
-                                  armed: dict, *, failures: int = 2):
+                                  armed: dict, *, failures: int = 2,
+                                  lock: bool = False):
     """After poll number `polls_arm_at` starts, the next `failures` attempts
     to write the protected record raise PermissionError (the write, then its
-    one repair-and-retry); every other write is the real one. Returns the
+    one repair-and-retry); every other write is the real one. With `lock`,
+    the last failed attempt also leaves the record's directory mode 000 --
+    unreadable, not only unwritable, at the engine's own uid. Returns the
     list of the failed attempts."""
     from ralphd.engine import privsep
     real = privsep._write_protected_once
@@ -3613,6 +3616,8 @@ def _fail_record_writes_from_poll(monkeypatch, polls_arm_at: int,
     def write(protected_path, view_path, text):
         if armed.get("on") and len(failed) < failures:
             failed.append(protected_path)
+            if lock and len(failed) == failures:
+                os.chmod(protected_path.parent, 0)
             raise PermissionError(13, "record write failed")
         return real(protected_path, view_path, text)
 
@@ -3621,7 +3626,7 @@ def _fail_record_writes_from_poll(monkeypatch, polls_arm_at: int,
 
 
 def _record_write_run(tmp_path, monkeypatch, script, *, arm_at: int,
-                      offsets=(31, 61, 91)):
+                      offsets=(31, 61, 91), lock: bool = False):
     """An active worker beside a `30s / 5m` condition deferral; the record
     write that follows poll `arm_at` fails twice. Returns (supervisor,
     polls, failed attempts, the outcome of `run_job()`)."""
@@ -3640,7 +3645,8 @@ def _record_write_run(tmp_path, monkeypatch, script, *, arm_at: int,
     sup._clock = clock  # type: ignore[attr-defined]
     sup._polls = polls  # type: ignore[attr-defined]
     _active_worker(sup, clock, polls, offsets, [])
-    failed = _fail_record_writes_from_poll(monkeypatch, arm_at, armed)
+    failed = _fail_record_writes_from_poll(monkeypatch, arm_at, armed,
+                                           lock=lock)
     outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
     return sup, polls, failed, outcome
 
@@ -3764,7 +3770,8 @@ class GatedPolls(Polls):
 
 
 def _two_polls_run(tmp_path, monkeypatch, *, record_at: int, emit_fails: str,
-                   beside: bool = True, gated: int | None = None):
+                   beside: bool = True, gated: int | None = None,
+                   lock: bool = False):
     """Two `30s / 5m` condition deferrals (M, then OTHER) whose polls fall due
     together at +31s: beside an active FIX worker (`beside`), or at the
     selection boundary after FIX's worker returned. Poll `record_at` (1 = M,
@@ -3800,7 +3807,8 @@ def _two_polls_run(tmp_path, monkeypatch, *, record_at: int, emit_fails: str,
             await _let_callbacks_run()
 
         _active_worker(sup, clock, polls, (31, 61), [], tail=release_gate)
-    failed = _fail_record_writes_from_poll(monkeypatch, record_at, armed)
+    failed = _fail_record_writes_from_poll(monkeypatch, record_at, armed,
+                                           lock=lock)
     appends = _fail_one_poll_event(sup, emit_fails)
     outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
     return sup, failed, appends, outcome
@@ -3889,3 +3897,134 @@ def test_a_record_fault_still_queued_when_the_job_ends_is_the_fault(tmp_path):
         "aborted", "aborted", "record_write")
     assert len(_events(sup.run.root, "run.fault")) == 1
     assert sup._poll_failures == []
+
+
+# H.3: the fault ending never reads the record the failed write left unreadable.
+
+
+def _locked_fault(sup, failed, outcome, planned: dict) -> None:
+    """The record_write ending with the record's directory left mode 000:
+    aborted, one run.fault, and status.json still publishes the plan phase
+    it published before the fault (`planned`) rather than re-deriving it
+    from a record nothing can read."""
+    assert os.stat(sup.run.protected_tasks_dir).st_mode & 0o777 == 0
+    _assert_record_write_fault(sup, failed, outcome)
+    status = sup.run.read_status()
+    assert status["verdict"] == "unverified" and status["endedAt"]
+    assert status["planPhase"] == planned.get("planPhase")
+
+
+def _engine_start(run_root: Path) -> None:
+    """What `engine/main.py` runs on a resumed run dir before anything reads
+    the record: re-assert the record directory."""
+    from ralphd.engine import privsep
+    privsep.migrate_task_record(RunDir(run_root))
+
+
+def test_an_unreadable_record_after_a_poll_write_fault_still_ends_record_write(
+        tmp_path, monkeypatch):
+    """The finding: a failed poll's bookkeeping write beside an active worker
+    fails on both attempts and leaves the record's directory unreadable. The
+    supervisor still ends the run aborted with faultClass record_write and
+    one run.fault -- the status write does not re-read the record."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=1, lock=True)
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+
+
+def test_an_unreadable_record_after_a_poll_release_write_fault_is_the_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the write that fails is the release a successful
+    poll commits (exit 0), beside the worker. Same ending; no release event,
+    and once the directory is readable again the committed record still
+    holds the deferral."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(0, "ready")], arm_at=1, lock=True)
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+    assert not _events(sup.run.root, "task.deferral_released")
+    _engine_start(sup.run.root)
+    assert "deferredCondition" in _record(sup)
+
+
+def test_an_unreadable_record_at_the_selection_boundary_is_the_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: no hat beside -- two polls at the selection
+    boundary, the first's event append fails once and the second's record
+    write fails twice, leaving the directory unreadable. Still record_write,
+    once, not an engine crash on the PermissionError."""
+    sup, failed, appends, outcome = _two_polls_run(
+        tmp_path, monkeypatch, record_at=2, emit_fails=M, beside=False,
+        lock=True)
+    assert appends == [M]
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+
+
+def test_resume_after_an_unreadable_record_fault_uses_the_committed_record(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the first poll is recorded, the write after the
+    second fails twice and locks the directory. The next engine start
+    re-asserts the directory; the resumed engine reads the record the fault
+    left (one poll recorded), polls on and finishes the run."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet"), _exit(1, "no"),
+                                _exit(0, "ready")], arm_at=2, lock=True)
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+    monkeypatch.undo()
+    _engine_start(sup.run.root)
+    again, left = _resume_after_fault(sup, 91)
+    committed = next(t for t in left["tasks"] if t["id"] == M)
+    assert committed["deferredCondition"]["pollCount"] == 1
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+
+
+def _phased_plan() -> dict:
+    phase = lambda pid, gate: {"id": pid, "title": pid, "reviewFocus": "",  # noqa: E731
+                               "gate": gate, "rounds": 0, "startHead": None,
+                               "records": []}
+    task = lambda tid, pid, status: {  # noqa: E731
+        "id": tid, "title": tid, "successCriteria": f"{tid} is done",
+        "status": status, "dependsOn": [], "phase": pid}
+    return {"version": 1, "phases": [phase("one", "passed"),
+                                     phase("two", "closed")],
+            "tasks": [task("101", "one", "validated"),
+                      task(M, "two", "pending")]}
+
+
+def test_a_status_write_over_an_unreadable_record_keeps_the_last_good_phase(
+        tmp_path):
+    """Beyond the finding, at the one status writer: with the record's
+    directory unreadable, `update_status` lands -- the engine's own record
+    read serves the last good record (never `{}`, never the agent's view),
+    so the published phase stays the one that record names."""
+    run = RunDir(tmp_path / "run")
+    run.write_tasks(_phased_plan())
+    before = run.update_status(state="running")["planPhase"]
+    assert before["id"] == "two"
+    os.chmod(run.protected_tasks_dir, 0)
+    try:
+        status = run.update_status(state="aborted", faultClass="record_write")
+        assert (status["state"], status["planPhase"]) == ("aborted", before)
+        assert run.read_status()["faultClass"] == "record_write"
+        assert [t["id"] for t in run.read_tasks()["tasks"]] == ["101", M]
+    finally:
+        os.chmod(run.protected_tasks_dir, 0o700)
+
+
+def test_a_status_write_whose_record_read_raises_keeps_the_published_phase(
+        tmp_path, monkeypatch):
+    """Beyond the finding: whatever makes the record read itself raise an
+    OSError, the status write still lands and keeps the `planPhase` this
+    file already published -- the run's fault ending never depends on a
+    record it could not write."""
+    run = RunDir(tmp_path / "run")
+    run.write_tasks(_phased_plan())
+    before = run.update_status(state="running")["planPhase"]
+
+    def unreadable():
+        raise PermissionError(13, "record unreadable")
+
+    monkeypatch.setattr(run, "read_tasks", unreadable)
+    status = run.update_status(state="aborted", faultClass="record_write")
+    assert (status["state"], status["planPhase"]) == ("aborted", before)
+    assert run.read_status()["planPhase"] == before

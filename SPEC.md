@@ -9223,8 +9223,16 @@ iteration is not recorded as a failed one. The fault outranks any other poll
 failure: when several polls fail together it is the one raised, an ordinary
 failure of a sibling poll (a one-off event-append `OSError`, say) is raised
 only once no poll still running could end in the fault, and a fault still
-queued when the job ends is raised then. It is an infrastructure fault:
-`ralphctl resume` continues the same approach from the last record that landed,
+queued when the job ends is raised then. The fault ending never depends on
+reading the record the failed write left behind: when the record directory is
+left unreadable, even unsearchable, the engine's own record read serves the
+last good record (never `{}` and never the agent-readable view), and the
+`status.json` write keeps the `planPhase` it already published if the record
+cannot be read at all, so the run still ends `aborted` with
+`faultClass: "record_write"` and one `run.fault`. It is an infrastructure fault:
+`ralphctl resume` continues the same approach from the last record that landed.
+Engine start re-asserts the record directory's owner and mode before anything
+reads it, the run-directory location included when there is no record mount,
 and the resumed episode starts without the `faultClass` key. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`
 (real threads over a fake privilege layer),

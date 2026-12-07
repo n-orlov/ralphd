@@ -11802,7 +11802,16 @@ class RunDir:
                 status.pop(key, None)
             else:
                 status[key] = value
-        status["planPhase"] = plan_phase_status(self.read_tasks())
+        try:
+            status["planPhase"] = plan_phase_status(self.read_tasks())
+        except OSError as exc:
+            # H.3: the record cannot be read at all (the protected record
+            # directory a failed write left unusable). This write may be
+            # the run's own `record_write` fault ending, which must land:
+            # keep the phase this file already published (or `null`).
+            log.warning("status.json keeps its published planPhase: the "
+                        "task record is unreadable (%s)", exc)
+            status.setdefault("planPhase", None)
         status["updatedAt"] = utcnow()
         atomic_write_json(self.status_file, status)
         return status
@@ -11935,7 +11944,14 @@ class RunDir:
             # agent) effective uid and reports `False` regardless of the
             # true answer, which would silently misroute every read back
             # onto the unprotected view the moment the boundary is active.
-            protected_exists = (protected_dir / "tasks.json").exists()
+            try:
+                protected_exists = (protected_dir / "tasks.json").exists()
+            except PermissionError:
+                # H.3: a directory the engine cannot even search (left so
+                # by a record write that failed its repair-and-retry) still
+                # holds the authoritative copy -- read it there, which
+                # serves the last good record, never the agent's view.
+                return protected_dir
             if protected_exists or not self.tasks_file.exists():
                 return protected_dir
             return self.root

@@ -2022,7 +2022,10 @@ waiting thread never mistakes another window's raise for "no boundary". A
 protected task-record write that meets `PermissionError` re-asserts the record
 directory's owner and mode and retries once; a second failure ends the run
 `aborted` with fault class `record_write` (status and the `run.fault` event), an
-infrastructure fault that `resume` continues. If started without
+infrastructure fault that `resume` continues. That ending never re-reads a record
+the failure left unreadable (the engine's record read serves the last good record,
+and the status write keeps its published `planPhase`), and engine start re-asserts
+the record directory's owner and mode before anything reads it. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.
