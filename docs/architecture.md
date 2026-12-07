@@ -1584,7 +1584,10 @@ router's the same way, though like the router's own call the brief's side
 call passes no thinking or effort to the runner. `resolver` (v0.41, SPEC §4.6, the
 dead-end resolver) takes the `review` hat's whole resolution the same way: with no
 `resolver` entry in `model_overrides`/`models`, `harnesses` or `thinking_overrides`
-it runs on `review`'s model, harness and thinking, never the worker's.
+it runs on `review`'s model, harness and thinking, never the worker's, and with no
+`model_tiers.resolver` and no `model_overrides.resolver` it borrows
+`model_tiers.review` (`JobConfig.tier_table_for`), so a review tier override reaches
+the resolver at that tier too.
 Each hat's `(model, thinking)` PAIR — never just the model — is what
 `JobConfig.bundle_for(hat)` (task 007) actually returns: `thinking_overrides:`
 is the same per-hat table for `pi --thinking`/reasoning settings, kept as a

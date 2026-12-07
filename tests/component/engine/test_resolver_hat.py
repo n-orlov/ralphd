@@ -89,6 +89,86 @@ def test_every_tier_of_the_host_map_resolves_the_resolver_like_review():
                 == tiers.resolve_bundle("review", tier, host_map))
 
 
+TIERED_REVIEW = "prov/tiered-review-model"
+
+
+def _tiered_cfg(**over) -> JobConfig:
+    """The shape the first rejection named: a bare worker-ish `model`, no
+    per-hat model for review, and a review tier override."""
+    base = dict(model=WORKER, harnesses={"review": "codex"},
+                model_tiers={"review": {"normal": TIERED_REVIEW}})
+    base.update(over)
+    return JobConfig(**base)
+
+
+def test_without_an_entry_a_review_tier_override_carries_to_the_resolver():
+    cfg = _tiered_cfg()
+    host_map = tiers.default_host_map(cfg)
+    bundle = tiers.resolve_bundle("resolver", "normal", host_map)
+    assert bundle == tiers.resolve_bundle("review", "normal", host_map)
+    assert (bundle.model, bundle.harness) == (TIERED_REVIEW, "codex")
+    assert bundle.model != tiers.resolve_bundle("worker", "normal", host_map).model
+    for tier in tiers.TIERS:
+        assert (tiers.resolve_bundle("resolver", tier, host_map)
+                == tiers.resolve_bundle("review", tier, host_map))
+    rows = {r["hat"]: r for r in cfg.provisioning_table()}
+    assert rows["resolver"] == {**rows["review"], "hat": "resolver"}
+    assert TIERED_REVIEW in spend_caps.hat_models(cfg, "resolver")
+
+
+def test_an_explicit_resolver_entry_ignores_review_s_tier_table():
+    cfg = _tiered_cfg(model_overrides={"resolver": OWN})
+    host_map = tiers.default_host_map(cfg)
+    for tier in tiers.TIERS:
+        assert tiers.resolve_bundle("resolver", tier, host_map).model == OWN
+    own_tiers = _tiered_cfg(model_tiers={
+        "review": {"normal": TIERED_REVIEW}, "resolver": {"normal": OWN}})
+    assert tiers.resolve_bundle("resolver", "normal",
+                                tiers.default_host_map(own_tiers)).model == OWN
+
+
+class _MetaRunner:
+    def __init__(self):
+        self.calls: list[dict] = []
+        self.running = False
+
+    def interrupt(self) -> bool:
+        return self.running
+
+    async def run(self, prompt, transcript, **kw) -> IterationResult:
+        self.calls.append(kw)
+        r = IterationResult(exit_code=0)
+        r.final_text = "not json"
+        r.duration_s = 0.01
+        r.usage = {}
+        return r
+
+
+def test_the_live_dispatch_runs_the_resolver_on_review_s_tiered_model(tmp_path):
+    sup = make_supervisor(
+        tmp_path / "run", run_id="resolver-dispatch", iterations=5,
+        max_approaches=1, vigilant=False, on_complete="exit",
+        infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+        infra_outage_budget_s=1000.0, model=WORKER,
+        harnesses={"review": "codex"},
+        model_tiers={"review": {"normal": TIERED_REVIEW}})
+    pi, codex = _MetaRunner(), _MetaRunner()
+    sup.runner = pi
+    sup._runners = {"pi": pi, "codex": codex}
+    asyncio.run(sup.run_iteration("review"))
+    asyncio.run(sup.run_iteration("resolver", prompt_name="resolver"))
+    asyncio.run(sup.run_iteration("worker"))
+    metas = [json.loads((sup.run.iteration_dir(n) / "meta.json").read_text())
+             for n in (1, 2, 3)]
+    review, resolver_meta, worker = metas
+    assert (review["model"], review["harness"]) == (TIERED_REVIEW, "codex")
+    assert (resolver_meta["model"], resolver_meta["harness"]) \
+        == (TIERED_REVIEW, "codex")
+    assert worker["model"] == WORKER != resolver_meta["model"]
+    assert len(codex.calls) == 2 and len(pi.calls) == 1
+    assert codex.calls[1]["model"] == TIERED_REVIEW
+
+
 def _harness_table(*flags: str, template: dict | None = None) -> dict:
     args = SimpleNamespace(harness_for=list(flags))
     return cli_main._resolve_harness_table(args, template or {}, {})

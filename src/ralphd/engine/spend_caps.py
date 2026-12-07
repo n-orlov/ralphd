@@ -251,7 +251,8 @@ def hat_models(job, hat: str) -> list[str | None]:
     a tiered hat each configured tier leaf. Order is first seen."""
     plain = job.model_for(hat)
     refs: list[str | None] = [plain]
-    tiers = job.model_tiers.get(hat) if isinstance(job.model_tiers, dict) else None
+    tiers = job.tier_table_for(hat) if hasattr(job, "tier_table_for") else (
+        job.model_tiers.get(hat) if isinstance(job.model_tiers, dict) else None)
     if isinstance(tiers, dict):
         refs += [_tier_leaf_ref(leaf, plain) for leaf in tiers.values()]
     return list(dict.fromkeys(refs))

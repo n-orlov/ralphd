@@ -2514,8 +2514,11 @@ that is still stuck parks again.
 
 **The resolver hat (v0.41 B).** `resolver` is the eleventh `MODEL_HATS` entry.
 It resolves through the lineup like any hat (`model_overrides`/`models`,
-`harnesses`, `thinking_overrides`), and a lineup with no `resolver` entry runs it
-where the `review` hat runs, model, harness and thinking, never the worker's (`start`
+`model_tiers`, `harnesses`, `thinking_overrides`), and a lineup with no `resolver`
+entry runs it where the `review` hat runs, model, harness and thinking, never the
+worker's: with no `model_tiers.resolver` and no `model_overrides.resolver`, it borrows
+`model_tiers.review`, so at every tier it runs on the model review runs on at that
+tier, in dispatch, the provisioning table and the spend-cap lineup alike (`start`
 writes the `review` hat's harness into `harnesses:` for it unless the registry, the
 template or `--harness-for` names `resolver`). It is a row of the provisioning table,
 a valid hat cap key (`--spend-cap resolver=N`, `spend_caps`), and its iterations are

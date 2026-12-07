@@ -1241,6 +1241,23 @@ class JobConfig:
         # more (task 006).
         return self.model
 
+    def tier_table_for(self, hat: str) -> dict | None:
+        """`hat`'s own `model_tiers` table, or None when it has none.
+
+        v0.41 B: a resolver with no lineup entry of its own (no
+        `model_tiers['resolver']` and no `model_overrides['resolver']`)
+        borrows review's table, so every tier it is dispatched at resolves
+        to the model review resolves to at that tier -- never the worker's
+        or the bare `model` field. The one reader of this for dispatch is
+        `tiers.default_host_map`; the provisioning table and the spend-cap
+        lineup read it too, so every surface shows the same answer."""
+        raw = self.model_tiers if isinstance(self.model_tiers, dict) else {}
+        table = raw.get(hat)
+        if (hat == "resolver" and not isinstance(table, dict)
+                and not self.model_overrides.get("resolver")):
+            table = raw.get("review")
+        return table if isinstance(table, dict) else None
+
     def harness_for(self, hat: str) -> str:
         """The harness `hat` runs on: its `harnesses` entry for a known hat,
         planning's entry for an unrecognised name (the same degradation
@@ -1370,12 +1387,11 @@ class JobConfig:
         """
         from ralphd.engine import tiers as _tiers
 
-        raw_table = self.model_tiers if isinstance(self.model_tiers, dict) else {}
         rows = []
         for hat in MODEL_HATS:
             fallback = self.bundle_for(hat)
             ladder = {tier: fallback for tier in _tiers.TIERS}
-            tier_table = raw_table.get(hat)
+            tier_table = self.tier_table_for(hat)
             if isinstance(tier_table, dict):
                 _tiers._apply_tier_table(ladder, tier_table, fallback)
             bundles = {tier: ladder[tier] for tier in _tiers.TIERS}

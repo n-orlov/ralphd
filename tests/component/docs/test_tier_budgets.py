@@ -1421,8 +1421,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # task), measured the same way -> fast 11901/645, smoke 9849/514.
     # A (010) retry, red-lane cure: +10 cases in test_cli_version_probe_outcomes.py (a
     # probe failure is cli-probe whatever the CLI path holds) -> fast 11911/645, smoke 9859/514.
-    "fast": {"tests": 11984, "modules": 646},
-    "smoke": {"tests": 9932, "modules": 515},
+    # B.1-B.2 (011) retry: +3 cases in test_resolver_hat.py (a review tier override
+    # reaches the resolver in the host map and the live dispatch; an explicit entry
+    # ignores it), measured the same way -> fast 11987/646, smoke 9935/515.
+    "fast": {"tests": 11987, "modules": 646},
+    "smoke": {"tests": 9935, "modules": 515},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1646,7 +1649,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # A (010): +28 cases / +2 modules (as above), measured the same way -> 10244/560.
     # A (010) retry: +6 cases (as above), measured the same way -> 10250/560.
     # A (010) retry, red-lane cure: +10 cases (as above) -> 10260/560.
-    "component": {"tests": 10317, "modules": 561},
+    # B.1-B.2 (011) retry: +3 cases (as above), measured the same way -> 10320/561.
+    "component": {"tests": 10320, "modules": 561},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
