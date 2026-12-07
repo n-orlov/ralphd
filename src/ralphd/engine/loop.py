@@ -27,6 +27,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -430,6 +431,13 @@ class LoopSupervisor:
         # requests`) at its selection boundary, so tasks.json is only ever
         # written from the loop's own flow.
         self._undefer_requests: list[str] = []
+        # E.3: when each queued release was accepted (the run's clock, first
+        # request per task), so the poller can arbitrate an operator release
+        # against a racing `until.cmd` result or deadline on the loop thread
+        # (`_operator_undefer_wins`). The lock covers the queue and this map:
+        # the API thread appends while the loop drains.
+        self._undefer_accepted_at: dict[str, float] = {}
+        self._undefer_lock = threading.Lock()
         self._abort_reason: str | None = None
         # Task 003 (#11): operator-initiated abort/interrupt bookkeeping,
         # consulted by classify_fault(operator_abort=...) so a SIGINT the
@@ -1418,8 +1426,12 @@ class LoopSupervisor:
         """#292: queue an operator's release of `task_id` from its deferral
         and ring the wake bell. Writes nothing: `_apply_undefer_requests`
         applies it on the loop at the next selection boundary (immediately,
-        when the loop is parked in the deferred wait)."""
-        self._undefer_requests.append(str(task_id))
+        when the loop is parked in the deferred wait). The acceptance time
+        is recorded for the poller's arbitration (E.3)."""
+        tid = str(task_id)
+        with self._undefer_lock:
+            self._undefer_requests.append(tid)
+            self._undefer_accepted_at.setdefault(tid, self._now_epoch())
         self._deferred_wake.set()
 
     def _undefer_pending_for(self, tasks_doc: dict) -> bool:
@@ -1431,17 +1443,44 @@ class LoopSupervisor:
                    and t.get("deferredUntil")
                    for t in tasks_doc.get("tasks", []))
 
-    def _apply_undefer_requests(self) -> list[str]:
+    def _operator_undefer_wins(self, task_id: str,
+                               trigger_epoch: float | None) -> bool:
+        """E.3: arbitrate a queued operator release of `task_id` against a
+        competing release the poller is about to commit, on the loop thread.
+        `trigger_epoch` is when the competing trigger fired: the deadline for
+        a timeout, or None for a poll result being applied now (any release
+        already queued was accepted before it). The operator wins when a
+        release is queued for the task and was accepted strictly before the
+        trigger; a release accepted after the deadline loses to the timeout
+        and drains later as a no-op."""
+        with self._undefer_lock:
+            if task_id not in self._undefer_requests:
+                return False
+            accepted = self._undefer_accepted_at.get(task_id)
+        return (trigger_epoch is None or accepted is None
+                or accepted < trigger_epoch)
+
+    def _apply_undefer_requests(self, only: str | None = None) -> list[str]:
         """#292: drain the queued releases on the loop thread, before the
         next task selection. Each one clears the task's `deferredUntil`/
         `deferredReason` and emits `task.undeferred` (`taskId`, the cleared
         `until` and `reason`, `by: "operator"`). A release whose task is no
         longer deferred emits nothing and writes nothing -- when none of the
         queued releases still applies, tasks.json is not rewritten at all.
-        Returns the ids actually released."""
-        if not self._undefer_requests:
-            return []
-        queued, self._undefer_requests = self._undefer_requests, []
+        Returns the ids actually released. `only` drains just that task's
+        requests (the poller's E.3 arbitration) and leaves the rest queued
+        for the selection boundary."""
+        with self._undefer_lock:
+            if not self._undefer_requests:
+                return []
+            if only is None:
+                queued, self._undefer_requests = self._undefer_requests, []
+            else:
+                queued = [x for x in self._undefer_requests if x == only]
+                self._undefer_requests = [x for x in self._undefer_requests
+                                          if x != only]
+            for tid in queued:
+                self._undefer_accepted_at.pop(tid, None)
         doc = self.run.read_tasks()
         released: list[tuple[str, object, object]] = []
         for tid in dict.fromkeys(queued):
@@ -8244,6 +8283,9 @@ class LoopSupervisor:
                 "cmd": cond.get("cmd"), "deadlineAt": deadline_at,
                 "lastExitCode": last_exit, "pollCount": pollcount}
         self.run.write_tasks(doc)
+        # E.3: an operator release that lost the arbitration (accepted after
+        # the deadline, or after this release) is moot: drain it as a no-op.
+        self._apply_undefer_requests(only=task_id)
         if by == "condition":
             self.run.emit("task.deferral_condition_met", taskId=task_id,
                           exitCode=last_exit, outputTail=tail,
@@ -8285,6 +8327,12 @@ class LoopSupervisor:
                 cond.get("deadlineAt") or t["deferredUntil"])
             next_at = self._condition_next_poll_epoch(cond)
             mode = force.get(tid)
+            # E.3: an operator release queued before this task's deadline
+            # wins over the timeout and over a poll not yet run.
+            if self._operator_undefer_wins(tid, deadline):
+                if self._apply_undefer_requests(only=tid):
+                    released.append(tid)
+                continue
             if mode == "timeout" or (mode is None and deadline <= now):
                 if self._release_condition_deferral(tid, by="timeout",
                                                     fields={}):
@@ -8310,7 +8358,18 @@ class LoopSupervisor:
             # that started in time but finished at or past the deadline
             # came too late, whatever it exited with -- the release is the
             # timeout, carrying this poll's exit code and tail.
-            if max(self._now_epoch(), at) >= deadline:
+            late = max(self._now_epoch(), at) >= deadline
+            # E.3: the triggers are arbitrated here, on the loop thread,
+            # before any release is committed. An operator release queued
+            # while the poll ran was accepted before this result is applied,
+            # so it wins over the poll's result; against a deadline the poll
+            # overran it wins only if accepted before that deadline. The
+            # losing trigger emits nothing.
+            if self._operator_undefer_wins(tid, deadline if late else None):
+                if self._apply_undefer_requests(only=tid):
+                    released.append(tid)
+                continue
+            if late:
                 if self._release_condition_deferral(
                         tid, by="timeout",
                         fields={"exitCode": result.exit_code,

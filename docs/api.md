@@ -1168,7 +1168,13 @@ condition deferral's `deferredCondition`) and emits `task.undeferred` with
 `task.deferral_released` with `releasedBy: "operator"`. A deferred
 wait the release ends records its `deferred_wait` event with
 `boundedBy: "undefer"`. A release whose task stopped being deferred before it
-was applied emits nothing and changes nothing. A task's transition history
+was applied emits nothing and changes nothing. For an `until.cmd` deferral the
+loop arbitrates the queued release against a racing poll or deadline before it
+commits anything: a release accepted while a poll runs beats that poll's
+result, and one accepted before the deadline beats the timeout, so the task is
+released once by `"operator"` and the losing trigger emits no
+`task.deferral_condition_met` or `task.deferral_timed_out`. A release accepted
+after the deadline loses to the timeout and is dropped. A task's transition history
 (`state.task_transition_history`) lists the release as an operator cut
 (`kind: "undeferred"`, cause `operator: undeferred (was deferred until ...)`),
 never as a deferral expiring.

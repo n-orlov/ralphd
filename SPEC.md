@@ -2301,7 +2301,15 @@ first, that is `max` or `deferredUntil`, releases it as `"timeout"`, and the
 task's next worker prompt says the condition never came true. The deadline is
 checked again when a poll returns, so a poll that finishes at or past
 `deadlineAt` releases the task as `"timeout"` even if it exited 0. The operator's
-`/tasks/{id}/undefer` releases it as `"operator"`. A report may carry `untilTasks`
+`/tasks/{id}/undefer` releases it as `"operator"`. The route only queues the
+release and records when it was accepted; the loop arbitrates it against a
+racing poll or deadline on its own thread before it commits any release. A
+release accepted while a poll runs wins over that poll's result, and one
+accepted before `deadlineAt` wins over the timeout even when the poll returns
+past it: the task is released once, as `"operator"`, with one `task.undeferred`
+and no `task.deferral_condition_met` or `task.deferral_timed_out`. A release
+accepted after `deadlineAt` loses to the timeout and is dropped without an
+event. A report may carry `untilTasks`
 and an object-valued `until` together: the first condition met releases the
 task (`"tasks"` or `"condition"`). The deadline still bounds such a task: once
 `deadlineAt` has passed, tasks found done afterwards do not release it as

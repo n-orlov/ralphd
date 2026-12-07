@@ -17,7 +17,11 @@ and (for the exec itself) a fake spawn. Nothing sleeps.
   "operator"`;
 * a resumed engine keeps polling on the same schedule; the events carry the
   last exit code and a redacted output tail of at most 2 KB;
-* `untilTasks` and `until` together: the first condition met releases.
+* `untilTasks` and `until` together: the first condition met releases;
+* an operator undefer accepted (through the real route) while a poll runs
+  wins over that poll's exit 0 and over a deadline the poll overruns:
+  exactly one release, `releasedBy: "operator"`, and no event for the losing
+  trigger; one accepted after the deadline loses to the timeout.
 """
 
 from __future__ import annotations
@@ -29,9 +33,11 @@ import re
 import signal
 from pathlib import Path
 
+import httpx
 import pytest
 
 from ralphd.engine import deferral_poll, redact
+from ralphd.engine.api import create_app
 from ralphd.engine.config import CONTROL_PLANE_ENV_VARS
 from ralphd.engine.deferral_poll import PollResult
 from ralphd.engine.loop import LoopSupervisor
@@ -435,6 +441,109 @@ def test_the_operators_undefer_releases_early_by_operator(tmp_path):
     assert polls.calls == []
     assert "deferredCondition" not in _record(sup)
     assert _events(sup.run.root, "task.undeferred")[0]["by"] == "operator"
+
+
+# -- E.3: an operator undefer racing a poll result or a deadline ------------------
+
+
+class RoutedPolls(Polls):
+    """A scripted poll runner that, while the poll runs, moves the fake clock
+    to `accept_at`, POSTs the real `/tasks/{id}/undefer` route, then moves the
+    clock to `return_at` before the poll returns."""
+
+    def __init__(self, clock: Clock, result: PollResult, *, accept_at: float,
+                 return_at: float):
+        super().__init__(result)
+        self.clock, self.accept_at, self.return_at = clock, accept_at, return_at
+        self.sup: LoopSupervisor | None = None
+        self.answers: list[tuple[int, dict]] = []
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        sup = self.sup
+        self.clock.now = NOW + self.accept_at
+        app = create_app(sup.cfg, sup.run, sup)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://engine") as client:
+            resp = await client.post(f"/tasks/{M}/undefer")
+        self.answers.append((resp.status_code, resp.json()))
+        # the route only queued it: nothing is released while the poll runs
+        assert "deferredCondition" in _record(sup)
+        result = await super().__call__(cmd, cwd=cwd, bound_s=bound_s,
+                                        extra_env=extra_env)
+        self.clock.now = NOW + self.return_at
+        return result
+
+
+def _race(tmp_path, polls: RoutedPolls, clock: Clock, *, bound=None):
+    def other_done(sup, prompt):
+        clock.now = NOW + 31  # the first poll (+30s) is due
+        return _complete(_assigned(prompt))
+
+    extra = {"deferredUntil": utc_from_epoch(NOW + bound)} if bound else {}
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "2h"), **extra)),
+                   other_done, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER), polls, clock)
+    polls.sup = sup
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    assert polls.answers == [(200, {"undeferring": True, "taskId": M})]
+    assert len(polls.calls) == 1
+    return sup
+
+
+def _released_once_by_operator(sup: LoopSupervisor) -> None:
+    root = sup.run.root
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, "operator")]
+    (undeferred,) = _events(root, "task.undeferred")
+    assert undeferred["taskId"] == M and undeferred["by"] == "operator"
+    assert not _events(root, "task.deferral_condition_met")
+    assert not _events(root, "task.deferral_timed_out")
+    record = _record(sup)
+    for field in ("deferredUntil", "deferredCondition", "deferralTimedOut"):
+        assert field not in record
+
+
+def test_an_undefer_accepted_during_a_poll_beats_its_exit_zero(tmp_path):
+    """The operator's release is accepted at +35s, while the +31s poll runs;
+    the poll then returns exit 0 at +36s. The operator asked first: one
+    release by operator, no condition-met event."""
+    clock = Clock()
+    polls = RoutedPolls(clock, _exit(0, "ready"), accept_at=35, return_at=36)
+    sup = _race(tmp_path, polls, clock)
+    _released_once_by_operator(sup)
+    # the poll itself did run and is recorded as a poll, nothing more
+    assert [e["exitCode"] for e in _events(sup.run.root,
+                                            "task.deferral_poll")] == [0]
+
+
+def test_an_undefer_accepted_before_the_deadline_beats_the_overrunning_poll(
+        tmp_path):
+    """Deadline +45s. The +31s poll is still running when the release is
+    accepted at +40s, and returns at +46s, past the deadline. The operator's
+    earlier request wins over the later deadline: no timed-out event and no
+    `deferralTimedOut` note for the next prompt."""
+    clock = Clock()
+    polls = RoutedPolls(clock, _exit(0, "late"), accept_at=40, return_at=46)
+    sup = _race(tmp_path, polls, clock, bound=45)
+    _released_once_by_operator(sup)
+
+
+def test_an_undefer_accepted_after_the_deadline_loses_to_the_timeout(
+        tmp_path):
+    """The control for the case above: the release is accepted at +46s,
+    after the +45s deadline fired. The deadline came first, so the release
+    is the timeout and the operator's request drains as a no-op."""
+    clock = Clock()
+    polls = RoutedPolls(clock, _exit(1, "not yet"), accept_at=46,
+                        return_at=47)
+    sup = _race(tmp_path, polls, clock, bound=45)
+    root = sup.run.root
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(root, "task.deferral_timed_out")) == 1
+    assert not _events(root, "task.undeferred")
+    assert sup._undefer_requests == []
 
 
 # -- E.5: resume ---------------------------------------------------------------------

@@ -334,7 +334,10 @@ pollEvery` grid, with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
 and `lastOutputTail` persisted on `deferredCondition`, so a resumed engine
 continues on the same schedule. Exit 0, the deadline (`releasedBy: "timeout"`,
 `deferralTimedOut` kept for the task's next prompt) or the operator's undefer
-releases it; an `untilTasks` deferral may carry an object-valued `until` too and
+releases it. The undefer route only queues the release with its acceptance
+time; the loop arbitrates it against a racing poll or deadline on its own
+thread, so a release accepted during a poll or before the deadline releases the
+task once as `"operator"` and the losing trigger emits nothing. An `untilTasks` deferral may carry an object-valued `until` too and
 the first condition met releases it. A worker can also defer a task behind other tasks
 (`untilTasks`, #335): one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
