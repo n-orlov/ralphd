@@ -120,7 +120,7 @@ ralphctl start --prd <file|-> [options]
 | `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json`; `resume` reuses it. Falls back to the registry's `network` (`ralphctl config`) if set. |
 | `--api-token <t\|auto>` | none | require bearer auth on **every** route (`auto` generates + stores); a **network control** (who on the network the operator exposed the port to may call the API at all) — it was **never a container boundary** and is orthogonal to the mutating-only control token `start` always provisions regardless of this flag (task 005/#62, requirement A — see `docs/api.md`'s "container boundary" section for the code-derived detail) |
 | `--env KEY=VAL` | — | extra container env (repeatable) |
-| `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code mirrors the job verdict (0 verified / 1 otherwise). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits 0 or 1 whatever the API does at exit. With the API gone and no readable `status.json` there is no verdict to mirror: the command exits 1 and names the run directory. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
+| `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code says the supervisor finished: `0` for any final verdict (`verified`, `unverified`, `unreviewed`), the verdict itself being in the streamed events and the run's status (`ralphctl status`). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, an error status, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits `0` whatever the API does at exit. A source the CLI cannot read reports no verdict rather than failing: a `status.json` that is missing, not UTF-8, not JSON or not a file, and an event stream that breaks mid-line, all fall under the same rule. When neither the API nor a readable `status.json` reports a verdict there is nothing to read (a run held `exhausted` has none yet; a run whose API and status are both gone or unreadable has none to read): the command exits `1` and names the run directory, never with a traceback. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
 
 Credentials (`--creds <dir>`) — **env-file convention**: prepare every credential
 set the job needs as a `<name>.env` file (`KEY=value` lines) in one directory:
@@ -2069,7 +2069,8 @@ on when it would be dispatched on the review state key (workspace HEAD plus the
 sorted `(task id, status, settled)` triples) a deferred VERIFIED already judged,
 whichever of the `worker -> review` edges (`verdict_ready`,
 `blocked_with_failures`, `petition_held_no_task_bound`,
-`unsatisfiable_and_nothing_left`) entered it. The final peer verdict gate parks the
+`unsatisfiable_and_nothing_left`) entered it; a plan that holds a blocked task takes
+none of them (it is an `unreachable` dead end, never reviewed). The final peer verdict gate parks the
 same way (`judge: verdict_gate`) when it would be dispatched on the key its own
 earlier verdict judged, whatever the budget now allows: the key is compared
 before the budget, so a cure-round top-up, `ralphctl budget <run> --iterations`
@@ -2091,7 +2092,10 @@ dead or unsettled petitioned one, or an unknown id -- never a dependency that is
 already satisfied. Change something
 first (an `amend` ruling on a blocking task, or a commit), then run `ralphctl
 answer <run>` with no options: a changed key dispatches the review, an unchanged
-one parks again. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park. A bare `ralphctl unpause` is refused.
+one parks again. A change that leaves a task waiting behind a failed or skipped
+one (an `amend <task> --status skipped` on a task others depend on, say) makes the
+plan unreachable: it is a dead end (`dead_end.detected`, then the resolver or a
+dead-end park), and neither the review nor the peer verdict gate is dispatched. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park. A bare `ralphctl unpause` is refused.
 
 Posts through the run's live API (`POST /answer`, docs/api.md), the same route
 the hub panel's `POST /api/runs/<id>/answer` proxies to; all three reach the one
@@ -2519,8 +2523,8 @@ Exit `0` woken · `5` the run is in neither wait (or already finished) ·
 
 ### `ralphctl undefer <run-id> <task-id>`
 
-Release a **deferred** task now instead of waiting out its `deferredUntil`
-(a worker's `verdict: "deferred"` report, or the engine's own re-poll
+Release a **deferred** task now instead of waiting out its `deferredUntil` or
+the tasks an `untilTasks` deferral waits behind (a worker's `verdict: "deferred"` report, or the engine's own re-poll
 backoff). Posts `POST /tasks/<task-id>/undefer` through the same `api()` path
 as `steer` and `retry`, and writes nothing host-side: the engine's loop
 thread clears the deferral (`deferredUntil`, `deferredReason`, a condition's

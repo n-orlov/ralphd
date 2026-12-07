@@ -1557,3 +1557,293 @@ def test_tech_spec_other_mentions_of_the_ladder_hold_and_unreviewed_agree():
             not in flat)
     assert "A ladder exhausted on empty replies is retried and then parks" not in flat
     assert "or no verdict at all after every retry, or the peer verdict gate" in flat
+
+
+# cure-01-05 (v0.41 A, Definition of Done 7): the routing descriptions and diagrams
+# distinguish an unreachable plan (a dead end, never reviewed) from a reviewable plan.
+
+_ROUTING_DOCS = (
+    "SPEC.md", "docs/solution-tech-spec.md", "docs/architecture.md",
+    "docs/cli.md", "docs/api.md", "README.md",
+)
+_NEVER_REVIEWED = re.compile(
+    r"(?:never|not) (?:reviewed|taken|for `review`|enters? review|sent to)|no longer taken|"
+    r"is not taken|never reaches review|not reviewed", re.I)
+
+
+def _paragraphs(rel: str):
+    text = (REPO_ROOT / rel).read_text()
+    for para in re.split(r"\n\s*\n", text):
+        yield " ".join(para.split())
+
+
+def test_no_routing_flowchart_edge_sends_an_unreachable_plan_to_review():
+    # the tech spec's lifecycle flowchart: every edge into Review from Work is a
+    # reviewable plan, and the unreachable one goes to dead-end handling
+    text = (REPO_ROOT / "docs" / "solution-tech-spec.md").read_text()
+    chart = text.split("```mermaid\nflowchart TD\n    Start[\"New run or resume\"]")[1]
+    chart = chart.split("```")[0]
+    into_review = [ln for ln in chart.splitlines()
+                   if re.search(r"Work\s*-->\|.*\|\s*Review\[", ln)]
+    assert into_review, "the flowchart lost its Work -> Review edge"
+    for ln in into_review:
+        assert not re.search(r"doomed|unreachable|blocked(?! with)", ln), ln
+    dead_end = [ln for ln in chart.splitlines()
+                if re.search(r"Work\s*-->\|.*unreachable.*\|\s*DeadEnd\[", ln)]
+    assert len(dead_end) == 1, dead_end
+    assert not re.search(r"DeadEnd\s*-->.*Review", chart)
+
+
+@pytest.mark.parametrize("rel", _ROUTING_DOCS)
+def test_every_paragraph_naming_the_doomed_edge_says_it_is_not_taken(rel):
+    # the declared doomed_plan_unverifiable edge may be named, never as a live route
+    for para in _paragraphs(rel):
+        if "doomed_plan_unverifiable" not in para:
+            continue
+        if para.startswith("|") or "worker --> review" in para:  # generated table/diagram
+            continue
+        assert re.search(r"declared|no longer|never taken|stays", para), para[:200]
+
+
+@pytest.mark.parametrize("rel", _ROUTING_DOCS)
+def test_no_sentence_sends_an_unreachable_plan_to_review(rel):
+    # a sentence that names the unreachable plan beside whole-result review must say the plan
+    # is not reviewed (or only describe the exit it is about to take)
+    for para in _paragraphs(rel):
+        if para.startswith("|"):
+            continue
+        for sentence in re.split(r"(?<=\.)\s+", para):
+            if not re.search(r"`unreachable`|unreachable (?:plan|dead end)", sentence):
+                continue
+            if not re.search(r"\breview\b(?! hat)(?!'s)", sentence):
+                continue
+            assert (_NEVER_REVIEWED.search(sentence) or "leave for review" in sentence
+                    or "towards review" in sentence), sentence[:240]
+
+
+def test_the_architecture_diagram_note_marks_the_doomed_edge_not_taken():
+    text = " ".join((REPO_ROOT / "docs" / "architecture.md").read_text().split())
+    assert "`worker --> review : doomed_plan_unverifiable` edge in the diagram above is declared but never taken since v0.41" in text
+    assert "a `failed` or `skipped` task is an `unreachable` dead end" in text
+
+
+# cure-01-05 retry: a route into whole-result review is taken only by a plan with no
+# blocked task. Every paragraph that describes a worker exit into `review` (a named
+# `worker -> review` guard, or prose routing the plan to review) says so, so no route
+# reads as sending an unreachable plan (a petition-held plan with a dead chain beside it,
+# say) to review.
+
+_REVIEW_ROUTE_DOCS = _ROUTING_DOCS + ("docs/tutorial.md",)
+_REVIEW_ROUTE = re.compile(
+    r"(?:goes|go|routed|routes|routing|straight|hands the run|(?<!re-)enters|leave for) "
+    r"(?:straight )?(?:to |into )?(?:`review`|review\b)"
+    r"|`(?:petition_held_no_task_bound|blocked_with_failures|unsatisfiable_and_nothing_left)`",
+    re.I)
+_BLOCKED_EXCLUSION = re.compile(
+    r"blocked task|unreachable|blocked behind|waiting behind|no task blocked|"
+    r"task is blocked|task blocked", re.I)
+
+
+@pytest.mark.parametrize("rel", _REVIEW_ROUTE_DOCS)
+def test_every_review_route_paragraph_excludes_a_plan_with_a_blocked_task(rel):
+    for para in (REPO_ROOT / rel).read_text().split("\n\n"):
+        flat = " ".join(para.split())
+        if not flat or flat.startswith(("|", "<!--")) or "```" in para:
+            continue  # generated tables, markers and diagrams are checked below
+        if _REVIEW_ROUTE.search(flat):
+            assert _BLOCKED_EXCLUSION.search(flat), flat[:300]
+
+
+def test_the_petition_held_route_to_review_names_the_unreachable_exception():
+    # review's finding: the petition-held route went "straight to review" unqualified
+    for rel in ("SPEC.md", "docs/solution-tech-spec.md"):
+        for para in (REPO_ROOT / rel).read_text().split("\n\n"):
+            flat = " ".join(para.split())
+            if re.search(r"petition-held route|hold on a state a deferred VERIFIED", flat):
+                assert re.search(r"blocked task[^.]*`unreachable`|`unreachable`[^.]*never",
+                                 flat), (rel, flat[:300])
+
+
+def test_the_lifecycle_flowchart_review_edge_excludes_a_waiting_task():
+    text = (REPO_ROOT / "docs" / "solution-tech-spec.md").read_text()
+    chart = text.split("```mermaid\nflowchart TD\n    Start[\"New run or resume\"]")[1]
+    chart = chart.split("```")[0]
+    into_review = [ln for ln in chart.splitlines()
+                   if re.search(r"Work\s*-->\|.*\|\s*Review\[", ln)]
+    assert into_review
+    for ln in into_review:
+        assert "petition-held" in ln  # the edge names the petition-held route ...
+        assert re.search(r"no task waiting behind a failed or skipped one", ln), ln
+
+
+def test_the_architecture_note_limits_the_generated_review_edges():
+    # the generated diagram draws petition_held_no_task_bound -> review unqualified; the
+    # note under it says a plan holding a blocked task takes none of those edges
+    text = " ".join((REPO_ROOT / "docs" / "architecture.md").read_text().split())
+    note = text.split("<!-- END GENERATED TRANSITION DIAGRAM -->")[1][:900]
+    assert "`petition_held_no_task_bound` among them" in note
+    assert "takes none of them and is never reviewed" in note
+
+
+# cure-01-05 retry 2: the plan can become unreachable after the worker's exit check (an
+# operator status ruling applied while the run is parked), and a released park enters
+# `review` or the peer verdict gate directly. Every description of re-entering a judge,
+# or of a changed state key dispatching it, names the blocked-task check that comes
+# first, so no paragraph reads as judging a plan the change left unreachable.
+
+_JUDGE_REENTRY = re.compile(
+    r"re-enters? (?:the )?(?:`review`|review\b|`verdict_gate`|the gate|the judge|the review)"
+    r"|(?<!re-)dispatches the (?:review|gate)\b"
+    r"|changed (?:key|HEAD)[^.]*dispatch",
+    re.I)
+
+
+def _paragraphs_and_rows(text: str):
+    for para in text.split("\n\n"):
+        if "```" in para:
+            continue
+        if para.lstrip().startswith("|"):
+            yield from para.splitlines()  # a table row is its own unit
+        else:
+            yield " ".join(para.split())
+
+
+@pytest.mark.parametrize("rel", _REVIEW_ROUTE_DOCS)
+def test_every_judge_reentry_paragraph_names_the_blocked_task_check(rel):
+    for unit in _paragraphs_and_rows((REPO_ROOT / rel).read_text()):
+        if unit.startswith("<!--") or "`review` | review |" in unit:
+            continue  # generated transition-table rows
+        if _JUDGE_REENTRY.search(unit):
+            assert _BLOCKED_EXCLUSION.search(unit), (rel, unit[:300])
+
+
+def test_the_changed_key_sentences_name_the_unreachable_exception():
+    # review's finding: these three said a changed key dispatches the review, unqualified
+    for rel, anchor in (("SPEC.md", "A changed HEAD, or a changed status of any task"),
+                        ("docs/solution-tech-spec.md", "A changed HEAD or a changed task status"),
+                        ("docs/cli.md", "a changed key dispatches the review")):
+        flat = " ".join((REPO_ROOT / rel).read_text().split())
+        tail = flat[flat.index(anchor):][:500]
+        assert re.search(r"blocked task|waiting behind a failed or skipped", tail), (rel, tail)
+        assert re.search(r"unreachable|dead end", tail), (rel, tail)
+
+
+def test_the_dead_end_definition_checks_every_entry_into_a_judge():
+    for rel in ("SPEC.md", "docs/solution-tech-spec.md"):
+        flat = " ".join((REPO_ROOT / rel).read_text().split())
+        para = flat[flat.index("**Dead ends (v0.41 A).**"):][:3000]
+        assert re.search(r"entry into `review`|enters `review`", para), rel
+        assert "peer verdict gate" in para, rel
+        assert "released park" in para, rel
+        assert "`unreachable_not_reviewed`" in para, rel
+        assert re.search(r"before the review state key", para), rel
+
+
+def test_the_lifecycle_flowchart_sends_a_judge_entered_with_a_blocked_task_to_dead_end():
+    text = (REPO_ROOT / "docs" / "solution-tech-spec.md").read_text()
+    chart = text.split("```mermaid\nflowchart TD\n    Start[\"New run or resume\"]")[1]
+    chart = chart.split("```")[0]
+    for judge in ("Review", "Gate"):
+        exits = [ln for ln in chart.splitlines()
+                 if re.match(rf"\s*{judge}\s*-->\|.*\|\s*DeadEnd\b", ln)]
+        assert exits and all("blocked" in ln for ln in exits), judge
+
+
+# -- cure-01-01-2 retry 2: the tasks stamp rides the replacement that commits --
+# -- the record: statuses and moment land together, before the view refresh ---
+
+_STAMP_DOCS = (("SPEC.md", "`deferredBehindSatisfiedAt`, read from the clock"),
+               ("docs/solution-tech-spec.md", "stamped on the record as `deferredBehindSatisfiedAt`"),
+               ("docs/api.md", "recorded on the task as `deferredBehindSatisfiedAt`"))
+
+
+@pytest.mark.parametrize("rel,anchor", _STAMP_DOCS, ids=[r for r, _ in _STAMP_DOCS])
+def test_the_tasks_stamp_docs_name_the_first_landing_written_before_the_refresh(rel, anchor):
+    # the code: `privsep._write_protected_once` calls the `on_record_commit`
+    # callback after the record's temp file is written and before the one
+    # `os.replace` that commits it (retried attempts after a landing do not),
+    # asks it again after each rewrite of the temp file that carries the
+    # stamp (018: `Loop._trigger_crossed_since_stamp` restamps while a bound
+    # or an accepted request fell after the stamp), and refreshes the view
+    # only after that replacement
+    flat = " ".join((REPO_ROOT / rel).read_text().split())
+    near = flat[max(0, flat.index(anchor) - 300):][:2600]
+    assert re.search(r"(same|that same) replacement", near), (rel, near)
+    assert re.search(r"together or not at all", near), (rel, near)
+    assert re.search(r"repair-and-retry", near), (rel, near)
+    assert re.search(r"view refresh comes after the replacement", near), (rel, near)
+    assert re.search(r"record_write", near), (rel, near)
+    assert re.search(r"commit boundary", near), (rel, near)
+    assert re.search(r"temp file (is )?(being )?(was being )?(rewritten|written)", near), (rel, near)
+    assert re.search(r"(read|asked) again after", near), (rel, near)
+    assert re.search(r"bound reached while (that|the) temp file", near), (rel, near)
+    assert re.search(r"never predates the (record's )?landing by a stretch in which a trigger", near), (rel, near)
+    assert not re.search(r"then written again|and written again|stamped write"
+                         r"|by more than (that|the record's) last temp-file write", near), (rel, near)
+
+
+@pytest.mark.parametrize("rel,anchor", _STAMP_DOCS, ids=[r for r, _ in _STAMP_DOCS])
+def test_the_tasks_stamp_docs_name_both_record_write_fault_outcomes(rel, anchor):
+    # the code: a RecordWriteFault raised before any replacement of the record
+    # landed leaves the record as it was (statuses pending, no stamp); one
+    # raised by the repair-and-retry after a landing leaves what landed
+    # (test_deferred_until_poller.py::test_failed_replacements_never_leave_
+    # satisfaction_without_its_moment, ::test_a_failed_retry_after_a_landing_
+    # keeps_the_landed_satisfaction_and_moment)
+    flat = " ".join((REPO_ROOT / rel).read_text().split())
+    near = flat[max(0, flat.index(anchor) - 300):][:2600]
+    assert re.search(r"before any replacement landed[^.;]*committed neither", near), (rel, near)
+    assert re.search(r"replacement landed[^.;]*repair-and-retry[^.;]*failed[^.;]*keeps both", near), (rel, near)
+    # never the one unconditional outcome the docs stated before 018
+    assert not re.search(r"a write ending in a `record_write` fault committed neither", near), (rel, near)
+
+
+# cure-01-01-5 (v0.41 G, Definition of Done 7): the orderingOnly row states where a plan
+# left unreachable by a dead ordering dependency goes -- dead-end handling, never review.
+
+def _ordering_only_row() -> str:
+    rows = [ln for ln in (REPO_ROOT / "SPEC.md").read_text().splitlines()
+            if ln.startswith("| `tasks[].orderingOnly`")]
+    assert len(rows) == 1, rows
+    return " ".join(rows[0].split())
+
+
+def test_ordering_only_row_routes_an_unreachable_plan_to_dead_end_handling():
+    row = _ordering_only_row()
+    assert "failed or skipped ordering dependency" in row
+    assert "leaves the plan unreachable after the record is re-opened" in row
+    assert "leads to dead-end handling" in row
+    assert "`unreachable` dead end" in row
+
+
+def test_ordering_only_row_excludes_whole_result_review():
+    row = _ordering_only_row()
+    assert "never to whole-result review" in row
+    assert "not reviewed under either `dead_end` setting" in row
+    # the retired review route must not be stated as live
+    assert "routes the approach to `review`" not in row
+    assert "for a verdict" not in row
+
+
+@pytest.mark.parametrize("rel", ("docs/solution-tech-spec.md", "docs/architecture.md"))
+def test_no_ordering_only_paragraph_routes_a_dead_dependency_to_review(rel):
+    # the same rule in the other docs naming orderingOnly: never a live review route
+    seen = 0
+    for para in _paragraphs(rel):
+        if "orderingOnly" not in para and "ordering-only" not in para:
+            continue
+        seen += 1
+        assert not re.search(r"(?:routes?|sent|goes|takes?) (?:the (?:approach|plan) )?"
+                             r"(?:to|for) `?review", para), para
+    assert seen
+
+
+def test_no_spec_paragraph_pairs_a_dead_ordering_edge_with_review_as_a_live_route():
+    # any SPEC paragraph naming both the ordering-only edge and the doomed-plan net
+    # either carries the dead-end route or says review is excluded
+    seen = 0
+    for para in _paragraphs("SPEC.md"):
+        if "orderingOnly" in para and "_doomed_plan_fault" in para:
+            seen += 1
+            assert "dead-end handling" in para and "never to whole-result review" in para
+    assert seen

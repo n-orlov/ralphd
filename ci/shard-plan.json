@@ -394,6 +394,7 @@
     "tests/component/engine/test_debt_resolution.py": 0.84,
     "tests/component/engine/test_deferred_pin_task024.py": 0.22,
     "tests/component/engine/test_deferred_tasks_surface.py": 0.57,
+    "tests/component/engine/test_deferred_tasks_time_bound.py": 1.5,
     "tests/component/engine/test_deferred_until_condition.py": 1.1,
     "tests/component/engine/test_deferred_until_poller.py": 2.5,
     "tests/component/engine/test_deferred_until_tasks.py": 2.6,
@@ -1091,7 +1092,7 @@
     },
     {
      "id": "component-15",
-     "recorded_seconds": 239.0,
+     "recorded_seconds": 240.5,
      "modules": [
       "tests/component/cli/test_cli_status_dead_run.py",
       "tests/component/cli/test_suggestions_patch.py",
@@ -1099,6 +1100,7 @@
       "tests/component/docs/test_skills_discoverability_survives_suite.py",
       "tests/component/engine/test_commit_hooks.py",
       "tests/component/engine/test_cure_sweep_reopen.py",
+      "tests/component/engine/test_deferred_tasks_time_bound.py",
       "tests/component/engine/test_deferred_until_poller.py",
       "tests/component/engine/test_end_write_preserves_dispatch_task029.py",
       "tests/component/engine/test_flow_steer.py",

@@ -611,9 +611,11 @@ budget and never counts toward stagnation. Exit 0 releases the task. `max`
 key `deferredUntil` (an ISO-8601 time) beside the object, and the earlier of
 the two releases the task even if the condition never came true, in which case
 your next prompt says so. Carry at least one of `max` and `deferredUntil`; the
-earlier of them must not be past the job deadline. An empty `cmd`, a
-`pollEvery` under 30s, a report with neither bound and a release past the job
-deadline are each refused through the contract ladder. `cmd` only checks;
+earlier of them must not be past the job deadline. Durations are taken
+exactly as you write them (`"0.5m"` is exactly 30s). An empty `cmd`, a
+`pollEvery` that is not a finite duration of at least 30s, a report with
+neither bound and a release past the job deadline are each refused through the
+contract ladder. `cmd` only checks;
 never make it do the work you are waiting for. The string form of `until`
 above still works when nothing observable exists to wait for, and the
 operator can still release a deferred task early.
@@ -644,10 +646,16 @@ next one is refused, the refusal is quoted in your next prompt, and the task
 is back on its ordinary progress budget — do the work or split it. Once a
 task's progress budget is spent it owes a split: a deferral behind tasks is
 refused then, so send the split as `proposed_tasks` without `untilTasks`. Do
-not combine `untilTasks` with a time-string `until`. You may carry an
+put a time bound beside `untilTasks` when the wait should not outlast a
+moment: `deferredUntil` (an ISO-8601 time, or the time-string `until`; no later
+than the job deadline) needs no command, and if it passes before the tasks are
+done the task is released as `timeout`. You may also carry an
 object-valued `until` beside `untilTasks` (a condition that can end the wait
 early); the first one met releases the task and the engine records which
-one as `releasedBy` (`tasks`, `condition`, `timeout` or `operator`). When a measuring task goes red, prefer
+one as `releasedBy` (`tasks`, `condition`, `timeout` or `operator`). "First"
+is judged by when each became true, not by when the engine looks: tasks that
+were done before the bound passed release the task as `tasks` even if the
+engine only notices after the bound. When a measuring task goes red, prefer
 `untilTasks` over fixing the problem inline: the fix is its own task, and the
 measurement is re-run once that task is done.
 

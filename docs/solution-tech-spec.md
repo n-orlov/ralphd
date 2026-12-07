@@ -321,8 +321,8 @@ the engine's re-poll backoff, capped at the job deadline). The scheduler skips
 the task until then, and `ralphctl undefer` or the hub's **Undefer now** button
 clears it early. A worker can instead defer on a condition (`until: {cmd,
 pollEvery, max}`, #329, optionally with `deferredUntil`): the task keeps a
-`deferredCondition` record (`cmd`, `pollEvery`, `max`, `pollStartedAt`, the
-absolute `deadlineAt`, `pollCount`) and its `deferredUntil` is the release
+`deferredCondition` record (`cmd`, `pollEvery`, `max`, `pollEveryUs`,
+`pollStartedAt`, the absolute `deadlineAt`, `pollCount`) and its `deferredUntil` is the release
 deadline, the earlier of `pollStartedAt + max` and `deferredUntil`, which must
 not pass the job deadline. A string `until` keeps the 0.40 behaviour and
 records no condition. The engine itself polls the condition, outside any hat
@@ -330,17 +330,63 @@ records no condition. The engine itself polls the condition, outside any hat
 `/bin/sh -c cmd` as the agent uid, in the workspace, with the worker's scrubbed
 environment, in its own session so an over-bound poll (`min(pollEvery, 60s)`)
 has its whole process group killed. Polls fall on the `pollStartedAt + k *
-pollEvery` grid, with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
-and `lastOutputTail` persisted on `deferredCondition`, so a resumed engine
-continues on the same schedule. Exit 0, the deadline (`releasedBy: "timeout"`,
+pollEvery` grid (`_condition_slot_us`: the exact absolute sum of the start
+and `k` times the cadence, a `Fraction`, rounded once half to even
+to the microsecond by `_offset_moment_us` -- never a rounded offset added to
+an odd start; the `pollStartedAt + max` deadline goes through the same
+function; `nextPollAt` is the first such slot strictly after the recorded
+`lastPollAt`). The cadence and `max` are exact: `transitions.parse_until_duration_us`
+reads the written number as a `Decimal` (a JSON number through its repr) and
+applies the unit in `Fraction` arithmetic, so `"0.600000075m"` is exactly
+36000004.5 µs, never the float product 36.000004499999996 s; the record keeps
+that cadence as `pollEveryUs` (`duration_us_text`, a terminating decimal string
+`Fraction` reads back exactly, read by `_condition_every_us`; a record without
+it falls back to `pollEvery`'s repr), and `pollEvery`/`max` keep their nearest
+float for display and the poll bound. `nextPollAt`, `pollCount`,
+`lastPollAt`, `lastExitCode` and `lastOutputTail` are persisted on
+`deferredCondition` too, so a resumed engine
+continues on the same schedule. The loop keeps that schedule while a hat
+iteration is awaited (`_condition_polls_beside` runs a ticker around the
+runner call): due slots are polled, arbitrated and committed beside the hat,
+and a poll still running when the iteration ends is recorded first. Each task's
+poll runs as its own future, owned by the loop (`_poll_futures`, at most one
+per task) rather than by the call that started it, and records and arbitrates
+its own result when it returns (`_poll_one_condition`). While
+`_poll_deferral_conditions` waits -- at a selection boundary or in the deferred
+wait for the polls its first pass started, beside a hat until the iteration
+ends and then for the polls running at that moment -- it starts every due slot,
+repeat slots included, of each task whose poll is not running, and releases
+each such task whose bound passes. A poll still running when that wait ends
+records itself later (the deferred wait waits for it, keeping the same cadence),
+so overlapping polls never hold the loop off selection. That
+bookkeeping is left out of the worker's no-progress diff. Exit 0, the deadline (`releasedBy: "timeout"`,
 `deferralTimedOut` kept for the task's next prompt) or the operator's undefer
 releases it. The undefer route only queues the release with its acceptance
 time; the loop arbitrates it against a racing poll or deadline on its own
 thread, so a release accepted during a poll or before the deadline releases the
 task once as `"operator"` and the losing trigger emits nothing. One accepted
 after the deadline loses to the timeout, at the selection boundary too. An `untilTasks` deferral may carry an object-valued `until` too and
-the first condition met releases it. A worker can also defer a task behind other tasks
-(`untilTasks`, #335): one `tasks.json` write inserts the report's
+the first condition met releases it: every trigger counts from the moment it
+became true (the tasks from the moment the write that made them done landed,
+stamped on the record as `deferredBehindSatisfiedAt` to the microsecond from
+the clock read at the commit boundary, the last step before the replacement that commits the authoritative record (`privsep.on_record_commit`, after the record's temp file is written): the temp file is rewritten to carry the stamp and the callback is asked again after that rewrite, restamping while a bound or an accepted operator request of the deferral fell after the stamp and at or before the new reading, so a bound reached while that temp file was being written comes before the tasks and the stamp orders every trigger as the replacement's own moment does. It is carried by that same replacement, so the satisfied statuses and their moment land together or not at all: no stop, failed repair-and-retry or interrupted refresh can leave satisfaction without its moment, the view refresh comes after the replacement (a bound reached only during it comes after the tasks), a retry after a landed replacement keeps its moment, and a write ending in a `record_write` fault has one of two outcomes: before any replacement landed it committed neither, and after a replacement landed (only the repair-and-retry failed) the record keeps both, the statuses and their moment; the stamp never predates the landing by a stretch in which a trigger of the deferral fell; the bound; the
+operator's acceptance; a poll's exit 0 as soon as the poll returns, before it is
+recorded; a bound is recorded as `deferredUntil`/`deadlineAt` at the instant
+given, to the microsecond when it is not a whole second, and so are a
+condition's `lastPollAt`/`nextPollAt` grid slots), compared to the
+microsecond wherever two moments meet (a bound or a slot against the clock,
+the winner against an acceptance), never on raw floats, from which consumer looks first or the
+clock at the boundary. A trigger counts once its moment is at or before the
+clock read as the loop arbitrates (a bound passed while a failed poll was
+being recorded is met), and only the winner is committed and recorded. A worker can also defer a task behind other tasks
+(`untilTasks`, #335), alone or with a time bound that needs no command
+(`deferredUntil` beside it, or a time-string `until`; recorded as `deferredUntil`,
+and releasing the task as `"timeout"` if it passes first). A deferral that has a
+release of its own (a time bound or a poll) is not blocked by the edges it
+added, so a dead task among them neither parks the plan as unreachable nor stops
+that trigger; one with none is doomed by it. The undefer route accepts a
+deferral that waits only on tasks, and the loop releases it once as
+`"operator"`, removing only the edges the deferral added: one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
 `deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it
 (`task.deferral_released`, `releasedBy: "tasks"`) once every id satisfies a
@@ -400,7 +446,12 @@ flowchart TD
     Steer --> Work
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
-    Work -->|"plan complete, blocked, doomed, or petition-held"| Review["Whole-result review"]
+    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one"| Review["Whole-result review"]
+    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass)"| DeadEnd["Dead-end handling: resolver, or park under pause"]
+    Review -->|"entered with a task blocked behind a dead one, e.g. after a status ruling applied while parked (never reviewed)"| DeadEnd
+    DeadEnd -->|"productive plan edit, or an answered park"| Work
+    DeadEnd -->|"nothing resolves an unreachable plan, or pause is set"| DeadPark["awaiting_input: dead-end question"]
+    DeadPark -->|"answer: the worker loop re-reads the plan"| Work
     Work -->|"no progress on any approach: archive, approach + 1; none left: exhausted"| Replan
     Work -->|"first dependency cycle or dangling edge on this approach: same-approach replan, uncharged"| Plan
     Work -->|"second graph fault on the same approach"| Failed["failed, ending unschedulable_task_graph"]
@@ -410,7 +461,7 @@ flowchart TD
     Review -->|"rejected and the park resolved to next approach, approach left"| Replan
     Replan -->|approach and budget left| Plan
     Replan -->|"repeated blocker or exhausted"| Finish
-        Awaiting -->|"answer or input timeout"| Review
+        Awaiting -->|"answer or input timeout (review first checks for a blocked task)"| Review
     Awaiting -->|"secret handled"| Work
 
     Review -->|"verified but steering or cure task outstanding"| Work
@@ -420,6 +471,7 @@ flowchart TD
     Gate -->|curable and cure pass available| Cure
         Gate -->|"incurable finding or cure rounds spent"| Awaiting
     Awaiting -->|"answer re-enters the gate"| Gate
+    Gate -->|"entered with a task blocked behind a dead one (never judged)"| DeadEnd
 
     Gate -->|"rejected, approach available"| Replan
         Gate -->|"rejected, no approach left"| Held
@@ -596,7 +648,12 @@ the effects): `unreachable` (the worker loop is about to leave for review while 
 is blocked, a task being blocked when it is non-terminal, a task waiting on its
 verifier included, with a `failed` or `skipped` task in its transitive `dependsOn`;
 a graph fault beside a blocked task is `unreachable` too, and every exit towards
-review checks it), `no_selectable` (the graph-fault case above, with nothing
+review checks it; so does every entry into `review` or the final peer verdict gate,
+by any edge, a released park included, after the operator status rulings are applied
+and before the review state key is compared, because a ruling applied while the run
+was parked can leave a blocked task behind: the judge is not dispatched, no
+`verified_unchanged` park is taken, and the run returns to the worker loop over the
+`unreachable_not_reviewed` edge), `no_selectable` (the graph-fault case above, with nothing
 blocked), `stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's validation attempts ran out and
 it became `failed`, detected right after the verify that used up the last attempt,
 before the scheduler picks the next task, once per task and approach); `stagnation` and
@@ -676,7 +733,10 @@ same roots without a `dependsOn` edge. A hold
 with no open petition to adjudicate (none on file) cannot be settled by the judge
 either, so it parks the same way, never through a no-task worker iteration or the
 final review; the one exception is a hold on a state a deferred VERIFIED already
-judged, which goes to `review` and parks `verified_unchanged` (B.2).
+judged, which goes to `review` and parks `verified_unchanged` (B.2). That
+exception covers only a plan with no blocked task: a hold beside a task waiting
+behind a `failed` or `skipped` one is an `unreachable` dead end, never
+reviewed.
 
 The same state is never judged twice. Each final-review dispatch, and each retry
 attempt inside one, records a review state key in the approach's state (`status.json` `reviewStateKeys`): the workspace
@@ -687,13 +747,18 @@ stores, with the verdict, the key the attempt that returned it was dispatched on
 edge into `review`, the engine compares the current key with the stored one, the key
 alone (a steering message consumed without moving HEAD or a task is no change); if
 they are equal it does not dispatch. The petition-held route spends no no-task
-worker iteration on an equal key and goes straight to `review`. There is no
+worker iteration on an equal key and goes straight to `review`, unless the plan
+also holds a blocked task, which makes it an `unreachable` dead end that is never
+reviewed. There is no
 exception when nothing blocks terminal success any more: the remembered VERIFIED is
 never taken in place of a dispatch, and the run parks in `awaiting_input`
 (`pauseReason: verified_unchanged`, `inputQuestion.kind: verified_unchanged`, never
 expires) naming the non-terminal tasks that held the earlier VERIFIED and what
 blocks each. A changed HEAD or a changed task status dispatches the review as
-before. `ralphctl answer <run>` releases the park and the run re-enters `review`,
+before, unless the change leaves a blocked task (an operator ruling `skipped` on a
+task others wait on): that plan is an `unreachable` dead end, checked on entry to
+`review` before the key, and is never reviewed. `ralphctl answer <run>` releases
+the park and the run re-enters `review`,
 so a release with nothing changed parks again with no review dispatch. The key is
 compared on every `worker -> review` edge the loop takes (`verdict_ready`, `blocked_with_failures`,
 `petition_held_no_task_bound`, `unsatisfiable_and_nothing_left`) and by the final peer verdict gate against the key
@@ -923,7 +988,8 @@ and the outcome is marked `provisionalVerdict` (`provisional: true`, with a
 `refinementScope` naming what never ran). Without a checkpoint, a review the
 deadline cuts off is not scored as a rejection: the run ends with a `null` verdict
 and the reason `deadline during review`, and a later resume re-enters review over
-the unarchived approach.
+the unarchived approach (a plan that then holds a blocked task is an `unreachable`
+dead end there, never reviewed).
 
 ```mermaid
 flowchart TD
@@ -976,7 +1042,9 @@ The first matching rule wins.
 3. **Park** in `awaiting_input` when a blocking finding is `curable: false` (a
    rejection with no structured findings counts too), the reviewer set
    `raise_operator_gate: true`, or the current approach's cure rounds are spent.
-   The approach stays unarchived and a resume re-enters the judge that parked.
+   The approach stays unarchived and a resume re-enters the judge that parked,
+   which first checks for a blocked task: a plan the park left unreachable (a
+   status ruling `skipped` on a task others wait on) is a dead end, never judged.
 4. **Cure** otherwise: insert one cure task per blocking finding, count one round
    against the current approach and move to the `cure` state.
 

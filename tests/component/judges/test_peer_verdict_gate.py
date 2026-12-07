@@ -120,6 +120,10 @@ def test_gate_off_by_default_table_is_byte_identical_to_today(vigilant):
         # v0.38 B.2: the unchanged-review-key park, declared in both table
         # variants; covered by tests/test_review_state_key.py.
         tr.T("paused", "verified_unchanged"),
+        # v0.41 A: an unreachable plan entering `review` is a dead end,
+        # never reviewed; declared in both table variants and covered by
+        # tests/component/judges/test_review_state_key_edges.py.
+        tr.T("worker", "unreachable_not_reviewed"),
         tr.T("finishing", "rejected_no_approach_left"),
         tr.T("review", "review_interrupted"),
         tr.T("finishing", "review_unjudged_at_budget_end"),
@@ -207,13 +211,16 @@ def test_verdict_gate_has_exactly_the_three_declared_edges(vigilant):
     kept under its original name (this module's own node-id-in-commit-
     message discipline) with its assertion widened to match; v0.38 B.3 adds
     a SIXTH (`verified_unchanged` -> `paused`, the unchanged-review-state-key
-    hold; covered by tests/test_review_state_key_edges.py)."""
+    hold; covered by tests/test_review_state_key_edges.py); v0.41 A adds a
+    SEVENTH (`unreachable_not_reviewed` -> `worker`: a plan holding a blocked
+    task is a dead end, never judged; covered by the same module)."""
     edges = tr.successors("verdict_gate", vigilant, peer_verdict_gate=True)
     assert edges == (
         tr.T("finishing", "verdict_gate_approved"),
         tr.T("cure", "verdict_gate_rejected_curable_pass_available"),
         tr.T("paused", "verdict_gate_operator_input_needed"),
         tr.T("paused", "verified_unchanged"),
+        tr.T("worker", "unreachable_not_reviewed"),
         tr.T("replan", "verdict_gate_rejected_approach_left"),
         tr.T("finishing", "verdict_gate_rejected_no_approach_left"),
     )
@@ -993,4 +1000,6 @@ def test_the_gate_cure_pass_edge_is_declared_only_under_the_peer_delta():
         assert by_guard["verified_unchanged"] == "paused"
         assert by_guard["verdict_gate_rejected_approach_left"] == "replan"
         assert by_guard["verdict_gate_rejected_no_approach_left"] == "finishing"
-        assert len(edges) == 6
+        # v0.41 A: an unreachable plan is a dead end, never judged.
+        assert by_guard["unreachable_not_reviewed"] == "worker"
+        assert len(edges) == 7

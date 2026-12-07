@@ -19,6 +19,8 @@ comments next to each entry.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any
 
 from ralphd.engine import petitions
@@ -417,6 +419,13 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # unchanged review state key; the run parks `awaiting_input`
         # (`verified_unchanged`) from `review` and re-enters it on release.
         T("paused", "verified_unchanged"),
+        # v0.41 A: an unreachable plan is never reviewed, whichever edge
+        # brought the run into `review`. A plan that holds a blocked task
+        # when `review` is entered (an operator status ruling applied at the
+        # top of `review`, or at a restart, can make one while the run is
+        # parked) is handed to dead-end handling and the run goes back to
+        # the worker loop without dispatching the review hat.
+        T("worker", "unreachable_not_reviewed"),
         # rejected, and this was the last approach / budget is gone.
         T("finishing", "rejected_no_approach_left"),
         # requirement A, #72: the review iteration itself got cut short
@@ -776,6 +785,8 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # unchanged review state key; the run parks `awaiting_input`
         # (`verified_unchanged`) from `review` and re-enters it on release.
         T("paused", "verified_unchanged"),
+        # v0.41 A: from `TABLE["review"]` above.
+        T("worker", "unreachable_not_reviewed"),
         T("finishing", "rejected_no_approach_left"),
         T("review", "review_interrupted"),
         T("finishing", "review_unjudged_at_budget_end"),
@@ -814,6 +825,11 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # verdict; the run parks `awaiting_input` (`verified_unchanged`) from
         # `verdict_gate` and re-enters it on release.
         T("paused", "verified_unchanged"),
+        # v0.41 A: the gate mirrors `review`'s `unreachable_not_reviewed`: a
+        # plan that holds a blocked task when the gate is entered (a status
+        # ruling applied at a restart while the gate was parked) is a dead
+        # end and the gate is not dispatched.
+        T("worker", "unreachable_not_reviewed"),
         T("replan", "verdict_gate_rejected_approach_left"),
         T("finishing", "verdict_gate_rejected_no_approach_left"),
     ),
@@ -2223,24 +2239,93 @@ def worker_unsatisfiable_report_errors(payload: Any) -> list[str]:
 UNTIL_POLL_EVERY_MIN_S = 30.0
 
 
-def parse_until_duration_s(value: Any) -> float | None:
-    """Seconds for an `until.pollEvery`/`until.max` value: a positive number
-    (seconds) or a string such as `"30s"`, `"5m"`, `"2h"` (a bare numeric
-    string is seconds). None when it is none of those."""
+_UNTIL_DURATION_UNIT_US = {"s": 1_000_000, "m": 60_000_000,
+                           "h": 3_600_000_000}
+# The decimal exponent a written duration may carry: every finite float's
+# shortest repr fits (5e-324 .. 1.8e308), and the exact rational of a number
+# within it stays a few hundred digits, never a gigantic power of ten.
+_UNTIL_DURATION_MAX_EXPONENT = 400
+
+
+def _bounded_decimal_fraction(number: Decimal) -> Fraction:
+    """`number` as an exact rational; ValueError when it is not finite or
+    its exponent is past `_UNTIL_DURATION_MAX_EXPONENT` either way."""
+    if not number.is_finite():
+        raise ValueError(f"{number!r} is not finite")
+    if abs(number.as_tuple().exponent) > _UNTIL_DURATION_MAX_EXPONENT:
+        raise ValueError(f"{number!r} is out of range")
+    return Fraction(number)
+
+
+def parse_until_duration_us(value: Any) -> Fraction | None:
+    """An `until.pollEvery`/`until.max` value in microseconds, EXACT: a
+    positive number (seconds) or a string such as `"30s"`, `"5m"`, `"2h"`
+    (a bare numeric string is seconds). None when it is none of those.
+
+    The number is read as the decimal it is written as (a string through
+    `Decimal`, a JSON number through its shortest repr) and the unit is
+    applied in rational arithmetic, so no binary float rounds it on the
+    way: `"0.600000075m"` is exactly 36000004.5 us, where the float
+    product `0.600000075 * 60` is 36.000004499999996 s and moves the third
+    slot of a grid that starts at +0.250002 s a microsecond early."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value) if value > 0 else None
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip().lower()
-    factor = {"s": 1.0, "m": 60.0, "h": 3600.0}.get(text[-1], None)
-    number = text[:-1] if factor is not None else text
     try:
-        seconds = float(number) * (factor or 1.0)
-    except ValueError:
+        if isinstance(value, int):
+            number = Fraction(value)
+            unit = 1_000_000
+        elif isinstance(value, float):
+            number = _bounded_decimal_fraction(Decimal(repr(value)))
+            unit = 1_000_000
+        elif isinstance(value, str) and value.strip():
+            text = value.strip().lower()
+            unit = _UNTIL_DURATION_UNIT_US.get(text[-1])
+            if unit is not None:
+                text = text[:-1]
+            else:
+                unit = 1_000_000
+            number = _bounded_decimal_fraction(Decimal(text))
+        else:
+            return None
+    except (InvalidOperation, ValueError, OverflowError):
+        # Not a number, or not a finite one (`inf`/`nan`).
         return None
-    return seconds if seconds > 0 else None
+    micros = number * unit
+    return micros if micros > 0 else None
+
+
+def parse_until_duration_s(value: Any) -> float | None:
+    """`parse_until_duration_us` in seconds, as the nearest float: the
+    lint's comparisons, the poll bound and the record's display fields. A
+    slot or a deadline is never computed from it (they use the exact
+    microseconds)."""
+    micros = parse_until_duration_us(value)
+    if micros is None:
+        return None
+    try:
+        return float(micros / 1_000_000)
+    except OverflowError:
+        return None
+
+
+def duration_us_text(micros: Fraction) -> str:
+    """An exact duration in microseconds as a decimal string with no
+    rounding (`"36000004.5"`). Every accepted duration is a decimal times
+    a whole number of microseconds, so its denominator only has the
+    factors 2 and 5 and the decimal terminates; `Fraction(text)` reads it
+    back exactly."""
+    num, den = micros.numerator, micros.denominator
+    places = 0
+    while (10 ** places) % den:
+        places += 1
+        if places > den.bit_length():
+            raise ValueError(f"{micros!r} has no terminating decimal")
+    digits = str(abs(num) * (10 ** places // den)).rjust(places + 1, "0")
+    sign = "-" if num < 0 else ""
+    if not places:
+        return sign + digits
+    whole, frac = digits[:-places], digits[-places:].rstrip("0")
+    return sign + whole + ("." + frac if frac else "")
 
 
 def _until_condition_errors(until: dict, payload: dict) -> list[str]:
@@ -2290,6 +2375,20 @@ def _until_condition_errors(until: dict, payload: dict) -> list[str]:
     return errors
 
 
+def _time_bound_errors(value: Any, key: str) -> list[str]:
+    """A time bound carried on its own (no `until.cmd`): a non-empty,
+    parseable ISO-8601 timestamp. The run-deadline half lives in the loop."""
+    if not isinstance(value, str) or not value.strip():
+        return [f"verdict 'deferred' requires '{key}' to be a non-empty "
+                "ISO-8601 timestamp"]
+    try:
+        datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return [f"verdict 'deferred' requires '{key}' to be a valid "
+                f"ISO-8601 timestamp, got {value!r}"]
+    return []
+
+
 def worker_deferred_report_errors(payload: Any) -> list[str]:
     """Errors in a worker's `verdict: "deferred"` report, or an empty list
     when the report is well-formed. A payload that does not claim
@@ -2318,12 +2417,22 @@ def worker_deferred_report_errors(payload: Any) -> list[str]:
             # #329/#335: both conditions at once -- the first one met
             # releases the task. The condition is linted like any other.
             errors += _until_condition_errors(until, payload)
+        elif isinstance(until, str):
+            # A time bound with no command: the string `until` is the
+            # time itself (as in a plain time deferral); the tasks and the
+            # time are independent release conditions, the first met wins.
+            if payload.get("deferredUntil") is not None:
+                errors.append("verdict 'deferred': 'deferredUntil' rides "
+                              "only with an object-valued 'until' (a "
+                              "string 'until' is already the time)")
+            errors += _time_bound_errors(until, "until")
         elif until is not None:
-            errors.append("verdict 'deferred' carries 'untilTasks' or a "
-                          "time-string 'until', not both -- 'untilTasks' "
-                          "combines only with an object-valued 'until' "
-                          "({cmd, pollEvery, max}), with 'deferredUntil' "
-                          "beside it for a time bound")
+            errors.append("verdict 'deferred': 'until' must be an ISO-8601 "
+                          "time or an object {cmd, pollEvery, max}")
+        elif payload.get("deferredUntil") is not None:
+            # `untilTasks` with `deferredUntil` beside it and no command.
+            errors += _time_bound_errors(
+                payload.get("deferredUntil"), "deferredUntil")
         reason = payload.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             errors.append("verdict 'deferred' requires a non-empty reason")

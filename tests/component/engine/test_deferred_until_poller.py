@@ -17,7 +17,9 @@ and (for the exec itself) a fake spawn. Nothing sleeps.
   "operator"`;
 * a resumed engine keeps polling on the same schedule; the events carry the
   last exit code and a redacted output tail of at most 2 KB;
-* `untilTasks` and `until` together: the first condition met releases;
+* `untilTasks` and `until` together: the first condition met releases,
+  judged by the moment each became true -- never by which consumer looks first
+  or by the clock at the boundary that does (Decision 10);
 * an operator undefer accepted (through the real route) while a poll runs
   wins over that poll's exit 0 and over a deadline the poll overruns:
   exactly one release, `releasedBy: "operator"`, and no event for the losing
@@ -33,6 +35,7 @@ import json
 import os
 import re
 import signal
+from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 
 import httpx
@@ -320,6 +323,40 @@ def test_run_poll_kills_the_whole_process_group_past_its_bound(
         CMD, cwd=tmp_path, bound_s=0.0))
     assert result.exit_code is None and result.timed_out
     assert signalled == [(987_655, signal.SIGKILL)]
+
+
+def test_an_abandoned_poll_kills_its_process_group(tmp_path, monkeypatch):
+    """The run ending while a poll runs (the task awaiting it is cancelled)
+    must not leave the command behind."""
+    signalled: list[tuple[int, int]] = []
+
+    class _Stream:
+        async def read(self, n):
+            await asyncio.Event().wait()
+
+    class _Proc:
+        pid = 987_656
+        returncode = None
+        stdout = _Stream()
+
+    async def fake_spawn(*argv, **kw):
+        return _Proc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(os, "killpg",
+                        lambda pgid, sig: signalled.append((pgid, sig)))
+
+    async def go():
+        task = asyncio.ensure_future(deferral_poll.run_poll(
+            CMD, cwd=tmp_path, bound_s=30.0))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert signalled == [(987_656, signal.SIGKILL)]
 
 
 def test_run_poll_reports_a_real_exit_code_and_output(tmp_path):
@@ -883,12 +920,15 @@ def test_a_bound_passed_before_the_fix_validates_releases_by_timeout(
     assert "deferredBehind" not in _record(sup)
 
 
-def test_untiltasks_with_a_time_string_until_is_still_refused():
+def test_untiltasks_with_a_time_string_until_is_the_time_bound():
+    """Replaces the 0.41.0 pin that refused a time-string `until` beside
+    `untilTasks` ("not both"): the string is the bound of an independent
+    time condition (covered by test_deferred_tasks_time_bound.py). The
+    object form still lints as it does alone."""
     from ralphd.engine import transitions
-    errors = transitions.worker_deferred_report_errors(
+    assert transitions.worker_deferred_report_errors(
         {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
-         "until": "2099-01-01T00:00:00Z"})
-    assert errors and "not both" in errors[0]
+         "until": "2099-01-01T00:00:00Z"}) == []
     assert transitions.worker_deferred_report_errors(
         {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
          "until": _cond()}) == []
@@ -896,3 +936,2662 @@ def test_untiltasks_with_a_time_string_until_is_still_refused():
     assert transitions.worker_deferred_report_errors(
         {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
          "until": {"cmd": CMD, "pollEvery": "30s"}})
+
+
+# -- Decision 10: the first trigger actually met wins, whenever it is observed --
+
+
+def _fix_validated_hook(sup: LoopSupervisor, then) -> None:
+    """Run `then()` right after the engine writes the fix task 003 as
+    `validated` (its verified `signal`) and before the loop's next selection
+    boundary: the window an operator's request or the clock can land in."""
+    emit = sup.run.emit
+    fired: list[int] = []
+
+    def emit_then(kind, **fields):
+        emit(kind, **fields)
+        if kind == "signal" and fields.get("taskId") == FIX and not fired:
+            fired.append(1)
+            assert next(t for t in sup.run.read_tasks()["tasks"]
+                        if t["id"] == FIX)["status"] == "validated"
+            then()
+
+    sup.run.emit = emit_then
+
+
+def _one_release(sup: LoopSupervisor, by: str) -> None:
+    """Exactly one release of `M`, by `by`, and no event for any loser."""
+    root = sup.run.root
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        root, "task.deferral_released")] == [(M, by)]
+    for name, trigger in (("task.undeferred", "operator"),
+                          ("task.deferral_condition_met", "condition"),
+                          ("task.deferral_timed_out", "timeout")):
+        assert len(_events(root, name)) == (1 if by == trigger else 0), name
+    assert sup._undefer_requests == []
+    record = _record(sup)
+    for field in ("deferredUntil", "deferredCondition", "deferredBehind",
+                  "deferredBehindSatisfiedAt"):
+        assert field not in record, field
+    assert ("deferralTimedOut" in record) == (by == "timeout")
+
+
+def test_tasks_done_before_an_accepted_undefer_release_by_tasks(tmp_path):
+    """The fix task 003 is validated at +35s; the operator's request is
+    accepted (real route) at +40s, before the loop reaches a selection
+    boundary. The tasks were done first: one release by `tasks`, the request
+    drains as a no-op, no `task.undeferred`, and no poll runs."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    answers: list[tuple[int, dict]] = []
+
+    def on_sup(sup):
+        def operator_asks():
+            clock.now = NOW + 40
+            answers.append(_post_undefer_from_a_worker(sup))
+        _fix_validated_hook(sup, operator_asks)
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 35
+
+    sup, order, state = _both(
+        tmp_path, polls, clock, lambda s, p, n: _complete(FIX),
+        on_sup=on_sup, on_verify=on_verify)
+    assert state == "succeeded", sup.run.read_status()
+    assert answers == [(200, {"undeferring": True, "taskId": M})]
+    _one_release(sup, "tasks")
+    assert polls.calls == []
+    assert f"{M}:fix=validated" in order, order
+
+
+def test_tasks_done_before_the_bound_release_by_tasks_when_seen_after_it(
+        tmp_path):
+    """The fix task is validated at +299s, `max` is +300s, and the loop's
+    next selection boundary is at +301s. The tasks came first, so the
+    release is `tasks`, not `timeout`, though the bound has passed by the
+    time anything looks."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    prompts: list[str] = []
+
+    def on_sup(sup):
+        _fix_validated_hook(sup, lambda: setattr(clock, "now", NOW + 301))
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 299
+
+    sup, order, state = _both(
+        tmp_path, polls, clock, lambda s, p, n: _complete(FIX),
+        on_sup=on_sup, on_verify=on_verify, prompts=prompts)
+    assert state == "succeeded", sup.run.read_status()
+    _one_release(sup, "tasks")
+    assert polls.calls == []
+    assert not any("Your deferral condition never came true" in p
+                   for p in prompts)
+
+
+def test_an_undefer_accepted_before_the_tasks_were_done_releases_by_operator(
+        tmp_path):
+    """The control the other way round: the request is accepted at +20s,
+    while the fix task's worker runs, and the fix is validated only at +50s.
+    The operator asked first: one release by operator, none by tasks."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    answers: list[tuple[int, dict]] = []
+
+    def fix_step(sup, prompt, n):
+        clock.now = NOW + 20
+        answers.append(_post_undefer_from_a_worker(sup))
+        return _complete(FIX)
+
+    def on_verify(tid):
+        if tid == FIX:
+            clock.now = NOW + 50
+
+    sup, order, state = _both(tmp_path, polls, clock, fix_step,
+                              on_verify=on_verify)
+    assert state == "succeeded", sup.run.read_status()
+    assert answers == [(200, {"undeferring": True, "taskId": M})]
+    _one_release(sup, "operator")
+
+
+def _arbiter(tmp_path, *, satisfied, bound, accepted, now,
+             poll_exit=None) -> LoopSupervisor:
+    """001 deferred behind 003 and on a condition, as the applier leaves it.
+    003 is made `validated` at `satisfied` seconds (None: the record is one
+    the engine never stamped), the operator's request is accepted at
+    `accepted` (None: none), and the clock then reads `now`."""
+    clock = Clock()
+    polls = Polls(_exit(0, "ready") if poll_exit is None
+                  else _exit(poll_exit, "scripted"))
+    tasks = _tasks(M, FIX)
+    tasks[0].update(
+        status="pending", dependsOn=[FIX], deferredBehind=[FIX],
+        deferredBehindAdded=[FIX], deferredReason=REASON,
+        deferredUntil=_at(bound),
+        deferredCondition={"cmd": CMD, "pollEvery": 30, "max": 300,
+                           "pollStartedAt": _at(0), "deadlineAt": _at(bound)})
+    sup = _sup(tmp_path / "run", {}, tasks, polls, clock)
+    sup.run.write_tasks({"version": 1, "tasks": tasks})
+    if satisfied is None:
+        sup.run.set_tasks_write_hook(None)
+    clock.now = NOW + (satisfied if satisfied is not None else 0)
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "validated"
+    sup.run.write_tasks(doc)
+    if accepted is not None:
+        clock.now = NOW + accepted
+        sup.request_undefer(M)
+    clock.now = NOW + now
+    sup._polls = polls  # type: ignore[attr-defined]
+    sup._clock = clock  # type: ignore[attr-defined]
+    return sup
+
+
+def _consume(sup: LoopSupervisor, order: tuple[str, ...]) -> None:
+    for step in order:
+        if step == "operator":
+            sup._apply_undefer_requests()
+        elif step == "tasks":
+            sup._apply_deferred_behind_releases()
+        else:
+            asyncio.run(sup._poll_deferral_conditions())
+
+
+_BOUNDARY = ("operator", "tasks", "poll")
+_ORDERS = [_BOUNDARY, tuple(reversed(_BOUNDARY))]
+# (satisfied, bound, accepted, now, winner): every moment in seconds.
+_CASES = [
+    pytest.param(35, 300, None, 61, "tasks", id="tasks-before-a-due-poll"),
+    pytest.param(299, 300, None, 301, "tasks", id="tasks-1s-before-bound"),
+    pytest.param(300, 300, None, 301, "timeout", id="tasks-at-the-bound"),
+    pytest.param(301, 300, None, 305, "timeout", id="bound-before-tasks"),
+    pytest.param(35, 300, 40, 61, "tasks", id="tasks-then-operator"),
+    pytest.param(40, 300, 35, 61, "operator", id="operator-then-tasks"),
+    pytest.param(35, 300, 35, 61, "tasks", id="tasks-and-operator-tie"),
+    pytest.param(301, 300, 299, 305, "operator", id="operator-then-bound"),
+    pytest.param(50, 300, 310, 320, "tasks", id="tasks-bound-operator"),
+    pytest.param(301, 300, 302, 305, "timeout", id="bound-tasks-operator"),
+    pytest.param(None, 300, None, 305, "timeout", id="unstamped-seen-late"),
+    pytest.param(None, 300, None, 100, "tasks", id="unstamped-seen-early"),
+]
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+@pytest.mark.parametrize("satisfied,bound,accepted,now,winner", _CASES)
+def test_the_earliest_trigger_wins_whichever_consumer_looks_first(
+        tmp_path, satisfied, bound, accepted, now, winner, order):
+    """Every trigger counts from the moment it became true, so the winner is
+    the same whatever order the operator, tasks and poll consumers run in
+    and however late the boundary is. Equal moments go to the bound, then
+    the tasks, then the operator."""
+    sup = _arbiter(tmp_path, satisfied=satisfied, bound=bound,
+                   accepted=accepted, now=now)
+    _consume(sup, order)
+    _one_release(sup, winner)
+    assert sup._polls.calls == []   # a release already met needs no poll
+
+
+def test_tasks_finishing_while_a_poll_runs_beat_that_polls_exit_zero(tmp_path):
+    """The tasks become done at +50s while the +31s poll is running; the
+    poll's exit 0 is in hand at +61s. The tasks came first: one release by
+    `tasks`, no condition-met event (the poll itself is recorded as a poll)."""
+    sup = _arbiter(tmp_path, satisfied=None, bound=300, accepted=None, now=31)
+    sup.run.set_tasks_write_hook(sup._stamp_deferral_satisfaction)
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "pending"
+    sup.run.write_tasks(doc)
+    clock, polls = sup._clock, sup._polls
+
+    async def poll_while_tasks_finish(cmd, *, cwd, bound_s, extra_env=None):
+        clock.now = NOW + 50
+        d = sup.run.read_tasks()
+        next(t for t in d["tasks"] if t["id"] == FIX)["status"] = "validated"
+        sup.run.write_tasks(d)
+        clock.now = NOW + 61
+        return await polls(cmd, cwd=cwd, bound_s=bound_s,
+                           extra_env=extra_env)
+
+    sup._poll_runner = poll_while_tasks_finish
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "tasks")
+    assert len(polls.calls) == 1
+    assert [e["exitCode"] for e in _events(sup.run.root,
+                                            "task.deferral_poll")] == [0]
+
+
+def test_an_undone_dependency_clears_the_satisfied_stamp_and_a_later_one_restamps(
+        tmp_path):
+    """The stamp records when EVERY id the deferral waits behind first
+    satisfied a dependency: one that stops satisfying (a reopened task)
+    clears it, and the moment it is satisfied again is the new one."""
+    sup = _arbiter(tmp_path, satisfied=35, bound=300, accepted=None, now=40)
+
+    def stamp() -> str | None:
+        return _record(sup).get("deferredBehindSatisfiedAt")
+
+    def set_fix(status: str, at: int) -> None:
+        sup._clock.now = NOW + at
+        doc = sup.run.read_tasks()
+        next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = status
+        sup.run.write_tasks(doc)
+
+    assert stamp().startswith(utc_from_epoch(NOW + 35)[:-1])
+    set_fix("pending", 50)
+    assert stamp() is None
+    set_fix("completed", 90)
+    assert stamp().startswith(utc_from_epoch(NOW + 90)[:-1])
+    set_fix("completed", 120)  # a later write keeps the first moment
+    assert stamp().startswith(utc_from_epoch(NOW + 90)[:-1])
+
+
+def test_a_lost_request_does_not_release_a_later_deferral_of_the_task(
+        tmp_path):
+    """An operator request that lost to the tasks is drained with that
+    release: the task deferring again afterwards is not released by it."""
+    sup = _arbiter(tmp_path, satisfied=35, bound=300, accepted=40, now=61)
+    _consume(sup, _BOUNDARY)
+    _one_release(sup, "tasks")
+    doc = sup.run.read_tasks()
+    m = next(t for t in doc["tasks"] if t["id"] == M)
+    m.update(deferredUntil=_at(900), deferredReason=REASON)
+    sup.run.write_tasks(doc)
+    assert sup._apply_undefer_requests() == []
+    assert _record(sup)["deferredUntil"] == _at(900)
+
+
+# -- Decision 10, retry: each moment is the one the trigger became true at, ----
+# -- to the microsecond, never a later clock read --------------------------------
+
+
+def _waiting(tmp_path, *, bound: float, now: float) -> LoopSupervisor:
+    """001 deferred behind 003 (not yet done) and on a condition whose first
+    poll is due at +30s, the satisfaction stamp hook live, clock at `now`."""
+    sup = _arbiter(tmp_path, satisfied=None, bound=bound, accepted=None,
+                   now=now)
+    sup.run.set_tasks_write_hook(sup._stamp_deferral_satisfaction)
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "pending"
+    sup.run.write_tasks(doc)
+    assert "deferredBehindSatisfiedAt" not in _record(sup)
+    return sup
+
+
+def _validate_fix(sup: LoopSupervisor, at: float) -> None:
+    sup._clock.now = NOW + at
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "validated"
+    sup.run.write_tasks(doc)
+
+
+def _route_undefer(sup: LoopSupervisor, at: float) -> None:
+    sup._clock.now = NOW + at
+    assert _post_undefer_from_a_worker(sup) == (
+        200, {"undeferring": True, "taskId": M})
+
+
+def _poll_returns_at(sup: LoopSupervisor, at: float, code: int = 0) -> None:
+    """The scripted poll's result is in hand at `at` seconds."""
+    clock, polls = sup._clock, sup._polls
+
+    async def runner(cmd, *, cwd, bound_s, extra_env=None):
+        result = await polls(cmd, cwd=cwd, bound_s=bound_s,
+                             extra_env=extra_env)
+        clock.now = NOW + at
+        return PollResult(code, False, result.output)
+
+    sup._poll_runner = runner
+
+
+def _while_the_poll_is_recorded(sup: LoopSupervisor, then) -> None:
+    """Run `then()` while the loop emits `task.deferral_poll`: after the
+    poll's result is in hand and before any release is committed."""
+    emit = sup.run.emit
+
+    def emit_then(kind, **fields):
+        if kind == "task.deferral_poll":
+            then()
+        emit(kind, **fields)
+
+    sup.run.emit = emit_then
+
+
+def test_a_poll_in_hand_before_the_bound_wins_though_recording_it_crosses_it(
+        tmp_path):
+    """Review probe: the poll's exit 0 is in hand at +39s, the bound is +40s,
+    and the clock reads +41s by the time the poll event has been emitted. The
+    condition came first: one release by `condition`, no timeout."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39)
+    _while_the_poll_is_recorded(
+        sup, lambda: setattr(sup._clock, "now", NOW + 41))
+    assert asyncio.run(sup._poll_deferral_conditions()) == [M]
+    _one_release(sup, "condition")
+    assert "deferralTimedOut" not in _record(sup)
+
+
+def test_a_poll_in_hand_a_millisecond_before_the_bound_wins(tmp_path):
+    """The same rule below a second: the result is in hand at +39.9995s, the
+    clock reads +40.0005s once the poll is recorded. Still `condition`."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39.9995)
+    _while_the_poll_is_recorded(
+        sup, lambda: setattr(sup._clock, "now", NOW + 40.0005))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "condition")
+
+
+def test_an_undefer_accepted_while_the_poll_is_recorded_loses_to_its_exit_zero(
+        tmp_path):
+    """The poll's exit 0 is in hand at +31s; the operator's request reaches
+    the real route at +31.5s, while the loop records the poll. The condition
+    came first: one release by `condition`, no `task.undeferred`, and the
+    request is drained with it."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _poll_returns_at(sup, 31)
+    _while_the_poll_is_recorded(sup, lambda: _route_undefer(sup, 31.5))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "condition")
+
+
+def test_tasks_done_while_the_poll_is_recorded_lose_to_its_exit_zero(tmp_path):
+    """The poll's exit 0 is in hand at +31s; the fix task is validated at
+    +31.5s, while the poll is recorded. The condition came first."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _poll_returns_at(sup, 31)
+    _while_the_poll_is_recorded(sup, lambda: _validate_fix(sup, 31.5))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "condition")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_600us_before_the_tasks_were_done_releases_by_operator(
+        tmp_path, order):
+    """Review probe: the real route accepts the request at +35.000200s and
+    the fix task is validated at +35.000800s. The operator came first, by
+    600 microseconds: one release by `operator` with one `task.undeferred`,
+    whichever consumer looks first at the +61s boundary."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _route_undefer(sup, 35.0002)
+    _validate_fix(sup, 35.0008)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "operator")
+    assert sup._polls.calls == []
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_tasks_done_600us_before_an_undefer_release_by_tasks(tmp_path, order):
+    """The other way round: validated at +35.000200s, the request accepted
+    at +35.000800s. The tasks came first: one release by `tasks`, no
+    `task.undeferred`, the request drained."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix(sup, 35.0002)
+    _route_undefer(sup, 35.0008)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+def test_the_satisfaction_stamp_keeps_the_microsecond(tmp_path):
+    """The stamp is written at the resolution the arbitration compares at:
+    reading it back gives the moment the write made the tasks done."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix(sup, 35.000123)
+    stamp = _record(sup)["deferredBehindSatisfiedAt"]
+    assert stamp == _at(35)[:-1] + ".000123Z"
+    assert sup._moment_us(sup._parse_iso_epoch(stamp)) == sup._moment_us(
+        NOW + 35.000123)
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_petition_confirmed_before_an_undefer_release_by_tasks(
+        tmp_path, order):
+    """The fix task is `petitioned` and review CONFIRMS its petition at +35s,
+    which settles it (it now satisfies a dependency); the operator's request
+    is accepted at +40s and the loop looks at +61s. The settlement is
+    stamped on the write that applies it, so the tasks came first: one
+    release by `tasks`, no `task.undeferred`."""
+    from ralphd.engine import petitions
+    sup = _waiting(tmp_path, bound=300, now=30)
+    doc = sup.run.read_tasks()
+    fix = next(t for t in doc["tasks"] if t["id"] == FIX)
+    fix["status"] = "petitioned"
+    sup.run.write_tasks(doc)
+    sup._clock.now = NOW + 35
+    ruling = [{"obligation": petitions.task_petition_obligation(fix),
+               "adjudication": "CONFIRMED"}]
+    petitions.record_confirmed_adjudications(sup.run, ruling)
+    assert sup._apply_confirmed_petition_adjudications(ruling) == [FIX]
+    assert _record(sup)["deferredBehindSatisfiedAt"].startswith(_at(35)[:-1])
+    _route_undefer(sup, 40)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+# -- Decision 10, retry 2: a trigger is met when its moment is at or before ----
+# -- the clock as the loop arbitrates, and the tasks count from the commit -----
+
+
+def test_a_failed_poll_then_the_bound_then_an_undefer_releases_by_timeout(
+        tmp_path):
+    """Review probe: the poll returns exit 7 at +39s, the bound passes at
+    +40s, and the real route accepts an undefer at +41s while the poll is
+    recorded. The bound came first: one release by `timeout`, carrying the
+    poll's exit code, no `task.undeferred`, the request drained."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39, code=7)
+    _while_the_poll_is_recorded(sup, lambda: _route_undefer(sup, 41))
+    assert asyncio.run(sup._poll_deferral_conditions()) == [M]
+    _one_release(sup, "timeout")
+    assert _record(sup)["deferralTimedOut"]["lastExitCode"] == 7
+
+
+def test_a_failed_poll_then_the_bound_then_the_tasks_releases_by_timeout(
+        tmp_path):
+    """The same rule against the tasks: exit 7 at +39s, the bound at +40s,
+    the fix task validated at +41s while the poll is recorded. Timeout."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39, code=7)
+    _while_the_poll_is_recorded(sup, lambda: _validate_fix(sup, 41))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "timeout")
+
+
+def test_a_failed_poll_before_an_undefer_before_the_bound_is_operator(
+        tmp_path):
+    """The bound not yet passed when the request arrives: exit 7 at +39s,
+    the undefer at +39.5s, the bound at +40s. The operator came first."""
+    sup = _waiting(tmp_path, bound=40, now=30)
+    _poll_returns_at(sup, 39, code=7)
+    _while_the_poll_is_recorded(sup, lambda: _route_undefer(sup, 39.5))
+    asyncio.run(sup._poll_deferral_conditions())
+    _one_release(sup, "operator")
+
+
+def _validate_fix_landing(sup: LoopSupervisor, monkeypatch, *, begins: float,
+                          lands: float, meanwhile=None) -> None:
+    """Validate the fix task in a write that begins at `begins` seconds and
+    whose record lands at `lands`; `meanwhile()` runs in between, while the
+    authoritative record still shows the fix task pending."""
+    from ralphd.engine import privsep
+    real = privsep.write_protected_tasks_json
+    state = {"first": True}
+
+    def slow_write(protected, view, obj):
+        if state["first"]:
+            state["first"] = False
+            assert next(t for t in sup.run.read_tasks()["tasks"]
+                        if t["id"] == FIX)["status"] == "pending"
+            if meanwhile is not None:
+                meanwhile()
+            sup._clock.now = NOW + lands
+        real(protected, view, obj)
+
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", slow_write)
+    _validate_fix(sup, begins)
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", real)
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_accepted_while_the_tasks_write_lands_releases_by_operator(
+        tmp_path, monkeypatch, order):
+    """Review probe: the write validating the fix task begins at +35s and
+    lands at +37s; the real route accepts an undefer at +36s, while the
+    authoritative record still shows the fix pending. The operator came
+    first: one release by `operator` with one `task.undeferred`."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix_landing(sup, monkeypatch, begins=35, lands=37,
+                          meanwhile=lambda: _route_undefer(sup, 36))
+    assert _record(sup)["deferredBehindSatisfiedAt"] == _at(37)[:-1] + (
+        ".000000Z")
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "operator")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_bound_passed_while_the_tasks_write_lands_releases_by_timeout(
+        tmp_path, monkeypatch, order):
+    """The same rule against the bound: the write begins at +35s, the bound
+    passes at +36s, the record lands at +37s. The timeout came first."""
+    sup = _waiting(tmp_path, bound=36, now=30)
+    _validate_fix_landing(sup, monkeypatch, begins=35, lands=37)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_after_the_tasks_write_landed_releases_by_tasks(
+        tmp_path, monkeypatch, order):
+    """And no later than the commit: the write begins at +35s and lands at
+    +37s, the request is accepted at +38s. The tasks came first."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _validate_fix_landing(sup, monkeypatch, begins=35, lands=37)
+    _route_undefer(sup, 38)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+def _slow_view_refresh(sup: LoopSupervisor, monkeypatch, *, to: float,
+                       meanwhile=None, fail: bool = False) -> None:
+    """Delay ONLY the agent-readable view copy's refresh: the authoritative
+    record is already in place when the view's `os.replace` runs, which
+    advances the fake clock to `to` seconds (and runs `meanwhile()` first, and
+    optionally fails like a view that could not be written). Nothing else
+    about the write moves."""
+    from ralphd.engine import privsep
+    real = os.replace
+    view = sup.run.tasks_file
+    slow = {"left": 1}   # the first refresh only: the validating write's
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) == view and slow["left"]:
+            slow["left"] -= 1
+            if meanwhile is not None:
+                meanwhile()
+            sup._clock.now = NOW + to
+            if fail:
+                raise OSError("view copy not writable")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(privsep.os, "replace", replace)
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_slow_view_refresh_past_the_bound_still_releases_by_tasks(
+        tmp_path, monkeypatch, order):
+    """Review probe (cure-01-02 attempt 3): the fix task is validated at
+    +79.25s and the authoritative record lands then; only the view copy's
+    refresh is slow and ends at +81s, past the +80s bound. The stamp is the
+    landing moment, so the tasks came first: one release by `tasks`."""
+    sup = _waiting(tmp_path, bound=80, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=81)
+    _validate_fix(sup, 79.25)
+    assert _record(sup)["deferredBehindSatisfiedAt"] == _at(79.25)[:-1] + (
+        ".250000Z")
+    sup._clock.now = NOW + 100
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_view_refresh_that_fails_after_the_bound_still_releases_by_tasks(
+        tmp_path, monkeypatch, order):
+    """The same rule when the view copy cannot be refreshed at all (a
+    best-effort write that fails after the bound passed): the record landed
+    at +79s, so the tasks came first."""
+    sup = _waiting(tmp_path, bound=80, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=90, fail=True)
+    _validate_fix(sup, 79)
+    sup._clock.now = NOW + 100
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_accepted_during_the_view_refresh_loses_to_the_tasks(
+        tmp_path, monkeypatch, order):
+    """The record lands at +35s; the request is accepted at +36s, while the
+    view copy is still being refreshed. The tasks were done at the landing,
+    before the request: one release by `tasks`, no `task.undeferred`."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=37,
+                       meanwhile=lambda: _route_undefer(sup, 36))
+    _validate_fix(sup, 35)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+def test_the_second_write_keeps_the_landing_moment(tmp_path, monkeypatch):
+    """The stamp is the landing moment, landed before the view refresh:
+    a slow refresh does not move it, and a later unrelated rewrite (with its
+    own slow refresh) keeps it."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=50)
+    _validate_fix(sup, 35)
+    stamped = _record(sup)["deferredBehindSatisfiedAt"]
+    assert stamped == _at(35)[:-1] + ".000000Z"
+    doc = sup.run.read_tasks()
+    sup._clock.now = NOW + 60
+    sup.run.write_tasks(doc)   # an unrelated rewrite keeps the stamp
+    assert _record(sup)["deferredBehindSatisfiedAt"] == stamped
+
+
+# -- Decision 10, cure-01-01-2 retry: the landing moment survives a repair ----
+# -- and an interruption; the record never carries a moment before it --------
+
+
+class _Stopped(BaseException):
+    """The engine process dying at a chosen point of a write (nothing in the
+    write path may catch it, as nothing catches a killed process)."""
+
+
+def _landing_at(sup: LoopSupervisor, monkeypatch, *, lands: float,
+                chmod_fails_to: float | None = None,
+                at_view=None) -> dict:
+    """Script the write that validates the fix task: the authoritative
+    record's replacement commits at `lands` seconds (the clock reaches
+    `lands` while the record's temp file is first written, so the commit
+    point right after it -- the last step before `os.replace` -- reads
+    `lands`). Optionally the record's chmod after that replacement fails
+    once with a transient PermissionError, moving the clock to
+    `chmod_fails_to` (the repair and retry run then); `at_view()` runs when
+    the view copy's refresh begins (with the protected record as it is on
+    disk at that instant). Returns a dict counting what happened."""
+    from ralphd.engine import privsep
+    real_replace, real_chmod = os.replace, os.chmod
+    real_write_text = Path.write_text
+    protected, view = sup.run.protected_tasks_file, sup.run.tasks_file
+    seen = {"record_replacements": 0, "chmod_failures": 0, "tmp_writes": 0}
+
+    def write_text(self, *a, **kw):
+        out = real_write_text(self, *a, **kw)
+        if self.parent == protected.parent:
+            seen["tmp_writes"] += 1
+            if seen["tmp_writes"] == 1:
+                sup._clock.now = NOW + lands
+        return out
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) == protected:
+            seen["record_replacements"] += 1
+        elif Path(dst) == view and at_view is not None:
+            at_view(json.loads(protected.read_text()))
+        return real_replace(src, dst, *a, **kw)
+
+    def chmod(path, mode, *a, **kw):
+        if (Path(path) == protected and chmod_fails_to is not None
+                and not seen["chmod_failures"]):
+            seen["chmod_failures"] += 1
+            sup._clock.now = NOW + chmod_fails_to
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(privsep.os, "replace", replace)
+    monkeypatch.setattr(privsep.os, "chmod", chmod)
+    return seen
+
+
+def _on_disk(sup: LoopSupervisor, task_id: str = M) -> dict:
+    doc = json.loads(sup.run.protected_tasks_file.read_text())
+    return next(t for t in doc["tasks"] if t["id"] == task_id)
+
+
+def _resumed(sup: LoopSupervisor, at: float) -> LoopSupervisor:
+    """A new engine process on the same run directory, its clock at `at`
+    seconds: nothing in memory survives, only what the record holds."""
+    clock = sup._clock
+    clock.now = NOW + at
+    again = _supervisor(sup.run.root, {})
+    again.iterations_used = 1
+    again._now_epoch = clock  # type: ignore[method-assign]
+    again._deadline_epoch = NOW + 10**9
+    again._poll_runner = sup._polls
+    again._polls = sup._polls  # type: ignore[attr-defined]
+    again._clock = clock  # type: ignore[attr-defined]
+    return again
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_chmod_repair_after_the_landing_keeps_the_landing_moment(
+        tmp_path, monkeypatch, order):
+    """Review probe (cure-01-01-2 attempt 1): the write begins at +44.125s,
+    the record first lands at +46.75s, before the +48s bound; the record's
+    chmod then fails once and the repair-and-retry runs at +51.25s. The
+    tasks were done at the landing: the stamp is +46.75s and the deferral is
+    released once, by `tasks`."""
+    sup = _waiting(tmp_path, bound=48, now=30)
+    seen = _landing_at(sup, monkeypatch, lands=46.75, chmod_fails_to=51.25)
+    _validate_fix(sup, 44.125)
+    assert seen["chmod_failures"] == 1
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(46.75)[:-1] + (
+        ".750000Z")
+    view = json.loads(sup.run.tasks_file.read_text())
+    assert view == json.loads(sup.run.protected_tasks_file.read_text())
+    sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_interrupted_view_refresh_leaves_the_landing_moment_for_a_resume(
+        tmp_path, monkeypatch, order):
+    """Review probe (cure-01-01-2 attempt 1): the write begins at +44.125s,
+    the record lands at +46.75s, the engine dies during the view refresh.
+    The record on disk already carries +46.75s (never the +44.125s the write
+    began at), so the resumed engine honours the +46s bound: one release
+    by `timeout`."""
+    sup = _waiting(tmp_path, bound=46, now=30)
+    at_refresh: list = []
+
+    def die(record):
+        at_refresh.append(record)
+        raise _Stopped()
+
+    _landing_at(sup, monkeypatch, lands=46.75, at_view=die)
+    with pytest.raises(_Stopped):
+        _validate_fix(sup, 44.125)
+    stamped = _at(46.75)[:-1] + ".750000Z"
+    landed = next(t for t in at_refresh[0]["tasks"] if t["id"] == M)
+    assert landed["deferredBehindSatisfiedAt"] == stamped
+    monkeypatch.undo()
+    again = _resumed(sup, 60)
+    assert _record(again)["deferredBehindSatisfiedAt"] == stamped
+    _consume(again, order)
+    _one_release(again, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_interrupted_view_refresh_after_an_early_landing_resumes_by_tasks(
+        tmp_path, monkeypatch, order):
+    """The same rule the other way round: the record lands at +45.5s,
+    before the +46s bound, and the engine dies during the view refresh at
+    +47s. The resumed engine (at +60s) releases by `tasks`."""
+    sup = _waiting(tmp_path, bound=46, now=30)
+
+    def die(record):
+        sup._clock.now = NOW + 47
+        raise _Stopped()
+
+    _landing_at(sup, monkeypatch, lands=45.5, at_view=die)
+    with pytest.raises(_Stopped):
+        _validate_fix(sup, 44.125)
+    monkeypatch.undo()
+    again = _resumed(sup, 60)
+    assert _record(again)["deferredBehindSatisfiedAt"] == _at(45.5)[:-1] + (
+        ".500000Z")
+    _consume(again, order)
+    _one_release(again, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_write_repaired_before_its_landing_is_stamped_at_the_landing(
+        tmp_path, monkeypatch, order):
+    """The moment is the record's first REPLACEMENT, not the first attempt:
+    the attempt begun at +44.125s fails before replacing anything (its temp
+    file cannot be written); the repaired retry lands at +46.75s, past the
+    +46s bound. The timeout came first."""
+    sup = _waiting(tmp_path, bound=46, now=30)
+    seen = _landing_at(sup, monkeypatch, lands=46.75)
+    failed = {"n": 0}
+
+    def write_text(self, *a, **kw):
+        if (self.parent == sup.run.protected_tasks_file.parent
+                and not failed["n"]):
+            failed["n"] += 1
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_write_text(self, *a, **kw)
+
+    real_write_text = Path.write_text
+    monkeypatch.setattr(Path, "write_text", write_text)
+    _validate_fix(sup, 44.125)
+    monkeypatch.undo()
+    # one replacement, the repaired one, carried the statuses and the stamp
+    assert failed["n"] == 1 and seen["record_replacements"] == 1
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(46.75)[:-1] + (
+        ".750000Z")
+    sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_accepted_during_the_repair_loses_to_the_landed_tasks(
+        tmp_path, monkeypatch, order):
+    """The record lands at +46.75s; its chmod fails and, while the repair
+    runs, the real route accepts an undefer (+49s) before the retry lands
+    (+50s). The tasks were done at the landing, before the request: one
+    release by `tasks`, no `task.undeferred`."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _landing_at(sup, monkeypatch, lands=46.75, chmod_fails_to=48.5)
+    real_repair = privsep._repair_protected_tasks_dir
+
+    def repair(path):
+        _route_undefer(sup, 49)
+        sup._clock.now = NOW + 50
+        return real_repair(path)
+
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", repair)
+    _validate_fix(sup, 44.125)
+    monkeypatch.undo()
+    assert sup._undefer_requests == [M]
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+def test_a_stop_between_the_landing_and_the_stamp_never_records_an_earlier_moment(
+        tmp_path, monkeypatch):
+    """The engine dies after the commit point stamped the moment but before
+    the replacement (while the stamped temp file is written): the record on
+    disk is the one before the write -- the fix pending and no stamp, never
+    the fix validated without its moment and never the moment the write
+    began. The tasks are counted from when a write commits them: the
+    resumed engine releases nothing at +60s, then validates the fix at +62s
+    and releases by `tasks`, stamped +62s."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    seen = _landing_at(sup, monkeypatch, lands=46.75)
+    helper_write_text = Path.write_text
+
+    def write_text(self, *a, **kw):
+        if (self.parent == sup.run.protected_tasks_file.parent
+                and seen["tmp_writes"] == 1):
+            raise _Stopped()      # the stamped rewrite of the temp file
+        return helper_write_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    with pytest.raises(_Stopped):
+        _validate_fix(sup, 44.125)
+    monkeypatch.undo()
+    assert seen["record_replacements"] == 0
+    assert "deferredBehindSatisfiedAt" not in _on_disk(sup)
+    assert _on_disk(sup, FIX)["status"] == "pending"
+    again = _resumed(sup, 60)
+    _consume(again, ("operator", "tasks"))
+    assert not _events(again.run.root, "task.deferral_released")
+    _validate_fix(again, 62)
+    assert _on_disk(again)["deferredBehindSatisfiedAt"] == _at(62)[:-1] + (
+        ".000000Z")
+    _consume(again, _BOUNDARY)
+    _one_release(again, "tasks")
+
+
+# -- Decision 10, cure-01-01-2 retry 2: satisfaction and its moment commit ----
+# -- in ONE replacement of the record, or not at all --------------------------
+
+
+def _record_replacement_fails(sup: LoopSupervisor, monkeypatch, times: int,
+                              *, after_landing_chmod: bool = False) -> dict:
+    """The protected record's `os.replace` raises a transient PermissionError
+    `times` times (from the first replacement on, or -- with
+    `after_landing_chmod` -- the first replacement lands, its chmod fails
+    once, and the retry's replacement then fails)."""
+    from ralphd.engine import privsep
+    real_replace, real_chmod = os.replace, os.chmod
+    protected = sup.run.protected_tasks_file
+    seen = {"replacements": 0, "landed": 0, "failed": 0, "chmod": 0}
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) == protected:
+            seen["replacements"] += 1
+            first = seen["replacements"] == 1
+            if seen["failed"] < times and not (after_landing_chmod and first):
+                seen["failed"] += 1
+                raise PermissionError(13, "Permission denied", str(dst))
+            seen["landed"] += 1
+        return real_replace(src, dst, *a, **kw)
+
+    def chmod(path, mode, *a, **kw):
+        if (after_landing_chmod and Path(path) == protected
+                and not seen["chmod"]):
+            seen["chmod"] += 1
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(privsep.os, "replace", replace)
+    monkeypatch.setattr(privsep.os, "chmod", chmod)
+    return seen
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+@pytest.mark.parametrize("errors", [0, 1, 2], ids=["no-error", "one-error",
+                                                    "two-errors"])
+def test_failed_replacements_never_leave_satisfaction_without_its_moment(
+        tmp_path, monkeypatch, errors, order):
+    """Review probe (cure-01-01-2 attempt 2): the fix is validated at
+    +62.875s, before the +63.5s bound, and the record's replacement meets
+    0, 1 or 2 PermissionErrors. With 0 or 1 the record carries the fix
+    validated AND +62.875s, and a fresh engine at +68.25s releases once by
+    `tasks`. With 2 the write ends in RecordWriteFault and the record
+    carries NEITHER (the statuses and their moment ride one replacement):
+    the tasks never committed, so the fresh engine releases once by
+    `timeout`, the trigger actually met first."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=63.5, now=30)
+    seen = _record_replacement_fails(sup, monkeypatch, errors)
+    if errors == 2:
+        with pytest.raises(privsep.RecordWriteFault):
+            _validate_fix(sup, 62.875)
+    else:
+        _validate_fix(sup, 62.875)
+    monkeypatch.undo()
+    assert seen["failed"] == errors and seen["landed"] == (errors < 2)
+    rec, fix = _on_disk(sup), _on_disk(sup, FIX)
+    if errors < 2:
+        assert fix["status"] == "validated"
+        assert rec["deferredBehindSatisfiedAt"] == _at(62.875)[:-1] + (
+            ".875000Z")
+    else:
+        assert fix["status"] == "pending"
+        assert "deferredBehindSatisfiedAt" not in rec
+    again = _resumed(sup, 68.25)
+    _consume(again, order)
+    _one_release(again, "tasks" if errors < 2 else "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_failed_retry_after_a_landing_keeps_the_landed_satisfaction_and_moment(
+        tmp_path, monkeypatch, order):
+    """Beyond the probe: the record lands at +62.875s (stamped), its chmod
+    fails, and the retry's replacement fails too -- RecordWriteFault. What
+    landed stands: the fix validated with +62.875s, so a fresh engine past
+    the +63.5s bound releases once by `tasks`."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=63.5, now=30)
+    seen = _record_replacement_fails(sup, monkeypatch, 1,
+                                     after_landing_chmod=True)
+    with pytest.raises(privsep.RecordWriteFault):
+        _validate_fix(sup, 62.875)
+    monkeypatch.undo()
+    assert seen == {"replacements": 2, "landed": 1, "failed": 1, "chmod": 1}
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(62.875)[:-1] + (
+        ".875000Z")
+    again = _resumed(sup, 68.25)
+    _consume(again, order)
+    _one_release(again, "tasks")
+
+
+# -- 018 (cure-01-01-2 follow-up): the moment is read at the commit boundary --
+# -- itself, after the temp write that carries the stamp, not before it -------
+
+
+def _stamped_writes_move_clock(sup: LoopSupervisor, monkeypatch, to: dict,
+                               *, during: dict | None = None) -> dict:
+    """Script how long each temp write of the protected record takes: the
+    record's temp write number `n` (1-based, across the whole write and its
+    retries) ends with the clock at `to[n]` seconds, running `during[n]()`
+    first (with the authoritative record still as it was before the write).
+    Write 1 is each write's first, unstamped one; write 2 is the rewrite
+    that carries the stamp. Returns what happened: the temp writes, the
+    clock (seconds) at each replacement of the record, and the fix task's
+    status on disk whenever the clock was moved."""
+    real_write_text = Path.write_text
+    real_replace = os.replace
+    from ralphd.engine import privsep
+    protected = sup.run.protected_tasks_file
+    seen: dict = {"tmp_writes": 0, "replaced_at": [], "fix_on_disk": []}
+
+    def write_text(self, *a, **kw):
+        out = real_write_text(self, *a, **kw)
+        if self.parent == protected.parent:
+            seen["tmp_writes"] += 1
+            n = seen["tmp_writes"]
+            if during and n in during:
+                during[n]()
+            if n in to:
+                seen["fix_on_disk"].append(_on_disk(sup, FIX)["status"])
+                sup._clock.now = NOW + to[n]
+        return out
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) == protected:
+            seen["replaced_at"].append(round(sup._clock.now - NOW, 6))
+        return real_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(privsep.os, "replace", replace)
+    return seen
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["live", "resumed"])
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_bound_crossed_during_the_stamped_temp_write_releases_by_timeout(
+        tmp_path, monkeypatch, order, resume):
+    """Review probe (cure-01-01-2 attempt 3): the fix is validated at
+    +42.25s; the temp write that carries the stamp takes until +43.875s,
+    crossing the +43s bound while the record on disk still shows the fix
+    pending; the record is replaced at +43.875s. The tasks committed after
+    the bound, so the record carries +43.875s (never +42.25s), and the
+    deferral is released once, by `timeout`, with no losing events -- live
+    and after a resume."""
+    sup = _waiting(tmp_path, bound=43, now=30)
+    seen = _stamped_writes_move_clock(sup, monkeypatch, {2: 43.875})
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["fix_on_disk"] == ["pending"]
+    assert seen["replaced_at"] == [43.875]
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.875)[:-1] + (
+        ".875000Z")
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    if resume:
+        sup = _resumed(sup, 60)
+    else:
+        sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "timeout")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["live", "resumed"])
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_bound_crossed_only_during_the_view_refresh_still_loses_to_tasks(
+        tmp_path, monkeypatch, order, resume):
+    """The stamped temp write takes time too (+42.25s to +42.75s) but ends
+    before the +43s bound, so the record is replaced before it; only the
+    view copy's refresh is slow, ending at +44s, past the bound. The tasks
+    came first: the stamp lies before the bound and no later than the
+    replacement, and the deferral is released once, by `tasks` -- live and
+    after a resume."""
+    sup = _waiting(tmp_path, bound=43, now=30)
+    seen = _stamped_writes_move_clock(sup, monkeypatch, {2: 42.75})
+    _slow_view_refresh(sup, monkeypatch, to=44)
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["replaced_at"] == [42.75]
+    stamp = sup._parse_iso_epoch(_on_disk(sup)["deferredBehindSatisfiedAt"])
+    assert NOW + 42.25 <= stamp <= NOW + 42.75
+    if resume:
+        sup = _resumed(sup, 60)
+    else:
+        sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_accepted_during_the_stamped_temp_write_releases_by_operator(
+        tmp_path, monkeypatch, order):
+    """The same boundary against the operator: the fix is validated at
+    +42.25s, the real route accepts an undefer at +43s while the stamped
+    temp write is still being written, and the record is replaced at
+    +43.875s. The request came before the commit: one release by
+    `operator` with one `task.undeferred`."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    seen = _stamped_writes_move_clock(
+        sup, monkeypatch, {2: 43.875},
+        during={2: lambda: _route_undefer(sup, 43)})
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["replaced_at"] == [43.875]
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.875)[:-1] + (
+        ".875000Z")
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "operator")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_every_stamped_rewrite_taking_time_still_ends_and_releases_by_timeout(
+        tmp_path, monkeypatch, order):
+    """Every temp write takes a whole second: the stamp read at +42.25s is
+    written by +43.25s, past the +43s bound, so it is restamped +43.25s and
+    written again by +44.25s. No trigger lies between +43.25s and +44.25s,
+    so the record is replaced then -- three temp writes, one replacement --
+    and the stamp orders the bound before the tasks: one release by
+    `timeout`."""
+    sup = _waiting(tmp_path, bound=43, now=30)
+    seen = _stamped_writes_move_clock(
+        sup, monkeypatch, {n: 42.25 + n - 1 for n in range(2, 12)})
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["tmp_writes"] == 3
+    assert seen["replaced_at"] == [44.25]
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.25)[:-1] + (
+        ".250000Z")
+    sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+@pytest.mark.parametrize("errors", [1, 2], ids=["one-error", "two-errors"])
+def test_a_failed_pre_commit_replacement_after_the_crossing_keeps_atomicity(
+        tmp_path, monkeypatch, errors, order):
+    """The probe's write (the stamped temp write crosses the +43s bound,
+    ending at +43.875s) meets 1 or 2 PermissionErrors on the record's
+    replacement, before anything landed. With 1 the repaired retry lands
+    the fix validated WITH a moment at or after +43.875s; with 2 the write
+    ends in RecordWriteFault and the record carries NEITHER. Either way the
+    bound came first: a fresh engine at +60s releases once, by `timeout`."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=43, now=30)
+    failed = _record_replacement_fails(sup, monkeypatch, errors)
+    seen = _stamped_writes_move_clock(sup, monkeypatch, {2: 43.875})
+    if errors == 2:
+        with pytest.raises(privsep.RecordWriteFault):
+            _validate_fix(sup, 42.25)
+    else:
+        _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert failed["failed"] == errors and failed["landed"] == (errors < 2)
+    assert seen["fix_on_disk"] == ["pending"]
+    rec, fix = _on_disk(sup), _on_disk(sup, FIX)
+    if errors < 2:
+        assert fix["status"] == "validated"
+        stamp = sup._parse_iso_epoch(rec["deferredBehindSatisfiedAt"])
+        assert stamp >= NOW + 43.875
+    else:
+        assert fix["status"] == "pending"
+        assert "deferredBehindSatisfiedAt" not in rec
+    again = _resumed(sup, 60)
+    _consume(again, order)
+    _one_release(again, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_failed_post_commit_retry_after_the_crossing_keeps_both(
+        tmp_path, monkeypatch, order):
+    """The probe's write lands at +43.875s (stamped then, past the +43s
+    bound), its chmod fails, and the retry's replacement fails too --
+    RecordWriteFault after the landing. What landed stands: the fix
+    validated WITH +43.875s, so a fresh engine releases once, by
+    `timeout`."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=43, now=30)
+    failed = _record_replacement_fails(sup, monkeypatch, 1,
+                                       after_landing_chmod=True)
+    _stamped_writes_move_clock(sup, monkeypatch, {2: 43.875})
+    with pytest.raises(privsep.RecordWriteFault):
+        _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert failed == {"replacements": 2, "landed": 1, "failed": 1, "chmod": 1}
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.875)[:-1] + (
+        ".875000Z")
+    again = _resumed(sup, 60)
+    _consume(again, order)
+    _one_release(again, "timeout")
+
+
+def _record_write_steps(sup: LoopSupervisor, monkeypatch, *, stop_at: int,
+                        exc, sticky: bool = False) -> list:
+    """Count every file step of a record write (temp writes, replacements
+    and chmods of the protected record and its view) and raise `exc()` at
+    step number `stop_at` (1-based) -- with `sticky`, at every step from
+    there on. Returns the list of steps taken."""
+    from ralphd.engine import privsep
+    real_replace, real_chmod = os.replace, os.chmod
+    real_write_text = Path.write_text
+    protected, view = sup.run.protected_tasks_file, sup.run.tasks_file
+    ours = (protected.parent, view.parent)
+    steps: list = []
+
+    def step(name):
+        steps.append(name)
+        if len(steps) == stop_at or (sticky and len(steps) > stop_at):
+            raise exc()
+
+    def write_text(self, *a, **kw):
+        if self.parent in ours and self.name.startswith("tasks"):
+            step("write")
+        return real_write_text(self, *a, **kw)
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) in (protected, view):
+            step("replace")
+        return real_replace(src, dst, *a, **kw)
+
+    def chmod(path, mode, *a, **kw):
+        if Path(path) in (protected, view):
+            step("chmod")
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(privsep.os, "replace", replace)
+    monkeypatch.setattr(privsep.os, "chmod", chmod)
+    return steps
+
+
+@pytest.mark.parametrize("exc,sticky", [
+    (_Stopped, False), (lambda: PermissionError(13, "no"), False),
+    (lambda: PermissionError(13, "no"), True)],
+    ids=["stopped", "permission-error", "permission-errors-from-there-on"])
+def test_a_write_cut_at_any_step_never_persists_satisfaction_without_its_moment(
+        tmp_path, monkeypatch, exc, sticky):
+    """The rule over every step of the write, not only the probes: the
+    write validating the fix at +40s is cut (the engine stops, one
+    transient PermissionError, or PermissionErrors on every step from there
+    on, so the repair-and-retry fails too) at each of its file steps in
+    turn. Whatever
+    is on disk afterwards is either the record before the write (fix
+    pending, no stamp) or the fix validated WITH +40s -- never the one
+    without the other."""
+    stamp = _at(40)[:-1] + ".000000Z"
+    k, total = 1, None
+    while total is None or k <= total:
+        sup = _waiting(tmp_path / f"cut-{k}", bound=300, now=30)
+        steps = _record_write_steps(sup, monkeypatch, stop_at=k, exc=exc,
+                                    sticky=sticky)
+        try:
+            _validate_fix(sup, 40)
+            if len(steps) < k:
+                total = len(steps)
+        except BaseException as err:  # _Stopped, PermissionError, RecordWriteFault
+            if isinstance(err, (KeyboardInterrupt, SystemExit)):
+                raise
+        monkeypatch.undo()
+        status = _on_disk(sup, FIX)["status"]
+        rec = _on_disk(sup)
+        if status == "validated":
+            assert rec.get("deferredBehindSatisfiedAt") == stamp, (k, steps)
+        else:
+            assert status == "pending", (k, steps)
+            assert "deferredBehindSatisfiedAt" not in rec, (k, steps)
+        k += 1
+    assert total is not None and total >= 4
+
+
+def test_an_unreadable_petition_state_still_stamps_a_committed_status(
+        tmp_path, monkeypatch):
+    """Beyond the probe: the petition state cannot be read while the fix's
+    validation is written at +41.5s. The validated status is still
+    committed with its moment (no petitioned id is in play), so the record
+    never shows the fix done without +41.5s."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+
+    def broken(doc=None):
+        raise OSError("petitions unreadable")
+
+    monkeypatch.setattr(sup, "_settled_petitioned_ids", broken)
+    _validate_fix(sup, 41.5)
+    monkeypatch.undo()
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(41.5)[:-1] + (
+        ".500000Z")
+    sup._clock.now = NOW + 61
+    _consume(sup, _BOUNDARY)
+    _one_release(sup, "tasks")
+
+
+# -- E.2 / Decision 11: polls keep their cadence while a hat is running --------------
+
+
+def _let_callbacks_run(turns: int = 8):
+    """Yield to the event loop `turns` times: what a running hat's own
+    awaits give the other tasks of the loop."""
+    async def go():
+        loop = asyncio.get_running_loop()
+        for _ in range(turns):
+            nxt = loop.create_future()
+            loop.call_soon(nxt.set_result, None)
+            await nxt
+    return go()
+
+
+def _active_worker(sup: LoopSupervisor, clock: Clock, polls: Polls,
+                   offsets, seen: list, *, task: str = FIX,
+                   tail=None) -> None:
+    """Make the worker of `task` a long one: it stays in its iteration across
+    `offsets` (seconds after the start), the event loop serving callbacks
+    at each, and `seen` collects `(poll calls so far, the deferred task's
+    record)` at each. `tail` runs once before the worker returns."""
+    real_run = sup.runner.run
+
+    async def long_worker(prompt, transcript, **kw):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        if found and found.group(1) == task:
+            for offset in offsets:
+                clock.now = NOW + offset
+                await _let_callbacks_run()
+                seen.append((len(polls.calls), _record(sup)))
+            if tail:
+                await tail()
+        return await real_run(prompt, transcript, **kw)
+
+    sup.runner.run = long_worker  # type: ignore[method-assign]
+
+
+def _beside(tmp_path, *script, cond=None, offsets, handlers=None, **kw):
+    clock = Clock()
+    polls = kw.pop("polls", None) or Polls(*script)
+    sup = _sup(tmp_path / "run", handlers or {
+        "worker": [lambda s, p: _reply(_defer(cond or _cond("30s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, offsets, seen, **kw)
+    return sup, polls, seen, _go(sup)
+
+
+def test_due_polls_run_while_a_different_worker_is_still_active(tmp_path):
+    """Poll every 30s, bound 300s, the other worker active at +31, +61 and
+    +301s. Each slot that came due was polled while that worker ran, the
+    deadline released the task by timeout then and there (no poll at +301s,
+    it is past the bound), once."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), offsets=(31, 61, 301))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 2, 2]
+    assert [e["pollCount"] for e in _events(sup.run.root,
+                                            "task.deferral_poll")] == [1, 2]
+    assert "deferredUntil" in seen[1][1] and "deferredUntil" not in seen[2][1]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert all(c["bound_s"] == 30 for c in polls.calls)
+
+
+def test_a_poll_that_exits_zero_beside_an_active_worker_releases_at_once(
+        tmp_path):
+    """The persisted release does not wait for the other worker's
+    iteration: at +31s, with that worker still running, the task is
+    released by the condition and polled no more."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(0, "ready"), offsets=(31, 61, 301))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 1]
+    assert all("deferredUntil" not in rec for _, rec in seen)
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+def test_a_poll_is_never_run_before_its_slot_beside_a_worker(tmp_path):
+    """The cadence is the configured one, not the loop's: +29s polls
+    nothing, +30s polls once, +59s nothing more, +60s the second."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1), offsets=(29, 30, 59, 60))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [0, 1, 1, 2]
+    # (the polls after the worker returned are the idle wait's own)
+    assert [e["at"] for e in _events(sup.run.root, "task.deferral_poll")
+            ][:2] == [_at(30), _at(60)]
+
+
+def test_a_poll_beside_a_worker_that_overruns_keeps_the_schedule(tmp_path):
+    """A killed poll (past its bound) counts as not met beside a worker too,
+    and the following slot is polled on the grid."""
+    killed = PollResult(None, True, "partial")
+    sup, polls, seen, state = _beside(
+        tmp_path, killed, _exit(0), offsets=(31, 61))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 2]
+    assert [e["timedOut"] for e in _events(sup.run.root,
+                                           "task.deferral_poll")] == [
+        True, False]
+    assert [e["releasedBy"] for e in _events(
+        sup.run.root, "task.deferral_released")] == ["condition"]
+
+
+def test_a_poll_running_when_the_worker_ends_is_recorded_first(tmp_path):
+    """A poll started beside the worker is still running when the worker's
+    output is in: it finishes and is recorded (event, release) before that
+    iteration is closed out, never abandoned."""
+    gate = asyncio.Event
+    holder: list[asyncio.Event] = []
+
+    class Gated(Polls):
+        async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+            self.calls.append({"cmd": cmd})
+            await holder[0].wait()
+            return _exit(0, "late")
+
+    async def open_gate_soon():
+        asyncio.get_running_loop().call_later(0, holder[0].set)
+
+    polls = Gated()
+    clock = Clock()
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, (31,), seen, tail=open_gate_soon)
+
+    async def run():
+        holder.append(gate())
+        return await asyncio.wait_for(sup._run_job_core(), 30.0)
+
+    assert asyncio.run(run()) == "succeeded", sup.run.read_status()
+    assert len(polls.calls) == 1 and seen[0][0] == 1
+    rows = _events(sup.run.root)
+    kinds = [_event_type(r) for r in rows]
+    released = kinds.index("task.deferral_condition_met")
+    # the worker passes: the one that deferred the task, the long one
+    worker_ends = [i for i, r in enumerate(rows)
+                   if _event_type(r) == "iteration.end"
+                   and r.get("phase") == "worker"]
+    worker_end = worker_ends[1]
+    assert kinds.index("task.deferral_poll") < released < worker_end
+    assert [e["releasedBy"] for e in _events(
+        sup.run.root, "task.deferral_released")] == ["condition"]
+
+
+def _stuck_worker(sup, clock, polls, *, slots: bool):
+    """The FIX worker claims nothing and changes nothing, three passes in a
+    row; with `slots` the clock crosses a poll slot during each pass."""
+    real_run = sup.runner.run
+    passes: list[int] = []
+
+    async def stuck(prompt, transcript, **kw):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        if found and found.group(1) == FIX:
+            passes.append(len(polls.calls))
+            if slots:
+                clock.now += 31
+                await _let_callbacks_run()
+            return _ok("no progress.\n" + json.dumps({"verdict": "no_verdict"}))
+        return await real_run(prompt, transcript, **kw)
+
+    sup.runner.run = stuck  # type: ignore[method-assign]
+    return passes
+
+
+def _stagnant_run(tmp_path, *, deferred: bool):
+    clock = Clock()
+    polls = Polls(_exit(1))
+    tasks = _tasks(M, FIX)
+    handlers = {"worker": [lambda s, p: _reply(_defer(_cond("30s", "2h")))],
+                "review": [_verified]}
+    if not deferred:
+        tasks = _tasks(FIX)
+        tasks[0]["status"] = "pending"
+    sup = _sup(tmp_path / "run", handlers, tasks, polls, clock,
+               max_approaches=1, dead_end="pause")
+    passes = _stuck_worker(sup, clock, polls, slots=deferred)
+    asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    return sup, polls, passes
+
+
+def test_polls_beside_a_stuck_worker_are_not_progress_for_the_stagnation_count(
+        tmp_path):
+    """The poll's own bookkeeping, written while the worker runs, must not
+    read as that worker's progress: a worker that changes nothing is
+    stagnant after the same number of passes with polls running beside it as
+    without any."""
+    control, _, control_passes = _stagnant_run(tmp_path / "a", deferred=False)
+    sup, polls, passes = _stagnant_run(tmp_path / "b", deferred=True)
+    assert len(polls.calls) >= 3
+    assert len(passes) == len(control_passes) == 3
+    detected = [e["kind"] for e in _events(sup.run.root,
+                                           "dead_end.detected")]
+    assert detected == [e["kind"] for e in _events(control.run.root,
+                                                   "dead_end.detected")] == [
+        "stagnation"]
+    assert (sup.run.read_status().get("state")
+            == control.run.read_status().get("state"))
+
+
+# -- E.2 / Decision 11: one task's bounded poll never holds back another's ---------
+
+CMD_M = "test -f build/m.marker"
+CMD_O = "test -f build/o.marker"
+
+
+class ByCmd:
+    """A poll runner that routes each call by its command to an async
+    handler `(nth call of that command) -> PollResult`, and keeps the
+    order of calls and the bounds it was handed."""
+
+    def __init__(self, routes: dict):
+        self.routes = routes
+        self.calls: list[dict] = []
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        self.calls.append({"cmd": cmd, "bound_s": bound_s, "cwd": cwd})
+        nth = sum(1 for c in self.calls if c["cmd"] == cmd)
+        return await self.routes[cmd](nth)
+
+    def count(self, cmd: str) -> int:
+        return sum(1 for c in self.calls if c["cmd"] == cmd)
+
+
+def _returns(*codes: int):
+    async def handler(nth):
+        return _exit(codes[min(nth, len(codes)) - 1])
+    return handler
+
+
+def _held_first(gate: list, then: int = 0, first: int = 1):
+    """The first poll waits until `gate[0]` is set (it runs as long as the
+    test keeps it held, inside its bound); later polls return `then`."""
+    async def handler(nth):
+        if nth == 1:
+            await gate[0].wait()
+            return _exit(first, "slow check")
+        return _exit(then)
+    return handler
+
+
+def _two_deferred(tmp_path, polls: ByCmd, clock: Clock, *, cond_m, cond_o,
+                  with_worker: bool = True) -> LoopSupervisor:
+    """M and OTHER are deferred on their own `until.cmd` at NOW; with
+    `with_worker`, FIX's worker is then selected (and made long by the
+    caller)."""
+    ids = (M, OTHER, FIX) if with_worker else (M, OTHER)
+    return _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(cond_m)),
+                   lambda s, p: _reply(_defer(cond_o)),
+                   _complete_assigned, _complete_assigned,
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(*ids), polls, clock)
+
+
+def _long_fix_worker(sup, clock, offsets, seen, *, tail=None) -> None:
+    """FIX's worker stays in its iteration across `offsets`, collecting
+    `(offset, M's record, OTHER's record, poll calls so far)` at each."""
+    real_run = sup.runner.run
+
+    async def long_worker(prompt, transcript, **kw):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        if found and found.group(1) == FIX:
+            for offset in offsets:
+                clock.now = NOW + offset
+                await _let_callbacks_run(16)
+                seen[offset] = (_record(sup, M), _record(sup, OTHER),
+                                [c["cmd"] for c in sup._poll_runner.calls])
+            if tail:
+                await tail()
+        return await real_run(prompt, transcript, **kw)
+
+    sup.runner.run = long_worker  # type: ignore[method-assign]
+
+
+def _open(gate: list):
+    async def tail():
+        gate[0].set()
+        await _let_callbacks_run(16)
+    return tail
+
+
+def _run_gated(sup: LoopSupervisor, gate: list) -> str:
+    async def run():
+        gate.append(asyncio.Event())
+        return await asyncio.wait_for(sup._run_job_core(), 30.0)
+    return asyncio.run(run())
+
+
+def _polls_of(sup, task_id):
+    return [(e["pollCount"], e["at"]) for e in _events(
+        sup.run.root, "task.deferral_poll") if e["taskId"] == task_id]
+
+
+def _released(sup):
+    return [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")]
+
+
+def test_a_held_poll_does_not_suppress_another_tasks_slot_beside_a_worker(
+        tmp_path):
+    """The finding's own case: worker FIX active; M's poll runs from +60s to
+    +110s (inside its 60s bound). OTHER's +75s slot is polled at +75s while
+    M's poll still runs, its exit 0 releases OTHER then and there
+    (`releasedBy: "condition"`), and M's poll is recorded on its own return."""
+    gate: list = []
+    clock = Clock()
+    polls = ByCmd({CMD_M: _held_first(gate), CMD_O: _returns(0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("75s", "5m", cmd=CMD_O))
+    seen: dict = {}
+    _long_fix_worker(sup, clock, (60, 75, 101, 110), seen, tail=_open(gate))
+    assert _run_gated(sup, gate) == "succeeded", sup.run.read_status()
+
+    m60, o60, calls60 = seen[60]
+    assert calls60 == [CMD_M] and m60["deferredCondition"]["pollCount"] == 0
+    m75, o75, calls75 = seen[75]
+    assert calls75 == [CMD_M, CMD_O]
+    assert "deferredUntil" not in o75 and "deferredCondition" not in o75
+    assert m75["deferredCondition"]["pollCount"] == 0  # M's poll still runs
+    assert seen[101][0]["deferredCondition"]["pollCount"] == 0
+    assert _polls_of(sup, OTHER)[0] == (1, _at(75))
+    assert _polls_of(sup, M)[0] == (1, _at(60))
+    rows = _events(sup.run.root)
+    order = [(_event_type(r), r.get("taskId")) for r in rows]
+    assert order.index(("task.deferral_released", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+    assert _released(sup)[0] == (OTHER, "condition")
+    # the existing bound, per task: min(pollEvery, 60s)
+    assert {(c["cmd"], c["bound_s"]) for c in polls.calls} == {
+        (CMD_M, 60.0), (CMD_O, 60.0)}
+
+
+def test_another_tasks_deadline_is_honoured_while_a_poll_is_held(tmp_path):
+    """The finding's deadline: OTHER polls every 30s (never met) with a 90s
+    bound; M's poll runs from +60s to +110s. OTHER's +30s and +60s slots are
+    polled on the grid, and at +90s -- with M's poll still running -- OTHER
+    is released as a timeout, once, not after M's poll returns."""
+    gate: list = []
+    clock = Clock()
+    polls = ByCmd({CMD_M: _held_first(gate), CMD_O: _returns(1)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("30s", "90s", cmd=CMD_O))
+    seen: dict = {}
+    _long_fix_worker(sup, clock, (30, 60, 89, 90, 100, 110), seen,
+                     tail=_open(gate))
+    assert _run_gated(sup, gate) == "succeeded", sup.run.read_status()
+
+    assert seen[30][2] == [CMD_O]
+    assert sorted(seen[60][2]) == sorted([CMD_O, CMD_M, CMD_O])
+    assert "deferredUntil" in seen[89][1]
+    m90, o90, _ = seen[90]
+    assert "deferredUntil" not in o90 and "deferredCondition" not in o90
+    assert o90["deferralTimedOut"]["pollCount"] == 2
+    assert m90["deferredCondition"]["pollCount"] == 0  # M's poll still runs
+    assert _polls_of(sup, OTHER) == [(1, _at(30)), (2, _at(60))]
+    timed_out = _events(sup.run.root, "task.deferral_timed_out")
+    assert [(e["taskId"], e["deadlineAt"]) for e in timed_out] == [
+        (OTHER, _at(90))]
+    order = [(_event_type(r), r.get("taskId"))
+             for r in _events(sup.run.root)]
+    assert order.index(("task.deferral_timed_out", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+    assert _released(sup).count((OTHER, "timeout")) == 1
+    assert not any(t == OTHER and by == "condition"
+                   for t, by in _released(sup))
+
+
+def test_every_slot_of_another_task_is_polled_across_one_held_poll(tmp_path):
+    """Not the finding's own example, the same rule: M's poll is held from
+    +60s to +119s; OTHER, every 30s and never met, is polled at +60s and
+    again at +90s -- two of its slots inside that one poll -- and its record
+    keeps the grid (pollCount 3 with +30s, nextPollAt +120s) before M's
+    poll is in."""
+    gate: list = []
+    clock = Clock()
+    polls = ByCmd({CMD_M: _held_first(gate), CMD_O: _returns(1, 1, 1, 0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("30s", "5m", cmd=CMD_O))
+    seen: dict = {}
+    _long_fix_worker(sup, clock, (30, 60, 90, 119), seen, tail=_open(gate))
+    assert _run_gated(sup, gate) == "succeeded", sup.run.read_status()
+
+    m119, o119, calls = seen[119]
+    assert calls.count(CMD_O) == 3 and calls.count(CMD_M) == 1
+    cond = o119["deferredCondition"]
+    assert cond["pollCount"] == 3 and cond["nextPollAt"] == _at(120)
+    assert m119["deferredCondition"]["pollCount"] == 0
+    assert _polls_of(sup, OTHER)[:3] == [(1, _at(30)), (2, _at(60)),
+                                         (3, _at(90))]
+    assert _polls_of(sup, M)[0] == (1, _at(60))
+
+
+def test_a_held_poll_in_the_idle_wait_does_not_suppress_another_tasks_slot(
+        tmp_path):
+    """Not the finding's own example, the same rule with no hat running:
+    every task is deferred, so the loop waits for the first poll slot (M at
+    +60s) and polls it. While that poll runs to +110s, OTHER's +75s slot is
+    polled and its exit 0 releases OTHER before M's poll returns."""
+    clock = Clock()
+    during: dict = {}
+
+    async def slow_m(nth):
+        if nth == 1:
+            clock.now = NOW + 75
+            await _let_callbacks_run(16)
+            during["other"] = _record(sup, OTHER)
+            during["calls"] = [c["cmd"] for c in polls.calls]
+            clock.now = NOW + 110
+            return _exit(1, "slow check")
+        return _exit(0)
+
+    polls = ByCmd({CMD_M: slow_m, CMD_O: _returns(0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("75s", "5m", cmd=CMD_O),
+                        with_worker=False)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+
+    assert during["calls"] == [CMD_M, CMD_O]
+    assert "deferredUntil" not in during["other"]
+    assert _polls_of(sup, OTHER)[0] == (1, _at(75))
+    assert _polls_of(sup, M)[0] == (1, _at(60))
+    assert _released(sup)[0] == (OTHER, "condition")
+    assert (M, "condition") in _released(sup)
+
+
+# -- E.2 / Decision 11 (retry 2): a held poll never suppresses a repeat slot or
+# a deadline -- in the idle wait, nor while an ending iteration drains it ------
+
+
+def _stepping(clock: Clock, steps, during: dict, sup_box: list, *,
+              then: int = 1, before=None):
+    """A first poll that runs while the clock steps through `steps` (seconds
+    after NOW), the event loop serving the other tasks at each step and
+    `during[step]` collecting `(M's record, OTHER's record, poll cmds so
+    far)`; it returns at the last step with exit 1. Later polls return
+    `then`. `before` is awaited first (e.g. until the worker has ended)."""
+    async def handler(nth):
+        if nth > 1:
+            return _exit(then)
+        if before is not None:
+            await before()
+        sup = sup_box[0]
+        for step in steps:
+            clock.now = NOW + step
+            await _let_callbacks_run(24)
+            during[step] = (_record(sup, M), _record(sup, OTHER),
+                            [c["cmd"] for c in sup._poll_runner.calls])
+        return _exit(1, "slow check")
+    return handler
+
+
+def _order(sup) -> list[tuple[str, str]]:
+    return [(_event_type(r), r.get("taskId")) for r in _events(sup.run.root)]
+
+
+def test_the_idle_wait_polls_every_repeat_slot_across_a_held_poll(tmp_path):
+    """The finding's idle case: no hat runs. M's poll runs from +64s to
+    +116s. OTHER (every 32s, never met, bound +103s) is polled at +32s, +64s
+    AND its +96s slot -- the one a once-per-call pass skipped -- and its
+    +103s timeout records pollCount 3, all before M's poll returns."""
+    clock = Clock()
+    during: dict = {}
+    box: list = []
+    polls = ByCmd({CMD_M: _stepping(clock, (64, 96, 103, 116), during, box,
+                                    then=0),
+                   CMD_O: _returns(1)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("64s", "5m", cmd=CMD_M),
+                        cond_o=_cond("32s", "103s", cmd=CMD_O),
+                        with_worker=False)
+    box.append(sup)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+
+    assert _polls_of(sup, OTHER) == [(1, _at(32)), (2, _at(64)), (3, _at(96))]
+    m96, o96, calls96 = during[96]
+    assert calls96.count(CMD_O) == 3 and calls96.count(CMD_M) == 1
+    assert o96["deferredCondition"]["pollCount"] == 3
+    assert m96["deferredCondition"]["pollCount"] == 0  # M's poll still runs
+    _, o103, _ = during[103]
+    assert "deferredUntil" not in o103
+    assert o103["deferralTimedOut"]["pollCount"] == 3
+    timed_out = _events(sup.run.root, "task.deferral_timed_out")
+    assert [(e["taskId"], e["deadlineAt"], e["pollCount"])
+            for e in timed_out] == [(OTHER, _at(103), 3)]
+    order = _order(sup)
+    assert order.index(("task.deferral_timed_out", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+    assert _polls_of(sup, M)[0] == (1, _at(64))
+    assert (M, "condition") in _released(sup)
+
+
+def test_the_idle_wait_releases_on_a_repeat_slot_met_during_a_held_poll(
+        tmp_path):
+    """Not the finding's own example, the same rule: M's poll is held from
+    +60s to +119s with no hat running; OTHER (every 30s) fails at +30s and
+    +60s, and its +90s slot -- a second poll inside the same call -- exits 0
+    and releases it by `condition` then, before M's poll is in."""
+    clock = Clock()
+    during: dict = {}
+    box: list = []
+    polls = ByCmd({CMD_M: _stepping(clock, (60, 90, 119), during, box,
+                                    then=0),
+                   CMD_O: _returns(1, 1, 0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("30s", "5m", cmd=CMD_O),
+                        with_worker=False)
+    box.append(sup)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+
+    assert _polls_of(sup, OTHER) == [(1, _at(30)), (2, _at(60)), (3, _at(90))]
+    _, o90, _ = during[90]
+    assert "deferredUntil" not in o90 and "deferredCondition" not in o90
+    assert during[90][0]["deferredCondition"]["pollCount"] == 0
+    assert _released(sup)[0] == (OTHER, "condition")
+    order = _order(sup)
+    assert order.index(("task.deferral_released", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+
+
+def _worker_then_drain(sup: LoopSupervisor, clock: Clock, offsets,
+                       ended: list) -> None:
+    """FIX's worker stays in its iteration across `offsets`, then returns
+    (setting `ended`) while whatever poll it started keeps running."""
+    real_run = sup.runner.run
+
+    async def long_worker(prompt, transcript, **kw):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        result_is_fix = bool(found and found.group(1) == FIX)
+        if result_is_fix:
+            for offset in offsets:
+                clock.now = NOW + offset
+                await _let_callbacks_run(16)
+        result = await real_run(prompt, transcript, **kw)
+        if result_is_fix:
+            ended.append(1)
+        return result
+
+    sup.runner.run = long_worker  # type: ignore[method-assign]
+
+
+def _until(flag: list):
+    async def wait():
+        while not flag:
+            await _let_callbacks_run(1)
+    return wait
+
+
+def test_a_deadline_passing_while_an_ending_iteration_drains_releases_then(
+        tmp_path):
+    """The finding's drain case: FIX's worker starts M's poll at +60s and
+    ends at +65s while it runs; the iteration waits for that poll (to +93s).
+    OTHER (every 30s, never met, bound +73s) is released as a timeout at
+    +73s -- during the drain -- not when M's poll returns."""
+    clock = Clock()
+    during: dict = {}
+    box: list = []
+    ended: list = []
+    polls = ByCmd({CMD_M: _stepping(clock, (73, 93), during, box, then=0,
+                                    before=_until(ended)),
+                   CMD_O: _returns(1)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("30s", "73s", cmd=CMD_O))
+    box.append(sup)
+    _worker_then_drain(sup, clock, (30, 60, 65), ended)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+
+    m73, o73, _ = during[73]
+    assert "deferredUntil" not in o73 and "deferredCondition" not in o73
+    assert o73["deferralTimedOut"]["pollCount"] == 2
+    assert m73["deferredCondition"]["pollCount"] == 0  # still draining
+    assert _polls_of(sup, OTHER) == [(1, _at(30)), (2, _at(60))]
+    timed_out = _events(sup.run.root, "task.deferral_timed_out")
+    assert [(e["taskId"], e["deadlineAt"]) for e in timed_out] == [
+        (OTHER, _at(73))]
+    order = _order(sup)
+    assert order.index(("task.deferral_timed_out", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+    assert _released(sup).count((OTHER, "timeout")) == 1
+
+
+def test_a_slot_coming_due_while_an_ending_iteration_drains_is_polled(
+        tmp_path):
+    """Not the finding's own example, the same rule: the worker ends at +65s
+    while M's poll (from +60s) runs to +110s. OTHER's +90s slot falls inside
+    that drain: it is polled then, its exit 0 releases OTHER by `condition`
+    before M's poll is recorded, and M's poll is still recorded first thing
+    after (the drain waits for it)."""
+    clock = Clock()
+    during: dict = {}
+    box: list = []
+    ended: list = []
+    polls = ByCmd({CMD_M: _stepping(clock, (90, 110), during, box, then=0,
+                                    before=_until(ended)),
+                   CMD_O: _returns(1, 1, 0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("30s", "5m", cmd=CMD_O))
+    box.append(sup)
+    _worker_then_drain(sup, clock, (30, 60, 65), ended)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+
+    _, o90, calls90 = during[90]
+    assert calls90.count(CMD_O) == 3 and calls90.count(CMD_M) == 1
+    assert "deferredUntil" not in o90 and "deferredCondition" not in o90
+    assert during[90][0]["deferredCondition"]["pollCount"] == 0
+    assert _polls_of(sup, OTHER) == [(1, _at(30)), (2, _at(60)), (3, _at(90))]
+    assert _polls_of(sup, M)[0] == (1, _at(60))
+    order = _order(sup)
+    assert order.index(("task.deferral_released", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+    # the existing bound per task, and never two polls of one task at once
+    assert {(c["cmd"], c["bound_s"]) for c in polls.calls} == {
+        (CMD_M, 60.0), (CMD_O, 30.0)}
+
+
+def _deferred_row(tid: str, cmd: str, *, started: float, every: float,
+                  bound: float) -> dict:
+    return {"id": tid, "title": f"task {tid}", "status": "pending",
+            "successCriteria": f"{tid} works", "deferredUntil": _at(bound),
+            "deferredReason": REASON,
+            "deferredCondition": {
+                "cmd": cmd, "pollEvery": every, "max": bound - started,
+                "pollStartedAt": _at(started), "deadlineAt": _at(bound),
+                "pollCount": 0}}
+
+
+def test_no_call_is_held_by_a_poll_it_did_not_start(tmp_path):
+    """The loop owns each poll, not the call that started it: a selection
+    boundary's call waits for M's poll (+60s to +100s) and polls OTHER's
+    +90s slot beside it, but returns once M's is in while OTHER's is still
+    running -- so overlapping polls never hold the loop off selection.
+    OTHER's poll then records itself on its return, and a call made while
+    it runs does not start a second poll of OTHER."""
+    clock = Clock(NOW + 60)
+    gate: list = []
+    box: list = []
+    during: dict = {}
+
+    async def other(nth):
+        await gate[0].wait()
+        return _exit(1, "still red")
+
+    polls = ByCmd({CMD_M: _stepping(clock, (90, 100), during, box),
+                   CMD_O: other})
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               [_deferred_row(M, CMD_M, started=0, every=60, bound=300),
+                _deferred_row(OTHER, CMD_O, started=30, every=60, bound=300)],
+               polls, clock)
+    box.append(sup)
+
+    async def scenario():
+        gate.append(asyncio.Event())
+        assert await sup._poll_deferral_conditions() == []
+        after_call = (_record(sup, M), _record(sup, OTHER),
+                      sorted(sup._poll_futures))
+        clock.now = NOW + 105
+        assert await sup._poll_deferral_conditions() == []
+        again = polls.count(CMD_O)
+        gate[0].set()
+        await _let_callbacks_run(16)
+        return after_call, again
+
+    (m_rec, o_rec, running), again = asyncio.run(scenario())
+    assert during[90][2] == [CMD_M, CMD_O]
+    assert m_rec["deferredCondition"]["pollCount"] == 1
+    assert m_rec["deferredCondition"]["nextPollAt"] == _at(120)
+    assert o_rec["deferredCondition"]["pollCount"] == 0
+    assert running == [OTHER]
+    assert again == 1
+    cond = _record(sup, OTHER)["deferredCondition"]
+    assert cond["pollCount"] == 1 and cond["lastPollAt"] == _at(90)
+    assert cond["nextPollAt"] == _at(150)
+    assert sup._poll_futures == {}
+
+
+# -- E.2 / Decision 11: the next slot is strictly after the poll, on the exact grid ---
+
+
+def _at_us(offset_us: int) -> str:
+    """`NOW + offset_us` microseconds as the engine persists a moment with a
+    fraction (ISO-8601 UTC to the microsecond), computed in integers."""
+    whole, frac = divmod(int(NOW) * 1_000_000 + offset_us, 1_000_000)
+    stamp = utc_from_epoch(whole)
+    return stamp if frac == 0 else f"{stamp[:-1]}.{frac:06d}Z"
+
+
+def _m_polls(sup: LoopSupervisor) -> list[str]:
+    return [e["at"] for e in _events(sup.run.root, "task.deferral_poll")
+            if e["taskId"] == M]
+
+
+def test_a_30100_ms_cadence_polls_each_slot_once_beside_a_worker(tmp_path):
+    """The finding's probe (cure-01-03 at ad152150c): poll every 30100 ms,
+    the first poll fails, the second succeeds. With the other worker active
+    at +30.1, +30.1, +45, +60.1, +60.2 and +60.2s, exactly one poll runs at
+    +30100 ms and one at +60200 ms; after the first, `nextPollAt` is the
+    +60200 ms slot (never `lastPollAt` again) and nothing is released
+    before the second slot, which releases the task by its condition once."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), _exit(0, "ready"),
+        cond=_cond("30.1s", "5m"), offsets=(30.1, 30.1, 45, 60.1, 60.2, 60.2))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 1, 1, 2, 2]
+    for _, rec in seen[:4]:
+        cond = rec["deferredCondition"]
+        assert "deferredUntil" in rec
+        assert cond["pollCount"] == 1
+        assert cond["lastPollAt"] == _at_us(30_100_000)
+        assert cond["nextPollAt"] == _at_us(60_200_000)
+    assert all("deferredUntil" not in rec for _, rec in seen[4:])
+    assert _m_polls(sup) == [_at_us(30_100_000), _at_us(60_200_000)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+def test_a_late_poll_on_a_fractional_grid_waits_for_the_next_grid_slot(
+        tmp_path):
+    """Beyond the probe: the deferral starts at +0.4s (slots +30.5, +60.6,
+    +90.7s). The poll on slot +30.5s persists +60.6s, and +30.5s again
+    polls nothing. A poll that runs late at +75s persists +90.7s -- the
+    first grid slot strictly after it, not +75s and not +105.1s -- +90.6s
+    polls nothing more, and +90.7s polls the third time, which releases."""
+    clock = Clock(NOW + 0.4)
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30.1s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, (30.5, 30.5, 75, 90.6, 90.7), seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    assert seen[0][1]["deferredCondition"]["pollStartedAt"] == _at_us(400_000)
+    assert [n for n, _ in seen] == [1, 1, 2, 2, 3]
+    for _, rec in seen[:2]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(30_500_000)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(60_600_000)
+    for _, rec in seen[2:4]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(75_000_000)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(90_700_000)
+    assert _m_polls(sup) == [_at_us(30_500_000), _at_us(75_000_000),
+                             _at_us(90_700_000)]
+    assert [e["releasedBy"] for e in _events(
+        sup.run.root, "task.deferral_released")] == ["condition"]
+
+
+@pytest.mark.parametrize("every", [30.1, 30.7, 33.333333, 45.3, 59.9, 30.0])
+@pytest.mark.parametrize("start_us", [0, 400_000, 123_457])
+def test_the_slot_after_a_poll_is_the_next_grid_slot_at_every_index(
+        tmp_path, every, start_us):
+    """The rule itself, at every slot index up to 600 for several fractional
+    cadences and grid origins: a poll recorded ON slot k (the fake clock's
+    float `start + k * every`) persists slot k + 1; a poll one microsecond
+    before slot k persists slot k; one microsecond after it, slot k + 1. The
+    persisted slot is always strictly after the recorded poll time at the
+    microsecond precision the due check compares at."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    every_us = round(every * 1_000_000)
+    cond = {"pollStartedAt": _at_us(start_us), "pollEvery": every}
+    parse = sup._parse_iso_epoch
+    origin = NOW + start_us / 1_000_000
+    first = sup._condition_next_poll_epoch(cond)
+    assert sup._bound_iso(first) == _at_us(start_us + every_us)
+    for k in range(1, 601):
+        slot_k = start_us + k * every_us
+        on = sup._condition_slot_after(cond, origin + k * every, parse)
+        assert sup._bound_iso(on) == _at_us(slot_k + every_us), k
+        assert not sup._at_or_before(on, origin + k * every), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot_k - 1) / 1_000_000, parse)
+        assert sup._bound_iso(before) == _at_us(slot_k), k
+        after = sup._condition_slot_after(
+            cond, NOW + (slot_k + 1) / 1_000_000, parse)
+        assert sup._bound_iso(after) == _at_us(slot_k + every_us), k
+
+
+def _exact_slot_us(start_us: int, every: float, k: int) -> int:
+    """Slot `k` of the ORIGINAL grid in whole microseconds: the cadence as
+    written times `k` plus the start, in exact decimal arithmetic, the
+    absolute sum rounded once (NOW is a whole second, so rounding the sum
+    relative to NOW rounds the absolute moment the same way)."""
+    moment = start_us + Decimal(repr(every)) * k * 1_000_000
+    return int(moment.quantize(Decimal(1), ROUND_HALF_EVEN))
+
+
+@pytest.mark.parametrize("every", [31.2345674, 31.2345676, 30.0000004,
+                                   47.1234567891, 30.0000005, 59.9999996])
+@pytest.mark.parametrize("start_us", [0, 400_000, 123_457])
+def test_a_sub_microsecond_cadence_stays_on_the_original_grid(
+        tmp_path, every, start_us):
+    """The same rule for an accepted cadence finer than a microsecond: the
+    slots are `start + k * pollEvery` rounded once at the due check's
+    microsecond precision, never `k` times a cadence rounded first (that
+    drifts by up to k/2 microseconds: 31.2345674s put slot 2 at +62.469134s
+    instead of +62.469135s). A poll recorded on slot k, one microsecond
+    before it, or one after it persists the first original-grid slot
+    strictly after the recorded poll time, at every index up to 600."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    cond = {"pollStartedAt": _at_us(start_us), "pollEvery": every}
+    parse = sup._parse_iso_epoch
+    first = sup._condition_next_poll_epoch(cond)
+    assert sup._bound_iso(first) == _at_us(_exact_slot_us(start_us, every, 1))
+    for k in range(1, 601):
+        slot_k = _exact_slot_us(start_us, every, k)
+        slot_next = _exact_slot_us(start_us, every, k + 1)
+        on = sup._condition_slot_after(cond, NOW + slot_k / 1e6, parse)
+        assert sup._bound_iso(on) == _at_us(slot_next), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot_k - 1) / 1e6, parse)
+        assert sup._bound_iso(before) == _at_us(slot_k), k
+        after = sup._condition_slot_after(
+            cond, NOW + (slot_k + 1) / 1e6, parse)
+        assert sup._bound_iso(after) == _at_us(slot_next), k
+
+
+def test_a_deadline_on_the_second_exact_slot_of_a_sub_us_cadence_times_out(
+        tmp_path):
+    """The verifier's probe (cure-01-01-4, attempt 1): poll every
+    31.2345674s with the deadline at +62.469135s, the original grid's second
+    slot at microsecond precision. The first poll (+31.234567s) fails and
+    persists +62.469135s; +62.469134s polls nothing; at +62.469135s the
+    deadline and the slot coincide and the deadline wins (tie order), so the
+    task is released once by `timeout` without a second poll."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), _exit(0, "ready"),
+        cond=_cond(31.2345674, "62.469135s"),
+        offsets=(31.234567, 62.469134, 62.469135))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 1]
+    for _, rec in seen[:2]:
+        cond = rec["deferredCondition"]
+        assert cond["deadlineAt"] == _at_us(62_469_135)
+        assert cond["lastPollAt"] == _at_us(31_234_567)
+        assert cond["nextPollAt"] == _at_us(62_469_135)
+    assert "deferredUntil" not in seen[2][1]
+    assert _m_polls(sup) == [_at_us(31_234_567)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+def test_a_cadence_rounding_up_polls_its_second_exact_slot_not_a_us_late(
+        tmp_path):
+    """The other direction of the same drift: 31.2345676s rounds up to
+    31234568us, so the rounded cadence would put slot 2 at +62.469136s; the
+    original grid holds it at +62.469135s. The first poll (+31.234568s)
+    fails, persists +62.469135s, +62.469134s polls nothing, and the poll at
+    +62.469135s succeeds and releases the task by its condition, once."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), _exit(0, "ready"),
+        cond=_cond(31.2345676, "5m"),
+        offsets=(31.234568, 62.469134, 62.469135))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 2]
+    for _, rec in seen[:2]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(31_234_568)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(62_469_135)
+    assert _m_polls(sup) == [_at_us(31_234_568), _at_us(62_469_135)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+def test_a_half_microsecond_tie_on_an_odd_origin_rounds_the_absolute_slot(
+        tmp_path):
+    """The verifier's probe (cure-01-01-4, attempt 2): the deferral starts
+    at +0.700001s and polls every 34.5067895s, so slot 3 is exactly
+    +104.2203695s -- a half-microsecond tie. The due check rounds that
+    absolute moment half-to-even to +104.220370s; rounding the offset
+    first (103520368.5us -> 103520368us) and then adding the odd origin
+    lands on +104.220369s, a microsecond early. With `max` putting the
+    deadline on that same exact slot, the second failed poll persists
+    +104.220370s, +104.220369s polls nothing, and at +104.220370s the
+    deadline wins the tie: one release, by `timeout`, after two polls."""
+    clock = Clock(NOW + 0.700001)
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+            _cond(34.5067895, "103.5203685s"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls,
+                   (35.20679, 69.71358, 104.220369, 104.22037), seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    first = seen[0][1]["deferredCondition"]
+    assert first["pollStartedAt"] == _at_us(700_001)
+    assert first["deadlineAt"] == _at_us(104_220_370)
+    assert [n for n, _ in seen] == [1, 2, 2, 2]
+    for _, rec in seen[1:3]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(69_713_580)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(104_220_370)
+    assert "deferredUntil" not in seen[3][1]
+    assert _m_polls(sup) == [_at_us(35_206_790), _at_us(69_713_580)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+@pytest.mark.parametrize("every", [34.5067895, 45.0000025, 30.0000015,
+                                   30.0000005])
+@pytest.mark.parametrize("start_us", [1, 700_001, 999_999, 2])
+def test_half_microsecond_ties_round_the_absolute_slot_at_every_index(
+        tmp_path, every, start_us):
+    """The same rule at every half-microsecond tie up to slot 600: with an
+    odd (or even) origin and a cadence whose odd multiples end in .5us,
+    each slot is the ABSOLUTE `start + k * pollEvery` rounded half-to-even
+    once -- the moment the due check compares -- never the offset rounded
+    and then shifted by the origin. A poll on slot k, a microsecond before
+    or after it persists the first such slot strictly after it, and a `max`
+    of exactly k cadences puts the deadline on that same slot."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    cond = {"pollStartedAt": _at_us(start_us), "pollEvery": every}
+    parse = sup._parse_iso_epoch
+    ties = 0
+    for k in range(1, 601):
+        exact = start_us + Decimal(repr(every)) * k * 1_000_000
+        slot_k = int(exact.quantize(Decimal(1), ROUND_HALF_EVEN))
+        ties += exact != exact.to_integral_value()
+        slot_next = _exact_slot_us(start_us, every, k + 1)
+        on = sup._condition_slot_after(cond, NOW + slot_k / 1e6, parse)
+        assert sup._bound_iso(on) == _at_us(slot_next), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot_k - 1) / 1e6, parse)
+        assert sup._bound_iso(before) == _at_us(slot_k), k
+        after = sup._condition_slot_after(
+            cond, NOW + (slot_k + 1) / 1e6, parse)
+        assert sup._bound_iso(after) == _at_us(slot_next), k
+    assert ties == 300
+    for k in (1, 2, 3, 7, 599):
+        sup._now_epoch = Clock(NOW + start_us / 1e6)  # type: ignore
+        release, rec = sup._deferred_condition_record(
+            {"until": _cond(every, f"{Decimal(repr(every)) * k}s")})
+        assert rec["deadlineAt"] == _at_us(_exact_slot_us(start_us, every,
+                                                          k)), k
+        assert rec["deadlineAt"] == sup._bound_iso(release), k
+
+
+def test_a_tie_rounding_down_polls_the_slot_rather_than_a_us_late(tmp_path):
+    """The other direction of the half-microsecond tie: the deferral starts
+    at +0.000001s and polls every 30.0000015s, so slot 1 is exactly
+    +30.0000025s, which the due check rounds to +30.000002s (rounding the
+    offset first gives +30.000003s, a microsecond LATE). `max` of 30.000002s
+    puts the deadline at +30.000003s: the poll at +30.000002s runs on its
+    slot, exits 0 and releases the task by its condition before the
+    deadline, once -- it never waits into the deadline and times out."""
+    clock = Clock(NOW + 0.000001)
+    polls = Polls(_exit(0, "ready"))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+            _cond(30.0000015, "30.000002s"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, (30.000001, 30.000002, 30.000003),
+                   seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    assert seen[0][1]["deferredCondition"]["deadlineAt"] == _at_us(30_000_003)
+    assert sup._condition_next_poll_epoch(
+        seen[0][1]["deferredCondition"]) == pytest.approx(
+            NOW + 30.000002, abs=1e-7)
+    assert [n for n, _ in seen] == [0, 1, 1]
+    assert "deferredUntil" in seen[0][1]
+    assert all("deferredUntil" not in rec for _, rec in seen[1:])
+    assert _m_polls(sup) == [_at_us(30_000_002)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+# -- E.2 / Decision 11: a unit-suffixed cadence keeps its exact grid ---------------
+
+
+def _minute_form(tmp_path, polls: Polls) -> LoopSupervisor:
+    """The verifier's probe (cure-01-01-4, attempt 3): the deferral starts
+    at +0.250002s and polls every 0.600000075m -- exactly 36.0000045s,
+    where the float product 0.600000075 * 60 is 36.000004499999996s -- with
+    `max` of 1.800000225m, exactly three cadences."""
+    clock = Clock(NOW + 0.250002)
+    return _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+            _cond("0.600000075m", "1.800000225m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+
+
+def test_a_minute_form_cadence_persists_its_exact_third_slot_and_times_out(
+        tmp_path):
+    """Slot 3 of that grid is exactly +108.2500155s, which the due check
+    rounds to +108.250016s; the float cadence put it at +108.250015s, so a
+    third poll ran a microsecond early and released by its condition. The
+    unit applied exactly, the second failed poll (+72.250011s) persists
+    +108.250016s, +108.250015s polls nothing, and at +108.250016s the
+    deadline (three exact cadences, the same slot) wins the tie: one
+    release, by `timeout`, after two polls."""
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    sup = _minute_form(tmp_path, polls)
+    seen: list = []
+    _active_worker(sup, sup._now_epoch, polls,
+                   (36.250006, 72.250011, 108.250015, 108.250016), seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    first = seen[0][1]["deferredCondition"]
+    assert first["pollStartedAt"] == _at_us(250_002)
+    assert first["pollEvery"] == 36.0000045
+    assert first["pollEveryUs"] == "36000004.5"
+    assert first["deadlineAt"] == _at_us(108_250_016)
+    assert first["lastPollAt"] == _at_us(36_250_006)
+    assert first["nextPollAt"] == _at_us(72_250_011)
+    assert [n for n, _ in seen] == [1, 2, 2, 2]
+    for _, rec in seen[1:3]:
+        assert rec["deferredCondition"]["pollCount"] == 2
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(72_250_011)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(108_250_016)
+    assert "deferredUntil" not in seen[3][1]
+    assert _m_polls(sup) == [_at_us(36_250_006), _at_us(72_250_011)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+def test_a_resumed_engine_keeps_the_exact_minute_form_slot(tmp_path):
+    """The same grid across a restart: two failed polls are recorded, the
+    engine stops, and a new engine process on the same run directory reads
+    only the record. At +108.250015s it polls nothing, at +108.250016s it
+    releases the task once by `timeout`; the third poll never runs."""
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    clock = Clock(NOW + 0.250002)
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               [], polls, clock)
+    release, cond = sup._deferred_condition_record(
+        {"until": _cond("0.600000075m", "1.800000225m")})
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [
+        {"id": M, "title": f"task {M}", "status": "pending",
+         "successCriteria": f"{M} works", "deferredReason": REASON,
+         "deferredUntil": sup._bound_iso(release),
+         "deferredCondition": cond}]})
+    for at in (36.250006, 72.250011):
+        clock.now = NOW + at
+        asyncio.run(sup._poll_deferral_conditions())
+    on_disk = _on_disk(sup)["deferredCondition"]
+    assert on_disk["pollEveryUs"] == "36000004.5"
+    assert on_disk["pollCount"] == 2
+    assert on_disk["nextPollAt"] == _at_us(108_250_016)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    again = _resumed(sup, 108.250015)
+    asyncio.run(again._poll_deferral_conditions())
+    assert len(polls.calls) == 2
+    assert _record(again)["status"] == "pending"
+    assert "deferredCondition" in _record(again)
+    clock.now = NOW + 108.250016
+    asyncio.run(again._poll_deferral_conditions())
+    asyncio.run(again._poll_deferral_conditions())
+    assert len(polls.calls) == 2
+    assert "deferredCondition" not in _record(again)
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+@pytest.mark.parametrize("every,every_us", [
+    ("36.00000450000000001s", "36000004.50000000001"),
+    ("0.60000007500000000001m", "36000004.5000000000006"),
+    ("0.0100000012500000000001h", "36000004.50000000000036"),
+])
+def test_slots_from_a_persisted_record_use_its_exact_cadence(
+        tmp_path, every, every_us):
+    """A cadence written with more digits than a float holds: the record
+    persists it exactly (`pollEveryUs`, a decimal string of microseconds,
+    beside `pollEvery`'s nearest float), and every slot computed from the
+    record read back from disk -- the first slot of a fresh record and the
+    slot after a poll at any index up to 600 -- is the exact absolute
+    `pollStartedAt + k * pollEvery` rounded once. From an odd origin
+    (+0.250001s) slot 3 is +108.25001450...s, just past the
+    half-microsecond tie, so it is +108.250015s; the float cadence
+    (36.0000045s) would land on the tie and round it to +108.250014s."""
+    clock = Clock(NOW + 0.250001)
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), clock)
+    _release, rec = sup._deferred_condition_record(
+        {"until": _cond(every, "2h")})
+    assert rec["pollEveryUs"] == every_us
+    cond = json.loads(json.dumps(rec))
+    parse = sup._parse_iso_epoch
+    exact = Decimal(every_us)
+
+    def slot(k: int) -> int:
+        return int((250_001 + exact * k).quantize(Decimal(1),
+                                                  ROUND_HALF_EVEN))
+
+    assert slot(3) == 108_250_015
+    assert sup._bound_iso(sup._condition_next_poll_epoch(cond)) == _at_us(
+        slot(1))
+    for k in range(1, 601):
+        on = sup._condition_slot_after(cond, NOW + slot(k) / 1e6, parse)
+        assert sup._bound_iso(on) == _at_us(slot(k + 1)), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot(k) - 1) / 1e6, parse)
+        assert sup._bound_iso(before) == _at_us(slot(k)), k
+
+
+def test_a_record_without_a_usable_exact_cadence_reads_poll_every(tmp_path):
+    """A record written before `pollEveryUs` existed, or one whose
+    `pollEveryUs` is not a bare positive finite number of microseconds,
+    reads the cadence from `pollEvery` as the decimal it was written as,
+    so its grid is unchanged; a usable `pollEveryUs` wins over it."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    base = {"pollStartedAt": _at_us(0), "pollEvery": 36.0000045}
+    for bad in (None, "", "abc", "0", "-1", "36000004.5m", "inf",
+                "1e999999999", 36000004.5):
+        cond = dict(base) if bad is None else {**base, "pollEveryUs": bad}
+        assert sup._condition_every_us(cond) == Decimal("36000004.5"), bad
+        assert sup._bound_iso(sup._condition_next_poll_epoch(cond)) == (
+            _at_us(36_000_004)), bad
+    assert sup._condition_every_us(
+        {**base, "pollEveryUs": "36000004.50000000001"}) == Decimal(
+            "36000004.50000000001")
+
+
+# -- a deadline between slots, with a dead deferral-added dependency -----------
+#
+# The review probe of cure-01-01 (at 7b1978c3d): `untilTasks` plus an
+# `until.cmd` polled every 30.1s with `max` 45s, and the task it waits behind
+# dead. After the failed poll at +30.1s the record must name the next grid
+# slot, +60.2s, never +30.1s again, so no extra poll at +30.2s can win as
+# `condition` over the +45s deadline -- live, beside a worker, and after a
+# resume. The deadline releases the task once, by `timeout`, and the dead
+# dependency the deferral added neither parks the plan as unreachable nor
+# keeps gating the released task.
+
+
+def _dead_fix_handlers(sup_ref: dict, assigned: list[str]) -> dict:
+    """Workers that record which task each pass was given. The released
+    task's own pass stops the engine (FIX stays dead, so the plan would
+    otherwise end on a no-task pass); any other task completes."""
+
+    def worker(sup, prompt):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        tid = found.group(1) if found else None
+        assigned.append(tid)
+        if tid in (M, None):
+            sup_ref["sup"]._abort_reason = "test: the released task ran"
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        return _complete(tid)
+
+    return {"worker": [worker] * 6, "review": [_verified]}
+
+
+def _dead_fix_deferral(tmp_path, polls: Polls, clock: Clock, cond: dict, *,
+                       dead: str = "failed", others=(),
+                       assigned: list | None = None) -> LoopSupervisor:
+    """M deferred behind FIX (an edge the deferral adds) and on `cond`,
+    pollStartedAt at the clock; then FIX dies."""
+    ref: dict = {}
+    sup = _sup(tmp_path / "run",
+               _dead_fix_handlers(ref, assigned if assigned is not None
+                                  else []),
+               _tasks(M, FIX, *others), polls, clock)
+    ref["sup"] = sup
+    assert sup._apply_worker_deferred_report(
+        _defer(cond, untilTasks=[FIX]), M) == []
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = dead
+    sup.run.write_tasks(doc)
+    rec = _record(sup)
+    assert rec["deferredBehindAdded"] == [FIX] and FIX in rec["dependsOn"]
+    return sup
+
+
+def _resume_engine(sup: LoopSupervisor, clock: Clock, polls: Polls,
+                   assigned: list[str]) -> LoopSupervisor:
+    """A new engine process on the same run directory: only the record
+    survives."""
+    ref: dict = {}
+    again = _supervisor(sup.run.root, _dead_fix_handlers(ref, assigned))
+    ref["sup"] = again
+    again.iterations_used = 1
+    again._now_epoch = clock  # type: ignore[method-assign]
+    again._deadline_epoch = NOW + 10**9
+    again._poll_runner = polls
+    return again
+
+
+def _assert_one_timeout(sup: LoopSupervisor, deadline: str,
+                        last_exit) -> None:
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    [timed_out] = _events(sup.run.root, "task.deferral_timed_out")
+    assert timed_out["deadlineAt"] == deadline
+    assert timed_out["lastExitCode"] == last_exit
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert not _events(sup.run.root, "task.undeferred")
+    assert not _events(sup.run.root, "dead_end.detected")
+    rec = _record(sup)
+    assert "deferredCondition" not in rec and "deferredUntil" not in rec
+    # only the edge the deferral added is gone: FIX gates M no longer
+    assert FIX not in (rec.get("dependsOn") or [])
+
+
+def _pass_at(sup: LoopSupervisor, clock: Clock, offset_us: int) -> None:
+    clock.now = NOW + offset_us / 1e6
+    asyncio.run(sup._poll_deferral_conditions())
+
+
+@pytest.mark.parametrize("dead", ["failed", "skipped"])
+def test_a_failed_poll_records_the_next_slot_and_the_deadline_wins_live(
+        tmp_path, dead):
+    """The probe, live: the failed poll at +30.1s persists +60.2s; +30.2s
+    and +44.999999s poll nothing and release nothing; the engine's own
+    loop then releases the task at the +45s deadline, once, by
+    `timeout` -- although the dependency it waited behind is dead -- and
+    the task is offered to a worker."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"), _exit(0, "ready"))
+    assigned: list[str] = []
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"),
+                             dead=dead, assigned=assigned)
+    _pass_at(sup, clock, 30_100_000)
+    cond = _on_disk(sup)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(30_100_000)
+    assert cond["nextPollAt"] == _at_us(60_200_000)
+    assert cond["deadlineAt"] == _at_us(45_000_000)
+    for offset_us in (30_200_000, 44_999_999):
+        _pass_at(sup, clock, offset_us)
+        assert len(polls.calls) == 1
+        assert "deferredCondition" in _record(sup), offset_us
+    _go(sup)
+    assert len(polls.calls) == 1
+    assert _m_polls(sup) == [_at_us(30_100_000)]
+    _assert_one_timeout(sup, _at_us(45_000_000), 1)
+    assert assigned == [M]
+
+
+def test_a_resumed_engine_honours_the_recorded_slot_and_the_deadline_wins(
+        tmp_path):
+    """The probe after a resume: the first engine records the failed
+    +30.1s poll and stops; a new engine on the same run directory reads
+    +60.2s from the record, polls nothing at +30.2s or +44.999999s, and its
+    own loop releases the task at +45s, once, by `timeout`."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"), _exit(0, "ready"))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"))
+    _pass_at(sup, clock, 30_100_000)
+    assert _on_disk(sup)["deferredCondition"]["nextPollAt"] == _at_us(
+        60_200_000)
+    assigned: list[str] = []
+    again = _resume_engine(sup, clock, polls, assigned)
+    for offset_us in (30_200_000, 44_999_999):
+        _pass_at(again, clock, offset_us)
+        assert len(polls.calls) == 1
+        assert "deferredCondition" in _record(again), offset_us
+    _go(again)
+    assert len(polls.calls) == 1
+    _assert_one_timeout(again, _at_us(45_000_000), 1)
+    assert assigned == [M]
+
+
+def test_beside_a_worker_the_deadline_between_slots_wins_over_a_dead_dep(
+        tmp_path):
+    """Beyond the probe: the dependency is dead and another task's worker
+    is active across +30.1, +30.2, +44.999999, +45 and +45.5s. One poll
+    runs, at +30.1s; the record names +60.2s until the deadline; at +45s
+    the task is released by `timeout` then and there, once, and the
+    released task is the next one offered."""
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"), _exit(0, "ready"))
+    assigned: list[str] = []
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"),
+                             others=(OTHER,), assigned=assigned)
+    seen: list = []
+    _active_worker(sup, clock, polls,
+                   (30.1, 30.2, 44.999999, 45, 45.5), seen, task=OTHER)
+    _go(sup)
+    assert [n for n, _ in seen] == [1, 1, 1, 1, 1]
+    for _, rec in seen[:3]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(30_100_000)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(60_200_000)
+    assert all("deferredCondition" not in rec for _, rec in seen[3:])
+    assert _m_polls(sup) == [_at_us(30_100_000)]
+    _assert_one_timeout(sup, _at_us(45_000_000), 1)
+    assert assigned == [OTHER, M]
+
+
+def test_a_killed_poll_on_an_odd_origin_resumes_to_a_timeout_at_the_us(
+        tmp_path):
+    """Beyond the probe: the grid starts at +0.400001s (slots +30.500001,
+    +60.600001s) and the bound is +50.400001s. The first poll is killed
+    for overrunning; it persists +60.600001s. A resumed engine polls and
+    releases nothing at +50.400000s; at +50.400001s the deadline releases
+    the task once, by `timeout`, carrying the killed poll's exit code."""
+    clock = Clock(NOW + 0.400001)
+    polls = Polls(PollResult(None, True, "still running"), _exit(0))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "50s"))
+    assert _on_disk(sup)["deferredCondition"]["pollStartedAt"] == _at_us(
+        400_001)
+    _pass_at(sup, clock, 30_500_000)
+    assert not polls.calls  # a microsecond before the first slot
+    _pass_at(sup, clock, 30_500_001)
+    cond = _on_disk(sup)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(30_500_001)
+    assert cond["lastExitCode"] is None
+    assert cond["nextPollAt"] == _at_us(60_600_001)
+    assert cond["deadlineAt"] == _at_us(50_400_001)
+    again = _resume_engine(sup, clock, polls, [])
+    _pass_at(again, clock, 50_400_000)
+    assert len(polls.calls) == 1 and "deferredCondition" in _record(again)
+    _pass_at(again, clock, 50_400_001)
+    _pass_at(again, clock, 50_400_002)
+    assert len(polls.calls) == 1
+    _assert_one_timeout(again, _at_us(50_400_001), None)
+
+
+def test_a_resumed_engine_polls_a_slot_due_before_the_deadline_never_early(
+        tmp_path):
+    """Beyond the probe: the bound (+75s) lies after the second slot. A
+    resumed engine reads +60.2s from the record: +60.199999s polls nothing,
+    +60.2s polls (and fails), persisting +90.3s -- the first slot strictly
+    after it -- and +75s, between that slot and the next, releases the task
+    once, by `timeout`, with the dependency dead."""
+    clock = Clock()
+    polls = Polls(_exit(1, "no"), _exit(2, "still no"), _exit(0, "ready"))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "75s"))
+    _pass_at(sup, clock, 30_100_000)
+    again = _resume_engine(sup, clock, polls, [])
+    _pass_at(again, clock, 60_199_999)
+    assert len(polls.calls) == 1
+    _pass_at(again, clock, 60_200_000)
+    assert len(polls.calls) == 2
+    cond = _on_disk(again)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(60_200_000)
+    assert cond["nextPollAt"] == _at_us(90_300_000)
+    _pass_at(again, clock, 74_999_999)
+    assert len(polls.calls) == 2 and "deferredCondition" in _record(again)
+    _pass_at(again, clock, 75_000_000)
+    assert len(polls.calls) == 2
+    assert _m_polls(again) == [_at_us(30_100_000), _at_us(60_200_000)]
+    _assert_one_timeout(again, _at_us(75_000_000), 2)
+
+
+def test_a_resumed_engine_that_missed_a_slot_polls_late_and_keeps_the_grid(
+        tmp_path):
+    """Beyond the probe: the engine stopped before the +30.1s slot was
+    polled. Resumed at +31.7s, it polls once then (late, never early) and
+    persists +60.2s -- the first grid slot strictly after the poll, not
+    +61.8s and not +31.7s again -- so +31.8s and +44.999999s poll nothing,
+    and +45s releases the task once, by `timeout`."""
+    clock = Clock()
+    polls = Polls(_exit(1, "no"), _exit(0, "ready"))
+    sup = _dead_fix_deferral(tmp_path, polls, clock, _cond("30.1s", "45s"))
+    again = _resume_engine(sup, clock, polls, [])
+    _pass_at(again, clock, 31_700_000)
+    assert len(polls.calls) == 1
+    cond = _on_disk(again)["deferredCondition"]
+    assert cond["lastPollAt"] == _at_us(31_700_000)
+    assert cond["nextPollAt"] == _at_us(60_200_000)
+    for offset_us in (31_800_000, 44_999_999):
+        _pass_at(again, clock, offset_us)
+    assert len(polls.calls) == 1
+    _pass_at(again, clock, 45_000_000)
+    assert len(polls.calls) == 1
+    _assert_one_timeout(again, _at_us(45_000_000), 1)

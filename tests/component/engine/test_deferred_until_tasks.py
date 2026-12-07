@@ -718,13 +718,18 @@ def test_a_time_only_deferral_is_unchanged_and_carries_no_task_fields(tmp_path):
     assert _of(sup.run.root, "task.deferred_until_tasks") == []
 
 
-def test_untiltasks_and_until_are_not_combined(tmp_path):
-    sup = _sup(tmp_path, [_task(status="in-progress"), _task(F1)])
-    errors = sup._apply_worker_deferred_report(
-        _defer(F1, until="2099-01-01T00:00:00Z"), M)
-    assert errors and "not both" in errors[0]
-    assert "deferredBehind" not in _by_id(sup)[M]
-
+def test_untiltasks_takes_a_time_string_until_as_its_time_bound(tmp_path):
+    """The 0.41.0 text refused this ("not both"); the time string is now the
+    deferral's time bound, an independent release condition beside the tasks.
+    Covered end to end by tests/component/engine/
+    test_deferred_tasks_time_bound.py."""
+    sup = _sup(tmp_path, [_task(status="in-progress"), _task(F1)],
+               job_timeout_s=10**10)
+    assert sup._apply_worker_deferred_report(
+        _defer(F1, until="2099-01-01T00:00:00Z"), M) == []
+    m = _by_id(sup)[M]
+    assert m["deferredBehind"] == [F1]
+    assert m["deferredUntil"] == "2099-01-01T00:00:00Z"
 
 
 def test_worker_md_teaches_untiltasks_and_its_cap():
