@@ -336,10 +336,16 @@ continues on the same schedule. The loop keeps that schedule while a hat
 iteration is awaited (`_condition_polls_beside` runs a ticker around the
 runner call): due slots are polled, arbitrated and committed beside the hat,
 and a poll still running when the iteration ends is recorded first. Each task's
-poll runs as its own coroutine (`_poll_one_condition`), so while one task's
-bounded poll runs, `_poll_deferral_conditions` still starts every other task's
-due slot and releases every other task whose bound passes; a selection boundary
-or the deferred wait polls a task at most once per call. That
+poll runs as its own future, owned by the loop (`_poll_futures`, at most one
+per task) rather than by the call that started it, and records and arbitrates
+its own result when it returns (`_poll_one_condition`). While
+`_poll_deferral_conditions` waits -- at a selection boundary or in the deferred
+wait for the polls its first pass started, beside a hat until the iteration
+ends and then for the polls running at that moment -- it starts every due slot,
+repeat slots included, of each task whose poll is not running, and releases
+each such task whose bound passes. A poll still running when that wait ends
+records itself later (the deferred wait waits for it, keeping the same cadence),
+so overlapping polls never hold the loop off selection. That
 bookkeeping is left out of the worker's no-progress diff. Exit 0, the deadline (`releasedBy: "timeout"`,
 `deferralTimedOut` kept for the task's next prompt) or the operator's undefer
 releases it. The undefer route only queues the release with its acceptance

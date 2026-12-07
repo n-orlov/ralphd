@@ -433,6 +433,15 @@ class LoopSupervisor:
         # stagnation diff does not read a poll's bookkeeping as progress.
         self._poll_beside_depth = 0
         self._poll_touched: set[str] = set()
+        # The loop's running polls, one per task at most: a poll belongs to
+        # the loop, not to the call that started it, so no call is held by
+        # one and no other task's slot or bound waits for it. `_poll_bell`
+        # rings when one finishes; a fault recording one waits in
+        # `_poll_failures` for the next caller to raise.
+        self._poll_futures: dict[str, asyncio.Future] = {}
+        self._poll_future_ids: dict[asyncio.Future, str] = {}
+        self._poll_failures: list[BaseException] = []
+        self._poll_bell = asyncio.Event()
         # Decision 10: stamp the moment a deferral's `untilTasks` came to be
         # satisfied, on every tasks.json write, so the first trigger met wins
         # whenever the loop gets round to observing it.
@@ -5369,7 +5378,12 @@ class LoopSupervisor:
             state = self._promote_recorded_finishing_state(status)
         else:
             while True:
-                state = await self._run_job_core()
+                try:
+                    state = await self._run_job_core()
+                finally:
+                    # E.2: a poll is the loop's own, not any call's; none
+                    # outlives the job.
+                    await self._abandon_condition_polls()
                 if not (self.cfg.reflect and state != EXHAUSTED_STATE):
                     break
                 spent = await self._run_reflection()
@@ -8605,7 +8619,8 @@ class LoopSupervisor:
 
     async def _poll_deferral_conditions(
             self, force: dict[str, str] | None = None, *,
-            stop: asyncio.Event | None = None) -> list[str]:
+            stop: asyncio.Event | None = None,
+            own_in_flight: bool = False) -> list[str]:
         """E.2-E.6 (#329): act on every pending task deferred on an
         `until.cmd`. A task past its release deadline (`max` or
         `deferredUntil`, whichever came first) is released as a timeout;
@@ -8617,90 +8632,129 @@ class LoopSupervisor:
         task id to `"poll"` or `"timeout"` for the deferred wait, which
         slept to exactly that moment (so a fake clock need not move).
 
-        E.2 / Decision 11: each task's poll runs on its own. While one is
-        running (it may take its whole bound), every OTHER deferral keeps
-        its poll slots and its bound: a slot that comes due starts that
-        task's poll beside it, a bound that passes releases that task then,
-        and each poll is recorded and arbitrated the moment it returns. The
-        running task's own bound is checked when its poll returns (SPEC).
-        Without `stop` (a selection boundary, the deferred wait) a task is
-        polled at most once per call, so the call ends once the polls it
-        started are in; with `stop` (the ticker beside a hat) a task is
-        polled on every slot until `stop` is set, after which no poll starts
-        and the running ones finish and are recorded. Returns the ids
-        released."""
-        pending_force = dict(force or {})
+        E.2 / Decision 11: each poll is the loop's own (`_poll_futures`),
+        not this call's, and records and arbitrates its result on the loop
+        thread the moment it returns. While this call waits, every task
+        whose poll is not running keeps its poll slots and its bound: a
+        slot that comes due starts that task's poll, a bound that passes
+        releases that task then -- however long another poll runs, and also
+        while the call is draining. The running task's own bound is checked
+        when its poll returns (SPEC). The call waits only for the polls it
+        must: without `stop` (a selection boundary, the deferred wait),
+        those its first pass started (plus, with `own_in_flight`, the ones
+        already running); with `stop` (the ticker beside a hat), none until
+        `stop` is set, then the ones running at that moment. A poll started
+        while it waited and still running when it returns goes on and
+        records itself. So no call is held longer than one poll bound, and
+        no slot or bound waits for it. Returns the ids released."""
         released: list[str] = []
-        in_flight: dict[str, asyncio.Future] = {}
-        polled: set[str] = set()
-        failure: BaseException | None = None
+        owned: dict[asyncio.Future, str] = {}
+        if own_in_flight:
+            owned.update((f, t) for t, f in self._poll_futures.items())
+        if stop is None:
+            owned.update(self._start_due_condition_polls(force or {},
+                                                         released))
+        elif not stop.is_set():
+            # The ticker's first look: nothing if the hat already ended.
+            self._start_due_condition_polls({}, released)
+        draining = stop is None
 
-        def stopping() -> bool:
-            return failure is not None or (stop is not None and stop.is_set())
+        def finished() -> bool:
+            nonlocal draining
+            if not draining and stop is not None and stop.is_set():
+                # The hat's iteration ended: wait for the polls running now
+                # (each is bounded), keeping the cadence while they run; no
+                # poll starts once they are in.
+                draining = True
+                owned.update((f, t) for t, f in self._poll_futures.items())
+            return draining and all(f.done() for f in owned)
 
-        try:
-            while True:
-                if not stopping():
-                    starts = self._condition_poll_pass(
-                        pending_force, skip=set(in_flight),
-                        bound_only=polled if stop is None else set(),
-                        released=released)
-                    pending_force = {}
-                    for tid, cond, at in starts:
-                        polled.add(tid)
-                        self._poll_touched.add(tid)
-                        in_flight[tid] = asyncio.ensure_future(
-                            self._poll_one_condition(tid, cond, at))
-                if not in_flight:
-                    break
-                extra: list[asyncio.Future] = []
-                if not stopping():
-                    wake = self._next_condition_wake_epoch(
-                        self._poll_touched, skip=set(in_flight),
-                        bound_only=polled if stop is None else set())
-                    if wake is not None:
-                        extra.append(asyncio.ensure_future(asyncio.sleep(
-                            max(0.0, wake - self._now_epoch()))))
-                    if stop is not None:
-                        extra.append(asyncio.ensure_future(stop.wait()))
-                await asyncio.wait(set(in_flight.values()) | set(extra),
+        while not finished():
+            self._poll_bell.clear()
+            waiters: list[asyncio.Future] = [
+                asyncio.ensure_future(self._poll_bell.wait())]
+            wake = self._next_condition_wake_epoch(
+                self._poll_touched, skip=set(self._poll_futures))
+            if wake is not None:
+                waiters.append(asyncio.ensure_future(asyncio.sleep(
+                    max(0.0, wake - self._now_epoch()))))
+            if not draining:
+                waiters.append(asyncio.ensure_future(stop.wait()))
+            try:
+                await asyncio.wait(waiters,
                                    return_when=asyncio.FIRST_COMPLETED)
-                for waiter in extra:
+            finally:
+                for waiter in waiters:
                     waiter.cancel()
-                await asyncio.gather(*extra, return_exceptions=True)
-                for tid, fut in list(in_flight.items()):
-                    if not fut.done():
-                        continue
-                    del in_flight[tid]
-                    if fut.cancelled():
-                        failure = failure or asyncio.CancelledError()
-                    elif fut.exception() is not None:
-                        failure = failure or fut.exception()
-                    elif fut.result():
-                        released.append(tid)
-        except BaseException:
-            # Abandoned (the run is ending): no poll outlives the call; each
-            # one's runner kills its process group on cancel.
-            for fut in in_flight.values():
-                fut.cancel()
-            await asyncio.gather(*in_flight.values(), return_exceptions=True)
-            raise
-        if failure is not None:
+                await asyncio.gather(*waiters, return_exceptions=True)
+            self._raise_poll_failure()
+            if not finished():
+                self._start_due_condition_polls({}, released)
+        self._raise_poll_failure()
+        for fut, tid in owned.items():
+            if not fut.cancelled() and fut.exception() is None and fut.result():
+                released.append(tid)
+        return list(dict.fromkeys(released))
+
+    def _start_due_condition_polls(self, force: dict[str, str],
+                                   released: list[str],
+                                   ) -> dict[asyncio.Future, str]:
+        """One pass (`_condition_poll_pass`, which commits every trigger
+        already met into `released`), then start each due poll as the loop's
+        own future. Returns the futures started, with their task ids."""
+        started: dict[asyncio.Future, str] = {}
+        for tid, cond, at in self._condition_poll_pass(
+                force, skip=set(self._poll_futures), released=released):
+            self._poll_touched.add(tid)
+            fut = asyncio.ensure_future(self._poll_one_condition(tid, cond, at))
+            self._poll_futures[tid] = fut
+            self._poll_future_ids[fut] = tid
+            fut.add_done_callback(self._poll_finished)
+            started[fut] = tid
+        return started
+
+    def _poll_finished(self, fut: asyncio.Future) -> None:
+        """A poll's future is done (recorded, or failed): drop it from the
+        loop's running set, keep a failure for the next waiter to raise, and
+        ring the bell so whoever waits recomputes its next moment."""
+        tid = self._poll_future_ids.pop(fut, None)
+        if tid is not None and self._poll_futures.get(tid) is fut:
+            del self._poll_futures[tid]
+        if not fut.cancelled() and fut.exception() is not None:
+            self._poll_failures.append(fut.exception())
+        self._poll_bell.set()
+
+    def _raise_poll_failure(self) -> None:
+        """Raise the first failure a poll left behind (its runner faults are
+        already a not-met poll; this is a fault recording it)."""
+        if self._poll_failures:
+            failure = self._poll_failures.pop(0)
+            self._poll_failures.clear()
             raise failure
-        return released
+
+    async def _abandon_condition_polls(self) -> None:
+        """The run is ending: no poll outlives it. Each runner kills its
+        process group on cancel."""
+        futures = list(self._poll_futures.values())
+        for fut in futures:
+            fut.cancel()
+        if futures:
+            await asyncio.gather(*futures, return_exceptions=True)
+        self._poll_futures.clear()
+        self._poll_future_ids.clear()
+        self._poll_failures.clear()
 
     def _condition_poll_pass(
             self, force: dict[str, str], *, skip: set[str],
-            bound_only: set[str], released: list[str],
+            released: list[str],
     ) -> list[tuple[str, dict, float]]:
         """One pass over the pending `until.cmd` deferrals, on the loop
         thread: a trigger already met (the bound, the tasks it waits behind,
         an operator request; the earliest wins) is committed now and its id
         added to `released`; a task whose poll slot is due is returned as
         `(id, condition, slot)` for the caller to poll. Tasks in `skip` (a
-        poll of theirs is running) are left alone; tasks in `bound_only`
-        (already polled by this call) are released when a trigger is met but
-        not polled again."""
+        poll of theirs is running; its return checks their bound) are left
+        alone."""
         doc = self.run.read_tasks()
         status_by_id = {str(t.get("id")): t.get("status", "pending")
                         for t in doc.get("tasks", []) if isinstance(t, dict)}
@@ -8730,8 +8784,6 @@ class LoopSupervisor:
                 if self._commit_release(tid, win[0], fields={}):
                     released.append(tid)
                 continue
-            if tid in bound_only:
-                continue
             if not (mode == "poll" or self._at_or_before(next_at, now)):
                 continue
             starts.append((tid, dict(cond), max(next_at, now)))
@@ -8754,6 +8806,9 @@ class LoopSupervisor:
         # else runs (the tail, the poll event, the re-read of tasks.json),
         # so time spent recording the poll never counts against it.
         done = max(self._now_epoch(), at)
+        # Whichever iteration is running now sees this poll's bookkeeping
+        # (the poll may have started before that iteration did).
+        self._poll_touched.add(tid)
         tail = deferral_poll.output_tail(result.output)
         count = int(cond.get("pollCount") or 0) + 1
         self.run.emit("task.deferral_poll", taskId=tid, pollCount=count,
@@ -8815,14 +8870,13 @@ class LoopSupervisor:
                                          and str(t.get("id")) in ids)]}
 
     def _next_condition_wake_epoch(
-            self, touched: set[str], *, skip: set[str] = frozenset(),
-            bound_only: set[str] = frozenset()) -> float | None:
+            self, touched: set[str], *,
+            skip: set[str] = frozenset()) -> float | None:
         """The earliest moment a pending `until.cmd` deferral needs the
         loop: its next poll slot or its release bound, whichever is first.
         None when no such deferral is pending. Tasks in `skip` (a poll of
-        theirs is running; its return is their next moment) are left out;
-        for tasks in `bound_only` only the bound counts. The ids seen are
-        added to `touched`."""
+        theirs is running; its return is their next moment) are left out.
+        The ids seen are added to `touched`."""
         best: float | None = None
         for t in self.run.read_tasks().get("tasks", []):
             if (not isinstance(t, dict)
@@ -8836,9 +8890,8 @@ class LoopSupervisor:
                 continue
             try:
                 bound = self._condition_bound_epoch(t)
-                wake = (bound if tid in bound_only else
-                        min(self._condition_next_poll_epoch(
-                                t[self.DEFERRED_CONDITION_FIELD]), bound))
+                wake = min(self._condition_next_poll_epoch(
+                    t[self.DEFERRED_CONDITION_FIELD]), bound)
             except (KeyError, TypeError, ValueError):
                 continue
             if wake is None:
@@ -8850,30 +8903,14 @@ class LoopSupervisor:
 
     async def _condition_poll_ticker(self, stop: asyncio.Event) -> None:
         """Poll the pending `until.cmd` deferrals on their own schedule
-        until `stop` is set, whatever hat iteration is running: sleep to the
-        earliest poll slot or bound, then run `_poll_deferral_conditions`
-        (which polls each due task on its own, keeps every other task's
-        slots and bound while a poll runs, arbitrates every trigger and
-        commits the one release), all on the loop thread. A poll already running when `stop` is set
-        finishes and is recorded first; it is never abandoned."""
-        while not stop.is_set():
-            wake = self._next_condition_wake_epoch(self._poll_touched)
-            if wake is None:
-                return
-            timer = asyncio.ensure_future(
-                asyncio.sleep(max(0.0, wake - self._now_epoch())))
-            stopper = asyncio.ensure_future(stop.wait())
-            _, pending = await asyncio.wait(
-                {timer, stopper}, return_when=asyncio.FIRST_COMPLETED)
-            for leftover in pending:
-                leftover.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            if stop.is_set():
-                return
-            if self._at_or_before(wake, self._now_epoch()):
-                # Each task's poll runs on its own inside this call, so one
-                # bounded poll never holds back another task's slot or bound.
-                await self._poll_deferral_conditions(stop=stop)
+        until `stop` is set, whatever hat iteration is running: one
+        `_poll_deferral_conditions(stop=...)` call, which sleeps to the
+        earliest poll slot or bound of every task whose poll is not running,
+        starts each due poll on its own, arbitrates every trigger and
+        commits the one release, all on the loop thread. When `stop` is set
+        it waits for the polls running then (bounded), keeping every other
+        slot and bound meanwhile; a poll is never abandoned."""
+        await self._poll_deferral_conditions(stop=stop)
 
     @contextlib.asynccontextmanager
     async def _condition_polls_beside(self):
@@ -9062,6 +9099,14 @@ class LoopSupervisor:
         exhaustion exactly as any other "nothing selectable" pass
         already does.
         """
+        if self._poll_futures:
+            # E.2: a task's poll is still running (started beside the last
+            # hat, or while an earlier call waited). Its slot is not a wake
+            # moment and its return may release a task: wait for those polls
+            # (each bounded) while every other slot and bound keeps its
+            # moment, then re-enter dispatch.
+            await self._poll_deferral_conditions(own_in_flight=True)
+            return True
         deferred = self._pending_deferred_tasks(tasks_doc)
 
         def _wake(t: dict) -> tuple[float, str]:
@@ -13360,7 +13405,8 @@ class LoopSupervisor:
             # hook, engine-owned and outside the workspace, runs the same
             # scanner and refuses the transfer on a hit.
             self._install_commit_scan_push_gate(head_before)
-            self._poll_touched = set()
+            # A poll still running from before this iteration is touched too.
+            self._poll_touched = set(self._poll_futures)
             result = await self._run_worker_iteration(extra, worker_tier,
                                                        task_id=assigned_id)
             head_after = self._workspace_head_sha()
