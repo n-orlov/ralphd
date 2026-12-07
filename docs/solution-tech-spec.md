@@ -433,7 +433,11 @@ flowchart TD
     Steer --> Work
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
-    Work -->|"plan complete, blocked, doomed, or petition-held"| Review["Whole-result review"]
+    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held"| Review["Whole-result review"]
+    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass)"| DeadEnd["Dead-end handling: resolver, or park under pause"]
+    DeadEnd -->|"productive plan edit, or an answered park"| Work
+    DeadEnd -->|"nothing resolves an unreachable plan, or pause is set"| DeadPark["awaiting_input: dead-end question"]
+    DeadPark -->|"answer: the worker loop re-reads the plan"| Work
     Work -->|"no progress on any approach: archive, approach + 1; none left: exhausted"| Replan
     Work -->|"first dependency cycle or dangling edge on this approach: same-approach replan, uncharged"| Plan
     Work -->|"second graph fault on the same approach"| Failed["failed, ending unschedulable_task_graph"]

@@ -1557,3 +1557,71 @@ def test_tech_spec_other_mentions_of_the_ladder_hold_and_unreviewed_agree():
             not in flat)
     assert "A ladder exhausted on empty replies is retried and then parks" not in flat
     assert "or no verdict at all after every retry, or the peer verdict gate" in flat
+
+
+# cure-01-05 (v0.41 A, Definition of Done 7): the routing descriptions and diagrams
+# distinguish an unreachable plan (a dead end, never reviewed) from a reviewable plan.
+
+_ROUTING_DOCS = (
+    "SPEC.md", "docs/solution-tech-spec.md", "docs/architecture.md",
+    "docs/cli.md", "docs/api.md", "README.md",
+)
+_NEVER_REVIEWED = re.compile(
+    r"(?:never|not) (?:reviewed|taken|for `review`|enters? review|sent to)|no longer taken|"
+    r"is not taken|never reaches review|not reviewed", re.I)
+
+
+def _paragraphs(rel: str):
+    text = (REPO_ROOT / rel).read_text()
+    for para in re.split(r"\n\s*\n", text):
+        yield " ".join(para.split())
+
+
+def test_no_routing_flowchart_edge_sends_an_unreachable_plan_to_review():
+    # the tech spec's lifecycle flowchart: every edge into Review from Work is a
+    # reviewable plan, and the unreachable one goes to dead-end handling
+    text = (REPO_ROOT / "docs" / "solution-tech-spec.md").read_text()
+    chart = text.split("```mermaid\nflowchart TD\n    Start[\"New run or resume\"]")[1]
+    chart = chart.split("```")[0]
+    into_review = [ln for ln in chart.splitlines()
+                   if re.search(r"Work\s*-->\|.*\|\s*Review\[", ln)]
+    assert into_review, "the flowchart lost its Work -> Review edge"
+    for ln in into_review:
+        assert not re.search(r"doomed|unreachable|blocked(?! with)", ln), ln
+    dead_end = [ln for ln in chart.splitlines()
+                if re.search(r"Work\s*-->\|.*unreachable.*\|\s*DeadEnd\[", ln)]
+    assert len(dead_end) == 1, dead_end
+    assert not re.search(r"DeadEnd\s*-->.*Review", chart)
+
+
+@pytest.mark.parametrize("rel", _ROUTING_DOCS)
+def test_every_paragraph_naming_the_doomed_edge_says_it_is_not_taken(rel):
+    # the declared doomed_plan_unverifiable edge may be named, never as a live route
+    for para in _paragraphs(rel):
+        if "doomed_plan_unverifiable" not in para:
+            continue
+        if para.startswith("|") or "worker --> review" in para:  # generated table/diagram
+            continue
+        assert re.search(r"declared|no longer|never taken|stays", para), para[:200]
+
+
+@pytest.mark.parametrize("rel", _ROUTING_DOCS)
+def test_no_sentence_sends_an_unreachable_plan_to_review(rel):
+    # a sentence that names the unreachable plan beside whole-result review must say the plan
+    # is not reviewed (or only describe the exit it is about to take)
+    for para in _paragraphs(rel):
+        if para.startswith("|"):
+            continue
+        for sentence in re.split(r"(?<=\.)\s+", para):
+            if not re.search(r"`unreachable`|unreachable (?:plan|dead end)", sentence):
+                continue
+            if not re.search(r"\breview\b(?! hat)(?!'s)", sentence):
+                continue
+            assert (_NEVER_REVIEWED.search(sentence) or "leave for review" in sentence
+                    or "towards review" in sentence), sentence[:240]
+
+
+def test_the_architecture_diagram_note_marks_the_doomed_edge_not_taken():
+    text = " ".join((REPO_ROOT / "docs" / "architecture.md").read_text().split())
+    assert "`worker --> review : doomed_plan_unverifiable` edge in the diagram above is declared but never taken since v0.41" in text
+    assert "a `failed` or `skipped` task is an `unreachable` dead end" in text
