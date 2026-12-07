@@ -381,6 +381,41 @@ def test_reaching_deferred_until_first_releases_by_timeout(tmp_path):
         "deadlineAt"] == bound
 
 
+def test_a_poll_that_returns_past_the_deadline_releases_by_timeout(tmp_path):
+    """The poll is due at +30s and starts in time, but returns at +46s, past
+    a +45s deadline -- and exits 0. Too late: the release is the timeout,
+    carrying that poll's exit code, never the condition."""
+    bound = utc_from_epoch(NOW + 45)
+    clock = Clock()
+
+    def slow_poll(n):
+        clock.now = NOW + 46  # the poll ran from +31 to +46
+
+    polls = Polls(_exit(0, "ready, but late"), on_call=slow_poll)
+
+    def other_done(sup, prompt):
+        clock.now = NOW + 31
+        return _complete(_assigned(prompt))
+
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "2h"),
+                                              deferredUntil=bound)),
+                   other_done, _complete_assigned],
+        "review": [_verified]}, _tasks(M, OTHER), polls, clock)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    assert len(polls.calls) == 1
+    assert [e["at"] for e in _events(sup.run.root, "task.deferral_poll")] == [
+        _at(31)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    (timed_out,) = _events(sup.run.root, "task.deferral_timed_out")
+    assert timed_out["lastExitCode"] == 0
+    assert timed_out["deadlineAt"] == bound
+    assert "ready, but late" in timed_out["outputTail"]
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert _record(sup)["deferralTimedOut"]["lastExitCode"] == 0
+
+
 def test_the_operators_undefer_releases_early_by_operator(tmp_path):
     clock = Clock()
     polls = Polls(_exit(1))
@@ -475,67 +510,159 @@ def test_a_secret_at_the_edge_of_the_tail_is_redacted_before_it_is_cut(
     assert len(tail.encode()) <= deferral_poll.OUTPUT_TAIL_MAX_BYTES
 
 
+def test_a_tail_cut_inside_a_multibyte_character_stays_within_2kb(
+        tmp_path):
+    """Three-byte characters: 2048 is not a multiple of 3, so the cut lands
+    inside one. The split character is dropped, never replaced by a 3-byte
+    U+FFFD that would push the tail past the cap -- in the poll events and in
+    both release events."""
+    wide = "\u20ac" * 1000  # 3000 bytes of the euro sign
+    assert len(deferral_poll.output_tail(wide).encode("utf-8")) <= 2048
+    assert len(deferral_poll.output_tail("a" + wide).encode("utf-8")) <= 2048
+    assert len(deferral_poll.output_tail("ab" + wide).encode("utf-8")) <= 2048
+    assert deferral_poll.output_tail(wide).endswith("\u20ac" * 600)
+    assert "\ufffd" not in deferral_poll.output_tail(wide)
+
+    met_sup, _, state = _basic(tmp_path / "met", _exit(1, "x" + wide),
+                               _exit(0, wide))
+    assert state == "succeeded", met_sup.run.read_status()
+    timed_sup, _, state = _basic(
+        tmp_path / "timed", _exit(1, wide), until=_cond("30s", "1m"),
+        handlers={"worker": [lambda s, p: _reply(_defer(_cond("30s", "1m"))),
+                             _complete_assigned, _complete_assigned],
+                  "review": [_verified]})
+    assert state == "succeeded", timed_sup.run.read_status()
+    (met,) = _events(met_sup.run.root, "task.deferral_condition_met")
+    (timed,) = _events(timed_sup.run.root, "task.deferral_timed_out")
+    tails = [met["outputTail"], timed["outputTail"]] + [
+        e["outputTail"] for root in (met_sup.run.root, timed_sup.run.root)
+        for e in _events(root, "task.deferral_poll")]
+    for tail in tails:
+        assert len(tail.encode("utf-8")) <= deferral_poll.OUTPUT_TAIL_MAX_BYTES
+        assert "\ufffd" not in tail
+        assert tail.endswith("\u20ac" * 600)
+
+
 # -- E.7 + Decision 10: both conditions, the first one met releases ------------------
 
 
-def _both(tmp_path, polls, fix_step):
+def _both(tmp_path, polls, clock, fix_step, *, on_sup=None):
     """001 defers on `untilTasks` [003] (proposed in the same report) and an
-    `until` condition; the next worker call is the fix task's."""
-    clock = Clock()
-    snapshots: list[dict] = []
+    `until` condition, under vigilant verification: 003 has to be completed
+    AND validated to release 001 through `untilTasks`. `order` records each
+    worker dispatch, with 003's status when 001 is dispatched again, and each
+    verify with the polls run so far."""
+    order: list[str] = []
+    fix_calls: list[int] = []
 
-    def snap(sup, prompt):
-        snapshots.append({t["id"]: t["status"]
-                          for t in sup.run.read_tasks()["tasks"]})
-        return _complete(_assigned(prompt))
+    def defer(sup, prompt):
+        order.append(M)
+        return _reply(_defer(_cond("30s", "5m"), untilTasks=[FIX],
+                             proposed_tasks=[
+                                 {"id": FIX, "title": "fix the red measurement",
+                                  "successCriteria": "the measurement is green"}]))
 
-    def fix_call(sup, prompt):
-        assert _assigned(prompt) == FIX
-        return fix_step(sup, prompt, clock)
+    def worker(sup, prompt):
+        tid = _assigned(prompt)
+        if tid == FIX:
+            order.append(FIX)
+            fix_calls.append(1)
+            return fix_step(sup, prompt, len(fix_calls))
+        status = {t["id"]: t["status"]
+                  for t in sup.run.read_tasks()["tasks"]}
+        order.append(f"{M}:fix={status[FIX]}")
+        return _complete(tid)
 
-    report = _defer(_cond(), untilTasks=[FIX], proposed_tasks=[
-        {"id": FIX, "title": "fix the red measurement",
-         "successCriteria": "the measurement is green"}])
+    def verify(sup, prompt):
+        (t,) = [t for t in sup.run.read_tasks()["tasks"]
+                if t["status"] == "awaiting-validation"]
+        order.append(f"verify:{t['id']}:polls={len(polls.calls)}")
+        return _ok(json.dumps({"task_id": t["id"], "verdict": "verified"}))
+
     sup = _sup(tmp_path / "run", {
-        "worker": [lambda s, p: _reply(report), fix_call, snap, snap],
-        "review": [_verified]}, _tasks(M), polls, clock)
-    return sup, snapshots, _go(sup)
+        "worker": [defer, worker], "verify": [verify],
+        "review": [_verified]}, _tasks(M), polls, clock, vigilant=True)
+    if on_sup is not None:
+        on_sup(sup)
+    return sup, order, _go(sup)
 
 
 def test_the_condition_met_first_releases_a_task_also_behind_tasks(tmp_path):
-    polls = Polls(_exit(0, "ready"))
+    """The poll exits 0 while the fix task 003 is still `pending` (never
+    dispatched): 001 is released by the condition and re-runs before 003.
+    Waiting for both would run 003 first."""
+    clock = Clock()
+    seen: list[str] = []
+    holder: dict = {}
 
-    def fix_still_pending(sup, prompt, clock):
-        clock.now = NOW + 31  # the first poll is due; the fix is not done
-        return _ok(json.dumps({"verdict": "no_verdict"}))
+    def fix_status_at_poll(n):
+        seen.append(next(t["status"] for t in
+                         holder["sup"].run.read_tasks()["tasks"]
+                         if t["id"] == FIX))
 
-    sup, snapshots, state = _both(tmp_path, polls, fix_still_pending)
+    polls = Polls(_exit(0, "ready"), on_call=fix_status_at_poll)
+
+    def fix_step(sup, prompt, n):
+        return _complete(FIX)
+
+    def hook(sup):
+        holder["sup"] = sup
+        emit = sup.run.emit
+
+        def emit_and_tick(kind, **fields):
+            emit(kind, **fields)
+            if kind == "task.deferred_until_tasks":
+                # the deferral is on disk (pollStartedAt = NOW): the first
+                # poll slot passes before the next dispatch pass
+                clock.now = NOW + 31
+
+        sup.run.emit = emit_and_tick
+
+    sup, order, state = _both(tmp_path, polls, clock, fix_step, on_sup=hook)
     assert state == "succeeded", sup.run.read_status()
+    assert seen == ["pending"]
     released = _events(sup.run.root, "task.deferral_released")
     assert [(e["taskId"], e["releasedBy"]) for e in released] == [
         (M, "condition")]
-    # released while the fix task was still open
-    assert snapshots[0][FIX] not in ("completed", "validated")
-    assert _record(sup)["status"] == "completed"
+    # 001 re-ran before 003 was ever dispatched
+    assert order[:3] == [M, f"{M}:fix=pending", f"verify:{M}:polls=1"], order
+    assert order.index(f"{M}:fix=pending") < order.index(FIX)
+    assert _record(sup)["status"] == "validated"
     assert "deferredBehind" not in _record(sup)
     assert FIX not in (_record(sup).get("dependsOn") or [])
 
 
 def test_the_fix_task_validating_first_releases_by_tasks(tmp_path):
+    """Every poll exits non-zero. 003's first attempt is unfinished and the
+    clock reaches the first poll slot, so a real poll runs (and fails) before
+    003 completes and is validated; that validation releases 001 by
+    `untilTasks`. Waiting for both would leave 001 deferred until its
+    timeout."""
+    clock = Clock()
     polls = Polls(_exit(1, "not yet"))
 
-    def fix_done(sup, prompt, clock):
-        clock.now = NOW + 31
+    def fix_step(sup, prompt, n):
+        if n == 1:
+            clock.now = NOW + 31  # the first poll slot passes mid-fix
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        clock.now = NOW + 40  # completed before the next slot (+60)
         return _complete(FIX)
 
-    sup, snapshots, state = _both(tmp_path, polls, fix_done)
+    sup, order, state = _both(tmp_path, polls, clock, fix_step)
     assert state == "succeeded", sup.run.read_status()
+    # a non-zero poll ran before 003 was validated
+    verify_fix = next(o for o in order if o.startswith(f"verify:{FIX}:"))
+    assert int(verify_fix.rsplit("=", 1)[1]) >= 1, order
+    polled = _events(sup.run.root, "task.deferral_poll")
+    assert polled and all(e["exitCode"] == 1 for e in polled)
     released = _events(sup.run.root, "task.deferral_released")
     assert [(e["taskId"], e["releasedBy"]) for e in released] == [
         (M, "tasks")]
-    # no poll ever exited 0, so waiting for the condition too would hang
+    assert f"{M}:fix=validated" in order, order
     assert not _events(sup.run.root, "task.deferral_condition_met")
-    assert _record(sup)["status"] == "completed"
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+    assert _record(sup)["status"] == "validated"
+    assert _record(sup, FIX)["status"] == "validated"
     assert "deferredCondition" not in _record(sup)
     assert "deferredUntil" not in _record(sup)
 

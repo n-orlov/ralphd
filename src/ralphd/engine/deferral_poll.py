@@ -51,12 +51,14 @@ def poll_bound_s(poll_every_s: float) -> float:
 
 def output_tail(text: str) -> str:
     """The last 2 KB of `text`, with every known secret value redacted
-    first (so a value cut by the boundary cannot leak a prefix)."""
+    first (so a value cut by the boundary cannot leak a prefix).
+
+    The cap is on UTF-8 bytes of the result: a multi-byte character the cut
+    splits is dropped whole (decoding its stray continuation bytes with
+    `replace` would add a 3-byte U+FFFD and push the tail past the cap)."""
     scrubbed = redact.scrub_text(text or "")
     raw = scrubbed.encode("utf-8", errors="replace")
-    if len(raw) <= OUTPUT_TAIL_MAX_BYTES:
-        return scrubbed
-    return raw[-OUTPUT_TAIL_MAX_BYTES:].decode("utf-8", errors="replace")
+    return raw[-OUTPUT_TAIL_MAX_BYTES:].decode("utf-8", errors="ignore")
 
 
 async def run_poll(cmd: str, *, cwd: Path, bound_s: float,

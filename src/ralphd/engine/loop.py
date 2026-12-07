@@ -8262,6 +8262,17 @@ class LoopSupervisor:
             self.run.emit("task.deferral_poll", taskId=tid, pollCount=count,
                           at=utc_from_epoch(at), exitCode=result.exit_code,
                           timedOut=result.timed_out, outputTail=tail)
+            # The deadline is checked again once the poll returns: a poll
+            # that started in time but finished at or past the deadline
+            # came too late, whatever it exited with -- the release is the
+            # timeout, carrying this poll's exit code and tail.
+            if max(self._now_epoch(), at) >= deadline:
+                if self._release_condition_deferral(
+                        tid, by="timeout",
+                        fields={"exitCode": result.exit_code,
+                                "outputTail": tail, "pollCount": count}):
+                    released.append(tid)
+                continue
             if result.exit_code == 0:
                 if self._release_condition_deferral(
                         tid, by="condition",

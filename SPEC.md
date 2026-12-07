@@ -2294,7 +2294,9 @@ record keeps `pollCount`, `lastPollAt`, `lastExitCode`, `lastOutputTail` and
 A poll is not a hat iteration and spends no iteration, budget or no-progress
 step. Exit 0 releases the task (`releasedBy: "condition"`); reaching `deadlineAt`
 first, that is `max` or `deferredUntil`, releases it as `"timeout"`, and the
-task's next worker prompt says the condition never came true; the operator's
+task's next worker prompt says the condition never came true. The deadline is
+checked again when a poll returns, so a poll that finishes at or past
+`deadlineAt` releases the task as `"timeout"` even if it exited 0. The operator's
 `/tasks/{id}/undefer` releases it as `"operator"`. A report may carry `untilTasks`
 and an object-valued `until` together: the first condition met releases the
 task (`"tasks"` or `"condition"`), and an early release by the condition, the
