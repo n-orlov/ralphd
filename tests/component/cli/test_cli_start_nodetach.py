@@ -192,6 +192,186 @@ def test_no_detach_exits_nonzero_when_stub_never_verifies(ctl):
     assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
 
 
+# -- a slow engine bind must not end the --no-detach wait (E.3) ---------------
+#
+# `_follow_events(fatal=False)` used to give a never-connected event stream a
+# fixed 12 tries (~4 s) and then fall through to status.json. An engine slower
+# than that to bind its API (seen on a slow CI agent) made `start
+# --no-detach` exit 1 while its job was still running and later verified.
+# These drive the follower in-process with no real clock: its sleeps are
+# recorded, and the API binds only once the follower, past its short window,
+# asks whether the container still runs -- so it connects only if it keeps
+# retrying then. With the container gone it gives up after the short window.
+
+_SHORT_TRIES = 12
+
+
+def _events_server():
+    """A bound-but-not-yet-listening `/events` server answering one request
+    with a terminal `state` event, and a callable that starts it."""
+    import http.server
+    import socket
+    import threading
+
+    class Events(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            ev = {"id": 1, "ts": "t", "type": "state", "state": "succeeded"}
+            body = f"data: {json.dumps(ev)}\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    with socket.socket() as s:  # a port nothing listens on until `start()`
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    started = []
+
+    def start():
+        if started:
+            return
+        srv = http.server.HTTPServer(("127.0.0.1", port), Events)
+        t = threading.Thread(target=srv.handle_request, daemon=True)
+        t.start()
+        started.append((srv, t))
+
+    return port, start, started
+
+
+def _follow_late(monkeypatch, tmp_path, liveness: str):
+    import argparse
+
+    from ralphd.cli import main as cli
+
+    port, start_api, started = _events_server()
+    monkeypatch.setattr(cli, "host_meta", lambda run_id: {
+        "apiUrl": f"http://127.0.0.1:{port}", "container": "c" * 64})
+    monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
+    monkeypatch.setattr(cli, "_terminal_event_ends_stream", lambda run_id, ev: True)
+    slept = []
+    monkeypatch.setattr(cli.time, "sleep", slept.append)
+    asked = []
+
+    def container_liveness(name):
+        asked.append(name)
+        if liveness == "running":
+            start_api()  # the engine finally binds, after the short window
+        return liveness
+
+    monkeypatch.setattr(cli, "_container_liveness", container_liveness)
+    try:
+        cli._follow_events(argparse.Namespace(json=True), "late-bind", fatal=False)
+    finally:
+        for srv, t in started:
+            t.join(timeout=10)
+            srv.server_close()
+    return slept, asked
+
+
+def test_no_detach_follower_waits_out_a_slow_api_bind_while_the_container_runs(
+        monkeypatch, tmp_path, capsys):
+    slept, asked = _follow_late(monkeypatch, tmp_path, "running")
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+    assert [e.get("state") for e in printed] == ["succeeded"], (printed, slept)
+    assert asked == ["c" * 64], asked
+    assert len(slept) == _SHORT_TRIES, slept  # 11 short waits, then one while it runs
+
+
+def test_no_detach_follower_still_falls_through_when_the_container_is_gone(
+        monkeypatch, tmp_path, capsys):
+    slept, asked = _follow_late(monkeypatch, tmp_path, "exited")
+    assert capsys.readouterr().out == ""
+    assert asked == ["c" * 64], asked
+    assert len(slept) == _SHORT_TRIES - 1, slept
+
+
+# The same bound, on cases the two nodes above do not reach: the long retry
+# lasts only while the container runs, and never past the attempt budget.
+
+_ATTEMPT_BUDGET = 30
+
+
+def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, container="c" * 64):
+    """Drive the non-fatal follower against an API that never binds. Each
+    liveness question gets the next of `liveness_answers` (the last repeats).
+    Returns (sleeps, liveness questions asked, whether it raised SystemExit)."""
+    import argparse
+    import socket
+
+    from ralphd.cli import main as cli
+
+    with socket.socket() as s:  # a port nothing ever listens on
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    meta = {"apiUrl": f"http://127.0.0.1:{port}"}
+    if container:
+        meta["container"] = container
+    monkeypatch.setattr(cli, "host_meta", lambda run_id: meta)
+    monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
+    slept = []
+    monkeypatch.setattr(cli.time, "sleep", slept.append)
+    asked = []
+
+    def container_liveness(name):
+        asked.append(name)
+        return liveness_answers[min(len(asked), len(liveness_answers)) - 1]
+
+    monkeypatch.setattr(cli, "_container_liveness", container_liveness)
+    try:
+        cli._follow_events(argparse.Namespace(json=True), "never-bound", fatal=False)
+    except SystemExit:
+        return slept, asked, True
+    return slept, asked, False
+
+
+def test_no_detach_follower_stops_at_the_attempt_budget_while_the_container_runs(
+        monkeypatch, tmp_path, capsys):
+    # a running container whose API never binds: retried on the growing
+    # backoff, but only up to the attempt budget, then it falls through
+    slept, asked, exited = _follow_never_bound(monkeypatch, tmp_path, ["running"])
+    assert not exited  # non-fatal: the status read decides, the follower never dies
+    assert capsys.readouterr().out == ""
+    assert len(slept) == _ATTEMPT_BUDGET, slept
+    assert slept[:_SHORT_TRIES - 1] == [0.3] * (_SHORT_TRIES - 1), slept
+    long_waits = slept[_SHORT_TRIES - 1:]
+    assert len(asked) == len(long_waits) == _ATTEMPT_BUDGET - _SHORT_TRIES + 1
+    assert long_waits == sorted(long_waits) and long_waits[0] == 1, long_waits
+
+
+def test_no_detach_follower_falls_through_once_the_container_stops_running(
+        monkeypatch, tmp_path, capsys):
+    # running for two long waits, then the job finished: no third long wait
+    slept, asked, exited = _follow_never_bound(
+        monkeypatch, tmp_path, ["running", "running", "exited"])
+    assert not exited
+    assert capsys.readouterr().out == ""
+    assert len(asked) == 3, asked
+    assert slept == [0.3] * (_SHORT_TRIES - 1) + [1, 1.5], slept
+
+
+@pytest.mark.parametrize("liveness", ["absent", "unknown"])
+def test_no_detach_follower_falls_through_when_the_container_is_not_known_to_run(
+        monkeypatch, tmp_path, capsys, liveness):
+    # only a running container extends the wait: absent or unreadable does not
+    slept, asked, exited = _follow_never_bound(monkeypatch, tmp_path, [liveness])
+    assert not exited
+    assert len(asked) == 1, asked
+    assert len(slept) == _SHORT_TRIES - 1, slept
+
+
+def test_no_detach_follower_with_no_recorded_container_keeps_only_the_short_window(
+        monkeypatch, tmp_path, capsys):
+    slept, asked, exited = _follow_never_bound(monkeypatch, tmp_path, ["running"],
+                                               container=None)
+    assert not exited
+    assert asked == [], asked  # nothing to ask about
+    assert len(slept) == _SHORT_TRIES - 1, slept
+
+
 @pytest.mark.parametrize("verdict", ["unverified", "unreviewed"])
 def test_no_detach_exits_zero_on_a_final_verdict_that_is_not_verified(
         ctl, monkeypatch, verdict):
