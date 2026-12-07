@@ -19,6 +19,8 @@ comments next to each entry.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any
 
 from ralphd.engine import petitions
@@ -2237,24 +2239,93 @@ def worker_unsatisfiable_report_errors(payload: Any) -> list[str]:
 UNTIL_POLL_EVERY_MIN_S = 30.0
 
 
-def parse_until_duration_s(value: Any) -> float | None:
-    """Seconds for an `until.pollEvery`/`until.max` value: a positive number
-    (seconds) or a string such as `"30s"`, `"5m"`, `"2h"` (a bare numeric
-    string is seconds). None when it is none of those."""
+_UNTIL_DURATION_UNIT_US = {"s": 1_000_000, "m": 60_000_000,
+                           "h": 3_600_000_000}
+# The decimal exponent a written duration may carry: every finite float's
+# shortest repr fits (5e-324 .. 1.8e308), and the exact rational of a number
+# within it stays a few hundred digits, never a gigantic power of ten.
+_UNTIL_DURATION_MAX_EXPONENT = 400
+
+
+def _bounded_decimal_fraction(number: Decimal) -> Fraction:
+    """`number` as an exact rational; ValueError when it is not finite or
+    its exponent is past `_UNTIL_DURATION_MAX_EXPONENT` either way."""
+    if not number.is_finite():
+        raise ValueError(f"{number!r} is not finite")
+    if abs(number.as_tuple().exponent) > _UNTIL_DURATION_MAX_EXPONENT:
+        raise ValueError(f"{number!r} is out of range")
+    return Fraction(number)
+
+
+def parse_until_duration_us(value: Any) -> Fraction | None:
+    """An `until.pollEvery`/`until.max` value in microseconds, EXACT: a
+    positive number (seconds) or a string such as `"30s"`, `"5m"`, `"2h"`
+    (a bare numeric string is seconds). None when it is none of those.
+
+    The number is read as the decimal it is written as (a string through
+    `Decimal`, a JSON number through its shortest repr) and the unit is
+    applied in rational arithmetic, so no binary float rounds it on the
+    way: `"0.600000075m"` is exactly 36000004.5 us, where the float
+    product `0.600000075 * 60` is 36.000004499999996 s and moves the third
+    slot of a grid that starts at +0.250002 s a microsecond early."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value) if value > 0 else None
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip().lower()
-    factor = {"s": 1.0, "m": 60.0, "h": 3600.0}.get(text[-1], None)
-    number = text[:-1] if factor is not None else text
     try:
-        seconds = float(number) * (factor or 1.0)
-    except ValueError:
+        if isinstance(value, int):
+            number = Fraction(value)
+            unit = 1_000_000
+        elif isinstance(value, float):
+            number = _bounded_decimal_fraction(Decimal(repr(value)))
+            unit = 1_000_000
+        elif isinstance(value, str) and value.strip():
+            text = value.strip().lower()
+            unit = _UNTIL_DURATION_UNIT_US.get(text[-1])
+            if unit is not None:
+                text = text[:-1]
+            else:
+                unit = 1_000_000
+            number = _bounded_decimal_fraction(Decimal(text))
+        else:
+            return None
+    except (InvalidOperation, ValueError, OverflowError):
+        # Not a number, or not a finite one (`inf`/`nan`).
         return None
-    return seconds if seconds > 0 else None
+    micros = number * unit
+    return micros if micros > 0 else None
+
+
+def parse_until_duration_s(value: Any) -> float | None:
+    """`parse_until_duration_us` in seconds, as the nearest float: the
+    lint's comparisons, the poll bound and the record's display fields. A
+    slot or a deadline is never computed from it (they use the exact
+    microseconds)."""
+    micros = parse_until_duration_us(value)
+    if micros is None:
+        return None
+    try:
+        return float(micros / 1_000_000)
+    except OverflowError:
+        return None
+
+
+def duration_us_text(micros: Fraction) -> str:
+    """An exact duration in microseconds as a decimal string with no
+    rounding (`"36000004.5"`). Every accepted duration is a decimal times
+    a whole number of microseconds, so its denominator only has the
+    factors 2 and 5 and the decimal terminates; `Fraction(text)` reads it
+    back exactly."""
+    num, den = micros.numerator, micros.denominator
+    places = 0
+    while (10 ** places) % den:
+        places += 1
+        if places > den.bit_length():
+            raise ValueError(f"{micros!r} has no terminating decimal")
+    digits = str(abs(num) * (10 ** places // den)).rjust(places + 1, "0")
+    sign = "-" if num < 0 else ""
+    if not places:
+        return sign + digits
+    whole, frac = digits[:-places], digits[-places:].rstrip("0")
+    return sign + whole + ("." + frac if frac else "")
 
 
 def _until_condition_errors(until: dict, payload: dict) -> list[str]:

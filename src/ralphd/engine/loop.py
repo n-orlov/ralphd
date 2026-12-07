@@ -8307,11 +8307,12 @@ class LoopSupervisor:
         if until.get("max") is not None:
             # `pollStartedAt + max` on the same exact footing as the poll
             # grid: the persisted start (whole microseconds) plus `max` as
-            # written, rounded once -- so a `max` that is k cadences long
-            # puts the deadline exactly on slot k, where it wins the tie.
+            # written, its unit applied exactly, rounded once -- so a `max`
+            # that is k cadences long puts the deadline exactly on slot k,
+            # where it wins the tie.
             candidates.append(self._offset_moment_us(
-                int(self._moment_us(started)), self._exact_seconds_us(
-                    transitions.parse_until_duration_s(until["max"])))
+                int(self._moment_us(started)),
+                transitions.parse_until_duration_us(until["max"]))
                 / 1_000_000)
         if payload.get("deferredUntil") is not None:
             candidates.append(self._parse_iso_epoch(payload["deferredUntil"]))
@@ -8326,6 +8327,11 @@ class LoopSupervisor:
             "cmd": until["cmd"],
             "pollEvery": transitions.parse_until_duration_s(
                 until["pollEvery"]),
+            # The cadence EXACTLY, in microseconds (`pollEvery` above is
+            # its nearest float, for display and the poll bound): every
+            # slot, before and after a resume, is computed from this.
+            self.CONDITION_EVERY_US_FIELD: transitions.duration_us_text(
+                transitions.parse_until_duration_us(until["pollEvery"])),
             **({"max": transitions.parse_until_duration_s(until["max"])}
                if until.get("max") is not None else {}),
             "pollStartedAt": self._bound_iso(started),
@@ -8606,12 +8612,34 @@ class LoopSupervisor:
         Rounding the cadence before multiplying drifts the grid: a
         31.2345674 s cadence put slot 2 at +62.469134 s, not +62.469135 s."""
         start_us = int(cls._moment_us(parse(cond["pollStartedAt"])))
-        return start_us, cls._exact_seconds_us(cond["pollEvery"])
+        return start_us, cls._condition_every_us(cond)
+
+    # The exact cadence a condition record persists beside `pollEvery`: a
+    # decimal string of microseconds (`"36000004.5"` for `"0.600000075m"`).
+    CONDITION_EVERY_US_FIELD = "pollEveryUs"
+
+    @classmethod
+    def _condition_every_us(cls, cond: dict) -> Fraction:
+        """The cadence of `cond` in microseconds, EXACT: the persisted
+        `pollEveryUs` (the accepted duration with its unit applied in
+        rational arithmetic), so the grid never inherits a float product's
+        rounding. A record without a usable `pollEveryUs` (written before it
+        existed, or hand-edited) falls back to `pollEvery` read as the
+        decimal it was written as."""
+        text = cond.get(cls.CONDITION_EVERY_US_FIELD)
+        if isinstance(text, str) and text.strip()[-1:].isdigit():
+            # In microseconds already, with no unit: read as a bare-seconds
+            # duration it is the same number, exact and bounded the same
+            # way.
+            every_us = transitions.parse_until_duration_us(text)
+            if every_us is not None:
+                return every_us / 1_000_000
+        return cls._exact_seconds_us(cond["pollEvery"])
 
     @staticmethod
     def _exact_seconds_us(seconds: float) -> Fraction:
-        """An accepted duration (`pollEvery`, `max`) in microseconds, EXACT:
-        the number as written (its shortest repr), never the binary float."""
+        """A duration in seconds in microseconds, EXACT: the number as
+        written (its shortest repr), never the binary float."""
         return Fraction(Decimal(repr(float(seconds)))) * 1_000_000
 
     @staticmethod

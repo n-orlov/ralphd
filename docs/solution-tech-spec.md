@@ -321,8 +321,8 @@ the engine's re-poll backoff, capped at the job deadline). The scheduler skips
 the task until then, and `ralphctl undefer` or the hub's **Undefer now** button
 clears it early. A worker can instead defer on a condition (`until: {cmd,
 pollEvery, max}`, #329, optionally with `deferredUntil`): the task keeps a
-`deferredCondition` record (`cmd`, `pollEvery`, `max`, `pollStartedAt`, the
-absolute `deadlineAt`, `pollCount`) and its `deferredUntil` is the release
+`deferredCondition` record (`cmd`, `pollEvery`, `max`, `pollEveryUs`,
+`pollStartedAt`, the absolute `deadlineAt`, `pollCount`) and its `deferredUntil` is the release
 deadline, the earlier of `pollStartedAt + max` and `deferredUntil`, which must
 not pass the job deadline. A string `until` keeps the 0.40 behaviour and
 records no condition. The engine itself polls the condition, outside any hat
@@ -331,12 +331,20 @@ records no condition. The engine itself polls the condition, outside any hat
 environment, in its own session so an over-bound poll (`min(pollEvery, 60s)`)
 has its whole process group killed. Polls fall on the `pollStartedAt + k *
 pollEvery` grid (`_condition_slot_us`: the exact absolute sum of the start
-and `k` times the cadence as written, a `Fraction`, rounded once half to even
+and `k` times the cadence, a `Fraction`, rounded once half to even
 to the microsecond by `_offset_moment_us` -- never a rounded offset added to
 an odd start; the `pollStartedAt + max` deadline goes through the same
 function; `nextPollAt` is the first such slot strictly after the recorded
-`lastPollAt`), with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
-and `lastOutputTail` persisted on `deferredCondition`, so a resumed engine
+`lastPollAt`). The cadence and `max` are exact: `transitions.parse_until_duration_us`
+reads the written number as a `Decimal` (a JSON number through its repr) and
+applies the unit in `Fraction` arithmetic, so `"0.600000075m"` is exactly
+36000004.5 µs, never the float product 36.000004499999996 s; the record keeps
+that cadence as `pollEveryUs` (`duration_us_text`, a terminating decimal string
+`Fraction` reads back exactly, read by `_condition_every_us`; a record without
+it falls back to `pollEvery`'s repr), and `pollEvery`/`max` keep their nearest
+float for display and the poll bound. `nextPollAt`, `pollCount`,
+`lastPollAt`, `lastExitCode` and `lastOutputTail` are persisted on
+`deferredCondition` too, so a resumed engine
 continues on the same schedule. The loop keeps that schedule while a hat
 iteration is awaited (`_condition_polls_beside` runs a ticker around the
 runner call): due slots are polled, arbitrated and committed beside the hat,

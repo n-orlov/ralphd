@@ -2284,12 +2284,18 @@ deadline and nothing else. The condition shape (#329) is an object
 `{cmd, pollEvery, max}`, optionally with the time key `deferredUntil` beside it.
 Lint, through the contract ladder: `cmd` a non-empty string, `pollEvery` at
 least 30 s (seconds, or `"30s"`/`"5m"`/`"2h"`), at least one of `max` and
-`deferredUntil`, and the earlier of the two no later than the job deadline. One
+`deferredUntil`, and the earlier of the two no later than the job deadline. A
+duration is read as the decimal it is written as (a JSON number as its shortest
+repr) and its unit is applied in exact rational arithmetic, never through a
+binary float, so `"0.600000075m"` is exactly 36000004.5 µs; a value that is not
+a finite positive number is refused. One
 `tasks.json` write returns the task to `pending` and records `deferredReason`,
 `deferredUntil` (the release deadline: `pollStartedAt + max`, or the earlier of
 that and the report's `deferredUntil`; it is what keeps the scheduler from
-offering the task) and `deferredCondition`: `cmd`, `pollEvery`, `max`,
-`pollStartedAt`, the absolute `deadlineAt` and `pollCount` (starting at `0`). A
+offering the task) and `deferredCondition`: `cmd`, `pollEvery`, `max` (each
+duration in seconds, its nearest float), `pollEveryUs` (the cadence exactly, in
+microseconds, as a decimal string such as `"36000004.5"`), `pollStartedAt`, the
+absolute `deadlineAt` and `pollCount` (starting at `0`). A
 deferral on a condition spends no progress budget, tier, verify, strike or
 no-progress count, exactly like a time deferral.
 
@@ -2302,14 +2308,18 @@ k * pollEvery`, so a late or overrunning poll never moves the next one: after a
 poll that does not release, `nextPollAt` is the first grid slot strictly after
 its recorded `lastPollAt`, at the whole-microsecond resolution both are
 persisted and compared at. Slot `k` is the exact absolute moment
-`pollStartedAt + k * pollEvery` (the accepted cadence as written, a
-sub-microsecond fraction included) rounded once, half to even, to the
+`pollStartedAt + k * pollEvery` (the accepted cadence exactly, a
+sub-microsecond fraction included: `pollEveryUs`, or a record without it
+`pollEvery` read as the decimal it was written as) rounded once, half to even, to the
 microsecond, never `k` times a pre-rounded cadence and never a rounded offset
 added to the start, so the grid does not drift and a slot is the moment the due
 check compares: a poll on its own slot of a 30.1 s grid at +30.1 s is next
 polled at +60.2 s, never again at +30.1 s, the second slot of a 31.2345674 s
 grid is +62.469135 s, not +62.469134 s, and the third slot of a 34.5067895 s
-grid started at +0.700001 s (exactly +104.2203695 s) is +104.220370 s. The
+grid started at +0.700001 s (exactly +104.2203695 s) is +104.220370 s, and
+the third slot of a `"0.600000075m"` grid started at +0.250002 s (exactly
++108.2500155 s) is +108.250016 s, never the +108.250015 s the float product
+would give. The
 deadline `pollStartedAt + max` is computed the same way, so a `max` of exactly
 `k` cadences puts the deadline on slot `k`, where the deadline wins the tie; the
 record keeps `pollCount`, `lastPollAt`, `lastExitCode`, `lastOutputTail` and

@@ -611,9 +611,11 @@ budget and never counts toward stagnation. Exit 0 releases the task. `max`
 key `deferredUntil` (an ISO-8601 time) beside the object, and the earlier of
 the two releases the task even if the condition never came true, in which case
 your next prompt says so. Carry at least one of `max` and `deferredUntil`; the
-earlier of them must not be past the job deadline. An empty `cmd`, a
-`pollEvery` under 30s, a report with neither bound and a release past the job
-deadline are each refused through the contract ladder. `cmd` only checks;
+earlier of them must not be past the job deadline. Durations are taken
+exactly as you write them (`"0.5m"` is exactly 30s). An empty `cmd`, a
+`pollEvery` that is not a finite duration of at least 30s, a report with
+neither bound and a release past the job deadline are each refused through the
+contract ladder. `cmd` only checks;
 never make it do the work you are waiting for. The string form of `until`
 above still works when nothing observable exists to wait for, and the
 operator can still release a deferred task early.

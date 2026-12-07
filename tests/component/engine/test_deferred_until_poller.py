@@ -3198,3 +3198,156 @@ def test_a_tie_rounding_down_polls_the_slot_rather_than_a_us_late(tmp_path):
         sup.run.root, "task.deferral_released")] == [(M, "condition")]
     assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1
     assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+# -- E.2 / Decision 11: a unit-suffixed cadence keeps its exact grid ---------------
+
+
+def _minute_form(tmp_path, polls: Polls) -> LoopSupervisor:
+    """The verifier's probe (cure-01-01-4, attempt 3): the deferral starts
+    at +0.250002s and polls every 0.600000075m -- exactly 36.0000045s,
+    where the float product 0.600000075 * 60 is 36.000004499999996s -- with
+    `max` of 1.800000225m, exactly three cadences."""
+    clock = Clock(NOW + 0.250002)
+    return _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(
+            _cond("0.600000075m", "1.800000225m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+
+
+def test_a_minute_form_cadence_persists_its_exact_third_slot_and_times_out(
+        tmp_path):
+    """Slot 3 of that grid is exactly +108.2500155s, which the due check
+    rounds to +108.250016s; the float cadence put it at +108.250015s, so a
+    third poll ran a microsecond early and released by its condition. The
+    unit applied exactly, the second failed poll (+72.250011s) persists
+    +108.250016s, +108.250015s polls nothing, and at +108.250016s the
+    deadline (three exact cadences, the same slot) wins the tie: one
+    release, by `timeout`, after two polls."""
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    sup = _minute_form(tmp_path, polls)
+    seen: list = []
+    _active_worker(sup, sup._now_epoch, polls,
+                   (36.250006, 72.250011, 108.250015, 108.250016), seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    first = seen[0][1]["deferredCondition"]
+    assert first["pollStartedAt"] == _at_us(250_002)
+    assert first["pollEvery"] == 36.0000045
+    assert first["pollEveryUs"] == "36000004.5"
+    assert first["deadlineAt"] == _at_us(108_250_016)
+    assert first["lastPollAt"] == _at_us(36_250_006)
+    assert first["nextPollAt"] == _at_us(72_250_011)
+    assert [n for n, _ in seen] == [1, 2, 2, 2]
+    for _, rec in seen[1:3]:
+        assert rec["deferredCondition"]["pollCount"] == 2
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(72_250_011)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(108_250_016)
+    assert "deferredUntil" not in seen[3][1]
+    assert _m_polls(sup) == [_at_us(36_250_006), _at_us(72_250_011)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+def test_a_resumed_engine_keeps_the_exact_minute_form_slot(tmp_path):
+    """The same grid across a restart: two failed polls are recorded, the
+    engine stops, and a new engine process on the same run directory reads
+    only the record. At +108.250015s it polls nothing, at +108.250016s it
+    releases the task once by `timeout`; the third poll never runs."""
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    clock = Clock(NOW + 0.250002)
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               [], polls, clock)
+    release, cond = sup._deferred_condition_record(
+        {"until": _cond("0.600000075m", "1.800000225m")})
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [
+        {"id": M, "title": f"task {M}", "status": "pending",
+         "successCriteria": f"{M} works", "deferredReason": REASON,
+         "deferredUntil": sup._bound_iso(release),
+         "deferredCondition": cond}]})
+    for at in (36.250006, 72.250011):
+        clock.now = NOW + at
+        asyncio.run(sup._poll_deferral_conditions())
+    on_disk = _on_disk(sup)["deferredCondition"]
+    assert on_disk["pollEveryUs"] == "36000004.5"
+    assert on_disk["pollCount"] == 2
+    assert on_disk["nextPollAt"] == _at_us(108_250_016)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    again = _resumed(sup, 108.250015)
+    asyncio.run(again._poll_deferral_conditions())
+    assert len(polls.calls) == 2
+    assert _record(again)["status"] == "pending"
+    assert "deferredCondition" in _record(again)
+    clock.now = NOW + 108.250016
+    asyncio.run(again._poll_deferral_conditions())
+    asyncio.run(again._poll_deferral_conditions())
+    assert len(polls.calls) == 2
+    assert "deferredCondition" not in _record(again)
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+@pytest.mark.parametrize("every,every_us", [
+    ("36.00000450000000001s", "36000004.50000000001"),
+    ("0.60000007500000000001m", "36000004.5000000000006"),
+    ("0.0100000012500000000001h", "36000004.50000000000036"),
+])
+def test_slots_from_a_persisted_record_use_its_exact_cadence(
+        tmp_path, every, every_us):
+    """A cadence written with more digits than a float holds: the record
+    persists it exactly (`pollEveryUs`, a decimal string of microseconds,
+    beside `pollEvery`'s nearest float), and every slot computed from the
+    record read back from disk -- the first slot of a fresh record and the
+    slot after a poll at any index up to 600 -- is the exact absolute
+    `pollStartedAt + k * pollEvery` rounded once. From an odd origin
+    (+0.250001s) slot 3 is +108.25001450...s, just past the
+    half-microsecond tie, so it is +108.250015s; the float cadence
+    (36.0000045s) would land on the tie and round it to +108.250014s."""
+    clock = Clock(NOW + 0.250001)
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), clock)
+    _release, rec = sup._deferred_condition_record(
+        {"until": _cond(every, "2h")})
+    assert rec["pollEveryUs"] == every_us
+    cond = json.loads(json.dumps(rec))
+    parse = sup._parse_iso_epoch
+    exact = Decimal(every_us)
+
+    def slot(k: int) -> int:
+        return int((250_001 + exact * k).quantize(Decimal(1),
+                                                  ROUND_HALF_EVEN))
+
+    assert slot(3) == 108_250_015
+    assert sup._bound_iso(sup._condition_next_poll_epoch(cond)) == _at_us(
+        slot(1))
+    for k in range(1, 601):
+        on = sup._condition_slot_after(cond, NOW + slot(k) / 1e6, parse)
+        assert sup._bound_iso(on) == _at_us(slot(k + 1)), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot(k) - 1) / 1e6, parse)
+        assert sup._bound_iso(before) == _at_us(slot(k)), k
+
+
+def test_a_record_without_a_usable_exact_cadence_reads_poll_every(tmp_path):
+    """A record written before `pollEveryUs` existed, or one whose
+    `pollEveryUs` is not a bare positive finite number of microseconds,
+    reads the cadence from `pollEvery` as the decimal it was written as,
+    so its grid is unchanged; a usable `pollEveryUs` wins over it."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    base = {"pollStartedAt": _at_us(0), "pollEvery": 36.0000045}
+    for bad in (None, "", "abc", "0", "-1", "36000004.5m", "inf",
+                "1e999999999", 36000004.5):
+        cond = dict(base) if bad is None else {**base, "pollEveryUs": bad}
+        assert sup._condition_every_us(cond) == Decimal("36000004.5"), bad
+        assert sup._bound_iso(sup._condition_next_poll_epoch(cond)) == (
+            _at_us(36_000_004)), bad
+    assert sup._condition_every_us(
+        {**base, "pollEveryUs": "36000004.50000000001"}) == Decimal(
+            "36000004.50000000001")
