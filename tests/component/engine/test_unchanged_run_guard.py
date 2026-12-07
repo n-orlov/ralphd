@@ -12,11 +12,11 @@ engine produced it (the same scenario, run on the 0.40.3 tree). The run on
 0.41 must reproduce it exactly:
 
 * the same hats in the same order;
-* identical events, except the one additive event 0.41 names for every
-  release (`task.deferral_released`, with `releasedBy: "time"` here), which is
-  asserted separately rather than dropped silently;
+* identical events, with nothing filtered out: the time-only deferral is
+  released as on 0.40, with no `task.deferral_released`;
 * identical `status.json` publications, and a final status that carries no
-  `deadEnd` key, no `dead_end.*` event, and no `resolver` hat call.
+  `deadEnd` key (the one additive check), no `dead_end.*` event, and no
+  `resolver` hat call.
 """
 
 from __future__ import annotations
@@ -36,8 +36,6 @@ GOLDEN = (Path(__file__).parent.parent.parent / "fixtures"
 # keys whose values differ between two runs of the same scenario
 VOLATILE = {"id", "ts", "engineVersion", "waitedS"}
 STAMPS = {"until", "deadlineAt", "sleptUntil"}
-# the additive 0.41 release event: one per release, carrying `releasedBy`
-ADDITIVE_EVENT = "task.deferral_released"
 STATUS_KEYS = ("state", "phase", "verdict", "reason", "pauseReason",
                "approach", "iteration", "iterationsUsed")
 
@@ -137,11 +135,9 @@ def test_a_no_dead_end_time_deferral_run_matches_the_0_40_trace(
         "worker", "verify", "worker", "verify", "review"]
     assert "resolver" not in got["hats"]
 
-    released = [e for e in got["events"] if e["type"] == ADDITIVE_EVENT]
-    assert released == [{"type": ADDITIVE_EVENT, "taskId": "002",
-                         "releasedBy": "time"}]
-    events = [e for e in got["events"] if e["type"] != ADDITIVE_EVENT]
-    assert events == golden["events"]
+    assert got["events"] == golden["events"]
+    assert not [e for e in got["events"]
+                if e["type"] == "task.deferral_released"]
     assert not [e for e in got["events"]
                 if e["type"].startswith("dead_end.")]
 

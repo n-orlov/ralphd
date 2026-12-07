@@ -343,7 +343,9 @@ the first condition met releases it. A worker can also defer a task behind other
 (`untilTasks`, #335): one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
 `deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it
-(`task.deferral_released`, `releasedBy: "tasks"`) once every id has completed.
+(`task.deferral_released`, `releasedBy: "tasks"`) once every id satisfies a
+dependency (`completed`, `validated`, `superseded` or a settled petition). A
+time-only deferral is released as on 0.40, with no `task.deferral_released`.
 A task may do this `defer_behind_tasks_cap` (default 3) times, and none of it
 spends progress budget, tier, verify or strikes; the no-progress count is
 left where it stood, neither raised nor reset. A task whose progress budget

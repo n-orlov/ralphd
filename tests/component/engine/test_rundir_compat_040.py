@@ -135,11 +135,11 @@ def test_a_run_killed_mid_worker_with_a_time_deferred_task_continues_on_0_41(
     assert len(reviews) == 1
     assert _tasks(sup) == {"001": "completed", "002": "completed",
                            "003": "completed"}
-    # the persisted time deferral was waited out and released by time
+    # the persisted time deferral was waited out and released as on 0.40:
+    # the record cleared, no `task.deferral_released`
     waits = _events(sup, "deferred_wait")
     assert [(w["taskId"], w["boundedBy"]) for w in waits] == [("003", "until")]
-    released = _events(sup, "task.deferral_released")
-    assert [(e["taskId"], e["releasedBy"]) for e in released] == [("003", "time")]
+    assert _events(sup, "task.deferral_released") == []
     deferred = [t for t in sup.run.read_tasks()["tasks"] if t["id"] == "003"][0]
     assert "deferredUntil" not in deferred and "deferredReason" not in deferred
     status = sup.run.read_status()

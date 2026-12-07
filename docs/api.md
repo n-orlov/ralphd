@@ -908,7 +908,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `reflect_skipped` | the post-terminal `reflect` phase produced no verdict because a signal was already taking the engine down, or a spend cap on `reflect`/`total` refused it before dispatch or a live spend interrupt stopped it mid-attempt (`signal` is null, and the cap's action then decides the run): `attempted` (false = never started, true = cut short mid-attempt), `signal`, `reason`. No `FAILED.md` is written on this path — see status.json's `reflect` |
 | `reflect_tombstone_cleared` | a successful `reflect` attempt removed a stale `reflection/FAILED.md` written by an earlier one: `path`. The alias `reflect-failed` disappears from `artifacts ls` with the file |
 | `task.deferred_until_tasks` | a worker's `verdict: "deferred"` carrying `untilTasks` (#335) was applied in one `tasks.json` write: `task`, `ids` (the tasks it now waits behind, also added to its `dependsOn`), `round` (its own count of such deferrals, `deferralRounds` on the record), `proposed` (ids of the report's `proposed_tasks` that were inserted in the same write), `reason`. No progress budget, tier, verify or strike is spent, and the no-progress count is left where it stood. A task whose progress budget is spent owes a forced split, which refuses the deferral first |
-| `task.deferral_released` | a deferral ended: `taskId`, `releasedBy` (`"tasks"` when the tasks an `untilTasks` deferral waits behind are all `completed`/`validated` or settled petitions, with `ids`; `"condition"` when an `until.cmd` poll exited 0; `"timeout"` when `max` or `deferredUntil` passed first; `"operator"` for `/tasks/{id}/undefer`; `"time"` when a plain `deferredUntil` elapsed). The record's deferral fields are cleared; `deferralRounds` stays. A release that is not `"tasks"` also drops the `dependsOn` edges an `untilTasks` deferral added |
+| `task.deferral_released` | a deferral ended: `taskId`, `releasedBy` (`"tasks"` when the tasks an `untilTasks` deferral waits behind are all `completed`/`validated`/`superseded` or settled petitions, with `ids`; `"condition"` when an `until.cmd` poll exited 0; `"timeout"` when `max` or `deferredUntil` passed first; `"operator"` for `/tasks/{id}/undefer`). A time-only deferral (a plain `deferredUntil`) is released as on 0.40, with a log line and no `task.deferral_released`. The record's deferral fields are cleared; `deferralRounds` stays. A release that is not `"tasks"` also drops the `dependsOn` edges an `untilTasks` deferral added |
 | `task.deferral_poll` | one `until.cmd` poll ran (#329): `taskId`, `pollCount`, `at` (its slot), `exitCode` (`null` when killed past its bound), `timedOut`, `outputTail` (at most the last 2048 UTF-8 bytes, known secrets redacted first; a character the cut splits is dropped) |
 | `task.deferral_condition_met` | the poll exited 0: `taskId`, `exitCode`, `outputTail`, `pollCount` |
 | `task.deferral_timed_out` | `max` or `deferredUntil` passed with the condition still false, or a poll returned at or past that deadline whatever its exit code: `taskId`, `lastExitCode`, `outputTail`, `pollCount`, `deadlineAt` |
@@ -1476,8 +1476,12 @@ the park's timeout outcome (v0.36 requirement E; `inputQuestion.onTimeout`).
 `resume --dead-end`; `resolve` by default, or `pause`) says who handles a dead
 end (v0.41 A) and `flags.deadEndSource` (`default`, `template`, `flag` or
 `resume`) which layer set it. With `pause`, `unreachable` and
-`validation_exhausted` park the run `awaiting_input`; `no_selectable` and
-`stagnation` behave as on 0.40 either way. `flags.deadEndResolutions` and
+`validation_exhausted` park the run `awaiting_input`, and `no_selectable` and
+`stagnation` behave as on 0.40 (the graph-fault replan; archive and replan).
+With `resolve`, every kind goes to the resolver first: a plan edit that makes a
+task selectable (`no_selectable`) or repairs the plan (`stagnation`, once per
+episode) continues the same approach, and only when nothing resolves it do
+`no_selectable` and `stagnation` take those 0.40 fallbacks. `flags.deadEndResolutions` and
 `flags.deadEndResolutionsPerTask` (`job.yaml` keys `dead_end_resolutions`,
 default 6, and `dead_end_resolutions_per_task`, default 2) are how many times the
 resolver (v0.41 B) may be dispatched in the run and for one task; when either

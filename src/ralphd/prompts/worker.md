@@ -587,8 +587,9 @@ for the following iteration; deferring does not count as a stagnating,
 no-progress iteration and does not spend any of this task's own progress
 budget. Both `until` and `reason` are required and must be non-empty, and
 `until` must parse as an ISO-8601 timestamp — a blank `reason`, a missing
-`until`, or an `until` that does not parse, is a contract violation and
-ends the run rather than being silently accepted. Do not use this in place
+`until`, or an `until` that does not parse, is refused through the contract
+ladder: you are asked to repair the report, and one still invalid when the
+ladder is spent applies nothing and counts as an iteration without a verdict. Do not use this in place
 of ordinary work you could actually do right now, or as a way to avoid
 `unsatisfiable`/`skipped` for a task that is genuinely impossible rather
 than merely waiting.
@@ -630,7 +631,7 @@ the plan or one you propose in this report:
 
 The harness applies it in ONE write: it inserts your `proposed_tasks`, adds the
 ids to your task's `dependsOn`, moves the task back to `pending` and records
-`deferredReason`. When every task you wait behind is `completed`/`validated`
+`deferredReason`. When every task you wait behind is `completed`/`validated`/`superseded`
 the deferral is released and the task is offered again, so re-run your
 measurement then. Deferring behind tasks spends no progress budget, raises no
 tier, runs no verify and does not count toward stagnation (the no-progress
@@ -646,7 +647,7 @@ refused then, so send the split as `proposed_tasks` without `untilTasks`. Do
 not combine `untilTasks` with a time-string `until`. You may carry an
 object-valued `until` beside `untilTasks` (a condition that can end the wait
 early); the first one met releases the task and the engine records which
-one as `releasedBy` (`tasks`, `condition`, `timeout`, `time` or `operator`). When a measuring task goes red, prefer
+one as `releasedBy` (`tasks`, `condition`, `timeout` or `operator`). When a measuring task goes red, prefer
 `untilTasks` over fixing the problem inline: the fix is its own task, and the
 measurement is re-run once that task is done.
 

@@ -8680,8 +8680,11 @@ class LoopSupervisor:
                 self._clear_deferral_record(t, drop_behind_edges=True)
                 break
         self.run.write_tasks(tasks_data)
-        self.run.emit("task.deferral_released",
-                      taskId=earliest_task.get("id"), releasedBy="time")
+        # v0.41 K.1: a time-only deferral is released exactly as on 0.40 --
+        # this log line and no `task.deferral_released` -- so an 0.40-shaped
+        # run emits the same events. (`untilTasks` and `until` releases name
+        # their `releasedBy`; a combined deferral's time bound is the
+        # condition path's `timeout`.)
         self.run.emit(
             "log", level="info",
             message=(f"deferred task {earliest_task.get('id')!r}'s "
