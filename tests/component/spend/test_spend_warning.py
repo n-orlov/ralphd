@@ -25,7 +25,11 @@ pytestmark = [pytest.mark.fast, pytest.mark.smoke]
 
 _supervisor = scripted_supervisor(
     run_id="spend-warn", iterations=60, vigilant=False, on_complete="exit",
-    infra_outage_budget_s=1000.0)
+    infra_outage_budget_s=1000.0,
+    # v0.41 C: `pause` keeps the 0.40 stagnation handling these pins describe,
+    # with no resolver step to script (covering node for `resolve`:
+    # tests/component/engine/test_dead_end_triggers.py)
+    dead_end="pause")
 
 
 def _run(tmp_path, handlers, **cfg):

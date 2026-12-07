@@ -115,8 +115,13 @@ def test_a_validation_rejection_is_retried_and_then_verifies(engine_factory):
 
 def test_three_strikes_exhausts_validation_and_routes_to_review(engine_factory):
     run = engine_factory(
+        # v0.41 C: the stub agent has no resolver step; a spent resolver
+        # budget leaves the exhausted task on the 0.40 route to review this
+        # flow pins (covering node for `resolve`:
+        # tests/component/engine/test_dead_end_triggers.py)
         job={"run_id": "flow-validation-three-strikes", "on_complete": "exit",
-             "vigilant": True, "max_approaches": 1},
+             "vigilant": True, "max_approaches": 1,
+             "dead_end_resolutions": 0},
         stub_env={"STUB_TASKS": "1", "STUB_VERIFY_FAILS": "999"})
     assert wait_engine_exit(run, timeout=60) == 0, (
         "flow validation ladder (three strikes): the engine did not exit 0 "

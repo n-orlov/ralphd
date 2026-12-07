@@ -247,8 +247,11 @@ def test_plan_complete_is_refused_while_a_gate_before_the_last_phase_is_not_pass
 
 
 def test_a_plan_complete_reply_reaches_the_ladder_with_the_phase_named(tmp_path):
+    # `pause` keeps the 0.40 stagnation handling this pin describes (covering
+    # node for `resolve`: tests/component/engine/test_dead_end_triggers.py)
     sup, review = _build(tmp_path, _all_done_plan(),
-                         [_reply(verdict="plan_complete")])
+                         [_reply(verdict="plan_complete")],
+                         dead_end="pause")
     sup._phase_review_unresolved.add("one")
     asked = stub_contract_reask(sup)
     outcome = asyncio.run(sup._step_worker())
@@ -263,7 +266,8 @@ def test_stagnation_exhausted_on_a_phased_plan_still_archives_and_replans(tmp_pa
               "successCriteria": "c1"},
              {"id": "002", "title": "t2", "status": "pending", "phase": "two",
               "successCriteria": "c2"}]
-    sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")])
+    sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")],
+                         dead_end="pause")
     outcome = asyncio.run(sup._step_worker())
     assert outcome == ("advance", "replan", "stagnation_exhausted")
     assert review.seen == [], "a stagnant approach is not sent to review"

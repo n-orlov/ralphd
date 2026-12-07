@@ -48,6 +48,15 @@ refused the same way.
 | `no_selectable` | no task can be selected, none is blocked and tasks remain (a dependency cycle, or an edge to a task that is not in the plan) | `plan_edit`: a `task-update` that repairs the offending `dependsOn` lists (drop the edge to nothing, break the cycle at its weakest edge). Nothing is skipped, so no superseding insert is needed. |
 | `stagnation` | the approach spent its iterations without progress | `plan_edit` when the plan's shape is the cause (one task is too big: insert smaller tasks that supersede it, re-point and skip it; or an ordering problem: re-point `dependsOn`). `escalate` when the work needs something only the operator can supply, or when you cannot name a structural cause. |
 
+You are dispatched at the moment the engine detects the dead end, before the run
+falls back to what it would do without you: before the scheduler picks another task
+(`validation_exhausted`), before the dependency-graph replan (`no_selectable`) and
+before the approach is archived and replanned (`stagnation`, once per stagnation
+episode). A `plan_edit` that gets the plan moving resumes the same approach. If it
+does not, and the dead end comes back, the budgets left in the `## Dead end` block
+decide whether you are asked again: a spent budget sends the run on to its fallback
+(a replan, or the operator).
+
 Choose `petition` only for an obligation that is impossible as written, with
 checkable evidence. A petition is a claim, not a ruling: you never decide it.
 It is adjudicated the way a worker's petition is, and its outcome applies the

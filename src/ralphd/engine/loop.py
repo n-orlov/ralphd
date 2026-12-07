@@ -493,6 +493,10 @@ class LoopSupervisor:
         # stays blocked across several worker iterations in a row does not
         # grow notes.md by one duplicate line per iteration.
         self._blocked_notes_written: set[str] = set()
+        # v0.41 C: the stagnation episode of this process (see
+        # `_dispatch_dead_end_resolver`).
+        self._stagnation_episode = 0
+        self._stagnation_resolved_episodes: set[tuple] = set()
         # GH #209 defect 6: `_apply_operator_status_rulings()` runs at every
         # worker and review step boundary, not only once per engine episode,
         # so a ruling the engine keeps REFUSING (an illegal transition the
@@ -12431,8 +12435,11 @@ class LoopSupervisor:
                             "grinding through no-progress iterations "
                             "(task 002, requirement E, #206; v0.36 F.2)"),
                         **cycle_fault)
-                    return await self._self_heal_graph_fault(
+                    healed = await self._self_heal_graph_fault(
                         "cycle", cycle_fault)
+                    if healed is not None:
+                        return healed
+                    continue
                 # Review cure cure-01-03 (PRD requirement E.1/E.2, #206's
                 # second defect): a FOURTH safety net, checked right after
                 # `_unschedulable_cycle_fault` -- reached only when neither
@@ -12459,8 +12466,11 @@ class LoopSupervisor:
                             "(review cure cure-01-03, requirement "
                             "E.1/E.2, #206; v0.36 F.2)"),
                         **edge_fault)
-                    return await self._self_heal_graph_fault(
+                    healed = await self._self_heal_graph_fault(
                         "edge", edge_fault)
+                    if healed is not None:
+                        return healed
+                    continue
                 if blocked_by:
                     new_ids = sorted(set(blocked_by) - self._blocked_notes_written)
                     if new_ids:
@@ -13920,7 +13930,7 @@ class LoopSupervisor:
                     # picks the next task, and before the budget check that
                     # would otherwise end the loop first.
                     if (await self._detect_validation_exhausted(
-                            self.run.read_tasks())) == "parked":
+                            self.run.read_tasks())) in ("parked", "edited"):
                         continue
                 # Re-read after any verification-driven status updates
                 tasks_after = self.run.read_tasks()
@@ -14258,9 +14268,16 @@ class LoopSupervisor:
         await self._detect_validation_exhausted(self.run.read_tasks())
         await self._hold_dead_end_park()
         if stagnation_fired:
-            await self._handle_dead_end(
+            # v0.41 C: the resolver is dispatched (once per episode) before
+            # the archive-and-replan. A productive plan edit, or an operator
+            # answering the resolver's question, resumes this same approach
+            # in a new episode; any other outcome follows the 0.40 path.
+            stagnation_outcome = await self._handle_dead_end(
                 dead_end_mod.KIND_STAGNATION,
                 self._open_task_ids(self.run.read_tasks()))
+            if stagnation_outcome in ("edited", "parked"):
+                await self._hold_dead_end_park()
+                return ("advance", "worker", "no_verdict_yet")
         if not self.budget_left():
             # Task 015 (requirement E.1, #169): a job whose worker loop
             # ran out of budget with every task already completed --
@@ -19682,11 +19699,25 @@ class LoopSupervisor:
     async def _dispatch_dead_end_resolver(
             self, kind: str, task_ids: list[str]) -> str | None:
         """The seam every detected dead end reaches. Dispatches the resolver
-        (`_run_resolver`) for the kinds in `RESOLVER_DISPATCH_KINDS`; the
-        rest follow their fallback until their own trigger is wired."""
+        (`_run_resolver`) for the kinds in `RESOLVER_DISPATCH_KINDS`. A
+        `stagnation` dead end dispatches it once per stagnation episode: the
+        guard firing again inside the episode that already had its resolver
+        follows the 0.40 archive-and-replan. An episode ends when the
+        resolver (or the operator it escalated to) resumed the approach."""
         if kind not in self.RESOLVER_DISPATCH_KINDS:
             return None
-        return await self._run_resolver(kind, task_ids)
+        episode = None
+        if kind == dead_end_mod.KIND_STAGNATION:
+            episode = (self._approach, self._stagnation_episode)
+            if episode in self._stagnation_resolved_episodes:
+                return None
+            self._stagnation_resolved_episodes.add(episode)
+        outcome = await self._run_resolver(kind, task_ids)
+        if episode is not None and outcome in ("edited", "parked"):
+            # the approach resumes: the next time the guard fires is a new
+            # episode and may dispatch the resolver again
+            self._stagnation_episode += 1
+        return outcome
 
     async def _run_resolver(
             self, kind: str, task_ids: list[str]) -> str | None:
@@ -19795,10 +19826,11 @@ class LoopSupervisor:
         moved = json.dumps(self.run.read_tasks(), sort_keys=True) != before
         return "edited" if moved else None
 
-    # The kinds whose detection point dispatches the resolver. The other
-    # three reach `_dispatch_dead_end_resolver` through their own triggers
-    # (v0.41 C), which add themselves here.
-    RESOLVER_DISPATCH_KINDS = (dead_end_mod.KIND_UNREACHABLE,)
+    # The kinds whose detection point dispatches the resolver: all four, each
+    # reached from its own trigger (v0.41 C) before the fallback it had on
+    # 0.40 (the scheduler's next pick, the graph-fault replan, the
+    # archive-and-replan, the park).
+    RESOLVER_DISPATCH_KINDS = dead_end_mod.DEAD_END_KINDS
 
     async def _handle_dead_end(self, kind: str, task_ids,
                                extra: dict | None = None) -> str:
@@ -19878,7 +19910,21 @@ class LoopSupervisor:
             self._notify_input_event(
                 f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
 
-    async def _self_heal_graph_fault(self, kind: str, fault: dict) -> tuple:
+    def _graph_fault_resolved(self) -> bool:
+        """True when the plan as it stands holds no graph fault any more, or
+        a task is selectable: what a resolver's plan edit must achieve at a
+        `no_selectable` dead end to resume the worker loop."""
+        doc = self.run.read_tasks()
+        tasks = doc.get("tasks") or []
+        if scheduler.select_next_task(
+                tasks, phases=doc.get("phases"),
+                settled=self._settled_petitioned_ids(doc)) is not None:
+            return True
+        return (self._unschedulable_cycle_fault(doc) is None
+                and self._unresolvable_edge_fault(doc) is None)
+
+    async def _self_heal_graph_fault(self, kind: str,
+                                     fault: dict) -> tuple | None:
         """v0.36 requirement F.2: a `dependsOn` cycle (`kind == "cycle"`)
         or an edge to an id that is not in the plan (`"edge"`) heals
         itself. The FIRST graph fault on an approach replans that SAME
@@ -19889,7 +19935,12 @@ class LoopSupervisor:
         on the same approach (`graphFaultApproaches` on status.json, so a
         fresh process sees it too) ends the run `failed` with
         `ending: unschedulable_task_graph` through the tail. The engine
-        never parks on a graph fault any more."""
+        never parks on a graph fault any more (a resolver that escalated
+        has parked the run before this replan, and the operator's answer
+        resumes the worker loop).
+
+        v0.41 C: under `dead_end: resolve` the resolver is dispatched first;
+        see the `no_selectable` branch below."""
         approach = self._approach
         seen = [int(a) for a in
                 (self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY)
@@ -19898,10 +19949,19 @@ class LoopSupervisor:
         # v0.41 A: the graph fault is the `no_selectable` dead end. Its
         # handling (the uncharged replan, then a failed run) is unchanged
         # under both `dead_end` settings.
-        await self._handle_dead_end(
+        # v0.41 C: the resolver is dispatched before the replan below. A
+        # plan edit that leaves the graph schedulable resumes this same
+        # approach (`None`: the caller re-enters the worker loop); anything
+        # else, a spent budget included, falls through to the replan.
+        outcome = await self._handle_dead_end(
             dead_end_mod.KIND_NO_SELECTABLE,
             self._graph_fault_task_ids(kind, fault),
             extra={"faultKind": kind})
+        if outcome == "parked":
+            await self._hold_dead_end_park()
+            return None
+        if outcome == "edited" and self._graph_fault_resolved():
+            return None
         edge_text = ", ".join(
             f"{e.get('from')} -> {e.get('to')}" for e in edges) or "(none)"
         self.run.update_status(health="degraded")

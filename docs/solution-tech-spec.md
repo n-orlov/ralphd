@@ -608,9 +608,14 @@ start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). With `
 `unreachable` and `validation_exhausted` park in `awaiting_input` (`pauseReason` is the findings park's key,
 `inputQuestion.kind: dead_end`, a question naming the kind and
 the tasks, never expiring); `ralphctl answer <run>` releases it and the worker loop
-re-reads the plan, parking again if it is still stuck. `no_selectable` and `stagnation`
-keep their 0.40 behaviour under both settings. With `resolve`, the dead end goes to the
-resolver first; whatever it leaves unresolved, `unreachable` parks.
+re-reads the plan, parking again if it is still stuck. Under `pause`, `no_selectable` and
+`stagnation` keep their 0.40 behaviour. With `resolve`, every dead end goes to the
+resolver first, at the point it is detected (v0.41 C): `validation_exhausted` right after
+the verify that exhausted the task, before the scheduler picks another; `no_selectable`
+before the graph-fault replan; the no-progress guard once per episode of it, before the
+archive and replan. A `plan_edit` resumes the worker loop on the same approach (after the
+guard, in a new episode); whatever else comes back, a spent budget included,
+follows the kind's 0.40 fallback, and an `unreachable` plan parks.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless

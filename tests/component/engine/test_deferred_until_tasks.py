@@ -289,7 +289,13 @@ def test_lint_unit_accepts_ids_proposed_in_the_same_report():
 _supervisor = scripted_supervisor(run_id="until-tasks-run", iterations=12,
                                   max_approaches=1, vigilant=False,
                                   on_complete="exit",
-                                  infra_outage_budget_s=1000.0)
+                                  infra_outage_budget_s=1000.0,
+                                  # v0.41 C: `pause` keeps the 0.40
+                                  # stagnation handling these pins describe
+                                  # (covering node for `resolve`:
+                                  # tests/component/engine/
+                                  # test_dead_end_triggers.py)
+                                  dead_end="pause")
 
 
 def _bounded(coro, timeout: float = 30.0):

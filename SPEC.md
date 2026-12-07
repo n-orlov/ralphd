@@ -2621,6 +2621,29 @@ notifier receives every `dead_end.escalated` (for `resolver` as the park's own m
 A `budget` or `contract` escalation does not park by itself: the kind follows its
 fallback, which parks an `unreachable` plan.
 
+**Where each trigger reaches the resolver (v0.41 C).** Under `dead_end: resolve` every
+detected dead end is handed to the resolver (`_dispatch_dead_end_resolver`) before the
+fallback its kind had on 0.40, at the point that kind is detected. *`validation_exhausted`*:
+right after the verify that used up a task's last attempt, and again at the top of the
+next worker pass, before the scheduler selects a task, so the iteration after the third
+rejection is the resolver, never a worker on another task. *`no_selectable`*: at the graph
+fault, before the uncharged replan; a `plan_edit` that leaves the plan with a selectable
+task or with no graph fault resumes the worker loop on the same approach (no `graph_fault`
+event, no `graphFaultApproaches` entry), and every other outcome, a spent budget, an
+exhausted contract ladder or an edit that leaves the graph stuck included, falls through
+to the 0.40 replan. *The no-progress guard*: when it fires, before the archive and
+replan, once per episode of the guard. An episode is an approach plus a counter this
+process holds (`_stagnation_episode`): it ends when the resolver's `plan_edit` (or
+petition ruling that moved the plan), or the operator answering the resolver's
+escalation, resumes the worker loop on the same approach, so the guard firing again
+afterwards is a new episode and may dispatch the resolver again, while the guard firing a
+second time inside the episode that already had its dispatch archives and replans without
+one. A spent per-run or per-task budget escalates (`dead_end.escalated`, reason `budget`)
+and the approach is archived and replanned as on 0.40. The guard's threshold (three
+iterations without progress) and the validation attempt limit are unchanged. Nothing a
+trigger hands the resolver reads git, so a workspace with no repository detects and
+resolves each kind with the same events and the same `tasks.json`.
+
 **The final peer verdict gate shares the key (v0.38 B.3).** When the gate
 (`JobConfig.peer_verdict_gate`) returns a usable verdict (approved or rejected),
 `_step_verdict_gate` stores the key it was entered on under `gateJudged` in the same

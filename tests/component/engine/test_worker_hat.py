@@ -226,7 +226,11 @@ _fv_supervisor = supervisor_with_runner(
     lambda sup, handlers: _fv_ScriptedAgent(sup, handlers),
     run_id="v07-failed-vocab", iterations=15, max_approaches=1, vigilant=True,
     on_complete="exit", infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-    infra_outage_budget_s=1000.0)
+    infra_outage_budget_s=1000.0,
+    # v0.41 C: this script has no resolver step; a spent resolver budget
+    # leaves every dead end on the handling these pins describe (covering
+    # nodes: tests/component/engine/test_dead_end_triggers.py)
+    dead_end_resolutions=0)
 
 
 def _fv_run(root: Path, handlers: dict, **cfg_kw) -> tuple[LoopSupervisor, str]:
@@ -840,7 +844,9 @@ _spw010_supervisor = lambda root, workspace, handlers, **cfg: make_supervisor(
     root, **{"run_id": "v019-task010", "workspace": workspace, "iterations": 20,
     "max_approaches": 1, "vigilant": True, "on_complete": "exit",
     "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0,
-    "infra_outage_budget_s": 1000.0, "runner_factory": lambda sup: _fv_ScriptedAgent(sup,
+    "infra_outage_budget_s": 1000.0,
+    # v0.41 C: no resolver step in this script (see `_fv_supervisor`)
+    "dead_end_resolutions": 0, "runner_factory": lambda sup: _fv_ScriptedAgent(sup,
     handlers), **cfg})
 
 
@@ -3310,7 +3316,10 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     # every one of them, not merely the cycle itself.
     root1 = tmp_path / "self-loop"
     RunDir(root=root1).update_status(state="starting")
-    sup1 = _fv_supervisor(root1, {})
+    # `pause` keeps the 0.40 graph-fault handling with no resolver
+    # escalation to notify (covering node for `resolve`:
+    # tests/component/engine/test_dead_end_triggers.py)
+    sup1 = _fv_supervisor(root1, {}, dead_end="pause")
     sent1: list[str] = []
     sup1.notifier = sent1.append
     _write_plan(sup1, [
@@ -3370,7 +3379,7 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     # own re-exposure of `_detect_cycles`'s DFS) agrees too.
     root2 = tmp_path / "in-flight"
     RunDir(root=root2).update_status(state="starting")
-    sup2 = _fv_supervisor(root2, {})
+    sup2 = _fv_supervisor(root2, {}, dead_end="pause")
     _write_plan(sup2, [
         _fv_task(status="awaiting-validation"),
         _fv_task(id="002", dependsOn=["001"]),
@@ -3484,7 +3493,7 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     # to name dependents too, not merely the cycle fault's.
     root5 = tmp_path / "unresolved-edge"
     RunDir(root=root5).update_status(state="starting")
-    sup5 = _fv_supervisor(root5, {})
+    sup5 = _fv_supervisor(root5, {}, dead_end="pause")
     sent5: list[str] = []
     sup5.notifier = sent5.append
     _write_plan(sup5, [
