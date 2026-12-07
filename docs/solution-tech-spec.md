@@ -2029,7 +2029,9 @@ the record directory's owner and mode before anything reads it. A resume that mo
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it
-exists but cannot be read, parsed or holds no `tasks` list. If started without
+exists but cannot be read, parsed or holds no `tasks` list. If that repair fails,
+the mount stays unseeded and the view unrefreshed even when the record is still
+readable. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.

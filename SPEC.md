@@ -9241,7 +9241,10 @@ authoritative record is known to be absent (its directory or file does not
 exist). A record that exists but cannot be read, does not parse, or holds no
 `tasks` list is not absent, so a failed repair leaves the mount unseeded and
 the run-directory record in place rather than restoring a deferral the
-committed record had already released; a mount whose own record cannot be
+committed record had already released. A repair that fails leaves the mount
+unseeded and the agent-readable view unrefreshed even when the record behind
+it can still be read (a directory that is searchable but not listable, for
+example), and even when that directory holds no record file; a mount whose own record cannot be
 ruled out is never overwritten. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`
 (real threads over a fake privilege layer),

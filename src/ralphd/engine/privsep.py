@@ -606,6 +606,9 @@ def migrate_task_record(run) -> None:
     directory or file does not exist). A record that exists but cannot be
     read, does not parse, or is not a task record (no `tasks` list) is not
     absent: it leaves the mount unseeded and the legacy directory in place.
+    A legacy repair that fails leaves the mount unseeded even when the
+    record behind it is still readable (a mode-0100 directory): neither the
+    legacy record nor the view seeds it, and the view is not refreshed.
     A mount whose own record cannot be ruled out (an unreadable mount
     directory that the repair could not fix) is never overwritten.
 
@@ -637,10 +640,18 @@ def migrate_task_record(run) -> None:
     # to be absent -- never when it merely could not be read. The view is the
     # agent's copy and may be stale: seeding from it would restore a deferral
     # the committed record had already released.
+    # A repair that FAILS leaves the mount unseeded whatever the legacy
+    # directory still lets this process read: a directory the repair could
+    # not re-assert (mode 0100, say: searchable, its record still readable)
+    # is not a source this start can vouch for, so neither it nor the view
+    # seeds the mount, and the view is not refreshed. A later start whose
+    # repair succeeds lifts the record then.
+    repair_failed = False
     try:
         if legacy_dir.is_dir() and not legacy_dir.is_symlink():
             _repair_protected_tasks_dir(legacy_dir)
     except OSError as exc:
+        repair_failed = True
         log.error("could not repair the legacy task record dir %s: %r",
                   legacy_dir, exc)
     unseeded = False
@@ -656,7 +667,7 @@ def migrate_task_record(run) -> None:
                 log.error("could not repair the task record dir %s: %r",
                           record_dir, exc)
             present = _record_presence(target)
-        if present is None:
+        if present is None or (repair_failed and not present):
             unseeded = True
         elif not present:
             legacy = _read_legacy_record(sources[0])

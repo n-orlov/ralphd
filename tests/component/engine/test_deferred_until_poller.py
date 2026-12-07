@@ -4117,6 +4117,53 @@ def test_a_failed_legacy_repair_leaves_the_mount_unseeded(tmp_path,
     assert migrated["deferralTimedOut"]["deadlineAt"] == _at(60)
 
 
+@pytest.mark.parametrize("mode,record,error", [
+    (0o100, "plan", PermissionError(13, "chmod refused")),
+    (0o755, "plan", PermissionError(1, "chown refused")),
+    (0o700, "plan", OSError(30, "read-only file system")),
+    (0o100, "none", PermissionError(13, "chmod refused"))],
+    ids=["searchable-only-0100", "readable-0755", "readable-erofs",
+         "no-record-file-0100"])
+def test_any_failed_legacy_repair_leaves_the_mount_unseeded(
+        tmp_path, monkeypatch, mode, record, error):
+    """Beyond the finding: the legacy repair fails while the record behind
+    it can still be read (a mode-0100 directory is searchable; 0755/0700 are
+    readable), or is not even there. A repair that failed vouches for
+    nothing, so neither the legacy record nor the view seeds the mount, the
+    view is not refreshed, the legacy directory stays -- and a later start
+    whose repair succeeds migrates the committed record."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    committed = {"version": 1, "tasks": _tasks(M, FIX)}
+    if record == "plan":
+        atomic_write_json(legacy / "tasks.json", committed)
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    view = (root / "tasks.json").read_bytes()
+    os.chmod(legacy, mode)
+    mount = _mount(tmp_path, monkeypatch)
+    real = privsep._repair_protected_tasks_dir
+
+    def refuse(path):
+        if Path(path) == legacy:
+            raise error
+        real(path)
+
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", refuse)
+    _engine_start(root)
+    assert not (mount / "tasks.json").exists()
+    assert (root / "tasks.json").read_bytes() == view
+    assert legacy.exists()
+    assert os.stat(legacy).st_mode & 0o777 == mode
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", real)
+    _engine_start(root)
+    seeded = json.loads((mount / "tasks.json").read_text())
+    assert seeded == (committed if record == "plan"
+                      else {"version": 1, "tasks": _tasks(M)})
+    assert not legacy.exists()
+
+
 @pytest.mark.parametrize("record", [
     '{"version": 1}', '{"version": 1, "tasks": null}', "[]",
     '{"version": 1, "tasks": {"001": {}}}', "DIR"],
