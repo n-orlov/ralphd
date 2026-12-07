@@ -2470,14 +2470,22 @@ review dispatch. Both releases share one answer contract (`POST /answer`, docs/a
 **Dead ends (v0.41 A).** The engine, never a hat, detects exactly four kinds of
 dead end. A *dead task* is `failed` or `skipped` and never satisfies a
 `dependsOn` edge; a *blocked task* is a non-terminal task with a dead task
-anywhere in its transitive `dependsOn`. `unreachable`: the worker loop is about
-to leave for review (nothing selectable, nothing in progress) while a task is
-blocked. `no_selectable`: nothing is selectable, nothing is blocked and
-non-terminal tasks remain (the `dependsOn` cycle or the edge to an id the plan
-does not hold). `stagnation`: the no-progress guard fires. `validation_exhausted`:
-a task's validation attempts ran out and it became `failed`, detected at the top
-of the next worker pass, before the scheduler picks a task, whether or not
-anything depends on it, once per task and approach. Each detection emits
+anywhere in its transitive `dependsOn` (a task waiting on its verifier
+included; a `petitioned` dependency is a hold, not a dead task). `unreachable`:
+the worker loop is about to leave for review (nothing selectable, nothing in
+progress) while a task is blocked; it is checked when nothing is selectable and
+every open task is blocked, when a dependency-graph fault coexists with a
+blocked task, and again at every exit of the worker loop towards review.
+`no_selectable`: nothing is selectable, nothing is blocked and non-terminal
+tasks remain (the `dependsOn` cycle or the edge to an id the plan does not
+hold). `stagnation`: the no-progress guard fires. `validation_exhausted`: a task's validation attempts ran out and it became
+`failed`, detected at that moment (right after the verify that used up the last
+attempt, and again when the worker loop ends, before its budget check), before
+the scheduler picks the next task, whether or not anything depends on it, once
+per task and approach. `stagnation` and `validation_exhausted` are both
+detected before the worker loop's budget check, so one reached on the budget's
+last iteration is still recorded, and a dead-end park reached there holds until
+it is answered. Each detection emits
 `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json`
 `deadEnd` (`kind`, `tasks`, `approach`, `state`: `resolving` while the resolver
 works, `escalated` once the dead end is with the operator or follows its

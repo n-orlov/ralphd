@@ -12085,6 +12085,10 @@ class LoopSupervisor:
         # look, wrongly, like it never gained any.
         approach_start_head = self._approach_start_head(approach)
         self._clear_dead_end()
+        # v0.41 A: set when the no-progress guard fires, so the `stagnation`
+        # dead end is detected after the loop even when the guard fired on
+        # the last iteration the budget allows.
+        stagnation_fired = False
         while self.budget_left():
             await self._gate()
             # GH #209 defect 6: re-read the read-only amendments mount and
@@ -12170,10 +12174,8 @@ class LoopSupervisor:
             # of kind `validation_exhausted`, detected here -- before the
             # scheduler picks the next task -- whether or not anything
             # depends on it yet. Handled once per task and approach.
-            exhausted_ids = self._new_validation_exhausted_ids(tasks_before)
-            if exhausted_ids:
-                outcome = await self._handle_dead_end(
-                    dead_end_mod.KIND_VALIDATION_EXHAUSTED, exhausted_ids)
+            outcome = await self._detect_validation_exhausted(tasks_before)
+            if outcome is not None:
                 if outcome != "fallback":
                     continue
                 tasks_before = self.run.read_tasks()
@@ -12278,12 +12280,24 @@ class LoopSupervisor:
                     # the resolver (`dead_end: resolve`) or parked for the
                     # operator (`pause`, or a resolver that has nothing to
                     # offer). Either way the pass is re-entered from the top.
-                    await self._handle_dead_end(
-                        dead_end_mod.KIND_UNREACHABLE,
-                        sorted(set(doom_fault["doomedTaskIds"])
-                               | set(doom_fault["deadAncestorIds"])),
-                        extra={"blockedTaskIds": doom_fault["doomedTaskIds"],
-                               "deadTaskIds": doom_fault["deadAncestorIds"]})
+                    await self._handle_unreachable(
+                        doom_fault["doomedTaskIds"],
+                        doom_fault["deadAncestorIds"])
+                    continue
+                # v0.41 A: a dependency-graph fault (below) is the
+                # `no_selectable` dead end only while nothing is blocked; a
+                # plan that also holds a blocked task, or whose only open
+                # tasks are blocked ones waiting on their verifier, is
+                # unreachable, and an unreachable plan is never reviewed.
+                unreachable_ids = self._unreachable_task_ids(tasks_before)
+                if unreachable_ids[0] and (
+                        self._unschedulable_cycle_fault(tasks_before)
+                        is not None
+                        or self._unresolvable_edge_fault(tasks_before)
+                        is not None
+                        or self._only_blocked_remain(
+                            tasks_before, unreachable_ids[0])):
+                    await self._handle_unreachable(*unreachable_ids)
                     continue
                 # Task 002 (PRD requirement E, #206): a THIRD safety net,
                 # checked right after `_doomed_plan_fault` -- reached only
@@ -13796,6 +13810,14 @@ class LoopSupervisor:
                         "verify", "worker",
                         "verify_failed_retry_same_task" if any_failed
                         else "verify_passed_next_task")
+                    # v0.41 A: a verify that just used up a task's last
+                    # validation attempt is the `validation_exhausted` dead
+                    # end, detected at that moment -- before the scheduler
+                    # picks the next task, and before the budget check that
+                    # would otherwise end the loop first.
+                    if (await self._detect_validation_exhausted(
+                            self.run.read_tasks())) == "parked":
+                        continue
                 # Re-read after any verification-driven status updates
                 tasks_after = self.run.read_tasks()
 
@@ -14122,8 +14144,19 @@ class LoopSupervisor:
                 # the failing iteration's own `result` in hand.
                 self._record_stagnation_signature(
                     approach, self._blocker_signature(result))
+                stagnation_fired = True
                 break
 
+        # v0.41 A: what the last pass left behind is detected before the
+        # budget check below, so a dead end reached on the last iteration
+        # the budget allows is still recorded (and, under `pause`, parked):
+        # a task the last verify exhausted, and the stagnation guard firing.
+        await self._detect_validation_exhausted(self.run.read_tasks())
+        await self._hold_dead_end_park()
+        if stagnation_fired:
+            await self._handle_dead_end(
+                dead_end_mod.KIND_STAGNATION,
+                self._open_task_ids(self.run.read_tasks()))
         if not self.budget_left():
             # Task 015 (requirement E.1, #169): a job whose worker loop
             # ran out of budget with every task already completed --
@@ -14146,17 +14179,23 @@ class LoopSupervisor:
             # (the planning prompt folds in the archived handoff). With no
             # approach left `_step_replan` holds `exhausted` with
             # `exhaustedBudget: approaches`.
-            # v0.41 A: the guard firing is the `stagnation` dead end. The
-            # archive-and-replan below is its handling under `pause`, and
-            # what follows a resolver that did nothing.
-            await self._handle_dead_end(
-                dead_end_mod.KIND_STAGNATION,
-                self._open_task_ids(self.run.read_tasks()))
+            # v0.41 A: the guard firing is the `stagnation` dead end,
+            # detected just above. The archive-and-replan below is its
+            # handling under `pause`, and what follows a resolver that did
+            # nothing.
             self._archive_approach(approach)
             return ("advance", "replan", "stagnation_exhausted")
         # PRD v0.37 requirement B.7: no worker exit reaches the final review
         # past a closed gate. The edge's own reason rides on the phase
         # review's dispatch, and the loop stays in `worker` afterwards.
+        # v0.41 A: the worker loop is about to leave for review. A plan that
+        # still holds a blocked task (a non-terminal task with a failed or
+        # skipped task in its transitive `dependsOn`) is unreachable, and an
+        # unreachable plan is never reviewed: it is handed to dead-end
+        # handling instead (the resolver, or a park), and the worker loop
+        # then re-reads the plan from the top.
+        if await self._leave_for_unreachable(self.run.read_tasks()):
+            return ("advance", "worker", "no_verdict_yet")
         open_gate = self._open_gate_before_last()
         if open_gate is not None:
             outcome = await self._run_phase_review(open_gate, edge=guard_ready)
@@ -19338,6 +19377,101 @@ class LoopSupervisor:
             seen.add((self._approach, tid))
         return sorted(fresh)
 
+    async def _detect_validation_exhausted(self, tasks_doc: dict) -> str | None:
+        """Detect and handle the `validation_exhausted` dead end for every
+        task whose validation attempts ran out since the last check. `None`
+        when there is none, else `_handle_dead_end`'s outcome."""
+        exhausted_ids = self._new_validation_exhausted_ids(tasks_doc)
+        if not exhausted_ids:
+            return None
+        return await self._handle_dead_end(
+            dead_end_mod.KIND_VALIDATION_EXHAUSTED, exhausted_ids)
+
+    async def _hold_dead_end_park(self) -> None:
+        """Wait out a dead-end park the worker loop can no longer reach its
+        own boundary gate for (its budget is spent): the park holds until
+        the operator answers it, exactly as at any other boundary."""
+        status = self.run.read_status()
+        question = status.get("inputQuestion")
+        if (status.get("state") == AWAITING_INPUT_STATE
+                and isinstance(question, dict)
+                and question.get("kind") == state.DEAD_END_KIND):
+            await self._gate()
+
+    @staticmethod
+    def _unreachable_task_ids(tasks_doc: dict) -> tuple[list[str], list[str]]:
+        """`(blocked ids, dead ids)`: every non-terminal task with a failed
+        or skipped task anywhere in its transitive `dependsOn`, and the dead
+        tasks reachable from them. A petitioned dependency is a hold, not a
+        dead end, so it blocks nothing here."""
+        tasks = tasks_doc.get("tasks") or []
+        blocked = state.task_blocked_by(tasks)
+        if not blocked:
+            return [], []
+        depends_on: dict[str, list[str]] = {}
+        status_by_id: dict[str, str] = {}
+        for t in tasks:
+            if not isinstance(t, dict) or t.get("id") in (None, ""):
+                continue
+            tid = str(t["id"])
+            status_by_id[tid] = t.get("status", "pending")
+            raw = t.get("dependsOn")
+            depends_on[tid] = ([str(d) for d in raw]
+                               if isinstance(raw, list) else [])
+        dead: set[str] = set()
+        seen: set[str] = set(blocked)
+        stack = list(blocked)
+        while stack:
+            for dep in depends_on.get(stack.pop(), []):
+                if dep in seen:
+                    continue
+                seen.add(dep)
+                if status_by_id.get(dep) in state.TASK_DEPENDENCY_DEAD_STATUSES:
+                    dead.add(dep)
+                else:
+                    stack.append(dep)
+        return sorted(blocked), sorted(dead)
+
+    def _only_blocked_remain(self, tasks_doc: dict,
+                             blocked_ids: list[str]) -> bool:
+        """True when every task still open (pending, in progress, failed
+        validation, waiting on its verifier, or an unsettled petition) is
+        blocked: no worker iteration and no verify can carry the plan to
+        its end."""
+        settled = self._settled_petitioned_ids(tasks_doc)
+        open_ids = {
+            str(t["id"]) for t in tasks_doc.get("tasks") or []
+            if isinstance(t, dict) and t.get("id") not in (None, "")
+            and (t.get("status", "pending") in (
+                "pending", "in-progress", "validation-failed",
+                state.TASK_STATUS_AWAITING_VALIDATION)
+                 or (t.get("status") == "petitioned"
+                     and str(t["id"]) not in settled))}
+        return bool(open_ids) and open_ids <= set(blocked_ids)
+
+    async def _handle_unreachable(self, blocked_ids: list[str],
+                                  dead_ids: list[str]) -> str:
+        """The `unreachable` dead end: recorded, then handed to the resolver
+        (`resolve`) or parked (`pause`, or a resolver with nothing to
+        offer). Never reviewed."""
+        return await self._handle_dead_end(
+            dead_end_mod.KIND_UNREACHABLE,
+            sorted(set(blocked_ids) | set(dead_ids)),
+            extra={"blockedTaskIds": list(blocked_ids),
+                   "deadTaskIds": list(dead_ids)})
+
+    async def _leave_for_unreachable(self, tasks_doc: dict) -> bool:
+        """At an exit of the worker loop towards review: True when the plan
+        holds a blocked task, after handling the `unreachable` dead end (a
+        park is waited out here); the caller re-enters the worker loop
+        instead of reviewing."""
+        blocked_ids, dead_ids = self._unreachable_task_ids(tasks_doc)
+        if not blocked_ids:
+            return False
+        if await self._handle_unreachable(blocked_ids, dead_ids) == "parked":
+            await self._hold_dead_end_park()
+        return True
+
     def _clear_dead_end(self) -> None:
         """`deadEnd` is absent when there is none."""
         if dead_end_mod.STATUS_KEY in self.run.read_status():
@@ -19394,12 +19528,12 @@ class LoopSupervisor:
         re-reads it from the top of the worker loop (a plan that is still
         stuck parks again). No review verdict stands behind this park, so
         it emits no `operator_escalation` event."""
-        self._pause.clear()
-        self.run.emit("log", message="paused at next iteration boundary")
         status = self.run.read_status()
         current = status.get("state")
         if current == "finishing" or current in TERMINAL_STATES:
             return
+        self._pause.clear()
+        self.run.emit("log", message="paused at next iteration boundary")
         approach = self._approach or 1
         question = state.build_input_question(
             judge=None, trigger=state.DEAD_END_INPUT_TRIGGER, blocking=[],

@@ -312,8 +312,34 @@ def test_stagnation_is_detected_when_the_guard_fires(tmp_path):
     assert ev["taskIds"] == ["001", "002"]
     assert ev["approach"] == 1
     assert [r["state"] for r in resolving] == ["resolving"]
-    assert _status(sup)["deadEnd"]["kind"] == "stagnation"
-    assert _status(sup)["deadEnd"]["state"] == "escalated"
+    assert resolving[0]["tasks"] == ["001", "002"]
+    assert _status(sup)["deadEnd"] == {
+        "kind": "stagnation", "tasks": ["001", "002"], "approach": 1,
+        "state": "escalated"}
+
+
+def test_stagnation_on_the_last_iteration_the_budget_allows_is_detected(
+        tmp_path):
+    """The guard firing on the budget's last iteration is still the
+    `stagnation` dead end: detected and recorded before the budget tail."""
+    plan = [_task("001"), _task("002", dependsOn=["001"])]
+    # the guard fires on the fourth no-task iteration of this plan (the first
+    # pass claims 001, which is progress)
+    sup = _supervisor(tmp_path, plan, iterations=4)
+    runner = attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
+    resolving = _resolver_spy(sup)
+
+    outcome = asyncio.run(sup._step_worker())
+
+    assert outcome == ("tail",)
+    assert runner.calls["worker"] == 4 and not sup.budget_left()
+    [ev] = _detected(sup)
+    assert ev["kind"] == "stagnation"
+    assert ev["taskIds"] == ["001", "002"]
+    assert [r["tasks"] for r in resolving] == [["001", "002"]]
+    assert _status(sup)["deadEnd"] == {
+        "kind": "stagnation", "tasks": ["001", "002"], "approach": 1,
+        "state": "escalated"}
 
 
 # -- validation_exhausted ---------------------------------------------------
@@ -395,6 +421,118 @@ def test_a_validation_exhausted_task_is_detected_once_per_approach(tmp_path):
 
     assert len(parks) == 1
     assert len(_detected(sup)) == 1
+
+
+def _sweep_behind_a_last_attempt() -> list[dict]:
+    return [_task("001", "validation-failed", validationAttempts=2),
+            _task("002", "pending", title="sweep", dependsOn=["001"])]
+
+
+def test_validation_exhausted_on_the_last_iteration_is_detected_at_once(
+        tmp_path):
+    """The verify that used up the last attempt ran on the budget's last
+    iteration: the dead end is detected at that moment, not at a next pass
+    that never comes."""
+    sup = _supervisor(tmp_path, _sweep_behind_a_last_attempt(),
+                      vigilant=True, iterations=2)
+    runner = attach_runner(sup, ScriptedRunner({
+        "verify": [_rejecting_verify],
+        "worker": [_completing_worker_vigilant]}))
+    resolving = _resolver_spy(sup)
+
+    outcome = asyncio.run(sup._step_worker())
+
+    assert outcome == ("tail",)
+    assert runner.phases_seen == ["worker", "verify"], runner.phases_seen
+    [ev] = _detected(sup)
+    assert ev["kind"] == "validation_exhausted"
+    assert ev["taskIds"] == ["001"]
+    assert ev["approach"] == 1
+    assert [(r["kind"], r["tasks"], r["state"]) for r in resolving] == [
+        ("validation_exhausted", ["001"], "resolving")]
+
+
+def test_pause_parks_validation_exhausted_on_the_last_iteration(tmp_path):
+    sup = _supervisor(tmp_path, _sweep_behind_a_last_attempt(),
+                      vigilant=True, iterations=2, dead_end="pause")
+    runner = attach_runner(sup, ScriptedRunner({
+        "verify": [_rejecting_verify],
+        "worker": [_completing_worker_vigilant]}))
+    snapshot = _park_recorder(sup)
+
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+
+    assert runner.phases_seen == ["worker", "verify"], runner.phases_seen
+    assert snapshot["state"] == "awaiting_input"
+    assert snapshot["pauseReason"] == "operator_input_needed"
+    assert snapshot["inputQuestion"]["deadEndKind"] == "validation_exhausted"
+    assert snapshot["inputQuestion"]["tasks"] == ["001"]
+    assert snapshot["deadEnd"] == {"kind": "validation_exhausted",
+                                   "tasks": ["001"], "approach": 1,
+                                   "state": "escalated"}
+
+
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+def test_a_blocked_task_waiting_on_its_verifier_is_unreachable_not_reviewed(
+        tmp_path, setting):
+    """A failed prerequisite whose dependent waits on its verifier: the
+    dependent is blocked (non-terminal, a dead task in its `dependsOn`), so
+    the plan is unreachable and never reviewed, under either setting."""
+    plan = [_task("001", "failed"),
+            _task("002", "awaiting-validation", dependsOn=["001"])]
+    for vigilant in (True, False):
+        root = tmp_path / f"v{int(vigilant)}"
+        sup = _supervisor(root, [dict(t) for t in plan], vigilant=vigilant,
+                          dead_end=setting)
+        runner = attach_runner(sup, ScriptedRunner({
+            "verify": [lambda s, p: _ok({"task_id": "002",
+                                         "verdict": "verified"})],
+            "worker": [_no_task_worker],
+            "review": [lambda s, p: _ok({"verdict": "verified"})]}))
+        resolving = _resolver_spy(sup)
+        snapshot = _park_recorder(sup)
+
+        with pytest.raises(_Parked):
+            asyncio.run(sup._step_worker())
+
+        assert "review" not in runner.phases_seen, runner.phases_seen
+        assert sup._cure_passes_for_approach(1) == 0
+        unreachable = [e for e in _detected(sup)
+                       if e["kind"] == "unreachable"]
+        assert [e["taskIds"] for e in unreachable] == [["001", "002"]]
+        assert unreachable[0]["blockedTaskIds"] == ["002"]
+        assert snapshot["state"] == "awaiting_input"
+        assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
+        assert snapshot["deadEnd"]["kind"] == "unreachable"
+        assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
+        assert len(resolving) == (1 if setting == "resolve" else 0)
+
+
+def test_a_cycle_beside_a_blocked_task_is_unreachable_not_no_selectable(
+        tmp_path):
+    """`no_selectable` requires that nothing is blocked; a graph holding a
+    cycle AND a task behind a failed one is unreachable."""
+    plan = [_task("001", "failed"),
+            _task("002", dependsOn=["001"]),
+            _task("003", dependsOn=["004"]),
+            _task("004", dependsOn=["003"])]
+    sup = _supervisor(tmp_path, plan, dead_end="pause")
+    runner = attach_runner(sup, ScriptedRunner({
+        "worker": [_no_task_worker],
+        "review": [lambda s, p: _ok({"verdict": "verified"})]}))
+    snapshot = _park_recorder(sup)
+
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+
+    assert [e["kind"] for e in _detected(sup)] == ["unreachable"]
+    [ev] = _detected(sup)
+    assert ev["taskIds"] == ["001", "002"]
+    assert ev["blockedTaskIds"] == ["002"]
+    assert runner.phases_seen == []
+    assert snapshot["deadEnd"]["kind"] == "unreachable"
+    assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
 
 
 # -- no dead end ------------------------------------------------------------

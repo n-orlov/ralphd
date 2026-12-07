@@ -587,11 +587,15 @@ once the graph is repaired. Neither parks the run.
 **Dead ends (v0.41 A).** The engine detects exactly four kinds, each at its own
 loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._handle_dead_end`
 the effects): `unreachable` (the worker loop is about to leave for review while a task
-is blocked, a task being blocked when it is non-terminal with a `failed` or `skipped`
-task in its transitive `dependsOn`), `no_selectable` (the graph-fault case above),
-`stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's
-validation attempts ran out and it became `failed`, detected at the top of the next
-worker pass, before the scheduler picks a task, once per task and approach). Each emits
+is blocked, a task being blocked when it is non-terminal, a task waiting on its
+verifier included, with a `failed` or `skipped` task in its transitive `dependsOn`;
+a graph fault beside a blocked task is `unreachable` too, and every exit towards
+review checks it), `no_selectable` (the graph-fault case above, with nothing
+blocked), `stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's validation attempts ran out and
+it became `failed`, detected right after the verify that used up the last attempt,
+before the scheduler picks the next task, once per task and approach); `stagnation` and
+`validation_exhausted` are detected before the worker loop's budget check, so the budget's
+last iteration still records them. Each emits
 `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json` `deadEnd`
 (`kind`, `tasks`, `approach`, `state`: `resolving` | `escalated`); the key is absent when
 there is no dead end. An unreachable plan never enters review, whatever the setting, and
