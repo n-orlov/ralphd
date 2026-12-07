@@ -11445,8 +11445,9 @@ class RunDir:
     # step before the replacement that commits the protected record
     # (`privsep.on_record_commit`); when that returns True it changed the
     # document (stamped the moment the record commits) and the stamp rides
-    # that same replacement. `None` until the loop registers itself
-    # (`set_tasks_write_hook`).
+    # that same replacement, and it is asked again (`rewritten=True`) after
+    # the temp file is rewritten, until it returns False. `None` until the
+    # loop registers itself (`set_tasks_write_hook`).
     _tasks_write_hook: object | None = field(default=None, repr=False,
                                              compare=False)
 
@@ -11852,15 +11853,17 @@ class RunDir:
             # written, before the replacement, its chmod and the view
             # refresh. The hook stamps that moment into `data` and the stamp
             # rides that same replacement, so satisfaction and its moment
-            # are on disk together or not at all. A retry whose earlier
+            # are on disk together or not at all. The rewrite that carries
+            # the stamp takes time of its own, so the hook is asked again
+            # after it, at the new last step, and may restamp. A retry whose earlier
             # attempt never replaced the record reads the clock again (that
             # earlier content never stood); one after a replacement landed
             # keeps the landed moment.
             asked: list[bool] = []
 
-            def before_commit() -> bool:
+            def before_commit(rewritten: bool = False) -> bool:
                 asked.append(True)
-                return bool(at_commit(clock()))
+                return bool(at_commit(clock(), rewritten=rewritten))
 
             with privsep.on_record_commit(before_commit):
                 privsep.write_protected_tasks_json(

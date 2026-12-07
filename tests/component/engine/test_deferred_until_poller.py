@@ -1901,6 +1901,207 @@ def test_a_failed_retry_after_a_landing_keeps_the_landed_satisfaction_and_moment
     _one_release(again, "tasks")
 
 
+# -- 018 (cure-01-01-2 follow-up): the moment is read at the commit boundary --
+# -- itself, after the temp write that carries the stamp, not before it -------
+
+
+def _stamped_writes_move_clock(sup: LoopSupervisor, monkeypatch, to: dict,
+                               *, during: dict | None = None) -> dict:
+    """Script how long each temp write of the protected record takes: the
+    record's temp write number `n` (1-based, across the whole write and its
+    retries) ends with the clock at `to[n]` seconds, running `during[n]()`
+    first (with the authoritative record still as it was before the write).
+    Write 1 is each write's first, unstamped one; write 2 is the rewrite
+    that carries the stamp. Returns what happened: the temp writes, the
+    clock (seconds) at each replacement of the record, and the fix task's
+    status on disk whenever the clock was moved."""
+    real_write_text = Path.write_text
+    real_replace = os.replace
+    from ralphd.engine import privsep
+    protected = sup.run.protected_tasks_file
+    seen: dict = {"tmp_writes": 0, "replaced_at": [], "fix_on_disk": []}
+
+    def write_text(self, *a, **kw):
+        out = real_write_text(self, *a, **kw)
+        if self.parent == protected.parent:
+            seen["tmp_writes"] += 1
+            n = seen["tmp_writes"]
+            if during and n in during:
+                during[n]()
+            if n in to:
+                seen["fix_on_disk"].append(_on_disk(sup, FIX)["status"])
+                sup._clock.now = NOW + to[n]
+        return out
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) == protected:
+            seen["replaced_at"].append(round(sup._clock.now - NOW, 6))
+        return real_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(privsep.os, "replace", replace)
+    return seen
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["live", "resumed"])
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_bound_crossed_during_the_stamped_temp_write_releases_by_timeout(
+        tmp_path, monkeypatch, order, resume):
+    """Review probe (cure-01-01-2 attempt 3): the fix is validated at
+    +42.25s; the temp write that carries the stamp takes until +43.875s,
+    crossing the +43s bound while the record on disk still shows the fix
+    pending; the record is replaced at +43.875s. The tasks committed after
+    the bound, so the record carries +43.875s (never +42.25s), and the
+    deferral is released once, by `timeout`, with no losing events -- live
+    and after a resume."""
+    sup = _waiting(tmp_path, bound=43, now=30)
+    seen = _stamped_writes_move_clock(sup, monkeypatch, {2: 43.875})
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["fix_on_disk"] == ["pending"]
+    assert seen["replaced_at"] == [43.875]
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.875)[:-1] + (
+        ".875000Z")
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    if resume:
+        sup = _resumed(sup, 60)
+    else:
+        sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "timeout")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["live", "resumed"])
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_bound_crossed_only_during_the_view_refresh_still_loses_to_tasks(
+        tmp_path, monkeypatch, order, resume):
+    """The stamped temp write takes time too (+42.25s to +42.75s) but ends
+    before the +43s bound, so the record is replaced before it; only the
+    view copy's refresh is slow, ending at +44s, past the bound. The tasks
+    came first: the stamp lies before the bound and no later than the
+    replacement, and the deferral is released once, by `tasks` -- live and
+    after a resume."""
+    sup = _waiting(tmp_path, bound=43, now=30)
+    seen = _stamped_writes_move_clock(sup, monkeypatch, {2: 42.75})
+    _slow_view_refresh(sup, monkeypatch, to=44)
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["replaced_at"] == [42.75]
+    stamp = sup._parse_iso_epoch(_on_disk(sup)["deferredBehindSatisfiedAt"])
+    assert NOW + 42.25 <= stamp <= NOW + 42.75
+    if resume:
+        sup = _resumed(sup, 60)
+    else:
+        sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_accepted_during_the_stamped_temp_write_releases_by_operator(
+        tmp_path, monkeypatch, order):
+    """The same boundary against the operator: the fix is validated at
+    +42.25s, the real route accepts an undefer at +43s while the stamped
+    temp write is still being written, and the record is replaced at
+    +43.875s. The request came before the commit: one release by
+    `operator` with one `task.undeferred`."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    seen = _stamped_writes_move_clock(
+        sup, monkeypatch, {2: 43.875},
+        during={2: lambda: _route_undefer(sup, 43)})
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["replaced_at"] == [43.875]
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.875)[:-1] + (
+        ".875000Z")
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "operator")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_every_stamped_rewrite_taking_time_still_ends_and_releases_by_timeout(
+        tmp_path, monkeypatch, order):
+    """Every temp write takes a whole second: the stamp read at +42.25s is
+    written by +43.25s, past the +43s bound, so it is restamped +43.25s and
+    written again by +44.25s. No trigger lies between +43.25s and +44.25s,
+    so the record is replaced then -- three temp writes, one replacement --
+    and the stamp orders the bound before the tasks: one release by
+    `timeout`."""
+    sup = _waiting(tmp_path, bound=43, now=30)
+    seen = _stamped_writes_move_clock(
+        sup, monkeypatch, {n: 42.25 + n - 1 for n in range(2, 12)})
+    _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert seen["tmp_writes"] == 3
+    assert seen["replaced_at"] == [44.25]
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.25)[:-1] + (
+        ".250000Z")
+    sup._clock.now = NOW + 60
+    _consume(sup, order)
+    _one_release(sup, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+@pytest.mark.parametrize("errors", [1, 2], ids=["one-error", "two-errors"])
+def test_a_failed_pre_commit_replacement_after_the_crossing_keeps_atomicity(
+        tmp_path, monkeypatch, errors, order):
+    """The probe's write (the stamped temp write crosses the +43s bound,
+    ending at +43.875s) meets 1 or 2 PermissionErrors on the record's
+    replacement, before anything landed. With 1 the repaired retry lands
+    the fix validated WITH a moment at or after +43.875s; with 2 the write
+    ends in RecordWriteFault and the record carries NEITHER. Either way the
+    bound came first: a fresh engine at +60s releases once, by `timeout`."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=43, now=30)
+    failed = _record_replacement_fails(sup, monkeypatch, errors)
+    seen = _stamped_writes_move_clock(sup, monkeypatch, {2: 43.875})
+    if errors == 2:
+        with pytest.raises(privsep.RecordWriteFault):
+            _validate_fix(sup, 42.25)
+    else:
+        _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert failed["failed"] == errors and failed["landed"] == (errors < 2)
+    assert seen["fix_on_disk"] == ["pending"]
+    rec, fix = _on_disk(sup), _on_disk(sup, FIX)
+    if errors < 2:
+        assert fix["status"] == "validated"
+        stamp = sup._parse_iso_epoch(rec["deferredBehindSatisfiedAt"])
+        assert stamp >= NOW + 43.875
+    else:
+        assert fix["status"] == "pending"
+        assert "deferredBehindSatisfiedAt" not in rec
+    again = _resumed(sup, 60)
+    _consume(again, order)
+    _one_release(again, "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_failed_post_commit_retry_after_the_crossing_keeps_both(
+        tmp_path, monkeypatch, order):
+    """The probe's write lands at +43.875s (stamped then, past the +43s
+    bound), its chmod fails, and the retry's replacement fails too --
+    RecordWriteFault after the landing. What landed stands: the fix
+    validated WITH +43.875s, so a fresh engine releases once, by
+    `timeout`."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=43, now=30)
+    failed = _record_replacement_fails(sup, monkeypatch, 1,
+                                       after_landing_chmod=True)
+    _stamped_writes_move_clock(sup, monkeypatch, {2: 43.875})
+    with pytest.raises(privsep.RecordWriteFault):
+        _validate_fix(sup, 42.25)
+    monkeypatch.undo()
+    assert failed == {"replacements": 2, "landed": 1, "failed": 1, "chmod": 1}
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(43.875)[:-1] + (
+        ".875000Z")
+    again = _resumed(sup, 60)
+    _consume(again, order)
+    _one_release(again, "timeout")
+
+
 def _record_write_steps(sup: LoopSupervisor, monkeypatch, *, stop_at: int,
                         exc, sticky: bool = False) -> list:
     """Count every file step of a record write (temp writes, replacements

@@ -1538,13 +1538,25 @@ class LoopSupervisor:
         if not fresh:
             return None
 
-        def at_commit(landed: float | None = None) -> bool:
+        def at_commit(landed: float | None = None, *,
+                      rewritten: bool = False) -> bool:
             # `landed`: the clock at the commit point of the record's
             # replacement (`privsep.on_record_commit`), independent of the
             # chmod, the view refresh and any retry after a landing; read
             # now only when the write path did not offer one.
-            committed = self._moment_iso(
-                self._now_epoch() if landed is None else landed)
+            now = self._now_epoch() if landed is None else landed
+            if rewritten and not self._trigger_crossed_since_stamp(fresh, now):
+                # Asked again after the temp file was rewritten with the
+                # stamp: the commit boundary is now, after that rewrite.
+                # Restamp only when a trigger of a fresh deferral (its
+                # bound, an operator's accepted request) fell after the
+                # stamp and at or before now -- the stamp would order the
+                # tasks before it, the commit does not. Otherwise the stamp
+                # orders every trigger exactly as now would, and the
+                # replacement goes ahead. Each restamp passes at least one
+                # more of finitely many moments, so the rewrites end.
+                return False
+            committed = self._moment_iso(now)
             changed = False
             for t in fresh:
                 if t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD) != committed:
@@ -1554,6 +1566,34 @@ class LoopSupervisor:
 
         at_commit.now = self._now_epoch
         return at_commit
+
+    def _trigger_crossed_since_stamp(self, fresh: list[dict],
+                                     now: float) -> bool:
+        """True when a trigger moment of one of `fresh`'s deferrals -- the
+        release bound, an operator's queued request's acceptance -- lies
+        after the `deferredBehindSatisfiedAt` stamp written into it and at
+        or before `now` (`_stamp_deferral_satisfaction`'s commit
+        boundary), at the arbitration's resolution."""
+        for t in fresh:
+            try:
+                stamp = self._parse_iso_epoch(
+                    str(t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD)))
+            except ValueError:
+                return True
+            moments: list[float] = []
+            try:
+                bound = self._condition_bound_epoch(t)
+            except (ValueError, TypeError):
+                bound = None
+            if bound is not None:
+                moments.append(bound)
+            accepted = self._queued_undefer_epoch(str(t.get("id")))
+            if accepted is not None:
+                moments.append(accepted)
+            if any(not self._at_or_before(m, stamp)
+                   and self._at_or_before(m, now) for m in moments):
+                return True
+        return False
 
     @staticmethod
     def _moment_iso(epoch: float) -> str:

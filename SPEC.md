@@ -2351,19 +2351,31 @@ actually met releases it, judged by the moment each became true and never by
 which consumer looks first or by the clock at the boundary where the loop
 looks: the tasks count from the moment the write that made every one of them
 satisfy a dependency landed on the record (the engine stamps it as
-`deferredBehindSatisfiedAt`, read from the clock at the last step before the
-replacement that commits the authoritative record -- its temp file already
-written -- and carried by that same replacement, so the satisfied statuses and
-their moment land together or not at all: no stop, failed repair-and-retry or
-slow or interrupted refresh of the agent-readable view copy (the view refresh
-comes after the replacement) can leave the record showing the tasks satisfied without their
-moment. A retry after a replacement already landed keeps the moment that
-replacement carried; a retry whose earlier attempt never replaced the record
-reads the clock again, and a write that never lands (one that ends in a
-`record_write` fault) committed neither, so the tasks are not met. Nothing is
-stamped before the write begins, so the stamp never predates the record's
-landing by more than that last temp-file write, and a resumed engine reads the
-moment from the record; a request accepted
+`deferredBehindSatisfiedAt`, read from the clock at the commit boundary: the
+last step before the replacement that commits the authoritative record, its
+temp file already written. The temp file is rewritten to carry the stamp and
+the clock is read again after that rewrite; when a trigger of the deferral --
+its bound or an operator request already accepted -- fell after the stamp and
+at or before that reading, the stamp is read again and the temp file rewritten,
+until none did, and only then is the record replaced. So the stamp orders every
+trigger exactly as the replacement's own moment does: a bound reached while the
+temp file carrying the stamp was still being written comes before the tasks,
+and one reached only during the refresh of the agent-readable view copy (the
+view refresh comes after the replacement) comes after them. The stamp is
+carried by that same replacement, so the satisfied statuses and their moment
+land together or not at all: no stop, failed repair-and-retry or slow or
+interrupted view refresh can leave the record showing the tasks satisfied
+without their moment. A retry after a replacement already landed keeps the
+moment that replacement carried; a retry whose earlier attempt never replaced
+the record reads the clock again. A write that ends in a `record_write` fault
+has one of two outcomes. When the fault comes before any replacement landed,
+the write committed neither the statuses nor their moment, so the tasks are not
+met. When a replacement landed and only the repair-and-retry after it failed
+(its chmod, then the retry's replacement), the record keeps both, the statuses
+and the moment that replacement carried. Nothing is stamped before the write
+begins, the stamp never predates the landing by a stretch in which a trigger of
+the deferral fell, and a resumed engine reads the moment from the record; a
+request accepted
 or a bound reached while the write was still landing comes before the tasks; it
 clears the stamp if one of them stops satisfying), the
 bound from `deadlineAt`, the operator from the moment the route accepted the

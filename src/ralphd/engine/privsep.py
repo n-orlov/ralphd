@@ -685,20 +685,28 @@ _record_commit = threading.local()
 @contextlib.contextmanager
 def on_record_commit(callback):
     """While active on THIS thread, `write_protected_tasks_json` calls
-    `callback()` at the last moment before the authoritative record is
-    replaced: the new record's temp file is already written, and the
-    `os.replace` that commits it is the next step. The caller samples its
-    clock there and may change the document being written (in place: the
-    same object `write_protected_tasks_json` was handed) -- the moment this
-    record commits, stamped into it. When `callback()` returns True the
-    temp file is rewritten from the changed document before that same
-    replacement, so the change and the rest of the record commit together
-    in ONE replacement: no interruption, failed retry or slow view refresh
+    `callback(rewritten)` at the last moment before the authoritative
+    record is replaced: the new record's temp file is already written, and
+    the `os.replace` that commits it is the next step -- nothing else runs
+    between the call returning False and that replacement. The caller
+    samples its clock there and may change the document being written (in
+    place: the same object `write_protected_tasks_json` was handed) -- the
+    moment this record commits, stamped into it. When `callback()` returns
+    True the temp file is rewritten from the changed document and
+    `callback(True)` is asked again, after that rewrite, at the new last
+    moment before the same replacement; the replacement runs once a call
+    returns False. So the change and the rest of the record commit together
+    in ONE replacement (no interruption, failed retry or slow view refresh
     can leave the record holding the new content without the change, or
-    the change without the content. Once a replacement of this write has
-    landed, a repair-and-retry of the same write (its chmod or anything
-    after failed) does not call `callback()` again: that content already
-    stood, at the moment already stamped. Nests and restores the previous
+    the change without the content), and what the caller stamped is judged
+    against the clock as it stands at the commit boundary itself, not
+    before the rewrite that carried the stamp. `rewritten` is False on an
+    attempt's first call and True after a rewrite this write made for it;
+    the caller must return False once nothing it would stamp has changed,
+    or the rewrites never end. Once a replacement of this write has landed,
+    a repair-and-retry of the same write (its chmod or anything after
+    failed) does not call `callback()` again: that content already stood,
+    at the moment already stamped. Nests and restores the previous
     callback."""
     previous = getattr(_record_commit, "callback", None)
     _record_commit.callback = callback
@@ -797,15 +805,20 @@ def _write_protected_once(protected_path: Path, view_path: Path,
         _reject_planted_entry(tmp)
         tmp.write_text(text)
         commit = getattr(_record_commit, "callback", None)
-        if (commit is not None and not getattr(_record_commit, "landed", False)
-                and commit()):
-            # The callback stamped the moment this record commits into the
-            # document: rewrite the temp file so the stamp rides the SAME
-            # replacement as the rest of the record -- never a second one
-            # that could fail or be interrupted after the first landed.
-            text = json.dumps(obj, indent=2) + "\n"
-            _reject_planted_entry(tmp)
-            tmp.write_text(text)
+        if commit is not None and not getattr(_record_commit, "landed", False):
+            rewritten = False
+            while commit(rewritten):
+                # The callback stamped the moment this record commits into
+                # the document: rewrite the temp file so the stamp rides the
+                # SAME replacement as the rest of the record -- never a
+                # second one that could fail or be interrupted after the
+                # first landed -- then ask again: the rewrite took time, and
+                # the commit boundary is after it, not where the stamp was
+                # read.
+                text = json.dumps(obj, indent=2) + "\n"
+                _reject_planted_entry(tmp)
+                tmp.write_text(text)
+                rewritten = True
         os.replace(tmp, protected_path)
         _record_commit.landed = True
         os.chmod(protected_path, 0o600 if elevated else 0o644)

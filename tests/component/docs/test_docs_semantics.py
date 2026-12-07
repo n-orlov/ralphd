@@ -1762,16 +1762,40 @@ def test_the_tasks_stamp_docs_name_the_first_landing_written_before_the_refresh(
     # the code: `privsep._write_protected_once` calls the `on_record_commit`
     # callback after the record's temp file is written and before the one
     # `os.replace` that commits it (retried attempts after a landing do not),
-    # and refreshes the view only after that replacement
+    # asks it again after each rewrite of the temp file that carries the
+    # stamp (018: `Loop._trigger_crossed_since_stamp` restamps while a bound
+    # or an accepted request fell after the stamp), and refreshes the view
+    # only after that replacement
     flat = " ".join((REPO_ROOT / rel).read_text().split())
-    near = flat[max(0, flat.index(anchor) - 300):][:1400]
+    near = flat[max(0, flat.index(anchor) - 300):][:2600]
     assert re.search(r"(same|that same) replacement", near), (rel, near)
     assert re.search(r"together or not at all", near), (rel, near)
     assert re.search(r"repair-and-retry", near), (rel, near)
-    assert re.search(r"before the (agent-readable )?view|view (copy )?refresh(,)? (which follows|comes after)", near), (rel, near)
+    assert re.search(r"view refresh comes after the replacement", near), (rel, near)
     assert re.search(r"record_write", near), (rel, near)
-    assert re.search(r"never predates the (record's )?landing", near), (rel, near)
-    assert not re.search(r"then written again|and written again|stamped write", near), (rel, near)
+    assert re.search(r"commit boundary", near), (rel, near)
+    assert re.search(r"temp file (is )?(being )?(was being )?(rewritten|written)", near), (rel, near)
+    assert re.search(r"(read|asked) again after", near), (rel, near)
+    assert re.search(r"bound reached while (that|the) temp file", near), (rel, near)
+    assert re.search(r"never predates the (record's )?landing by a stretch in which a trigger", near), (rel, near)
+    assert not re.search(r"then written again|and written again|stamped write"
+                         r"|by more than (that|the record's) last temp-file write", near), (rel, near)
+
+
+@pytest.mark.parametrize("rel,anchor", _STAMP_DOCS, ids=[r for r, _ in _STAMP_DOCS])
+def test_the_tasks_stamp_docs_name_both_record_write_fault_outcomes(rel, anchor):
+    # the code: a RecordWriteFault raised before any replacement of the record
+    # landed leaves the record as it was (statuses pending, no stamp); one
+    # raised by the repair-and-retry after a landing leaves what landed
+    # (test_deferred_until_poller.py::test_failed_replacements_never_leave_
+    # satisfaction_without_its_moment, ::test_a_failed_retry_after_a_landing_
+    # keeps_the_landed_satisfaction_and_moment)
+    flat = " ".join((REPO_ROOT / rel).read_text().split())
+    near = flat[max(0, flat.index(anchor) - 300):][:2600]
+    assert re.search(r"before any replacement landed[^.;]*committed neither", near), (rel, near)
+    assert re.search(r"replacement landed[^.;]*repair-and-retry[^.;]*failed[^.;]*keeps both", near), (rel, near)
+    # never the one unconditional outcome the docs stated before 018
+    assert not re.search(r"a write ending in a `record_write` fault committed neither", near), (rel, near)
 
 
 # cure-01-01-5 (v0.41 G, Definition of Done 7): the orderingOnly row states where a plan
