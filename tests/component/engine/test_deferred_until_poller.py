@@ -3595,3 +3595,132 @@ def test_a_resumed_engine_that_missed_a_slot_polls_late_and_keeps_the_grid(
     _pass_at(again, clock, 45_000_000)
     assert len(polls.calls) == 1
     _assert_one_timeout(again, _at_us(45_000_000), 1)
+
+
+# -- H.3: a protected-record write that cannot land, during a condition poll ----------
+
+
+def _fail_record_writes_from_poll(monkeypatch, polls_arm_at: int,
+                                  armed: dict, *, failures: int = 2):
+    """After poll number `polls_arm_at` starts, the next `failures` attempts
+    to write the protected record raise PermissionError (the write, then its
+    one repair-and-retry); every other write is the real one. Returns the
+    list of the failed attempts."""
+    from ralphd.engine import privsep
+    real = privsep._write_protected_once
+    failed: list = []
+
+    def write(protected_path, view_path, text):
+        if armed.get("on") and len(failed) < failures:
+            failed.append(protected_path)
+            raise PermissionError(13, "record write failed")
+        return real(protected_path, view_path, text)
+
+    monkeypatch.setattr(privsep, "_write_protected_once", write)
+    return failed
+
+
+def _record_write_run(tmp_path, monkeypatch, script, *, arm_at: int,
+                      offsets=(31, 61, 91)):
+    """An active worker beside a `30s / 5m` condition deferral; the record
+    write that follows poll `arm_at` fails twice. Returns (supervisor,
+    polls, failed attempts, the outcome of `run_job()`)."""
+    clock = Clock()
+    armed: dict = {}
+
+    def arm(index):
+        if index == arm_at:
+            armed["on"] = True
+
+    polls = Polls(*script, on_call=arm)
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    _active_worker(sup, clock, polls, offsets, [])
+    failed = _fail_record_writes_from_poll(monkeypatch, arm_at, armed)
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    return sup, polls, failed, outcome
+
+
+def _assert_record_write_fault(sup, failed, outcome):
+    status = sup.run.read_status()
+    assert failed == [sup.run.protected_tasks_file] * 2
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert len(_events(sup.run.root, "run.fault")) == 1
+    assert _events(sup.run.root, "run.fault")[0]["faultClass"] == "record_write"
+
+
+def _resume_after_fault(sup, clock_at: float):
+    """A new engine process on the same run directory; its handlers finish
+    both tasks. Returns the supervisor (not yet run) and the record the
+    fault left on disk."""
+    left = json.loads(sup.run.protected_tasks_file.read_text())
+    clock = sup._clock
+    clock.now = NOW + clock_at
+    again = _supervisor(sup.run.root, {
+        "worker": [_complete_assigned, _complete_assigned],
+        "review": [_verified]})
+    again.iterations_used = 1
+    again._now_epoch = clock  # type: ignore[method-assign]
+    again._deadline_epoch = NOW + 10**9
+    again._poll_runner = sup._polls
+    return again, left
+
+
+def test_an_exhausted_record_write_in_a_poll_beside_a_worker_is_the_fault(
+        tmp_path, monkeypatch):
+    """The release a successful poll commits (exit 0 at +31s) cannot be
+    written, even after the repair: the supervisor sees `record_write`, not
+    an iteration that went on beside it. One run.fault, no release event,
+    and the record on disk is the last committed one."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(0, "ready")], arm_at=1)
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _events(sup.run.root, "task.deferral_released")
+    assert "deferredCondition" in _record(sup)
+
+
+def test_an_exhausted_record_write_of_a_failed_polls_bookkeeping_is_the_fault(
+        tmp_path, monkeypatch):
+    """Beyond the probe: the poll does not release, it records its own
+    bookkeeping (pollCount, lastPollAt, nextPollAt) -- that write is the one
+    that fails twice. Same fault, and the committed record has no trace of
+    the poll that could not be recorded."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=1)
+    _assert_record_write_fault(sup, failed, outcome)
+    assert not _record(sup)["deferredCondition"].get("pollCount")
+    assert not _record(sup)["deferredCondition"].get("lastPollAt")
+
+
+def test_an_exhausted_record_write_of_a_later_poll_keeps_the_earlier_one(
+        tmp_path, monkeypatch):
+    """Beyond the probe: the first poll (+30s) is recorded; the write after
+    the second (+60s) fails twice. The fault ends the run and the last
+    committed record is the first poll's."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=2)
+    _assert_record_write_fault(sup, failed, outcome)
+    assert _record(sup)["deferredCondition"]["pollCount"] == 1
+    assert len(_events(sup.run.root, "task.deferral_poll")) == 2
+
+
+def test_resume_after_a_poll_record_write_fault_uses_the_committed_record(
+        tmp_path, monkeypatch):
+    """The resumed engine reads the record the fault left (the first poll
+    recorded, the second not), picks the same deferral up on its grid and
+    finishes the run."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet"), _exit(1, "no"),
+                                _exit(0, "ready")], arm_at=2)
+    _assert_record_write_fault(sup, failed, outcome)
+    monkeypatch.undo()
+    again, left = _resume_after_fault(sup, 91)
+    committed = next(t for t in left["tasks"] if t["id"] == M)
+    assert committed["deferredCondition"]["pollCount"] == 1
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None

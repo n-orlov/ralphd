@@ -4297,9 +4297,13 @@ class LoopSupervisor:
             #    out of inner plumbing) -- ralphctl/asyncio asked this
             #    coroutine to stop, so honour it.
             cur = asyncio.current_task()
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)) or (
+            if isinstance(exc, (KeyboardInterrupt, SystemExit,
+                                privsep.RecordWriteFault)) or (
                     isinstance(exc, asyncio.CancelledError)
                     and cur is not None and cur.cancelling() > 0):
+                # H.3: a record write that could not land is the run's
+                # resumable `record_write` fault (`run_job()`), never one
+                # more failed iteration.
                 raise
             # an engine-side iteration failure (stream error, OS error,
             # a stray cancellation) must cost one iteration, not the
@@ -9061,7 +9065,11 @@ class LoopSupervisor:
         poll is not a hat iteration and does not wait for one. Re-entrant:
         only the outermost entry runs the ticker. A fault in the ticker is
         logged, never raised into the iteration; the selection boundary
-        repeats the same poll pass and meets the same fault itself."""
+        repeats the same poll pass and meets the same fault itself. The one
+        exception is the protected record's write fault (H.3,
+        `privsep.RecordWriteFault`): the poll's record could not land, so
+        the iteration beside it does not carry on -- the fault is raised
+        here and ends the run `aborted` with `faultClass: record_write`."""
         self._poll_beside_depth += 1
         if self._poll_beside_depth > 1:
             try:
@@ -9080,6 +9088,8 @@ class LoopSupervisor:
                                                   return_exceptions=True)
             finally:
                 self._poll_beside_depth -= 1
+            if isinstance(outcome, privsep.RecordWriteFault):
+                raise outcome
             if isinstance(outcome, Exception):
                 self.run.emit(
                     "log", level="warning",

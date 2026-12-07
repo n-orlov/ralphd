@@ -9215,13 +9215,17 @@ and mode (root, `0700`) and retries the write once. A second failure raises
 way up can carry on as if the plan had been saved), and `run_job()` ends the
 run `aborted` with `faultClass: "record_write"` and a `reason` on
 `status.json`, a `run.fault` event carrying the same `faultClass`, no reflect
-iteration and no verdict on the work. It is an infrastructure fault:
+iteration and no verdict on the work. The write may be a condition poll's
+(`until.cmd`) beside another active hat: a poll's recording or release that
+ends in the fault is raised at the end of that hat's iteration, never logged
+and carried on, and that iteration is not recorded as a failed one. It is an infrastructure fault:
 `ralphctl resume` continues the same approach from the last record that landed,
 and the resumed episode starts without the `faultClass` key. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`
 (real threads over a fake privilege layer),
 `tests/component/container/test_privsep_record_write.py` and
-`tests/component/engine/test_record_write_fault.py`.
+`tests/component/engine/test_record_write_fault.py` and, for a condition poll
+beside an active worker, `tests/component/engine/test_deferred_until_poller.py`.
 
 **An operator ruling review must honour, unforgeable from inside (#26).**
 Review trusts nothing the run itself produced — `tasks.json`, commit
