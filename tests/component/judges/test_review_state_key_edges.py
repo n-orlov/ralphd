@@ -435,3 +435,227 @@ def test_a_reviewable_shape_with_a_blocked_task_beside_it_is_never_reviewed(
     if seed is _judged_petition_hold:
         # the judged-hold route itself: no no-task worker iteration spent
         assert runner.calls.get("worker", 0) == 0
+
+
+# ---------------------------------------------------------------------------
+# v0.41 A (Definition of Done 7, cure-01-05 retry 2): the plan can become
+# unreachable AFTER the worker loop's own exit check -- an operator status
+# ruling applied at the top of `review` (or at a restart) while the run was
+# parked. Every entry into a whole-result judge (`review`, the final peer
+# verdict gate) checks again, before the state key: such a plan is the
+# `unreachable` dead end, never judged and never parked `verified_unchanged`.
+# ---------------------------------------------------------------------------
+
+class _Held(Exception):
+    pass
+
+
+def _hold_every_park(sup) -> dict:
+    """Replace both park waits (the operator-input wait and the dead-end
+    gate) with a snapshot of `status.json` and a raise: nothing sleeps."""
+    snapshot: dict = {}
+
+    async def held(*a, **k):
+        snapshot.clear()
+        snapshot.update(sup.run.read_status())
+        raise _Held()
+
+    sup._wait_for_answer_or_expiry = held
+    sup._park_until_resumed = held
+    return snapshot
+
+
+def _config_dir(tmp_path, monkeypatch):
+    """The `/config` amendments channel `_apply_operator_status_rulings`
+    reads, redirected to a scratch directory."""
+    from ralphd.engine import loop as loop_mod
+    cdir = tmp_path / "config"
+    cdir.mkdir()
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", cdir)
+    return cdir
+
+
+def _drive_from(sup, start: str, limit: int = 20):
+    async def drive():
+        st = start
+        for _ in range(limit):
+            out = await getattr(sup, f"_step_{st}")()
+            if out[0] != "advance":
+                return out
+            st = out[1]
+        raise AssertionError("the drive never settled")
+    return _bounded(drive())
+
+
+def _detected(sup) -> list[dict]:
+    path = sup.run.root / "events.jsonl"
+    return [e for e in (json.loads(line) for line in
+                        path.read_text().splitlines() if line.strip())
+            if e.get("type") == "dead_end.detected"]
+
+
+def _status_of(sup, tid):
+    return next(t["status"] for t in sup.run.read_tasks()["tasks"]
+                if t["id"] == tid)
+
+
+def _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+                                   blocked, judge="review"):
+    assert runner.calls.get(judge, 0) == 0, f"the {judge} hat was dispatched"
+    assert snapshot["state"] == "awaiting_input"
+    assert snapshot.get("pauseReason") != "verified_unchanged"
+    assert snapshot["inputQuestion"]["kind"] == "dead_end"
+    assert snapshot["deadEnd"]["kind"] == "unreachable"
+    assert blocked <= set(snapshot["deadEnd"]["tasks"]), snapshot["deadEnd"]
+    events = _detected(sup)
+    assert [e["kind"] for e in events] == ["unreachable"]
+    assert blocked <= (set(events[0]["blockedTaskIds"])
+                       | set(events[0]["deadTaskIds"]))
+    assert events[0]["blockedTaskIds"], "a blocked task is named"
+    assert runner.calls.get("resolver", 0) == (1 if setting == "resolve"
+                                               else 0)
+    assert sup._cure_passes_for_approach(1) == 0
+
+
+def _board_plan(hold="101", dependents=("102", "103")):
+    return ([_task(hold, "petitioned")]
+            + [_task(t, "pending", dependsOn=[hold]) for t in dependents])
+
+
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+def test_a_ruling_made_while_parked_verified_unchanged_dooms_the_plan_and_the_answer_never_reviews_it(
+        tmp_path, monkeypatch, setting):
+    """Review's own probe: parked `verified_unchanged` on a petition hold,
+    the operator rules the petitioned task `skipped` (a legal operator exit)
+    and answers. The plan now holds blocked tasks, so the released park is a
+    dead end, never a review dispatch."""
+    cdir = _config_dir(tmp_path, monkeypatch)
+    sup, runner = _supervisor(
+        tmp_path, _board_plan(),
+        {"review": [_reply(verdict="verified")]}, dead_end=setting)
+    _hold_terminal_success(sup)
+    _judged_petition_hold(sup)
+    snapshot = _hold_every_park(sup)
+
+    with pytest.raises(_Held):
+        _drive_from(sup, "review")
+    assert snapshot["pauseReason"] == "verified_unchanged"
+    assert runner.calls.get("review", 0) == 0
+
+    from ralphd.engine.state import write_amendment
+    write_amendment(cdir, "101", "cannot be met here", status="skipped")
+    sup.answer()
+    with pytest.raises(_Held):
+        _drive_from(sup, "paused")
+
+    assert _status_of(sup, "101") == "skipped"
+    _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+                                   {"101", "102", "103"})
+
+
+# Rulings the finding did not list, each entering `review` by a released park
+# (`paused_resumed`, no answer recorded: the ladder park's plain resume) with
+# a key no earlier verdict judged, so without the entry check the review hat
+# would be dispatched.
+RULINGS = {
+    # a petitioned root two hops back: 103 waits on 102, which waits on 101
+    "petition_skipped_two_hops": (
+        [_task("101", "petitioned"),
+         _task("102", "pending", dependsOn=["101"]),
+         _task("103", "pending", dependsOn=["102"])],
+        "101", "skipped", {"101", "102", "103"}),
+    # the dependent is waiting on its verifier, beside a finished task
+    "petition_skipped_verifier_waiting": (
+        [_task("100", "completed"), _task("101", "petitioned"),
+         _task("102", "awaiting-validation", dependsOn=["101"])],
+        "101", "skipped", {"101", "102"}),
+    # a validation-failed task ruled skipped strands its dependent
+    "validation_failed_skipped": (
+        [_task("101", "validation-failed"),
+         _task("102", "pending", dependsOn=["101"])],
+        "101", "skipped", {"101", "102"}),
+}
+
+
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+@pytest.mark.parametrize("ruling", sorted(RULINGS))
+def test_a_ruling_applied_at_the_top_of_review_that_dooms_the_plan_is_never_reviewed(
+        tmp_path, monkeypatch, ruling, setting):
+    plan, tid, status, blocked = RULINGS[ruling]
+    cdir = _config_dir(tmp_path, monkeypatch)
+    sup, runner = _supervisor(
+        tmp_path, plan, {"review": [_reply(verdict="verified")]},
+        dead_end=setting)
+    from ralphd.engine.state import write_amendment
+    write_amendment(cdir, tid, "operator ruling", status=status)
+    snapshot = _hold_every_park(sup)
+
+    with pytest.raises(_Held):
+        _bounded(sup._step_review())
+
+    assert _status_of(sup, tid) == status
+    _assert_unreachable_not_judged(sup, runner, snapshot, setting, blocked)
+
+
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+def test_a_doomed_plan_on_a_judged_key_is_a_dead_end_not_a_verified_unchanged_park(
+        tmp_path, setting):
+    """The entry check runs before the state key: a plan that holds a
+    blocked task on a state an earlier deferred VERIFIED judged (the ruling
+    was applied at a restart, before the key was recorded) is neither
+    reviewed nor parked `verified_unchanged`."""
+    sup, runner = _supervisor(
+        tmp_path, [_task("101", "skipped"),
+                   _task("102", "pending", dependsOn=["101"])],
+        {"review": [_reply(verdict="verified")]}, dead_end=setting)
+    _hold_terminal_success(sup)
+    sup._record_review_dispatch_key(1, sup._review_state_key())
+    sup._record_deferred_verified_key(1, [BLOCKER])
+    snapshot = _hold_every_park(sup)
+
+    with pytest.raises(_Held):
+        _bounded(sup._step_review())
+
+    _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+                                   {"101", "102"})
+
+
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+def test_the_final_peer_gate_never_judges_a_plan_that_became_unreachable_while_it_was_parked(
+        tmp_path, setting):
+    """The gate is re-entered straight from its released park
+    (`paused_resumed_verdict_gate`); a status ruling applied at a restart
+    while it was parked can leave a blocked task behind. The gate is not
+    dispatched: the plan is the `unreachable` dead end."""
+    sup, runner = _supervisor(
+        tmp_path, [_task("100", "completed"), _task("101", "skipped"),
+                   _task("102", "pending", dependsOn=["101"])],
+        {"verdict_gate": [_reply(verdict="verified")]},
+        peer_verdict_gate=True, dead_end=setting)
+    snapshot = _hold_every_park(sup)
+
+    with pytest.raises(_Held):
+        _bounded(sup._step_verdict_gate())
+
+    _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+                                   {"101", "102"}, judge="verdict_gate")
+
+
+def test_a_ruling_that_leaves_no_blocked_task_still_dispatches_the_review(
+        tmp_path, monkeypatch):
+    """The converse: a ruling that settles the hold (`validated`) leaves a
+    reviewable plan, and the changed key dispatches the review as before."""
+    cdir = _config_dir(tmp_path, monkeypatch)
+    sup, runner = _supervisor(
+        tmp_path, [_task("101", "petitioned"),
+                   _task("102", "completed", dependsOn=["101"])],
+        {"review": [_reply(verdict="verified")]})
+    from ralphd.engine.state import write_amendment
+    write_amendment(cdir, "101", "accepted as met", status="validated")
+
+    out = _bounded(sup._step_review())
+
+    assert _status_of(sup, "101") == "validated"
+    assert runner.calls.get("review", 0) == 1
+    assert "unreachable_not_reviewed" not in out, out
+    assert _detected(sup) == []

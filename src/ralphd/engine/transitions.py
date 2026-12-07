@@ -417,6 +417,13 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # unchanged review state key; the run parks `awaiting_input`
         # (`verified_unchanged`) from `review` and re-enters it on release.
         T("paused", "verified_unchanged"),
+        # v0.41 A: an unreachable plan is never reviewed, whichever edge
+        # brought the run into `review`. A plan that holds a blocked task
+        # when `review` is entered (an operator status ruling applied at the
+        # top of `review`, or at a restart, can make one while the run is
+        # parked) is handed to dead-end handling and the run goes back to
+        # the worker loop without dispatching the review hat.
+        T("worker", "unreachable_not_reviewed"),
         # rejected, and this was the last approach / budget is gone.
         T("finishing", "rejected_no_approach_left"),
         # requirement A, #72: the review iteration itself got cut short
@@ -776,6 +783,8 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # unchanged review state key; the run parks `awaiting_input`
         # (`verified_unchanged`) from `review` and re-enters it on release.
         T("paused", "verified_unchanged"),
+        # v0.41 A: from `TABLE["review"]` above.
+        T("worker", "unreachable_not_reviewed"),
         T("finishing", "rejected_no_approach_left"),
         T("review", "review_interrupted"),
         T("finishing", "review_unjudged_at_budget_end"),
@@ -814,6 +823,11 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # verdict; the run parks `awaiting_input` (`verified_unchanged`) from
         # `verdict_gate` and re-enters it on release.
         T("paused", "verified_unchanged"),
+        # v0.41 A: the gate mirrors `review`'s `unreachable_not_reviewed`: a
+        # plan that holds a blocked task when the gate is entered (a status
+        # ruling applied at a restart while the gate was parked) is a dead
+        # end and the gate is not dispatched.
+        T("worker", "unreachable_not_reviewed"),
         T("replan", "verdict_gate_rejected_approach_left"),
         T("finishing", "verdict_gate_rejected_no_approach_left"),
     ),

@@ -2092,7 +2092,10 @@ dead or unsettled petitioned one, or an unknown id -- never a dependency that is
 already satisfied. Change something
 first (an `amend` ruling on a blocking task, or a commit), then run `ralphctl
 answer <run>` with no options: a changed key dispatches the review, an unchanged
-one parks again. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park. A bare `ralphctl unpause` is refused.
+one parks again. A change that leaves a task waiting behind a failed or skipped
+one (an `amend <task> --status skipped` on a task others depend on, say) makes the
+plan unreachable: it is a dead end (`dead_end.detected`, then the resolver or a
+dead-end park), and neither the review nor the peer verdict gate is dispatched. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park. A bare `ralphctl unpause` is refused.
 
 Posts through the run's live API (`POST /answer`, docs/api.md), the same route
 the hub panel's `POST /api/runs/<id>/answer` proxies to; all three reach the one

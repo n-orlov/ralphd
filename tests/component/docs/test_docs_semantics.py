@@ -1683,3 +1683,67 @@ def test_the_architecture_note_limits_the_generated_review_edges():
     note = text.split("<!-- END GENERATED TRANSITION DIAGRAM -->")[1][:900]
     assert "`petition_held_no_task_bound` among them" in note
     assert "takes none of them and is never reviewed" in note
+
+
+# cure-01-05 retry 2: the plan can become unreachable after the worker's exit check (an
+# operator status ruling applied while the run is parked), and a released park enters
+# `review` or the peer verdict gate directly. Every description of re-entering a judge,
+# or of a changed state key dispatching it, names the blocked-task check that comes
+# first, so no paragraph reads as judging a plan the change left unreachable.
+
+_JUDGE_REENTRY = re.compile(
+    r"re-enters? (?:the )?(?:`review`|review\b|`verdict_gate`|the gate|the judge|the review)"
+    r"|(?<!re-)dispatches the (?:review|gate)\b"
+    r"|changed (?:key|HEAD)[^.]*dispatch",
+    re.I)
+
+
+def _paragraphs_and_rows(text: str):
+    for para in text.split("\n\n"):
+        if "```" in para:
+            continue
+        if para.lstrip().startswith("|"):
+            yield from para.splitlines()  # a table row is its own unit
+        else:
+            yield " ".join(para.split())
+
+
+@pytest.mark.parametrize("rel", _REVIEW_ROUTE_DOCS)
+def test_every_judge_reentry_paragraph_names_the_blocked_task_check(rel):
+    for unit in _paragraphs_and_rows((REPO_ROOT / rel).read_text()):
+        if unit.startswith("<!--") or "`review` | review |" in unit:
+            continue  # generated transition-table rows
+        if _JUDGE_REENTRY.search(unit):
+            assert _BLOCKED_EXCLUSION.search(unit), (rel, unit[:300])
+
+
+def test_the_changed_key_sentences_name_the_unreachable_exception():
+    # review's finding: these three said a changed key dispatches the review, unqualified
+    for rel, anchor in (("SPEC.md", "A changed HEAD, or a changed status of any task"),
+                        ("docs/solution-tech-spec.md", "A changed HEAD or a changed task status"),
+                        ("docs/cli.md", "a changed key dispatches the review")):
+        flat = " ".join((REPO_ROOT / rel).read_text().split())
+        tail = flat[flat.index(anchor):][:500]
+        assert re.search(r"blocked task|waiting behind a failed or skipped", tail), (rel, tail)
+        assert re.search(r"unreachable|dead end", tail), (rel, tail)
+
+
+def test_the_dead_end_definition_checks_every_entry_into_a_judge():
+    for rel in ("SPEC.md", "docs/solution-tech-spec.md"):
+        flat = " ".join((REPO_ROOT / rel).read_text().split())
+        para = flat[flat.index("**Dead ends (v0.41 A).**"):][:3000]
+        assert re.search(r"entry into `review`|enters `review`", para), rel
+        assert "peer verdict gate" in para, rel
+        assert "released park" in para, rel
+        assert "`unreachable_not_reviewed`" in para, rel
+        assert re.search(r"before the review state key", para), rel
+
+
+def test_the_lifecycle_flowchart_sends_a_judge_entered_with_a_blocked_task_to_dead_end():
+    text = (REPO_ROOT / "docs" / "solution-tech-spec.md").read_text()
+    chart = text.split("```mermaid\nflowchart TD\n    Start[\"New run or resume\"]")[1]
+    chart = chart.split("```")[0]
+    for judge in ("Review", "Gate"):
+        exits = [ln for ln in chart.splitlines()
+                 if re.match(rf"\s*{judge}\s*-->\|.*\|\s*DeadEnd\b", ln)]
+        assert exits and all("blocked" in ln for ln in exits), judge

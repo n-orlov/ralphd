@@ -11667,6 +11667,14 @@ class LoopSupervisor:
         with no bespoke re-invocation mechanism needed.
         """
         approach = self._approach
+        # v0.41 A: the gate mirrors `_step_review`: a plan that holds a
+        # blocked task is the `unreachable` dead end, never judged. The gate
+        # is entered straight from a released park (`paused_resumed_verdict_
+        # gate`), and a status ruling applied at a restart while it was
+        # parked can leave such a plan behind.
+        if (self._abort_reason is None
+                and await self._leave_for_unreachable(self.run.read_tasks())):
+            return ("advance", "worker", "unreachable_not_reviewed")
         # v0.38 B.3: the final peer gate shares the review state key with the
         # final review. A dispatch on the key an earlier verdict of its own
         # already judged is not made: the run parks `verified_unchanged`.
@@ -16507,6 +16515,18 @@ class LoopSupervisor:
         # phase it takes effect for, which is also what lets a test pin the
         # boundary off `events.jsonl` rather than off the load site.
         self._apply_operator_status_rulings()
+        # v0.41 A: an unreachable plan is never reviewed, on every edge into
+        # `review`, not only the worker loop's own exits. The worker checks
+        # for a blocked task before it leaves for review, but the plan can
+        # change after that check: a status ruling applied just above (or at
+        # a restart) while the run was parked can leave a task waiting
+        # behind a failed or skipped one, and a released park re-enters
+        # `review` directly. Checked before the state key, so such a plan is
+        # neither reviewed nor parked `verified_unchanged`: it is the
+        # `unreachable` dead end (`dead_end.detected`, then the resolver or
+        # a park), and the worker loop re-reads the plan from the top.
+        if await self._leave_for_unreachable(self.run.read_tasks()):
+            return ("advance", "worker", "unreachable_not_reviewed")
         # v0.38 B.2: the final review is never dispatched twice on the state
         # a deferred VERIFIED already judged. Every `* -> review` edge ends
         # here, so one comparison covers them all.

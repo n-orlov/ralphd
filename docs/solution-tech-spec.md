@@ -435,6 +435,7 @@ flowchart TD
     Verify --> Work
     Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one"| Review["Whole-result review"]
     Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass)"| DeadEnd["Dead-end handling: resolver, or park under pause"]
+    Review -->|"entered with a task blocked behind a dead one, e.g. after a status ruling applied while parked (never reviewed)"| DeadEnd
     DeadEnd -->|"productive plan edit, or an answered park"| Work
     DeadEnd -->|"nothing resolves an unreachable plan, or pause is set"| DeadPark["awaiting_input: dead-end question"]
     DeadPark -->|"answer: the worker loop re-reads the plan"| Work
@@ -447,7 +448,7 @@ flowchart TD
     Review -->|"rejected and the park resolved to next approach, approach left"| Replan
     Replan -->|approach and budget left| Plan
     Replan -->|"repeated blocker or exhausted"| Finish
-        Awaiting -->|"answer or input timeout"| Review
+        Awaiting -->|"answer or input timeout (review first checks for a blocked task)"| Review
     Awaiting -->|"secret handled"| Work
 
     Review -->|"verified but steering or cure task outstanding"| Work
@@ -457,6 +458,7 @@ flowchart TD
     Gate -->|curable and cure pass available| Cure
         Gate -->|"incurable finding or cure rounds spent"| Awaiting
     Awaiting -->|"answer re-enters the gate"| Gate
+    Gate -->|"entered with a task blocked behind a dead one (never judged)"| DeadEnd
 
     Gate -->|"rejected, approach available"| Replan
         Gate -->|"rejected, no approach left"| Held
@@ -633,7 +635,12 @@ the effects): `unreachable` (the worker loop is about to leave for review while 
 is blocked, a task being blocked when it is non-terminal, a task waiting on its
 verifier included, with a `failed` or `skipped` task in its transitive `dependsOn`;
 a graph fault beside a blocked task is `unreachable` too, and every exit towards
-review checks it), `no_selectable` (the graph-fault case above, with nothing
+review checks it; so does every entry into `review` or the final peer verdict gate,
+by any edge, a released park included, after the operator status rulings are applied
+and before the review state key is compared, because a ruling applied while the run
+was parked can leave a blocked task behind: the judge is not dispatched, no
+`verified_unchanged` park is taken, and the run returns to the worker loop over the
+`unreachable_not_reviewed` edge), `no_selectable` (the graph-fault case above, with nothing
 blocked), `stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's validation attempts ran out and
 it became `failed`, detected right after the verify that used up the last attempt,
 before the scheduler picks the next task, once per task and approach); `stagnation` and
@@ -735,7 +742,10 @@ never taken in place of a dispatch, and the run parks in `awaiting_input`
 (`pauseReason: verified_unchanged`, `inputQuestion.kind: verified_unchanged`, never
 expires) naming the non-terminal tasks that held the earlier VERIFIED and what
 blocks each. A changed HEAD or a changed task status dispatches the review as
-before. `ralphctl answer <run>` releases the park and the run re-enters `review`,
+before, unless the change leaves a blocked task (an operator ruling `skipped` on a
+task others wait on): that plan is an `unreachable` dead end, checked on entry to
+`review` before the key, and is never reviewed. `ralphctl answer <run>` releases
+the park and the run re-enters `review`,
 so a release with nothing changed parks again with no review dispatch. The key is
 compared on every `worker -> review` edge the loop takes (`verdict_ready`, `blocked_with_failures`,
 `petition_held_no_task_bound`, `unsatisfiable_and_nothing_left`) and by the final peer verdict gate against the key
@@ -965,7 +975,8 @@ and the outcome is marked `provisionalVerdict` (`provisional: true`, with a
 `refinementScope` naming what never ran). Without a checkpoint, a review the
 deadline cuts off is not scored as a rejection: the run ends with a `null` verdict
 and the reason `deadline during review`, and a later resume re-enters review over
-the unarchived approach.
+the unarchived approach (a plan that then holds a blocked task is an `unreachable`
+dead end there, never reviewed).
 
 ```mermaid
 flowchart TD
@@ -1018,7 +1029,9 @@ The first matching rule wins.
 3. **Park** in `awaiting_input` when a blocking finding is `curable: false` (a
    rejection with no structured findings counts too), the reviewer set
    `raise_operator_gate: true`, or the current approach's cure rounds are spent.
-   The approach stays unarchived and a resume re-enters the judge that parked.
+   The approach stays unarchived and a resume re-enters the judge that parked,
+   which first checks for a blocked task: a plan the park left unreachable (a
+   status ruling `skipped` on a task others wait on) is a dead end, never judged.
 4. **Cure** otherwise: insert one cure task per blocking finding, count one round
    against the current approach and move to the `cure` state.
 
