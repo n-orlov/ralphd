@@ -1400,8 +1400,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # way -> fast 11806/639, smoke 9754/508.
     # D: +22 cases / +1 module (test_deferred_until_tasks.py), measured the same way -> fast 11828/640,
     # smoke 9776/509.
-    "fast": {"tests": 11828, "modules": 640},
-    "smoke": {"tests": 9776, "modules": 509},
+    # D retry: +4 cases in test_deferred_until_tasks.py (the stagnation count, the spent-budget
+    # split gate x3; the cap's accounting case is rewritten in place), measured the same way ->
+    # fast 11832/640, smoke 9780/509.
+    "fast": {"tests": 11832, "modules": 640},
+    "smoke": {"tests": 9780, "modules": 509},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1613,7 +1616,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # H.2 retry: +1 case (as above), measured the same way -> 10158/555.
     # F: +1 case (as above), measured the same way -> 10159/555.
     # D: +22 cases / +1 module (as above), measured the same way -> 10181/556.
-    "component": {"tests": 10181, "modules": 556},
+    # D retry: +4 cases (as above), measured the same way -> 10185/556.
+    "component": {"tests": 10185, "modules": 556},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

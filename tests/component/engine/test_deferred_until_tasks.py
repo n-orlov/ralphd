@@ -12,8 +12,8 @@ in the same report.
   the refusal is recorded, reaches the worker's next prompt, and the task is
   back on ordinary progress accounting.
 * D.5: `task.deferred_until_tasks` (task, ids, round) and, on release,
-  `task.deferral_released` with `releasedBy`; a stub run goes red, defers
-  behind two fix tasks, they complete, the re-run completes.
+  `task.deferral_released` with `releasedBy`; a vigilant stub run goes red,
+  defers behind two fix tasks, they validate, the re-run completes.
 
 Fake hats only: every worker reply is scripted, nothing sleeps.
 """
@@ -318,7 +318,7 @@ def _counters(sup, tid=M) -> dict:
     return {"progressBudget": sup.run.read_status().get("progressBudget"),
             "effectiveTier": t.get("effectiveTier"),
             "validationAttempts": t.get("validationAttempts", 0),
-            "approach": sup._approach}
+            "repollStrikes": sup._repoll_consecutive_count}
 
 
 def test_deferring_behind_tasks_spends_no_budget_tier_verify_strike_or_stagnation(
@@ -354,6 +354,42 @@ def test_deferring_behind_tasks_spends_no_budget_tier_verify_strike_or_stagnatio
     assert not (tmp_path / "run" / "approaches" / "01").exists()
     assert not _of(tmp_path / "run", "stagnation")
     assert state == "succeeded", sup.run.read_status()
+
+
+def _silent(tid=None) -> IterationResult:
+    """A no-progress iteration: no tool calls, no tree change, no claim."""
+    return _reply({"verdict": "no_verdict"})
+
+
+def test_a_deferral_leaves_the_stagnation_count_where_it_stood(tmp_path):
+    """D.2, the stagnation count itself: two no-progress iterations raise it
+    to 2; the deferral must neither reset it (the next silent iteration,
+    on another task, is then the third and the guard fires) nor raise it
+    (the guard would fire at the deferral and the fix would never run)."""
+    root = tmp_path / "run"
+    order: list[str] = []
+
+    def worker(sup, prompt):
+        tid = _assigned(sup)
+        order.append(tid)
+        if tid == M and order.count(M) == 3:
+            return _reply(_defer(F1))
+        return _silent()
+
+    sup, _state = _run_resumed(
+        root,
+        {"worker": [worker],
+         "review": [lambda s, p: _ok(json.dumps({"verdict": "verified"}))]},
+        [_task(status="in-progress"), _task(F1)])
+
+    assert order[:4] == [M, M, M, F1], order
+    assert _of(root, "task.deferred_until_tasks")
+    guard = [e for e in _events(root) if "3 iterations with no task progress"
+             in str(e.get("message", ""))]
+    assert guard, "the guard never fired: the deferral reset the count"
+    # the guard fired right after F1's one silent iteration, not before it
+    # and not later: exactly four worker iterations ran
+    assert sup.runner.calls.get("worker") == 4  # type: ignore[attr-defined]
 
 
 # -- D.4: the cap ---------------------------------------------------------------
@@ -402,6 +438,78 @@ def _worker_sup(tmp_path: Path, name: str, tasks: list[dict],
     sup._approach = 1
     sup._ensure_criteria_baseline()
     return sup
+
+
+def test_a_spent_budget_refuses_a_deferral_without_proposed_tasks(tmp_path):
+    """The forced split gate stays in force: a deferral behind tasks is no
+    way around it, and once its ladder runs out the deferral is not applied
+    either."""
+    sup = _worker_sup(tmp_path, "spent-bare",
+                      [_task(status="in-progress"), _task("100")])
+    sup.run.update_status(progressBudget={"taskId": M, "used": 3,
+                                          "budget": 3})
+    worker = _Scripted(lambda w, p: json.dumps(_defer("100")))
+    sup.runner = worker  # type: ignore[assignment]
+    writes = _Writes(sup)
+
+    asyncio.run(sup._step_worker())
+
+    m = _by_id(sup)[M]
+    assert m["status"] == "in-progress"
+    assert "deferredBehind" not in m and "dependsOn" not in m
+    assert _of(sup.run.root, "task.deferred_until_tasks") == []
+    assert writes.count == 0
+    # the re-asks carried the gate's refusal of the deferral
+    assert any("untilTasks" in p and "owes a split" in p
+               for p in worker.prompts[1:]), worker.prompts[1:]
+
+
+def test_a_spent_budget_takes_the_split_and_never_double_applies_it(tmp_path):
+    """Deferral plus proposed_tasks on a spent budget: the gate refuses the
+    deferral (nothing written), the worker answers with the split, and the
+    split is applied once -- as today -- with no deferral and no id
+    collision."""
+    def step(w, prompt):
+        proposed = [_fix(F1), _fix(F2)]
+        if w.calls == 0:
+            return json.dumps(_defer(F1, F2, proposed=proposed))
+        return json.dumps({"verdict": "no_verdict",
+                           "proposed_tasks": proposed})
+
+    sup = _worker_sup(tmp_path, "spent-split", [_task(status="in-progress")])
+    sup.run.update_status(progressBudget={"taskId": M, "used": 3,
+                                          "budget": 3})
+    worker = _Scripted(step)
+    sup.runner = worker  # type: ignore[assignment]
+
+    asyncio.run(sup._step_worker())
+
+    tasks = _by_id(sup)
+    assert tasks[M]["status"] == "superseded"
+    assert "deferredBehind" not in tasks[M]
+    assert {F1, F2} <= set(tasks)
+    assert [t["id"] for t in sup.run.read_tasks()["tasks"]].count(F1) == 1
+    assert _of(sup.run.root, "task.deferred_until_tasks") == []
+    assert worker.calls == 2
+    assert "owes a split" in worker.prompts[1]
+    assert not [e for e in _events(sup.run.root)
+                if "already exist" in json.dumps(e)]
+
+
+def test_a_spent_budget_writes_nothing_for_a_refused_deferral_with_proposals(
+        tmp_path):
+    sup = _worker_sup(tmp_path, "spent-proposed", [_task(status="in-progress")])
+    sup.run.update_status(progressBudget={"taskId": M, "used": 3,
+                                          "budget": 3})
+    sup.runner = _Scripted(  # type: ignore[assignment]
+        lambda w, p: json.dumps(_defer(F1, proposed=[_fix(F1)])))
+    writes = _Writes(sup)
+
+    asyncio.run(sup._step_worker())
+
+    assert writes.count == 0
+    assert set(_by_id(sup)) == {M}
+    assert _by_id(sup)[M]["status"] == "in-progress"
 
 
 def test_the_cap_refuses_the_fourth_deferral_and_records_it(tmp_path):
@@ -461,31 +569,83 @@ def test_three_deferrals_are_accepted_and_the_fourth_refusal_reaches_the_prompt(
     assert _by_id(sup)[M]["status"] == "completed"
 
 
-def _one_progress_iteration(tmp_path, name, task) -> dict:
-    sup = _worker_sup(tmp_path, name, [task])
+_AFTER = ["silent", "progress", "progress", "progress", "split"]
+
+
+def _accounting_after(tmp_path, name, defers_first: bool) -> list[dict]:
+    """Drive task M through `_step_worker` and return what the engine had
+    recorded at each dispatch of the script `_AFTER`: the persisted
+    `progressBudget` record and whether the prompt owed a forced split.
+
+    With `defers_first`, M first defers behind four (completed) tasks in
+    four iterations: three are accepted (each released at once), the fourth
+    is refused by the cap through the contract ladder for real -- every
+    re-ask answers with the deferral again -- and only then does `_AFTER`
+    begin. Without it, M never defers and `_AFTER` begins at once."""
+    targets = ["101", "102", "103", "104"]
+    sup = _worker_sup(
+        tmp_path, name,
+        [_task(status="in-progress"), *[_task(i, "completed") for i in targets]],
+        iterations=(len(targets) if defers_first else 0) + len(_AFTER))
+    snaps: list[dict] = []
+    script = iter(_AFTER)
+    deferrals = iter(targets)
+    state = {"deferring": defers_first, "last": targets[-1]}
 
     def step(w, prompt):
-        (sup.workspace / "evidence.txt").write_text("x")
-        return json.dumps({"verdict": "no_verdict", "progress": {
-            "summary": "touched a file",
-            "evidence": [{"kind": "file", "ref": "evidence.txt"}]}})
+        if state["deferring"]:
+            if "last proposed task split was refused" in prompt:
+                # the cap's refusal reached this next prompt: from here on
+                # M is an ordinary task
+                state["deferring"] = False
+            else:
+                # a fresh dispatch defers behind the next target; a re-ask
+                # inside the refused iteration insists on the last one
+                return json.dumps(_defer(next(deferrals, state["last"])))
+        kind = next(script)
+        snaps.append({"progressBudget": sup.run.read_status().get(
+                          "progressBudget"),
+                      "forcedSplit": "This task's progress budget is spent"
+                      in prompt,
+                      "kind": kind})
+        if kind == "silent":
+            return json.dumps({"verdict": "no_verdict"})
+        if kind == "progress":
+            f = f"evidence-{len(snaps)}.txt"
+            (sup.workspace / f).write_text(f)
+            return json.dumps({"verdict": "no_verdict", "progress": {
+                "summary": "wrote evidence",
+                "evidence": [{"kind": "file", "ref": f}]}})
+        return json.dumps({"verdict": "no_verdict",
+                           "proposed_tasks": [_fix("201")]})
 
     sup.runner = _Scripted(step)  # type: ignore[assignment]
     asyncio.run(sup._step_worker())
-    return sup.run.read_status()["progressBudget"]
+    if defers_first:
+        events = _of(sup.run.root, "task.deferred_until_tasks")
+        assert [e["round"] for e in events] == [1, 2, 3]
+        assert _of(sup.run.root, "task.deferral_refused")
+        assert _by_id(sup)[M]["deferralRounds"] == 3
+    return snaps
 
 
-def test_after_the_cap_the_task_spends_progress_budget_like_any_other(tmp_path):
-    """D.4: a task whose deferrals are used up is on ordinary accounting --
-    one corroborated progress iteration spends exactly the budget it spends
-    for a task that never deferred."""
-    control = _one_progress_iteration(
-        tmp_path, "control", _task(status="in-progress"))
-    capped = _one_progress_iteration(
-        tmp_path, "capped",
-        _task(status="in-progress", deferralRounds=3, dependsOn=["100"]))
-    assert control == {"taskId": M, "used": 1, "budget": 3}
+def test_after_a_real_refusal_the_task_spends_progress_budget_like_any_other(
+        tmp_path):
+    """D.4: once the cap has refused a deferral, the task is on ordinary
+    progress accounting. Its next iterations -- a no-progress one, then
+    three corroborated progress claims -- leave exactly the progress-budget
+    record a never-deferring task's do, and the forced split falls due at
+    the same dispatch."""
+    control = _accounting_after(tmp_path, "control", defers_first=False)
+    capped = _accounting_after(tmp_path, "capped", defers_first=True)
+
+    assert [s["kind"] for s in control] == _AFTER
     assert capped == control
+    budgets = [s["progressBudget"] for s in control]
+    # the no-progress iteration spent nothing; each corroborated claim one
+    assert budgets[0] is None and budgets[1] is None
+    assert [b["used"] for b in budgets[2:]] == [1, 2, 3]
+    assert [s["forcedSplit"] for s in control] == [False] * 4 + [True]
 
 
 # -- D.5: the stub run ----------------------------------------------------------
@@ -493,6 +653,10 @@ def test_after_the_cap_the_task_spends_progress_budget_like_any_other(tmp_path):
 
 def test_a_measuring_task_goes_red_defers_behind_two_fixes_and_the_rerun_completes(
         tmp_path):
+    """D.5 under vigilant verification: the measuring task defers behind two
+    fix tasks proposed in the same report; each fix is completed AND
+    validated before the measuring task is released and re-run, and the
+    re-run itself validates."""
     root = tmp_path / "run"
     order: list[str] = []
 
@@ -503,24 +667,36 @@ def test_a_measuring_task_goes_red_defers_behind_two_fixes_and_the_rerun_complet
             # the measurement is red: defer behind two fix tasks, proposed
             # in the same report
             return _reply(_defer(F1, F2, proposed=[_fix(F1), _fix(F2)]))
+        if tid == M:
+            # the re-run happens only once both fixes are validated
+            fixes = _by_id(sup)
+            order.append(f"fixes:{fixes[F1]['status']},{fixes[F2]['status']}")
         return _reply({"verdict": "complete", "task_id": tid})
+
+    def verify(sup, prompt):
+        (t,) = [t for t in sup.run.read_tasks()["tasks"]
+                if t["status"] == "awaiting-validation"]
+        order.append(f"verify:{t['id']}")
+        return _ok(json.dumps({"task_id": t["id"], "verdict": "verified"}))
 
     sup, state = _run_resumed(
         root,
-        {"worker": [worker],
+        {"worker": [worker], "verify": [verify],
          "review": [lambda s, p: _ok(json.dumps({"verdict": "verified"}))]},
-        [_task(status="in-progress")])
+        [_task(status="in-progress")], vigilant=True)
 
-    # M ran, the fixes ran (in plan order), M ran again after both
-    assert order == [M, F1, F2, M], order
+    assert order == [M, F1, f"verify:{F1}", F2, f"verify:{F2}",
+                     M, "fixes:validated,validated", f"verify:{M}"], order
     tasks = _by_id(sup)
-    assert {t["status"] for t in tasks.values()} == {"completed"}
+    assert {t["status"] for t in tasks.values()} == {"validated"}
     assert tasks[M]["dependsOn"] == [F1, F2]
+    assert "deferredBehind" not in tasks[M]
     (deferred,) = _of(root, "task.deferred_until_tasks")
     assert (deferred["task"], deferred["ids"], deferred["round"]) == (
         M, [F1, F2], 1)
     (released,) = _of(root, "task.deferral_released")
     assert released["taskId"] == M and released["releasedBy"] == "tasks"
+    assert released["ids"] == [F1, F2]
     assert state == "succeeded", sup.run.read_status()
 
 

@@ -325,7 +325,10 @@ clears it early. A worker can also defer a task behind other tasks
 `deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it
 (`task.deferral_released`, `releasedBy: "tasks"`) once every id has completed.
 A task may do this `defer_behind_tasks_cap` (default 3) times, and none of it
-spends progress budget, tier, verify, strikes or the no-progress count. Likewise `progressBudget` tracks the in-progress task's
+spends progress budget, tier, verify or strikes; the no-progress count is
+left where it stood, neither raised nor reset. A task whose progress budget
+is spent owes a forced split first: the forced split gate refuses its
+deferral behind tasks and writes nothing. Likewise `progressBudget` tracks the in-progress task's
 corroborated-progress allowance without changing its status.
 
 An **iteration** is a numbered agent invocation with its own transcript; its

@@ -7908,7 +7908,10 @@ class LoopSupervisor:
 
         Spends nothing: no progress budget, no tier raise (the effective
         tier stays on the record), no verify, no strike, no stagnation (the
-        caller resets `stagnant` like every deferral)."""
+        caller leaves `stagnant` exactly as it stood, unlike a time
+        deferral, which resets it). A task whose progress budget is spent
+        never reaches here: the forced split gate refuses the report
+        first (`_apply_forced_split_report`)."""
         if not assigned_task_id:
             return ["verdict 'deferred' requires a task assigned this "
                     "iteration to defer -- there is no separate task_id "
@@ -8932,6 +8935,17 @@ class LoopSupervisor:
         voluntary channel further down its own dispatch (it clears its
         local `proposed_split_tasks` the moment this returns clean).
         """
+        if (isinstance(payload, dict) and payload.get("verdict") == "deferred"
+                and "untilTasks" in payload):
+            # #335: a deferral behind tasks would move the task to
+            # `pending` and keep it, while this gate supersedes it in
+            # favour of its split -- the two cannot both apply, and the
+            # existing gate wins. Refused whole, nothing written.
+            return [
+                f"task {assigned_task_id!r}'s progress budget is spent, so "
+                "it owes a split: a deferral behind tasks (`untilTasks`) is "
+                "refused until then. Report the split as `proposed_tasks` "
+                "without `untilTasks` (PRD requirement B.1, #156; #335)"]
         proposed = (payload.get("proposed_tasks")
                    if isinstance(payload, dict) else None)
         if not isinstance(proposed, list) or not proposed:
@@ -13161,6 +13175,22 @@ class LoopSupervisor:
                     # run actually ends. `enforce_contract` already
                     # emitted the `contract.violation`/`contract.
                     # agent_fault` events for the record.
+                elif (verdict == "deferred" and forced_split_required
+                      and isinstance(payload, dict)
+                      and "untilTasks" in payload):
+                    # #335: the forced split gate above refused this
+                    # deferral behind tasks (`_apply_forced_split_report`)
+                    # and its ladder ran out -- a task whose progress budget
+                    # is spent owes a split, and deferring it is no way
+                    # around that gate. Nothing is applied; this pass falls
+                    # through to the ordinary stagnation bookkeeping like
+                    # every other exhausted ladder.
+                    self.run.emit(
+                        "log", level="warning",
+                        message=(
+                            f"task {assigned_id!r}'s deferral behind tasks "
+                            "was not applied: its progress budget is spent "
+                            "and the forced split it owes never arrived"))
                 elif verdict == "deferred":
                     # v0.20 task 021 (PRD requirement C.1, #156): same
                     # ladder shape as "unsatisfiable"/"complete"/
@@ -13204,7 +13234,18 @@ class LoopSupervisor:
                         self._record_worker_iteration_verdict(
                             worker_iter_n, "deferred", assigned_id)
                         tasks_after = self.run.read_tasks()
-                        stagnant = 0
+                        accepted = (enforcement.payload
+                                    if isinstance(enforcement.payload, dict)
+                                    else payload)
+                        # #335 (PRD D.2): a deferral behind tasks "does not
+                        # count toward stagnation" -- the counter is left
+                        # exactly where it stood, neither raised nor reset
+                        # (the `continue` below skips the bookkeeping that
+                        # would raise it). Bounded by
+                        # `defer_behind_tasks_cap`, so it is no escape from
+                        # the no-progress guard.
+                        if "untilTasks" not in accepted:
+                            stagnant = 0
                         contract_progress = True
                         self._advance("worker", "worker",
                                      "worker_deferred_reordered")

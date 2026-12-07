@@ -609,14 +609,17 @@ ids to your task's `dependsOn`, moves the task back to `pending` and records
 `deferredReason`. When every task you wait behind is `completed`/`validated`
 the deferral is released and the task is offered again, so re-run your
 measurement then. Deferring behind tasks spends no progress budget, raises no
-tier, runs no verify and does not count toward stagnation. It is refused
+tier, runs no verify and does not count toward stagnation (the no-progress
+count stays where it was: neither raised nor reset). It is refused
 through the contract ladder for an unknown id, your own id, an id that would
 close a `dependsOn` cycle, a dead task (`failed`/`skipped`, or blocked behind
 one — a dead task never satisfies a dependency) and an empty list. One task
 may defer behind tasks at most `defer_behind_tasks_cap` times (default 3); the
 next one is refused, the refusal is quoted in your next prompt, and the task
-is back on its ordinary progress budget — do the work or split it. Do not
-combine `untilTasks` with `until`.
+is back on its ordinary progress budget — do the work or split it. Once a
+task's progress budget is spent it owes a split: a deferral behind tasks is
+refused then, so send the split as `proposed_tasks` without `untilTasks`. Do
+not combine `untilTasks` with `until`.
 
 ## Declaring a structured impossibility petition on a single obligation
 
