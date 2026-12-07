@@ -1625,3 +1625,61 @@ def test_the_architecture_diagram_note_marks_the_doomed_edge_not_taken():
     text = " ".join((REPO_ROOT / "docs" / "architecture.md").read_text().split())
     assert "`worker --> review : doomed_plan_unverifiable` edge in the diagram above is declared but never taken since v0.41" in text
     assert "a `failed` or `skipped` task is an `unreachable` dead end" in text
+
+
+# cure-01-05 retry: a route into whole-result review is taken only by a plan with no
+# blocked task. Every paragraph that describes a worker exit into `review` (a named
+# `worker -> review` guard, or prose routing the plan to review) says so, so no route
+# reads as sending an unreachable plan (a petition-held plan with a dead chain beside it,
+# say) to review.
+
+_REVIEW_ROUTE_DOCS = _ROUTING_DOCS + ("docs/tutorial.md",)
+_REVIEW_ROUTE = re.compile(
+    r"(?:goes|go|routed|routes|routing|straight|hands the run|(?<!re-)enters|leave for) "
+    r"(?:straight )?(?:to |into )?(?:`review`|review\b)"
+    r"|`(?:petition_held_no_task_bound|blocked_with_failures|unsatisfiable_and_nothing_left)`",
+    re.I)
+_BLOCKED_EXCLUSION = re.compile(
+    r"blocked task|unreachable|blocked behind|waiting behind|no task blocked|"
+    r"task is blocked|task blocked", re.I)
+
+
+@pytest.mark.parametrize("rel", _REVIEW_ROUTE_DOCS)
+def test_every_review_route_paragraph_excludes_a_plan_with_a_blocked_task(rel):
+    for para in (REPO_ROOT / rel).read_text().split("\n\n"):
+        flat = " ".join(para.split())
+        if not flat or flat.startswith(("|", "<!--")) or "```" in para:
+            continue  # generated tables, markers and diagrams are checked below
+        if _REVIEW_ROUTE.search(flat):
+            assert _BLOCKED_EXCLUSION.search(flat), flat[:300]
+
+
+def test_the_petition_held_route_to_review_names_the_unreachable_exception():
+    # review's finding: the petition-held route went "straight to review" unqualified
+    for rel in ("SPEC.md", "docs/solution-tech-spec.md"):
+        for para in (REPO_ROOT / rel).read_text().split("\n\n"):
+            flat = " ".join(para.split())
+            if re.search(r"petition-held route|hold on a state a deferred VERIFIED", flat):
+                assert re.search(r"blocked task[^.]*`unreachable`|`unreachable`[^.]*never",
+                                 flat), (rel, flat[:300])
+
+
+def test_the_lifecycle_flowchart_review_edge_excludes_a_waiting_task():
+    text = (REPO_ROOT / "docs" / "solution-tech-spec.md").read_text()
+    chart = text.split("```mermaid\nflowchart TD\n    Start[\"New run or resume\"]")[1]
+    chart = chart.split("```")[0]
+    into_review = [ln for ln in chart.splitlines()
+                   if re.search(r"Work\s*-->\|.*\|\s*Review\[", ln)]
+    assert into_review
+    for ln in into_review:
+        assert "petition-held" in ln  # the edge names the petition-held route ...
+        assert re.search(r"no task waiting behind a failed or skipped one", ln), ln
+
+
+def test_the_architecture_note_limits_the_generated_review_edges():
+    # the generated diagram draws petition_held_no_task_bound -> review unqualified; the
+    # note under it says a plan holding a blocked task takes none of those edges
+    text = " ".join((REPO_ROOT / "docs" / "architecture.md").read_text().split())
+    note = text.split("<!-- END GENERATED TRANSITION DIAGRAM -->")[1][:900]
+    assert "`petition_held_no_task_bound` among them" in note
+    assert "takes none of them and is never reviewed" in note

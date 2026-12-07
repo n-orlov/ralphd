@@ -337,3 +337,101 @@ def test_a_phased_plan_s_phase_review_is_dispatched_as_before(tmp_path):
     status = sup.run.read_status()
     assert status.get("state") != "awaiting_input"
     assert status.get("pauseReason") != "verified_unchanged"
+
+
+# ---------------------------------------------------------------------------
+# v0.41 A (Definition of Done 7): every reviewable `worker -> review` shape
+# with a blocked task beside it is an `unreachable` dead end, never reviewed.
+# The docs say each of these edges is taken only by a plan with no blocked
+# task (SPEC §4.6, "Dead ends"); these nodes hold the engine to that.
+# ---------------------------------------------------------------------------
+
+def _skipped_chain():
+    """A dead branch beside the shape: 090 skipped, 091 waits on it."""
+    return [_task("090", "skipped"),
+            _task("091", "pending", dependsOn=["090"])]
+
+
+def _failed_two_hop_chain():
+    """A dead root two hops back: 080 failed, 081 and then 082 wait on it."""
+    return [_task("080", "failed"),
+            _task("081", "pending", dependsOn=["080"]),
+            _task("082", "pending", dependsOn=["081"])]
+
+
+def _verifier_waiting_chain():
+    """A blocked task that is waiting on its verifier, not pending."""
+    return [_task("090", "skipped"),
+            _task("091", "awaiting-validation", dependsOn=["090"])]
+
+
+def _judged_petition_hold(sup):
+    """A deferred VERIFIED of this approach already judged the plan as it
+    stands, so the petition-held route would go straight to `review`."""
+    sup._record_review_dispatch_key(1, sup._review_state_key())
+    sup._record_deferred_verified_key(1, [BLOCKER])
+
+
+BLOCKED_BESIDE = {
+    # review's own probe: a judged petition hold beside a skipped chain
+    "petition_hold_judged_skipped_chain": (
+        lambda: _petition_held_no_task_bound()[0] + _skipped_chain(),
+        [_reply(verdict="no_verdict")], _judged_petition_hold,
+        {"090", "091"}),
+    # the same route, the dead root `failed` and two hops away
+    "petition_hold_judged_failed_two_hop_chain": (
+        lambda: _petition_held_no_task_bound()[0] + _failed_two_hop_chain(),
+        [_reply(verdict="no_verdict")], _judged_petition_hold,
+        {"080", "081", "082"}),
+    # the last reachable task completes while a dead branch remains
+    "verdict_ready_skipped_chain": (
+        lambda: [_task("001", "in-progress")] + _skipped_chain(),
+        [_reply(verdict="complete", task_id="001")], None, {"090", "091"}),
+    # a failed task with nothing actionable left, a plan_complete claim
+    "blocked_with_failures_verifier_waiting_chain": (
+        lambda: [_task("001", "failed")] + _verifier_waiting_chain(),
+        [_reply(verdict="plan_complete")], None, {"090", "091"}),
+    # the last actionable task reported unsatisfiable
+    "unsatisfiable_verifier_waiting_chain": (
+        lambda: [_task("001", "in-progress")] + _verifier_waiting_chain(),
+        [_reply(verdict="unsatisfiable", task_id="001",
+                reason="cannot be met")], None, {"090", "091"}),
+}
+
+
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+@pytest.mark.parametrize("shape", sorted(BLOCKED_BESIDE))
+def test_a_reviewable_shape_with_a_blocked_task_beside_it_is_never_reviewed(
+        tmp_path, shape, setting):
+    plan, worker, seed, chain_ids = BLOCKED_BESIDE[shape]
+    sup, runner = _supervisor(
+        tmp_path, plan(),
+        {"worker": worker, "review": [_reply(verdict="verified")]},
+        dead_end=setting)
+    _hold_terminal_success(sup)
+    if seed is not None:
+        seed(sup)
+
+    class _Parked(Exception):
+        pass
+
+    snapshot: dict = {}
+
+    async def parked():
+        snapshot.update(sup.run.read_status())
+        raise _Parked()
+
+    sup._park_until_resumed = parked
+    with pytest.raises(_Parked):
+        _bounded(sup._step_worker())
+
+    assert runner.calls.get("review", 0) == 0, "the review hat was dispatched"
+    assert snapshot["state"] == "awaiting_input"
+    assert snapshot.get("pauseReason") != "verified_unchanged"
+    assert snapshot["deadEnd"]["kind"] == "unreachable"
+    assert chain_ids <= set(snapshot["deadEnd"]["tasks"]), snapshot["deadEnd"]
+    assert runner.calls.get("resolver", 0) == (1 if setting == "resolve" else 0)
+    assert sup._cure_passes_for_approach(1) == 0
+    if seed is _judged_petition_hold:
+        # the judged-hold route itself: no no-task worker iteration spent
+        assert runner.calls.get("worker", 0) == 0

@@ -433,7 +433,7 @@ flowchart TD
     Steer --> Work
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
-    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held"| Review["Whole-result review"]
+    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one"| Review["Whole-result review"]
     Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass)"| DeadEnd["Dead-end handling: resolver, or park under pause"]
     DeadEnd -->|"productive plan edit, or an answered park"| Work
     DeadEnd -->|"nothing resolves an unreachable plan, or pause is set"| DeadPark["awaiting_input: dead-end question"]
@@ -713,7 +713,10 @@ same roots without a `dependsOn` edge. A hold
 with no open petition to adjudicate (none on file) cannot be settled by the judge
 either, so it parks the same way, never through a no-task worker iteration or the
 final review; the one exception is a hold on a state a deferred VERIFIED already
-judged, which goes to `review` and parks `verified_unchanged` (B.2).
+judged, which goes to `review` and parks `verified_unchanged` (B.2). That
+exception covers only a plan with no blocked task: a hold beside a task waiting
+behind a `failed` or `skipped` one is an `unreachable` dead end, never
+reviewed.
 
 The same state is never judged twice. Each final-review dispatch, and each retry
 attempt inside one, records a review state key in the approach's state (`status.json` `reviewStateKeys`): the workspace
@@ -724,7 +727,9 @@ stores, with the verdict, the key the attempt that returned it was dispatched on
 edge into `review`, the engine compares the current key with the stored one, the key
 alone (a steering message consumed without moving HEAD or a task is no change); if
 they are equal it does not dispatch. The petition-held route spends no no-task
-worker iteration on an equal key and goes straight to `review`. There is no
+worker iteration on an equal key and goes straight to `review`, unless the plan
+also holds a blocked task, which makes it an `unreachable` dead end that is never
+reviewed. There is no
 exception when nothing blocks terminal success any more: the remembered VERIFIED is
 never taken in place of a dispatch, and the run parks in `awaiting_input`
 (`pauseReason: verified_unchanged`, `inputQuestion.kind: verified_unchanged`, never

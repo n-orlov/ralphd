@@ -718,7 +718,9 @@ existing approach's worker loop; `planning` that produces no tasks abandons the
 approach; the `worker` loop runs while budget remains, ending on an honoured
 `"plan_complete"` verdict (§4.3), on a plan with nothing actionable left and at
 least one `failed` task (§5.3), on three consecutive iterations that changed
-nothing, or on exhaustion; `review` then decides the run.
+nothing, or on exhaustion; `review` then decides the run. A plan that still
+holds a blocked task when the worker loop would leave for review is an
+`unreachable` dead end (§4.6) instead: it is never reviewed.
 
 **A plan without phases is unchanged (PRD v0.37 decision 6, #313).** The plan
 phases of §4.2 are opt-in: a plan whose proposal has no `phases` behaves
@@ -1287,7 +1289,8 @@ each `worker -> review` edge in `transitions.TABLE["worker"]` --
 `verdict_ready`, `blocked_with_failures`, `doomed_plan_unverifiable` (declared, no longer
 taken: an unreachable plan is a dead end, §4.6),
 `petition_held_no_task_bound` and `unsatisfiable_and_nothing_left` --
-dispatches the phase review of the open phase (`_run_phase_review`, scope
+when the plan holds no blocked task (a plan that does is an `unreachable` dead
+end, §4.6, and gets neither review) dispatches the phase review of the open phase (`_run_phase_review`, scope
 `"phase"`) instead of the final review, and the dispatch carries the edge's own
 reason as `edge` on `phase_gate.due` and in the iteration's `meta.json`. The
 loop then stays in `worker` (the redirect takes no `review` transition, and the
@@ -1613,7 +1616,9 @@ _unresolved_failures(tasks_doc)` itself non-empty -- nothing else in the plan
 is actionable and at least one task is `failed` -- a `plan_complete` claim
 refused for exactly that reason is checked and routed to `review` with
 `blocked_with_failures` (§5.3's own guard 9 mechanism, reused rather than
-duplicated) BEFORE `enforce_contract` is ever invoked: worker.md's two
+duplicated) BEFORE `enforce_contract` is ever invoked, unless a task is blocked
+behind a dead one (the exit towards review then hands the plan to dead-end
+handling as `unreachable`, §4.6, and it is never reviewed): worker.md's two
 honest resolutions (carve the residual into a new task, or relabel
 `skipped`) are both already proven unavailable by the claim itself, so
 re-asking the SAME worker to fix it is not a legitimate retry, only a
@@ -1631,7 +1636,8 @@ phase before the last, i.e. while any gate before the last phase is not `passed`
 exactly as it refuses one with an open task. The refusal message names the phase
 (`plan phase '<id>'`) and reaches `enforce_contract`'s re-ask ladder like every
 other semantic refusal. The `blocked_with_failures` route above, and the other
-four `worker -> review` edges, instead dispatch that phase's review (§4.2). A
+`worker -> review` edges the loop takes, instead dispatch that phase's review
+(§4.2), on a plan with no blocked task. A
 plan without `phases`, and a plan whose open phase is the last, are unaffected.
 
 An accepted claim still emits `signal: "COMPLETE"` (surfaces and
@@ -2522,7 +2528,10 @@ no longer taken, an unreachable plan being a dead end above), and a resume; the 
 for the park question, never part of the comparison, so a steering message the
 `steer` hat consumed without moving HEAD or a task is no change. On the
 petition-held route the worker spends no no-task iteration when the key equals the
-stored one: it goes straight to `review` (guard `petition_held_no_task_bound`). An
+stored one: it goes straight to `review` (guard `petition_held_no_task_bound`),
+unless the plan also holds a blocked task (a task on another branch waiting
+behind a `failed` or `skipped` one), which makes it an `unreachable` dead end
+(below) that is never reviewed and never reaches the key comparison. An
 equal key does not dispatch, and there is no exception for a blocker that went away
 outside the key (a steering message since consumed, a blocker that is gone from the
 recorded list): the key alone decides, and the remembered VERIFIED is never taken
@@ -3834,7 +3843,8 @@ honest resolutions above and then acts itself:
 `LoopSupervisor._unresolved_failures()` reports the `failed` tasks of
 a plan with nothing actionable left in it, and the worker loop routes to `review`
 — entry to review only, the reviewer still decides the verdict — instead of
-stagnating. Both kinds of `failed` route, because both block the worker's
+stagnating, provided no task is blocked behind a dead one (a plan that holds a
+blocked task is an `unreachable` dead end, §4.6, never reviewed). Both kinds of `failed` route, because both block the worker's
 signal identically and the reviewer is the right judge of either. Task 003
 (#166) reuses this SAME `_unresolved_failures()` check one layer up: a
 `plan_complete` claim (§4.3) refused for no reason other than this exact
@@ -3969,7 +3979,11 @@ not a petition hold and never parks `petition_hold`. The one exception is a hold
 a state a deferred VERIFIED of this approach already judged (equal review state
 key, B.2): the worker spends no no-task iteration and goes straight to `review`
 (guard `petition_held_no_task_bound`), which parks `verified_unchanged` without
-dispatching the review hat.
+dispatching the review hat. That exception, and the bounded no-task route to
+`review`, apply only to a plan with no blocked task: when some of the remainder
+waits on a dead task instead, the exit towards review finds it and the plan is
+an `unreachable` dead end (§4.6), never reviewed, under both `dead_end`
+settings.
 
 The `taskBlockedBy` overlay reads the same rule on every surface, so a settled
 task is never shown as a blocker its dependent has already been scheduled past.

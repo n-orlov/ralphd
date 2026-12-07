@@ -2069,7 +2069,8 @@ on when it would be dispatched on the review state key (workspace HEAD plus the
 sorted `(task id, status, settled)` triples) a deferred VERIFIED already judged,
 whichever of the `worker -> review` edges (`verdict_ready`,
 `blocked_with_failures`, `petition_held_no_task_bound`,
-`unsatisfiable_and_nothing_left`) entered it. The final peer verdict gate parks the
+`unsatisfiable_and_nothing_left`) entered it; a plan that holds a blocked task takes
+none of them (it is an `unreachable` dead end, never reviewed). The final peer verdict gate parks the
 same way (`judge: verdict_gate`) when it would be dispatched on the key its own
 earlier verdict judged, whatever the budget now allows: the key is compared
 before the budget, so a cure-round top-up, `ralphctl budget <run> --iterations`
