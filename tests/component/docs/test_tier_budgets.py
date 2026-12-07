@@ -1378,8 +1378,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> fast 11729, smoke 9680.
     # +3 cases: stage() is every Gate branch closure's first step (a step before it moves the order)
     # -> fast 11732.
-    "fast": {"tests": 11720, "modules": 635},
-    "smoke": {"tests": 9668, "modules": 504},
+    # +19 tests / +1 module (tests/component/docs/test_ci_deps_cache.py: the site dependency cache), measured
+    # `-m fast --collect-only` -> 11739/636, `-m smoke` -> 9687/505.
+    "fast": {"tests": 11739, "modules": 636},
+    "smoke": {"tests": 9687, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1581,7 +1583,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # workspace cleanup (test_jenkinsfile_gate_guard.py) -> 10088.
     # both -> 10089.
     # +1 case: a shard's stage opened inside its node (the fixed stage order's planted arm) -> 10090.
-    "component": {"tests": 10078, "modules": 551},
+    # +19 tests / +1 module (test_ci_deps_cache.py), measured `-m component --collect-only` -> 10097/552.
+    "component": {"tests": 10097, "modules": 552},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

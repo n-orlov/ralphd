@@ -44,7 +44,11 @@ ARG TARGETARCH
 # The codex CLI the Browser gate lane's engine-client proof drives (the OpenAI Responses shape,
 # tests/component/engine/test_mockmodel_shapes.py), at the version container/Dockerfile ships.
 ARG CODEX_VERSION=0.171.0
-RUN npm install -g --registry https://registry.npmjs.org \
+# The npm registry: CI builds against a site's dependency cache when its health check passed
+# (docs/ci.md "The dependency cache"), passed as a build argument that defaults to the public one.
+# An ARG only: no ENV and no LABEL carries it, so the image names no cache.
+ARG NPM_REGISTRY=https://registry.npmjs.org
+RUN npm install -g --registry "${NPM_REGISTRY}" \
         "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
         "@openai/codex@${CODEX_VERSION}" \
     && cd "$(npm root -g)/@playwright/cli" \

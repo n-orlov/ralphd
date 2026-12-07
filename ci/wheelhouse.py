@@ -183,6 +183,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("build")
     p.add_argument("--root", default=str(REPO))
     p.add_argument("--out", required=True, help="the directory wheelhouses live under")
+    p.add_argument("--index-url", default="",
+                   help="the pip index to build from (the site's dependency cache, ci/deps_cache.py); "
+                        "empty: pip's default, the public index. Never part of the lock hash or the name")
     p = sub.add_parser("install")
     p.add_argument("--root", default=str(REPO))
     p.add_argument("--wheelhouse", required=True)
@@ -195,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "name":
         print(name(Path(a.root)))
     elif a.cmd == "build":
-        print(build(Path(a.root), Path(a.out)))
+        pip_args = ["--index-url", a.index_url] if a.index_url else []
+        print(build(Path(a.root), Path(a.out), pip_args=pip_args))
     else:
         install(Path(a.wheelhouse), Path(a.venv), root=Path(a.root), only=a.only,
                 project=not a.no_project)

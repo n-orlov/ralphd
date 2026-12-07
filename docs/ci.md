@@ -244,6 +244,9 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
 | `IMAGE_REGISTRY` | empty | the registry the images job publishes the heavy images to and every agent pulls them from (anonymously: this pipeline never pushes); empty means Prepare builds everything on one node, nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
 | `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent, outside the job workspace (every node block removes its workspace when it ends); empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
+| `DEPS_PIP_INDEX_URL` | empty (`RALPHD_CI_PIP_INDEX_URL`) | the pip index of the site's dependency cache that the wheelhouse build and the image builds use while the cache is healthy (see "The dependency cache"); empty means the site's `RALPHD_CI_PIP_INDEX_URL`, else the public index |
+| `DEPS_NPM_REGISTRY` | empty (`RALPHD_CI_NPM_REGISTRY`) | the npm registry of that cache, used by the image builds; empty means the site's `RALPHD_CI_NPM_REGISTRY`, else the public registry |
+| `DEPS_HEALTH_URL` | empty (`RALPHD_CI_DEPS_HEALTH_URL`) | the URL Prepare asks once to learn whether the cache is up (2xx: yes); empty means the site's `RALPHD_CI_DEPS_HEALTH_URL`, else a configured cache is used unchecked |
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
 selection: `AGENT_LABEL`, `DOCKER_AGENT_LABEL` for `e2e-gate`, and `EXTENDED_AGENT_LABEL` for the extended plan); nothing about a site is in the
@@ -592,6 +595,9 @@ always wins:
   build images; used unless a `DOCKER_AGENT_LABEL` parameter is given.
 - `RALPHD_CI_ARM64_IMAGE_AGENT_LABEL`: the node that builds the arm64 half of each image natively when a build
   needs arm64 (default `arm64 && docker`).
+- `RALPHD_CI_PIP_INDEX_URL`, `RALPHD_CI_NPM_REGISTRY` and `RALPHD_CI_DEPS_HEALTH_URL`: the defaults of
+  `DEPS_PIP_INDEX_URL`, `DEPS_NPM_REGISTRY` and `DEPS_HEALTH_URL`, a site's dependency cache and the URL that tells
+  whether it is up (below, "The dependency cache").
 - `RALPHD_CI_IMAGES_JOB`: the absolute path of the images job (below). Required with a registry; no default.
 - `RALPHD_CI_REGISTRY_CREDENTIALS_ID`: the username/password credential the images job pushes with
   (`withRegistryPush`, `ci/jenkins-registry-login.sh`), in the half and Merge steps only. Keep it in a credential
@@ -757,6 +763,45 @@ or leaves out a stage label (`ARM64_AGENT_LABEL` and `FALLBACK_AGENT_LABEL` amon
 another label's node that is unbounded, bounded above 30 minutes, or fails without naming the label. It also fails a stage of the
 Jenkinsfile outside Prepare, or a `ci/*.sh` script, that builds a wheelhouse, and an Arm64 stage
 that runs the worker without the looked-up `WHEELHOUSE`.
+
+### The dependency cache
+
+A site may run a package cache near its agents (a PyPI index and an npm registry). The repository names none: the
+site gives its addresses as `RALPHD_CI_PIP_INDEX_URL`, `RALPHD_CI_NPM_REGISTRY` and `RALPHD_CI_DEPS_HEALTH_URL` in
+the Jenkins environment, and a build parameter of the same meaning (`DEPS_PIP_INDEX_URL`, `DEPS_NPM_REGISTRY`,
+`DEPS_HEALTH_URL`) wins over the site value, as for every other setting here (`params.X ?: env.RALPHD_CI_X` in the
+Jenkinsfile and in `ci/images.Jenkinsfile`).
+
+**One health check per build.** Prepare takes one decision, `ci/jenkins-deps-cache.sh` running `ci/deps_cache.py
+decide` in a container of the pinned python image on the host network, before the wheelhouse is built:
+
+- neither an index nor a registry is configured: no request is made and the public indexes are used;
+- a cache is configured and no health URL is: the cache is used, unchecked;
+- both are configured: one GET of the health URL, bounded to 10 seconds. A 2xx uses the cache for the whole build.
+  Any other status, a refused or timed-out connection, or a check that could not run logs one fallback line
+  (`dependency cache: health check failed (...); this build uses the public package indexes`) and the whole build
+  uses the public indexes. A retried Prepare keeps the first decision, so the build asks once. The images job
+  (`ci/images.Jenkinsfile`) is a build of its own and takes the same decision on its first node.
+
+The decision is two environment values for every later step, `CI_DEPS_PIP_INDEX_URL` and `CI_DEPS_NPM_REGISTRY`
+(empty: the public index). They are passed explicitly to the four install paths:
+
+- the wheelhouse: `ci/jenkins-wheelhouse.sh build` gives `ci/wheelhouse.py build` `--index-url` (and runs that
+  container on the host network when it is set);
+- the images: `ci/jenkins-images.sh` hands both to ImageSet, which adds `--build-arg PIP_INDEX_URL=...` and
+  `--build-arg NPM_REGISTRY=...` to each build whose Dockerfile declares the ARG, in `ci/images.Jenkinsfile` as well
+  as in Prepare's image step;
+- `container/Dockerfile` (the job image, whose pip and npm installs) and `ci/browser/Dockerfile` (its npm install)
+  take `ARG PIP_INDEX_URL` and `ARG NPM_REGISTRY`, defaulting to `https://pypi.org/simple` and
+  `https://registry.npmjs.org`, so a build with no argument, a local `docker build` and the published product image
+  use the public indexes. Neither Dockerfile copies an argument into an `ENV` or a `LABEL`.
+
+Neither setting is a hash input: the wheelhouse's lock hash (`ci/wheelhouse.py key`) and an image's tag
+(`tree_hash`, the Dockerfile and the context) are the same with or without a cache, so a cache never splits a tag or
+a wheelhouse. `tests/component/docs/test_ci_deps_cache.py` pins the decision (healthy, down, not configured,
+parameter over site value), the ARG defaults, the absence of `ENV`/`LABEL`, and the hash inputs. The Prepare
+fallback is shown by a build of the gate with an unreachable `DEPS_HEALTH_URL` while a cache is configured: its
+console carries the fallback line and the build is green on the public indexes.
 
 ## The shard plan
 

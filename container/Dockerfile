@@ -3,6 +3,11 @@ FROM python:3.12-slim-bookworm
 # system deps + node 22 (pi >=0.75 requires node >=22.19; with an older node,
 # npm silently resolves an ancient pi version — pin both to fail loudly instead)
 ARG PI_VERSION=0.84.1
+# The package indexes. CI builds against a site's dependency cache when its health check passed
+# (docs/ci.md "The dependency cache"): the chosen index arrives as a build argument, defaulting to the
+# public one. An ARG only: no ENV and no LABEL carries it, so no image names a cache.
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG NPM_REGISTRY=https://registry.npmjs.org
 ARG CODEX_VERSION=0.171.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git curl ca-certificates jq ripgrep procps \
@@ -10,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g --registry https://registry.npmjs.org \
+RUN npm install -g --registry "${NPM_REGISTRY}" \
         "@earendil-works/pi-coding-agent@${PI_VERSION}" \
         "@openai/codex@${CODEX_VERSION}"
 
@@ -40,7 +45,7 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
 # Google Chrome has no Linux arm64 build, so on arm64 Playwright's Chromium is
 # installed instead and linked at the paths `chrome` would have had.
 ARG PLAYWRIGHT_CLI_VERSION=0.1.14
-RUN npm install -g --registry https://registry.npmjs.org \
+RUN npm install -g --registry "${NPM_REGISTRY}" \
         "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
     && cd "$(npm root -g)/@playwright/cli" \
     && npx playwright install-deps chromium \
@@ -62,7 +67,9 @@ RUN useradd -m -u 1000 -s /bin/bash agent \
     && chown -R agent:agent /workspace /run/ralphd /home/agent
 
 COPY --chown=agent:agent . /opt/ralphd
-RUN pip install --no-cache-dir /opt/ralphd
+# a new stage of a split build (the heavy head is another image) declares the index again
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" /opt/ralphd
 
 # opentelemetry-api 1.46.0 made the logger-provider arguments of _logs.get_logger
 # keyword-only, and fastapi's native telemetry (0.165.x) still calls it
@@ -71,7 +78,7 @@ RUN pip install --no-cache-dir /opt/ralphd
 # fastapi ships a fix; tests/component/install/test_packaging_metadata.py
 # checks the bound is still on this line.
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.187
-RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" "opentelemetry-api<1.46"
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" "opentelemetry-api<1.46"
 
 # Requirement I (#48): NO `USER agent` here, on purpose. The engine starts as
 # root and immediately drops its *effective* uid to `agent` while keeping root

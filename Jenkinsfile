@@ -461,6 +461,52 @@ def imageRegistry() {
   return (params.IMAGE_REGISTRY ?: env.RALPHD_CI_IMAGE_REGISTRY ?: '').trim()
 }
 
+// The site's dependency cache (docs/ci.md "The dependency cache"): a pip index, an npm registry and the URL
+// that answers 2xx while the cache is up. Each is a build parameter, else the site's RALPHD_CI_* variable.
+def depsPipIndexUrl() {
+  return (params.DEPS_PIP_INDEX_URL ?: env.RALPHD_CI_PIP_INDEX_URL ?: '').trim()
+}
+
+def depsNpmRegistry() {
+  return (params.DEPS_NPM_REGISTRY ?: env.RALPHD_CI_NPM_REGISTRY ?: '').trim()
+}
+
+def depsHealthUrl() {
+  return (params.DEPS_HEALTH_URL ?: env.RALPHD_CI_DEPS_HEALTH_URL ?: '').trim()
+}
+
+// Prepare's one decision per build (ci/jenkins-deps-cache.sh, ci/deps_cache.py): the cache is used only when
+// it is configured and its one bounded health request answered 2xx, or when no health URL is set. Anything
+// else logs one fallback line and the whole build uses the public indexes. Sets CI_DEPS_PIP_INDEX_URL and
+// CI_DEPS_NPM_REGISTRY for every later step (the wheelhouse, the images); empty means the public index.
+// A retried Prepare keeps the first try's decision, so the build asks once.
+def decideDepsCache() {
+  if (env.CI_DEPS_DECIDED == 'true') {
+    return
+  }
+  def chosen = [CI_DEPS_PIP_INDEX_URL: '', CI_DEPS_NPM_REGISTRY: '']
+  withEnv(['DEPS_PIP_INDEX_URL=' + depsPipIndexUrl(), 'DEPS_NPM_REGISTRY=' + depsNpmRegistry(),
+           'DEPS_HEALTH_URL=' + depsHealthUrl()]) {
+    try {
+      def lines = sh(returnStdout: true, script: 'ci/jenkins-deps-cache.sh').trim().split('\n')
+      for (int i = 0; i < lines.size(); i++) {
+        def at = lines[i].indexOf('=')
+        if (at > 0 && chosen.containsKey(lines[i].substring(0, at).trim())) {
+          chosen[lines[i].substring(0, at).trim()] = lines[i].substring(at + 1).trim()
+        }
+      }
+    } catch (err) {
+      if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+        throw err  // an abort or a timeout, not a failed check
+      }
+      echo 'dependency cache: the health check could not run (' + err + '); this build uses the public package indexes'
+    }
+  }
+  env.CI_DEPS_PIP_INDEX_URL = chosen.CI_DEPS_PIP_INDEX_URL
+  env.CI_DEPS_NPM_REGISTRY = chosen.CI_DEPS_NPM_REGISTRY
+  env.CI_DEPS_DECIDED = 'true'
+}
+
 // Whether this build schedules a stage that runs on arm64 nodes: the arm64 stages' ARM64_AGENT_LABEL, or a
 // stage label that names arm64 (the full matrix's extended label, a shard label). Only then are the images
 // published for arm64 too, so the gate alone never pays for an arm64 build.
@@ -1094,6 +1140,12 @@ pipeline {
            description: 'Registry the Prepare stage pushes its ImageSet images to and other agents pull them from. Empty: nothing is pushed, the images live in the daemon of the one node Prepare built them on, and the stages that run them queue on DOCKER_AGENT_LABEL')
     string(name: 'WHEELHOUSE_DIR', defaultValue: '',
            description: 'Directory the dependency wheelhouses are cached under on each agent, outside the job workspace (every node block removes its workspace when it ends). Empty: a .ralphd-wheelhouse directory beside the agent job workspaces')
+    string(name: 'DEPS_PIP_INDEX_URL', defaultValue: '',
+           description: 'The pip index of the site dependency cache the wheelhouse and the images build from. Empty: the site default (RALPHD_CI_PIP_INDEX_URL), else the public index')
+    string(name: 'DEPS_NPM_REGISTRY', defaultValue: '',
+           description: 'The npm registry of the site dependency cache the images build from. Empty: the site default (RALPHD_CI_NPM_REGISTRY), else the public registry')
+    string(name: 'DEPS_HEALTH_URL', defaultValue: '',
+           description: 'A URL that answers 2xx while the dependency cache is up. Prepare asks it once; anything else uses the public indexes for the whole build. Empty: the site default (RALPHD_CI_DEPS_HEALTH_URL), else a configured cache is used unchecked')
   }
 
   triggers {
@@ -1189,6 +1241,8 @@ pipeline {
                 if (unknown) {
                   error('ONLY_STAGES names ' + unknown + ', which no stage of this build answers to; known: ' + known.unique())
                 }
+                // One health check per build decides which indexes the wheelhouse and the images use.
+                decideDepsCache()
                 // The wheelhouse, once per dependency-lock hash and architecture (ci/wheelhouse.py), cached
                 // at WHEELHOUSE_DIR and stashed (one stash per architecture) for stages on agents without that path.
                 env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()

@@ -117,7 +117,30 @@ STACK_ROLES = ("controller", "worker", "cli", "git")
 ROLE_IMAGE = {"controller": "controller", "cli": "cli", "git": "git",
               "worker-1": "worker", "worker-2": "worker",
               **{f"worker-{v}": f"worker-{v}" for v in VARIANTS}}
+# CI's chosen dependency indexes (ci/deps_cache.py decides once per build): the pip index and the npm
+# registry a Dockerfile's `ARG PIP_INDEX_URL` / `ARG NPM_REGISTRY` take. Empty or unset: the Dockerfile's own
+# default, the public one. They reach a build as --build-arg only and are never an input of the tag hash.
+DEPS_BUILD_ARGS = {"CI_DEPS_PIP_INDEX_URL": "PIP_INDEX_URL", "CI_DEPS_NPM_REGISTRY": "NPM_REGISTRY"}
+
 ARCH = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64", "amd64": "amd64"}
+
+
+def deps_build_args(ctx: str | Path, env: dict[str, str] | None = None) -> list[str]:
+    """`--build-arg` pairs for the dependency indexes CI chose, for each one set and declared as an ARG by
+    the Dockerfile in ``ctx`` (a recipe that installs nothing from that index takes no argument)."""
+    env = os.environ if env is None else env
+    try:
+        recipe = (Path(ctx) / "Dockerfile").read_text()
+    except OSError:
+        return []
+    declared = {line.split()[1].split("=", 1)[0] for line in recipe.splitlines()
+                if line.upper().startswith("ARG ") and len(line.split()) > 1}
+    out: list[str] = []
+    for var, arg in DEPS_BUILD_ARGS.items():
+        value = env.get(var, "").strip()
+        if value and arg in declared:
+            out += ["--build-arg", f"{arg}={value}"]
+    return out
 
 
 def tree_hash(ctx: str | Path, base: str) -> str:
@@ -504,7 +527,7 @@ class ImageSet:
                                f"every base image, a build, shard or lane never does")
         if not reg:
             d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
-                  "-t", ref, str(item.ctx), timeout=3600)
+                  *deps_build_args(item.ctx), "-t", ref, str(item.ctx), timeout=3600)
             return done("built", platforms=want)
         have = manifest_platforms(d, ref)
         need = publish | {want}
@@ -542,7 +565,7 @@ class ImageSet:
         self.ensure_role(d, ROLES[role]["onbase"], builder=builder)
         want = endpoint_platform(d)
         d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
-              "-t", ref, str(item.ctx), timeout=3600)
+              *deps_build_args(item.ctx), "-t", ref, str(item.ctx), timeout=3600)
         return done("built", platforms=want)
 
     def missing(self, d: Docker, platforms: frozenset[str] | set[str] = frozenset()) -> list[str]:
@@ -574,7 +597,7 @@ class ImageSet:
         The cache is best effort: a build that fails with it is run again without."""
         item = self.planned[role]
         base = ["buildx", "build", "-q", "--platform", ",".join(platforms),
-                "--build-arg", f"BASE={item.base}", "-t", target, "--push"]
+                "--build-arg", f"BASE={item.base}", *deps_build_args(item.ctx), "-t", target, "--push"]
         if self.placement.registry and not os.environ.get(NO_CACHE_ENV):
             caches = [self._cache_ref(role, p) for p in platforms]
             cached = base + [a for c in caches[:1] for a in ("--cache-from", f"type=registry,ref={c}")]

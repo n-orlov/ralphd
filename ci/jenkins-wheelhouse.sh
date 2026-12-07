@@ -5,7 +5,9 @@
 #   lock    Prepare: print the dependency-lock hash of this checkout (WHEELHOUSE_LOCK).
 #   build   Prepare: build the wheelhouse for this commit's dependency-lock hash and this
 #           machine's architecture under $WHEELHOUSE_DIR, in a throwaway container of $PY_IMAGE
-#           (the one step that reaches an index). A complete one is reused. Prints its path.
+#           (the one step that reaches an index: the site's dependency cache when Prepare chose it,
+#           $CI_DEPS_PIP_INDEX_URL, else the public one; docs/ci.md "The dependency cache"). A
+#           complete one is reused. Prints its path.
 #           The container runs as the lane uid (ci/jenkins-step.sh) and writes only into a
 #           scratch directory of the workspace; the agent's own account then publishes the result
 #           under $WHEELHOUSE_DIR, so that directory's own modes never change.
@@ -109,8 +111,14 @@ case "$cmd" in
       work="$ws/.wheelhouse-build.$$"
       mkdir "$work"
       chmod a+rwx "$work"
-      ci/jenkins-step.sh wheelhouse-build "$image" -v "$work:/out" -- \
-        python ci/wheelhouse.py build --root . --out /out >/dev/null
+      # $CI_DEPS_PIP_INDEX_URL, Prepare's decision (ci/deps_cache.py): the site's cache, or empty for
+      # the public index. Passed explicitly; it is no part of the name above.
+      # A cache is named by the host's resolver, so its build runs on the host network.
+      set -- -v "$work:/out"
+      if [ -n "${CI_DEPS_PIP_INDEX_URL:-}" ]; then set -- "$@" --network host; fi
+      ci/jenkins-step.sh wheelhouse-build "$image" "$@" -- \
+        python ci/wheelhouse.py build --root . --out /out \
+        --index-url "${CI_DEPS_PIP_INDEX_URL:-}" >/dev/null
       publish "$work/$name"
     else
       echo "wheelhouse $name: already built" >&2
