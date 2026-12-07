@@ -574,14 +574,35 @@ dependency. The re-point is linted and capped by
 tool can also repair it. That tool refuses a `dependsOn` write to a claimed task
 (`in-progress` or `validation-failed`) and records the refusal on the steering
 ledger. If the whole
-actionable remainder is doomed, the run goes to review
-(`doomed_plan_unverifiable`). Two other graph conditions are
+actionable remainder is doomed, the plan is an `unreachable` dead end (below):
+it is recorded and handled, never reviewed; the declared
+`doomed_plan_unverifiable` edge is no longer taken. Two other graph conditions are
 dependency-graph faults: a `dependsOn` cycle among pending tasks, and an edge
 naming an ID that is not in the plan. The first on an approach is an uncharged
 replan of the same approach, whose planning prompt names the offending edges
 (`graphFaultApproaches` records it). A second on the same approach ends the run
 `failed` with `ending: unschedulable_task_graph`; `ralphctl resume` continues it
 once the graph is repaired. Neither parks the run.
+
+**Dead ends (v0.41 A).** The engine detects exactly four kinds, each at its own
+loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._handle_dead_end`
+the effects): `unreachable` (the worker loop is about to leave for review while a task
+is blocked, a task being blocked when it is non-terminal with a `failed` or `skipped`
+task in its transitive `dependsOn`), `no_selectable` (the graph-fault case above),
+`stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's
+validation attempts ran out and it became `failed`, detected at the top of the next
+worker pass, before the scheduler picks a task, once per task and approach). Each emits
+`dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json` `deadEnd`
+(`kind`, `tasks`, `approach`, `state`: `resolving` | `escalated`); the key is absent when
+there is no dead end. An unreachable plan never enters review, whatever the setting, and
+spends no cure pass. `job.yaml` `dead_end` is `resolve` (default) or `pause` (`ralphctl
+start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). With `pause`,
+`unreachable` and `validation_exhausted` park in `awaiting_input` (`pauseReason` is the findings park's key,
+`inputQuestion.kind: dead_end`, a question naming the kind and
+the tasks, never expiring); `ralphctl answer <run>` releases it and the worker loop
+re-reads the plan, parking again if it is still stuck. `no_selectable` and `stagnation`
+keep their 0.40 behaviour under both settings. With `resolve`, the dead end goes to the
+resolver seam first; whatever it leaves unresolved, `unreachable` parks.
 
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task
@@ -626,9 +647,8 @@ expires) naming the non-terminal tasks that held the earlier VERIFIED and what
 blocks each. A changed HEAD or a changed task status dispatches the review as
 before. `ralphctl answer <run>` releases the park and the run re-enters `review`,
 so a release with nothing changed parks again with no review dispatch. The key is
-compared on every `worker -> review` edge (`verdict_ready`, `blocked_with_failures`,
-`doomed_plan_unverifiable`, `petition_held_no_task_bound`,
-`unsatisfiable_and_nothing_left`) and by the final peer verdict gate against the key
+compared on every `worker -> review` edge the loop takes (`verdict_ready`, `blocked_with_failures`,
+`petition_held_no_task_bound`, `unsatisfiable_and_nothing_left`) and by the final peer verdict gate against the key
 its own earlier verdict judged (`judge: verdict_gate`, re-entering `verdict_gate`).
 The phase review is not keyed.
 

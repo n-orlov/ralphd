@@ -62,6 +62,7 @@ from ..engine.config import (
 )
 from ..engine import findings
 from ..engine import petitions
+from ..engine import dead_end as dead_end_mod
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
 from ..engine.llm import UnroutableHatModel, _tier_leaf_ref, check_hat_routes
@@ -1876,6 +1877,9 @@ _TEMPLATE_SCALAR_FIELDS = {
     # resolves to the same `True` the engine's own `JobConfig.
     # route_task_selection` default would apply anyway.
     "route_task_selection": True,
+    # v0.41 A: what the engine does at a dead end; `resolve` by default,
+    # `pause` is the opt-out. Validated by `_dead_end_value`.
+    "dead_end": dead_end_mod.DEFAULT_DEAD_END,
     # v0.40.2: the PRD brief (worker/verify/steer prompts) is ON by default,
     # the same shape as `route_task_selection` just above; `--no-prd-brief`
     # turns it off.
@@ -2191,6 +2195,16 @@ def _input_timeout_value(value, label: str) -> int | float:
     return int(number) if number == int(number) else number
 
 
+def _dead_end_value(value, label: str) -> str:
+    """`resolve` or `pause` from a flag or template value; exits 2 naming
+    the choices on anything else."""
+    try:
+        return dead_end_mod.validate_dead_end_setting(value)
+    except ValueError:
+        die(2, f"{label}: {value!r} is not one of "
+               f"{', '.join(dead_end_mod.DEAD_END_SETTINGS)}")
+
+
 def _apply_template(args) -> Path | None:
     """Load `<registry>/templates/<name>/` (PRD req 25) and fill in any
     `start` flag the caller left at its argparse default with the
@@ -2236,6 +2250,13 @@ def _apply_template(args) -> Path | None:
     # registry dicts for `_resolve_harness_table`.
     args.template_cfg = cfg
     args.registry_cfg = reg_cfg
+    # v0.41 A: where `dead_end` comes from, recorded beside it in job.yaml.
+    if getattr(args, "dead_end", None) is not None:
+        args.dead_end_source = "flag"
+    elif cfg.get("dead_end") is not None:
+        args.dead_end_source = "template"
+    else:
+        args.dead_end_source = "default"
     for key, hard_default in _TEMPLATE_SCALAR_FIELDS.items():
         if getattr(args, key) is None:
             reg_key = _REGISTRY_CONFIG_FIELD_KEYS.get(key)
@@ -2683,6 +2704,11 @@ def cmd_start(args):
         # this dict either -- job.yaml always carries an explicit value, and
         # `resume` (which never rewrites this key) replays it unchanged.
         "route_task_selection": args.route_task_selection,
+        # v0.41 A: resolved by the same loop (flag > template > `resolve`),
+        # validated here (exit 2 names the choices), always explicit in
+        # job.yaml together with the layer that set it.
+        "dead_end": _dead_end_value(args.dead_end, "--dead-end"),
+        "dead_end_source": getattr(args, "dead_end_source", "default"),
         # v0.40.2: resolved by the same loop (explicit `--no-prd-brief` >
         # template key > hard default `True`), always explicit in job.yaml.
         "prd_brief": args.prd_brief,
@@ -3627,8 +3653,12 @@ def cmd_resume(args):
         _apply_iteration_timeout_topup(job, args.iteration_timeout)
     if getattr(args, "rate_limit_wait", None):
         _apply_rate_limit_wait_topup(job, args.rate_limit_wait)
+    if getattr(args, "dead_end", None) is not None:
+        job["dead_end"] = _dead_end_value(args.dead_end, "--dead-end")
+        job["dead_end_source"] = "resume"
     if (args.iterations or args.approaches or args.timeout
-            or args.iteration_timeout or getattr(args, "rate_limit_wait", None)):
+            or args.iteration_timeout or getattr(args, "rate_limit_wait", None)
+            or getattr(args, "dead_end", None) is not None):
         _write_job_yaml(job_path, job)
     # v0.36 requirement G.2: an `exhausted` run resumes only with a top-up
     # of the budget it ran out of. Checked AFTER the write above, so any
@@ -4534,6 +4564,15 @@ def cmd_status(args):
     status["provisioning"] = _provisioning
     status["provisioningLines"] = format_provisioning_lines(_provisioning)
 
+    # v0.41 A: the dead-end setting and the layer that set it, from this
+    # run's job.yaml (a 0.40 run dir records neither and reads the default).
+    _dead_end_cfg = (JobConfig.load(_cfg_path) if _cfg_path.is_file()
+                     else JobConfig())
+    # (a run on the default adds nothing, so its output is the one 0.40 printed)
+    if _dead_end_cfg.dead_end_source != "default":
+        status["deadEndSetting"] = {"value": _dead_end_cfg.dead_end,
+                                    "source": _dead_end_cfg.dead_end_source}
+
     # #321: spend against each cap. A live engine answered `spendCaps` in
     # GET /status; the on-disk fallback derives the same entries from this
     # run's job.yaml and status.json. No caps, no key, no lines.
@@ -4818,6 +4857,15 @@ def cmd_status(args):
         lines.append("provisioning:")
         for prov_line in status["provisioningLines"]:
             lines.append(f"  {prov_line}")
+    _dead_end_set = status.get("deadEndSetting")
+    if isinstance(_dead_end_set, dict):
+        lines.append(f"dead end:  {_dead_end_set.get('value')} "
+                     f"(source {_dead_end_set.get('source')})")
+    _dead_end_now = status.get("deadEnd")
+    if isinstance(_dead_end_now, dict):
+        lines.append(f"           at a dead end: {_dead_end_now.get('kind')} "
+                     f"({_dead_end_now.get('state')}; tasks "
+                     f"{', '.join(_dead_end_now.get('tasks') or []) or 'none'})")
     # #321: one line per capped hat, spend against its caps.
     if status.get("spendCaps"):
         lines.append("spend caps:")
@@ -6633,6 +6681,10 @@ def cmd_answer(args):
         out(args, res, "answered: the verified_unchanged park is released "
             "(the run compares the review state key again: a changed state "
             "dispatches the final review, an unchanged one parks again)")
+        return
+    if res.get("kind") == "dead_end":
+        out(args, res, "answered: the dead-end park is released (the run "
+            "re-reads the plan; a plan that is still stuck parks again)")
         return
     if res.get("kind") == "petition_hold":
         out(args, res, "answered: the petition-hold park is released (the "
@@ -9753,6 +9805,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "Written to job.yaml as `input_timeout_min`; default "
                         "is the template's, else `input_timeout_min` in "
                         "~/.ralphd/config.yaml, else 60")
+    s.add_argument("--dead-end", dest="dead_end", default=None,
+                   metavar="resolve|pause",
+                   help="what the run does at a dead end (v0.41 A): "
+                        "`resolve` (default) hands it to the resolver, "
+                        "`pause` parks `unreachable` and "
+                        "`validation_exhausted` in awaiting_input for you. "
+                        "Written to job.yaml as `dead_end` with its "
+                        "source; `resume --dead-end` changes it")
     s.add_argument("--infra-outage-budget", type=int, default=None, metavar="SECONDS",
                    help="wall-clock budget for riding out one LLM-endpoint "
                         "outage: infra-classified faults keep being retried "
@@ -9848,6 +9908,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "written to job.yaml's `rate_limit_max_wait_s`; the "
                         "way to resume a run that ended `failed` with "
                         "`ending: rate_limit_ceiling` (v0.36 F.4)")
+    s.add_argument("--dead-end", dest="dead_end", default=None,
+                   metavar="resolve|pause",
+                   help="change what the run does at a dead end (v0.41 A); "
+                        "written to job.yaml's `dead_end` with source "
+                        "`resume`")
     s.add_argument("--image", default=None,
                    help="pin the image this resume runs; defaults to replaying "
                         "the image recipe the run started with (its "

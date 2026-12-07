@@ -1663,9 +1663,13 @@ def test_a_doomed_subset_with_actionable_work_left_behaves_exactly_as_today(
 def test_a_wholly_doomed_remainder_raises_the_fault_instead_of_stagnating(
         tmp_path):
     """The only task left is doomed: the fault fires on the very FIRST
-    pass, before the worker hat is ever dispatched, and routes straight to
-    review -- not three silent no-progress iterations and a stagnation
-    verdict."""
+    pass, before the worker hat is ever dispatched -- not three silent
+    no-progress iterations and a stagnation verdict. v0.41 A: the plan is
+    an `unreachable` dead end and is never reviewed, so the run parks in
+    `awaiting_input` instead of routing to review (the review-routing
+    assertions this node used to carry are now
+    `test_dead_end_detection.py::test_an_unreachable_plan_is_never_reviewed_
+    and_spends_no_cure_pass`)."""
     root = tmp_path / "run"
     tasks = [
         {"id": TASK_2_DOOMED, "status": "failed", "title": "already dead"},
@@ -1673,9 +1677,21 @@ def test_a_wholly_doomed_remainder_raises_the_fault_instead_of_stagnating(
          "dependsOn": [TASK_2_DOOMED]},
     ]
 
-    sup, state = _run_resumed(root, {
-        "review": [_review_rejects],
-    }, tasks)
+    class _Parked(Exception):
+        pass
+
+    RunDir(root=root).update_status(state="starting")
+    sup = _supervisor_doomed(root, {"review": [_review_rejects]})
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
+    sup.iterations_used = 1
+
+    async def parked():
+        raise _Parked()
+
+    sup._park_until_resumed = parked
+    sup._approach = 1
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
 
     assert sup.runner.calls.get("worker", 0) == 0, \
         "no worker iteration could ever change anything here -- none must run"
@@ -1685,16 +1701,18 @@ def test_a_wholly_doomed_remainder_raises_the_fault_instead_of_stagnating(
     assert fault["doomedTaskIds"] == [TASK_3]
     assert fault["deadAncestorIds"] == [TASK_2_DOOMED]
     assert fault["planUnverifiable"] is True
-    assert "review" in _phases_recorded(root)
-    assert sup.runner.calls.get("review", 0) >= 1  # type: ignore[attr-defined]
+    assert "review" not in _phases_recorded(root)
+    assert sup.runner.calls.get("review", 0) == 0  # type: ignore[attr-defined]
 
     doc = sup.run.read_tasks()
     task = next(t for t in doc["tasks"] if t["id"] == TASK_3)
     assert task["status"] == "pending", \
         "the doomed task's own record is untouched by the fault"
 
-    # rejected with no approach left -> the run ends, not stuck retrying.
-    assert state in ("failed", "aborted"), sup.run.read_status()
+    status = sup.run.read_status()
+    assert status["state"] == "awaiting_input", status
+    assert status["inputQuestion"]["kind"] == "dead_end"
+    assert status["deadEnd"]["kind"] == "unreachable"
 
 # ===========================================================================
 # From tests/test_plan_review_resume_issue161.py (task 046, #161)

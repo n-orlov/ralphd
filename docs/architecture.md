@@ -217,6 +217,7 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `paused` | — | both | `worker` | `paused_resumed_unresolvable_edge` |
 | `paused` | — | both | `worker` | `paused_resumed_phase_gate` |
 | `paused` | — | both | `worker` | `paused_resumed_petition_hold` |
+| `paused` | — | both | `worker` | `paused_resumed_dead_end` |
 | `paused` | — | both | `cure` | `paused_answered_cure` |
 | `paused` | — | both | `replan` | `paused_answered_next_approach` |
 | `paused` | — | peer verdict gate only | `verdict_gate` | `paused_resumed_verdict_gate` |
@@ -299,6 +300,7 @@ stateDiagram-v2
     paused --> worker : paused_resumed_unresolvable_edge
     paused --> worker : paused_resumed_phase_gate
     paused --> worker : paused_resumed_petition_hold
+    paused --> worker : paused_resumed_dead_end
     paused --> cure : paused_answered_cure
     paused --> replan : paused_answered_next_approach
     finishing --> reflect : reflect_enabled
@@ -796,9 +798,11 @@ counter); a worker that changes nothing hands the run to review instead:
 no actionable task left (`state.TASK_ACTIONABLE_STATUSES`), the loop emits a
 warning `log` event naming them and their kinds, and enters `review`. Entry only
 -- the reviewer still decides whether the run succeeded. A doomed *dependency*
-chain gets the same routing one hop earlier, when it covers the entire
+chain is caught one hop earlier, when it covers the entire
 actionable remainder rather than leaving `_unresolved_failures()` anything to
-find (v0.14 requirement D, #99, `doomed_plan_unverifiable` in the table below).
+find (v0.14 requirement D, #99); since v0.41 it is an `unreachable` dead end and is
+never reviewed (the `doomed_plan_unverifiable` edge stays declared in the table below
+but is no longer taken).
 Task 003 (#166) reuses the SAME `_unresolved_failures()` check one layer up,
 at the worker's own contract-dispatch site: a `plan_complete` verdict (§4.3
 above) refused for no reason other than this exact shape is routed to

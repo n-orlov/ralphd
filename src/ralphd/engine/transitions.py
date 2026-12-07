@@ -530,6 +530,10 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # at `worker`, which re-reads the plan after the operator's `amend`
         # ruling (no verdict is pending behind that park).
         T("worker", "paused_resumed_petition_hold"),
+        # v0.41 A: the same for a `dead_end` park (the plan the operator
+        # repaired is re-read from the top of the worker loop; no verdict is
+        # pending behind it).
+        T("worker", "paused_resumed_dead_end"),
         # v0.36 requirement C.3: an ANSWER to the findings park
         # (`LoopSupervisor.answer`) leaves `paused` by the outcome it chose,
         # from the judge's own position over the SAME unarchived approach: a

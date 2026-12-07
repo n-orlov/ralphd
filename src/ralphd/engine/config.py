@@ -12,6 +12,7 @@ from pathlib import Path
 import yaml
 
 from . import privsep
+from .dead_end import DEFAULT_DEAD_END, validate_dead_end_setting
 from .pricing import PricingMap, price_tables
 
 log = logging.getLogger("ralphd.config")
@@ -570,6 +571,14 @@ class JobConfig:
     # back on ordinary progress accounting. Counted per task on its own
     # record (`deferralRounds`), so it survives a resumed process.
     defer_behind_tasks_cap: int = 3
+    # v0.41 A: what the engine does at a dead end (`engine/dead_end.py`).
+    # `resolve` (the default) detects it, records it and hands it to the
+    # resolver; `pause` parks `unreachable` and `validation_exhausted` in
+    # `awaiting_input` for the operator instead (graph-fault and stagnation
+    # behave as on 0.40 either way). `dead_end_source` records which layer
+    # set it (`default`, `template`, `flag`, `resume`).
+    dead_end: str = DEFAULT_DEAD_END
+    dead_end_source: str = "default"
     # Task 020 (PRD requirement L, #101): the opt-in peer VERDICT gate.
     # OFF by default -- `transitions.table_for(vigilant)` (no extra
     # arguments) stays byte-identical to today's table whenever this
@@ -953,6 +962,7 @@ class JobConfig:
         else:
             self.spend_caps = {}
         self._validate_judge_retry_max()
+        self.dead_end = validate_dead_end_setting(self.dead_end)
         # Task 005: fold the `models:` alias into `model_overrides` -- the one
         # table `model_for` actually reads -- exactly once, here, so a
         # JobConfig built directly (tests, the API) behaves identically to
@@ -1104,6 +1114,8 @@ class JobConfig:
                 # v0.40.2: whether worker, task-verify and steer prompts
                 # carry the PRD brief.
                 "prdBrief": self.prd_brief,
+                "deadEnd": self.dead_end,
+                "deadEndSource": self.dead_end_source,
             },
             # Task 010: the response-contract re-prompt policy (requirement
             # C). `retryMax` is re-prompts granted after the first attempt

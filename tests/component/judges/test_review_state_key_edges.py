@@ -141,6 +141,25 @@ def test_an_unchanged_review_state_key_parks_on_every_worker_to_review_edge(
     _hold_terminal_success(sup)
     seeded = copy.deepcopy(sup.run.read_tasks())
 
+    if edge == "doomed_plan_unverifiable":
+        # v0.41 A (SPEC §4.6): the edge stays declared but is no longer taken:
+        # an unreachable plan is a dead end and never reaches the review (or
+        # its state key). The node keeps its id (the shim guard freezes the
+        # reference lists) and asserts the replacement: the worker parks the
+        # dead end, and the review hat is never dispatched.
+        class _Parked(Exception):
+            pass
+
+        async def parked():
+            raise _Parked()
+
+        sup._park_until_resumed = parked
+        with pytest.raises(_Parked):
+            _bounded(sup._step_worker())
+        assert runner.calls.get("review", 0) == 0
+        assert sup.run.read_status()["deadEnd"]["kind"] == "unreachable"
+        return
+
     # first visit: the worker takes the edge, the review judges the state
     # and, with something still blocking terminal success, defers
     if edge == "petition_held_no_task_bound":

@@ -94,10 +94,12 @@ def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_again
     Task 007 (requirement D, #99) changed what happens once 003 completes
     and 001 is skipped: task 002 is then the ENTIRE actionable remainder,
     and it is doomed -- `_doomed_plan_fault` fires on the very next pass,
-    before another worker iteration is ever dispatched, and routes straight
-    to `review` instead of the OLD behaviour this test used to pin (append
-    a note to notes.md, then grind through three no-progress iterations
-    into a `stagnation_exhausted` verdict). The OLD assertion here was
+    before another worker iteration is ever dispatched, instead of the OLD
+    behaviour this test used to pin (append a note to notes.md, then grind
+    through three no-progress iterations into a `stagnation_exhausted`
+    verdict). v0.41 A (SPEC §4.8) changed where it goes: the plan is an
+    `unreachable` dead end and is never reviewed, so the run parks in
+    `awaiting_input` (a `dead_end` question) instead of routing to `review`. The OLD assertion here was
     `"002" in notes and "001" in notes and "blocked" in notes.lower()`; it no
     longer holds -- the per-task blocked-notes mechanism (task 021) only
     fires from the `selected is None` branch that this task's fault check
@@ -118,12 +120,13 @@ def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_again
     e.wait_api()
     # Only 003 is workable; 002 stays pending forever (blocked), 001 ends
     # skipped (dead in its own right). Once 003 is done, 002 is the whole
-    # actionable remainder and it is doomed, so the fault routes straight
-    # to review -- which the stub's naive reviewer verifies regardless of
-    # 002's own leftover pending status (same shape as the pre-existing
-    # `blocked_with_failures` route: routing to review decides nothing by
-    # itself, the REVIEWER'S verdict does).
-    e.wait_state(("failed", "succeeded", "aborted"), timeout=60)
+    # actionable remainder and it is doomed: an `unreachable` dead end, which
+    # is never reviewed. With no resolver to offer anything the run parks
+    # for the operator.
+    status = e.wait_state(("awaiting_input", "failed", "succeeded", "aborted"),
+                          timeout=60)
+    assert status["state"] == "awaiting_input", status
+    assert status["inputQuestion"]["kind"] == "dead_end"
     final_tasks = {t["id"]: t["status"]
                    for t in json.loads((e.run_dir / "tasks.json").read_text())["tasks"]}
     assert final_tasks["003"] == "completed"
@@ -139,7 +142,7 @@ def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_again
     assert fault_events[0]["deadAncestorIds"] == ["001"]
     assert fault_events[0]["planUnverifiable"] is True
     phases = [ev.get("phase") for ev in events if ev.get("type") == "phase"]
-    assert "review" in phases
+    assert "review" not in phases  # an unreachable plan is never reviewed (v0.41 A)
     # never ground through three no-progress worker iterations first -- the
     # fault fires on the very first pass with nothing selectable.
     assert phases.count("worker") <= 2, phases  # 001's report, then 003's

@@ -124,15 +124,32 @@ def test_blocked_with_failures_dispatches_the_open_phase_review(tmp_path):
 
 
 def test_doomed_plan_unverifiable_dispatches_the_open_phase_review(tmp_path):
+    """v0.41 A (SPEC §4.6) retired the behaviour this node was named for: the
+    declared `doomed_plan_unverifiable` edge is no longer taken, because an
+    unreachable plan is a dead end and is never reviewed -- the open phase's
+    review included. The node keeps its id (the shim guard freezes the
+    reference lists) and now asserts the replacement: the plan parks as a
+    dead end before any worker iteration, and no review of any scope runs."""
+    class _Parked(Exception):
+        pass
+
     tasks = [{"id": "001", "title": "t1", "status": "failed", "phase": "one",
               "successCriteria": "c1"},
              {"id": "002", "title": "t2", "status": "pending", "phase": "one",
               "dependsOn": ["001"], "successCriteria": "c2"}]
     sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")])
-    outcome = asyncio.run(sup._step_worker())
-    _assert_redirected(sup, review, outcome, "doomed_plan_unverifiable")
+
+    async def parked():
+        raise _Parked()
+
+    sup._park_until_resumed = parked
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+    assert review.seen == [], "no review runs for an unreachable plan"
+    assert not _events(sup, "phase_gate.due")
+    assert sup.run.read_status()["deadEnd"]["kind"] == "unreachable"
     assert sup.runner.calls.get("worker", 0) == 0, (
-        "a doomed plan routes before any worker iteration")
+        "a doomed plan stops before any worker iteration")
 
 
 def test_petition_held_no_task_bound_dispatches_the_open_phase_review(tmp_path):

@@ -37,6 +37,7 @@ from . import answer as answering
 from . import commit_scan
 from . import contract_enforcement
 from . import contracts
+from . import dead_end as dead_end_mod
 from . import deferral_poll
 from . import findings
 from . import hat_tools
@@ -1656,6 +1657,11 @@ class LoopSupervisor:
             return self._answer_petition_hold(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches)
+        if isinstance(question, dict) and question.get("kind") == (
+                state.DEAD_END_KIND):
+            return self._answer_dead_end(
+                question, secret_handled, waive=waive, accept=accept,
+                cure_rounds=cure_rounds, approaches=approaches)
         if secret_handled:
             raise answering.AnswerRefused(
                 "--secret-handled answers a `secret` question, and this run's "
@@ -1720,6 +1726,28 @@ class LoopSupervisor:
                   "heldTaskIds": [e.get("taskId") for e in
                                   question.get("heldTasks") or []]}
         self.run.emit("input.answered", **record)
+        self.resume()
+        return record
+
+    def _answer_dead_end(self, question: dict, secret_handled: bool,
+                         **others) -> dict:
+        """v0.41 A: `ralphctl answer <run>` with no option releases a
+        `dead_end` park after the operator repaired the plan. The worker
+        loop re-reads it from the top: a plan that is still stuck parks
+        again."""
+        if secret_handled or any(
+                v not in (None, [], ()) for v in others.values()):
+            raise answering.AnswerRefused(
+                "this run is parked on a dead end; repair the plan "
+                f"(`ralphctl steer {self.cfg.run_id} ...`), then run "
+                f"`ralphctl answer {self.cfg.run_id}` with no options")
+        record = {"outcome": "dead_end_released",
+                  "kind": state.DEAD_END_KIND,
+                  "deadEndKind": question.get("deadEndKind"),
+                  "approach": question.get("approach"),
+                  "tasks": list(question.get("tasks") or [])}
+        self.run.emit("input.answered", **record)
+        self._clear_dead_end()
         self.resume()
         return record
 
@@ -12056,6 +12084,7 @@ class LoopSupervisor:
         # make an approach that already gained commits before the restart
         # look, wrongly, like it never gained any.
         approach_start_head = self._approach_start_head(approach)
+        self._clear_dead_end()
         while self.budget_left():
             await self._gate()
             # GH #209 defect 6: re-read the read-only amendments mount and
@@ -12137,6 +12166,17 @@ class LoopSupervisor:
                     return outcome
                 continue
             tasks_before = self.run.read_tasks()
+            # v0.41 A: a task whose validation attempts ran out is a dead end
+            # of kind `validation_exhausted`, detected here -- before the
+            # scheduler picks the next task -- whether or not anything
+            # depends on it yet. Handled once per task and approach.
+            exhausted_ids = self._new_validation_exhausted_ids(tasks_before)
+            if exhausted_ids:
+                outcome = await self._handle_dead_end(
+                    dead_end_mod.KIND_VALIDATION_EXHAUSTED, exhausted_ids)
+                if outcome != "fallback":
+                    continue
+                tasks_before = self.run.read_tasks()
             # Task 116 (#60 pillar 3, fact 9): the HARNESS -- not the agent
             # -- decides which task a worker iteration works on, through
             # the pure scheduler (task 115) applied to the plan as it
@@ -12233,12 +12273,18 @@ class LoopSupervisor:
                             "no-progress iterations and a stagnation "
                             "verdict (task 007, requirement D, #99)"),
                         **doom_fault)
-                    if self._open_gate_before_last() is None:
-                        self._advance("worker", "review",
-                                      "doomed_plan_unverifiable")
-                    verdict_ready = True
-                    guard_ready = "doomed_plan_unverifiable"
-                    break
+                    # v0.41 A: an unreachable plan is never reviewed. It is a
+                    # dead end of kind `unreachable`: recorded, then handed to
+                    # the resolver (`dead_end: resolve`) or parked for the
+                    # operator (`pause`, or a resolver that has nothing to
+                    # offer). Either way the pass is re-entered from the top.
+                    await self._handle_dead_end(
+                        dead_end_mod.KIND_UNREACHABLE,
+                        sorted(set(doom_fault["doomedTaskIds"])
+                               | set(doom_fault["deadAncestorIds"])),
+                        extra={"blockedTaskIds": doom_fault["doomedTaskIds"],
+                               "deadTaskIds": doom_fault["deadAncestorIds"]})
+                    continue
                 # Task 002 (PRD requirement E, #206): a THIRD safety net,
                 # checked right after `_doomed_plan_fault` -- reached only
                 # when that method's fail/skip/petitioned-ancestor doom
@@ -12267,7 +12313,7 @@ class LoopSupervisor:
                             "grinding through no-progress iterations "
                             "(task 002, requirement E, #206; v0.36 F.2)"),
                         **cycle_fault)
-                    return self._self_heal_graph_fault(
+                    return await self._self_heal_graph_fault(
                         "cycle", cycle_fault)
                 # Review cure cure-01-03 (PRD requirement E.1/E.2, #206's
                 # second defect): a FOURTH safety net, checked right after
@@ -12295,7 +12341,7 @@ class LoopSupervisor:
                             "(review cure cure-01-03, requirement "
                             "E.1/E.2, #206; v0.36 F.2)"),
                         **edge_fault)
-                    return self._self_heal_graph_fault(
+                    return await self._self_heal_graph_fault(
                         "edge", edge_fault)
                 if blocked_by:
                     new_ids = sorted(set(blocked_by) - self._blocked_notes_written)
@@ -14100,6 +14146,12 @@ class LoopSupervisor:
             # (the planning prompt folds in the archived handoff). With no
             # approach left `_step_replan` holds `exhausted` with
             # `exhaustedBudget: approaches`.
+            # v0.41 A: the guard firing is the `stagnation` dead end. The
+            # archive-and-replan below is its handling under `pause`, and
+            # what follows a resolver that did nothing.
+            await self._handle_dead_end(
+                dead_end_mod.KIND_STAGNATION,
+                self._open_task_ids(self.run.read_tasks()))
             self._archive_approach(approach)
             return ("advance", "replan", "stagnation_exhausted")
         # PRD v0.37 requirement B.7: no worker exit reaches the final review
@@ -17226,6 +17278,14 @@ class LoopSupervisor:
             if answered.get("planPhase"):
                 return await self._carry_out_phase_input_answer(answered)
             return self._carry_out_input_answer(answered)
+        opening_question = opening.get("inputQuestion")
+        if (isinstance(opening_question, dict)
+                and opening_question.get("kind") == state.DEAD_END_KIND):
+            # v0.41 A: a restarted engine over a dead-end park (released by
+            # `answer`) re-reads the plan at the worker, which parks again if
+            # it is still stuck. Never review: nothing was rejected.
+            self._advance("paused", "worker", "paused_resumed_dead_end")
+            return ("advance", "worker", "paused_resumed_dead_end")
         if reason == self.PHASE_GATE_PARK_REASON:
             # released with no answer: the phase is due again.
             self._advance("paused", "worker", "paused_resumed_phase_gate")
@@ -19223,7 +19283,152 @@ class LoopSupervisor:
                  "on this approach ends the run.\n")
         return text
 
-    def _self_heal_graph_fault(self, kind: str, fault: dict) -> tuple:
+    # -- dead ends (v0.41 A) -------------------------------------------------
+    def _open_task_ids(self, tasks_doc: dict) -> list[str]:
+        """Ids of the tasks a stalled approach still has open: every task
+        that is not in a terminal status."""
+        out = []
+        for t in tasks_doc.get("tasks") or []:
+            if not isinstance(t, dict) or t.get("id") in (None, ""):
+                continue
+            if t.get("status", "pending") in ("pending", "in-progress",
+                                              "validation-failed",
+                                              "awaiting-validation"):
+                out.append(str(t["id"]))
+        return sorted(out)
+
+    @staticmethod
+    def _graph_fault_task_ids(kind: str, fault: dict) -> list[str]:
+        """The tasks a graph fault names: the ones on the cycle (or holding
+        the unresolved edge) and the dependents it blocks."""
+        key = "cycleTaskIds" if kind == "cycle" else "unresolvedTaskIds"
+        ids = list(fault.get(key) or []) + list(
+            fault.get("dependentTaskIds") or [])
+        return sorted({str(i) for i in ids})
+
+    def _dead_end_seen_exhausted(self) -> set:
+        """`(approach, task id)` pairs a `validation_exhausted` dead end was
+        already detected for, read back once per process from the event log
+        so a restarted engine does not detect the same task twice."""
+        seen = getattr(self, "_validation_exhausted_seen", None)
+        if seen is None:
+            seen = set()
+            for ev in state.read_events(
+                    self.run.root, types=(dead_end_mod.DETECTED_EVENT,)):
+                if ev.get("kind") == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
+                    for tid in ev.get("taskIds") or []:
+                        seen.add((ev.get("approach"), str(tid)))
+            self._validation_exhausted_seen = seen
+        return seen
+
+    def _new_validation_exhausted_ids(self, tasks_doc: dict) -> list[str]:
+        """Tasks that are `failed` with `failureKind: validation-exhausted`
+        and not yet detected on this approach. They are marked seen here, so
+        a pass that parks on them does not park again after the answer."""
+        seen = self._dead_end_seen_exhausted()
+        fresh = []
+        for t in tasks_doc.get("tasks") or []:
+            if (isinstance(t, dict) and t.get("id") not in (None, "")
+                    and t.get("status") == "failed"
+                    and t.get("failureKind")
+                    == TASK_FAILURE_VALIDATION_EXHAUSTED
+                    and (self._approach, str(t["id"])) not in seen):
+                fresh.append(str(t["id"]))
+        for tid in fresh:
+            seen.add((self._approach, tid))
+        return sorted(fresh)
+
+    def _clear_dead_end(self) -> None:
+        """`deadEnd` is absent when there is none."""
+        if dead_end_mod.STATUS_KEY in self.run.read_status():
+            self.run.update_status(
+                **{dead_end_mod.STATUS_KEY: state.REMOVE_STATUS_KEY})
+
+    def _set_dead_end_state(self, kind: str, task_ids, state_name: str) -> None:
+        self.run.update_status(**{dead_end_mod.STATUS_KEY: dead_end_mod.record(
+            kind, task_ids, self._approach, state_name)})
+
+    async def _dispatch_dead_end_resolver(
+            self, kind: str, task_ids: list[str]) -> str | None:
+        """The seam the resolver plugs into: `"edited"` when a productive
+        plan edit resumed the approach, `None` when nothing was done (no
+        resolver, a spent budget, an escalation) and the dead end follows
+        its fallback."""
+        return None
+
+    async def _handle_dead_end(self, kind: str, task_ids,
+                               extra: dict | None = None) -> str:
+        """Record a detected dead end and route it. Returns `"parked"` (the
+        run waits in `awaiting_input`), `"edited"` (a resolver changed the
+        plan; the caller re-reads it) or `"fallback"` (the caller follows
+        the behaviour the kind had on 0.40). `unreachable` never falls back:
+        it is never reviewed, so it parks."""
+        ids = sorted(str(t) for t in task_ids)
+        mode = getattr(self.cfg, "dead_end", dead_end_mod.DEFAULT_DEAD_END)
+        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
+                      approach=self._approach, **(extra or {}))
+        if mode == dead_end_mod.SETTING_PAUSE:
+            self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+            if kind in dead_end_mod.PAUSE_PARKED_KINDS:
+                self._park_for_dead_end(kind, ids)
+                return "parked"
+            return "fallback"
+        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_RESOLVING)
+        outcome = await self._dispatch_dead_end_resolver(kind, ids)
+        if outcome == "edited":
+            self._clear_dead_end()
+            return "edited"
+        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+        if kind == dead_end_mod.KIND_UNREACHABLE:
+            self._park_for_dead_end(kind, ids)
+            return "parked"
+        if kind == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
+            self._clear_dead_end()
+        return "fallback"
+
+    def _park_for_dead_end(self, kind: str, task_ids: list[str]) -> None:
+        """Park the run in `awaiting_input` (`pauseReason:
+        operator_input_needed`, `inputQuestion.kind: dead_end`) with a
+        question naming the kind and the tasks. The question never expires:
+        the operator repairs the plan and `ralphctl answer`s, and the run
+        re-reads it from the top of the worker loop (a plan that is still
+        stuck parks again). No review verdict stands behind this park, so
+        it emits no `operator_escalation` event."""
+        self._pause.clear()
+        self.run.emit("log", message="paused at next iteration boundary")
+        status = self.run.read_status()
+        current = status.get("state")
+        if current == "finishing" or current in TERMINAL_STATES:
+            return
+        approach = self._approach or 1
+        question = state.build_input_question(
+            judge=None, trigger=state.DEAD_END_INPUT_TRIGGER, blocking=[],
+            cure_rounds_used=self._cure_passes_for_approach(approach),
+            cure_rounds_allowed=self._cure_rounds_allowed(approach),
+            approach=approach, max_approaches=self.cfg.max_approaches,
+            parked_at_epoch=self._now_epoch(),
+            timeout_min=getattr(self.cfg, "input_timeout_min", None),
+            kind=state.DEAD_END_KIND)
+        text = dead_end_mod.question_text(kind, task_ids, self.cfg.run_id)
+        question.update({"deadEndKind": kind, "tasks": list(task_ids),
+                         "text": text})
+        self.run.update_status(
+            state=AWAITING_INPUT_STATE,
+            pauseReason=state.OPERATOR_INPUT_NEEDED_PAUSE_REASON,
+            pauseDetail=None, inputQuestion=question)
+        self._emit_run_paused(state.OPERATOR_INPUT_NEEDED_PAUSE_REASON)
+        self.run.emit("input.parked", **{k: v for k, v in question.items()
+                                         if k != "parkedAt"})
+        self.run.emit("log", message=(
+            f"run state recorded `{AWAITING_INPUT_STATE}` on status.json "
+            f"(dead end: {kind}; tasks {', '.join(task_ids) or 'none'}); "
+            f"`ralphctl answer {self.cfg.run_id}` releases it after the "
+            "plan is repaired"))
+        if self.notifier is not None:
+            self._notify_input_event(
+                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+
+    async def _self_heal_graph_fault(self, kind: str, fault: dict) -> tuple:
         """v0.36 requirement F.2: a `dependsOn` cycle (`kind == "cycle"`)
         or an edge to an id that is not in the plan (`"edge"`) heals
         itself. The FIRST graph fault on an approach replans that SAME
@@ -19240,6 +19445,13 @@ class LoopSupervisor:
                 (self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY)
                  or [])]
         edges = self._graph_fault_edges(kind, fault)
+        # v0.41 A: the graph fault is the `no_selectable` dead end. Its
+        # handling (the uncharged replan, then a failed run) is unchanged
+        # under both `dead_end` settings.
+        await self._handle_dead_end(
+            dead_end_mod.KIND_NO_SELECTABLE,
+            self._graph_fault_task_ids(kind, fault),
+            extra={"faultKind": kind})
         edge_text = ", ".join(
             f"{e.get('from')} -> {e.get('to')}" for e in edges) or "(none)"
         self.run.update_status(health="degraded")

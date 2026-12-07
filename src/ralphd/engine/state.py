@@ -768,6 +768,13 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
                 "--waive <reason>` or `ralphctl amend "
                 f"{run_id} <task> --status validated|skipped <reason>`), then "
                 f"run `ralphctl answer {run_id}` so the run re-reads the plan")
+        if question.get("kind") == DEAD_END_KIND:
+            return (
+                "this run is awaiting input on a dead end "
+                f"({question.get('deadEndKind') or 'unknown kind'}): repair "
+                f"the plan first (`ralphctl steer {run_id} ...`, or edit the "
+                f"tasks it names), then run `ralphctl answer {run_id}` so "
+                "the run re-reads the plan")
         return (
             "an `awaiting_input` run is answered, not unpaused: run "
             f"`ralphctl answer {run_id}` (add `--cure-rounds 0` to carry on "
@@ -820,9 +827,10 @@ LEGACY_TIMED_OUT_STATE = "timed_out"
 # same liveness reason `paused` is: a live engine owns the position.
 AWAITING_INPUT_STATE = "awaiting_input"
 INPUT_QUESTION_KINDS = ("findings", "secret", "petition_hold",
-                        "verified_unchanged")
+                        "verified_unchanged", "dead_end")
 INPUT_TRIGGERS = ("incurable", "reviewer_escalation", "cure_rounds_spent",
-                  "commit_secret", "petition_hold", "verified_unchanged")
+                  "commit_secret", "petition_hold", "verified_unchanged",
+                  "dead_end")
 INPUT_JUDGES = ("review", "verdict_gate")
 # What the engine does when `expiresAt` passes with no answer (PRD E.3).
 INPUT_ON_TIMEOUT_CURE_NOW = "cure_now"
@@ -843,8 +851,13 @@ PETITION_HOLD_INPUT_TRIGGER = "petition_hold"
 # `ralphctl answer` with no change re-parks.
 VERIFIED_UNCHANGED_KIND = "verified_unchanged"
 VERIFIED_UNCHANGED_INPUT_TRIGGER = "verified_unchanged"
+# v0.41 A: the park a dead end lands in when the operator, not the resolver,
+# decides (`dead_end: pause`, or a resolver that escalates). It never expires:
+# only the operator's plan edit and `ralphctl answer` leave it.
+DEAD_END_KIND = "dead_end"
+DEAD_END_INPUT_TRIGGER = "dead_end"
 NEVER_EXPIRING_INPUT_KINDS = ("secret", PETITION_HOLD_KIND,
-                              VERIFIED_UNCHANGED_KIND)
+                              VERIFIED_UNCHANGED_KIND, DEAD_END_KIND)
 # The default input timeout in minutes (`input_timeout_min`, E.1); `0` = never.
 DEFAULT_INPUT_TIMEOUT_MIN = 60
 NONTERMINAL_STATES = ("starting", "running", PAUSED_STATE,
