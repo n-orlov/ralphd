@@ -45,6 +45,7 @@ from . import ladder
 from . import petitions
 from . import plan_ingestion
 from . import prd_brief
+from . import resolver as resolver_mod
 from . import privsep
 from . import spend_caps as spend_caps_mod
 from . import redact
@@ -2806,7 +2807,11 @@ class LoopSupervisor:
                          # approach, not bookkeeping (see this task's
                          # commit message and `artifacts/reports/task-020-
                          # requirement-l-rejection-semantics.md`).
-                         "verdict_gate")
+                         "verdict_gate",
+                         # v0.41 B: the dead-end resolver does real
+                         # reasoning work over the plan: an infra-classified
+                         # fault is retried and refunded like the others.
+                         "resolver")
 
     async def run_iteration(self, phase: str, extra: str = "",
                              prompt_name: str | None = None,
@@ -19482,6 +19487,31 @@ class LoopSupervisor:
         self.run.update_status(**{dead_end_mod.STATUS_KEY: dead_end_mod.record(
             kind, task_ids, self._approach, state_name)})
 
+    def _resolver_prompt(self, kind: str, task_ids,
+                         detail: dict | None = None) -> str:
+        """v0.41 B: the resolver's prompt for a dead end -- `prompts/
+        resolver.md` (overlay and mounted copies honoured like every hat's),
+        the `## Dead end` block `resolver.build_context` renders from the
+        task table, the event log, the open petitions and the budgets, and
+        the usual `## Job context`. Reads nothing from git, so it assembles
+        identically in a workspace with no repository."""
+        tasks_doc = self.run.read_tasks()
+        tasks = tasks_doc.get("tasks") or []
+        events = state.read_events(
+            self.run.root,
+            types=(resolver_mod.TASK_EVENT, resolver_mod.REJECTED_EVENT))
+        open_petitions = petitions.open_unconfirmed_petitions(
+            self.workspace, self.run, contract_text=self._contract_text(),
+            tasks=tasks)
+        context = resolver_mod.build_context(
+            kind=kind, task_ids=task_ids, tasks_doc=tasks_doc, events=events,
+            open_petitions=open_petitions, approach=self._approach,
+            run_limit=self.cfg.dead_end_resolutions,
+            task_limit=self.cfg.dead_end_resolutions_per_task,
+            status=self.run.read_status(), detail=detail)
+        return self.build_prompt(resolver_mod.HAT, extra=context,
+                                 prompt_name=resolver_mod.PROMPT_NAME)
+
     async def _dispatch_dead_end_resolver(
             self, kind: str, task_ids: list[str]) -> str | None:
         """The seam the resolver plugs into: `"edited"` when a productive
@@ -22392,6 +22422,7 @@ class LoopSupervisor:
         # nothing extra on every other pass that reaches it a second time
         # through one of the two pre-existing sites.
         became_petitioned = False
+        rejection: tuple[int, str] | None = None
         for t in tasks_data.get("tasks", []):
             if t["id"] == tid:
                 attempts = t.get("validationAttempts", 0) + 1
@@ -22409,6 +22440,7 @@ class LoopSupervisor:
                             "reason", "").strip() or (
                             "Verifier ran to completion and reported "
                             "verdict: \"rejected\" with no reason given.")
+                    rejection = (attempts, str(t["validationNotes"]))
                     # Task 014 (#61's stagnation input): this validation
                     # failure landed while the task's effective tier was
                     # already at `tiers.TOP_TIER` -- there is nowhere left
@@ -22495,6 +22527,12 @@ class LoopSupervisor:
                 break
         self.run.write_tasks(tasks_data)
         self._emit_task_changes()
+        if rejection is not None:
+            # v0.41 B: every rejection's reason is kept on the event log
+            # (the task record carries only the latest), so a dead end's
+            # resolver is shown every one (`engine/resolver.py`).
+            self.run.emit(resolver_mod.REJECTED_EVENT, taskId=tid,
+                          attempt=rejection[0], reason=rejection[1])
         if became_petitioned:
             # Task 009 (PRD requirement C.1, #187): the transition into
             # `petitioned` THIS call just wrote, above, is the trigger

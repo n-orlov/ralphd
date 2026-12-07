@@ -3722,7 +3722,7 @@ settable levels.
 maps, `overall` (the run so far) and `per_approach` (one approach), each from a
 hat name or provider name to a positive USD amount. The hat names are
 `planning`, `worker`, `verify`, `review`, `plan_review`, `reflect`, `router`,
-`steer`, `verdict_gate` and `total` (every hat together). A provider name is
+`steer`, `verdict_gate`, `brief`, `resolver` and `total` (every hat together). A provider name is
 the provider half of a `provider/model` ref and matches
 `^[a-z0-9][a-z0-9._-]*$`, for example `aigw-openai`; a key spelled as a hat
 name is that hat. Anything else is refused with the hat names, `total` and the

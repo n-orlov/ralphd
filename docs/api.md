@@ -334,7 +334,7 @@ counted, the money for them is simply absent from the sum.
 **The observable a reader uses to tell, in two steps.** First, per hat, in
 `GET /status`'s `usage.byPhase`: a phase key IS the hat's own name
 (`planning`, `worker`, `verify`, `review`, `plan_review`, `verdict_gate`,
-`steer`, `router`, `contract`), and an uncovered hat's bucket carries token
+`steer`, `router`, `resolver`, `contract`), and an uncovered hat's bucket carries token
 counters with **no `costDerivedUSD` of its own** while other buckets have one —
 that is the tell that always answers, because it needs no marker to be set.
 When that hat's iterations also recorded their tokens as billed-but-unpriced
@@ -1396,7 +1396,7 @@ contents, no LLM env values):
               "infraRetryBackoffMaxS": 300.0, "infraRetryMax": null, "infraOutageBudgetS": 14400.0,
               "rateLimitMaxWaitS": 86400, "rateLimitPreemptUtilization": 0.95,
               "routerTimeoutS": 60.0, "briefTimeoutS": 300.0},
-  "flags": {"vigilant": false, "onComplete": "idle", "onCompleteCmd": null, "reflect": false, "peerPlanReview": false, "peerVerdictGate": false, "operatorInputNeededPause": true, "inputTimeoutMin": 60, "midPlanReview": false, "routeTaskSelection": true, "prdBrief": true, "deadEnd": "resolve", "deadEndSource": "default"},
+  "flags": {"vigilant": false, "onComplete": "idle", "onCompleteCmd": null, "reflect": false, "peerPlanReview": false, "peerVerdictGate": false, "operatorInputNeededPause": true, "inputTimeoutMin": 60, "midPlanReview": false, "routeTaskSelection": true, "prdBrief": true, "deadEnd": "resolve", "deadEndSource": "default", "deadEndResolutions": 6, "deadEndResolutionsPerTask": 2},
   "contracts": {"retryMax": 2, "judgeRetryMax": 2},  // response-contract re-prompt policy, task 010; judgeRetryMax caps the judging-hat retry on a truncated or empty reply
   "model": {"model": null, "routerModel": null, "briefModel": null, "overrides": {}, "thinking": null,
              "thinkingOverrides": {}, "harnesses": {"planning": "pi", "worker": "pi"}},
@@ -1466,7 +1466,11 @@ the park's timeout outcome (v0.36 requirement E; `inputQuestion.onTimeout`).
 end (v0.41 A) and `flags.deadEndSource` (`default`, `template`, `flag` or
 `resume`) which layer set it. With `pause`, `unreachable` and
 `validation_exhausted` park the run `awaiting_input`; `no_selectable` and
-`stagnation` behave as on 0.40 either way.
+`stagnation` behave as on 0.40 either way. `flags.deadEndResolutions` and
+`flags.deadEndResolutionsPerTask` (`job.yaml` keys `dead_end_resolutions`,
+default 6, and `dead_end_resolutions_per_task`, default 2) are how many times the
+resolver (v0.41 B) may be dispatched in the run and for one task; when either
+is spent the next dead end escalates without dispatching it.
 
 `flags.operatorInputNeededPause` (`job.yaml` key
 `operator_input_needed_pause`, `ralphctl start

@@ -88,7 +88,11 @@ def test_a_hat_billed_per_token_is_not_marked_notional_and_a_level_without_a_cap
 
 def test_notional_hats_are_the_subscription_routed_ones_and_total_follows():
     claude = _job(harnesses={"review": "claude-code"})
-    assert spend_caps.notional_hats(claude) == {"review", "total"}
+    # v0.41 B: an unconfigured resolver runs where review runs, so it is
+    # subscription-routed with it.
+    assert spend_caps.notional_hats(claude) == {"review", "resolver", "total"}
+    pinned = _job(harnesses={"review": "claude-code", "resolver": "pi"})
+    assert spend_caps.notional_hats(pinned) == {"review", "total"}
     assert spend_caps.notional_hats(_job()) == set()
 
 

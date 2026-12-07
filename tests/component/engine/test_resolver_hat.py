@@ -1,0 +1,502 @@
+"""v0.41 B.1 / B.2: the `resolver` hat -- registration, lineup fallback,
+provisioning, caps, the prompt and its inputs, and the one contract.
+
+Pure resolution tests on a `JobConfig`, plus a real `LoopSupervisor` on a real
+`RunDir` for the nodes that build the prompt or count spend. No hat runs, no
+sleep, no git: the prompt is assembled from the plan, the event log, the
+petitions and the budgets alone.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ralphd.cli import main as cli_main
+from ralphd.engine import (contract_enforcement, petitions, resolver, spend_caps,
+                           state, tiers, transitions)
+from ralphd.engine.config import MODEL_HATS, JobConfig
+from ralphd.engine.loop import _SpendCapSpent
+from ralphd.engine.runner import IterationResult
+from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.6", reference=True)
+
+REVIEW = "prov/review-model"
+WORKER = "prov/worker-model"
+OWN = "prov/resolver-model"
+
+
+def _cfg(**over) -> JobConfig:
+    base = dict(model="prov/base-model",
+                model_overrides={"worker": WORKER, "review": REVIEW},
+                harnesses={"worker": "claude-code", "review": "codex"})
+    base.update(over)
+    return JobConfig(**base)
+
+
+# -- B.1: registration and lineup resolution -----------------------------------
+
+def test_resolver_is_a_model_hat():
+    assert "resolver" in MODEL_HATS
+
+
+def test_an_explicit_lineup_entry_wins_for_model_harness_and_thinking():
+    cfg = _cfg(model_overrides={"worker": WORKER, "review": REVIEW,
+                                "resolver": OWN},
+               harnesses={"worker": "claude-code", "review": "codex",
+                          "resolver": "pi"},
+               thinking_overrides={"review": "low", "resolver": "high"})
+    assert cfg.model_for("resolver") == OWN
+    assert cfg.harness_for("resolver") == "pi"
+    bundle = cfg.bundle_for("resolver")
+    assert (bundle.model, bundle.thinking, bundle.harness) == (OWN, "high", "pi")
+
+
+def test_the_models_alias_names_the_resolver_too():
+    cfg = _cfg(model_overrides={}, models={"review": REVIEW, "resolver": OWN})
+    assert cfg.model_for("resolver") == OWN
+
+
+def test_without_an_entry_the_resolver_runs_where_review_runs_never_the_worker():
+    cfg = _cfg(thinking_overrides={"review": "low", "worker": "high"})
+    assert cfg.model_for("resolver") == REVIEW != WORKER
+    assert cfg.harness_for("resolver") == "codex"
+    bundle = cfg.bundle_for("resolver")
+    assert bundle.harness == "codex"
+    assert bundle == cfg.bundle_for("review")
+    assert bundle.model != cfg.model_for("worker")
+
+
+def test_without_an_entry_and_with_no_review_entry_it_follows_review_to_the_bare_model():
+    cfg = JobConfig(model="prov/base-model",
+                    model_overrides={"worker": WORKER})
+    assert cfg.model_for("resolver") == cfg.model_for("review") == "prov/base-model"
+    assert cfg.harness_for("resolver") == cfg.harness_for("review") == "pi"
+
+
+def test_every_tier_of_the_host_map_resolves_the_resolver_like_review():
+    cfg = _cfg()
+    host_map = tiers.default_host_map(cfg)
+    for tier in tiers.TIERS:
+        assert (tiers.resolve_bundle("resolver", tier, host_map)
+                == tiers.resolve_bundle("review", tier, host_map))
+
+
+def _harness_table(*flags: str, template: dict | None = None) -> dict:
+    args = SimpleNamespace(harness_for=list(flags))
+    return cli_main._resolve_harness_table(args, template or {}, {})
+
+
+def test_start_writes_the_resolver_on_the_review_harness_unless_a_layer_names_it():
+    assert _harness_table("review=codex")["resolver"] == "codex"
+    assert _harness_table("review=codex", "resolver=claude-code")["resolver"] \
+        == "claude-code"
+    assert _harness_table(template={"harnesses": {"review": "claude-code"}}
+                          )["resolver"] == "claude-code"
+    assert _harness_table()["resolver"] == _harness_table()["review"] == "pi"
+
+
+# -- B.1: provisioning and caps ------------------------------------------------
+
+def test_the_provisioning_table_lists_the_resolver_on_review_s_model():
+    rows = {r["hat"]: r for r in _cfg().provisioning_table()}
+    assert "resolver" in rows
+    assert rows["resolver"]["model"] == REVIEW
+    lines = state.format_provisioning_lines(_cfg().provisioning_table())
+    assert any(line.startswith("resolver") and REVIEW in line for line in lines)
+
+
+def test_resolver_is_a_valid_hat_cap_key():
+    assert "resolver" in spend_caps.CAP_KEYS
+    assert spend_caps.check_key("--spend-cap", "resolver") == "resolver"
+    assert spend_caps.parse_flag("--spend-cap", "resolver=4") == ("resolver", 4.0)
+
+
+def _supervisor(tmp_path: Path, **cfg):
+    return make_supervisor(
+        tmp_path / "run", run_id="resolver-hat", workspace="workspace",
+        approach=1, **cfg)
+
+
+_USAGE = {"input": 1_000_000, "output": 1_000_000, "totalTokens": 2_000_000,
+          "costUSD": 3.0}
+
+
+def test_resolver_iterations_are_counted_under_the_resolver_hat_and_total(tmp_path):
+    sup = _supervisor(tmp_path)
+    sup._record_iteration_spend(1, "resolver", REVIEW, dict(_USAGE), 1)
+    spend = sup.run.read_spend()
+    assert spend["overall"]["resolver"] == 3.0
+    assert spend["overall"]["total"] == 3.0
+    assert spend["byApproach"]["1"]["resolver"] == 3.0
+
+
+def test_a_spent_resolver_cap_refuses_the_next_resolver_dispatch(tmp_path):
+    sup = _supervisor(tmp_path, spend_caps={
+        "overall": {"resolver": {"usd": 2.0, "source": "flag"}},
+        "per_approach": {}})
+    sup._enforce_spend_caps("resolver")      # nothing spent yet: allowed
+    sup._record_iteration_spend(1, "resolver", REVIEW, dict(_USAGE), 1)
+    with pytest.raises(_SpendCapSpent):
+        sup._enforce_spend_caps("resolver")
+    # another hat's dispatch is not held against the resolver's cap
+    sup._enforce_spend_caps("worker")
+
+
+def test_an_unpriced_resolver_iteration_on_a_capped_hat_counts_at_the_dearest_rate(
+        tmp_path):
+    pricing = {"models": {"prov/review-model": {"input": 2.0, "output": 8.0}}}
+    sup = _supervisor(tmp_path, pricing=pricing, spend_caps={
+        "overall": {"resolver": {"usd": 500.0, "source": "flag"}},
+        "per_approach": {}})
+    unpriced = {"input": 1_000_000, "output": 1_000_000,
+                "totalTokens": 2_000_000, "costPriced": False}
+    sup._record_iteration_spend(1, "resolver", REVIEW, unpriced, 1)
+    assert sup.run.read_spend()["overall"]["resolver"] == 10.0
+    events = [json.loads(x) for x in
+              (sup.run.root / "events.jsonl").read_text().splitlines() if x.strip()]
+    assert [e["hat"] for e in events if e["type"] == "spend.unpriced"] == ["resolver"]
+
+
+# -- B.2: the prompt -----------------------------------------------------------
+
+PROMPT = Path(resolver.__file__).resolve().parent.parent / "prompts" / "resolver.md"
+
+
+def _prompt_text() -> str:
+    return PROMPT.read_text()
+
+
+@pytest.mark.parametrize("kind,action", [
+    ("validation_exhausted", "plan_edit"), ("unreachable", "plan_edit"),
+    ("no_selectable", "plan_edit"), ("stagnation", "plan_edit"),
+])
+def test_the_prompt_names_each_kind_and_the_action_that_fits_it(kind, action):
+    rows = [ln for ln in _prompt_text().splitlines()
+            if ln.startswith("|") and f"`{kind}`" in ln]
+    assert len(rows) == 1, kind
+    assert f"`{action}`" in rows[0]
+
+
+def test_the_table_names_petition_and_escalate_where_they_fit():
+    rows = {k: ln for k in ("validation_exhausted", "unreachable", "stagnation")
+            for ln in _prompt_text().splitlines()
+            if ln.startswith("|") and f"`{k}`" in ln}
+    assert "`petition`" in rows["validation_exhausted"]
+    assert "`escalate`" in rows["validation_exhausted"]
+    assert "`petition`" in rows["unreachable"]
+    assert "`escalate`" in rows["stagnation"]
+
+
+def test_the_prompt_states_the_four_limits_in_full():
+    text = _prompt_text()
+    limits = [" ".join(m.split()) for m in
+              re.findall(r"^\d\. \*\*(.+?)\*\*", text, re.MULTILINE | re.DOTALL)]
+    assert limits[:4] == [
+        "You may not change an existing task's `successCriteria`.",
+        "You may not set any task to `validated`, `done` or `in-progress`.",
+        "You may `skip` only a task that a task inserted in the same edit names "
+        "in its `supersedes` list.",
+        "Every dependent of a task you skip must be re-pointed in the same edit.",
+    ]
+    assert "refused **as a whole**" in text
+    assert "contract break" in text
+    assert "ladder is exhausted" in text and "escalates" in text
+
+
+def test_the_prompt_names_the_three_actions_and_only_those():
+    text = _prompt_text()
+    for action in ("plan_edit", "petition", "escalate"):
+        assert f"`{action}`" in text
+    for op in transitions.RESOLVER_OPS:
+        assert f"`{op}`" in text or f'"op": "{op}"' in text
+
+
+def _plan() -> list[dict]:
+    return [
+        {"id": "001", "title": "foundation", "status": "validated",
+         "successCriteria": "the foundation exists"},
+        {"id": "002", "title": "the hard one", "status": "failed",
+         "failureKind": "validation-exhausted", "validationAttempts": 3,
+         "tierLadderExhausted": True, "tier": "hard",
+         "dependsOn": ["001"],
+         "successCriteria": "(1) the hard thing works under load",
+         "validationNotes": "attempt three: load test still red"},
+        {"id": "014", "title": "sweep", "status": "pending",
+         "dependsOn": ["002"], "successCriteria": "the sweep is green"},
+        {"id": "015", "title": "docs", "status": "pending",
+         "dependsOn": ["001"], "successCriteria": "docs match"},
+    ]
+
+
+def _exhausted_supervisor(tmp_path: Path, **cfg):
+    sup = _supervisor(tmp_path, tasks=_plan(), **cfg)
+    for attempt, reason in ((1, "first rejection: no test"),
+                            (2, "second rejection: flaky"),
+                            (3, "attempt three: load test still red")):
+        sup.run.emit(resolver.REJECTED_EVENT, taskId="002", attempt=attempt,
+                     reason=reason)
+    sup.run.emit("task", taskId="002", oldStatus="validation-failed",
+                 newStatus="failed")
+    petitions.file_worker_petition(
+        sup.workspace, "task 014 criterion (1): the sweep is green",
+        "external", "the build service is down", run=sup.run)
+    return sup
+
+
+def _section(prompt: str, heading: str) -> str:
+    start = prompt.index(heading)
+    nxt = re.search(r"^#{2,3} ", prompt[start + len(heading):], re.MULTILINE)
+    return prompt[start:start + len(heading) + (nxt.start() if nxt else len(prompt))]
+
+
+def test_a_validation_exhausted_prompt_carries_every_input_section(tmp_path):
+    sup = _exhausted_supervisor(tmp_path)
+    prompt = sup._resolver_prompt("validation_exhausted", ["002"])
+    # the prompt's own text, then the dead-end block, then the job context
+    assert prompt.index("# Role: Dead-end resolver") < prompt.index("## Dead end") \
+        < prompt.index("## Job context")
+    assert "- kind: validation_exhausted" in prompt
+    task = _section(prompt, "### Task 002")
+    assert "(1) the hard thing works under load" in task          # successCriteria
+    assert "- dependsOn: 001" in task
+    assert "- dependents: 014" in task
+    assert "validation-failed -> failed" in task                  # status history
+    for reason in ("first rejection: no test", "second rejection: flaky",
+                   "attempt three: load test still red"):
+        assert reason in task                                      # every rejection
+    assert task.index("first rejection") < task.index("second rejection") \
+        < task.index("attempt three")
+    assert "- tierLadderExhausted: True" in task
+    petitions_block = _section(prompt, "### Open petitions")
+    assert "task 014 criterion (1): the sweep is green" in petitions_block
+    assert "external" in petitions_block
+    numbering = _section(prompt, "### Plan numbering")
+    assert "highest numeric task id: 015" in numbering
+    assert "takes id `016`" in numbering
+    budgets = _section(prompt, "### Budgets left")
+    assert "left in this run: 6 (of 6)" in budgets
+    assert "left for task 002: 2 (of 2)" in budgets
+
+
+def test_the_budgets_left_shrink_with_the_recorded_counters(tmp_path):
+    sup = _exhausted_supervisor(tmp_path, dead_end_resolutions=4,
+                                dead_end_resolutions_per_task=3)
+    sup.run.update_status(**{resolver.BUDGET_STATUS_KEY:
+                             {"run": 1, "tasks": {"002": 2}}})
+    budgets = _section(sup._resolver_prompt("validation_exhausted", ["002"]),
+                       "### Budgets left")
+    assert "left in this run: 3 (of 4)" in budgets
+    assert "left for task 002: 1 (of 3)" in budgets
+
+
+def _ok(payload: dict) -> IterationResult:
+    r = IterationResult(exit_code=0)
+    r.final_text = json.dumps(payload)
+    r.duration_s = 1.0
+    r.usage = {"input": 1, "output": 1, "totalTokens": 2}
+    return r
+
+
+def test_every_real_verify_rejection_reaches_the_prompt_in_order(tmp_path):
+    """The rejections come from the real verify path, not from the fixture:
+    each one is an event, and the dead end's prompt lists them all."""
+    sup = _supervisor(tmp_path, vigilant=True, max_approaches=2, iterations=30,
+                      on_complete="exit", route_task_selection=False,
+                      tasks=[{"id": "001", "title": "t1",
+                              "status": "validation-failed",
+                              "validationAttempts": 0,
+                              "successCriteria": "task 001 works"},
+                             {"id": "002", "title": "t2", "status": "pending",
+                              "dependsOn": ["001"],
+                              "successCriteria": "task 002 works"}])
+    rejections = iter(["rejection one: no test", "rejection two: flaky",
+                       "rejection three: still red"])
+
+    def worker(sup, prompt):
+        doc = sup.run.read_tasks()
+        claimed = [t["id"] for t in doc["tasks"] if t["status"] == "in-progress"]
+        for t in doc["tasks"]:
+            if t["id"] in claimed:
+                t["status"] = "awaiting-validation"
+        sup.run.write_tasks(doc)
+        return _ok({"verdict": "complete", "task_id": claimed[0]})
+
+    def verify(sup, prompt):
+        tid = next(t["id"] for t in sup.run.read_tasks()["tasks"]
+                   if t["status"] == "awaiting-validation")
+        return _ok({"task_id": tid, "verdict": "rejected",
+                    "reason": next(rejections)})
+
+    attach_runner(sup, ScriptedRunner({
+        "worker": [worker, worker, worker, lambda s, p: _ok({"verdict": "no_verdict"})],
+        "verify": [verify]}))
+    prompts: list[str] = []
+
+    async def spy(kind, task_ids):
+        prompts.append(sup._resolver_prompt(kind, task_ids))
+        return None
+
+    sup._dispatch_dead_end_resolver = spy
+
+    class _Parked(Exception):
+        """The plan is unreachable once 001 failed: the run parks."""
+
+    async def park(*args, **kwargs):
+        raise _Parked
+
+    sup._park_until_resumed = park
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+
+    events = state.read_events(sup.run.root, types=[resolver.REJECTED_EVENT])
+    assert [(e["taskId"], e["attempt"], e["reason"]) for e in events] == [
+        ("001", 1, "rejection one: no test"),
+        ("001", 2, "rejection two: flaky"),
+        ("001", 3, "rejection three: still red")]
+    assert prompts, "the dead end never reached the resolver seam"
+    task = _section(prompts[0], "### Task 001")
+    assert task.index("rejection one") < task.index("rejection two") \
+        < task.index("rejection three")
+    assert "- dependents: 002" in task
+    assert "validation-failed -> in-progress" in task       # the retries
+    assert "awaiting-validation -> failed" in task
+
+
+def test_a_run_dir_with_no_rejection_events_still_shows_the_latest_reason(tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan())
+    task = _section(sup._resolver_prompt("validation_exhausted", ["002"]),
+                    "### Task 002")
+    assert "attempt three: load test still red" in task
+
+
+def test_the_prompt_assembles_in_a_workspace_with_no_git_repository(tmp_path):
+    sup = _exhausted_supervisor(tmp_path)
+    assert not (sup.workspace / ".git").exists()
+    prompt = sup._resolver_prompt("validation_exhausted", ["002"])
+    for heading in ("### Task 002", "### Open petitions", "### Plan numbering",
+                    "### Budgets left"):
+        assert heading in prompt
+    assert len(re.findall(r"^## Dead end$", prompt, re.MULTILINE)) == 1
+
+
+@pytest.mark.parametrize("kind", ["unreachable", "no_selectable", "stagnation"])
+def test_every_kind_assembles_with_its_tasks(tmp_path, kind):
+    sup = _supervisor(tmp_path, tasks=_plan())
+    prompt = sup._resolver_prompt(kind, ["002", "014"])
+    assert f"- kind: {kind}" in prompt
+    assert "### Task 002" in prompt and "### Task 014" in prompt
+    assert "- dependents: (none)" in _section(prompt, "### Task 014")
+
+
+def test_an_unknown_kind_is_refused():
+    with pytest.raises(ValueError):
+        resolver.build_context(kind="other", task_ids=[], tasks_doc={}, events=[],
+                               open_petitions=[], approach=1, run_limit=6,
+                               task_limit=2)
+
+
+def test_numbering_continues_from_the_highest_numeric_id():
+    tasks = _plan() + [{"id": "cure-01-01"}, {"id": "pre"}]
+    assert resolver.next_task_id(tasks) == "016"
+    assert resolver.next_task_id([{"id": "7"}]) == "8"
+    assert resolver.next_task_id([]) == "001"
+    assert resolver.next_task_id([{"id": "0099"}]) == "0100"
+
+
+# -- B.1: the contract ---------------------------------------------------------
+
+_INSERT = {"op": "task-insert",
+           "task": {"id": "016", "title": "replacement",
+                    "successCriteria": "the hard thing works under load",
+                    "dependsOn": ["001"], "supersedes": ["002"]}}
+_REPOINT = {"op": "task-update", "taskId": "014",
+            "changes": {"dependsOn": ["016"]}}
+_SKIP = {"op": "skip", "taskId": "002", "justification": "replaced by 016"}
+
+GOOD = {
+    "plan_edit": {"plan_edit": {"operations": [_INSERT, _REPOINT, _SKIP],
+                                "reason": "split the blocker out"}},
+    "petition": {"petition": {"obligation": "task 002 criterion (1)",
+                              "type": "environmental",
+                              "evidence": "no network route from the sandbox"}},
+    "escalate": {"escalate": {"question": "which of the two builds is canonical?"}},
+}
+
+
+@pytest.mark.parametrize("action", sorted(GOOD))
+def test_each_of_the_three_actions_is_accepted(action):
+    payload, errors = resolver.parse_reply(json.dumps(GOOD[action]))
+    assert errors == []
+    assert resolver.action_of(payload) == action
+
+
+BAD = {
+    "no action": {},
+    "two actions": {**GOOD["escalate"], **GOOD["petition"]},
+    "all three": {**GOOD["escalate"], **GOOD["petition"], **GOOD["plan_edit"]},
+    "an unknown action": {"verdict": "complete"},
+    "an extra top-level key": {**GOOD["escalate"], "notes": "x"},
+    "an empty batch": {"plan_edit": {"operations": []}},
+    "a batch that is not a list": {"plan_edit": {"operations": "skip 002"}},
+    "an operation outside the three": {"plan_edit": {"operations": [
+        {"op": "task-delete", "taskId": "002"}]}},
+    "an operation with no op": {"plan_edit": {"operations": [{"taskId": "002"}]}},
+    "an insert with no criteria": {"plan_edit": {"operations": [
+        {"op": "task-insert", "task": {"id": "016", "title": "t"}}]}},
+    "a skip with no justification": {"plan_edit": {"operations": [
+        {"op": "skip", "taskId": "002"}]}},
+    "an update with no changes": {"plan_edit": {"operations": [
+        {"op": "task-update", "taskId": "014", "changes": {}}]}},
+    "a petition of an unknown type": {"petition": {
+        "obligation": "x", "type": "inconvenient", "evidence": "y"}},
+    "a petition with a blank obligation": {"petition": {
+        "obligation": " ", "type": "external", "evidence": "y"}},
+    "an escalation with no question": {"escalate": {}},
+    "an escalation with a blank question": {"escalate": {"question": "  "}},
+    "an action that is not an object": {"escalate": "why"},
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD))
+def test_any_other_shape_is_a_contract_break(name):
+    payload, errors = resolver.parse_reply(json.dumps(BAD[name]))
+    assert payload is None
+    assert errors, name
+
+
+@pytest.mark.parametrize("raw", [None, "", "not json", "[1]"])
+def test_an_absent_malformed_or_non_object_reply_is_a_contract_break(raw):
+    payload, errors = resolver.parse_reply(raw)
+    assert payload is None and errors
+
+
+def test_a_contract_break_runs_the_existing_ladder_and_a_valid_retry_recovers():
+    replies = [json.dumps(BAD["two actions"]), json.dumps(GOOD["escalate"])]
+    seen: list[list[str] | None] = []
+
+    def respond(attempt, prior):
+        seen.append(prior)
+        return replies[attempt]
+
+    result = contract_enforcement.enforce_contract(
+        "resolver", respond, max_retries=2,
+        extra_validate=transitions.resolver_report_errors,
+        schema=transitions.RESOLVER_SCHEMA)
+    assert result.ok and result.attempts == 2
+    assert seen[0] is None and "exactly one action" in seen[1][0]
+
+
+def test_an_exhausted_ladder_is_an_agent_fault():
+    result = contract_enforcement.enforce_contract(
+        "resolver", lambda attempt, prior: json.dumps(BAD["no action"]),
+        max_retries=1, extra_validate=transitions.resolver_report_errors,
+        schema=transitions.RESOLVER_SCHEMA)
+    assert not result.ok and result.agent_fault and result.attempts == 2

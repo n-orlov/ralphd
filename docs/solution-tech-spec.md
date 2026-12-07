@@ -608,6 +608,21 @@ re-reads the plan, parking again if it is still stuck. `no_selectable` and `stag
 keep their 0.40 behaviour under both settings. With `resolve`, the dead end goes to the
 resolver seam first; whatever it leaves unresolved, `unreachable` parks.
 
+The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
+`prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
+the lineup names it, with its own spend cap key and provisioning row. It is shown the
+dead end: the kind, each task involved with its `successCriteria`, `dependsOn`,
+dependents, status history and every verify rejection reason (the
+`task.verify_rejected` events), the open petitions, the plan's numbering and the
+budgets left (`dead_end_resolutions`, `dead_end_resolutions_per_task`), all from
+the run's own records and never from git. Its contract is its own, not a step of the
+transition table: the reply carries exactly one of `plan_edit` (`task-insert`,
+`task-update`, `skip` operations), `petition` or `escalate`, and any other shape is
+a contract break that goes through the existing contract ladder. A plan edit
+restructures and never relaxes: it may not change a `successCriteria`, set a task
+`validated`, `done` or `in-progress`, `skip` a task that no insert in the same edit
+`supersedes`, or leave a skipped task's dependent un-re-pointed.
+
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task
 worker iteration. CONFIRMED settles the task and REFUTED fails it with its remedy;
@@ -1231,7 +1246,8 @@ The classifier ([`faults.py`](../src/ralphd/engine/faults.py)) returns `infra`,
   text, and the relevant stream-abort shapes.
 
 `_run_iteration_with_infra_retry` wraps the phases in `INFRA_RETRY_PHASES`:
-planning, worker, review, verify, reflect, plan_review, and verdict_gate.
+planning, worker, review, verify, reflect, plan_review, verdict_gate, and
+resolver.
 
 - **Rate-limit wait.** A `rate_limit` attempt is refunded. The wrapper waits until
   the window's `resetsAt` plus jitter, or 15 minutes when no reset is known, then

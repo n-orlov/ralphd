@@ -621,21 +621,22 @@ one per phase: `planning.md`, `worker.md`, `review.md`, `task-verify.md`,
 (task 018, PRD requirement K — the opt-in peer plan-review gate) and
 `verdict_gate.md` (task 020, PRD requirement L — the opt-in, genuinely
 BLIND peer verdict gate), plus `judge_retry.md` (the bounded-budget wording a
-judging hat's retry prompt appends, not a phase of its own) and `prd_brief.md`
+judging hat's retry prompt appends, not a phase of its own), `prd_brief.md`
 (v0.40.2, SPEC §4.8 — the `brief` hat's summariser prompt that writes the
-PRD brief worker, task-verify and steer prompts carry). Every one
+PRD brief worker, task-verify and steer prompts carry) and `resolver.md`
+(v0.41, SPEC §4.6 — the dead-end resolver hat's prompt). Every one
 of them is **overridable by mount**: a file of the same
 name in `/config/prompts/` (mapped by the CLI) takes precedence, resolved per
 iteration through the config overlay order (§5). Runtime replacement over the
 API (`PUT /config/prompts/{name}`, taking effect next iteration) covers the
 four phases `engine/config.py: PROMPT_NAMES` lists — `reflect`, `steer`,
-`plan_review`, `verdict_gate`, `judge_retry` and `prd_brief` are deliberately
-not among them (none of the six is listed
+`plan_review`, `verdict_gate`, `judge_retry`, `prd_brief` and `resolver` are deliberately
+not among them (none of the seven is listed
 by `GET /config/prompts` or `ralphctl prompts ls` either), so the
 post-terminal reflection prompt, the steer hat's prompt, the peer
 plan-review hat's prompt, the peer verdict-gate hat's prompt, the judge
-retry wording and the PRD brief's summariser prompt can only be replaced by
-a mount or in the image.
+retry wording, the PRD brief's summariser prompt and the dead-end resolver's
+prompt can only be replaced by a mount or in the image.
 `PUT /config/prompts/{name}` is one of
 the routes `control_token` gates unconditionally (task 005, requirement A /
 #62, SPEC §13.3), and no spawned iteration's own process can ever present
@@ -1559,7 +1560,7 @@ entry for at all -- a run entirely on this side of task 035.
 
 Each hat resolves its model independently: per-hat override (`models:`/
 `model_overrides:`, keyed by `planning`, `worker`, `verify`, `review`,
-`reflect`, `steer`, `plan_review`, `verdict_gate`, `router`, `brief`) → job default (`model`, `None` =
+`reflect`, `steer`, `plan_review`, `verdict_gate`, `router`, `brief`, `resolver`) → job default (`model`, `None` =
 pi's own default). An unrecognised hat name degrades to `planning`'s own
 configured entry (`UNRECOGNISED_HAT_FALLBACK`), never to some cheaper tier —
 a typo must never quietly downgrade a phase. `steer` (task 009, PRD
@@ -1580,7 +1581,10 @@ has its own `brief_model` key ahead of `model_overrides["brief"]`, and with
 neither set it takes the router's whole resolution, not the job default; its
 harness (`harnesses:`) and `bundle_for` thinking entry fall back to the
 router's the same way, though like the router's own call the brief's side
-call passes no thinking or effort to the runner.
+call passes no thinking or effort to the runner. `resolver` (v0.41, SPEC §4.6, the
+dead-end resolver) takes the `review` hat's whole resolution the same way: with no
+`resolver` entry in `model_overrides`/`models`, `harnesses` or `thinking_overrides`
+it runs on `review`'s model, harness and thinking, never the worker's.
 Each hat's `(model, thinking)` PAIR — never just the model — is what
 `JobConfig.bundle_for(hat)` (task 007) actually returns: `thinking_overrides:`
 is the same per-hat table for `pi --thinking`/reasoning settings, kept as a

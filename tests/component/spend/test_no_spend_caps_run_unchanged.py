@@ -424,25 +424,34 @@ def _without_providers(doc):
     return doc
 
 
+# The hats a later version added to every run's provisioning (0.40.2's `brief`,
+# 0.41's `resolver`): the golden predates them, so their rows are what this
+# comparison leaves out. Everything else in the table stays held to it.
+ADDED_HATS = ("brief", "resolver")
+
+
 def _without_brief_hat(doc):
-    """`doc` without what 0.40.2 adds to every run's provisioning: the
-    `brief` hat's row (and its display line). Everything else in the table
-    stays held to the golden."""
+    """`doc` without what 0.40.2 and 0.41 add to every run's provisioning:
+    the `brief` and `resolver` hats' rows (and their display lines)."""
     doc = json.loads(json.dumps(doc))
     rows = doc.get("provisioning")
     if isinstance(rows, list):
-        assert [r["hat"] for r in rows].count("brief") == 1, rows
-        doc["provisioning"] = [r for r in rows if r["hat"] != "brief"]
+        for hat in ADDED_HATS:
+            assert [r["hat"] for r in rows].count(hat) == 1, rows
+        doc["provisioning"] = [r for r in rows if r["hat"] not in ADDED_HATS]
     lines = doc.get("provisioningLines")
     if isinstance(lines, list):
-        doc["provisioningLines"] = [ln for ln in lines
-                                    if not re.match(r"brief\s", ln)]
+        doc["provisioningLines"] = [
+            ln for ln in lines
+            if not any(re.match(rf"{hat}\s", ln) for hat in ADDED_HATS)]
     return doc
 
 
 def _without_brief_line(text: str) -> str:
-    assert len(re.findall(r"(?m)^  brief\s", text)) == 1, text
-    return re.sub(r"(?m)^  brief\s.*\n", "", text)
+    for hat in ADDED_HATS:
+        assert len(re.findall(rf"(?m)^  {hat}\s", text)) == 1, text
+        text = re.sub(rf"(?m)^  {hat}\s.*\n", "", text)
+    return text
 
 
 def capture(name, tmp_path, monkeypatch, capsys) -> dict:

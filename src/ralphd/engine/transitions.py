@@ -2798,6 +2798,154 @@ def verdict_gate_report_errors(payload: Any) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# v0.41 B: the dead-end resolver's own contract. The resolver is not a state
+# of the step table above (a dead end is handled where the engine detects
+# it, `LoopSupervisor._handle_dead_end`), so it has no `HATS`/`HAT_SCHEMAS`
+# entry: its schema is passed to `contract_enforcement.enforce_contract` as
+# the `schema=` override (the `MIDRUN_REVIEW_SCHEMA` precedent), through the
+# same one validator `contracts.py` holds, and `resolver_report_errors` is
+# its semantic half. The reply carries EXACTLY ONE of three action keys,
+# the closed set of PRD v0.41 Decision 6; any other shape is a contract
+# break that goes through the existing contract ladder.
+#
+#   plan_edit  {"operations": [...], "reason": "..."}: a batch of
+#              `task-insert` ({"op", "task": {...}}), `task-update`
+#              ({"op", "taskId", "changes": {...}}) and `skip`
+#              ({"op", "taskId", "justification"}) operations. Whether the
+#              edit is allowed (Decision 7) is the applier's lint, not this
+#              shape check's.
+#   petition   {"obligation", "type", "evidence"}: the worker petition's own
+#              three fields, against a named PRD clause.
+#   escalate   {"question": "..."}: a question for the operator.
+# ---------------------------------------------------------------------------
+
+RESOLVER_ACTION_PLAN_EDIT = "plan_edit"
+RESOLVER_ACTION_PETITION = "petition"
+RESOLVER_ACTION_ESCALATE = "escalate"
+RESOLVER_ACTIONS = (RESOLVER_ACTION_PLAN_EDIT, RESOLVER_ACTION_PETITION,
+                    RESOLVER_ACTION_ESCALATE)
+RESOLVER_OPS = ("task-insert", "task-update", "skip")
+
+RESOLVER_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "plan_edit": {
+            "type": "object",
+            "required": ["operations"],
+            "properties": {
+                "operations": {"type": "array"},
+                "reason": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "petition": {
+            "type": "object",
+            "required": ["obligation", "type", "evidence"],
+            "properties": {
+                "obligation": {"type": "string"},
+                "type": {"type": "string",
+                          "enum": list(petitions.PETITION_TYPES)},
+                "evidence": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "escalate": {
+            "type": "object",
+            "required": ["question"],
+            "properties": {"question": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    "additionalProperties": False,
+}
+
+
+def _resolver_operation_errors(index: int, op: Any) -> list[str]:
+    where = f"plan_edit.operations[{index}]"
+    if not isinstance(op, dict):
+        return [f"{where} must be an object"]
+    kind = op.get("op")
+    if kind not in RESOLVER_OPS:
+        return [f"{where}.op {kind!r} is not one of {', '.join(RESOLVER_OPS)} "
+                f"(a resolver restructures the plan with task-insert, "
+                f"task-update and skip only)"]
+    allowed = {"task-insert": {"op", "task"},
+               "task-update": {"op", "taskId", "changes", "justification"},
+               "skip": {"op", "taskId", "justification"}}[kind]
+    errors = []
+    extra = sorted(set(op) - allowed)
+    if extra:
+        errors.append(f"{where}: unexpected field(s) {extra!r} for {kind}")
+    if kind == "task-insert":
+        task = op.get("task")
+        if not isinstance(task, dict):
+            errors.append(f"{where}.task must be an object")
+        else:
+            for field in ("id", "title", "successCriteria"):
+                value = task.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    errors.append(f"{where}.task.{field} must be a "
+                                  "non-empty string")
+            for field in ("dependsOn", "supersedes"):
+                value = task.get(field)
+                if value is not None and not (
+                        isinstance(value, list)
+                        and all(isinstance(v, str) and v for v in value)):
+                    errors.append(f"{where}.task.{field} must be a list of "
+                                  "task ids")
+        return errors
+    task_id = op.get("taskId")
+    if not isinstance(task_id, str) or not task_id.strip():
+        errors.append(f"{where}.taskId must be a non-empty string")
+    if kind == "task-update":
+        changes = op.get("changes")
+        if not isinstance(changes, dict) or not changes:
+            errors.append(f"{where}.changes must be a non-empty object")
+    else:
+        justification = op.get("justification")
+        if not isinstance(justification, str) or not justification.strip():
+            errors.append(f"{where}.justification must be a non-empty string")
+    return errors
+
+
+def resolver_report_errors(payload: Any) -> list[str]:
+    """Errors in a resolver reply, or an empty list when it carries exactly
+    one well-formed action. Layered on `RESOLVER_SCHEMA`'s own pass (the one
+    schema validator runs first); this is the half that restricted schema
+    engine cannot express: exactly one of the three action keys, a
+    non-empty batch of well-formed operations, non-blank petition and
+    question text."""
+    if not isinstance(payload, dict):
+        return ["$: expected object"]
+    present = [a for a in RESOLVER_ACTIONS if a in payload]
+    if len(present) != 1:
+        return [f"a resolver reply carries exactly one action, one of "
+                f"{', '.join(RESOLVER_ACTIONS)}; got "
+                f"{', '.join(present) if present else 'none'}"]
+    action = present[0]
+    body = payload[action]
+    if action == RESOLVER_ACTION_PLAN_EDIT:
+        operations = body.get("operations")
+        if not isinstance(operations, list) or not operations:
+            return ["plan_edit.operations must be a non-empty list"]
+        errors: list[str] = []
+        for index, op in enumerate(operations):
+            errors.extend(_resolver_operation_errors(index, op))
+        return errors
+    if action == RESOLVER_ACTION_PETITION:
+        errors = []
+        for field in ("obligation", "evidence"):
+            value = body.get(field)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"petition.{field} must be a non-empty string")
+        return errors
+    question = body.get("question")
+    if not isinstance(question, str) or not question.strip():
+        return ["escalate.question must be a non-empty string"]
+    return []
+
+
+# ---------------------------------------------------------------------------
 # Task 121 (#60 pillar 3, fact 9) added `reflect_report_errors` here as
 # reflect's sibling to `review_report_errors`/`verify_report_errors` above,
 # checking a `report_written: false` claim carried a `notes` explanation.

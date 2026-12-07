@@ -2077,7 +2077,8 @@ def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
     3. the `--template`'s `job.yaml` `harnesses:` map;
     4. repeatable `--harness-for HAT=NAME`, in argv order.
 
-    `brief` takes the router's resolved entry unless one of 2-4 names it.
+    `brief` takes the router's resolved entry, and `resolver` the review hat's,
+    unless one of 2-4 names it.
 
     Unlike a model table, an unknown hat or harness name is an error
     (`die(2)`): a typo must not silently run a hat on the wrong harness.
@@ -2108,6 +2109,9 @@ def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
     # here because job.yaml carries every hat).
     if "brief" not in named:
         table["brief"] = table["router"]
+    # v0.41 B: the resolver runs where review runs unless a layer names it.
+    if "resolver" not in named:
+        table["resolver"] = table["review"]
     return table
 
 
