@@ -1493,9 +1493,11 @@ class LoopSupervisor:
         first. So a newly stamped document is stamped twice: before the
         write (what a crash between the two writes leaves behind), and
         again by the returned callable, which `write_tasks` runs once the
-        record has landed; it re-stamps with the clock read right then and
-        returns True when that changed the document (`write_tasks` then
-        writes it again). Returns None when nothing was newly stamped. A
+        write returns; it re-stamps with the clock `write_tasks` read at
+        the instant the authoritative record replaced the old one -- before
+        the agent-readable view copy was refreshed, so a slow refresh moves
+        nothing (`privsep.on_record_landed`) -- and returns True when that
+        changed the document (`write_tasks` then writes it again). Returns None when nothing was newly stamped. A
         failure to read the petition state leaves the document unstamped
         (the observation time stands in)."""
         tasks = doc.get("tasks") if isinstance(doc, dict) else None
@@ -1527,8 +1529,13 @@ class LoopSupervisor:
         if not fresh:
             return None
 
-        def at_commit() -> bool:
-            committed = self._moment_iso(self._now_epoch())
+        def at_commit(landed: float | None = None) -> bool:
+            # `landed`: the clock at the instant the record replaced the
+            # old one (`privsep.on_record_landed`), independent of how long
+            # the view refresh after it took; read now only when the write
+            # path did not report one.
+            committed = self._moment_iso(
+                self._now_epoch() if landed is None else landed)
             changed = False
             for t in fresh:
                 if t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD) != committed:
@@ -1536,6 +1543,7 @@ class LoopSupervisor:
                     changed = True
             return changed
 
+        at_commit.now = self._now_epoch
         return at_commit
 
     @staticmethod

@@ -1477,6 +1477,92 @@ def test_an_undefer_after_the_tasks_write_landed_releases_by_tasks(
     _one_release(sup, "tasks")
 
 
+def _slow_view_refresh(sup: LoopSupervisor, monkeypatch, *, to: float,
+                       meanwhile=None, fail: bool = False) -> None:
+    """Delay ONLY the agent-readable view copy's refresh: the authoritative
+    record is already in place when the view's `os.replace` runs, which
+    advances the fake clock to `to` seconds (and runs `meanwhile()` first, and
+    optionally fails like a view that could not be written). Nothing else
+    about the write moves."""
+    from ralphd.engine import privsep
+    real = os.replace
+    view = sup.run.tasks_file
+    slow = {"left": 1}   # the first refresh only: the validating write's
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) == view and slow["left"]:
+            slow["left"] -= 1
+            if meanwhile is not None:
+                meanwhile()
+            sup._clock.now = NOW + to
+            if fail:
+                raise OSError("view copy not writable")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(privsep.os, "replace", replace)
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_slow_view_refresh_past_the_bound_still_releases_by_tasks(
+        tmp_path, monkeypatch, order):
+    """Review probe (cure-01-02 attempt 3): the fix task is validated at
+    +79.25s and the authoritative record lands then; only the view copy's
+    refresh is slow and ends at +81s, past the +80s bound. The stamp is the
+    landing moment, so the tasks came first: one release by `tasks`."""
+    sup = _waiting(tmp_path, bound=80, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=81)
+    _validate_fix(sup, 79.25)
+    assert _record(sup)["deferredBehindSatisfiedAt"] == _at(79.25)[:-1] + (
+        ".250000Z")
+    sup._clock.now = NOW + 100
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_view_refresh_that_fails_after_the_bound_still_releases_by_tasks(
+        tmp_path, monkeypatch, order):
+    """The same rule when the view copy cannot be refreshed at all (a
+    best-effort write that fails after the bound passed): the record landed
+    at +79s, so the tasks came first."""
+    sup = _waiting(tmp_path, bound=80, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=90, fail=True)
+    _validate_fix(sup, 79)
+    sup._clock.now = NOW + 100
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_an_undefer_accepted_during_the_view_refresh_loses_to_the_tasks(
+        tmp_path, monkeypatch, order):
+    """The record lands at +35s; the request is accepted at +36s, while the
+    view copy is still being refreshed. The tasks were done at the landing,
+    before the request: one release by `tasks`, no `task.undeferred`."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=37,
+                       meanwhile=lambda: _route_undefer(sup, 36))
+    _validate_fix(sup, 35)
+    sup._clock.now = NOW + 61
+    _consume(sup, order)
+    _one_release(sup, "tasks")
+
+
+def test_the_second_write_keeps_the_landing_moment(tmp_path, monkeypatch):
+    """The stamp is written twice (before the write, then from the landing
+    moment): the second write's own slow view refresh does not move it, and
+    the stamp on disk is the first landing's clock."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+    _slow_view_refresh(sup, monkeypatch, to=50)
+    _validate_fix(sup, 35)
+    stamped = _record(sup)["deferredBehindSatisfiedAt"]
+    assert stamped == _at(35)[:-1] + ".000000Z"
+    doc = sup.run.read_tasks()
+    sup._clock.now = NOW + 60
+    sup.run.write_tasks(doc)   # an unrelated rewrite keeps the stamp
+    assert _record(sup)["deferredBehindSatisfiedAt"] == stamped
+
+
 # -- E.2 / Decision 11: polls keep their cadence while a hat is running --------------
 
 

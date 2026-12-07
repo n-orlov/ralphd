@@ -11842,9 +11842,19 @@ class RunDir:
         """
         at_commit = (self._tasks_write_hook(data)
                      if self._tasks_write_hook is not None else None)
-        privsep.write_protected_tasks_json(
-            self.protected_tasks_file, self.tasks_file, data)
-        if callable(at_commit) and at_commit():
+        landed: list[float] = []
+        clock = getattr(at_commit, "now", None)
+        if callable(clock):
+            # The moment the authoritative record committed is read at the
+            # `os.replace` onto the protected path, before the view copy is
+            # refreshed: a slow refresh must not move it.
+            with privsep.on_record_landed(lambda: landed.append(clock())):
+                privsep.write_protected_tasks_json(
+                    self.protected_tasks_file, self.tasks_file, data)
+        else:
+            privsep.write_protected_tasks_json(
+                self.protected_tasks_file, self.tasks_file, data)
+        if callable(at_commit) and at_commit(landed[-1] if landed else None):
             # The hook re-stamped the document with the moment the record
             # landed (see `_tasks_write_hook`): land that too.
             privsep.write_protected_tasks_json(

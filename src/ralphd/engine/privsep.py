@@ -679,6 +679,27 @@ class RecordWriteFault(BaseException):
                          f"{cause!r}")
 
 
+_record_landed = threading.local()
+
+
+@contextlib.contextmanager
+def on_record_landed(callback):
+    """While active on THIS thread, `write_protected_tasks_json` calls
+    `callback()` at the instant the authoritative record has been replaced
+    -- after `os.replace` onto the protected path, before the agent-readable
+    view copy is refreshed. The caller samples its clock there: when the
+    record committed is a fact the view refresh (a second file write, free
+    to be slow) must not move. A retried attempt calls it again; the last
+    call is the one whose record stands. Nests and restores the previous
+    callback."""
+    previous = getattr(_record_landed, "callback", None)
+    _record_landed.callback = callback
+    try:
+        yield
+    finally:
+        _record_landed.callback = previous
+
+
 def write_protected_tasks_json(protected_path: Path, view_path: Path,
                                 obj: Any) -> None:
     """Write `obj` as JSON to `protected_path` -- the authoritative task
@@ -756,6 +777,9 @@ def _write_protected_once(protected_path: Path, view_path: Path,
         _reject_planted_entry(tmp)
         tmp.write_text(text)
         os.replace(tmp, protected_path)
+        landed = getattr(_record_landed, "callback", None)
+        if landed is not None:
+            landed()
         os.chmod(protected_path, 0o600 if elevated else 0o644)
         # The agent-readable view, refreshed INSIDE the same elevated
         # window so it keeps `write_root_owned_json`'s pre-task-004

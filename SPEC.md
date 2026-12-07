@@ -2338,9 +2338,10 @@ actually met releases it, judged by the moment each became true and never by
 which consumer looks first or by the clock at the boundary where the loop
 looks: the tasks count from the moment the write that made every one of them
 satisfy a dependency landed on the record (the engine stamps it as
-`deferredBehindSatisfiedAt`, read from the clock once that write has landed, so
-a request accepted or a bound reached while the write was still landing comes
-before the tasks; it clears the stamp if one of them stops satisfying), the
+`deferredBehindSatisfiedAt`, read from the clock at the instant the authoritative
+record replaced the old one -- before the agent-readable view copy is refreshed,
+so a slow refresh moves nothing -- and written again; a request accepted or a
+bound reached while the write was still landing comes before the tasks; it clears the stamp if one of them stops satisfying), the
 bound from `deadlineAt`, the operator from the moment the route accepted the
 request, and a poll's exit 0 from the moment the result was in hand (read as
 soon as the poll returns, before the loop records the poll, so a request
