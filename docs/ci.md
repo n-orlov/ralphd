@@ -794,7 +794,8 @@ build that fell back stays on the public indexes in the job it triggers. Run on 
 images job takes its own decision once, on its first node, the same way.
 
 The decision is two environment values for every later step, `CI_DEPS_PIP_INDEX_URL` and `CI_DEPS_NPM_REGISTRY`
-(empty: the public index). They are passed explicitly to the four install paths:
+(empty: the public index). No step after Prepare asks the cache's health again: each takes these two values as
+they are. They are passed explicitly to every install path:
 
 - the wheelhouse: `ci/jenkins-wheelhouse.sh build` gives `ci/wheelhouse.py build` `--index-url` (and runs that
   container on the host network when it is set);
@@ -815,14 +816,33 @@ The decision is two environment values for every later step, `CI_DEPS_PIP_INDEX_
   where each package came from is left behind with its stage. The job base keeps the recipe's `pip-packages` stage
   with its ARGs, the dependency list in place of the checkout, and a final stage that copies the prefix in, so it
   installs from the chosen index and its config names none either. `ci/browser/Dockerfile` installs nothing from
-  pip's index.
+  pip's index;
+- the images job's base recipes (`src/ralphd/testing/l2/images/*.base.Dockerfile`: `base-controller`,
+  `base-worker`, `base-cli` and the six install-variant bases, `base-worker-pipuser` among them) run every pip
+  install and download in a stage of their own, `pip-packages`, which takes `ARG PIP_INDEX_URL` defaulting to
+  `https://pypi.org/simple` and passes it to each pip call as `--index-url`. The base copies what that stage
+  installed (a prefix into `/usr/local`, a venv, a user base into `~/.local`, the downloaded wheels of an offline
+  install) and declares no index itself, so ImageSet's `--build-arg PIP_INDEX_URL=...` (the published half and a
+  node's own build alike) reaches the installs and never the base's config. The thin tops install only the wheel,
+  offline;
+- the Arm64 image stage: `ci/jenkins-arm64-image.sh` adds `--build-arg PIP_INDEX_URL=...` and
+  `--build-arg NPM_REGISTRY=...` to its build of `container/Dockerfile`, each only when set, so on the fallback the
+  Dockerfile's public ARG defaults stay in effect (the build's result is discarded, never published);
+- the docker tier: `ci/jenkins-lane.sh` passes `CI_DEPS_PIP_INDEX_URL` into a lane as `RALPHD_TEST_PIP_INDEX_URL`,
+  which only the job tail's build reads (`tests/docker_image_share.py`, the tail of `container/Dockerfile` on the
+  job base): it becomes that build's `--build-arg PIP_INDEX_URL=...`, left out when empty, so the tail's
+  `pip-packages` default, the public index, stays in effect on the fallback.
 
 Neither setting is a hash input: the wheelhouse's lock hash (`ci/wheelhouse.py key`) and an image's tag
 (`tree_hash`, the Dockerfile and the context) are the same with or without a cache, so a cache never splits a tag or
 a wheelhouse. `tests/component/docs/test_ci_deps_cache.py` pins the decision (healthy, down, not configured,
 parameter over site value, a redirect not followed, a trickled answer cut off at the bound), the images job taking
 Prepare's decision, the ARG defaults, the final stage's lineage declaring no index argument and no `ENV`/`LABEL`
-naming one, the pip index reaching the job image, the job base and its tail, and the hash inputs. The Prepare
+naming one, the pip index reaching the job image, the job base and its tail, every base recipe and every base
+build (published and local, a cache chosen and the fallback, with the same tags), and the hash inputs;
+`tests/component/docs/test_host_scripts_on_a_bare_agent.py` runs the Arm64 image, lane and image step scripts
+against a fake docker for a chosen cache and the fallback, and `tests/component/engine/test_docker_image_share.py`
+the job tail's build. The Prepare
 fallback is shown by a build of the gate with an unreachable `DEPS_HEALTH_URL` while a cache is configured: its
 console carries the fallback line and the build is green on the public indexes.
 

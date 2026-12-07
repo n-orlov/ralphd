@@ -37,7 +37,10 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as fh:
     fh.write(json.dumps(args) + "\\n")
 if args[:1] == ["build"]:
-    sys.stdin.read()
+    recipe = sys.stdin.read()
+    if os.environ.get("FAKE_DOCKER_STDIN"):
+        with open(os.environ["FAKE_DOCKER_STDIN"], "w") as fh:
+            fh.write(recipe)
     sys.exit(0)
 if args[:1] != ["run"]:
     sys.exit(0)
@@ -402,3 +405,94 @@ def test_the_arm64_image_step_needs_only_docker_and_uname(agent):
     agent.assert_no_trap_was_hit()
     refused = agent.run("jenkins-arm64-image.sh", FAKE_MACHINE="x86_64")
     assert refused.returncode == 2 and "not arm64" in refused.stderr
+
+
+# --- Prepare's dependency-cache decision reaches each build these scripts launch (docs/ci.md "The dependency cache")
+CACHE_PIP = "http://cache.example.invalid/pypi/simple"
+CACHE_NPM = "http://cache.example.invalid/npm/"
+CHOICES = {"cache": {"CI_DEPS_PIP_INDEX_URL": CACHE_PIP, "CI_DEPS_NPM_REGISTRY": CACHE_NPM},
+           "fallback": {"CI_DEPS_PIP_INDEX_URL": "", "CI_DEPS_NPM_REGISTRY": ""},
+           "unset": {}}
+
+
+def _no_health_check(agent: Agent, script: str) -> None:
+    """The script reuses Prepare's decision: it never names the health setting nor runs the decision again."""
+    text = "\n".join(line for line in (agent.workspace / "ci" / script).read_text().splitlines()
+                     if not line.lstrip().startswith("#"))
+    assert "DEPS_HEALTH_URL" not in text and "deps_cache" not in text and "deps-cache" not in text, script
+    assert not any("deps_cache.py" in " ".join(c) for c in agent.calls()), script
+
+
+@pytest.mark.parametrize("choice", sorted(CHOICES))
+def test_the_arm64_image_build_takes_both_chosen_indexes_and_keeps_the_public_defaults_on_fallback(
+        agent, tmp_path, choice):
+    recipe = tmp_path / "recipe"
+    done = agent.run("jenkins-arm64-image.sh", FAKE_MACHINE="aarch64", FAKE_DOCKER_STDIN=str(recipe),
+                     **CHOICES[choice])
+    assert done.returncode == 0, done.stderr
+    [build] = [c for c in agent.calls() if c[0] == "build"]
+    args = {build[i + 1] for i, a in enumerate(build) if a == "--build-arg"}
+    if choice == "cache":
+        assert args == {f"PIP_INDEX_URL={CACHE_PIP}", f"NPM_REGISTRY={CACHE_NPM}"}, build
+    else:  # no argument: container/Dockerfile's own ARG defaults, the public indexes, are in effect
+        assert args == set(), build
+    text = recipe.read_text()
+    assert text.startswith((agent.workspace / "container" / "Dockerfile").read_text())
+    assert "ARG PIP_INDEX_URL=https://pypi.org/simple\n" in text
+    assert "ARG NPM_REGISTRY=https://registry.npmjs.org\n" in text
+    assert "--output" in build and build[build.index("--output") + 1] == "type=cacheonly", "nothing is published"
+    _no_health_check(agent, "jenkins-arm64-image.sh")
+    agent.assert_no_trap_was_hit()
+
+
+def _container_env(call: list[str], agent_env: dict[str, str]) -> dict[str, str]:
+    """The environment `docker run` gives the container from its -e options (a bare NAME takes the caller's value)."""
+    env = {}
+    for i, a in enumerate(call):
+        if a == "-e":
+            key, eq, val = call[i + 1].partition("=")
+            if eq:
+                env[key] = val
+            elif key in agent_env:
+                env[key] = agent_env[key]
+    return env
+
+
+@pytest.mark.parametrize("choice", sorted(CHOICES))
+def test_a_docker_tier_lane_gets_the_chosen_pip_index_for_the_job_tail_build(agent, choice):
+    """The lane hands Prepare's pip index to the tests as RALPHD_TEST_PIP_INDEX_URL (the job tail's build reads it,
+    tests/docker_image_share.py); on the fallback it is empty and the tail's recipe default stays in effect."""
+    extra = {"FAKE_DOCKER_NOEXEC": "1", "RALPHD_TEST_JOB_BASE": "registry.example.invalid/l2/job-base:t",
+             **CHOICES[choice]}
+    done = agent.run("jenkins-lane.sh", "docker-01", "7", "img:1", "-v", "/var/run/docker.sock:/var/run/docker.sock",
+                     "--", "ci/jenkins-tier.sh", "shard", "docker-01", **extra)
+    assert done.returncode == 0, done.stderr
+    [call] = agent.runs()
+    env = _container_env(call[:call.index("img:1")], agent.env(**extra))
+    assert env["RALPHD_TEST_PIP_INDEX_URL"] == (CACHE_PIP if choice == "cache" else "")
+    assert env["RALPHD_TEST_JOB_BASE"] == "registry.example.invalid/l2/job-base:t"
+    assert not any(k.startswith("CI_DEPS_") for k in env), "ImageSet inside a lane sees no choice: it builds nothing"
+    _no_health_check(agent, "jenkins-lane.sh")
+    agent.assert_no_trap_was_hit()
+
+
+@pytest.mark.parametrize("choice", sorted(CHOICES))
+def test_the_image_step_hands_imageset_the_chosen_indexes(agent, tmp_path, choice):
+    """The images job's step (ci/jenkins-images.sh, IMAGES_MODE=half for the bases) runs ImageSet with Prepare's
+    two choices in its environment, which ImageSet gives each base build as --build-arg (test_ci_deps_cache.py)."""
+    wheelhouse = tmp_path / "wheelhouses" / "fixed-lock-amd64"
+    wheelhouse.mkdir(parents=True)
+    (wheelhouse / ".complete").touch()
+    sock = tmp_path / "docker.sock"
+    sock.touch()
+    extra = {"WHEELHOUSE_LOCK": "fixed-lock", "WHEELHOUSE_DIR": str(wheelhouse.parent), "DOCKER_SOCK": str(sock),
+             "IMAGES_HEAVY": "1", "IMAGES_MODE": "half", "IMAGES_PLATFORM": "linux/amd64", **CHOICES[choice]}
+    done = agent.run("jenkins-images.sh", **extra)
+    assert done.returncode == 0, done.stderr
+    [call] = [c for c in agent.runs() if any("ralphd.testing.l2 images" in w for w in c)]
+    assert call[-3:] == ["--half", "linux/amd64", "--heavy"], call
+    env = _container_env(call, agent.env(**extra))
+    want = CHOICES["cache"] if choice == "cache" else {"CI_DEPS_PIP_INDEX_URL": "", "CI_DEPS_NPM_REGISTRY": ""}
+    assert {k: env[k] for k in want} == want
+    _no_health_check(agent, "jenkins-images.sh")
+    agent.assert_no_trap_was_hit()

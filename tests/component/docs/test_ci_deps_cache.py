@@ -387,13 +387,15 @@ def test_an_argument_only_goes_to_a_dockerfile_that_declares_it(tmp_path):
 
 def stages(text: str) -> list[dict]:
     """``text``'s build stages, in order: each its name (or None), the image or stage it is FROM, and its
-    instructions after the FROM."""
+    instructions after the FROM. An ARG before the first FROM is global: it reaches only FROM lines, no stage."""
     out: list[dict] = []
     for st in (st.strip() for st in images_mod._instructions(text)):
         words = st.split()
         if words[0].upper() == "FROM":
             name = words[3] if len(words) >= 4 and words[2].upper() == "AS" else None
             out.append({"name": name, "from": words[1], "steps": []})
+        elif not out:
+            assert words[0].upper() == "ARG", st
         else:
             out[-1]["steps"].append(st)
     return out
@@ -516,3 +518,110 @@ def test_the_hash_inputs_of_the_wheelhouse_and_the_images_exclude_the_index_sett
     assert after == before
     src = inspect.getsource(wheelhouse.lock_hash) + inspect.getsource(images_mod.tree_hash)
     assert "environ" not in src and "CI_DEPS" not in src
+
+
+# --- the images job's base recipes (base-controller, base-worker, base-cli and the six variant bases) ------------
+# Each is built by the images job (ci/images.Jenkinsfile -> ci/jenkins-images.sh -> ImageSet.ensure_half, the
+# published path) and, with no registry, by ImageSet.ensure_role on the node itself (the local path).
+
+BASE_ROLES = sorted(r for r in images_mod.ROLES if r.startswith("base-"))
+BASE_RECIPES = {r: (images_mod.IMAGES / f"{r[5:]}.base.Dockerfile").read_text() for r in BASE_ROLES}
+# one pip invocation that reaches an index: `pip install`, `pip download`, `<venv>/bin/pip install`, `python -m pip ...`
+PIP_CALL = re.compile(r"(?:\bpip3?|-m\s+pip)\s+(?:install|download)\b")
+
+
+def test_the_images_job_base_recipes_are_the_nine_bases():
+    assert {"base-controller", "base-worker", "base-cli", "base-worker-pipuser"} <= set(BASE_ROLES)
+    assert len(BASE_ROLES) == 9, BASE_ROLES
+    assert all(images_mod.is_heavy(r) for r in BASE_ROLES)
+
+
+@pytest.mark.parametrize("role", BASE_ROLES)
+def test_every_network_pip_install_and_download_of_a_base_recipe_takes_the_index_as_an_arg_defaulting_to_the_public_one(
+        role):
+    """Every pip install and download of a base recipe is in the one named stage that declares `ARG PIP_INDEX_URL`
+    (default: pip's public index) and passes it to that pip call explicitly; the image copies that stage's result."""
+    all_stages = stages(BASE_RECIPES[role])
+    pip = [st for st in all_stages if f"ARG PIP_INDEX_URL={PUBLIC_PIP}" in st["steps"]]
+    assert len(pip) == 1 and pip[0]["name"], f"{role}: one named stage declares the pip index ARG"
+    assert not any("PIP_INDEX_URL" in declared(st) for st in all_stages if st is not pip[0]), role
+    calls = [(stage["name"], call) for stage in all_stages for st in stage["steps"] if st.startswith("RUN")
+             for call in re.split(r"&&|;", st) if PIP_CALL.search(call)]
+    assert calls, role
+    for name, call in calls:
+        assert name == pip[0]["name"], (role, call)
+        assert '--index-url "${PIP_INDEX_URL}"' in call, (role, call)
+    assert not any("pypi.org" in st for stage in all_stages for st in stage["steps"] if st.startswith("RUN")), role
+    copies = [st for stage in lineage(all_stages) for st in stage["steps"]
+              if st.startswith(f"COPY --from={pip[0]['name']} ")]
+    assert copies, f"{role}: the image (its final stage's lineage) copies what the pip stage installed"
+
+
+@pytest.mark.parametrize("role", BASE_ROLES)
+def test_no_index_reaches_a_published_base_images_config_or_history(role):
+    """The image's history is its final stage's lineage, and a build argument is recorded with its value in each
+    RUN of a stage that declares it: no stage of that lineage declares or reads an index, and no ENV or LABEL
+    names one."""
+    for stage in lineage(stages(BASE_RECIPES[role])):
+        assert not declared(stage) & {"NPM_REGISTRY", "PIP_INDEX_URL"}, (role, stage["name"])
+        for st in stage["steps"]:
+            assert "PIP_INDEX_URL" not in st and "NPM_REGISTRY" not in st and "CI_DEPS" not in st, (role, st)
+            if st.split(None, 1)[0].upper() in ("ENV", "LABEL"):
+                assert "index" not in st.lower(), (role, st)
+
+
+def _base_builds(tmp_path: Path, monkeypatch, env: dict[str, str], tag: str) -> dict[str, dict]:
+    """Every base role built the two ways ImageSet builds one, on a fake daemon, with ``env`` as CI's choice: the
+    images job's published half (``ensure_half``: buildx build --push) and the no-registry build on the node itself
+    (``ensure_role``: docker build). Returns, per role, both argument lists (the context directory dropped) and the
+    tag the plan gave the role."""
+    monkeypatch.setenv(images_mod.NO_CACHE_ENV, "1")  # one buildx call per half, no registry layer cache
+    for var in images_mod.DEPS_BUILD_ARGS:
+        monkeypatch.delenv(var, raising=False)
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    whl = tmp_path / f"{tag}.whl"
+    whl.write_bytes(b"wheel-bytes")
+    published = FakeDaemon()
+    reg = Placement.from_doc({"endpoints": {"a": ""}, "roles": dict.fromkeys(
+        ("controller", "cli", "git", "worker-1", "worker-2"), "a"), "registry": "registry.example.invalid:5000"})
+    s = ImageSet.plan(reg, wheel=whl, work_dir=tmp_path / f"{tag}-pub", docker=published.factory,
+                      roles=BASE_ROLES, platforms=frozenset({"linux/amd64", "linux/arm64"}))
+    local = FakeDaemon()
+    s_local = ImageSet.plan(Placement.local(), wheel=whl, work_dir=tmp_path / f"{tag}-local", docker=local.factory,
+                            roles=BASE_ROLES)
+    out = {}
+    for role in BASE_ROLES:
+        s.ensure_half(published.factory("", "local"), role, "linux/amd64")
+        s_local.ensure_role(local.factory("", "local"), role)
+        out[role] = {"tag": s.tag(role), "local_tag": s_local.tag(role)}
+    pushes, builds = published.commands("buildx", "build"), local.commands("build")
+    assert len(pushes) == len(builds) == len(BASE_ROLES)
+    for role, (_, push), (_, build) in zip(BASE_ROLES, pushes, builds):
+        assert f"BASE={s.planned[role].base}" in push and f"BASE={s_local.planned[role].base}" in build, role
+        out[role] |= {"push": push[:-1], "build": build[:-1]}
+    return out
+
+
+def test_the_images_job_builds_every_base_from_the_chosen_index_and_the_public_default_on_fallback(
+        tmp_path, monkeypatch):
+    """The real launch paths of the base builds take Prepare's decision: with a cache chosen, each base build and
+    push carries `--build-arg PIP_INDEX_URL=<cache>` (and a push turns provenance off, which would record it); on
+    the fallback (empty, as Prepare prints it, or unset) no index argument is given, so the recipe's public
+    default stays in effect, and the push is the push it always was. The tags are the same either way."""
+    chosen = _base_builds(tmp_path, monkeypatch, {"CI_DEPS_PIP_INDEX_URL": CACHE_PIP,
+                                                  "CI_DEPS_NPM_REGISTRY": CACHE_NPM}, "cache")
+    fallback = _base_builds(tmp_path, monkeypatch, {"CI_DEPS_PIP_INDEX_URL": "", "CI_DEPS_NPM_REGISTRY": ""}, "fb")
+    unset = _base_builds(tmp_path, monkeypatch, {}, "unset")
+    for role in BASE_ROLES:
+        for path in ("push", "build"):
+            args = chosen[role][path]
+            assert args[args.index(f"PIP_INDEX_URL={CACHE_PIP}") - 1] == "--build-arg", (role, path)
+            assert not any("NPM_REGISTRY" in a for a in args), (role, path, "a base installs nothing from npm")
+            assert not any("PIP_INDEX_URL" in a or "NPM_REGISTRY" in a for a in fallback[role][path]), (role, path)
+            assert fallback[role][path] == unset[role][path], (role, path)
+        assert "--provenance=false" in chosen[role]["push"], role
+        assert "--provenance=false" not in fallback[role]["push"], role
+        assert chosen[role]["tag"] == fallback[role]["tag"] == unset[role]["tag"], role
+        assert chosen[role]["local_tag"] == fallback[role]["local_tag"], role
+        assert CACHE_PIP not in chosen[role]["tag"]

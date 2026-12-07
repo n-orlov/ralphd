@@ -29,6 +29,10 @@ its own base. Teardown is unchanged: removing a module's tags leaves the
 per-run image and the pulled base on the node; the CI tier script removes the
 per-run tag when the shard ends. Without the variable every module builds the
 whole recipe as before.
+
+The tail pip-installs ralphd. `RALPHD_TEST_PIP_INDEX_URL` (the lane sets it from Prepare's one
+decision about a site's dependency cache, `ci/deps_cache.py`) reaches that build as its
+`PIP_INDEX_URL` build argument; unset or empty, the recipe's own default, the public index, is used.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ from pathlib import Path
 from tests.event_wait import scaled
 
 JOB_BASE_ENV = "RALPHD_TEST_JOB_BASE"
+PIP_INDEX_ENV = "RALPHD_TEST_PIP_INDEX_URL"
 
 
 def _ok(docker: str, *args: str, timeout: int = 60) -> bool:
@@ -60,7 +65,7 @@ def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
     done) when the variable is unset, so the caller builds the whole recipe itself. A base that
     cannot be pulled fails loudly: CI set it, and a silent fallback to a full build would hide a
     broken image pipeline behind a slow shard."""
-    from ralphd.testing.l2.images import JOB_DOCKERFILE, job_tail_recipe
+    from ralphd.testing.l2.images import JOB_DOCKERFILE, deps_build_args, job_tail_recipe
     base = os.environ.get(JOB_BASE_ENV, "").strip()
     if not base:
         return False
@@ -74,8 +79,10 @@ def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
             with tempfile.TemporaryDirectory(prefix="ralphd-job-tail-") as d:
                 recipe = Path(d) / "Dockerfile"
                 recipe.write_text(job_tail_recipe((repo / JOB_DOCKERFILE).read_text(), base))
+                # the pip index CI chose, as the tail's PIP_INDEX_URL (only when set and declared)
+                index = deps_build_args(d, {"CI_DEPS_PIP_INDEX_URL": os.environ.get(PIP_INDEX_ENV, "")})
                 res = subprocess.run(
-                    [docker, "build", "-q", "-f", str(recipe), "-t", run_tag,
+                    [docker, "build", "-q", "-f", str(recipe), *index, "-t", run_tag,
                      *(labels or []), str(repo)],
                     capture_output=True, text=True, timeout=scaled(1800))
             assert res.returncode == 0, (f"the job image's tail on {base}: "
