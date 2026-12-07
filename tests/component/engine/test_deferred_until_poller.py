@@ -2690,3 +2690,107 @@ def test_no_call_is_held_by_a_poll_it_did_not_start(tmp_path):
     assert cond["pollCount"] == 1 and cond["lastPollAt"] == _at(90)
     assert cond["nextPollAt"] == _at(150)
     assert sup._poll_futures == {}
+
+
+# -- E.2 / Decision 11: the next slot is strictly after the poll, on the exact grid ---
+
+
+def _at_us(offset_us: int) -> str:
+    """`NOW + offset_us` microseconds as the engine persists a moment with a
+    fraction (ISO-8601 UTC to the microsecond), computed in integers."""
+    whole, frac = divmod(int(NOW) * 1_000_000 + offset_us, 1_000_000)
+    stamp = utc_from_epoch(whole)
+    return stamp if frac == 0 else f"{stamp[:-1]}.{frac:06d}Z"
+
+
+def _m_polls(sup: LoopSupervisor) -> list[str]:
+    return [e["at"] for e in _events(sup.run.root, "task.deferral_poll")
+            if e["taskId"] == M]
+
+
+def test_a_30100_ms_cadence_polls_each_slot_once_beside_a_worker(tmp_path):
+    """The finding's probe (cure-01-03 at ad152150c): poll every 30100 ms,
+    the first poll fails, the second succeeds. With the other worker active
+    at +30.1, +30.1, +45, +60.1, +60.2 and +60.2s, exactly one poll runs at
+    +30100 ms and one at +60200 ms; after the first, `nextPollAt` is the
+    +60200 ms slot (never `lastPollAt` again) and nothing is released
+    before the second slot, which releases the task by its condition once."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), _exit(0, "ready"),
+        cond=_cond("30.1s", "5m"), offsets=(30.1, 30.1, 45, 60.1, 60.2, 60.2))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 1, 1, 2, 2]
+    for _, rec in seen[:4]:
+        cond = rec["deferredCondition"]
+        assert "deferredUntil" in rec
+        assert cond["pollCount"] == 1
+        assert cond["lastPollAt"] == _at_us(30_100_000)
+        assert cond["nextPollAt"] == _at_us(60_200_000)
+    assert all("deferredUntil" not in rec for _, rec in seen[4:])
+    assert _m_polls(sup) == [_at_us(30_100_000), _at_us(60_200_000)]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert len(_events(sup.run.root, "task.deferral_condition_met")) == 1
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+def test_a_late_poll_on_a_fractional_grid_waits_for_the_next_grid_slot(
+        tmp_path):
+    """Beyond the probe: the deferral starts at +0.4s (slots +30.5, +60.6,
+    +90.7s). The poll on slot +30.5s persists +60.6s, and +30.5s again
+    polls nothing. A poll that runs late at +75s persists +90.7s -- the
+    first grid slot strictly after it, not +75s and not +105.1s -- +90.6s
+    polls nothing more, and +90.7s polls the third time, which releases."""
+    clock = Clock(NOW + 0.4)
+    polls = Polls(_exit(1), _exit(1), _exit(0))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30.1s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, (30.5, 30.5, 75, 90.6, 90.7), seen)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    assert seen[0][1]["deferredCondition"]["pollStartedAt"] == _at_us(400_000)
+    assert [n for n, _ in seen] == [1, 1, 2, 2, 3]
+    for _, rec in seen[:2]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(30_500_000)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(60_600_000)
+    for _, rec in seen[2:4]:
+        assert rec["deferredCondition"]["lastPollAt"] == _at_us(75_000_000)
+        assert rec["deferredCondition"]["nextPollAt"] == _at_us(90_700_000)
+    assert _m_polls(sup) == [_at_us(30_500_000), _at_us(75_000_000),
+                             _at_us(90_700_000)]
+    assert [e["releasedBy"] for e in _events(
+        sup.run.root, "task.deferral_released")] == ["condition"]
+
+
+@pytest.mark.parametrize("every", [30.1, 30.7, 33.333333, 45.3, 59.9, 30.0])
+@pytest.mark.parametrize("start_us", [0, 400_000, 123_457])
+def test_the_slot_after_a_poll_is_the_next_grid_slot_at_every_index(
+        tmp_path, every, start_us):
+    """The rule itself, at every slot index up to 600 for several fractional
+    cadences and grid origins: a poll recorded ON slot k (the fake clock's
+    float `start + k * every`) persists slot k + 1; a poll one microsecond
+    before slot k persists slot k; one microsecond after it, slot k + 1. The
+    persisted slot is always strictly after the recorded poll time at the
+    microsecond precision the due check compares at."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": [_verified]},
+               _tasks(M), Polls(_exit(1)), Clock())
+    every_us = round(every * 1_000_000)
+    cond = {"pollStartedAt": _at_us(start_us), "pollEvery": every}
+    parse = sup._parse_iso_epoch
+    origin = NOW + start_us / 1_000_000
+    first = sup._condition_next_poll_epoch(cond)
+    assert sup._bound_iso(first) == _at_us(start_us + every_us)
+    for k in range(1, 601):
+        slot_k = start_us + k * every_us
+        on = sup._condition_slot_after(cond, origin + k * every, parse)
+        assert sup._bound_iso(on) == _at_us(slot_k + every_us), k
+        assert not sup._at_or_before(on, origin + k * every), k
+        before = sup._condition_slot_after(
+            cond, NOW + (slot_k - 1) / 1_000_000, parse)
+        assert sup._bound_iso(before) == _at_us(slot_k), k
+        after = sup._condition_slot_after(
+            cond, NOW + (slot_k + 1) / 1_000_000, parse)
+        assert sup._bound_iso(after) == _at_us(slot_k + every_us), k

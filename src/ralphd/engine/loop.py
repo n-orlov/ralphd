@@ -8547,23 +8547,40 @@ class LoopSupervisor:
 
     # -- #329 (PRD E.2-E.6): polling an `until.cmd` ------------------------
 
-    @staticmethod
-    def _condition_slot_after(cond: dict, after: float, parse) -> float:
+    @classmethod
+    def _condition_grid_us(cls, cond: dict, parse) -> tuple[int, int]:
+        """`(pollStartedAt, pollEvery)` of `cond` in whole microseconds: the
+        resolution `nextPollAt`/`lastPollAt` are persisted at and the due
+        check compares at (`_moment_us`), so slot arithmetic is exact
+        integer arithmetic on the original grid, never a raw float."""
+        start_us = int(cls._moment_us(parse(cond["pollStartedAt"])))
+        every_us = max(1, round(float(cond["pollEvery"]) * 1_000_000))
+        return start_us, every_us
+
+    @classmethod
+    def _condition_slot_after(cls, cond: dict, after: float, parse) -> float:
         """The first poll slot strictly after `after`: the grid is
         `pollStartedAt + k * pollEvery` (k >= 1), so a late poll never
-        moves the schedule."""
-        start = parse(cond["pollStartedAt"])
-        every = float(cond["pollEvery"])
-        k = max(1, int((after - start) // every) + 1)
-        return start + k * every
+        moves the schedule. `after` is taken at the precision it is
+        recorded at (`lastPollAt`, whole microseconds) and the slot index
+        is chosen in integer microseconds: flooring a float delta put a
+        poll on its own slot at +30.1 s of a 30.1 s grid (30.0999.../30.1
+        floors to 0), so `nextPollAt` equalled `lastPollAt` and the same
+        slot was polled twice."""
+        start_us, every_us = cls._condition_grid_us(cond, parse)
+        after_us = int(cls._moment_us(after))
+        k = max(1, (after_us - start_us) // every_us + 1)
+        return (start_us + k * every_us) / 1_000_000
 
     def _condition_next_poll_epoch(self, cond: dict) -> float:
         """When the next poll of `cond` is due: its persisted `nextPollAt`,
-        else the first slot (`pollStartedAt + pollEvery`)."""
+        else the first slot (`pollStartedAt + pollEvery`, on the same
+        microsecond grid)."""
         if cond.get("nextPollAt"):
             return self._parse_iso_epoch(cond["nextPollAt"])
-        return (self._parse_iso_epoch(cond["pollStartedAt"])
-                + float(cond["pollEvery"]))
+        start_us, every_us = self._condition_grid_us(cond,
+                                                     self._parse_iso_epoch)
+        return (start_us + every_us) / 1_000_000
 
     def _release_condition_deferral(self, task_id: str, *, by: str,
                                     fields: dict) -> bool:
