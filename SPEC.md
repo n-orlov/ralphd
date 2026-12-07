@@ -5503,7 +5503,9 @@ the file exists (a file found through `PATH` counts even without its exec bit, s
 non-executable CLI is never "not found") is `claude_code_version_probe_failed` or
 `codex_version_probe_failed`, whose message says what happened ("timed out after
 30 s", or the OSError text) and never says "too old". `*_version_probe_failed` and
-`*_version_probe_empty` match the `cli-probe` infra family (§8.3), so the fault
+`*_version_probe_empty` match the `cli-probe` infra family (§8.3), the first row
+of the signature table, so a CLI path that happens to hold a status number or
+another family's word still reads as `cli-probe`, and the fault
 classifier reads them as a transient infra fault under the outage ladder, never
 `refused`: `*_version_too_old` is produced only for a version read below the minimum
 or output present and unparseable. `cli_version` returns a

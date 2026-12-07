@@ -143,6 +143,14 @@ def is_bare_aborted(error_text: str | None) -> bool:
 # labels are part of the table, not a second table keyed by pattern, so a
 # new pattern cannot be added without saying which family it belongs to.
 INFRA_SIGNATURES: tuple[tuple[str, str], ...] = (
+    # The harness's own `<cli> -v` / `--version` pre-flight probe could not
+    # finish (timed out, or the file exists and could not be run), or finished
+    # and printed nothing: no request was sent and the CLI is not known to be
+    # too old, so it is waited out. First, because the marker is the engine's
+    # own and unambiguous, while the probe's message also carries the CLI's
+    # path, where a generic row below (a bare `503`, say) can match by chance.
+    ("cli-probe", r"claude_code_version_probe_(?:failed|empty)"),
+    ("cli-probe", r"codex_version_probe_(?:failed|empty)"),
     # DNS: name never resolved, or resolver reported a temporary failure.
     ("dns", r"ENOTFOUND"),
     ("dns", r"EAI_AGAIN"),
@@ -181,12 +189,6 @@ INFRA_SIGNATURES: tuple[tuple[str, str], ...] = (
     ("bedrock-stream", r"ModelStreamErrorException"),
     ("capacity", r"quota"),
     ("capacity", r"capacity"),
-    # The harness's own `<cli> -v` / `--version` pre-flight probe could not
-    # finish (timed out, or the file exists and could not be run), or finished
-    # and printed nothing: no request was sent and the CLI is not known to be
-    # too old, so it is waited out.
-    ("cli-probe", r"claude_code_version_probe_(?:failed|empty)"),
-    ("cli-probe", r"codex_version_probe_(?:failed|empty)"),
     # NOT in this table, deliberately (task 003, #11): a bare "aborted".
     # pi records that exact string as the in-band errorMessage whenever the
     # agent process takes a SIGINT -- which the *operator* can cause

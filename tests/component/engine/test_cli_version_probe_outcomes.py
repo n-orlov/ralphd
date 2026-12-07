@@ -88,6 +88,25 @@ def test_a_cli_sleeping_past_the_timeout_is_a_transient_probe_failure(h, tmp_pat
     assert exp["signature"]["family"] == "cli-probe"
 
 
+@pytest.mark.parametrize("parent", ["pytest-502", "pytest-503", "pytest-504",
+                                    "run-429", "quota"])
+def test_a_probe_failure_is_cli_probe_whatever_the_cli_path_holds(
+        h, tmp_path, monkeypatch, parent):
+    """The probe's message carries the CLI's path; a path that happens to hold
+    a status number or another family's word (pytest's own numbered basetemp,
+    `pytest-503`, did) is still the engine's own probe marker, never a
+    provider fault family."""
+    monkeypatch.setattr(h["mod"], "PROBE_TIMEOUT_S", 0.3)
+    where = tmp_path / parent
+    where.mkdir()
+    for body in ("exec sleep 30", "exit 0"):
+        err = _gate(h, _script(where, body))
+        assert parent in err["message"]
+        exp = _classify(err)
+        assert exp["faultClass"] == FAULT_CLASS_INFRA
+        assert exp["signature"]["family"] == "cli-probe", exp
+
+
 def test_an_oserror_on_an_existing_file_is_a_transient_probe_failure(h, tmp_path, monkeypatch):
     cli = _script(tmp_path, "echo unused")
 
