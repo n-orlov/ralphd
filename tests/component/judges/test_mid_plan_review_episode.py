@@ -91,6 +91,9 @@ def _supervisor_over(run: RunDir, root: Path, **cfg_kw) -> LoopSupervisor:
     kw = {"iterations": 10, "max_approaches": 3, "vigilant": True,
           "on_complete": "exit", "infra_retry_backoff_s": [0.0],
           "infra_retry_backoff_max_s": 0.0, "infra_outage_budget_s": 1000.0,
+          # v0.41 C: no resolver step in this script; a spent resolver budget
+          # keeps the handling these pins describe (covering node: tests/component/engine/test_dead_end_triggers.py)
+          "dead_end_resolutions": 0,
           **cfg_kw}
     cfg = JobConfig(run_id="task022-mid-plan-review", **kw)
     sup = LoopSupervisor(cfg, run, root)

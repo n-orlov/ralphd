@@ -181,6 +181,9 @@ def test_a_gate_held_only_by_a_dead_task_is_not_a_petition_hold(tmp_path):
             _task("311", "build", deps=["301"]),
             _task("410", "ship"),
         ]})
+    # v0.41 C: `pause` keeps the 0.40 graph-fault handling this pin describes
+    # (covering node for `resolve`: tests/component/engine/test_dead_end_triggers.py)
+    sup.cfg.dead_end = "pause"
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([])], "worker": [_no_task_worker] * 5}))
     snapshot = _park_recorder(sup)

@@ -247,9 +247,11 @@ def test_a_refuted_outcome_fails_the_task_and_does_not_park(tmp_path):
     remedy. The petition hold is gone (the blocker id is unchanged, but it is
     now a failed dependency, not a petitioned one), so the run re-selects in
     the same pass instead of parking on a hold that no longer exists. What
-    the failed task leaves behind is an unreachable plan (v0.41 A, SPEC
-    §4.6): the run then parks as a `dead_end`, never as a `petition_hold`,
-    and never reviews."""
+    the failed task is a `validation_exhausted` dead end (v0.41 C, SPEC
+    §4.6): the resolver is dispatched first, and when it escalates the run
+    parks as a `dead_end`, never as a `petition_hold`, and never reviews.
+    (The unreachable kind it leaves behind is covered by
+    tests/component/engine/test_dead_end_triggers.py.)"""
     sup = _supervisor(tmp_path)
     remedy = "rewrite criterion 2 so it names an existing sha"
     runner = attach_runner(sup, ScriptedRunner({
@@ -258,8 +260,7 @@ def test_a_refuted_outcome_fails_the_task_and_does_not_park(tmp_path):
                             "remedy_type": "form",
                             "remedy": remedy}])],
         "worker": [_no_task_worker],
-        # v0.41 B: the unreachable plan the failed task leaves behind goes to
-        # the resolver first; this one escalates, so the run parks as before
+        # v0.41 C: the exhausted task goes to the resolver first; this one escalates, so the run parks as before
         "resolver": [lambda sup, prompt: _ok(
             {"escalate": {"question": "cannot be replanned"}})]}))
     snapshot = _park_recorder(sup)
@@ -268,7 +269,7 @@ def test_a_refuted_outcome_fails_the_task_and_does_not_park(tmp_path):
         asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
 
     assert snapshot["inputQuestion"]["kind"] == "dead_end", snapshot
-    assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
+    assert snapshot["inputQuestion"]["deadEndKind"] == "validation_exhausted"
     assert snapshot.get("pauseReason") != "petition_hold"
     held = next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == HELD)
     assert held["status"] == "failed"

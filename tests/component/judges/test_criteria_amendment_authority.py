@@ -106,6 +106,9 @@ def _job_config(run_id: str) -> JobConfig:
         run_id=run_id, iterations=10, max_approaches=3, vigilant=True,
         on_complete="exit", infra_retry_backoff_s=[0.0],
         infra_retry_backoff_max_s=0.0, infra_outage_budget_s=1000.0,
+        # v0.41 C: no resolver step in this script; a spent resolver budget
+        # keeps the handling these pins describe (covering node: tests/component/engine/test_dead_end_triggers.py)
+        dead_end_resolutions=0,
         model_overrides={"worker": "prov/worker-model-x",
                           "review": "prov/review-model-y"})
 
@@ -116,6 +119,8 @@ _supervisor = lambda root, run_id, **cfg: make_supervisor(
              "iterations": 10, "max_approaches": 3, "vigilant": True,
              "on_complete": "exit", "infra_retry_backoff_s": [0.0],
              "infra_retry_backoff_max_s": 0.0, "infra_outage_budget_s": 1000.0,
+             # v0.41 C: see `_job_config` (covering node: tests/component/engine/test_dead_end_triggers.py)
+             "dead_end_resolutions": 0,
              "model_overrides": {"worker": "prov/worker-model-x",
                                  "review": "prov/review-model-y"},
              # Task 014 (PRD requirement A.1, #224): `cfg_defaults=False`
