@@ -631,7 +631,12 @@ def prepareImages() {
   build job: imagesJob(), wait: true, propagate: true,
         parameters: [string(name: 'REF', value: env.GIT_COMMIT ?: (env.BRANCH_NAME ?: 'main')),
                      string(name: 'PLATFORMS', value: both),
-                     string(name: 'IMAGE_REGISTRY', value: imageRegistry())]
+                     string(name: 'IMAGE_REGISTRY', value: imageRegistry()),
+                     // this build's one dependency-cache decision, taken in Prepare: the images job uses it as it
+                     // is (empty: the public index) and asks no health URL of its own
+                     string(name: 'DEPS_PIP_INDEX_URL', value: env.CI_DEPS_PIP_INDEX_URL ?: ''),
+                     string(name: 'DEPS_NPM_REGISTRY', value: env.CI_DEPS_NPM_REGISTRY ?: ''),
+                     booleanParam(name: 'DEPS_DECIDED', value: true)]
   onImageAgent {
     missing = missingImages(plats)
     if (missing) {

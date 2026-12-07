@@ -185,14 +185,22 @@ def _instructions(text: str) -> list[str]:
     return out
 
 
+def _copies_context(step: str) -> bool:
+    """Whether a Dockerfile instruction copies from the build context: a COPY or ADD that is not a
+    ``COPY --from=<stage>`` (which copies out of another stage of the same recipe and needs no context)."""
+    words = step.split()
+    return bool(words) and words[0].upper() in ("COPY", "ADD") and not any(
+        w.lower().startswith("--from=") for w in words[1:] if w.startswith("--"))
+
+
 def split_job_recipe(text: str) -> tuple[str, str]:
     """``container/Dockerfile`` split at its copy of the checkout: (head, tail). The head (FROM,
-    system packages, node, the agents, the browser) needs no build context; the tail (the copy, the
+    system packages, node, the agents and their npm-packages stage, the browser) needs no build
+    context (a ``COPY --from`` of its own stage is not a copy of the checkout); the tail (the copy, the
     ralphd install and everything after) is what a source change rebuilds. ``FROM <head image>``
     plus the tail builds the same image the whole recipe does."""
     steps = _instructions(text)
-    at = next((i for i, st in enumerate(steps)
-               if st.split(None, 1)[0].upper() in ("COPY", "ADD")), None)
+    at = next((i for i, st in enumerate(steps) if _copies_context(st)), None)
     if at is None:
         raise ValueError(f"{JOB_DOCKERFILE} has no COPY of the checkout to split the recipe at")
     if not steps or steps[0].split(None, 1)[0].upper() != "FROM":
@@ -596,8 +604,12 @@ class ImageSet:
         registry layer cache, so a commit that changes only the wheel rebuilds the wheel's layers.
         The cache is best effort: a build that fails with it is run again without."""
         item = self.planned[role]
+        deps = deps_build_args(item.ctx)
+        # a provenance attestation records the build arguments: a published image built through a site's
+        # cache carries none, so it never names the cache
         base = ["buildx", "build", "-q", "--platform", ",".join(platforms),
-                "--build-arg", f"BASE={item.base}", *deps_build_args(item.ctx), "-t", target, "--push"]
+                "--build-arg", f"BASE={item.base}", *deps, *(["--provenance=false"] if deps else []),
+                "-t", target, "--push"]
         if self.placement.registry and not os.environ.get(NO_CACHE_ENV):
             caches = [self._cache_ref(role, p) for p in platforms]
             cached = base + [a for c in caches[:1] for a in ("--cache-from", f"type=registry,ref={c}")]

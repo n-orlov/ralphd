@@ -44,16 +44,24 @@ PUBLIC_NPM = "https://registry.npmjs.org"
 
 
 class HealthServer:
-    """A loopback server answering every GET with ``status``; ``hits`` counts the requests."""
+    """A loopback server answering every GET with ``status``; ``hits`` counts the requests. With
+    ``location``, the answer is a redirect there, and that path answers 204."""
 
-    def __init__(self, status: int):
+    def __init__(self, status: int, location: str = ""):
         outer = self
         self.hits = 0
+        self.paths: list[str] = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 outer.hits += 1
-                self.send_response(status)
+                outer.paths.append(self.path)
+                if location and self.path == location:
+                    self.send_response(204)
+                else:
+                    self.send_response(status)
+                    if location:
+                        self.send_header("Location", location)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -120,21 +128,36 @@ def test_a_cache_with_no_health_url_is_used_unchecked():
     assert err == ""
 
 
-def test_the_health_request_is_one_bounded_get():
+def test_a_redirect_is_not_followed_it_is_the_one_answer_and_not_a_2xx():
+    """One request per build: a health URL that redirects (even to a 2xx) is answered by its 3xx,
+    which is not a 2xx, so the build falls back."""
+    with HealthServer(302, location="/ok") as server:
+        chosen, err = decide(settings(server.url))
+    assert server.hits == 1 and server.paths == ["/healthz"]
+    assert chosen == {"CI_DEPS_PIP_INDEX_URL": "", "CI_DEPS_NPM_REGISTRY": ""}
+    assert len(err.splitlines()) == 1 and "HTTP 302" in err and "public package indexes" in err
+
+
+def test_the_health_request_is_one_bounded_get(monkeypatch):
     seen: list[tuple[str, float | None]] = []
-    real = deps_cache.urllib.request.urlopen
 
-    def fake(url, timeout=None):
-        seen.append((url, timeout))
-        raise OSError("refused")
+    class Opener:
+        def open(self, url, timeout=None):
+            seen.append((url, timeout))
+            raise OSError("refused")
 
-    deps_cache.urllib.request.urlopen = fake
-    try:
-        assert deps_cache.probe("http://127.0.0.1:9/h") == 0
-    finally:
-        deps_cache.urllib.request.urlopen = real
+    handlers: list[tuple] = []
+
+    def build_opener(*hs):
+        handlers.append(hs)
+        return Opener()
+
+    monkeypatch.setattr(deps_cache.urllib.request, "build_opener", build_opener)
+    assert deps_cache.probe("http://127.0.0.1:9/h") == 0
     assert seen == [("http://127.0.0.1:9/h", deps_cache.HEALTH_TIMEOUT)]
     assert 0 < deps_cache.HEALTH_TIMEOUT <= 10
+    (hs,) = handlers
+    assert any(issubclass(h, deps_cache.urllib.request.HTTPRedirectHandler) for h in hs)
 
 
 def elvis(text: str, function: str, params: dict[str, str], env: dict[str, str]) -> str:
@@ -175,6 +198,29 @@ def test_prepare_decides_once_before_anything_reaches_an_index():
     assert images.index("decideDepsCache()") < images.index("ci/jenkins-wheelhouse.sh build")
 
 
+def test_the_images_job_a_build_triggers_takes_that_builds_decision_and_asks_nothing():
+    """On a registry miss Prepare runs the images job: it hands over its own decision (a fallback
+    included, as empty indexes), and the images job uses it without a health request or a site value."""
+    trigger = JENKINSFILE[JENKINSFILE.index("build job: imagesJob()"):]
+    trigger = trigger[: trigger.index("]") + 1]
+    assert "string(name: 'DEPS_PIP_INDEX_URL', value: env.CI_DEPS_PIP_INDEX_URL ?: '')" in trigger
+    assert "string(name: 'DEPS_NPM_REGISTRY', value: env.CI_DEPS_NPM_REGISTRY ?: '')" in trigger
+    assert "booleanParam(name: 'DEPS_DECIDED', value: true)" in trigger
+    assert "DEPS_HEALTH_URL" not in trigger
+    prepare = JENKINSFILE[JENKINSFILE.index("stage('Prepare')"):]
+    assert prepare.index("decideDepsCache()") < prepare.index("prepareImages()")
+    body = IMAGES_JENKINSFILE[IMAGES_JENKINSFILE.index("def decideDepsCache()"):]
+    body = body[: body.index("\n}\n")]
+    inherited = body[body.index("if (params.DEPS_DECIDED) {"):]
+    inherited = inherited[: inherited.index("\n  }\n")]
+    assert body.index("if (params.DEPS_DECIDED) {") < body.index("ci/jenkins-deps-cache.sh")
+    assert "env.CI_DEPS_PIP_INDEX_URL = (params.DEPS_PIP_INDEX_URL ?: '').trim()" in inherited
+    assert "env.CI_DEPS_NPM_REGISTRY = (params.DEPS_NPM_REGISTRY ?: '').trim()" in inherited
+    assert "return" in inherited and "jenkins-deps-cache" not in inherited
+    assert "RALPHD_CI" not in inherited and "depsPipIndexUrl" not in inherited  # no site value
+    assert "booleanParam(name: 'DEPS_DECIDED', defaultValue: false" in IMAGES_JENKINSFILE
+
+
 def test_the_wheelhouse_build_is_given_the_chosen_index_explicitly(tmp_path, monkeypatch):
     script = (REPO / "ci" / "jenkins-wheelhouse.sh").read_text()
     assert '--index-url "${CI_DEPS_PIP_INDEX_URL:-}"' in script
@@ -192,16 +238,16 @@ def test_the_wheelhouse_build_is_given_the_chosen_index_explicitly(tmp_path, mon
     assert "--index-url" not in public
 
 
-def test_the_image_builds_take_the_chosen_indexes_as_build_arguments(tmp_path, monkeypatch):
+def test_the_image_builds_take_the_chosen_registry_as_a_build_argument(tmp_path, monkeypatch):
     script = (REPO / "ci" / "jenkins-images.sh").read_text()
     assert 'CI_DEPS_PIP_INDEX_URL="${CI_DEPS_PIP_INDEX_URL:-}"' in script
     assert 'CI_DEPS_NPM_REGISTRY="${CI_DEPS_NPM_REGISTRY:-}"' in script
     assert "decideDepsCache" in IMAGES_JENKINSFILE
     bases = {"python:3.12-slim-bookworm": "sha256:" + "a" * 64}
 
-    runs = iter(range(10))
+    runs = iter(range(20))
 
-    def build_args(env: dict[str, str]) -> list[str]:
+    def build_args(env: dict[str, str], role: str) -> list[str]:
         for var in images_mod.DEPS_BUILD_ARGS:
             monkeypatch.delenv(var, raising=False)
         for var, value in env.items():
@@ -209,16 +255,46 @@ def test_the_image_builds_take_the_chosen_indexes_as_build_arguments(tmp_path, m
         daemon = FakeDaemon(bases=bases)
         s = ImageSet(Placement.local(), {}, docker=daemon.factory)
         s._work = tmp_path / f"w{next(runs)}"
-        s.plan_job_base(REPO)
-        s.ensure_role(daemon.factory("", "local"), images_mod.JOB_BASE_ROLE)
+        if role == images_mod.JOB_BASE_ROLE:
+            s.plan_job_base(REPO)
+        else:
+            s.plan_lane(role, REPO)
+        s.ensure_role(daemon.factory("", "local"), role)
         (_, args), = daemon.commands("build")
         return args[:-1]  # the context directory is the run's own
 
-    chosen = build_args({"CI_DEPS_PIP_INDEX_URL": CACHE_PIP, "CI_DEPS_NPM_REGISTRY": CACHE_NPM})
-    assert f"PIP_INDEX_URL={CACHE_PIP}" in chosen and f"NPM_REGISTRY={CACHE_NPM}" in chosen
-    public = build_args({})
-    assert not any("PIP_INDEX_URL" in a or "NPM_REGISTRY" in a for a in public)
-    assert build_args({"CI_DEPS_PIP_INDEX_URL": "", "CI_DEPS_NPM_REGISTRY": ""}) == public
+    for role in (images_mod.JOB_BASE_ROLE, "lane-browser"):
+        chosen = build_args({"CI_DEPS_PIP_INDEX_URL": CACHE_PIP, "CI_DEPS_NPM_REGISTRY": CACHE_NPM}, role)
+        assert chosen[chosen.index(f"NPM_REGISTRY={CACHE_NPM}") - 1] == "--build-arg", role
+        assert not any("PIP_INDEX_URL" in a for a in chosen), role  # neither recipe installs from pip's index
+        public = build_args({}, role)
+        assert not any("PIP_INDEX_URL" in a or "NPM_REGISTRY" in a for a in public), role
+        assert build_args({"CI_DEPS_PIP_INDEX_URL": "", "CI_DEPS_NPM_REGISTRY": ""}, role) == public
+
+
+def test_a_published_image_built_through_the_cache_carries_no_provenance_naming_it(tmp_path, monkeypatch):
+    """A buildx provenance attestation records the build arguments: a push with the cache's registry
+    turns it off, a push with the public defaults is the push it always was."""
+    monkeypatch.setenv(images_mod.NO_CACHE_ENV, "1")
+
+    def push(env: dict[str, str]) -> list[str]:
+        for var in images_mod.DEPS_BUILD_ARGS:
+            monkeypatch.delenv(var, raising=False)
+        for var, value in env.items():
+            monkeypatch.setenv(var, value)
+        daemon = FakeDaemon()
+        s = ImageSet(Placement.local(), {}, docker=daemon.factory)
+        s._work = tmp_path / f"p{len(env)}"
+        s.plan_lane("lane-browser", REPO)
+        s._buildx_push(daemon.factory("", "local"), "lane-browser", ["linux/amd64"],
+                       "registry.example.invalid/l2/lane-browser:t")
+        (_, args), = daemon.commands("buildx", "build")
+        return args
+
+    cached = push({"CI_DEPS_NPM_REGISTRY": CACHE_NPM})
+    assert f"NPM_REGISTRY={CACHE_NPM}" in cached and "--provenance=false" in cached
+    public = push({})
+    assert "--provenance=false" not in public and not any("NPM_REGISTRY" in a for a in public)
 
 
 def test_an_argument_only_goes_to_a_dockerfile_that_declares_it(tmp_path):
@@ -228,31 +304,79 @@ def test_an_argument_only_goes_to_a_dockerfile_that_declares_it(tmp_path):
     assert images_mod.deps_build_args(tmp_path, {}) == []
 
 
-def instructions(path: str) -> list[str]:
-    return [st.strip() for st in images_mod._instructions((REPO / path).read_text())]
+def stages(text: str) -> list[dict]:
+    """``text``'s build stages, in order: each its name (or None), the image or stage it is FROM, and its
+    instructions after the FROM."""
+    out: list[dict] = []
+    for st in (st.strip() for st in images_mod._instructions(text)):
+        words = st.split()
+        if words[0].upper() == "FROM":
+            name = words[3] if len(words) >= 4 and words[2].upper() == "AS" else None
+            out.append({"name": name, "from": words[1], "steps": []})
+        else:
+            out[-1]["steps"].append(st)
+    return out
 
 
-def test_the_two_dockerfiles_take_the_indexes_as_args_defaulting_to_the_public_ones():
-    job = instructions("container/Dockerfile")
-    browser = instructions("ci/browser/Dockerfile")
-    assert "ARG PIP_INDEX_URL=https://pypi.org/simple" in job
-    assert "ARG NPM_REGISTRY=https://registry.npmjs.org" in job
-    assert "ARG NPM_REGISTRY=https://registry.npmjs.org" in browser
-    assert not any(st.startswith("ARG PIP_INDEX_URL") for st in browser)  # it installs nothing from pip
-    for name, steps in (("container", job), ("browser", browser)):
-        npm = [st for st in steps if "npm install" in st]
-        assert npm and all('--registry "${NPM_REGISTRY}"' in st for st in npm), name
-        assert not any("registry.npmjs.org" in st for st in steps if st.startswith("RUN")), name
-    pip = [st for st in job if st.startswith("RUN pip install")]
-    assert pip and all('--index-url "${PIP_INDEX_URL}"' in st for st in pip)
+def lineage(all_stages: list[dict]) -> list[dict]:
+    """The final stage and every stage it is built FROM: what the image's config history records (each
+    RUN of these, with the ARGs in scope at that point). A stage only copied from is not in it."""
+    by_name = {st["name"]: st for st in all_stages if st["name"]}
+    chain = [all_stages[-1]]
+    while chain[-1]["from"] in by_name:
+        chain.append(by_name[chain[-1]["from"]])
+    return chain
+
+
+def declared(stage: dict) -> set[str]:
+    return {st.split()[1].split("=", 1)[0] for st in stage["steps"] if st.split()[0].upper() == "ARG"}
+
+
+DOCKERFILES = {
+    "container/Dockerfile": (REPO / "container/Dockerfile").read_text(),
+    "ci/browser/Dockerfile": (REPO / "ci/browser/Dockerfile").read_text(),
+    # the job base ImageSet publishes: container/Dockerfile's head plus the pinned installs
+    "job-base": images_mod.job_base_recipe((REPO / "container/Dockerfile").read_text(), ["fastapi>=0.110"]),
+}
 
 
 @pytest.mark.parametrize("path", ["container/Dockerfile", "ci/browser/Dockerfile"])
-def test_no_dockerfile_keeps_a_cache_value_in_an_env_or_a_label(path):
-    for st in instructions(path):
-        if st.split(None, 1)[0].upper() in ("ENV", "LABEL"):
-            assert "PIP_INDEX_URL" not in st and "NPM_REGISTRY" not in st and "index" not in st.lower(), st
-            assert "CI_DEPS" not in st and "${" not in st, st
+def test_the_two_dockerfiles_take_the_registry_as_an_arg_defaulting_to_the_public_one(path):
+    all_stages = stages(DOCKERFILES[path])
+    npm = [st for st in all_stages if "ARG NPM_REGISTRY=https://registry.npmjs.org" in st["steps"]]
+    assert len(npm) == 1 and npm[0]["name"], f"{path}: one named stage declares the registry ARG"
+    installs = [(stage["name"], st) for stage in all_stages for st in stage["steps"] if "npm install" in st]
+    assert installs and all(name == npm[0]["name"] for name, _ in installs), path
+    assert all('--registry "${NPM_REGISTRY}"' in st for _, st in installs), path
+    assert not any("registry.npmjs.org" in st for stage in all_stages for st in stage["steps"]
+                   if st.startswith("RUN")), path
+    copies = [st for st in all_stages[-1]["steps"] if st.startswith(f"COPY --from={npm[0]['name']} ")]
+    assert copies, f"{path}: the image copies the installed packages out of the npm stage"
+    assert "PIP_INDEX_URL" not in DOCKERFILES[path]  # pip installs here keep pip's default, the public index
+
+
+@pytest.mark.parametrize("path", list(DOCKERFILES))
+def test_no_cache_value_reaches_the_image_config_history_env_or_labels(path):
+    """A build argument is recorded, with its value, in the history of every RUN of the stage that
+    declares it, and an image's history is its final stage's lineage. So neither index argument is
+    declared anywhere in that lineage, and no ENV or LABEL names one."""
+    chain = lineage(stages(DOCKERFILES[path]))
+    for stage in chain:
+        assert not declared(stage) & {"NPM_REGISTRY", "PIP_INDEX_URL"}, (path, stage["name"])
+        for st in stage["steps"]:
+            if st.split(None, 1)[0].upper() in ("ENV", "LABEL"):
+                assert "PIP_INDEX_URL" not in st and "NPM_REGISTRY" not in st and "index" not in st.lower(), st
+                assert "CI_DEPS" not in st and "${" not in st, st
+    assert any("NPM_REGISTRY" in declared(st) for st in stages(DOCKERFILES[path])), path
+
+
+def test_the_job_recipe_splits_at_the_checkout_not_at_a_copy_out_of_a_stage():
+    head, tail = images_mod.split_job_recipe(DOCKERFILES["container/Dockerfile"])
+    assert tail.startswith("COPY --chown=agent:agent . /opt/ralphd")
+    assert "COPY --from=npm-packages" in head
+    assert not any(images_mod._copies_context(st) for st in images_mod._instructions(head))
+    assert images_mod._copies_context("COPY . /opt/x\n") and images_mod._copies_context("ADD a b\n")
+    assert not images_mod._copies_context("COPY --from=npm-packages /a /b\n")
 
 
 def test_the_hash_inputs_of_the_wheelhouse_and_the_images_exclude_the_index_settings(tmp_path, monkeypatch):

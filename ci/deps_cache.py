@@ -11,9 +11,9 @@ this once per build:
 
   * neither index is configured: nothing is asked, the public indexes are used;
   * an index is configured and there is no health URL: the cache is used unchecked;
-  * an index is configured and a health URL too: one bounded GET. A 2xx uses the cache for the whole
-    build. Anything else (another status, a refused or timed-out connection) logs one line and uses
-    the public indexes for the whole build.
+  * an index is configured and a health URL too: one bounded GET, a redirect never followed. A 2xx
+    uses the cache for the whole build. Anything else (a 3xx, another status, a refused or timed-out
+    connection) logs one line and uses the public indexes for the whole build.
 
 `decide` prints `CI_DEPS_PIP_INDEX_URL=<url>` and `CI_DEPS_NPM_REGISTRY=<url>` (empty: the public
 index). The wheelhouse build, ImageSet and the Dockerfiles take only these two chosen values,
@@ -46,10 +46,18 @@ class Decision:
     requested: bool  # a health request was made
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: the health check is ONE request, and a 3xx is its answer (not a 2xx)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, PLR0913
+        return None
+
+
 def probe(url: str, timeout: float = HEALTH_TIMEOUT) -> int:
-    """The HTTP status of one GET of ``url``; 0 when nothing answered."""
+    """The HTTP status of one GET of ``url``, redirects not followed; 0 when nothing answered."""
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - http(s) from the site's own setting
+        with opener.open(url, timeout=timeout) as resp:  # http(s) from the site's own setting
             return int(resp.status)
     except urllib.error.HTTPError as err:
         return int(err.code)

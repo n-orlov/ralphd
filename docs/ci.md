@@ -244,7 +244,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `SHARD_COUNT` | empty | an explicit shard count per selection; beats the target |
 | `IMAGE_REGISTRY` | empty | the registry the images job publishes the heavy images to and every agent pulls them from (anonymously: this pipeline never pushes); empty means Prepare builds everything on one node, nothing is pushed and the stages that run the images queue on `DOCKER_AGENT_LABEL` |
 | `WHEELHOUSE_DIR` | empty | the directory wheelhouses are cached under on each agent, outside the job workspace (every node block removes its workspace when it ends); empty means `.ralphd-wheelhouse` beside the agent's job workspaces |
-| `DEPS_PIP_INDEX_URL` | empty (`RALPHD_CI_PIP_INDEX_URL`) | the pip index of the site's dependency cache that the wheelhouse build and the image builds use while the cache is healthy (see "The dependency cache"); empty means the site's `RALPHD_CI_PIP_INDEX_URL`, else the public index |
+| `DEPS_PIP_INDEX_URL` | empty (`RALPHD_CI_PIP_INDEX_URL`) | the pip index of the site's dependency cache that the wheelhouse build uses while the cache is healthy (see "The dependency cache"); empty means the site's `RALPHD_CI_PIP_INDEX_URL`, else the public index |
 | `DEPS_NPM_REGISTRY` | empty (`RALPHD_CI_NPM_REGISTRY`) | the npm registry of that cache, used by the image builds; empty means the site's `RALPHD_CI_NPM_REGISTRY`, else the public registry |
 | `DEPS_HEALTH_URL` | empty (`RALPHD_CI_DEPS_HEALTH_URL`) | the URL Prepare asks once to learn whether the cache is up (2xx: yes); empty means the site's `RALPHD_CI_DEPS_HEALTH_URL`, else a configured cache is used unchecked |
 
@@ -777,29 +777,42 @@ decide` in a container of the pinned python image on the host network, before th
 
 - neither an index nor a registry is configured: no request is made and the public indexes are used;
 - a cache is configured and no health URL is: the cache is used, unchecked;
-- both are configured: one GET of the health URL, bounded to 10 seconds. A 2xx uses the cache for the whole build.
-  Any other status, a refused or timed-out connection, or a check that could not run logs one fallback line
-  (`dependency cache: health check failed (...); this build uses the public package indexes`) and the whole build
-  uses the public indexes. A retried Prepare keeps the first decision, so the build asks once. The images job
-  (`ci/images.Jenkinsfile`) is a build of its own and takes the same decision on its first node.
+- both are configured: one GET of the health URL, bounded to 10 seconds, a redirect never followed (a 3xx is the
+  answer, and it is not a 2xx). A 2xx uses the cache for the whole build. Any other status, a refused or timed-out
+  connection, or a check that could not run logs one fallback line (`dependency cache: health check failed (...);
+  this build uses the public package indexes`) and the whole build uses the public indexes. A retried Prepare keeps
+  the first decision, so the build asks once.
+
+The images job (`ci/images.Jenkinsfile`) is a build of its own. When Prepare runs it on a registry miss, Prepare
+hands over its decision as the `DEPS_PIP_INDEX_URL` and `DEPS_NPM_REGISTRY` parameters with `DEPS_DECIDED` set, and
+the images job uses them as they are: no health request, no site value, and an empty index is the public one, so a
+build that fell back stays on the public indexes in the job it triggers. Run on its own (no `DEPS_DECIDED`), the
+images job takes its own decision once, on its first node, the same way.
 
 The decision is two environment values for every later step, `CI_DEPS_PIP_INDEX_URL` and `CI_DEPS_NPM_REGISTRY`
 (empty: the public index). They are passed explicitly to the four install paths:
 
 - the wheelhouse: `ci/jenkins-wheelhouse.sh build` gives `ci/wheelhouse.py build` `--index-url` (and runs that
   container on the host network when it is set);
-- the images: `ci/jenkins-images.sh` hands both to ImageSet, which adds `--build-arg PIP_INDEX_URL=...` and
-  `--build-arg NPM_REGISTRY=...` to each build whose Dockerfile declares the ARG, in `ci/images.Jenkinsfile` as well
-  as in Prepare's image step;
-- `container/Dockerfile` (the job image, whose pip and npm installs) and `ci/browser/Dockerfile` (its npm install)
-  take `ARG PIP_INDEX_URL` and `ARG NPM_REGISTRY`, defaulting to `https://pypi.org/simple` and
+- the images: `ci/jenkins-images.sh` hands both to ImageSet, which adds `--build-arg NPM_REGISTRY=...` (and
+  `--build-arg PIP_INDEX_URL=...`) to each build whose Dockerfile declares that ARG, in `ci/images.Jenkinsfile` as
+  well as in Prepare's image step. A pushed build that carries one is pushed with `--provenance=false`, because a
+  provenance attestation records the build arguments;
+- `container/Dockerfile` (the job image, and the job base ImageSet derives from its head) and `ci/browser/Dockerfile`
+  run their npm installs in a stage of their own, `npm-packages`, which takes `ARG NPM_REGISTRY` defaulting to
   `https://registry.npmjs.org`, so a build with no argument, a local `docker build` and the published product image
-  use the public indexes. Neither Dockerfile copies an argument into an `ENV` or a `LABEL`.
+  use the public registry. The image copies the installed packages out of that stage (`COPY --from=npm-packages`
+  into node's global prefix, `/usr`). A build argument is recorded with its value in the history of every `RUN` of
+  the stage that declares it, and an image's history is its final stage's lineage: only the `npm-packages` stage
+  declares the registry, so a cache URL never reaches the image's config (its history, `ENV` or `LABEL`), and the
+  npm lockfile that records where each package came from is left behind with that stage. The Dockerfiles' pip
+  installs keep pip's default, the public index (the wheelhouse is CI's pip path).
 
 Neither setting is a hash input: the wheelhouse's lock hash (`ci/wheelhouse.py key`) and an image's tag
 (`tree_hash`, the Dockerfile and the context) are the same with or without a cache, so a cache never splits a tag or
 a wheelhouse. `tests/component/docs/test_ci_deps_cache.py` pins the decision (healthy, down, not configured,
-parameter over site value), the ARG defaults, the absence of `ENV`/`LABEL`, and the hash inputs. The Prepare
+parameter over site value, a redirect not followed), the images job taking Prepare's decision, the ARG defaults,
+the final stage's lineage declaring no index argument and no `ENV`/`LABEL` naming one, and the hash inputs. The Prepare
 fallback is shown by a build of the gate with an unreachable `DEPS_HEALTH_URL` while a cache is configured: its
 console carries the fallback line and the build is green on the public indexes.
 

@@ -51,9 +51,18 @@ def depsHealthUrl() {
 // it is configured and its one bounded health request answered 2xx, or when no health URL is set. Anything
 // else logs one fallback line and the whole build uses the public indexes. Sets CI_DEPS_PIP_INDEX_URL and
 // CI_DEPS_NPM_REGISTRY for every later node of the build (the wheelhouse, the images); empty means the public index.
-// Any later node of the build keeps the first decision.
+// Any later node of the build keeps the first decision. Triggered with DEPS_DECIDED (the Jenkinsfile's Prepare, on
+// a registry miss), the build takes the parent's decision as it is and makes no request of its own.
 def decideDepsCache() {
   if (env.CI_DEPS_DECIDED == 'true') {
+    return
+  }
+  if (params.DEPS_DECIDED) {
+    // Triggered by a build that already decided (the Jenkinsfile's Prepare): its choice, as it is. No health
+    // request and no site value: an empty index is the public one, so a parent's fallback stays a fallback.
+    env.CI_DEPS_PIP_INDEX_URL = (params.DEPS_PIP_INDEX_URL ?: '').trim()
+    env.CI_DEPS_NPM_REGISTRY = (params.DEPS_NPM_REGISTRY ?: '').trim()
+    env.CI_DEPS_DECIDED = 'true'
     return
   }
   def chosen = [CI_DEPS_PIP_INDEX_URL: '', CI_DEPS_NPM_REGISTRY: '']
@@ -231,6 +240,8 @@ pipeline {
            description: 'The npm registry of the site dependency cache the images build from. Empty: the site default (RALPHD_CI_NPM_REGISTRY), else the public registry')
     string(name: 'DEPS_HEALTH_URL', defaultValue: '',
            description: 'A URL that answers 2xx while the dependency cache is up. The build asks it once; anything else uses the public indexes for the whole build. Empty: the site default (RALPHD_CI_DEPS_HEALTH_URL), else a configured cache is used unchecked')
+    booleanParam(name: 'DEPS_DECIDED', defaultValue: false,
+                 description: 'Set by the build that triggers this job: DEPS_PIP_INDEX_URL and DEPS_NPM_REGISTRY are that build\'s own dependency-cache decision, used as they are (empty: the public index), with no health check and no site default')
   }
 
   triggers {

@@ -1,23 +1,35 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS system
 
 # system deps + node 22 (pi >=0.75 requires node >=22.19; with an older node,
 # npm silently resolves an ancient pi version — pin both to fail loudly instead)
-ARG PI_VERSION=0.84.1
-# The package indexes. CI builds against a site's dependency cache when its health check passed
-# (docs/ci.md "The dependency cache"): the chosen index arrives as a build argument, defaulting to the
-# public one. An ARG only: no ENV and no LABEL carries it, so no image names a cache.
-ARG PIP_INDEX_URL=https://pypi.org/simple
-ARG NPM_REGISTRY=https://registry.npmjs.org
-ARG CODEX_VERSION=0.171.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git curl ca-certificates jq ripgrep procps \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g --registry "${NPM_REGISTRY}" \
+# The npm packages, installed in a stage of their own and copied into the image below.
+# The npm registry is a build argument defaulting to the public one: CI passes a site's
+# dependency cache when its health check passed (docs/ci.md "The dependency cache"). Only
+# this stage declares it, and the image's history is the final stage's, so a cache URL
+# never reaches the image's config (history, ENV or LABEL). The hidden lockfile, which
+# records where each package came from, is left behind with the stage.
+FROM system AS npm-packages
+ARG PI_VERSION=0.84.1
+ARG CODEX_VERSION=0.171.0
+ARG PLAYWRIGHT_CLI_VERSION=0.1.14
+ARG NPM_REGISTRY=https://registry.npmjs.org
+RUN npm install -g --prefix /opt/npm-global --registry "${NPM_REGISTRY}" \
         "@earendil-works/pi-coding-agent@${PI_VERSION}" \
-        "@openai/codex@${CODEX_VERSION}"
+        "@openai/codex@${CODEX_VERSION}" \
+        "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
+    && rm -f /opt/npm-global/lib/node_modules/.package-lock.json
+
+FROM system
+# node's own global prefix is /usr: the packages and their (relative) bin links land
+# exactly where a plain `npm install -g` puts them
+COPY --from=npm-packages /opt/npm-global/lib/node_modules/ /usr/lib/node_modules/
+COPY --from=npm-packages /opt/npm-global/bin/ /usr/bin/
 
 # static docker CLI (client only — no daemon, no containerd, no buildx).
 # Used with `ralphctl start --allow-docker`, which mounts the host docker
@@ -44,10 +56,8 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
 # bundled with @playwright/cli instead of downloading another copy.
 # Google Chrome has no Linux arm64 build, so on arm64 Playwright's Chromium is
 # installed instead and linked at the paths `chrome` would have had.
-ARG PLAYWRIGHT_CLI_VERSION=0.1.14
-RUN npm install -g --registry "${NPM_REGISTRY}" \
-        "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
-    && cd "$(npm root -g)/@playwright/cli" \
+# The package itself comes from the npm-packages stage above.
+RUN cd "$(npm root -g)/@playwright/cli" \
     && npx playwright install-deps chromium \
     && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
       amd64) npx playwright install chrome ;; \
@@ -67,9 +77,7 @@ RUN useradd -m -u 1000 -s /bin/bash agent \
     && chown -R agent:agent /workspace /run/ralphd /home/agent
 
 COPY --chown=agent:agent . /opt/ralphd
-# a new stage of a split build (the heavy head is another image) declares the index again
-ARG PIP_INDEX_URL=https://pypi.org/simple
-RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" /opt/ralphd
+RUN pip install --no-cache-dir /opt/ralphd
 
 # opentelemetry-api 1.46.0 made the logger-provider arguments of _logs.get_logger
 # keyword-only, and fastapi's native telemetry (0.165.x) still calls it
@@ -78,7 +86,7 @@ RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" /opt/ralphd
 # fastapi ships a fix; tests/component/install/test_packaging_metadata.py
 # checks the bound is still on this line.
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.187
-RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" "opentelemetry-api<1.46"
+RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" "opentelemetry-api<1.46"
 
 # Requirement I (#48): NO `USER agent` here, on purpose. The engine starts as
 # root and immediately drops its *effective* uid to `agent` while keeping root

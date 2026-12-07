@@ -1380,8 +1380,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> fast 11732.
     # +19 tests / +1 module (tests/component/docs/test_ci_deps_cache.py: the site dependency cache), measured
     # `-m fast --collect-only` -> 11739/636, `-m smoke` -> 9687/505.
-    "fast": {"tests": 11739, "modules": 636},
-    "smoke": {"tests": 9687, "modules": 505},
+    # +6 cases (test_ci_deps_cache.py: a redirect not followed, the images job taking Prepare's decision,
+    # no provenance on a cached push, the stage lineage of the two Dockerfiles and the job base, the recipe
+    # split at the checkout), measured the same way -> fast 11745, smoke 9693.
+    "fast": {"tests": 11745, "modules": 636},
+    "smoke": {"tests": 9693, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1584,7 +1587,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # both -> 10089.
     # +1 case: a shard's stage opened inside its node (the fixed stage order's planted arm) -> 10090.
     # +19 tests / +1 module (test_ci_deps_cache.py), measured `-m component --collect-only` -> 10097/552.
-    "component": {"tests": 10097, "modules": 552},
+    # +6 cases (test_ci_deps_cache.py: the redirect, the images job, provenance, the stage lineage, the
+    # split), measured the same way -> 10103.
+    "component": {"tests": 10103, "modules": 552},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
