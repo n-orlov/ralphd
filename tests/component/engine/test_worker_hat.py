@@ -100,7 +100,7 @@ from ralphd.engine.state import (
     task_failure_kind,
     task_is_actionable,
 )
-from tests.conftest import supervisor_with_runner
+from tests.conftest import answer_dead_end_parks, supervisor_with_runner
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -231,7 +231,9 @@ _fv_supervisor = supervisor_with_runner(
 
 def _fv_run(root: Path, handlers: dict, **cfg_kw) -> tuple[LoopSupervisor, str]:
     RunDir(root=root).update_status(state="starting")
-    sup = _fv_supervisor(root, handlers, **cfg_kw)
+    # v0.41 A.4: under `dead_end: pause` the exhausted task parks the run;
+    # the operator answers it and the flow carries on as before.
+    sup = answer_dead_end_parks(_fv_supervisor(root, handlers, **cfg_kw))
     return sup, asyncio.run(sup._run_job_core())
 
 

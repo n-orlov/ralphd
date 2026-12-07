@@ -30,6 +30,7 @@ import json
 import os
 import select
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -355,6 +356,40 @@ def engine_exit_timeout_diagnostic(run, timeout: float, *, tail: int = 20) -> st
         f"F.3 (#216): this dump is the obligation; reproducing the CI flake "
         f"is not -- ~100+ hunt attempts including on the real CI host never "
         f"reproduced it, and that is not grounds to reject this diagnosis.")
+
+
+# --- a fake operator for a dead-end park (v0.41 A.4) -----------------------
+
+DEAD_END_QUESTION_KIND = "dead_end"
+
+
+def answer_dead_end_parks(run, interval: float = 0.05) -> threading.Thread:
+    """A fake operator for an engine subprocess: a daemon thread that, until
+    the engine exits, answers every `dead_end` park it reads on
+    `status.json` (`state: awaiting_input`, `inputQuestion.kind: dead_end`)
+    with `POST /answer` and no options -- what `ralphctl answer <run>` sends.
+    Any other park is left alone. Under the default `dead_end: resolve`
+    nothing parks on a dead end it can fall back from, so the thread never
+    acts and the flow is exactly the one it was without it."""
+    def operate() -> None:
+        while run.proc.poll() is None:
+            current = status(run)
+            question = current.get("inputQuestion")
+            if (current.get("state") == "awaiting_input"
+                    and isinstance(question, dict)
+                    and question.get("kind") == DEAD_END_QUESTION_KIND):
+                # A 200 releases the park before it returns; a refusal (the
+                # park already left) is read again on the next pass.
+                try:
+                    run.api("POST", "/answer", {}, expect_error=True)
+                except OSError:
+                    pass
+            time.sleep(interval)
+
+    thread = threading.Thread(target=operate, name="dead-end-operator",
+                              daemon=True)
+    thread.start()
+    return thread
 
 
 def status(run) -> dict:
