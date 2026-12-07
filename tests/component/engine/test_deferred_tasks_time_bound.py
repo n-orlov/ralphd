@@ -1,0 +1,509 @@
+"""Decision 10 / D.1, D.5, E.6: the release conditions of a deferral are
+independent. A worker may wait on tasks AND a time bound with no command
+(`untilTasks` with `deferredUntil`, or with a time-string `until`); the bound is
+validated, persisted as `deferredUntil` and releases the deferral
+(`releasedBy: timeout`). `POST /tasks/{id}/undefer` recognises a deferral that
+waits only on tasks, queues the release without writing state, and the loop
+releases it once (`releasedBy: operator`), removing only the `dependsOn` edges
+the deferral itself added. A dead task among those added edges neither masks an
+alternate release trigger nor parks the plan as unreachable while that trigger
+is still live; ordinary required dependencies still gate selection.
+
+Fake hats, a fake clock and a scripted poll runner: nothing sleeps.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import re
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ralphd.engine import transitions
+from ralphd.engine.api import create_app
+from ralphd.engine.deferral_poll import PollResult
+from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.runner import IterationResult
+from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
+from tests.conftest import scripted_supervisor
+
+M = "001"
+ORD = "002"
+FIX = "003"
+OTHER = "004"
+CMD = "test -f build/done.marker"
+REASON = "the measurement is red; fixing it is its own work"
+NOW = 1_900_000_000.0
+
+
+def _at(seconds: float) -> str:
+    return utc_from_epoch(NOW + seconds)
+
+
+def _ok(text: str) -> IterationResult:
+    r = IterationResult(exit_code=0)
+    r.final_text = text
+    r.duration_s = 5.0
+    r.usage = {"input": 10, "output": 5, "totalTokens": 15}
+    return r
+
+
+def _reply(payload: dict) -> IterationResult:
+    return _ok("waiting.\n" + json.dumps(payload))
+
+
+def _complete(tid: str) -> IterationResult:
+    return _ok(json.dumps({"verdict": "complete", "task_id": tid}))
+
+
+def _assigned(prompt: str) -> str:
+    return re.search(r"- \*\*id\*\*: (\S+)", prompt).group(1)
+
+
+def _complete_assigned(sup, prompt) -> IterationResult:
+    return _complete(_assigned(prompt))
+
+
+def _verified(sup, prompt) -> IterationResult:
+    return _ok(json.dumps({"verdict": "verified"}))
+
+
+def _row(tid, status="pending", **over) -> dict:
+    row = {"id": tid, "title": f"task {tid}", "status": status,
+           "successCriteria": f"{tid} works"}
+    row.update(over)
+    return row
+
+
+class Clock:
+    def __init__(self, now: float = NOW):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Polls:
+    def __init__(self, *script):
+        self.script = list(script)
+        self.calls = 0
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        self.calls += 1
+        step = self.script[min(self.calls - 1, len(self.script) - 1)]
+        return PollResult(*step)
+
+
+_supervisor = scripted_supervisor(run_id="time-bound", iterations=30,
+                                  max_approaches=1, vigilant=False,
+                                  on_complete="exit",
+                                  infra_outage_budget_s=1000.0)
+
+
+def _sup(root: Path, handlers: dict, tasks: list[dict], clock: Clock,
+         polls: Polls | None = None, **cfg) -> LoopSupervisor:
+    RunDir(root=root).update_status(state="starting")
+    sup = _supervisor(root, handlers, **cfg)
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
+    sup.iterations_used = 1
+    sup._now_epoch = clock  # type: ignore[method-assign]
+    sup._deadline_epoch = NOW + 10**9
+    sup._poll_runner = polls or Polls((1, False, "no"))
+    return sup
+
+
+def _go(sup: LoopSupervisor) -> str:
+    return asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+
+
+def _events(root: Path, *names: str) -> list[dict]:
+    p = root / "events.jsonl"
+    if not p.exists():
+        return []
+    rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+    return [r for r in rows if r.get("type") in names]
+
+
+def _rec(sup: LoopSupervisor, tid: str = M) -> dict:
+    return next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == tid)
+
+
+def _released(sup: LoopSupervisor) -> list[tuple[str, str]]:
+    return [(e["taskId"], e["releasedBy"]) for e in
+            _events(sup.run.root, "task.deferral_released")]
+
+
+# -- the contract: a task wait and a time bound, with no dummy command ---------
+
+
+def _report(**extra) -> dict:
+    return {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
+            **extra}
+
+
+@pytest.mark.parametrize("extra", [
+    {"deferredUntil": "2099-01-01T00:00:00Z"},
+    {"until": "2099-01-01T00:00:00Z"},
+    {"until": {"cmd": CMD, "pollEvery": "30s", "max": "5m"},
+     "deferredUntil": "2099-01-01T00:00:00Z"},
+    {},
+], ids=["deferredUntil", "string-until", "condition-and-time", "tasks-only"])
+def test_untiltasks_combines_with_a_time_bound_without_a_command(extra):
+    assert transitions.worker_deferred_report_errors(_report(**extra)) == []
+
+
+@pytest.mark.parametrize("extra,needle", [
+    ({"deferredUntil": "soon"}, "deferredUntil"),
+    ({"deferredUntil": "  "}, "deferredUntil"),
+    ({"until": "tomorrow-ish"}, "until"),
+    ({"until": "2099-01-01T00:00:00Z",
+      "deferredUntil": "2099-01-02T00:00:00Z"}, "deferredUntil"),
+    ({"until": 5}, "until"),
+])
+def test_a_malformed_time_bound_beside_untiltasks_is_refused(extra, needle):
+    errors = transitions.worker_deferred_report_errors(_report(**extra))
+    assert errors and needle in errors[0]
+
+
+@pytest.mark.parametrize("extra", [
+    {"deferredUntil": "2099-01-01T00:00:00Z"},
+    {"until": "2099-01-01T00:00:00Z"},
+], ids=["deferredUntil", "string-until"])
+def test_the_bound_is_persisted_and_the_wait_stays_behind_the_tasks(
+        tmp_path, extra):
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               Clock())
+    extra = {k: _at(300) for k in extra}
+    assert sup._apply_worker_deferred_report(_report(**extra), M) == []
+    m = _rec(sup)
+    assert m["status"] == "pending"
+    assert m["deferredUntil"] == _at(300)
+    assert m["deferredBehind"] == [FIX] and m["dependsOn"] == [FIX]
+    assert m["deferredBehindAdded"] == [FIX]
+    assert "deferredCondition" not in m
+
+
+def test_a_bound_past_the_job_deadline_is_refused_and_writes_nothing(tmp_path):
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               Clock())
+    sup._deadline_epoch = NOW + 100
+    errors = sup._apply_worker_deferred_report(
+        _report(deferredUntil=_at(500)), M)
+    assert errors and "deadline" in errors[0]
+    assert "deferredBehind" not in _rec(sup)
+    assert _rec(sup)["status"] == "in-progress"
+
+
+# -- the bound releases the deferral -----------------------------------------
+
+
+def _timed_tasks(**m_over) -> list[dict]:
+    return [_row(M, "pending", dependsOn=[ORD, FIX], deferredBehind=[FIX],
+                 deferredBehindAdded=[FIX], deferredReason=REASON,
+                 deferredUntil=_at(300), **m_over),
+            _row(ORD, "validated"), _row(FIX, "pending")]
+
+
+def test_the_bound_passing_releases_by_timeout_dropping_only_added_edges(
+        tmp_path):
+    clock = Clock(NOW + 301)
+    sup = _sup(tmp_path / "run", {}, _timed_tasks(), clock)
+    assert sup._apply_deferred_behind_releases() == [M]
+    m = _rec(sup)
+    assert m["dependsOn"] == [ORD]
+    assert not {"deferredUntil", "deferredBehind", "deferredBehindAdded",
+                "deferredReason"} & set(m)
+    assert _released(sup) == [(M, "timeout")]
+    assert sup._apply_deferred_behind_releases() == []
+    assert _released(sup) == [(M, "timeout")]
+
+
+def test_before_the_bound_nothing_is_released(tmp_path):
+    sup = _sup(tmp_path / "run", {}, _timed_tasks(), Clock(NOW + 299))
+    assert sup._apply_deferred_behind_releases() == []
+    assert _rec(sup)["dependsOn"] == [ORD, FIX]
+    assert _released(sup) == []
+
+
+def test_an_ordinary_dependency_still_gates_after_the_bound_releases(tmp_path):
+    tasks = _timed_tasks()
+    tasks[1]["status"] = "pending"  # ORD, an ordinary edge, is not done
+    sup = _sup(tmp_path / "run", {}, tasks, Clock(NOW + 301))
+    sup._apply_deferred_behind_releases()
+    assert _rec(sup)["dependsOn"] == [ORD]
+    from ralphd.engine import scheduler
+    picked = scheduler.select_next_task(sup.run.read_tasks()["tasks"])
+    assert picked is not None and picked["id"] != M
+
+
+def test_a_bound_beside_tasks_in_a_full_run_releases_by_timeout(tmp_path):
+    """001 defers behind 003 (proposed in the report) with a bound at +300s;
+    003's first attempt ends with the clock at +301s and the work unfinished:
+    001 is released by the bound, once."""
+    clock = Clock()
+    order: list[str] = []
+
+    def defer(sup, prompt):
+        order.append(M)
+        return _reply(_report(
+            deferredUntil=_at(300),
+            proposed_tasks=[{"id": FIX, "title": "fix it",
+                             "successCriteria": "it is fixed"}]))
+
+    def worker(sup, prompt):
+        tid = _assigned(prompt)
+        order.append(tid)
+        if tid == FIX and order.count(FIX) == 1:
+            clock.now = NOW + 301
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        return _complete(tid)
+
+    sup = _sup(tmp_path / "run", {"worker": [defer, worker, worker, worker],
+                                   "review": [_verified]},
+               [_row(M, "in-progress")], clock)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    # the unfinished 003 is still in progress, so it is picked up again
+    # first; 001 was released by the bound and runs after it
+    assert order == [M, FIX, FIX, M], order
+    assert _released(sup) == [(M, "timeout")]
+    assert not _events(sup.run.root, "task.undeferred")
+    assert _rec(sup)["status"] == "completed"
+    assert FIX not in (_rec(sup).get("dependsOn") or [])
+
+
+def test_the_tasks_finishing_before_the_bound_still_release_by_tasks(
+        tmp_path):
+    tasks = _timed_tasks()
+    tasks[2]["status"] = "validated"
+    sup = _sup(tmp_path / "run", {}, tasks, Clock(NOW + 100))
+    assert sup._apply_deferred_behind_releases() == [M]
+    assert _released(sup) == [(M, "tasks")]
+    assert _rec(sup)["dependsOn"] == [ORD, FIX]
+
+
+# -- the operator's undefer of a task-only wait ------------------------------
+
+
+def _route(sup: LoopSupervisor, tid: str = M) -> tuple[int, dict]:
+    async def post():
+        app = create_app(sup.cfg, sup.run, sup)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://engine") as client:
+            resp = await client.post(f"/tasks/{tid}/undefer")
+        return resp.status_code, resp.json()
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, post()).result(timeout=10)
+
+
+def _task_only() -> list[dict]:
+    return [_row(M, "pending", dependsOn=[ORD, FIX], deferredBehind=[FIX],
+                 deferredBehindAdded=[FIX], deferredReason=REASON),
+            _row(ORD, "validated"), _row(FIX, "pending")]
+
+
+def test_the_route_accepts_a_task_only_wait_and_writes_no_state(tmp_path):
+    sup = _sup(tmp_path / "run", {}, _task_only(), Clock())
+    before = sup.run.tasks_file.read_bytes()
+    assert _route(sup) == (200, {"undeferring": True, "taskId": M})
+    assert sup.run.tasks_file.read_bytes() == before
+    assert sup._undefer_requests == [M]
+    assert _events(sup.run.root, "task.undeferred",
+                   "task.deferral_released") == []
+
+
+def test_the_loop_releases_a_task_only_wait_once_by_operator(tmp_path):
+    sup = _sup(tmp_path / "run", {}, _task_only(), Clock())
+    _route(sup)
+    assert sup._apply_undefer_requests() == [M]
+    m = _rec(sup)
+    assert m["dependsOn"] == [ORD]
+    assert not {"deferredBehind", "deferredBehindAdded",
+                "deferredReason"} & set(m)
+    assert _released(sup) == [(M, "operator")]
+    (undeferred,) = _events(sup.run.root, "task.undeferred")
+    assert undeferred["by"] == "operator" and undeferred["taskId"] == M
+    assert sup._apply_undefer_requests() == []
+    assert sup._apply_deferred_behind_releases() == []
+    assert _released(sup) == [(M, "operator")]
+
+
+def test_the_route_still_refuses_a_task_that_is_not_deferred(tmp_path):
+    sup = _sup(tmp_path / "run", {}, [_row(M), _row(FIX)], Clock())
+    assert _route(sup)[0] == 409
+    assert _route(sup, "999")[0] == 404
+    assert sup._undefer_requests == []
+
+
+def test_a_task_waiting_on_tasks_is_released_in_a_full_run_by_the_route(
+        tmp_path):
+    """001 waits on 004 alone; a fake hat POSTs the real route while 004 is
+    being worked: 001 is released by the operator, once, before 004 is done."""
+    clock = Clock()
+    answers: list[tuple[int, dict]] = []
+    order: list[str] = []
+
+    def defer(sup, prompt):
+        order.append(M)
+        return _reply(_report(untilTasks=[OTHER]))
+
+    def worker(sup, prompt):
+        tid = _assigned(prompt)
+        order.append(tid)
+        if tid == OTHER and not answers:
+            answers.append(_route(sup))
+            return _ok(json.dumps({"verdict": "no_verdict"}))
+        return _complete(tid)
+
+    sup = _sup(tmp_path / "run", {"worker": [defer, worker, worker, worker],
+                                   "review": [_verified]},
+               [_row(M, "in-progress"), _row(OTHER)], clock)
+    state = _go(sup)
+    assert state == "succeeded", sup.run.read_status()
+    assert answers == [(200, {"undeferring": True, "taskId": M})]
+    assert _released(sup) == [(M, "operator")]
+    assert len(_events(sup.run.root, "task.undeferred")) == 1
+    assert order == [M, OTHER, OTHER, M], order
+
+
+@pytest.mark.parametrize("consumers", [
+    ("undefer", "behind"), ("behind", "undefer")])
+def test_an_undefer_before_the_bound_releases_by_operator_only(
+        tmp_path, consumers):
+    clock = Clock(NOW + 10)
+    sup = _sup(tmp_path / "run", {}, _timed_tasks(), clock)
+    sup.request_undefer(M)  # accepted at +10s
+    clock.now = NOW + 301   # observed after the +300s bound
+    for step in consumers:
+        if step == "undefer":
+            sup._apply_undefer_requests()
+        else:
+            sup._apply_deferred_behind_releases()
+    assert _released(sup) == [(M, "operator")]
+    assert len(_events(sup.run.root, "task.undeferred")) == 1
+    assert _rec(sup)["dependsOn"] == [ORD]
+
+
+@pytest.mark.parametrize("consumers", [
+    ("undefer", "behind"), ("behind", "undefer")])
+def test_an_undefer_after_the_bound_loses_to_the_timeout(tmp_path, consumers):
+    clock = Clock(NOW + 301)
+    sup = _sup(tmp_path / "run", {}, _timed_tasks(), clock)
+    sup.request_undefer(M)  # accepted at +301s, after the bound
+    for step in consumers:
+        if step == "undefer":
+            sup._apply_undefer_requests()
+        else:
+            sup._apply_deferred_behind_releases()
+    assert _released(sup) == [(M, "timeout")]
+    assert not _events(sup.run.root, "task.undeferred")
+    assert sup._undefer_requests == []
+
+
+# -- a dead deferral-added dependency ----------------------------------------
+
+
+def _dead_added(dead="skipped", **m_over) -> list[dict]:
+    return [_row(M, "pending", dependsOn=[FIX], deferredBehind=[FIX],
+                 deferredBehindAdded=[FIX], deferredReason=REASON, **m_over),
+            _row(FIX, dead)]
+
+
+@pytest.mark.parametrize("dead", ["skipped", "failed"])
+def test_a_dead_added_dependency_with_no_other_trigger_is_unreachable(dead):
+    blocked, dead_ids = LoopSupervisor._unreachable_task_ids(
+        {"tasks": _dead_added(dead)})
+    assert blocked == [M] and dead_ids == [FIX]
+
+
+@pytest.mark.parametrize("dead", ["skipped", "failed"])
+def test_a_live_time_bound_keeps_a_dead_added_dependency_from_dooming(dead):
+    doc = {"tasks": _dead_added(dead, deferredUntil=_at(300))}
+    assert LoopSupervisor._unreachable_task_ids(doc) == ([], [])
+
+
+def test_a_live_poll_condition_keeps_a_dead_added_dependency_from_dooming():
+    doc = {"tasks": _dead_added(
+        deferredUntil=_at(300),
+        deferredCondition={"cmd": CMD, "pollEvery": 30,
+                           "pollStartedAt": _at(0), "deadlineAt": _at(300)})}
+    assert LoopSupervisor._unreachable_task_ids(doc) == ([], [])
+
+
+def test_an_ordinary_dead_dependency_still_dooms_a_deferred_task():
+    tasks = _dead_added(deferredUntil=_at(300))
+    tasks[0]["dependsOn"] = [ORD, FIX]
+    tasks.append(_row(ORD, "failed"))
+    blocked, dead_ids = LoopSupervisor._unreachable_task_ids({"tasks": tasks})
+    assert blocked == [M] and dead_ids == [ORD]
+
+
+def test_a_dependency_the_task_already_had_is_not_an_added_edge():
+    """`untilTasks` naming a task `dependsOn` already held: that edge is
+    ordinary, so its death dooms the task whatever the bound."""
+    tasks = _dead_added(deferredUntil=_at(300))
+    tasks[0]["deferredBehindAdded"] = []
+    blocked, _ = LoopSupervisor._unreachable_task_ids({"tasks": tasks})
+    assert blocked == [M]
+
+
+def _defer_then_fix_dies(clock, **extra):
+    seen: list[str] = []
+
+    def defer(sup, prompt):
+        seen.append(M)
+        return _reply(_report(
+            proposed_tasks=[{"id": FIX, "title": "fix it",
+                             "successCriteria": "it is fixed"}], **extra))
+
+    def worker(sup, prompt):
+        tid = _assigned(prompt)
+        seen.append(tid)
+        if tid == FIX:
+            return _ok(json.dumps({
+                "verdict": "unsatisfiable", "task_id": FIX,
+                "reason": "the fix cannot be made as written"}))
+        return _complete(tid)
+
+    return {"worker": [defer, worker, worker], "review": [_verified]}, seen
+
+
+def test_a_fix_that_dies_does_not_park_a_time_bounded_wait_as_unreachable(
+        tmp_path):
+    clock = Clock()
+    handlers, seen = _defer_then_fix_dies(clock, deferredUntil=_at(300))
+    sup = _sup(tmp_path / "run", handlers, [_row(M, "in-progress")], clock)
+    state = _go(sup)
+    assert not _events(sup.run.root, "dead_end.detected"), seen
+    assert _released(sup) == [(M, "timeout")]
+    assert _rec(sup)["status"] == "completed", (state, seen)
+    assert seen == [M, FIX, M]
+    assert "deadEnd" not in sup.run.read_status()
+
+
+def test_a_fix_that_dies_still_lets_the_poll_run_and_release_by_condition(
+        tmp_path):
+    clock = Clock()
+    polls = Polls((0, False, "ready"))
+    handlers, seen = _defer_then_fix_dies(
+        clock, until={"cmd": CMD, "pollEvery": "30s", "max": "5m"})
+    sup = _sup(tmp_path / "run", handlers, [_row(M, "in-progress")], clock,
+               polls)
+
+    original = sup._poll_deferral_conditions
+
+    async def ticking(force=None):
+        clock.now += 31  # the first poll slot passes between passes
+        return await original(force)
+
+    sup._poll_deferral_conditions = ticking  # type: ignore[method-assign]
+    state = _go(sup)
+    assert polls.calls >= 1, (state, seen)
+    assert not _events(sup.run.root, "dead_end.detected")
+    assert _released(sup) == [(M, "condition")]
+    assert _rec(sup)["status"] == "completed"

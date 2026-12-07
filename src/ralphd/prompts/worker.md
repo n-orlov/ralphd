@@ -644,7 +644,10 @@ next one is refused, the refusal is quoted in your next prompt, and the task
 is back on its ordinary progress budget — do the work or split it. Once a
 task's progress budget is spent it owes a split: a deferral behind tasks is
 refused then, so send the split as `proposed_tasks` without `untilTasks`. Do
-not combine `untilTasks` with a time-string `until`. You may carry an
+put a time bound beside `untilTasks` when the wait should not outlast a
+moment: `deferredUntil` (an ISO-8601 time, or the time-string `until`; no later
+than the job deadline) needs no command, and if it passes before the tasks are
+done the task is released as `timeout`. You may also carry an
 object-valued `until` beside `untilTasks` (a condition that can end the wait
 early); the first one met releases the task and the engine records which
 one as `releasedBy` (`tasks`, `condition`, `timeout` or `operator`). "First"

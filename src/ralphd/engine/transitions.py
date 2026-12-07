@@ -2290,6 +2290,20 @@ def _until_condition_errors(until: dict, payload: dict) -> list[str]:
     return errors
 
 
+def _time_bound_errors(value: Any, key: str) -> list[str]:
+    """A time bound carried on its own (no `until.cmd`): a non-empty,
+    parseable ISO-8601 timestamp. The run-deadline half lives in the loop."""
+    if not isinstance(value, str) or not value.strip():
+        return [f"verdict 'deferred' requires '{key}' to be a non-empty "
+                "ISO-8601 timestamp"]
+    try:
+        datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return [f"verdict 'deferred' requires '{key}' to be a valid "
+                f"ISO-8601 timestamp, got {value!r}"]
+    return []
+
+
 def worker_deferred_report_errors(payload: Any) -> list[str]:
     """Errors in a worker's `verdict: "deferred"` report, or an empty list
     when the report is well-formed. A payload that does not claim
@@ -2318,12 +2332,22 @@ def worker_deferred_report_errors(payload: Any) -> list[str]:
             # #329/#335: both conditions at once -- the first one met
             # releases the task. The condition is linted like any other.
             errors += _until_condition_errors(until, payload)
+        elif isinstance(until, str):
+            # A time bound with no command: the string `until` is the
+            # time itself (as in a plain time deferral); the tasks and the
+            # time are independent release conditions, the first met wins.
+            if payload.get("deferredUntil") is not None:
+                errors.append("verdict 'deferred': 'deferredUntil' rides "
+                              "only with an object-valued 'until' (a "
+                              "string 'until' is already the time)")
+            errors += _time_bound_errors(until, "until")
         elif until is not None:
-            errors.append("verdict 'deferred' carries 'untilTasks' or a "
-                          "time-string 'until', not both -- 'untilTasks' "
-                          "combines only with an object-valued 'until' "
-                          "({cmd, pollEvery, max}), with 'deferredUntil' "
-                          "beside it for a time bound")
+            errors.append("verdict 'deferred': 'until' must be an ISO-8601 "
+                          "time or an object {cmd, pollEvery, max}")
+        elif payload.get("deferredUntil") is not None:
+            # `untilTasks` with `deferredUntil` beside it and no command.
+            errors += _time_bound_errors(
+                payload.get("deferredUntil"), "deferredUntil")
         reason = payload.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             errors.append("verdict 'deferred' requires a non-empty reason")

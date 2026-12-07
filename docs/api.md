@@ -908,7 +908,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `reflect_skipped` | the post-terminal `reflect` phase produced no verdict because a signal was already taking the engine down, or a spend cap on `reflect`/`total` refused it before dispatch or a live spend interrupt stopped it mid-attempt (`signal` is null, and the cap's action then decides the run): `attempted` (false = never started, true = cut short mid-attempt), `signal`, `reason`. No `FAILED.md` is written on this path — see status.json's `reflect` |
 | `reflect_tombstone_cleared` | a successful `reflect` attempt removed a stale `reflection/FAILED.md` written by an earlier one: `path`. The alias `reflect-failed` disappears from `artifacts ls` with the file |
 | `task.deferred_until_tasks` | a worker's `verdict: "deferred"` carrying `untilTasks` (#335) was applied in one `tasks.json` write: `task`, `ids` (the tasks it now waits behind, also added to its `dependsOn`), `round` (its own count of such deferrals, `deferralRounds` on the record), `proposed` (ids of the report's `proposed_tasks` that were inserted in the same write), `reason`. No progress budget, tier, verify or strike is spent, and the no-progress count is left where it stood. A task whose progress budget is spent owes a forced split, which refuses the deferral first |
-| `task.deferral_released` | a deferral ended: `taskId`, `releasedBy` (`"tasks"` when the tasks an `untilTasks` deferral waits behind are all `completed`/`validated`/`superseded` or settled petitions, with `ids`; `"condition"` when an `until.cmd` poll exited 0; `"timeout"` when `max` or `deferredUntil` passed first; `"operator"` for `/tasks/{id}/undefer`). A time-only deferral (a plain `deferredUntil`) is released as on 0.40, with a log line and no `task.deferral_released`. The record's deferral fields are cleared; `deferralRounds` stays. A release that is not `"tasks"` also drops the `dependsOn` edges an `untilTasks` deferral added. When a deferral has several ways out, the first one actually met wins, each counted from the moment it became true (the tasks from the moment the write that made them done landed, recorded on the task as `deferredBehindSatisfiedAt`), however late the loop observes it; only the winner is committed and emits events |
+| `task.deferral_released` | a deferral ended: `taskId`, `releasedBy` (`"tasks"` when the tasks an `untilTasks` deferral waits behind are all `completed`/`validated`/`superseded` or settled petitions, with `ids`; `"condition"` when an `until.cmd` poll exited 0; `"timeout"` when `max` or `deferredUntil` passed first (an `untilTasks` deferral with a time bound and no command also carries `deadlineAt` and `ids`); `"operator"` for `/tasks/{id}/undefer`). A time-only deferral (a plain `deferredUntil`) is released as on 0.40, with a log line and no `task.deferral_released`. The record's deferral fields are cleared; `deferralRounds` stays. A release that is not `"tasks"` also drops the `dependsOn` edges an `untilTasks` deferral added. When a deferral has several ways out, the first one actually met wins, each counted from the moment it became true (the tasks from the moment the write that made them done landed, recorded on the task as `deferredBehindSatisfiedAt`), however late the loop observes it; only the winner is committed and emits events |
 | `task.deferral_poll` | one `until.cmd` poll ran (#329): `taskId`, `pollCount`, `at` (its slot), `exitCode` (`null` when killed past its bound), `timedOut`, `outputTail` (at most the last 2048 UTF-8 bytes, known secrets redacted first; a character the cut splits is dropped) |
 | `task.deferral_condition_met` | the poll exited 0: `taskId`, `exitCode`, `outputTail`, `pollCount` |
 | `task.deferral_timed_out` | `max` or `deferredUntil` passed with the condition still false, or a poll returned at or past that deadline whatever its exit code: `taskId`, `lastExitCode`, `outputTail`, `pollCount`, `deadlineAt` |
@@ -1147,8 +1147,8 @@ with `cureRounds >= 1`. `POST /resume` on an `awaiting_input` run is refused
 with `409` naming `ralphctl answer`.
 
 ### `POST /tasks/{task_id}/undefer`
-Releases a deferred task (one carrying `deferredUntil`/`deferredReason`) before
-its time. It sits behind the control-token middleware like every mutating route.
+Releases a deferred task (one carrying `deferredUntil`/`deferredReason`, or
+waiting only on tasks with `untilTasks`) before its time. It sits behind the control-token middleware like every mutating route.
 The handler never writes `tasks.json`; it checks, queues the release and rings
 the loop's wake bell. Every refusal is decided before anything is queued:
 
@@ -1156,14 +1156,15 @@ the loop's wake bell. Every refusal is decided before anything is queued:
   `exhausted`).
 - `404` when the plan has no task with that id.
 - `409`, with a message saying the task is not deferred, when the task carries
-  no `deferredUntil`.
+  neither `deferredUntil` nor an `untilTasks` deferral (`deferredBehind`).
 - Otherwise `200` with `{"undeferring": true, "taskId": ...}`.
 
 The loop thread applies the release at its next selection boundary: at once
 when the loop is parked in the deferred wait, otherwise before it selects the
 next task (for example while a different task is being worked). Applying it
-clears the task's deferral fields (`deferredUntil`, `deferredReason`, and a
-condition deferral's `deferredCondition`) and emits `task.undeferred` with
+clears the task's deferral fields (`deferredUntil`, `deferredReason`, a
+condition deferral's `deferredCondition`, and an `untilTasks` deferral's
+`deferredBehind`, also removing only the `dependsOn` edges that deferral added) and emits `task.undeferred` with
 `taskId`, the cleared `until` and `reason`, and `by: "operator"`, then
 `task.deferral_released` with `releasedBy: "operator"`. A deferred
 wait the release ends records its `deferred_wait` event with

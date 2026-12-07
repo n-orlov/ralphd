@@ -885,12 +885,15 @@ def test_a_bound_passed_before_the_fix_validates_releases_by_timeout(
     assert "deferredBehind" not in _record(sup)
 
 
-def test_untiltasks_with_a_time_string_until_is_still_refused():
+def test_untiltasks_with_a_time_string_until_is_the_time_bound():
+    """Replaces the 0.41.0 pin that refused a time-string `until` beside
+    `untilTasks` ("not both"): the string is the bound of an independent
+    time condition (covered by test_deferred_tasks_time_bound.py). The
+    object form still lints as it does alone."""
     from ralphd.engine import transitions
-    errors = transitions.worker_deferred_report_errors(
+    assert transitions.worker_deferred_report_errors(
         {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
-         "until": "2099-01-01T00:00:00Z"})
-    assert errors and "not both" in errors[0]
+         "until": "2099-01-01T00:00:00Z"}) == []
     assert transitions.worker_deferred_report_errors(
         {"verdict": "deferred", "reason": REASON, "untilTasks": [FIX],
          "until": _cond()}) == []

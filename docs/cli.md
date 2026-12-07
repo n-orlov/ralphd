@@ -2519,8 +2519,8 @@ Exit `0` woken · `5` the run is in neither wait (or already finished) ·
 
 ### `ralphctl undefer <run-id> <task-id>`
 
-Release a **deferred** task now instead of waiting out its `deferredUntil`
-(a worker's `verdict: "deferred"` report, or the engine's own re-poll
+Release a **deferred** task now instead of waiting out its `deferredUntil` or
+the tasks an `untilTasks` deferral waits behind (a worker's `verdict: "deferred"` report, or the engine's own re-poll
 backoff). Posts `POST /tasks/<task-id>/undefer` through the same `api()` path
 as `steer` and `retry`, and writes nothing host-side: the engine's loop
 thread clears the deferral (`deferredUntil`, `deferredReason`, a condition's

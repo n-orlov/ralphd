@@ -2342,7 +2342,23 @@ task is not released by it. A record without the stamp (one written before the
 engine stamped it) counts its tasks from the moment the loop observes them.
 An early release by the condition, the
 timeout or the operator removes the `dependsOn` edges the deferral added. A
-time-string `until` is not combined with `untilTasks`. A time-only deferral
+deferral is not required to have a command to carry a time bound: `untilTasks` combines with a
+time bound alone, given as `deferredUntil` beside it or as a time-string `until`
+(not both, and no later than the job deadline). The bound is validated, recorded
+as the task's `deferredUntil` and is a release condition of its own: when it
+passes before the tasks are done, the loop releases the task once, as
+`"timeout"` (`task.deferral_released` with `releasedBy: "timeout"`, `deadlineAt`
+and `ids`), removing only the edges the deferral added; the same arbitration
+(first trigger actually met, by moment) applies as with a condition. The
+operator's undefer recognises a deferral that waits only on tasks, with or
+without a time bound: the route accepts it (`200`, nothing written), the loop
+releases it once as `"operator"` and removes only the added edges. A deferral
+that still has a release of its own that does not need the tasks (a time bound
+or an `until.cmd` poll) is not blocked by the edges it added: a dead task among
+them does not make the plan `unreachable` or keep the poll from running, and
+the task is released by that trigger or by the operator; a deferral with no
+such trigger is doomed by a dead task it waits behind, as any blocked task is,
+and so is a task whose own (ordinary) `dependsOn` holds a dead task. A time-only deferral
 (a string `until`, recorded as `deferredUntil`) is released as on 0.40 when its
 time elapses: the record is cleared, a log line names it, and no
 `task.deferral_released` is emitted, so an 0.40-shaped run emits the same events.
@@ -6653,7 +6669,7 @@ operation that would be a no-op from one that would be a lie:
 | `POST /steering` | the job is finished; steering has no effect |
 | `POST /rule` | the job is finished; a ruling has no effect |
 | `POST /interrupt` | no iteration is running, so no signal was delivered |
-| `POST /tasks/{task_id}/undefer` | the job is finished (checked before anything is queued), or the task carries no `deferredUntil` (the message says the task is not deferred); an unknown task is `404` |
+| `POST /tasks/{task_id}/undefer` | the job is finished (checked before anything is queued), or the task is not deferred (it carries neither `deferredUntil` nor an `untilTasks` deferral, `deferredBehind`; the message says the task is not deferred); an unknown task is `404` |
 | `POST /pause` | the job is finished |
 | `POST /retry` | the job is finished, or the run is not in an infra backoff wait |
 | `POST /abort` | the job is already finished |

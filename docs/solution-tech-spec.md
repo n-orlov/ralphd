@@ -348,7 +348,14 @@ recorded), compared to the microsecond, never from which consumer looks first or
 clock at the boundary. A trigger counts once its moment is at or before the
 clock read as the loop arbitrates (a bound passed while a failed poll was
 being recorded is met), and only the winner is committed and recorded. A worker can also defer a task behind other tasks
-(`untilTasks`, #335): one `tasks.json` write inserts the report's
+(`untilTasks`, #335), alone or with a time bound that needs no command
+(`deferredUntil` beside it, or a time-string `until`; recorded as `deferredUntil`,
+and releasing the task as `"timeout"` if it passes first). A deferral that has a
+release of its own (a time bound or a poll) is not blocked by the edges it
+added, so a dead task among them neither parks the plan as unreachable nor stops
+that trigger; one with none is doomed by it. The undefer route accepts a
+deferral that waits only on tasks, and the loop releases it once as
+`"operator"`, removing only the edges the deferral added: one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
 `deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it
 (`task.deferral_released`, `releasedBy: "tasks"`) once every id satisfies a

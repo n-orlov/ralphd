@@ -988,7 +988,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
     async def undefer(task_id: str):
         # #292: release a deferred task early. Every refusal comes BEFORE
         # anything is enqueued (the `/interrupt` model): a finished run first,
-        # then an unknown task, then a task carrying no `deferredUntil`. This
+        # then an unknown task, then a task that is not deferred (no `deferredUntil`, no `deferredBehind`). This
         # handler never writes tasks.json -- `loop.request_undefer` queues the
         # release and rings the wake bell, and the loop thread applies it at
         # its next selection boundary.
@@ -999,7 +999,10 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                     None)
         if task is None:
             raise problem(404, "no such task", f"unknown task {task_id!r}")
-        if not task.get("deferredUntil"):
+        # A deferral waiting only on tasks (`untilTasks`, no time bound)
+        # has no `deferredUntil`: it is deferred all the same.
+        if (not task.get("deferredUntil")
+                and not isinstance(task.get("deferredBehind"), list)):
             raise problem(409, "task not deferred",
                           f"task {task_id!r} is not deferred")
         loop.request_undefer(task_id)

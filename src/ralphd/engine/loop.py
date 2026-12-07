@@ -1448,7 +1448,8 @@ class LoopSupervisor:
         `boundedBy: "undefer"`)."""
         queued = set(self._undefer_requests)
         return any(isinstance(t, dict) and str(t.get("id")) in queued
-                   and t.get("deferredUntil")
+                   and (t.get("deferredUntil")
+                        or isinstance(t.get(self.DEFERRED_BEHIND_FIELD), list))
                    for t in tasks_doc.get("tasks", []))
 
     # Decision 10 / D.5 / E.3-E.6: a deferral with more than one way out is
@@ -1555,14 +1556,20 @@ class LoopSupervisor:
         return self._now_epoch()
 
     def _condition_bound_epoch(self, task: dict) -> float | None:
-        """The release bound of a pending `until.cmd` deferral (`deadlineAt`,
-        else `deferredUntil`), or None when `task` has no such deferral."""
+        """The release bound of a pending deferral that has one: an
+        `until.cmd` deferral's `deadlineAt` (else `deferredUntil`), or the
+        `deferredUntil` of an `untilTasks` deferral with a time bound and no
+        command. None when `task` has no such deferral."""
         cond = task.get(self.DEFERRED_CONDITION_FIELD)
         if (task.get("status", "pending") != "pending"
-                or not isinstance(cond, dict) or not task.get("deferredUntil")):
+                or not task.get("deferredUntil")):
             return None
-        return self._parse_iso_epoch(
-            cond.get("deadlineAt") or task["deferredUntil"])
+        if isinstance(cond, dict):
+            return self._parse_iso_epoch(
+                cond.get("deadlineAt") or task["deferredUntil"])
+        if isinstance(task.get(self.DEFERRED_BEHIND_FIELD), list):
+            return self._parse_iso_epoch(task["deferredUntil"])
+        return None
 
     def _queued_undefer_epoch(self, task_id: str) -> float | None:
         """When the operator's queued release of `task_id` was accepted (the
@@ -8330,6 +8337,23 @@ class LoopSupervisor:
             condition_built = self._deferred_condition_record(payload)
             if isinstance(condition_built, str):
                 errors.append(condition_built)
+        time_bound = None
+        if condition_built is None:
+            # A time bound with no command (`until` as a time string, or
+            # `deferredUntil` beside `untilTasks`): the bound is a release
+            # condition of its own, recorded as `deferredUntil`.
+            raw_bound = (payload.get("until")
+                         if isinstance(payload.get("until"), str)
+                         else payload.get("deferredUntil"))
+            if raw_bound is not None and not errors:
+                bound_epoch = self._parse_iso_epoch(raw_bound)
+                if bound_epoch > self._deadline_epoch:
+                    errors.append(
+                        f"verdict 'deferred': the time bound ({raw_bound}) "
+                        "must be no later than the job deadline "
+                        f"({utc_from_epoch(self._deadline_epoch)})")
+                else:
+                    time_bound = utc_from_epoch(bound_epoch)
         if errors:
             return errors
         rounds = int(current.get(self.DEFERRAL_ROUNDS_FIELD) or 0)
@@ -8372,6 +8396,9 @@ class LoopSupervisor:
             release, condition = condition_built
             current["deferredUntil"] = utc_from_epoch(release)
             current[self.DEFERRED_CONDITION_FIELD] = condition
+        elif time_bound is not None:
+            current["deferredUntil"] = time_bound
+            current.pop(self.DEFERRED_CONDITION_FIELD, None)
         self.run.write_tasks(tasks_data)
         if inserted:
             usage[str(self._approach)] = used + len(inserted)
@@ -8418,6 +8445,10 @@ class LoopSupervisor:
                 released.append(tid)
             elif win[0] == "operator" and self._apply_undefer_requests(
                     only=tid):
+                released.append(tid)
+            elif (win[0] == "timeout" and not isinstance(
+                    t.get(self.DEFERRED_CONDITION_FIELD), dict)
+                    and self._commit_release(tid, "timeout", fields={})):
                 released.append(tid)
         return released
 
@@ -8475,11 +8506,27 @@ class LoopSupervisor:
         doc = self.run.read_tasks()
         task = next((t for t in doc.get("tasks", [])
                      if isinstance(t, dict) and str(t.get("id")) == task_id
-                     and isinstance(t.get(self.DEFERRED_CONDITION_FIELD),
-                                    dict)), None)
+                     and (isinstance(t.get(self.DEFERRED_CONDITION_FIELD),
+                                     dict)
+                          or (by == "timeout"
+                              and isinstance(t.get(self.DEFERRED_BEHIND_FIELD),
+                                             list)
+                              and t.get("deferredUntil")))), None)
         if task is None:
             return False
-        cond = task[self.DEFERRED_CONDITION_FIELD]
+        behind = list(task.get(self.DEFERRED_BEHIND_FIELD) or [])
+        cond = task.get(self.DEFERRED_CONDITION_FIELD)
+        if not isinstance(cond, dict):
+            # An `untilTasks` deferral with a time bound and no command: the
+            # bound passed before the tasks were done. No poll to report.
+            deadline_at = task.get("deferredUntil")
+            self._clear_deferral_record(task, drop_behind_edges=True)
+            self.run.write_tasks(doc)
+            self._apply_undefer_requests(only=task_id)
+            self.run.emit("task.deferral_released", taskId=task_id,
+                          releasedBy="timeout", deadlineAt=deadline_at,
+                          ids=behind)
+            return True
         last_exit = fields.get("exitCode", cond.get("lastExitCode"))
         tail = fields.get("outputTail", cond.get("lastOutputTail", ""))
         pollcount = int(fields.get("pollCount", cond.get("pollCount") or 0))
@@ -8856,6 +8903,28 @@ class LoopSupervisor:
             # #329: the bound of a condition deferral passed first.
             await self._poll_deferral_conditions(
                 force={str(earliest_task.get("id")): "timeout"})
+            return True
+        if isinstance(earliest_task.get(self.DEFERRED_BEHIND_FIELD), list):
+            # The bound of an `untilTasks` deferral passed first: arbitrated
+            # with the tasks it waits behind and an operator's request, and
+            # recorded as `releasedBy` the trigger that won.
+            doc = self.run.read_tasks()
+            tid = str(earliest_task.get("id"))
+            live = next((t for t in doc.get("tasks", [])
+                         if isinstance(t, dict) and str(t.get("id")) == tid),
+                        None)
+            if live is not None:
+                win = self._first_release_trigger(
+                    live,
+                    status_by_id={str(t.get("id")): t.get("status", "pending")
+                                  for t in doc.get("tasks", [])
+                                  if isinstance(t, dict)},
+                    settled=self._settled_petitioned_ids(doc),
+                    now=self._now_epoch(),
+                    accepted=self._queued_undefer_epoch(tid),
+                    force_timeout=True)
+                if win is not None:
+                    self._commit_release(tid, win[0], fields={})
             return True
         tasks_data = self.run.read_tasks()
         for t in tasks_data.get("tasks", []):
@@ -12539,7 +12608,9 @@ class LoopSupervisor:
                 # (by id) so a plan that stays blocked for several
                 # iterations in a row (e.g. while the stagnation guard
                 # counts down) does not grow notes.md once per iteration.
-                blocked_by = state.task_blocked_by(tasks_before.get("tasks", []))
+                graph_before = self._deferral_graph_view(tasks_before)
+                blocked_by = state.task_blocked_by(
+                    graph_before.get("tasks", []))
                 # Task 007 (requirement D, #99): the doomed set can cover
                 # the ENTIRE actionable remainder -- no worker iteration,
                 # ever, could move this plan again -- rather than merely a
@@ -12557,7 +12628,7 @@ class LoopSupervisor:
                 # doomed plan has no such escape for ANY worker reply to
                 # take, so spending even one iteration confirming that changes
                 # nothing.
-                doom_fault = self._doomed_plan_fault(tasks_before, blocked_by)
+                doom_fault = self._doomed_plan_fault(graph_before, blocked_by)
                 if doom_fault is not None:
                     self.run.emit(
                         "log", level="error",
@@ -12696,7 +12767,7 @@ class LoopSupervisor:
                 # needs at least one unsettled petitioned root; a remainder
                 # held only by dead roots is the doomed route's business.
                 blocked_incl_petitioned = state.task_blocked_by_chain(
-                    tasks_before.get("tasks", []),
+                    graph_before.get("tasks", []),
                     settled=settled_petitioned,
                     phases=tasks_before.get("phases"))
                 actionable_ids = {
@@ -19727,13 +19798,51 @@ class LoopSupervisor:
                 and question.get("kind") == state.DEAD_END_KIND):
             await self._gate()
 
-    @staticmethod
-    def _unreachable_task_ids(tasks_doc: dict) -> tuple[list[str], list[str]]:
+    @classmethod
+    def _deferral_graph_view(cls, tasks_doc: dict) -> dict:
+        """`tasks_doc` as the plan's dead-end detection reads it: a pending
+        task whose `untilTasks` deferral still has a release of its own that
+        can fire without those tasks -- a time bound (`deferredUntil`) or an
+        `until.cmd` poll -- is not blocked by the edges the deferral itself
+        added. A dead task among them must not park the plan as unreachable
+        before that trigger has had its chance: when it fires (or the
+        operator releases), the added edges are dropped and the task is
+        selectable again. A deferral with no such trigger keeps its edges
+        (a dead one dooms the task, as ever), and so does every ordinary
+        `dependsOn` edge. Returns `tasks_doc` itself when nothing is
+        adjusted; never mutates it."""
+        tasks = tasks_doc.get("tasks") if isinstance(tasks_doc, dict) else None
+        if not isinstance(tasks, list):
+            return tasks_doc
+        adjusted: list = []
+        changed = False
+        for t in tasks:
+            added = t.get(cls.DEFERRED_BEHIND_ADDED_FIELD) if isinstance(
+                t, dict) else None
+            if (added and isinstance(added, list)
+                    and t.get("status", "pending") == "pending"
+                    and isinstance(t.get(cls.DEFERRED_BEHIND_FIELD), list)
+                    and (t.get("deferredUntil")
+                         or isinstance(t.get(cls.DEFERRED_CONDITION_FIELD),
+                                       dict))):
+                t = dict(t)
+                kept = [d for d in (t.get("dependsOn") or [])
+                        if d not in added]
+                if kept:
+                    t["dependsOn"] = kept
+                else:
+                    t.pop("dependsOn", None)
+                changed = True
+            adjusted.append(t)
+        return {**tasks_doc, "tasks": adjusted} if changed else tasks_doc
+
+    @classmethod
+    def _unreachable_task_ids(cls, tasks_doc: dict) -> tuple[list[str], list[str]]:
         """`(blocked ids, dead ids)`: every non-terminal task with a failed
         or skipped task anywhere in its transitive `dependsOn`, and the dead
         tasks reachable from them. A petitioned dependency is a hold, not a
         dead end, so it blocks nothing here."""
-        tasks = tasks_doc.get("tasks") or []
+        tasks = cls._deferral_graph_view(tasks_doc).get("tasks") or []
         blocked = state.task_blocked_by(tasks)
         if not blocked:
             return [], []
