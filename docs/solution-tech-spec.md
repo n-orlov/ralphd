@@ -2028,7 +2028,8 @@ and the status write keeps its published `planPhase`), and engine start re-asser
 the record directory's owner and mode before anything reads it. A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
-authoritative record is known to be absent, never when it could not be read. If started without
+authoritative record is known to be absent (no directory or file), never when it
+exists but cannot be read, parsed or holds no `tasks` list. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.

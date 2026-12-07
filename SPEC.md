@@ -9237,9 +9237,12 @@ and the resumed episode starts without the `faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record
 it holds; it seeds the mount from the agent-readable view only when the
-authoritative record is known to be absent, never when it merely could not be
-read, so a failed repair leaves the mount unseeded rather than restoring a
-deferral the committed record had already released. Proved at the
+authoritative record is known to be absent (its directory or file does not
+exist). A record that exists but cannot be read, does not parse, or holds no
+`tasks` list is not absent, so a failed repair leaves the mount unseeded and
+the run-directory record in place rather than restoring a deferral the
+committed record had already released; a mount whose own record cannot be
+ruled out is never overwritten. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`
 (real threads over a fake privilege layer),
 `tests/component/container/test_privsep_record_write.py` and

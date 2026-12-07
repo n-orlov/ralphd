@@ -3981,26 +3981,73 @@ def test_resume_after_an_unreadable_record_fault_uses_the_committed_record(
 # H.3: the legacy-to-mount migration reads the authoritative record, never the view.
 
 
-def _lock_after_fault(tmp_path, monkeypatch):
-    """A condition-poll write fault in the legacy layout (no mount) that
-    leaves the record directory mode 000, after the committed record already
-    carries the timeout release: the deferral is gone from it, while the
-    agent-readable view still shows it (a stale view). Returns (run root,
-    the legacy record directory)."""
-    sup, polls, failed, outcome = _record_write_run(
-        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=1, lock=True)
-    _locked_fault(sup, failed, outcome, {"planPhase": None})
+def _post_commit_timeout_fault(tmp_path, monkeypatch):
+    """A `30s / 1m` condition deferral beside an active worker, in the legacy
+    layout (no record mount). The +30s poll fails; past the +60s deadline the
+    timeout release is written: its replacement LANDS, the chmod after it
+    fails, and the one repaired retry fails too, leaving the record directory
+    mode 000 -- a post-commit `record_write` fault. The committed record holds
+    the timeout; the agent-readable view, never refreshed, still holds the
+    deferral. Returns (supervisor, the legacy record directory)."""
+    from ralphd.engine import privsep
+    clock = Clock()
+    polls = Polls(_exit(1, "not yet"))
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "1m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    _active_worker(sup, clock, polls, (31, 61, 91), [])
+    real_write, real_chmod = privsep._write_protected_once, os.chmod
+    seen = {"attempts": 0, "landed": 0, "chmod_failed": 0, "arm": False}
+
+    def releases_by_timeout(obj) -> bool:
+        return any(isinstance(t, dict) and t.get("id") == M
+                   and "deferralTimedOut" in t
+                   for t in (obj or {}).get("tasks", []))
+
+    def chmod(path, mode, *a, **kw):
+        if seen["arm"] and Path(path) == sup.run.protected_tasks_file:
+            seen["arm"] = False
+            seen["chmod_failed"] += 1
+            raise PermissionError(13, "chmod refused", str(path))
+        return real_chmod(path, mode, *a, **kw)
+
+    def write(protected_path, view_path, obj):
+        if not releases_by_timeout(obj):
+            return real_write(protected_path, view_path, obj)
+        seen["attempts"] += 1
+        if seen["attempts"] == 1:
+            seen["arm"] = True       # the replacement lands, its chmod fails
+            try:
+                return real_write(protected_path, view_path, obj)
+            finally:
+                seen["landed"] = int(protected_path.exists())
+        real_chmod(protected_path.parent, 0)
+        raise PermissionError(13, "record write failed")
+
+    monkeypatch.setattr(privsep, "_write_protected_once", write)
+    monkeypatch.setattr(privsep.os, "chmod", chmod)
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    monkeypatch.undo()
     legacy = sup.run.protected_tasks_dir
+    assert seen == {"attempts": 2, "landed": 1, "chmod_failed": 1,
+                    "arm": False}
+    status = sup.run.read_status()
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert os.stat(legacy).st_mode & 0o777 == 0
     os.chmod(legacy, 0o700)
-    committed = json.loads((legacy / "tasks.json").read_text())
-    for t in committed["tasks"]:
-        t.pop("deferredCondition", None)
-        t.pop("deferredUntil", None)
-    (legacy / "tasks.json").write_text(json.dumps(committed))
-    stale = json.loads(sup.run.tasks_file.read_text())
-    assert any("deferredCondition" in t for t in stale["tasks"])
+    committed = next(t for t in json.loads(
+        (legacy / "tasks.json").read_text())["tasks"] if t["id"] == M)
     os.chmod(legacy, 0)
-    return sup.run.root, legacy
+    assert committed["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in committed
+    stale = next(t for t in json.loads(sup.run.tasks_file.read_text())[
+        "tasks"] if t["id"] == M)
+    assert "deferredCondition" in stale and "deferralTimedOut" not in stale
+    return sup, legacy
 
 
 def _mount(tmp_path, monkeypatch) -> Path:
@@ -4011,33 +4058,47 @@ def _mount(tmp_path, monkeypatch) -> Path:
     return mount
 
 
+def _m(doc: dict) -> dict:
+    return next(t for t in doc["tasks"] if t["id"] == M)
+
+
 def test_an_unreadable_legacy_record_is_repaired_and_migrated_not_reseeded(
         tmp_path, monkeypatch):
     """The finding: resume into an empty mount while the legacy directory is
-    mode 000 after a post-commit poll write fault. Startup repairs the
-    directory first, lifts the committed record (the persisted timeout, no
-    deferral) and never seeds from the stale public view."""
-    root, legacy = _lock_after_fault(tmp_path, monkeypatch)
-    monkeypatch.undo()
+    mode 000 after a post-commit condition-poll write fault. Startup repairs
+    the directory first, lifts the committed record (the persisted timeout,
+    no deferral) and never seeds from the stale public view; the resumed
+    engine loads that timeout, never polls again and finishes the run."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    polled = len(sup._polls.calls)
     mount = _mount(tmp_path, monkeypatch)
-    _engine_start(root)
-    migrated = json.loads((mount / "tasks.json").read_text())
-    assert not any("deferredCondition" in t for t in migrated["tasks"])
+    _engine_start(sup.run.root)
+    migrated = _m(json.loads((mount / "tasks.json").read_text()))
+    assert migrated["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in migrated
     assert not legacy.exists()
-    assert not any("deferredCondition" in t
-                   for t in RunDir(root).read_tasks()["tasks"])
+    again, left = _resume_after_fault(sup, 91)
+    assert _m(left)["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in _m(left)
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+    assert len(sup._polls.calls) == polled
+    final = _record(again)
+    assert final["status"] == "completed"
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in final and "deferredUntil" not in final
+    assert not _events(again.run.root, "task.deferral_released")
 
 
 def test_a_failed_legacy_repair_leaves_the_mount_unseeded(tmp_path,
                                                           monkeypatch):
-    """The finding: the legacy directory cannot be repaired, so the committed
-    record stays unreadable. The mount is not seeded from the stale view, and
-    the legacy directory is not removed."""
+    """The finding: after the same post-commit fault the legacy directory
+    cannot be repaired, so the committed record stays unreadable. The mount
+    is not seeded from the stale view, the legacy directory is not removed,
+    and a later start that can repair it still lifts the committed timeout."""
     from ralphd.engine import privsep
-    root, legacy = _lock_after_fault(tmp_path, monkeypatch)
-    monkeypatch.undo()
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
     mount = _mount(tmp_path, monkeypatch)
-
     real = privsep._repair_protected_tasks_dir
 
     def refuse(path):
@@ -4046,10 +4107,79 @@ def test_a_failed_legacy_repair_leaves_the_mount_unseeded(tmp_path,
         real(path)
 
     monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", refuse)
+    _engine_start(sup.run.root)
+    assert not (mount / "tasks.json").exists()
+    assert legacy.exists()
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", real)
+    _engine_start(sup.run.root)
+    migrated = _m(json.loads((mount / "tasks.json").read_text()))
+    assert "deferredCondition" not in migrated
+    assert migrated["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+@pytest.mark.parametrize("record", [
+    '{"version": 1}', '{"version": 1, "tasks": null}', "[]",
+    '{"version": 1, "tasks": {"001": {}}}', "DIR"],
+    ids=["no-tasks-field", "null-tasks", "not-an-object", "tasks-not-a-list",
+         "record-is-a-directory"])
+def test_a_present_legacy_record_that_is_no_plan_is_not_absent(
+        tmp_path, monkeypatch, record):
+    """Beyond the finding: the legacy record exists and reads, but is not a
+    task record (no `tasks` list), or the record path is a directory. That
+    is present, not known absent: the stale view does not seed the mount and
+    the legacy directory stays."""
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    if record == "DIR":
+        (legacy / "tasks.json").mkdir()
+    else:
+        (legacy / "tasks.json").write_text(record)
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    mount = _mount(tmp_path, monkeypatch)
     _engine_start(root)
     assert not (mount / "tasks.json").exists()
     assert legacy.exists()
-    os.chmod(legacy, 0o700)
+
+
+@pytest.mark.parametrize("repairable", [True, False],
+                         ids=["repaired", "repair-refused"])
+def test_a_mount_record_that_cannot_be_ruled_out_is_never_overwritten(
+        tmp_path, monkeypatch, repairable):
+    """Beyond the finding: the mount already holds a record but its directory
+    is mode 000, so the record cannot be seen. Startup repairs the mount and
+    looks again; if the repair fails the record still is not known absent.
+    Either way the legacy record does not overwrite it."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    atomic_write_json(legacy / "tasks.json",
+                      {"version": 1, "tasks": _tasks(M, FIX)})
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    mount = _mount(tmp_path, monkeypatch)
+    kept = {"version": 1, "tasks": _tasks(FIX)}
+    atomic_write_json(mount / "tasks.json", kept)
+    os.chmod(mount, 0)
+    if not repairable:
+        real = privsep._repair_protected_tasks_dir
+
+        def refuse(path):
+            if Path(path) == mount:
+                raise PermissionError(13, "repair refused")
+            real(path)
+
+        monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", refuse)
+        try:
+            _engine_start(root)
+        except PermissionError:
+            pass   # the final re-assertion of the mount is refused too
+        os.chmod(mount, 0o700)
+        assert legacy.exists()
+    else:
+        _engine_start(root)
+        assert not legacy.exists()
+    assert json.loads((mount / "tasks.json").read_text()) == kept
 
 
 def test_an_absent_legacy_record_still_seeds_the_mount_from_the_view(

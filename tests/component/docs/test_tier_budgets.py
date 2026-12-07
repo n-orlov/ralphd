@@ -1511,7 +1511,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # selection boundary, resume, the status write twice), measured collect -> fast 12485.
     # cure-01-01-7: +5 test_deferred_until_poller.py nodes (the legacy-to-mount
     # migration: repair first, seed only from a known-absent record), measured collect -> fast 12490.
-    "fast": {"tests": 12490, "modules": 651},
+    # cure-01-01-7 retry: +7 test_deferred_until_poller.py nodes (a present
+    # legacy record that is no plan; a mount record that cannot be ruled out),
+    # measured collect -> fast 12497.
+    "fast": {"tests": 12497, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1556,7 +1559,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # selection boundary, resume, the status write twice), measured collect -> smoke 10388.
     # cure-01-01-7: +5 test_deferred_until_poller.py nodes (the legacy-to-mount
     # migration: repair first, seed only from a known-absent record), measured collect -> smoke 10393.
-    "smoke": {"tests": 10393, "modules": 520},
+    # cure-01-01-7 retry: +7 test_deferred_until_poller.py nodes (a present
+    # legacy record that is no plan; a mount record that cannot be ruled out),
+    # measured collect -> smoke 10400.
+    "smoke": {"tests": 10400, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1833,7 +1839,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # selection boundary, resume, the status write twice), measured collect -> component 10810.
     # cure-01-01-7: +5 test_deferred_until_poller.py nodes (the legacy-to-mount
     # migration: repair first, seed only from a known-absent record), measured collect -> component 10815.
-    "component": {"tests": 10815, "modules": 566},
+    # cure-01-01-7 retry: +7 test_deferred_until_poller.py nodes -> component 10822.
+    "component": {"tests": 10822, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

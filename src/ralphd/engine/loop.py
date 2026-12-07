@@ -5414,8 +5414,12 @@ class LoopSupervisor:
         reflect iteration runs, and `ralphctl resume` continues the same
         approach from the last record that did land (the next engine start
         re-asserts the record directory before anything else)."""
-        reason = (f"infra fault: record_write -- {fault}. The task record is "
-                  f"unchanged on disk; `ralphctl resume` continues the run.")
+        # A post-commit failure (the replacement landed, a later step of the
+        # same write failed) leaves THAT write on disk, so the reason names
+        # the last write that landed rather than claiming nothing changed.
+        reason = (f"infra fault: record_write -- {fault}. The task record "
+                  f"holds the last write that landed; `ralphctl resume` "
+                  f"continues the run.")
         self._abort_reason = reason
         self._pending_terminal = None
         log.error("%s", reason)
