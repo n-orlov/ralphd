@@ -1477,7 +1477,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-4 retry 2: +18 half-microsecond-tie poller tests (the odd
     # origin probe, 16 tie sweeps, the round-down direction), measured
     # collect -> fast 12399.
-    "fast": {"tests": 12399, "modules": 651},
+    # cure-01-01-5: +5 nodes in test_docs_semantics.py (the orderingOnly row routes an
+    # unreachable plan to dead-end handling, never review) -> fast 12404.
+    "fast": {"tests": 12404, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1778,7 +1780,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-4: the same +20 -> component 10686.
     # cure-01-01-4 retry: the same +20 -> component 10706.
     # cure-01-01-4 retry 2: the same +18 -> component 10724.
-    "component": {"tests": 10724, "modules": 566},
+    # cure-01-01-5: the same +5 -> component 10729.
+    "component": {"tests": 10729, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

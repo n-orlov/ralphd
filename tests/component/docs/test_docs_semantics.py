@@ -1772,3 +1772,54 @@ def test_the_tasks_stamp_docs_name_the_first_landing_written_before_the_refresh(
     assert re.search(r"record_write", near), (rel, near)
     assert re.search(r"never predates the (record's )?landing", near), (rel, near)
     assert not re.search(r"then written again|and written again|stamped write", near), (rel, near)
+
+
+# cure-01-01-5 (v0.41 G, Definition of Done 7): the orderingOnly row states where a plan
+# left unreachable by a dead ordering dependency goes -- dead-end handling, never review.
+
+def _ordering_only_row() -> str:
+    rows = [ln for ln in (REPO_ROOT / "SPEC.md").read_text().splitlines()
+            if ln.startswith("| `tasks[].orderingOnly`")]
+    assert len(rows) == 1, rows
+    return " ".join(rows[0].split())
+
+
+def test_ordering_only_row_routes_an_unreachable_plan_to_dead_end_handling():
+    row = _ordering_only_row()
+    assert "failed or skipped ordering dependency" in row
+    assert "leaves the plan unreachable after the record is re-opened" in row
+    assert "leads to dead-end handling" in row
+    assert "`unreachable` dead end" in row
+
+
+def test_ordering_only_row_excludes_whole_result_review():
+    row = _ordering_only_row()
+    assert "never to whole-result review" in row
+    assert "not reviewed under either `dead_end` setting" in row
+    # the retired review route must not be stated as live
+    assert "routes the approach to `review`" not in row
+    assert "for a verdict" not in row
+
+
+@pytest.mark.parametrize("rel", ("docs/solution-tech-spec.md", "docs/architecture.md"))
+def test_no_ordering_only_paragraph_routes_a_dead_dependency_to_review(rel):
+    # the same rule in the other docs naming orderingOnly: never a live review route
+    seen = 0
+    for para in _paragraphs(rel):
+        if "orderingOnly" not in para and "ordering-only" not in para:
+            continue
+        seen += 1
+        assert not re.search(r"(?:routes?|sent|goes|takes?) (?:the (?:approach|plan) )?"
+                             r"(?:to|for) `?review", para), para
+    assert seen
+
+
+def test_no_spec_paragraph_pairs_a_dead_ordering_edge_with_review_as_a_live_route():
+    # any SPEC paragraph naming both the ordering-only edge and the doomed-plan net
+    # either carries the dead-end route or says review is excluded
+    seen = 0
+    for para in _paragraphs("SPEC.md"):
+        if "orderingOnly" in para and "_doomed_plan_fault" in para:
+            seen += 1
+            assert "dead-end handling" in para and "never to whole-result review" in para
+    assert seen
