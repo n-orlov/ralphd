@@ -2300,7 +2300,11 @@ step. Polls keep that grid, and the deadline is honoured, while any hat's
 iteration is running: the loop polls every due slot beside the hat on its own
 thread, records and arbitrates each result, and commits a release then, without
 waiting for the iteration to end (an iteration ending while a poll runs waits
-for that poll, which is bounded, and records it first). What a poll writes to
+for that poll, which is bounded, and records it first). Each task's poll runs on
+its own, so one task's poll, however long it runs inside its bound, never holds
+back another task's slot or deadline: a slot that comes due starts that task's
+poll beside it, and a deadline that passes releases that task then, whether a
+hat is running or the loop is idle. What a poll writes to
 `tasks.json` beside a worker is the engine's bookkeeping, not that worker's
 progress, so it never resets the no-progress count. Exit 0 releases the task (`releasedBy: "condition"`); reaching `deadlineAt`
 first, that is `max` or `deferredUntil`, releases it as `"timeout"`, and the

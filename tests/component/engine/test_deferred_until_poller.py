@@ -1685,3 +1685,233 @@ def test_polls_beside_a_stuck_worker_are_not_progress_for_the_stagnation_count(
         "stagnation"]
     assert (sup.run.read_status().get("state")
             == control.run.read_status().get("state"))
+
+
+# -- E.2 / Decision 11: one task's bounded poll never holds back another's ---------
+
+CMD_M = "test -f build/m.marker"
+CMD_O = "test -f build/o.marker"
+
+
+class ByCmd:
+    """A poll runner that routes each call by its command to an async
+    handler `(nth call of that command) -> PollResult`, and keeps the
+    order of calls and the bounds it was handed."""
+
+    def __init__(self, routes: dict):
+        self.routes = routes
+        self.calls: list[dict] = []
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        self.calls.append({"cmd": cmd, "bound_s": bound_s, "cwd": cwd})
+        nth = sum(1 for c in self.calls if c["cmd"] == cmd)
+        return await self.routes[cmd](nth)
+
+    def count(self, cmd: str) -> int:
+        return sum(1 for c in self.calls if c["cmd"] == cmd)
+
+
+def _returns(*codes: int):
+    async def handler(nth):
+        return _exit(codes[min(nth, len(codes)) - 1])
+    return handler
+
+
+def _held_first(gate: list, then: int = 0, first: int = 1):
+    """The first poll waits until `gate[0]` is set (it runs as long as the
+    test keeps it held, inside its bound); later polls return `then`."""
+    async def handler(nth):
+        if nth == 1:
+            await gate[0].wait()
+            return _exit(first, "slow check")
+        return _exit(then)
+    return handler
+
+
+def _two_deferred(tmp_path, polls: ByCmd, clock: Clock, *, cond_m, cond_o,
+                  with_worker: bool = True) -> LoopSupervisor:
+    """M and OTHER are deferred on their own `until.cmd` at NOW; with
+    `with_worker`, FIX's worker is then selected (and made long by the
+    caller)."""
+    ids = (M, OTHER, FIX) if with_worker else (M, OTHER)
+    return _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(cond_m)),
+                   lambda s, p: _reply(_defer(cond_o)),
+                   _complete_assigned, _complete_assigned,
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(*ids), polls, clock)
+
+
+def _long_fix_worker(sup, clock, offsets, seen, *, tail=None) -> None:
+    """FIX's worker stays in its iteration across `offsets`, collecting
+    `(offset, M's record, OTHER's record, poll calls so far)` at each."""
+    real_run = sup.runner.run
+
+    async def long_worker(prompt, transcript, **kw):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        if found and found.group(1) == FIX:
+            for offset in offsets:
+                clock.now = NOW + offset
+                await _let_callbacks_run(16)
+                seen[offset] = (_record(sup, M), _record(sup, OTHER),
+                                [c["cmd"] for c in sup._poll_runner.calls])
+            if tail:
+                await tail()
+        return await real_run(prompt, transcript, **kw)
+
+    sup.runner.run = long_worker  # type: ignore[method-assign]
+
+
+def _open(gate: list):
+    async def tail():
+        gate[0].set()
+        await _let_callbacks_run(16)
+    return tail
+
+
+def _run_gated(sup: LoopSupervisor, gate: list) -> str:
+    async def run():
+        gate.append(asyncio.Event())
+        return await asyncio.wait_for(sup._run_job_core(), 30.0)
+    return asyncio.run(run())
+
+
+def _polls_of(sup, task_id):
+    return [(e["pollCount"], e["at"]) for e in _events(
+        sup.run.root, "task.deferral_poll") if e["taskId"] == task_id]
+
+
+def _released(sup):
+    return [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")]
+
+
+def test_a_held_poll_does_not_suppress_another_tasks_slot_beside_a_worker(
+        tmp_path):
+    """The finding's own case: worker FIX active; M's poll runs from +60s to
+    +110s (inside its 60s bound). OTHER's +75s slot is polled at +75s while
+    M's poll still runs, its exit 0 releases OTHER then and there
+    (`releasedBy: "condition"`), and M's poll is recorded on its own return."""
+    gate: list = []
+    clock = Clock()
+    polls = ByCmd({CMD_M: _held_first(gate), CMD_O: _returns(0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("75s", "5m", cmd=CMD_O))
+    seen: dict = {}
+    _long_fix_worker(sup, clock, (60, 75, 101, 110), seen, tail=_open(gate))
+    assert _run_gated(sup, gate) == "succeeded", sup.run.read_status()
+
+    m60, o60, calls60 = seen[60]
+    assert calls60 == [CMD_M] and m60["deferredCondition"]["pollCount"] == 0
+    m75, o75, calls75 = seen[75]
+    assert calls75 == [CMD_M, CMD_O]
+    assert "deferredUntil" not in o75 and "deferredCondition" not in o75
+    assert m75["deferredCondition"]["pollCount"] == 0  # M's poll still runs
+    assert seen[101][0]["deferredCondition"]["pollCount"] == 0
+    assert _polls_of(sup, OTHER)[0] == (1, _at(75))
+    assert _polls_of(sup, M)[0] == (1, _at(60))
+    rows = _events(sup.run.root)
+    order = [(_event_type(r), r.get("taskId")) for r in rows]
+    assert order.index(("task.deferral_released", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+    assert _released(sup)[0] == (OTHER, "condition")
+    # the existing bound, per task: min(pollEvery, 60s)
+    assert {(c["cmd"], c["bound_s"]) for c in polls.calls} == {
+        (CMD_M, 60.0), (CMD_O, 60.0)}
+
+
+def test_another_tasks_deadline_is_honoured_while_a_poll_is_held(tmp_path):
+    """The finding's deadline: OTHER polls every 30s (never met) with a 90s
+    bound; M's poll runs from +60s to +110s. OTHER's +30s and +60s slots are
+    polled on the grid, and at +90s -- with M's poll still running -- OTHER
+    is released as a timeout, once, not after M's poll returns."""
+    gate: list = []
+    clock = Clock()
+    polls = ByCmd({CMD_M: _held_first(gate), CMD_O: _returns(1)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("30s", "90s", cmd=CMD_O))
+    seen: dict = {}
+    _long_fix_worker(sup, clock, (30, 60, 89, 90, 100, 110), seen,
+                     tail=_open(gate))
+    assert _run_gated(sup, gate) == "succeeded", sup.run.read_status()
+
+    assert seen[30][2] == [CMD_O]
+    assert sorted(seen[60][2]) == sorted([CMD_O, CMD_M, CMD_O])
+    assert "deferredUntil" in seen[89][1]
+    m90, o90, _ = seen[90]
+    assert "deferredUntil" not in o90 and "deferredCondition" not in o90
+    assert o90["deferralTimedOut"]["pollCount"] == 2
+    assert m90["deferredCondition"]["pollCount"] == 0  # M's poll still runs
+    assert _polls_of(sup, OTHER) == [(1, _at(30)), (2, _at(60))]
+    timed_out = _events(sup.run.root, "task.deferral_timed_out")
+    assert [(e["taskId"], e["deadlineAt"]) for e in timed_out] == [
+        (OTHER, _at(90))]
+    order = [(_event_type(r), r.get("taskId"))
+             for r in _events(sup.run.root)]
+    assert order.index(("task.deferral_timed_out", OTHER)) < order.index(
+        ("task.deferral_poll", M))
+    assert _released(sup).count((OTHER, "timeout")) == 1
+    assert not any(t == OTHER and by == "condition"
+                   for t, by in _released(sup))
+
+
+def test_every_slot_of_another_task_is_polled_across_one_held_poll(tmp_path):
+    """Not the finding's own example, the same rule: M's poll is held from
+    +60s to +119s; OTHER, every 30s and never met, is polled at +60s and
+    again at +90s -- two of its slots inside that one poll -- and its record
+    keeps the grid (pollCount 3 with +30s, nextPollAt +120s) before M's
+    poll is in."""
+    gate: list = []
+    clock = Clock()
+    polls = ByCmd({CMD_M: _held_first(gate), CMD_O: _returns(1, 1, 1, 0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("30s", "5m", cmd=CMD_O))
+    seen: dict = {}
+    _long_fix_worker(sup, clock, (30, 60, 90, 119), seen, tail=_open(gate))
+    assert _run_gated(sup, gate) == "succeeded", sup.run.read_status()
+
+    m119, o119, calls = seen[119]
+    assert calls.count(CMD_O) == 3 and calls.count(CMD_M) == 1
+    cond = o119["deferredCondition"]
+    assert cond["pollCount"] == 3 and cond["nextPollAt"] == _at(120)
+    assert m119["deferredCondition"]["pollCount"] == 0
+    assert _polls_of(sup, OTHER)[:3] == [(1, _at(30)), (2, _at(60)),
+                                         (3, _at(90))]
+    assert _polls_of(sup, M)[0] == (1, _at(60))
+
+
+def test_a_held_poll_in_the_idle_wait_does_not_suppress_another_tasks_slot(
+        tmp_path):
+    """Not the finding's own example, the same rule with no hat running:
+    every task is deferred, so the loop waits for the first poll slot (M at
+    +60s) and polls it. While that poll runs to +110s, OTHER's +75s slot is
+    polled and its exit 0 releases OTHER before M's poll returns."""
+    clock = Clock()
+    during: dict = {}
+
+    async def slow_m(nth):
+        if nth == 1:
+            clock.now = NOW + 75
+            await _let_callbacks_run(16)
+            during["other"] = _record(sup, OTHER)
+            during["calls"] = [c["cmd"] for c in polls.calls]
+            clock.now = NOW + 110
+            return _exit(1, "slow check")
+        return _exit(0)
+
+    polls = ByCmd({CMD_M: slow_m, CMD_O: _returns(0)})
+    sup = _two_deferred(tmp_path, polls, clock,
+                        cond_m=_cond("60s", "5m", cmd=CMD_M),
+                        cond_o=_cond("75s", "5m", cmd=CMD_O),
+                        with_worker=False)
+    assert _go(sup) == "succeeded", sup.run.read_status()
+
+    assert during["calls"] == [CMD_M, CMD_O]
+    assert "deferredUntil" not in during["other"]
+    assert _polls_of(sup, OTHER)[0] == (1, _at(75))
+    assert _polls_of(sup, M)[0] == (1, _at(60))
+    assert _released(sup)[0] == (OTHER, "condition")
+    assert (M, "condition") in _released(sup)
