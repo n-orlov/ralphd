@@ -2025,7 +2025,10 @@ directory's owner and mode and retries once; a second failure ends the run
 infrastructure fault that `resume` continues. That ending never re-reads a record
 the failure left unreadable (the engine's record read serves the last good record,
 and the status write keeps its published `planPhase`), and engine start re-asserts
-the record directory's owner and mode before anything reads it. If started without
+the record directory's owner and mode before anything reads it. A resume that moves
+a record from the run-directory location into an empty record mount repairs that
+directory first and seeds the mount from the agent-readable view only when the
+authoritative record is known to be absent, never when it could not be read. If started without
 root privileges, this protection degrades with a warning. Docker socket access is
 a separate explicit grant with much broader power; this arrangement is not a
 hostile-code sandbox.

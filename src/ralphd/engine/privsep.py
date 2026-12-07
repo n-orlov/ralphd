@@ -572,6 +572,13 @@ def migrate_task_record(run) -> None:
       run and returned its plan. The same window exists here, one level
       earlier.
 
+    H.3: the migration reads the authoritative record, never the view in its
+    place. An unreadable legacy directory (a `record_write` fault leaves it
+    so) is repaired before the read, and the agent-readable view seeds an
+    empty mount only when the legacy record is known to be absent; a record
+    that exists but cannot be read leaves the mount unseeded and the legacy
+    directory in place.
+
     Both are closed the same way: whenever this function is not itself
     about to perform the migrating write (which already protects the
     directory), it re-protects `record_dir` directly before returning --
@@ -594,16 +601,41 @@ def migrate_task_record(run) -> None:
     sources = (legacy_dir / TASK_RECORD_FILENAME,
                Path(run.root) / TASK_RECORD_FILENAME)
     doc: Any = None
+    # H.3: an authoritative record that a `record_write` fault left behind an
+    # unreadable legacy directory is repaired BEFORE it is read, and the
+    # public view seeds the mount only when the authoritative source is KNOWN
+    # to be absent -- never when it merely could not be read. The view is the
+    # agent's copy and may be stale: seeding from it would restore a deferral
+    # the committed record had already released.
+    try:
+        if legacy_dir.is_dir() and not legacy_dir.is_symlink():
+            _repair_protected_tasks_dir(legacy_dir)
+    except OSError as exc:
+        log.error("could not repair the legacy task record dir %s: %r",
+                  legacy_dir, exc)
+    unseeded = False
     with root_for_write():
         if not target.exists():
-            for src in sources:
+            try:
+                parsed = json.loads(sources[0].read_text())
+            except FileNotFoundError:
+                parsed = None            # known absent: the view may seed
+            except (OSError, ValueError):
+                parsed = None
+                unseeded = True          # present but unreadable: not absent
+            if isinstance(parsed, dict) and parsed.get("tasks") is not None:
+                doc = parsed
+            elif not unseeded:
                 try:
-                    parsed = json.loads(src.read_text())
+                    seed = json.loads(sources[1].read_text())
                 except (OSError, ValueError):
-                    continue
-                if isinstance(parsed, dict) and parsed.get("tasks") is not None:
-                    doc = parsed
-                    break
+                    seed = None
+                if isinstance(seed, dict) and seed.get("tasks") is not None:
+                    doc = seed
+    if unseeded and doc is None:
+        log.error("the legacy task record in %s could not be read; the "
+                  "record mount stays unseeded rather than seeded from the "
+                  "public view", legacy_dir)
     if doc is not None:
         # Outside the borrow above on purpose: `write_protected_tasks_json`
         # takes its own window (`root_for_write` is re-entrant since H.2, so

@@ -3978,6 +3978,122 @@ def test_resume_after_an_unreadable_record_fault_uses_the_committed_record(
     assert again.run.read_status().get("faultClass") is None
 
 
+# H.3: the legacy-to-mount migration reads the authoritative record, never the view.
+
+
+def _lock_after_fault(tmp_path, monkeypatch):
+    """A condition-poll write fault in the legacy layout (no mount) that
+    leaves the record directory mode 000, after the committed record already
+    carries the timeout release: the deferral is gone from it, while the
+    agent-readable view still shows it (a stale view). Returns (run root,
+    the legacy record directory)."""
+    sup, polls, failed, outcome = _record_write_run(
+        tmp_path, monkeypatch, [_exit(1, "not yet")], arm_at=1, lock=True)
+    _locked_fault(sup, failed, outcome, {"planPhase": None})
+    legacy = sup.run.protected_tasks_dir
+    os.chmod(legacy, 0o700)
+    committed = json.loads((legacy / "tasks.json").read_text())
+    for t in committed["tasks"]:
+        t.pop("deferredCondition", None)
+        t.pop("deferredUntil", None)
+    (legacy / "tasks.json").write_text(json.dumps(committed))
+    stale = json.loads(sup.run.tasks_file.read_text())
+    assert any("deferredCondition" in t for t in stale["tasks"])
+    os.chmod(legacy, 0)
+    return sup.run.root, legacy
+
+
+def _mount(tmp_path, monkeypatch) -> Path:
+    from ralphd.engine import privsep
+    mount = tmp_path / "record-mount"
+    mount.mkdir()
+    monkeypatch.setenv(privsep.TASK_RECORD_DIR_ENV, str(mount))
+    return mount
+
+
+def test_an_unreadable_legacy_record_is_repaired_and_migrated_not_reseeded(
+        tmp_path, monkeypatch):
+    """The finding: resume into an empty mount while the legacy directory is
+    mode 000 after a post-commit poll write fault. Startup repairs the
+    directory first, lifts the committed record (the persisted timeout, no
+    deferral) and never seeds from the stale public view."""
+    root, legacy = _lock_after_fault(tmp_path, monkeypatch)
+    monkeypatch.undo()
+    mount = _mount(tmp_path, monkeypatch)
+    _engine_start(root)
+    migrated = json.loads((mount / "tasks.json").read_text())
+    assert not any("deferredCondition" in t for t in migrated["tasks"])
+    assert not legacy.exists()
+    assert not any("deferredCondition" in t
+                   for t in RunDir(root).read_tasks()["tasks"])
+
+
+def test_a_failed_legacy_repair_leaves_the_mount_unseeded(tmp_path,
+                                                          monkeypatch):
+    """The finding: the legacy directory cannot be repaired, so the committed
+    record stays unreadable. The mount is not seeded from the stale view, and
+    the legacy directory is not removed."""
+    from ralphd.engine import privsep
+    root, legacy = _lock_after_fault(tmp_path, monkeypatch)
+    monkeypatch.undo()
+    mount = _mount(tmp_path, monkeypatch)
+
+    real = privsep._repair_protected_tasks_dir
+
+    def refuse(path):
+        if Path(path) == legacy:
+            raise PermissionError(13, "repair refused")
+        real(path)
+
+    monkeypatch.setattr(privsep, "_repair_protected_tasks_dir", refuse)
+    _engine_start(root)
+    assert not (mount / "tasks.json").exists()
+    assert legacy.exists()
+    os.chmod(legacy, 0o700)
+
+
+def test_an_absent_legacy_record_still_seeds_the_mount_from_the_view(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the authoritative source is known to be absent (a
+    run that predates the protected record -- only the run-root file), so the
+    view is the seed."""
+    root = tmp_path / "run"
+    root.mkdir()
+    plan = {"version": 1, "tasks": _tasks(M)}
+    atomic_write_json(root / "tasks.json", plan)
+    mount = _mount(tmp_path, monkeypatch)
+    _engine_start(root)
+    assert json.loads((mount / "tasks.json").read_text()) == plan
+
+
+def test_a_legacy_dir_with_no_record_file_is_absent_so_the_view_seeds(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the legacy directory exists but holds no record
+    file -- known absent, not unreadable -- so the view seeds the mount."""
+    root = tmp_path / "run"
+    (root / ".tasks-protected").mkdir(parents=True)
+    plan = {"version": 1, "tasks": _tasks(M)}
+    atomic_write_json(root / "tasks.json", plan)
+    mount = _mount(tmp_path, monkeypatch)
+    _engine_start(root)
+    assert json.loads((mount / "tasks.json").read_text()) == plan
+
+
+def test_a_corrupt_legacy_record_is_not_absent_so_the_mount_stays_unseeded(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the legacy record exists but is not a document --
+    present and unusable is not "absent", so the stale view does not seed."""
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    (legacy / "tasks.json").write_text("{not json")
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    mount = _mount(tmp_path, monkeypatch)
+    _engine_start(root)
+    assert not (mount / "tasks.json").exists()
+    assert legacy.exists()
+
+
 def _phased_plan() -> dict:
     phase = lambda pid, gate: {"id": pid, "title": pid, "reviewFocus": "",  # noqa: E731
                                "gate": gate, "rounds": 0, "startHead": None,

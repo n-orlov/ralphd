@@ -9233,7 +9233,13 @@ cannot be read at all, so the run still ends `aborted` with
 `ralphctl resume` continues the same approach from the last record that landed.
 Engine start re-asserts the record directory's owner and mode before anything
 reads it, the run-directory location included when there is no record mount,
-and the resumed episode starts without the `faultClass` key. Proved at the
+and the resumed episode starts without the `faultClass` key. When a resume
+moves a record that still lives in the run-directory location into an empty
+record mount, startup repairs that directory first and then lifts the record
+it holds; it seeds the mount from the agent-readable view only when the
+authoritative record is known to be absent, never when it merely could not be
+read, so a failed repair leaves the mount unseeded rather than restoring a
+deferral the committed record had already released. Proved at the
 component tier by `tests/component/container/test_privsep_thread_race.py`
 (real threads over a fake privilege layer),
 `tests/component/container/test_privsep_record_write.py` and
