@@ -2550,7 +2550,10 @@ contract ladder): the reply carries exactly one of `plan_edit` (`operations`, a
 non-empty list of `task-insert`, `task-update` and `skip`, with an optional `reason`),
 `petition` (`obligation`, `type`, `evidence`, the worker petition's own fields) or
 `escalate` (`question`); any other shape, a second action, an unknown operation
-(`task-delete` included) or a blank field is a contract break.
+(`task-delete` included) or a blank field is a contract break. A blank field is any
+empty or whitespace-only string anywhere under the action, required or optional: an
+optional field (`plan_edit.reason`, a `task-update`'s `justification`, a `changes`
+value, a `dependsOn` entry) may be omitted, never supplied blank.
 
 **The final peer verdict gate shares the key (v0.38 B.3).** When the gate
 (`JobConfig.peer_verdict_gate`) returns a usable verdict (approved or rejected),

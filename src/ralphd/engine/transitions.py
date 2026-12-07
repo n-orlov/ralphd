@@ -2913,8 +2913,8 @@ def resolver_report_errors(payload: Any) -> list[str]:
     one well-formed action. Layered on `RESOLVER_SCHEMA`'s own pass (the one
     schema validator runs first); this is the half that restricted schema
     engine cannot express: exactly one of the three action keys, a
-    non-empty batch of well-formed operations, non-blank petition and
-    question text."""
+    non-empty batch of well-formed operations, and no blank string anywhere
+    under the action, required field or optional."""
     if not isinstance(payload, dict):
         return ["$: expected object"]
     present = [a for a in RESOLVER_ACTIONS if a in payload]
@@ -2923,7 +2923,15 @@ def resolver_report_errors(payload: Any) -> list[str]:
                 f"{', '.join(RESOLVER_ACTIONS)}; got "
                 f"{', '.join(present) if present else 'none'}"]
     action = present[0]
-    body = payload[action]
+    errors = _resolver_action_errors(action, payload[action])
+    flagged = {e.split(" ", 1)[0].rstrip(":") for e in errors}
+    errors.extend(f"{where} must not be blank"
+                  for where in _resolver_blank_strings(payload[action], action)
+                  if where not in flagged)
+    return errors
+
+
+def _resolver_action_errors(action: str, body: Any) -> list[str]:
     if action == RESOLVER_ACTION_PLAN_EDIT:
         operations = body.get("operations")
         if not isinstance(operations, list) or not operations:
@@ -2942,6 +2950,23 @@ def resolver_report_errors(payload: Any) -> list[str]:
     question = body.get("question")
     if not isinstance(question, str) or not question.strip():
         return ["escalate.question must be a non-empty string"]
+    return []
+
+
+def _resolver_blank_strings(value: Any, where: str) -> list[str]:
+    """Every path under a resolver action whose string is empty or
+    whitespace. A blank field is a contract break whether or not the field
+    is required: an optional field (`plan_edit.reason`, a `task-update`'s
+    `justification`, a `changes` value, a `dependsOn` entry) may be omitted,
+    never supplied blank."""
+    if isinstance(value, str):
+        return [] if value.strip() else [where]
+    if isinstance(value, dict):
+        return [p for k, v in value.items()
+                for p in _resolver_blank_strings(v, f"{where}.{k}")]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value)
+                for p in _resolver_blank_strings(v, f"{where}[{i}]")]
     return []
 
 

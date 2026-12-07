@@ -76,7 +76,9 @@ would unblock it.
 
 Reply with exactly one JSON object as the last non-blank line, bare (never in a
 code fence), carrying **exactly one** of three keys. Anything else is a
-contract break and you are asked again.
+contract break and you are asked again, and so is any blank string anywhere in
+it: an optional field (`reason`, a `justification`) may be left out, never
+sent empty.
 
 - `plan_edit`: `{"operations": [...], "reason": "<why this edit gets the run moving>"}`
   where each operation is one of

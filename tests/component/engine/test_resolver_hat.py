@@ -542,6 +542,18 @@ BAD = {
     "an escalation with no question": {"escalate": {}},
     "an escalation with a blank question": {"escalate": {"question": "  "}},
     "an action that is not an object": {"escalate": "why"},
+    "a plan edit with an empty reason": {"plan_edit": {
+        "operations": [_REPOINT], "reason": ""}},
+    "a plan edit with a whitespace reason": {"plan_edit": {
+        "operations": [_REPOINT], "reason": "  \t"}},
+    "an update with a blank optional justification": {"plan_edit": {
+        "operations": [{**_REPOINT, "justification": " "}]}},
+    "an update with a blank change value": {"plan_edit": {"operations": [
+        {"op": "task-update", "taskId": "014", "changes": {"title": ""}}]}},
+    "an insert with a blank dependsOn entry": {"plan_edit": {"operations": [
+        {**_INSERT, "task": {**_INSERT["task"], "dependsOn": [" "]}}]}},
+    "a petition with blank evidence": {"petition": {
+        "obligation": "x", "type": "external", "evidence": ""}},
 }
 
 
@@ -550,6 +562,16 @@ def test_any_other_shape_is_a_contract_break(name):
     payload, errors = resolver.parse_reply(json.dumps(BAD[name]))
     assert payload is None
     assert errors, name
+
+
+def test_an_omitted_reason_is_valid_but_a_blank_one_names_its_field():
+    edit = {"plan_edit": {"operations": [_REPOINT]}}
+    assert resolver.parse_reply(json.dumps(edit))[1] == []
+    for blank in ("", "   "):
+        edit["plan_edit"]["reason"] = blank
+        payload, errors = resolver.parse_reply(json.dumps(edit))
+        assert payload is None
+        assert any("plan_edit.reason" in e and "blank" in e for e in errors)
 
 
 @pytest.mark.parametrize("raw", [None, "", "not json", "[1]"])
