@@ -1383,8 +1383,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +6 cases (test_ci_deps_cache.py: a redirect not followed, the images job taking Prepare's decision,
     # no provenance on a cached push, the stage lineage of the two Dockerfiles and the job base, the recipe
     # split at the checkout), measured the same way -> fast 11745, smoke 9693.
-    "fast": {"tests": 11745, "modules": 636},
-    "smoke": {"tests": 9693, "modules": 505},
+    # +7 cases (test_ci_deps_cache.py: the health request bounded in total time (2), every pip install of the
+    # job image, the job base and its tail taking the index (3), the browser image installing nothing from pip,
+    # the job tail's lineage), measured the same way -> fast 11752, smoke 9700.
+    "fast": {"tests": 11752, "modules": 636},
+    "smoke": {"tests": 9700, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1589,7 +1592,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +19 tests / +1 module (test_ci_deps_cache.py), measured `-m component --collect-only` -> 10097/552.
     # +6 cases (test_ci_deps_cache.py: the redirect, the images job, provenance, the stage lineage, the
     # split), measured the same way -> 10103.
-    "component": {"tests": 10103, "modules": 552},
+    # +7 cases (test_ci_deps_cache.py: the total-time bound, the pip index of the job image, its base and tail,
+    # the browser image, the tail's lineage), measured the same way -> 10110.
+    "component": {"tests": 10110, "modules": 552},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

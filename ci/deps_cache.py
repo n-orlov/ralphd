@@ -11,9 +11,10 @@ this once per build:
 
   * neither index is configured: nothing is asked, the public indexes are used;
   * an index is configured and there is no health URL: the cache is used unchecked;
-  * an index is configured and a health URL too: one bounded GET, a redirect never followed. A 2xx
-    uses the cache for the whole build. Anything else (a 3xx, another status, a refused or timed-out
-    connection) logs one line and uses the public indexes for the whole build.
+  * an index is configured and a health URL too: one GET, bounded in total time (HEALTH_TIMEOUT), a
+    redirect never followed. A 2xx uses the cache for the whole build. Anything else (a 3xx, another
+    status, a refused connection, an answer not complete within the bound) logs one line and uses the
+    public indexes for the whole build.
 
 `decide` prints `CI_DEPS_PIP_INDEX_URL=<url>` and `CI_DEPS_NPM_REGISTRY=<url>` (empty: the public
 index). The wheelhouse build, ImageSet and the Dockerfiles take only these two chosen values,
@@ -26,13 +27,14 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TextIO
 
-#: The one health request's bound, in seconds.
+#: The one health request's bound on its total time, in seconds (connecting, the headers, everything).
 HEALTH_TIMEOUT = 10.0
 
 PIP_VAR, NPM_VAR, HEALTH_VAR = "DEPS_PIP_INDEX_URL", "DEPS_NPM_REGISTRY", "DEPS_HEALTH_URL"
@@ -53,7 +55,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def probe(url: str, timeout: float = HEALTH_TIMEOUT) -> int:
+def _get(url: str, timeout: float) -> int:
     """The HTTP status of one GET of ``url``, redirects not followed; 0 when nothing answered."""
     opener = urllib.request.build_opener(_NoRedirect)
     try:
@@ -63,6 +65,20 @@ def probe(url: str, timeout: float = HEALTH_TIMEOUT) -> int:
         return int(err.code)
     except Exception:  # refused, timed out, unresolvable, a malformed URL
         return 0
+
+
+def probe(url: str, timeout: float = HEALTH_TIMEOUT, *, get: Callable[[str, float], int] = _get) -> int:
+    """The status of one health request, bounded in TOTAL by ``timeout`` seconds; 0 when nothing answered
+    within it. A socket timeout bounds only each wait for the next bytes, so a server that trickles its
+    headers would hold the request open for as long as it likes: the request runs in a daemon thread,
+    and an answer that is not complete when the bound is up counts as no answer (the thread is left to
+    the process's exit)."""
+    answer: list[int] = []
+    worker = threading.Thread(target=lambda: answer.append(get(url, timeout)), name="deps-cache-health",
+                              daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return answer[0] if answer else 0
 
 
 def decide(pip_index_url: str = "", npm_registry: str = "", health_url: str = "", *,

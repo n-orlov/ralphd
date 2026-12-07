@@ -160,6 +160,84 @@ def test_the_health_request_is_one_bounded_get(monkeypatch):
     assert any(issubclass(h, deps_cache.urllib.request.HTTPRedirectHandler) for h in hs)
 
 
+class TrickleServer:
+    """A loopback server that answers the status line and then one byte of a header every ``gap`` seconds,
+    never ending it (one line, so no header-count or line-length limit of the client ends it early): each
+    pause is shorter than a socket timeout, so only a bound on the whole request ends it. ``sent`` counts
+    the trickled bytes."""
+
+    def __init__(self, gap: float):
+        self.gap, self.sent = gap, 0
+        self.stop = threading.Event()
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}/healthz"
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self):
+        try:
+            conn, _ = self.sock.accept()
+        except OSError:
+            return
+        with conn:
+            try:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nX-Trickle: ")
+                while not self.stop.wait(self.gap):
+                    conn.sendall(b"a")
+                    self.sent += 1
+            except OSError:
+                pass
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.sock.close()
+        self.thread.join(5)
+
+
+def bounded_in_a_thread(fn, limit: float = 30.0):
+    """Run ``fn`` in a daemon thread: (whether it returned within ``limit`` seconds, its result)."""
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+    t.start()
+    t.join(limit)
+    return (not t.is_alive()), (out[0] if out else None)
+
+
+def test_the_health_request_is_bounded_in_total_time_not_per_read():
+    """A health URL that trickles its headers, each pause well inside the socket timeout, is cut off
+    at the bound on the whole request: no answer, so the build falls back (it never waits as long as
+    the server likes, and it never takes the 200 it started to send)."""
+    bound = 0.5
+    with TrickleServer(gap=bound / 10) as server:
+        returned, status = bounded_in_a_thread(lambda: deps_cache.probe(server.url, bound))
+        assert returned, "the health request outlived its bound while the server trickled its headers"
+        assert status == 0
+    with TrickleServer(gap=bound / 10) as server:
+        out, err = io.StringIO(), io.StringIO()
+        returned, code = bounded_in_a_thread(lambda: deps_cache.main(
+            ["decide"], env=settings(server.url), out=out, err=err,
+            fetch=lambda url: deps_cache.probe(url, bound)))
+        assert returned and code == 0
+    assert out.getvalue().splitlines() == ["CI_DEPS_PIP_INDEX_URL=", "CI_DEPS_NPM_REGISTRY="]
+    assert len(err.getvalue().splitlines()) == 1 and "no answer" in err.getvalue()
+
+
+def test_an_answer_not_complete_within_the_bound_is_no_answer_and_one_within_it_is_the_answer():
+    hold = threading.Event()
+    try:
+        assert deps_cache.probe("http://127.0.0.1:9/h", 0.05, get=lambda url, t: hold.wait() and 200) == 0
+    finally:
+        hold.set()
+    assert deps_cache.probe("http://127.0.0.1:9/h", 30.0, get=lambda url, t: 204) == 204
+    seen: list[float] = []
+    deps_cache.probe("http://127.0.0.1:9/h", get=lambda url, t: seen.append(t) or 200)
+    assert seen == [deps_cache.HEALTH_TIMEOUT]  # the socket's own timeout is the same bound
+
+
 def elvis(text: str, function: str, params: dict[str, str], env: dict[str, str]) -> str:
     """The Jenkinsfile's own `(params.X ?: env.Y ?: '').trim()` for ``function``, evaluated."""
     body = text[text.index(f"def {function}()"):]
@@ -266,7 +344,10 @@ def test_the_image_builds_take_the_chosen_registry_as_a_build_argument(tmp_path,
     for role in (images_mod.JOB_BASE_ROLE, "lane-browser"):
         chosen = build_args({"CI_DEPS_PIP_INDEX_URL": CACHE_PIP, "CI_DEPS_NPM_REGISTRY": CACHE_NPM}, role)
         assert chosen[chosen.index(f"NPM_REGISTRY={CACHE_NPM}") - 1] == "--build-arg", role
-        assert not any("PIP_INDEX_URL" in a for a in chosen), role  # neither recipe installs from pip's index
+        if role == images_mod.JOB_BASE_ROLE:  # the job base pip-installs the dependencies: from the chosen index
+            assert chosen[chosen.index(f"PIP_INDEX_URL={CACHE_PIP}") - 1] == "--build-arg", role
+        else:  # the browser lane image installs nothing from pip's index
+            assert not any("PIP_INDEX_URL" in a for a in chosen), role
         public = build_args({}, role)
         assert not any("PIP_INDEX_URL" in a or "NPM_REGISTRY" in a for a in public), role
         assert build_args({"CI_DEPS_PIP_INDEX_URL": "", "CI_DEPS_NPM_REGISTRY": ""}, role) == public
@@ -337,6 +418,9 @@ DOCKERFILES = {
     "ci/browser/Dockerfile": (REPO / "ci/browser/Dockerfile").read_text(),
     # the job base ImageSet publishes: container/Dockerfile's head plus the pinned installs
     "job-base": images_mod.job_base_recipe((REPO / "container/Dockerfile").read_text(), ["fastapi>=0.110"]),
+    # what the docker tier builds on the job base: the tail, the base standing in for the head's last stage
+    "job-tail": images_mod.job_tail_recipe((REPO / "container/Dockerfile").read_text(),
+                                           "registry.example.invalid/l2/job-base:t"),
 }
 
 
@@ -350,9 +434,29 @@ def test_the_two_dockerfiles_take_the_registry_as_an_arg_defaulting_to_the_publi
     assert all('--registry "${NPM_REGISTRY}"' in st for _, st in installs), path
     assert not any("registry.npmjs.org" in st for stage in all_stages for st in stage["steps"]
                    if st.startswith("RUN")), path
-    copies = [st for st in all_stages[-1]["steps"] if st.startswith(f"COPY --from={npm[0]['name']} ")]
-    assert copies, f"{path}: the image copies the installed packages out of the npm stage"
-    assert "PIP_INDEX_URL" not in DOCKERFILES[path]  # pip installs here keep pip's default, the public index
+    copies = [st for stage in lineage(all_stages) for st in stage["steps"]
+              if st.startswith(f"COPY --from={npm[0]['name']} ")]
+    assert copies, f"{path}: the image (its final stage's lineage) copies the packages out of the npm stage"
+
+
+@pytest.mark.parametrize("path", ["container/Dockerfile", "job-base", "job-tail"])
+def test_every_pip_install_of_the_job_image_takes_the_index_as_an_arg_defaulting_to_the_public_one(path):
+    """The job image, the job base derived from it and the tail built on that base install their Python
+    packages in one stage that alone declares `ARG PIP_INDEX_URL` (default: pip's public index) and passes
+    it to pip explicitly; the image copies that stage's prefix in."""
+    all_stages = stages(DOCKERFILES[path])
+    pip = [st for st in all_stages if f"ARG PIP_INDEX_URL={PUBLIC_PIP}" in st["steps"]]
+    assert len(pip) == 1 and pip[0]["name"], f"{path}: one named stage declares the pip index ARG"
+    assert not any("PIP_INDEX_URL" in declared(st) for st in all_stages if st is not pip[0]), path
+    installs = [(stage["name"], st) for stage in all_stages for st in stage["steps"] if "pip install" in st]
+    assert installs and all(name == pip[0]["name"] for name, _ in installs), (path, installs)
+    assert all('--index-url "${PIP_INDEX_URL}"' in st and "--prefix /opt/pip-prefix" in st for _, st in installs)
+    assert f"COPY --from={pip[0]['name']} /opt/pip-prefix/ /usr/local/" in all_stages[-1]["steps"], path
+
+
+def test_the_browser_image_installs_nothing_from_pips_index():
+    assert "pip install" not in DOCKERFILES["ci/browser/Dockerfile"]
+    assert "PIP_INDEX_URL" not in DOCKERFILES["ci/browser/Dockerfile"]
 
 
 @pytest.mark.parametrize("path", list(DOCKERFILES))
@@ -367,13 +471,27 @@ def test_no_cache_value_reaches_the_image_config_history_env_or_labels(path):
             if st.split(None, 1)[0].upper() in ("ENV", "LABEL"):
                 assert "PIP_INDEX_URL" not in st and "NPM_REGISTRY" not in st and "index" not in st.lower(), st
                 assert "CI_DEPS" not in st and "${" not in st, st
-    assert any("NPM_REGISTRY" in declared(st) for st in stages(DOCKERFILES[path])), path
+    if path != "job-tail":  # the tail installs no npm package: the base it is built on did
+        assert any("NPM_REGISTRY" in declared(st) for st in stages(DOCKERFILES[path])), path
+    if path != "ci/browser/Dockerfile":
+        assert any("PIP_INDEX_URL" in declared(st) for st in stages(DOCKERFILES[path])), path
 
 
 def test_the_job_recipe_splits_at_the_checkout_not_at_a_copy_out_of_a_stage():
+    """The checkout is first copied in the pip-packages stage, built FROM the head's last stage: the tail
+    is that stage onward, and it builds on the job base with the base standing in for that stage."""
     head, tail = images_mod.split_job_recipe(DOCKERFILES["container/Dockerfile"])
-    assert tail.startswith("COPY --chown=agent:agent . /opt/ralphd")
+    assert tail.startswith("FROM runtime AS pip-packages\n")
+    assert stages(head)[-1]["name"] == "runtime"
+    assert DOCKERFILES["job-tail"] == f"FROM registry.example.invalid/l2/job-base:t AS runtime\n{tail}"
     assert "COPY --from=npm-packages" in head
+    single = "FROM python:3.12-slim\nRUN true\nCOPY . /opt/ralphd\nRUN pip install /opt/ralphd\n"
+    assert images_mod.split_job_recipe(single) == ("FROM python:3.12-slim\nRUN true\n",
+                                                  "COPY . /opt/ralphd\nRUN pip install /opt/ralphd\n")
+    assert images_mod.job_tail_recipe(single, "b:t") == "FROM b:t\nCOPY . /opt/ralphd\nRUN pip install /opt/ralphd\n"
+    with pytest.raises(ValueError, match="not the last stage"):
+        images_mod.split_job_recipe("FROM a AS one\nRUN true\nFROM a AS two\nRUN true\n"
+                                    "FROM one AS p\nCOPY . /x\n")
     assert not any(images_mod._copies_context(st) for st in images_mod._instructions(head))
     assert images_mod._copies_context("COPY . /opt/x\n") and images_mod._copies_context("ADD a b\n")
     assert not images_mod._copies_context("COPY --from=npm-packages /a /b\n")

@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -193,33 +194,96 @@ def _copies_context(step: str) -> bool:
         w.lower().startswith("--from=") for w in words[1:] if w.startswith("--"))
 
 
+def _from_parts(step: str) -> tuple[str, str] | None:
+    """A FROM instruction's (image, stage alias), the alias lower-cased and "" when there is none; None
+    for any other instruction."""
+    words = [w for w in step.split() if not w.startswith("--")]
+    if not words or words[0].upper() != "FROM" or len(words) < 2:
+        return None
+    alias = words[3].lower() if len(words) >= 4 and words[2].upper() == "AS" else ""
+    return words[1], alias
+
+
 def split_job_recipe(text: str) -> tuple[str, str]:
     """``container/Dockerfile`` split at its copy of the checkout: (head, tail). The head (FROM,
     system packages, node, the agents and their npm-packages stage, the browser) needs no build
-    context (a ``COPY --from`` of its own stage is not a copy of the checkout); the tail (the copy, the
-    ralphd install and everything after) is what a source change rebuilds. ``FROM <head image>``
-    plus the tail builds the same image the whole recipe does."""
+    context (a ``COPY --from`` of its own stage is not a copy of the checkout); the tail is what a
+    source change rebuilds.
+
+    Two shapes split. When the first copy of the checkout is in a stage built FROM the head's last
+    stage (``FROM runtime AS pip-packages`` after ``FROM system AS runtime``), the tail is that
+    stage and everything after it, and ``job_tail_recipe`` builds it with the head image standing in
+    for that last stage. Otherwise the tail starts at the copy itself (the copy, the ralphd install
+    and everything after), and ``FROM <head image>`` plus the tail builds the same image the whole
+    recipe does."""
     steps = _instructions(text)
     at = next((i for i, st in enumerate(steps) if _copies_context(st)), None)
     if at is None:
         raise ValueError(f"{JOB_DOCKERFILE} has no COPY of the checkout to split the recipe at")
-    if not steps or steps[0].split(None, 1)[0].upper() != "FROM":
+    if not steps or _from_parts(steps[0]) is None:
         raise ValueError(f"{JOB_DOCKERFILE} does not start with FROM")
+    froms = [i for i in range(at + 1) if _from_parts(steps[i]) is not None]
+    stage = froms[-1]
+    if stage > 0:
+        image = _from_parts(steps[stage])[0].lower()
+        earlier = {_from_parts(steps[i])[1] for i in froms[:-1]} - {""}
+        if image in earlier:
+            if image != _from_parts(steps[froms[-2]])[1]:
+                raise ValueError(f"{JOB_DOCKERFILE}'s copy of the checkout is in a stage built FROM {image}, "
+                                 f"which is not the last stage before it: the head image would not stand in for it")
+            return "".join(steps[:stage]), "".join(steps[stage:])
     return "".join(steps[:at]), "".join(steps[at:])
+
+
+def job_tail_recipe(text: str, base: str) -> str:
+    """The Dockerfile that builds ``text``'s tail (``split_job_recipe``) on the image ``base`` built
+    from its head (the job base): the same image the whole recipe builds."""
+    head, tail = split_job_recipe(text)
+    if _from_parts(_instructions(tail)[0]) is None:
+        return f"FROM {base}\n{tail}"
+    last = [p for p in map(_from_parts, _instructions(head)) if p is not None][-1]
+    return f"FROM {base} AS {last[1]}\n{tail}"
 
 
 def job_base_recipe(text: str, dependencies: list[str]) -> str:
     """The job base's Dockerfile: the recipe's head, then the ralphd runtime ``dependencies``
-    (pyproject) and every pinned ``pip install`` of the tail that installs no checkout (with the
-    ARGs it reads), so the tail's own installs find them satisfied and only ralphd itself is
-    installed per build."""
+    (pyproject) and every pinned ``pip install`` of the tail, so the tail's own installs find them
+    satisfied and only ralphd itself is installed per build.
+
+    A tail that is stages of its own (``split_job_recipe``) installs into a prefix in a stage that
+    alone declares the pip index ARG: the base keeps that stage, with the ARGs it declares, its copy
+    of the checkout dropped and the checkout in its ``pip install`` replaced by the dependency list,
+    and then a final stage on the head that copies the stage's prefix in (the tail's own
+    ``COPY --from`` lines). So the base installs from the index CI chose, and no index URL reaches
+    its config. Otherwise the base is the head, the dependency install, and every pinned
+    ``pip install`` of the tail that installs no checkout (with the ARGs it reads)."""
     head, tail = split_job_recipe(text)
-    pins = [st for st in _instructions(tail)
+    reqs = "".join(f"{d}\n" for d in dependencies)
+    copy_reqs = "COPY requirements-job.txt /tmp/requirements-job.txt\n"
+    steps = _instructions(tail)
+    if _from_parts(steps[0]) is not None:
+        stages: list[list[str]] = []
+        for st in steps:
+            if _from_parts(st) is not None:
+                stages.append([])
+            stages[-1].append(st)
+        alias = _from_parts(stages[0][0])[0]
+        names = {_from_parts(s[0])[1] for s in stages[:-1]} - {""}
+        installs = []
+        for st in stages[0][1:]:
+            if st.upper().startswith("RUN PIP INSTALL"):
+                installs.append(re.sub(r"(?<=\s)/opt/ralphd(?=\s)",
+                                       "-r /tmp/requirements-job.txt" if reqs else "", st))
+        pip_stage = (stages[0][0] + "".join(st for st in stages[0][1:] if st.split(None, 1)[0].upper() == "ARG")
+                     + (copy_reqs if reqs else "") + "".join(installs))
+        copies = [st for st in stages[-1][1:] if st.split(None, 1)[0].upper() == "COPY"
+                  and any(w.lower().startswith("--from=") and w.split("=", 1)[1].lower() in names
+                          for w in st.split()[1:])]
+        return head + pip_stage + f"FROM {alias}\n" + "".join(copies)
+    pins = [st for st in steps
             if st.split(None, 1)[0].upper() == "ARG"
             or (st.upper().startswith("RUN PIP INSTALL") and "/opt/ralphd" not in st)]
-    reqs = "".join(f"{d}\n" for d in dependencies)
-    return (head + "COPY requirements-job.txt /tmp/requirements-job.txt\n"
-            + "RUN pip install --no-cache-dir -r /tmp/requirements-job.txt\n"
+    return (head + copy_reqs + "RUN pip install --no-cache-dir -r /tmp/requirements-job.txt\n"
             + "".join(pins)) if reqs else head + "".join(pins)
 
 

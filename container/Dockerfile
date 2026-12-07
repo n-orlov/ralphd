@@ -25,7 +25,10 @@ RUN npm install -g --prefix /opt/npm-global --registry "${NPM_REGISTRY}" \
         "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" \
     && rm -f /opt/npm-global/lib/node_modules/.package-lock.json
 
-FROM system
+# The image's runtime: everything up to the Python packages. The job base the docker tier builds on
+# (src/ralphd/testing/l2/images.py) is this stage plus the runtime dependencies, so it needs no
+# build context; the two stages below it are what a source change rebuilds.
+FROM system AS runtime
 # node's own global prefix is /usr: the packages and their (relative) bin links land
 # exactly where a plain `npm install -g` puts them
 COPY --from=npm-packages /opt/npm-global/lib/node_modules/ /usr/lib/node_modules/
@@ -76,17 +79,28 @@ RUN useradd -m -u 1000 -s /bin/bash agent \
     && mkdir -p /workspace /run/ralphd /config \
     && chown -R agent:agent /workspace /run/ralphd /home/agent
 
-COPY --chown=agent:agent . /opt/ralphd
-RUN pip install --no-cache-dir /opt/ralphd
-
+# The Python packages, installed in a stage of their own under a prefix that is copied into
+# /usr/local below, for the reason the npm packages are: the pip index is a build argument
+# defaulting to the public one, CI passes a site's dependency cache when its health check passed
+# (docs/ci.md "The dependency cache"), and only this stage declares it, so a cache URL never reaches
+# the image's config. A package the stage's base already has (the job base's dependencies) is
+# satisfied there and not installed again.
+#
 # opentelemetry-api 1.46.0 made the logger-provider arguments of _logs.get_logger
 # keyword-only, and fastapi's native telemetry (0.165.x) still calls it
 # positionally: once both are installed (claude-agent-sdk pulls the API in)
 # every engine request fails with HTTP 500. Hold the API below 1.46 until
 # fastapi ships a fix; tests/component/install/test_packaging_metadata.py
 # checks the bound is still on this line.
+FROM runtime AS pip-packages
+ARG PIP_INDEX_URL=https://pypi.org/simple
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.187
-RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" "opentelemetry-api<1.46"
+COPY . /opt/ralphd
+RUN pip install --no-cache-dir --prefix /opt/pip-prefix --index-url "${PIP_INDEX_URL}" /opt/ralphd "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" "opentelemetry-api<1.46"
+
+FROM runtime
+COPY --chown=agent:agent . /opt/ralphd
+COPY --from=pip-packages /opt/pip-prefix/ /usr/local/
 
 # Requirement I (#48): NO `USER agent` here, on purpose. The engine starts as
 # root and immediately drops its *effective* uid to `agent` while keeping root

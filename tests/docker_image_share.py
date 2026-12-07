@@ -60,7 +60,7 @@ def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
     done) when the variable is unset, so the caller builds the whole recipe itself. A base that
     cannot be pulled fails loudly: CI set it, and a silent fallback to a full build would hide a
     broken image pipeline behind a slow shard."""
-    from ralphd.testing.l2.images import JOB_DOCKERFILE, split_job_recipe
+    from ralphd.testing.l2.images import JOB_DOCKERFILE, job_tail_recipe
     base = os.environ.get(JOB_BASE_ENV, "").strip()
     if not base:
         return False
@@ -71,10 +71,9 @@ def job_image_from_base(docker: str, tag: str, *, run_tag: str, repo: Path,
                                      text=True, timeout=scaled(1800))
                 assert res.returncode == 0, (f"{JOB_BASE_ENV}={base} could not be pulled: "
                                              + res.stderr[-2000:])
-            _, tail = split_job_recipe((repo / JOB_DOCKERFILE).read_text())
             with tempfile.TemporaryDirectory(prefix="ralphd-job-tail-") as d:
                 recipe = Path(d) / "Dockerfile"
-                recipe.write_text(f"FROM {base}\n{tail}")
+                recipe.write_text(job_tail_recipe((repo / JOB_DOCKERFILE).read_text(), base))
                 res = subprocess.run(
                     [docker, "build", "-q", "-f", str(recipe), "-t", run_tag,
                      *(labels or []), str(repo)],
