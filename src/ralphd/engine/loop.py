@@ -1529,6 +1529,19 @@ class LoopSupervisor:
         return datetime.fromtimestamp(epoch, timezone.utc).isoformat(
             timespec="microseconds").replace("+00:00", "Z")
 
+    @classmethod
+    def _bound_iso(cls, epoch: float) -> str:
+        """A release bound (`deferredUntil`, a condition's `deadlineAt` and
+        `pollStartedAt`) as recorded on the task: the engine's whole-second
+        form when the instant is a whole second, else ISO-8601 UTC to the
+        microsecond. The bound is a trigger moment like any other, so it is
+        kept at the resolution the arbitration compares at -- truncating
+        `.750` to the second would move the bound ahead of an operator
+        request accepted at `.250` and hand the release to the timeout."""
+        if cls._moment_us(epoch) % 1_000_000 == 0:
+            return utc_from_epoch(round(epoch))
+        return cls._moment_iso(epoch)
+
     @staticmethod
     def _moment_us(epoch: float) -> float:
         """A trigger moment in whole microseconds (the stamp's resolution);
@@ -8203,16 +8216,16 @@ class LoopSupervisor:
         deadline_at = utc_from_epoch(self._deadline_epoch)
         if release > self._deadline_epoch:
             return (f"verdict 'deferred': the earlier of 'until.max' and "
-                    f"'deferredUntil' ({utc_from_epoch(release)}) must be "
+                    f"'deferredUntil' ({self._bound_iso(release)}) must be "
                     f"no later than the job deadline ({deadline_at})")
-        release_at = utc_from_epoch(release)
+        release_at = self._bound_iso(release)
         return release, {
             "cmd": until["cmd"],
             "pollEvery": transitions.parse_until_duration_s(
                 until["pollEvery"]),
             **({"max": transitions.parse_until_duration_s(until["max"])}
                if until.get("max") is not None else {}),
-            "pollStartedAt": utc_from_epoch(started),
+            "pollStartedAt": self._bound_iso(started),
             "deadlineAt": release_at,
             "pollCount": 0,
         }
@@ -8239,7 +8252,7 @@ class LoopSupervisor:
         if isinstance(built, str):
             return [built]
         release, condition = built
-        release_at = utc_from_epoch(release)
+        release_at = self._bound_iso(release)
         tasks_data = self.run.read_tasks()
         current = next((t for t in tasks_data.get("tasks", [])
                         if isinstance(t, dict)
@@ -8353,7 +8366,7 @@ class LoopSupervisor:
                         "must be no later than the job deadline "
                         f"({utc_from_epoch(self._deadline_epoch)})")
                 else:
-                    time_bound = utc_from_epoch(bound_epoch)
+                    time_bound = self._bound_iso(bound_epoch)
         if errors:
             return errors
         rounds = int(current.get(self.DEFERRAL_ROUNDS_FIELD) or 0)
@@ -8394,7 +8407,7 @@ class LoopSupervisor:
         current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         if condition_built is not None:
             release, condition = condition_built
-            current["deferredUntil"] = utc_from_epoch(release)
+            current["deferredUntil"] = self._bound_iso(release)
             current[self.DEFERRED_CONDITION_FIELD] = condition
         elif time_bound is not None:
             current["deferredUntil"] = time_bound

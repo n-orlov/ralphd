@@ -2329,7 +2329,11 @@ A trigger counts once its moment is at or before the clock as the loop
 arbitrates, not at an earlier reading: a poll that fails at +39 s, a bound at
 +40 s and a request accepted at +41 s while the poll is recorded release the
 task as `"timeout"`. Moments are compared to the microsecond, the resolution the
-stamp is written at. So tasks done at
+stamp is written at, and a bound is recorded at that resolution too: the task's
+`deferredUntil` and a condition's `deadlineAt` and `pollStartedAt` keep the
+instant given, in the engine's whole-second form when it is a whole second and
+to the microsecond otherwise, so a bound of +300.750 s loses to a request
+accepted at +300.250 s. So tasks done at
 +299 s release the task as `"tasks"` although the bound (+300 s) has passed by
 the time the loop observes it, and a request accepted after the tasks were done
 loses to them and is dropped without an event, as does one that lost to the

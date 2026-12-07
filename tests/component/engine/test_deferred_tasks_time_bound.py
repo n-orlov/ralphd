@@ -507,3 +507,108 @@ def test_a_fix_that_dies_still_lets_the_poll_run_and_release_by_condition(
     assert not _events(sup.run.root, "dead_end.detected")
     assert _released(sup) == [(M, "condition")]
     assert _rec(sup)["status"] == "completed"
+
+
+# -- the bound is persisted at the instant asked for (retry 1) ----------------
+#
+# A release bound is a trigger moment like the others and is compared to the
+# microsecond, so it is recorded to the microsecond: a bound at +300.750 s
+# truncated to +300 s would hand the release to the timeout over an operator
+# request accepted at +300.250 s.
+
+FIX2 = "005"
+
+
+def _iso_us(seconds: float) -> str:
+    return LoopSupervisor._moment_iso(NOW + seconds)
+
+
+def _bound_epoch(sup: LoopSupervisor) -> float:
+    return LoopSupervisor._parse_iso_epoch(_rec(sup)["deferredUntil"])
+
+
+@pytest.mark.parametrize("key", ["deferredUntil", "until"])
+@pytest.mark.parametrize("consumers", [
+    ("undefer", "behind"), ("behind", "undefer")])
+def test_a_sub_second_bound_is_kept_and_an_earlier_undefer_wins(
+        tmp_path, key, consumers):
+    """The finding's own probe: two deferral-added dependencies, one of which
+    dies; the bound at +300.750 s is persisted at that instant, and the real
+    route's request at +300.250 s releases by operator, once."""
+    clock = Clock()
+    sup = _sup(tmp_path / "run", {},
+               [_row(M, "in-progress"), _row(FIX), _row(FIX2)], clock)
+    report = _report(untilTasks=[FIX, FIX2], **{key: _iso_us(300.75)})
+    assert sup._apply_worker_deferred_report(report, M) == []
+    assert _bound_epoch(sup) == pytest.approx(NOW + 300.75, abs=1e-6)
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX2)["status"] = "failed"
+    sup.run.write_tasks(doc)
+    clock.now = NOW + 300.25
+    before = sup.run.tasks_file.read_bytes()
+    assert _route(sup) == (200, {"undeferring": True, "taskId": M})
+    assert sup.run.tasks_file.read_bytes() == before
+    clock.now = NOW + 301
+    for step in consumers:
+        if step == "undefer":
+            sup._apply_undefer_requests()
+        else:
+            sup._apply_deferred_behind_releases()
+    assert _released(sup) == [(M, "operator")]
+    assert len(_events(sup.run.root, "task.undeferred")) == 1
+    assert not _rec(sup).get("dependsOn")
+
+
+def test_an_undefer_just_after_a_sub_second_bound_loses_to_the_timeout(
+        tmp_path):
+    clock = Clock()
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               clock)
+    assert sup._apply_worker_deferred_report(
+        _report(deferredUntil=_iso_us(300.75)), M) == []
+    clock.now = NOW + 300.9  # after the bound, before the next whole second
+    sup.request_undefer(M)
+    sup._apply_undefer_requests()
+    sup._apply_deferred_behind_releases()
+    assert _released(sup) == [(M, "timeout")]
+    assert not _events(sup.run.root, "task.undeferred")
+
+
+def test_a_whole_second_bound_keeps_the_engine_s_whole_second_form(tmp_path):
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               Clock())
+    assert sup._apply_worker_deferred_report(
+        _report(deferredUntil=_iso_us(300)), M) == []
+    assert _rec(sup)["deferredUntil"] == _at(300)
+
+
+@pytest.mark.parametrize("extra,start,bound", [
+    ({"deferredUntil": _iso_us(200.75)}, 0.0, 200.75),
+    ({}, 0.6, 300.6),  # `max` counted from a start between seconds
+], ids=["deferredUntil", "max"])
+def test_a_condition_bound_is_kept_and_an_earlier_undefer_wins(
+        tmp_path, extra, start, bound):
+    """The same rule for an `until.cmd` deferral: its `deadlineAt` (from
+    `deferredUntil`, or from `pollStartedAt + max`) keeps its sub-second part,
+    so an operator request accepted a fraction of a second before it wins over
+    the poller's timeout."""
+    clock = Clock(NOW + start)
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress")], clock,
+               Polls((1, False, "not yet")))
+    report = {"verdict": "deferred", "reason": REASON,
+              "until": {"cmd": CMD, "pollEvery": "30s", "max": "5m"}, **extra}
+    assert sup._apply_worker_deferred_report(report, M) == []
+    cond = _rec(sup)["deferredCondition"]
+    assert LoopSupervisor._parse_iso_epoch(cond["deadlineAt"]) == \
+        pytest.approx(NOW + bound, abs=1e-6)
+    assert _bound_epoch(sup) == pytest.approx(NOW + bound, abs=1e-6)
+    assert LoopSupervisor._parse_iso_epoch(cond["pollStartedAt"]) == \
+        pytest.approx(NOW + start, abs=1e-6)
+    clock.now = NOW + bound - 0.5
+    assert _route(sup)[0] == 200
+    clock.now = NOW + bound + 0.1
+    asyncio.run(sup._poll_deferral_conditions())
+    sup._apply_undefer_requests()
+    assert _released(sup) == [(M, "operator")]
+    assert len(_events(sup.run.root, "task.undeferred")) == 1
+    assert not _events(sup.run.root, "task.deferral_timed_out")
