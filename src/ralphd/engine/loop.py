@@ -21,6 +21,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -1544,9 +1545,23 @@ class LoopSupervisor:
 
     @staticmethod
     def _moment_us(epoch: float) -> float:
-        """A trigger moment in whole microseconds (the stamp's resolution);
+        """A trigger moment in whole microseconds (the stamp's resolution),
+        rounded the way `datetime.fromtimestamp` rounds when the moment is
+        written, so a moment and its stamp read back are the same number;
         -inf (a request with no recorded acceptance) stays -inf."""
-        return epoch if epoch == float("-inf") else float(round(epoch * 1e6))
+        if epoch == float("-inf"):
+            return epoch
+        whole = math.floor(epoch)
+        return float(whole * 1_000_000 + round((epoch - whole) * 1e6))
+
+    @classmethod
+    def _at_or_before(cls, a: float, b: float) -> bool:
+        """`a` is at or before `b` at the arbitration's resolution: every
+        comparison of two trigger moments (a bound against the clock, a poll
+        slot against the clock, a winner against a request's acceptance)
+        goes through here, never through the raw floats, so two moments
+        equal to the microsecond are equal wherever they are compared."""
+        return cls._moment_us(a) <= cls._moment_us(b)
 
     def _behind_satisfied_epoch(self, task: dict, status_by_id: dict,
                                 settled) -> float | None:
@@ -1613,7 +1628,8 @@ class LoopSupervisor:
         if tasks_at is not None:
             met["tasks"] = tasks_at
         bound = self._condition_bound_epoch(task)
-        if bound is not None and (force_timeout or bound <= now):
+        if bound is not None and (force_timeout
+                                  or self._at_or_before(bound, now)):
             met["timeout"] = bound
         if accepted is not None:
             met["operator"] = accepted
@@ -1640,7 +1656,8 @@ class LoopSupervisor:
                 win = self._first_release_trigger(
                     t, status_by_id=status_by_id, settled=settled,
                     now=self._now_epoch())
-                return win is not None and win[1] <= accepted
+                return (win is not None
+                        and self._at_or_before(win[1], accepted))
         return False
 
     def _apply_undefer_requests(self, only: str | None = None) -> list[str]:
@@ -8618,7 +8635,7 @@ class LoopSupervisor:
                 if self._commit_release(tid, win[0], fields={}):
                     released.append(tid)
                 continue
-            if not (mode == "poll" or next_at <= now):
+            if not (mode == "poll" or self._at_or_before(next_at, now)):
                 continue
             at = max(next_at, now)
             bound = deferral_poll.poll_bound_s(cond["pollEvery"])
@@ -8636,7 +8653,7 @@ class LoopSupervisor:
             tail = deferral_poll.output_tail(result.output)
             count = int(cond.get("pollCount") or 0) + 1
             self.run.emit("task.deferral_poll", taskId=tid, pollCount=count,
-                          at=utc_from_epoch(at), exitCode=result.exit_code,
+                          at=self._bound_iso(at), exitCode=result.exit_code,
                           timedOut=result.timed_out, outputTail=tail)
             # The triggers are arbitrated here, on the loop thread, before
             # any release is committed, each by the moment it became true.
@@ -8673,9 +8690,12 @@ class LoopSupervisor:
                     released.append(tid)
                 continue
             live.update(
-                pollCount=count, lastPollAt=utc_from_epoch(at),
+                pollCount=count, lastPollAt=self._bound_iso(at),
                 lastExitCode=result.exit_code, lastOutputTail=tail,
-                nextPollAt=utc_from_epoch(
+                # The grid slot at the instant it falls on: truncating a
+                # +60.625 s slot to +60 s would run a poll the grid does
+                # not hold before a +60.250 s deadline.
+                nextPollAt=self._bound_iso(
                     self._condition_slot_after(live, at,
                                                self._parse_iso_epoch)))
             self.run.write_tasks(fresh)
@@ -8843,7 +8863,8 @@ class LoopSupervisor:
             if isinstance(cond, dict):
                 # #329: a condition task also wakes for its next poll.
                 next_poll = self._condition_next_poll_epoch(cond)
-                if next_poll < until_epoch:
+                # Equal to the microsecond goes to the bound (the tie order).
+                if self._moment_us(next_poll) < self._moment_us(until_epoch):
                     return next_poll, "poll"
             return until_epoch, "until"
 

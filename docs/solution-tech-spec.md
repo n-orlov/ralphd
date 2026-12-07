@@ -345,8 +345,10 @@ stamped on the record as `deferredBehindSatisfiedAt` to the microsecond from
 the clock read once the write has landed, then written again; the bound; the
 operator's acceptance; a poll's exit 0 as soon as the poll returns, before it is
 recorded; a bound is recorded as `deferredUntil`/`deadlineAt` at the instant
-given, to the microsecond when it is not a whole second), compared to the
-microsecond, never from which consumer looks first or the
+given, to the microsecond when it is not a whole second, and so are a
+condition's `lastPollAt`/`nextPollAt` grid slots), compared to the
+microsecond wherever two moments meet (a bound or a slot against the clock,
+the winner against an acceptance), never on raw floats, from which consumer looks first or the
 clock at the boundary. A trigger counts once its moment is at or before the
 clock read as the loop arbitrates (a bound passed while a failed poll was
 being recorded is met), and only the winner is committed and recorded. A worker can also defer a task behind other tasks

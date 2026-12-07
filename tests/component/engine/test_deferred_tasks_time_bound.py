@@ -612,3 +612,183 @@ def test_a_condition_bound_is_kept_and_an_earlier_undefer_wins(
     assert _released(sup) == [(M, "operator")]
     assert len(_events(sup.run.root, "task.undeferred")) == 1
     assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+# -- moments compared to the microsecond, polls on the grid (retry 2) ---------
+#
+# Every comparison of two trigger moments -- a bound against the clock, a poll
+# slot against the clock, a winner against a request's acceptance -- is made at
+# the microsecond the stamps are written at, never on the raw floats; and a
+# poll slot is recorded at the instant it falls on, so a poll the grid does not
+# hold never runs before a deadline.
+
+
+@pytest.mark.parametrize("consumers", [
+    ("undefer", "behind"), ("behind", "undefer")])
+def test_an_undefer_equal_to_the_bound_at_the_microsecond_loses_to_it(
+        tmp_path, consumers):
+    """The finding's first probe: a failed deferral-added dependency, the
+    real route accepting at +60.749999762 s and a bound persisted at
+    +60.750000 s. Equal to the microsecond, the tie goes to the bound."""
+    clock = Clock()
+    sup = _sup(tmp_path / "run", {},
+               [_row(M, "in-progress"), _row(FIX), _row(FIX2)], clock)
+    assert sup._apply_worker_deferred_report(
+        _report(untilTasks=[FIX, FIX2], deferredUntil=_iso_us(60.75)),
+        M) == []
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == FIX2)["status"] = "failed"
+    sup.run.write_tasks(doc)
+    clock.now = NOW + 60.749999762
+    assert _route(sup)[0] == 200
+    clock.now = NOW + 61
+    for step in consumers:
+        if step == "undefer":
+            sup._apply_undefer_requests()
+        else:
+            sup._apply_deferred_behind_releases()
+    assert _released(sup) == [(M, "timeout")]
+    assert not _events(sup.run.root, "task.undeferred")
+    assert sup._undefer_requests == []
+    assert _rec(sup).get("dependsOn") in (None, [])
+
+
+def test_an_undefer_one_microsecond_before_the_bound_still_wins(tmp_path):
+    """Not over-rounded: a request accepted a whole microsecond before the
+    bound came first, and releases by operator."""
+    clock = Clock()
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               clock)
+    assert sup._apply_worker_deferred_report(
+        _report(deferredUntil=_iso_us(60.75)), M) == []
+    clock.now = NOW + 60.749999
+    assert _route(sup)[0] == 200
+    clock.now = NOW + 61
+    sup._apply_deferred_behind_releases()
+    sup._apply_undefer_requests()
+    assert _released(sup) == [(M, "operator")]
+    assert len(_events(sup.run.root, "task.undeferred")) == 1
+
+
+class _ClockPolls(Polls):
+    """A scripted poll that moves the fake clock to `ends_at` while it runs."""
+
+    def __init__(self, clock: Clock, ends_at: float, *script):
+        super().__init__(*script)
+        self.clock, self.ends_at = clock, ends_at
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        self.clock.now = self.ends_at
+        return await super().__call__(cmd, cwd=cwd, bound_s=bound_s,
+                                      extra_env=extra_env)
+
+
+def test_a_poll_returning_equal_to_the_bound_at_the_microsecond_is_a_timeout(
+        tmp_path):
+    """The same rule on the poll path: a poll whose exit 0 is in hand at
+    +60.7499998 s, a bound at +60.750000 s. The bound is met at the
+    microsecond the loop compares at, and wins the tie: one release, by
+    timeout, carrying the poll's exit code; no condition-met event."""
+    clock = Clock()
+    polls = _ClockPolls(clock, NOW + 60.7499998, (0, False, "ready"))
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               clock, polls)
+    assert sup._apply_worker_deferred_report(
+        _report(until={"cmd": CMD, "pollEvery": "60s", "max": "5m"},
+                deferredUntil=_iso_us(60.75)), M) == []
+    clock.now = NOW + 60
+    asyncio.run(sup._poll_deferral_conditions())
+    assert polls.calls == 1
+    assert _released(sup) == [(M, "timeout")]
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    [timed_out] = _events(sup.run.root, "task.deferral_timed_out")
+    assert timed_out["lastExitCode"] == 0
+
+
+def test_a_poll_slot_equal_to_the_clock_at_the_microsecond_is_due(tmp_path):
+    """A slot at +30.625 s and the clock at +30.6249997 s: the same moment,
+    so the poll runs."""
+    clock = Clock(NOW + 0.625)
+    polls = Polls((1, False, "not yet"))
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               clock, polls)
+    assert sup._apply_worker_deferred_report(
+        _report(until={"cmd": CMD, "pollEvery": "30s", "max": "5m"}), M) == []
+    clock.now = NOW + 30.6249997
+    asyncio.run(sup._poll_deferral_conditions())
+    assert polls.calls == 1
+
+
+def _grid_deferral(tmp_path, polls: Polls) -> tuple[LoopSupervisor, Clock]:
+    """The finding's second probe: a task, poll and deadline wait started at
+    +0.625 s, polled every 30 s, bounded at +60.250 s; the first poll, at
+    +30.625 s, fails."""
+    clock = Clock(NOW + 0.625)
+    sup = _sup(tmp_path / "run", {}, [_row(M, "in-progress"), _row(FIX)],
+               clock, polls)
+    assert sup._apply_worker_deferred_report(
+        _report(until={"cmd": CMD, "pollEvery": "30s", "max": "5m"},
+                deferredUntil=_iso_us(60.25)), M) == []
+    clock.now = NOW + 30.625
+    asyncio.run(sup._poll_deferral_conditions())
+    assert polls.calls == 1 and not _released(sup)
+    return sup, clock
+
+
+def test_the_next_slot_is_recorded_at_the_instant_it_falls_on(tmp_path):
+    sup, _ = _grid_deferral(tmp_path, Polls((1, False, "no"),
+                                            (0, False, "ready")))
+    cond = _rec(sup)["deferredCondition"]
+    assert LoopSupervisor._parse_iso_epoch(cond["nextPollAt"]) == \
+        pytest.approx(NOW + 60.625, abs=1e-6)
+    assert LoopSupervisor._parse_iso_epoch(cond["lastPollAt"]) == \
+        pytest.approx(NOW + 30.625, abs=1e-6)
+
+
+def test_no_poll_runs_before_its_slot_and_the_deadline_wins(tmp_path):
+    """At +60.125 s no slot is due (the next is +60.625 s), so no poll runs;
+    once the clock passes +60.250 s the deadline releases the task."""
+    polls = Polls((1, False, "no"), (0, False, "ready"))
+    sup, clock = _grid_deferral(tmp_path, polls)
+    clock.now = NOW + 60.125
+    asyncio.run(sup._poll_deferral_conditions())
+    assert polls.calls == 1 and not _released(sup)
+    clock.now = NOW + 60.3
+    asyncio.run(sup._poll_deferral_conditions())
+    assert polls.calls == 1
+    assert _released(sup) == [(M, "timeout")]
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+
+
+def test_the_idle_wait_sleeps_to_the_deadline_not_to_a_truncated_slot(
+        tmp_path):
+    """The deferred wait aims at the earlier of the next slot and the bound:
+    the bound (+60.250 s) comes before the slot (+60.625 s), so it releases
+    by timeout without a second poll."""
+    polls = Polls((1, False, "no"), (0, False, "ready"))
+    sup, _ = _grid_deferral(tmp_path, polls)
+    assert asyncio.run(
+        sup._sleep_until_earliest_deferred(sup.run.read_tasks())) is True
+    [wait] = _events(sup.run.root, "deferred_wait")
+    assert wait["boundedBy"] == "until"
+    assert polls.calls == 1
+    assert _released(sup) == [(M, "timeout")]
+
+
+def test_a_resumed_engine_keeps_the_sub_second_grid(tmp_path):
+    """An engine resumed after the first poll reads the persisted slot: it
+    neither polls at +60.125 s nor lets a poll beat the +60.250 s deadline."""
+    polls = Polls((1, False, "no"), (0, False, "ready"))
+    sup, clock = _grid_deferral(tmp_path, polls)
+    again = _supervisor(sup.run.root, {})
+    again._now_epoch = clock  # type: ignore[method-assign]
+    again._deadline_epoch = NOW + 10**9
+    resumed = Polls((0, False, "ready"))
+    again._poll_runner = resumed
+    clock.now = NOW + 60.125
+    asyncio.run(again._poll_deferral_conditions())
+    assert resumed.calls == 0
+    clock.now = NOW + 60.3
+    asyncio.run(again._poll_deferral_conditions())
+    assert resumed.calls == 0
+    assert _released(again) == [(M, "timeout")]
