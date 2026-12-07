@@ -1405,8 +1405,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # fast 11832/640, smoke 9780/509.
     # E.1 (008): +13 cases / +2 modules (test_deferred_until_condition.py, test_prompt_worker_deferral_
     # guidance.py), measured the same way -> fast 11845/642, smoke 9793/511.
-    "fast": {"tests": 11845, "modules": 642},
-    "smoke": {"tests": 9793, "modules": 511},
+    # E.2-E.6 (009): +17 cases / +1 module (test_deferred_until_poller.py) plus the new source file's
+    # own automatic case, measured the same way -> fast 11863/643, smoke 9811/512.
+    "fast": {"tests": 11863, "modules": 643},
+    "smoke": {"tests": 9811, "modules": 512},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1449,7 +1451,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # caught failure, disableConcurrentBuilds), measured -> 1663/83; stage() first in every Gate
     # branch closure, measured -> 1666/83.
     # E.1 (008): +2 cases / +1 module (test_prompt_worker_deferral_guidance.py), measured the same way -> 1673/84.
-    "unit": {"tests": 1673, "modules": 84},
+    # E.2-E.6 (009): +1 case (the ambient-home allowlist guard parametrizes over every source file, so the new
+    # src/ralphd/engine/deferral_poll.py adds one), measured the same way -> 1674/84.
+    "unit": {"tests": 1674, "modules": 84},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -1621,7 +1625,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # D: +22 cases / +1 module (as above), measured the same way -> 10181/556.
     # D retry: +4 cases (as above), measured the same way -> 10185/556.
     # E.1 (008): +11 cases / +1 module (test_deferred_until_condition.py), measured the same way -> 10196/557.
-    "component": {"tests": 10196, "modules": 557},
+    # E.2-E.6 (009): +17 cases / +1 module (test_deferred_until_poller.py), measured the same way -> 10213/558.
+    "component": {"tests": 10213, "modules": 558},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

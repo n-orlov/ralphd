@@ -2309,9 +2309,17 @@ def worker_deferred_report_errors(payload: Any) -> list[str]:
                        for i in until_tasks)):
             errors.append("verdict 'deferred' requires 'untilTasks' to be a "
                           "non-empty list of task ids")
-        if payload.get("until") is not None:
-            errors.append("verdict 'deferred' carries 'untilTasks' or "
-                          "'until', not both")
+        until = payload.get("until")
+        if isinstance(until, dict):
+            # #329/#335: both conditions at once -- the first one met
+            # releases the task. The condition is linted like any other.
+            errors += _until_condition_errors(until, payload)
+        elif until is not None:
+            errors.append("verdict 'deferred' carries 'untilTasks' or a "
+                          "time-string 'until', not both -- 'untilTasks' "
+                          "combines only with an object-valued 'until' "
+                          "({cmd, pollEvery, max}), with 'deferredUntil' "
+                          "beside it for a time bound")
         reason = payload.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             errors.append("verdict 'deferred' requires a non-empty reason")

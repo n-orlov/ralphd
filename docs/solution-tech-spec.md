@@ -325,7 +325,17 @@ pollEvery, max}`, #329, optionally with `deferredUntil`): the task keeps a
 absolute `deadlineAt`, `pollCount`) and its `deferredUntil` is the release
 deadline, the earlier of `pollStartedAt + max` and `deferredUntil`, which must
 not pass the job deadline. A string `until` keeps the 0.40 behaviour and
-records no condition. A worker can also defer a task behind other tasks
+records no condition. The engine itself polls the condition, outside any hat
+(`deferral_poll.run_poll`, reached through the loop's `_poll_runner` seam):
+`/bin/sh -c cmd` as the agent uid, in the workspace, with the worker's scrubbed
+environment, in its own session so an over-bound poll (`min(pollEvery, 60s)`)
+has its whole process group killed. Polls fall on the `pollStartedAt + k *
+pollEvery` grid, with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
+and `lastOutputTail` persisted on `deferredCondition`, so a resumed engine
+continues on the same schedule. Exit 0, the deadline (`releasedBy: "timeout"`,
+`deferralTimedOut` kept for the task's next prompt) or the operator's undefer
+releases it; an `untilTasks` deferral may carry an object-valued `until` too and
+the first condition met releases it. A worker can also defer a task behind other tasks
 (`untilTasks`, #335): one `tasks.json` write inserts the report's
 `proposed_tasks`, adds the ids to the task's `dependsOn` and records
 `deferredBehind`, `deferralRounds` and `deferredReason`; the loop releases it

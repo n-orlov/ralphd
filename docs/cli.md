@@ -2511,8 +2511,9 @@ Release a **deferred** task now instead of waiting out its `deferredUntil`
 (a worker's `verdict: "deferred"` report, or the engine's own re-poll
 backoff). Posts `POST /tasks/<task-id>/undefer` through the same `api()` path
 as `steer` and `retry`, and writes nothing host-side: the engine's loop
-thread clears `deferredUntil`/`deferredReason` at its next selection boundary
-and emits `task.undeferred`, ending a deferred wait at once (its
+thread clears the deferral (`deferredUntil`, `deferredReason`, a condition's
+`deferredCondition`) at its next selection boundary and emits `task.undeferred`
+and `task.deferral_released` (`releasedBy: "operator"`), ending a deferred wait at once (its
 `deferred_wait` event reads `boundedBy: "undefer"`). Prints
 `undeferring task <id> (released at the loop's next selection)`.
 

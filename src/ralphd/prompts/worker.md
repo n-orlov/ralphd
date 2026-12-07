@@ -643,7 +643,9 @@ next one is refused, the refusal is quoted in your next prompt, and the task
 is back on its ordinary progress budget — do the work or split it. Once a
 task's progress budget is spent it owes a split: a deferral behind tasks is
 refused then, so send the split as `proposed_tasks` without `untilTasks`. Do
-not combine `untilTasks` with `until`. When a measuring task goes red, prefer
+not combine `untilTasks` with a time-string `until`. You may carry an
+object-valued `until` beside `untilTasks` (a condition that can end the wait
+early); the first one met releases the task. When a measuring task goes red, prefer
 `untilTasks` over fixing the problem inline: the fix is its own task, and the
 measurement is re-run once that task is done.
 

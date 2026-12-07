@@ -37,6 +37,7 @@ from . import answer as answering
 from . import commit_scan
 from . import contract_enforcement
 from . import contracts
+from . import deferral_poll
 from . import findings
 from . import hat_tools
 from . import ladder
@@ -362,6 +363,8 @@ class LoopSupervisor:
         # `none` it returns exactly the operator map (or None) as before.
         pricing = resolve_pricing(cfg.pricing, cfg.price_strategy)
         self.runner = PiRunner(workspace, pricing=pricing)
+        # #329: the seam an `until.cmd` poll goes through (tests script it).
+        self._poll_runner = deferral_poll.run_poll
         # v0.39 (#321): the chain an unpriced iteration on a capped hat is
         # counted through (`spend_caps.counted_spend`).
         self._pricing = pricing
@@ -1442,8 +1445,10 @@ class LoopSupervisor:
             for t in doc.get("tasks", []):
                 if (isinstance(t, dict) and str(t.get("id")) == tid
                         and t.get("deferredUntil")):
-                    released.append((t.get("id"), t.pop("deferredUntil"),
-                                     t.pop("deferredReason", None)))
+                    until = t.get("deferredUntil")
+                    reason = t.get("deferredReason")
+                    self._clear_deferral_record(t, drop_behind_edges=True)
+                    released.append((t.get("id"), until, reason))
                     break
         if not released:
             return []
@@ -1451,7 +1456,28 @@ class LoopSupervisor:
         for tid, until, reason in released:
             self.run.emit("task.undeferred", taskId=tid, until=until,
                           reason=reason, by="operator")
+            self.run.emit("task.deferral_released", taskId=tid,
+                          releasedBy="operator")
         return [str(r[0]) for r in released]
+
+    def _clear_deferral_record(self, task: dict, *,
+                               drop_behind_edges: bool) -> None:
+        """Remove every deferral field from `task` in place (the caller
+        writes). `drop_behind_edges`: an `untilTasks` deferral ended by
+        something other than its tasks also drops the `dependsOn` edges the
+        deferral itself added, or the task would stay blocked behind tasks
+        it no longer waits for."""
+        for f in ("deferredUntil", "deferredReason",
+                  self.DEFERRED_CONDITION_FIELD, self.DEFERRED_BEHIND_FIELD):
+            task.pop(f, None)
+        added = task.pop(self.DEFERRED_BEHIND_ADDED_FIELD, None)
+        if drop_behind_edges and added:
+            kept = [d for d in (task.get("dependsOn") or [])
+                    if d not in added]
+            if kept:
+                task["dependsOn"] = kept
+            else:
+                task.pop("dependsOn", None)
 
     def pause(self, note: str | None = None) -> None:
         """Hold the loop at the next iteration boundary (`POST /pause`,
@@ -7878,6 +7904,7 @@ class LoopSupervisor:
         current["status"] = "pending"
         current["deferredUntil"] = until
         current["deferredReason"] = reason
+        current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(assigned_task_id, old_status, "pending",
                                deferredUntil=until, deferredReason=reason)
@@ -7890,6 +7917,40 @@ class LoopSupervisor:
 
     # E.4 (#329): the per-task record of an object-valued `until`.
     DEFERRED_CONDITION_FIELD = "deferredCondition"
+    # E.3: set when a condition deferral ended because its bound passed, so
+    # the task's next worker prompt can say the condition never came true.
+    DEFERRAL_TIMED_OUT_FIELD = "deferralTimedOut"
+
+    def _deferred_condition_record(self, payload: dict):
+        """E.1/E.4 (#329): the `(release_epoch, deferredCondition record)`
+        of a report carrying an object-valued `until`, or an error string.
+        The release deadline is the EARLIER of `pollStartedAt + max` and
+        `deferredUntil`; it must not pass the job's own deadline."""
+        until = payload["until"]
+        started = self._now_epoch()
+        candidates: list[float] = []
+        if until.get("max") is not None:
+            candidates.append(
+                started + transitions.parse_until_duration_s(until["max"]))
+        if payload.get("deferredUntil") is not None:
+            candidates.append(self._parse_iso_epoch(payload["deferredUntil"]))
+        release = min(candidates)
+        deadline_at = utc_from_epoch(self._deadline_epoch)
+        if release > self._deadline_epoch:
+            return (f"verdict 'deferred': the earlier of 'until.max' and "
+                    f"'deferredUntil' ({utc_from_epoch(release)}) must be "
+                    f"no later than the job deadline ({deadline_at})")
+        release_at = utc_from_epoch(release)
+        return release, {
+            "cmd": until["cmd"],
+            "pollEvery": transitions.parse_until_duration_s(
+                until["pollEvery"]),
+            **({"max": transitions.parse_until_duration_s(until["max"])}
+               if until.get("max") is not None else {}),
+            "pollStartedAt": utc_from_epoch(started),
+            "deadlineAt": release_at,
+            "pollCount": 0,
+        }
 
     def _apply_worker_deferred_until_condition(
             self, payload: dict, assigned_task_id: str | None) -> list[str]:
@@ -7909,20 +7970,11 @@ class LoopSupervisor:
             return ["verdict 'deferred' requires a task assigned this "
                     "iteration to defer -- there is no separate task_id "
                     "field for this verdict"]
-        until = payload["until"]
-        started = self._now_epoch()
-        candidates: list[float] = []
-        if until.get("max") is not None:
-            candidates.append(
-                started + transitions.parse_until_duration_s(until["max"]))
-        if payload.get("deferredUntil") is not None:
-            candidates.append(self._parse_iso_epoch(payload["deferredUntil"]))
-        release = min(candidates)
-        deadline_at = utc_from_epoch(self._deadline_epoch)
-        if release > self._deadline_epoch:
-            return [f"verdict 'deferred': the earlier of 'until.max' and "
-                    f"'deferredUntil' ({utc_from_epoch(release)}) must be "
-                    f"no later than the job deadline ({deadline_at})"]
+        built = self._deferred_condition_record(payload)
+        if isinstance(built, str):
+            return [built]
+        release, condition = built
+        release_at = utc_from_epoch(release)
         tasks_data = self.run.read_tasks()
         current = next((t for t in tasks_data.get("tasks", [])
                         if isinstance(t, dict)
@@ -7931,21 +7983,12 @@ class LoopSupervisor:
             return [f"deferred: assigned task_id {assigned_task_id!r} not "
                     "found in tasks.json"]
         reason = payload.get("reason")
-        release_at = utc_from_epoch(release)
         old_status = current.get("status", "pending")
         current["status"] = "pending"
         current["deferredUntil"] = release_at
         current["deferredReason"] = reason
-        current[self.DEFERRED_CONDITION_FIELD] = {
-            "cmd": until["cmd"],
-            "pollEvery": transitions.parse_until_duration_s(
-                until["pollEvery"]),
-            **({"max": transitions.parse_until_duration_s(until["max"])}
-               if until.get("max") is not None else {}),
-            "pollStartedAt": utc_from_epoch(started),
-            "deadlineAt": release_at,
-            "pollCount": 0,
-        }
+        current[self.DEFERRED_CONDITION_FIELD] = condition
+        current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(assigned_task_id, old_status, "pending",
                                deferredUntil=release_at,
@@ -7964,6 +8007,11 @@ class LoopSupervisor:
     # many such deferrals the task has made in its life (the cap's counter).
     DEFERRED_BEHIND_FIELD = "deferredBehind"
     DEFERRAL_ROUNDS_FIELD = "deferralRounds"
+    # The ids the deferral itself added to `dependsOn` (not ones the task
+    # already depended on): an early release by another condition removes
+    # exactly these, so the task is not left blocked behind the tasks it no
+    # longer waits for.
+    DEFERRED_BEHIND_ADDED_FIELD = "deferredBehindAdded"
 
     def _apply_worker_deferred_until_tasks(
             self, payload: dict, assigned_task_id: str | None) -> list[str]:
@@ -8013,6 +8061,13 @@ class LoopSupervisor:
         errors += plan_ingestion.lint_until_tasks(
             payload.get("untilTasks"), assigned_task_id=assigned_task_id,
             tasks=tasks, proposed_tasks=proposed, dead_ids=dead)
+        condition_built = None
+        if isinstance(payload.get("until"), dict):
+            # #329/#335: the condition rides with the tasks; the first one
+            # met releases the task.
+            condition_built = self._deferred_condition_record(payload)
+            if isinstance(condition_built, str):
+                errors.append(condition_built)
         if errors:
             return errors
         rounds = int(current.get(self.DEFERRAL_ROUNDS_FIELD) or 0)
@@ -8040,14 +8095,21 @@ class LoopSupervisor:
             tasks_data, proposed, assigned_task_id) if proposed else [])
         ids = list(dict.fromkeys(payload["untilTasks"]))
         depends = [d for d in (current.get("dependsOn") or [])]
-        current["dependsOn"] = depends + [i for i in ids if i not in depends]
+        added = [i for i in ids if i not in depends]
+        current["dependsOn"] = depends + added
         old_status = current.get("status", "pending")
         reason = payload.get("reason")
         rounds += 1
         current["status"] = "pending"
         current[self.DEFERRED_BEHIND_FIELD] = ids
+        current[self.DEFERRED_BEHIND_ADDED_FIELD] = added
         current[self.DEFERRAL_ROUNDS_FIELD] = rounds
         current["deferredReason"] = reason
+        current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
+        if condition_built is not None:
+            release, condition = condition_built
+            current["deferredUntil"] = utc_from_epoch(release)
+            current[self.DEFERRED_CONDITION_FIELD] = condition
         self.run.write_tasks(tasks_data)
         if inserted:
             usage[str(self._approach)] = used + len(inserted)
@@ -8082,8 +8144,9 @@ class LoopSupervisor:
                 continue
             if all(state.task_dependency_satisfied(
                     i, status_by_id.get(str(i)), settled) for i in behind):
-                t.pop(self.DEFERRED_BEHIND_FIELD, None)
-                t.pop("deferredReason", None)
+                # Also ends a combined deferral's condition and time bound:
+                # the first condition met releases the task (#329).
+                self._clear_deferral_record(t, drop_behind_edges=False)
                 released.append((str(t.get("id")), list(behind)))
         if not released:
             return []
@@ -8092,6 +8155,135 @@ class LoopSupervisor:
             self.run.emit("task.deferral_released", taskId=tid,
                           releasedBy="tasks", ids=behind)
         return [r[0] for r in released]
+
+    # -- #329 (PRD E.2-E.6): polling an `until.cmd` ------------------------
+
+    @staticmethod
+    def _condition_slot_after(cond: dict, after: float, parse) -> float:
+        """The first poll slot strictly after `after`: the grid is
+        `pollStartedAt + k * pollEvery` (k >= 1), so a late poll never
+        moves the schedule."""
+        start = parse(cond["pollStartedAt"])
+        every = float(cond["pollEvery"])
+        k = max(1, int((after - start) // every) + 1)
+        return start + k * every
+
+    def _condition_next_poll_epoch(self, cond: dict) -> float:
+        """When the next poll of `cond` is due: its persisted `nextPollAt`,
+        else the first slot (`pollStartedAt + pollEvery`)."""
+        if cond.get("nextPollAt"):
+            return self._parse_iso_epoch(cond["nextPollAt"])
+        return (self._parse_iso_epoch(cond["pollStartedAt"])
+                + float(cond["pollEvery"]))
+
+    def _release_condition_deferral(self, task_id: str, *, by: str,
+                                    fields: dict) -> bool:
+        """Release `task_id` from a condition deferral in ONE write and emit
+        the matching events. `by` is `condition` (the poll exited 0) or
+        `timeout` (`max`/`deferredUntil` passed first). Returns False when
+        the task is no longer in that deferral (nothing is written)."""
+        doc = self.run.read_tasks()
+        task = next((t for t in doc.get("tasks", [])
+                     if isinstance(t, dict) and str(t.get("id")) == task_id
+                     and isinstance(t.get(self.DEFERRED_CONDITION_FIELD),
+                                    dict)), None)
+        if task is None:
+            return False
+        cond = task[self.DEFERRED_CONDITION_FIELD]
+        last_exit = fields.get("exitCode", cond.get("lastExitCode"))
+        tail = fields.get("outputTail", cond.get("lastOutputTail", ""))
+        pollcount = int(fields.get("pollCount", cond.get("pollCount") or 0))
+        deadline_at = cond.get("deadlineAt")
+        self._clear_deferral_record(task, drop_behind_edges=True)
+        if by == "timeout":
+            task[self.DEFERRAL_TIMED_OUT_FIELD] = {
+                "cmd": cond.get("cmd"), "deadlineAt": deadline_at,
+                "lastExitCode": last_exit, "pollCount": pollcount}
+        self.run.write_tasks(doc)
+        if by == "condition":
+            self.run.emit("task.deferral_condition_met", taskId=task_id,
+                          exitCode=last_exit, outputTail=tail,
+                          pollCount=pollcount)
+        else:
+            self.run.emit("task.deferral_timed_out", taskId=task_id,
+                          lastExitCode=last_exit, outputTail=tail,
+                          pollCount=pollcount, deadlineAt=deadline_at)
+        self.run.emit("task.deferral_released", taskId=task_id,
+                      releasedBy=by)
+        return True
+
+    async def _poll_deferral_conditions(
+            self, force: dict[str, str] | None = None) -> list[str]:
+        """E.2-E.6 (#329): act on every pending task deferred on an
+        `until.cmd`. A task past its release deadline (`max` or
+        `deferredUntil`, whichever came first) is released as a timeout;
+        one whose next poll is due is polled once -- as the worker uid, in
+        the workspace, with the worker's scrubbed environment, bounded by
+        `min(pollEvery, 60s)` -- and released when the command exits 0.
+        A poll is not a hat iteration: it spends no iteration, no budget
+        and no stagnation step, and runs outside any hat. `force` maps a
+        task id to `"poll"` or `"timeout"` for the deferred wait, which
+        slept to exactly that moment (so a fake clock need not move).
+        Returns the ids released."""
+        force = force or {}
+        doc = self.run.read_tasks()
+        due = [t for t in doc.get("tasks", [])
+               if isinstance(t, dict)
+               and t.get("status", "pending") == "pending"
+               and isinstance(t.get(self.DEFERRED_CONDITION_FIELD), dict)
+               and t.get("deferredUntil")]
+        released: list[str] = []
+        for t in due:
+            tid = str(t.get("id"))
+            cond = t[self.DEFERRED_CONDITION_FIELD]
+            now = self._now_epoch()
+            deadline = self._parse_iso_epoch(
+                cond.get("deadlineAt") or t["deferredUntil"])
+            next_at = self._condition_next_poll_epoch(cond)
+            mode = force.get(tid)
+            if mode == "timeout" or (mode is None and deadline <= now):
+                if self._release_condition_deferral(tid, by="timeout",
+                                                    fields={}):
+                    released.append(tid)
+                continue
+            if not (mode == "poll" or next_at <= now):
+                continue
+            at = max(next_at, now)
+            bound = deferral_poll.poll_bound_s(cond["pollEvery"])
+            try:
+                result = await self._poll_runner(
+                    cond["cmd"], cwd=self.workspace, bound_s=bound,
+                    extra_env=current_env())
+            except Exception as exc:  # a broken poll is a poll not met
+                result = deferral_poll.PollResult(
+                    None, False, f"poll runner failed: {exc!r}")
+            tail = deferral_poll.output_tail(result.output)
+            count = int(cond.get("pollCount") or 0) + 1
+            self.run.emit("task.deferral_poll", taskId=tid, pollCount=count,
+                          at=utc_from_epoch(at), exitCode=result.exit_code,
+                          timedOut=result.timed_out, outputTail=tail)
+            if result.exit_code == 0:
+                if self._release_condition_deferral(
+                        tid, by="condition",
+                        fields={"exitCode": 0, "outputTail": tail,
+                                "pollCount": count}):
+                    released.append(tid)
+                continue
+            fresh = self.run.read_tasks()
+            current = next((x for x in fresh.get("tasks", [])
+                            if isinstance(x, dict)
+                            and str(x.get("id")) == tid), None)
+            live = (current or {}).get(self.DEFERRED_CONDITION_FIELD)
+            if not isinstance(live, dict):
+                continue  # released (operator, tasks) while the poll ran
+            live.update(
+                pollCount=count, lastPollAt=utc_from_epoch(at),
+                lastExitCode=result.exit_code, lastOutputTail=tail,
+                nextPollAt=utc_from_epoch(
+                    self._condition_slot_after(live, at,
+                                               self._parse_iso_epoch)))
+            self.run.write_tasks(fresh)
+        return released
 
     def _apply_engine_repoll_backoff(self, task_id: str,
                                      consecutive_count: int,
@@ -8248,15 +8440,25 @@ class LoopSupervisor:
         already does.
         """
         deferred = self._pending_deferred_tasks(tasks_doc)
-        earliest_task, earliest_epoch = min(
-            ((t, self._parse_iso_epoch(t["deferredUntil"])) for t in deferred),
-            key=lambda pair: pair[1])
+
+        def _wake(t: dict) -> tuple[float, str]:
+            until_epoch = self._parse_iso_epoch(t["deferredUntil"])
+            cond = t.get(self.DEFERRED_CONDITION_FIELD)
+            if isinstance(cond, dict):
+                # #329: a condition task also wakes for its next poll.
+                next_poll = self._condition_next_poll_epoch(cond)
+                if next_poll < until_epoch:
+                    return next_poll, "poll"
+            return until_epoch, "until"
+
+        earliest_task, (earliest_epoch, wake_kind) = min(
+            ((t, _wake(t)) for t in deferred), key=lambda pair: pair[1][0])
         deadline_epoch = self._deadline_epoch
         if earliest_epoch <= deadline_epoch:
-            bound_epoch, bounded_by = earliest_epoch, "until"
+            bound_epoch, bounded_by = earliest_epoch, wake_kind
         else:
             bound_epoch, bounded_by = deadline_epoch, "deadlineAt"
-        wait_s = max(0.0, bound_epoch - time.time())
+        wait_s = max(0.0, bound_epoch - self._now_epoch())
         # Cleared right before the race starts (never earlier, never
         # inside the race): a steer that arrived and was already handled
         # through the top-of-pass `pending_steering()` check before this
@@ -8308,15 +8510,25 @@ class LoopSupervisor:
                              "its own deferral is left untouched (task 028a, "
                              "requirement K.1/K.2, #267); re-entering dispatch")))
             return True
+        if bounded_by == "poll":
+            await self._poll_deferral_conditions(
+                force={str(earliest_task.get("id")): "poll"})
+            return True
         if bounded_by != "until":
             return False
+        if isinstance(earliest_task.get(self.DEFERRED_CONDITION_FIELD), dict):
+            # #329: the bound of a condition deferral passed first.
+            await self._poll_deferral_conditions(
+                force={str(earliest_task.get("id")): "timeout"})
+            return True
         tasks_data = self.run.read_tasks()
         for t in tasks_data.get("tasks", []):
             if t.get("id") == earliest_task.get("id"):
-                t.pop("deferredUntil", None)
-                t.pop("deferredReason", None)
+                self._clear_deferral_record(t, drop_behind_edges=True)
                 break
         self.run.write_tasks(tasks_data)
+        self.run.emit("task.deferral_released",
+                      taskId=earliest_task.get("id"), releasedBy="time")
         self.run.emit(
             "log", level="info",
             message=(f"deferred task {earliest_task.get('id')!r}'s "
@@ -8602,6 +8814,19 @@ class LoopSupervisor:
                 "\n## Why the previous attempt was rejected\n\n"
                 f"- **validationAttempts**: {attempts}\n"
                 f"- **validationNotes**: {notes}\n")
+        timed_out = task.get(self.DEFERRAL_TIMED_OUT_FIELD)
+        if isinstance(timed_out, dict):
+            block += (
+                "\n## Your deferral condition never came true\n\n"
+                "You deferred this task on a condition (`until.cmd`: "
+                f"`{timed_out.get('cmd', '')}`) and the engine released it "
+                f"at its bound ({timed_out.get('deadlineAt', '')}) without "
+                "the command ever exiting 0 (last exit code: "
+                f"{timed_out.get('lastExitCode')}). Do not assume what you "
+                "were waiting for happened: check it yourself now, and if "
+                "it did not, do not defer on the same guess again -- "
+                "report what blocks you (a petition, or `untilTasks` behind "
+                "a task that fixes it).\n")
         # Task 002 (PRD requirement A.2): a `review-cure`-origin task
         # (`state.is_review_cure_origin`) is engine-inserted output from a
         # REFUTED review finding, not an ordinary planner task -- its
@@ -11850,6 +12075,9 @@ class LoopSupervisor:
             self._apply_undefer_requests()
             # #335: an `untilTasks` deferral whose tasks are done ends here.
             self._apply_deferred_behind_releases()
+            # #329: due `until.cmd` polls and condition timeouts run here,
+            # outside any hat, before `tasks_before` is read.
+            await self._poll_deferral_conditions()
             # Task 012 (requirement I, #98): unsettled operator steering is
             # ABSOLUTE TOP PRIORITY -- above a validation-failed retry
             # (guard 1 of this same while loop, computed a few lines below
