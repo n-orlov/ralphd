@@ -332,7 +332,11 @@ environment, in its own session so an over-bound poll (`min(pollEvery, 60s)`)
 has its whole process group killed. Polls fall on the `pollStartedAt + k *
 pollEvery` grid, with `nextPollAt`, `pollCount`, `lastPollAt`, `lastExitCode`
 and `lastOutputTail` persisted on `deferredCondition`, so a resumed engine
-continues on the same schedule. Exit 0, the deadline (`releasedBy: "timeout"`,
+continues on the same schedule. The loop keeps that schedule while a hat
+iteration is awaited (`_condition_polls_beside` runs a ticker around the
+runner call): due slots are polled, arbitrated and committed beside the hat,
+and a poll still running when the iteration ends is recorded first. That
+bookkeeping is left out of the worker's no-progress diff. Exit 0, the deadline (`releasedBy: "timeout"`,
 `deferralTimedOut` kept for the task's next prompt) or the operator's undefer
 releases it. The undefer route only queues the release with its acceptance
 time; the loop arbitrates it against a racing poll or deadline on its own

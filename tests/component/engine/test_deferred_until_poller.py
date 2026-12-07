@@ -324,6 +324,40 @@ def test_run_poll_kills_the_whole_process_group_past_its_bound(
     assert signalled == [(987_655, signal.SIGKILL)]
 
 
+def test_an_abandoned_poll_kills_its_process_group(tmp_path, monkeypatch):
+    """The run ending while a poll runs (the task awaiting it is cancelled)
+    must not leave the command behind."""
+    signalled: list[tuple[int, int]] = []
+
+    class _Stream:
+        async def read(self, n):
+            await asyncio.Event().wait()
+
+    class _Proc:
+        pid = 987_656
+        returncode = None
+        stdout = _Stream()
+
+    async def fake_spawn(*argv, **kw):
+        return _Proc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(os, "killpg",
+                        lambda pgid, sig: signalled.append((pgid, sig)))
+
+    async def go():
+        task = asyncio.ensure_future(deferral_poll.run_poll(
+            CMD, cwd=tmp_path, bound_s=30.0))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert signalled == [(987_656, signal.SIGKILL)]
+
+
 def test_run_poll_reports_a_real_exit_code_and_output(tmp_path):
     ok = asyncio.run(deferral_poll.run_poll(
         "pwd; exit 0", cwd=tmp_path, bound_s=30.0))
@@ -1441,3 +1475,213 @@ def test_an_undefer_after_the_tasks_write_landed_releases_by_tasks(
     sup._clock.now = NOW + 61
     _consume(sup, order)
     _one_release(sup, "tasks")
+
+
+# -- E.2 / Decision 11: polls keep their cadence while a hat is running --------------
+
+
+def _let_callbacks_run(turns: int = 8):
+    """Yield to the event loop `turns` times: what a running hat's own
+    awaits give the other tasks of the loop."""
+    async def go():
+        loop = asyncio.get_running_loop()
+        for _ in range(turns):
+            nxt = loop.create_future()
+            loop.call_soon(nxt.set_result, None)
+            await nxt
+    return go()
+
+
+def _active_worker(sup: LoopSupervisor, clock: Clock, polls: Polls,
+                   offsets, seen: list, *, task: str = FIX,
+                   tail=None) -> None:
+    """Make the worker of `task` a long one: it stays in its iteration across
+    `offsets` (seconds after the start), the event loop serving callbacks
+    at each, and `seen` collects `(poll calls so far, the deferred task's
+    record)` at each. `tail` runs once before the worker returns."""
+    real_run = sup.runner.run
+
+    async def long_worker(prompt, transcript, **kw):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        if found and found.group(1) == task:
+            for offset in offsets:
+                clock.now = NOW + offset
+                await _let_callbacks_run()
+                seen.append((len(polls.calls), _record(sup)))
+            if tail:
+                await tail()
+        return await real_run(prompt, transcript, **kw)
+
+    sup.runner.run = long_worker  # type: ignore[method-assign]
+
+
+def _beside(tmp_path, *script, cond=None, offsets, handlers=None, **kw):
+    clock = Clock()
+    polls = kw.pop("polls", None) or Polls(*script)
+    sup = _sup(tmp_path / "run", handlers or {
+        "worker": [lambda s, p: _reply(_defer(cond or _cond("30s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, offsets, seen, **kw)
+    return sup, polls, seen, _go(sup)
+
+
+def test_due_polls_run_while_a_different_worker_is_still_active(tmp_path):
+    """Poll every 30s, bound 300s, the other worker active at +31, +61 and
+    +301s. Each slot that came due was polled while that worker ran, the
+    deadline released the task by timeout then and there (no poll at +301s,
+    it is past the bound), once."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1, "not yet"), offsets=(31, 61, 301))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 2, 2]
+    assert [e["pollCount"] for e in _events(sup.run.root,
+                                            "task.deferral_poll")] == [1, 2]
+    assert "deferredUntil" in seen[1][1] and "deferredUntil" not in seen[2][1]
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "timeout")]
+    assert len(_events(sup.run.root, "task.deferral_timed_out")) == 1
+    assert not _events(sup.run.root, "task.deferral_condition_met")
+    assert all(c["bound_s"] == 30 for c in polls.calls)
+
+
+def test_a_poll_that_exits_zero_beside_an_active_worker_releases_at_once(
+        tmp_path):
+    """The persisted release does not wait for the other worker's
+    iteration: at +31s, with that worker still running, the task is
+    released by the condition and polled no more."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(0, "ready"), offsets=(31, 61, 301))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 1, 1]
+    assert all("deferredUntil" not in rec for _, rec in seen)
+    assert [(e["taskId"], e["releasedBy"]) for e in _events(
+        sup.run.root, "task.deferral_released")] == [(M, "condition")]
+    assert not _events(sup.run.root, "task.deferral_timed_out")
+
+
+def test_a_poll_is_never_run_before_its_slot_beside_a_worker(tmp_path):
+    """The cadence is the configured one, not the loop's: +29s polls
+    nothing, +30s polls once, +59s nothing more, +60s the second."""
+    sup, polls, seen, state = _beside(
+        tmp_path, _exit(1), offsets=(29, 30, 59, 60))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [0, 1, 1, 2]
+    # (the polls after the worker returned are the idle wait's own)
+    assert [e["at"] for e in _events(sup.run.root, "task.deferral_poll")
+            ][:2] == [_at(30), _at(60)]
+
+
+def test_a_poll_beside_a_worker_that_overruns_keeps_the_schedule(tmp_path):
+    """A killed poll (past its bound) counts as not met beside a worker too,
+    and the following slot is polled on the grid."""
+    killed = PollResult(None, True, "partial")
+    sup, polls, seen, state = _beside(
+        tmp_path, killed, _exit(0), offsets=(31, 61))
+    assert state == "succeeded", sup.run.read_status()
+    assert [n for n, _ in seen] == [1, 2]
+    assert [e["timedOut"] for e in _events(sup.run.root,
+                                           "task.deferral_poll")] == [
+        True, False]
+    assert [e["releasedBy"] for e in _events(
+        sup.run.root, "task.deferral_released")] == ["condition"]
+
+
+def test_a_poll_running_when_the_worker_ends_is_recorded_first(tmp_path):
+    """A poll started beside the worker is still running when the worker's
+    output is in: it finishes and is recorded (event, release) before that
+    iteration is closed out, never abandoned."""
+    gate = asyncio.Event
+    holder: list[asyncio.Event] = []
+
+    class Gated(Polls):
+        async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+            self.calls.append({"cmd": cmd})
+            await holder[0].wait()
+            return _exit(0, "late")
+
+    async def open_gate_soon():
+        asyncio.get_running_loop().call_later(0, holder[0].set)
+
+    polls = Gated()
+    clock = Clock()
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    seen: list = []
+    _active_worker(sup, clock, polls, (31,), seen, tail=open_gate_soon)
+
+    async def run():
+        holder.append(gate())
+        return await asyncio.wait_for(sup._run_job_core(), 30.0)
+
+    assert asyncio.run(run()) == "succeeded", sup.run.read_status()
+    assert len(polls.calls) == 1 and seen[0][0] == 1
+    rows = _events(sup.run.root)
+    kinds = [_event_type(r) for r in rows]
+    released = kinds.index("task.deferral_condition_met")
+    # the worker passes: the one that deferred the task, the long one
+    worker_ends = [i for i, r in enumerate(rows)
+                   if _event_type(r) == "iteration.end"
+                   and r.get("phase") == "worker"]
+    worker_end = worker_ends[1]
+    assert kinds.index("task.deferral_poll") < released < worker_end
+    assert [e["releasedBy"] for e in _events(
+        sup.run.root, "task.deferral_released")] == ["condition"]
+
+
+def _stuck_worker(sup, clock, polls, *, slots: bool):
+    """The FIX worker claims nothing and changes nothing, three passes in a
+    row; with `slots` the clock crosses a poll slot during each pass."""
+    real_run = sup.runner.run
+    passes: list[int] = []
+
+    async def stuck(prompt, transcript, **kw):
+        found = re.search(r"- \*\*id\*\*: (\S+)", prompt)
+        if found and found.group(1) == FIX:
+            passes.append(len(polls.calls))
+            if slots:
+                clock.now += 31
+                await _let_callbacks_run()
+            return _ok("no progress.\n" + json.dumps({"verdict": "no_verdict"}))
+        return await real_run(prompt, transcript, **kw)
+
+    sup.runner.run = stuck  # type: ignore[method-assign]
+    return passes
+
+
+def _stagnant_run(tmp_path, *, deferred: bool):
+    clock = Clock()
+    polls = Polls(_exit(1))
+    tasks = _tasks(M, FIX)
+    handlers = {"worker": [lambda s, p: _reply(_defer(_cond("30s", "2h")))],
+                "review": [_verified]}
+    if not deferred:
+        tasks = _tasks(FIX)
+        tasks[0]["status"] = "pending"
+    sup = _sup(tmp_path / "run", handlers, tasks, polls, clock,
+               max_approaches=1, dead_end="pause")
+    passes = _stuck_worker(sup, clock, polls, slots=deferred)
+    asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    return sup, polls, passes
+
+
+def test_polls_beside_a_stuck_worker_are_not_progress_for_the_stagnation_count(
+        tmp_path):
+    """The poll's own bookkeeping, written while the worker runs, must not
+    read as that worker's progress: a worker that changes nothing is
+    stagnant after the same number of passes with polls running beside it as
+    without any."""
+    control, _, control_passes = _stagnant_run(tmp_path / "a", deferred=False)
+    sup, polls, passes = _stagnant_run(tmp_path / "b", deferred=True)
+    assert len(polls.calls) >= 3
+    assert len(passes) == len(control_passes) == 3
+    detected = [e["kind"] for e in _events(sup.run.root,
+                                           "dead_end.detected")]
+    assert detected == [e["kind"] for e in _events(control.run.root,
+                                                   "dead_end.detected")] == [
+        "stagnation"]
+    assert (sup.run.read_status().get("state")
+            == control.run.read_status().get("state"))

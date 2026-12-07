@@ -2296,7 +2296,13 @@ k * pollEvery`, so a late or overrunning poll never moves the next one; the
 record keeps `pollCount`, `lastPollAt`, `lastExitCode`, `lastOutputTail` and
 `nextPollAt`, so an engine resumed mid-deferral continues on the same schedule.
 A poll is not a hat iteration and spends no iteration, budget or no-progress
-step. Exit 0 releases the task (`releasedBy: "condition"`); reaching `deadlineAt`
+step. Polls keep that grid, and the deadline is honoured, while any hat's
+iteration is running: the loop polls every due slot beside the hat on its own
+thread, records and arbitrates each result, and commits a release then, without
+waiting for the iteration to end (an iteration ending while a poll runs waits
+for that poll, which is bounded, and records it first). What a poll writes to
+`tasks.json` beside a worker is the engine's bookkeeping, not that worker's
+progress, so it never resets the no-progress count. Exit 0 releases the task (`releasedBy: "condition"`); reaching `deadlineAt`
 first, that is `max` or `deferredUntil`, releases it as `"timeout"`, and the
 task's next worker prompt says the condition never came true. The deadline is
 checked again when a poll returns, so a poll that finishes at or past

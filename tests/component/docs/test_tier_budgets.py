@@ -1447,7 +1447,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_deferred_tasks_time_bound.py), measured `-m fast --collect-only` -> 12151/651.
     # cure-01-01 retry: +8 cases in test_deferred_tasks_time_bound.py -> 12159.
     # cure-01-01 retry 2: +10 cases in test_deferred_tasks_time_bound.py -> 12169.
-    "fast": {"tests": 12169, "modules": 651},
+    # cure-01-03: +6 cases in test_deferred_until_poller.py -> 12175.
+    "fast": {"tests": 12175, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1465,7 +1466,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_deferred_tasks_time_bound.py), measured `-m smoke --collect-only` -> 10099/520.
     # cure-01-01 retry: +8 cases in test_deferred_tasks_time_bound.py -> 10107.
     # cure-01-01 retry 2: +10 cases in test_deferred_tasks_time_bound.py -> 10117.
-    "smoke": {"tests": 10117, "modules": 520},
+    # cure-01-03: +6 cases in test_deferred_until_poller.py -> 10123.
+    "smoke": {"tests": 10123, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1711,7 +1713,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_deferred_tasks_time_bound.py), measured `-m component --collect-only` -> 10476/566.
     # cure-01-01 retry: +8 cases in test_deferred_tasks_time_bound.py -> 10484.
     # cure-01-01 retry 2: +10 cases in test_deferred_tasks_time_bound.py -> 10494.
-    "component": {"tests": 10494, "modules": 566},
+    # cure-01-03: +6 cases in test_deferred_until_poller.py -> 10500.
+    "component": {"tests": 10500, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

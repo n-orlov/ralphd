@@ -16,6 +16,7 @@ gets exactly the same kind of adjudication a plan with an unresolved
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import hashlib
@@ -426,6 +427,12 @@ class LoopSupervisor:
         # it without a new seam of its own.
         self._deferred_wake = asyncio.Event()
         self.run.set_wake_event(self._deferred_wake)
+        # E.2 / Decision 11: `until.cmd` polls keep their cadence while a hat
+        # iteration is awaited (`_condition_polls_beside`). `_poll_touched`
+        # names the tasks those polls may have written, so the worker's
+        # stagnation diff does not read a poll's bookkeeping as progress.
+        self._poll_beside_depth = 0
+        self._poll_touched: set[str] = set()
         # Decision 10: stamp the moment a deferral's `untilTasks` came to be
         # satisfied, on every tasks.json write, so the first trigger met wins
         # whenever the loop gets round to observing it.
@@ -4182,12 +4189,14 @@ class LoopSupervisor:
             if watch := self._spend_watch_for(phase, model=model):
                 extension_kw["spend_watch"] = watch
             runner = self._runner_for(bundle.harness)
-            result = await runner.run(
-                prompt, itdir / "output.jsonl", model=model,
-                thinking=bundle.thinking, effort=bundle.effort,
-                timeout_s=timeout,
-                extra_env=current_env(), startup_timeout_s=startup_timeout_s,
-                **extension_kw)
+            async with self._condition_polls_beside():
+                result = await runner.run(
+                    prompt, itdir / "output.jsonl", model=model,
+                    thinking=bundle.thinking, effort=bundle.effort,
+                    timeout_s=timeout,
+                    extra_env=current_env(),
+                    startup_timeout_s=startup_timeout_s,
+                    **extension_kw)
         except BaseException as exc:
             # THE CONTAINMENT BOUNDARY for an iteration (task 011, #28).
             #
@@ -8701,6 +8710,96 @@ class LoopSupervisor:
             self.run.write_tasks(fresh)
         return released
 
+    @staticmethod
+    def _tasks_doc_without_ids(doc: dict, ids: set[str]) -> dict:
+        """`doc` without the tasks named in `ids` (a view; `doc` is kept)."""
+        if not ids:
+            return doc
+        return {**doc, "tasks": [t for t in doc.get("tasks", [])
+                                 if not (isinstance(t, dict)
+                                         and str(t.get("id")) in ids)]}
+
+    def _next_condition_wake_epoch(self, touched: set[str]) -> float | None:
+        """The earliest moment a pending `until.cmd` deferral needs the
+        loop: its next poll slot or its release bound, whichever is first.
+        None when no such deferral is pending. The ids seen are added to
+        `touched`."""
+        best: float | None = None
+        for t in self.run.read_tasks().get("tasks", []):
+            if (not isinstance(t, dict)
+                    or t.get("status", "pending") != "pending"
+                    or not isinstance(t.get(self.DEFERRED_CONDITION_FIELD),
+                                      dict)
+                    or not t.get("deferredUntil")):
+                continue
+            try:
+                wake = min(self._condition_next_poll_epoch(
+                               t[self.DEFERRED_CONDITION_FIELD]),
+                           self._condition_bound_epoch(t))
+            except (KeyError, TypeError, ValueError):
+                continue
+            touched.add(str(t.get("id")))
+            if best is None or wake < best:
+                best = wake
+        return best
+
+    async def _condition_poll_ticker(self, stop: asyncio.Event) -> None:
+        """Poll the pending `until.cmd` deferrals on their own schedule
+        until `stop` is set, whatever hat iteration is running: sleep to the
+        earliest poll slot or bound, then run `_poll_deferral_conditions`
+        (which polls, arbitrates every trigger and commits the one release),
+        all on the loop thread. A poll already running when `stop` is set
+        finishes and is recorded first; it is never abandoned."""
+        while not stop.is_set():
+            wake = self._next_condition_wake_epoch(self._poll_touched)
+            if wake is None:
+                return
+            timer = asyncio.ensure_future(
+                asyncio.sleep(max(0.0, wake - self._now_epoch())))
+            stopper = asyncio.ensure_future(stop.wait())
+            _, pending = await asyncio.wait(
+                {timer, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            for leftover in pending:
+                leftover.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if stop.is_set():
+                return
+            if self._at_or_before(wake, self._now_epoch()):
+                await self._poll_deferral_conditions()
+
+    @contextlib.asynccontextmanager
+    async def _condition_polls_beside(self):
+        """E.2 / Decision 11: while a hat's own iteration is awaited, the
+        `until.cmd` deferrals keep their poll cadence and their bound -- a
+        poll is not a hat iteration and does not wait for one. Re-entrant:
+        only the outermost entry runs the ticker. A fault in the ticker is
+        logged, never raised into the iteration; the selection boundary
+        repeats the same poll pass and meets the same fault itself."""
+        self._poll_beside_depth += 1
+        if self._poll_beside_depth > 1:
+            try:
+                yield
+            finally:
+                self._poll_beside_depth -= 1
+            return
+        stop = asyncio.Event()
+        ticker = asyncio.ensure_future(self._condition_poll_ticker(stop))
+        try:
+            yield
+        finally:
+            stop.set()
+            try:
+                (outcome,) = await asyncio.gather(ticker,
+                                                  return_exceptions=True)
+            finally:
+                self._poll_beside_depth -= 1
+            if isinstance(outcome, Exception):
+                self.run.emit(
+                    "log", level="warning",
+                    message=("until.cmd polling beside a hat stopped: "
+                             f"{outcome!r}; the next selection boundary "
+                             "polls again"))
+
     def _apply_engine_repoll_backoff(self, task_id: str,
                                      consecutive_count: int,
                                      backoff_s: float) -> None:
@@ -10629,11 +10728,12 @@ class LoopSupervisor:
         kw = dict(runner_kw or {})
         if watch := self._spend_watch_for(spend_phase, model=model):
             kw["spend_watch"] = watch
-        result = await runner.run(
-            prompt, transcript, model=model,
-            timeout_s=(self.cfg.router_timeout_s if timeout_s is None
-                       else timeout_s),
-            extra_env=current_env(), **kw)
+        async with self._condition_polls_beside():
+            result = await runner.run(
+                prompt, transcript, model=model,
+                timeout_s=(self.cfg.router_timeout_s if timeout_s is None
+                           else timeout_s),
+                extra_env=current_env(), **kw)
         if result.usage:
             self._stamp_billing(result.usage, harness)
             self._accumulate_usage(result.usage, phase=usage_phase, model=model)
@@ -13152,6 +13252,7 @@ class LoopSupervisor:
             # hook, engine-owned and outside the workspace, runs the same
             # scanner and refuses the transfer on a hit.
             self._install_commit_scan_push_gate(head_before)
+            self._poll_touched = set()
             result = await self._run_worker_iteration(extra, worker_tier,
                                                        task_id=assigned_id)
             head_after = self._workspace_head_sha()
@@ -14367,9 +14468,19 @@ class LoopSupervisor:
                     assigned_id, self._repoll_consecutive_count, backoff_s)
                 continue
 
+            # E.2 / Decision 11: an `until.cmd` poll that ran beside this
+            # iteration recorded itself on (or released) a deferred task; that
+            # is the engine's bookkeeping, not the worker's progress, so those
+            # tasks are left out of both sides of the diff.
+            polled = self._poll_touched
+            if polled:
+                before = json.dumps(self._tasks_doc_without_ids(
+                    json.loads(before), polled), sort_keys=True)
             after = json.dumps(
-                state.tasks_doc_excluding_new_entries(
-                    tasks_after, before_task_ids, origin=state.TASK_ORIGIN_WORKER),
+                self._tasks_doc_without_ids(
+                    state.tasks_doc_excluding_new_entries(
+                        tasks_after, before_task_ids,
+                        origin=state.TASK_ORIGIN_WORKER), polled),
                 sort_keys=True)
             # Task 021 (requirement N, #102): the view above excludes any
             # task `_apply_worker_proposed_tasks` inserted THIS pass from

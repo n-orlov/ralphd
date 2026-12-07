@@ -90,6 +90,13 @@ async def run_poll(cmd: str, *, cwd: Path, bound_s: float,
 
     try:
         await asyncio.wait_for(drain(), timeout=bound_s)
+    except asyncio.CancelledError:
+        # Abandoned (the run is ending): the command must not outlive it.
+        try:
+            _killpg_not_own(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise
     except asyncio.TimeoutError:
         # The whole group (`start_new_session` made the child its leader,
         # so its group id is its pid): the shell's own children included.
