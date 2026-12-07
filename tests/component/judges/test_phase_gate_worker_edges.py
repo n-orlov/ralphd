@@ -58,11 +58,23 @@ class _Review:
         return _ok(json.dumps({"verdict": "verified", "reason": "fine"}))
 
 
+def _escalate(sup, prompt=""):
+    """v0.41 B: under `resolve` the resolver sees an unreachable plan first;
+    this one escalates, so the plan parks as it did before the resolver ran
+    (`test_resolver_actions.py` covers the escalation itself)."""
+    r = IterationResult(exit_code=0)
+    r.final_text = json.dumps({"escalate": {"question": "cannot be replanned"}})
+    r.duration_s = 1.0
+    r.usage = {"input": 1, "output": 1, "totalTokens": 2}
+    return r
+
+
 def _build(tmp_path, tasks, worker, *, phases=None, **cfg):
     review = _Review()
     sup = make_supervisor(
         tmp_path / "run", ScriptedRunner({"worker": worker,
-                                          "review": [review]}),
+                                          "review": [review],
+                                          "resolver": [_escalate]}),
         run_id="phase-gate-worker-edges", cfg_defaults=False,
         max_approaches=1, vigilant=False, on_complete="exit",
         infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,

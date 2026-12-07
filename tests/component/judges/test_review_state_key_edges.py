@@ -49,6 +49,13 @@ def _ok(payload: dict) -> IterationResult:
     return r
 
 
+def _escalate(sup, prompt=""):
+    """v0.41 B: under `resolve` the resolver sees an unreachable plan first;
+    this one escalates, so the plan parks as it did before the resolver ran
+    (`test_resolver_actions.py` covers the escalation itself)."""
+    return _ok({"escalate": {"question": "cannot be replanned"}})
+
+
 def _reply(**payload):
     return lambda sup, prompt="": _ok(payload)
 
@@ -75,7 +82,8 @@ def _supervisor(tmp_path, tasks, handlers, *, phases=None, **cfg):
             "phases": phases})
     sup._now_epoch = lambda: FAKE_NOW          # the fake clock
     sup._workspace_head_sha = lambda: HEAD     # a fixed workspace HEAD
-    runner = attach_runner(sup, ScriptedRunner(handlers))
+    runner = attach_runner(sup, ScriptedRunner({"resolver": [_escalate],
+                                                **handlers}))
     return sup, runner
 
 

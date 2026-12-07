@@ -606,7 +606,7 @@ start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). With `
 the tasks, never expiring); `ralphctl answer <run>` releases it and the worker loop
 re-reads the plan, parking again if it is still stuck. `no_selectable` and `stagnation`
 keep their 0.40 behaviour under both settings. With `resolve`, the dead end goes to the
-resolver seam first; whatever it leaves unresolved, `unreachable` parks.
+resolver first; whatever it leaves unresolved, `unreachable` parks.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
@@ -622,6 +622,20 @@ a contract break that goes through the existing contract ladder. A plan edit
 restructures and never relaxes: it may not change a `successCriteria`, set a task
 `validated`, `done` or `in-progress`, `skip` a task that no insert in the same edit
 `supersedes`, or leave a skipped task's dependent un-re-pointed.
+
+The engine applies the reply. A `plan_edit` is linted by `resolver.apply_plan_edit`
+on a copy of the task table (the four refusals, the closed operation set, ids that
+continue the plan's numbering, intact dependencies) and, when clean, written in ONE
+`tasks.json` write and logged as a steer (`steer.tool_call` per operation,
+`source`/`origin` `resolver`; inserted tasks carry `origin: resolver`); a refused edit
+changes nothing and goes through the contract ladder, whose exhaustion escalates. A
+`petition` is filed with `petitions.file_worker_petition` and adjudicated by the
+mid-run adjudication episode, as a worker's is. An `escalate` parks the run in
+`awaiting_input` with the resolver's question. The per-run and per-task budgets are
+counted in `status.json` `deadEndResolutions` and read back on resume; a spent one
+escalates (`dead_end.escalated`, reason `budget`) without dispatching the hat. The
+events are `dead_end.resolved` and `dead_end.escalated` (reason `resolver`, `budget`
+or `contract`), and the notifier receives every escalation.
 
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task

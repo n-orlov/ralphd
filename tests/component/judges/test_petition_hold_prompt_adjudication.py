@@ -257,7 +257,11 @@ def test_a_refuted_outcome_fails_the_task_and_does_not_park(tmp_path):
                             "adjudication": "REFUTED",
                             "remedy_type": "form",
                             "remedy": remedy}])],
-        "worker": [_no_task_worker]}))
+        "worker": [_no_task_worker],
+        # v0.41 B: the unreachable plan the failed task leaves behind goes to
+        # the resolver first; this one escalates, so the run parks as before
+        "resolver": [lambda sup, prompt: _ok(
+            {"escalate": {"question": "cannot be replanned"}})]}))
     snapshot = _park_recorder(sup)
 
     with pytest.raises(_Parked):

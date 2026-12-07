@@ -25,10 +25,12 @@ the resolver the plan and its own history.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import re
 from typing import Any, Iterable
 
-from . import contract_enforcement, dead_end, transitions
+from . import contract_enforcement, dead_end, state, transitions
 
 HAT = "resolver"
 PROMPT_NAME = "resolver"
@@ -37,6 +39,16 @@ PROMPT_NAME = "resolver"
 # record keeps only the latest `validationNotes`, the resolver is shown all.
 REJECTED_EVENT = "task.verify_rejected"
 TASK_EVENT = "task"
+
+# The `origin` a task a resolver edit inserted carries (the sibling of
+# `state.TASK_ORIGIN_STEER`), and the `source` / `origin` its audit events name.
+ORIGIN = "resolver"
+RESOLVED_EVENT = "dead_end.resolved"
+ESCALATED_EVENT = "dead_end.escalated"
+ESCALATION_REASONS = ("resolver", "budget", "contract")
+
+# Statuses a resolver may never write (Decision 7: they are earned, not set).
+FORBIDDEN_STATUSES = ("validated", "completed", "done", "in-progress")
 
 # `status.json`'s counters of resolver dispatches (written by the applier):
 # `{"run": N, "tasks": {"<id>": N}}`.
@@ -246,7 +258,248 @@ def build_context(*, kind: str, task_ids: Iterable[str], tasks_doc: dict,
     return "".join(parts)
 
 
+# -- the plan edit: Decision 7's lint and the one-write apply ---------------
+
+
+def _numbering_errors(insert_ids: list[str], tasks: list[dict]) -> list[str]:
+    """Decision 8: the ids a resolver edit inserts are the plan's highest
+    numeric id plus one, then the ids after it, never a restart."""
+    first = next_task_id(tasks)
+    width = len(first)
+    start = int(first)
+    want = [str(start + i).zfill(width) for i in range(len(insert_ids))]
+    if sorted(insert_ids) == want:
+        return []
+    return [f"inserted task ids {insert_ids} do not continue the plan's "
+            f"numbering: the plan's highest numeric id is "
+            f"{highest_numeric_id(tasks):0>{width}}, so the inserted ids must "
+            f"be exactly {want} (highest id + 1, then the ids after it)"]
+
+
+def _graph_errors(tasks: list[dict], touched: set[str]) -> list[str]:
+    """Edges of the edited plan: every edge of a touched task names a task of
+    the plan and not itself, and no cycle runs through a touched task."""
+    ids = {str(t["id"]) for t in tasks
+           if isinstance(t, dict) and t.get("id") not in (None, "")}
+    edges = {str(t["id"]): [str(d) for d in (t.get("dependsOn") or [])]
+             for t in tasks
+             if isinstance(t, dict) and t.get("id") not in (None, "")}
+    errors = []
+    for tid in sorted(touched):
+        for dep in edges.get(tid, []):
+            if dep == tid:
+                errors.append(f"task {tid} depends on itself")
+            elif dep not in ids:
+                errors.append(f"task {tid} depends on {dep}, which is not in "
+                              "the plan")
+    for start in sorted(touched):
+        stack, seen = list(edges.get(start, [])), set()
+        while stack:
+            node = stack.pop()
+            if node == start:
+                errors.append(f"task {start} is on a dependsOn cycle after "
+                              "this edit")
+                break
+            if node in seen:
+                continue
+            seen.add(node)
+            stack.extend(edges.get(node, []))
+    return errors
+
+
+def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
+                       vigilant: bool) -> tuple[dict, list[str]]:
+    """Apply a well-formed `plan_edit` to `tasks_doc` IN PLACE and lint it
+    against Decision 7. Returns `(summary, errors)`; `errors` empty means the
+    edit is allowed and `tasks_doc` is the plan it produces. A caller that
+    only wants the verdict passes a copy (`lint_plan_edit`); the applier
+    passes a copy too and writes it back in one `write_tasks` call only when
+    `errors` is empty, so a refused edit never touches `tasks.json`.
+
+    Refused, as a whole: a change to an existing task's `successCriteria`; a
+    status written through `task-update` (`validated`, `completed`, `done`
+    and `in-progress` by name, every other status because `skip` is the only
+    status move a resolver has); a `skip` of a task no task inserted in the
+    same edit names in `supersedes`; a dependent of a skipped task whose
+    `dependsOn` still names it or names no task that supersedes it; inserted
+    ids that do not continue the plan's numbering; a dependency the edit
+    breaks (an id the plan does not hold, a self-edge, a cycle).
+    """
+    errors: list[str] = []
+    tasks = tasks_doc.setdefault("tasks", [])
+    by_id = {str(t["id"]): t for t in tasks
+             if isinstance(t, dict) and t.get("id") not in (None, "")}
+    ops = plan_edit.get("operations") or []
+    original = set(by_id)
+    superseded_by: dict[str, list[str]] = {}
+    insert_ids: list[str] = []
+    touched: set[str] = set()
+    inserted: list[str] = []
+    updated: list[str] = []
+    skipped: list[str] = []
+    phases = state.plan_phase_ids(tasks_doc)
+    before = {tid: [str(d) for d in t.get("dependsOn") or []]
+              for tid, t in by_id.items()}
+
+    # inserts first, so a skip / update can name a task the same edit adds
+    for index, op in enumerate(ops):
+        if op.get("op") != "task-insert":
+            continue
+        new = op["task"]
+        tid = str(new["id"])
+        where = f"plan_edit.operations[{index}]"
+        if tid in by_id:
+            errors.append(f"{where}: task id {tid} is already in the plan "
+                          "(or inserted twice in this edit)")
+            continue
+        supersedes = [str(s) for s in new.get("supersedes") or []]
+        for sid in supersedes:
+            if sid not in original:
+                errors.append(f"{where}: supersedes {sid}, which is not in "
+                              "the plan")
+            superseded_by.setdefault(sid, []).append(tid)
+        task = {"id": tid, "title": new["title"],
+                "successCriteria": new["successCriteria"],
+                "dependsOn": [str(d) for d in new.get("dependsOn") or []],
+                "status": "pending", "origin": ORIGIN}
+        if supersedes:
+            task["supersedes"] = supersedes
+        donor = by_id.get(supersedes[0]) if supersedes else None
+        for key in ("tier", "estimatedIterations"):
+            if donor is not None and donor.get(key) is not None:
+                task[key] = donor[key]
+        task["criteriaFingerprint"] = hashlib.sha256(
+            task["successCriteria"].encode("utf-8")).hexdigest()
+        task["criteriaOfRecord"] = task["successCriteria"]
+        if phases:
+            own = (donor or {}).get("phase")
+            gate_open = state.earliest_open_phase_id(tasks_doc)
+            task["phase"] = own if own in phases and (
+                (state.phase_entry(tasks_doc, own) or {}).get("gate")
+                != state.PHASE_GATE_PASSED) else gate_open
+        tasks.append(task)
+        by_id[tid] = task
+        insert_ids.append(tid)
+        inserted.append(tid)
+        touched.add(tid)
+    if insert_ids:
+        errors.extend(_numbering_errors(
+            insert_ids, [t for t in tasks if str(t.get("id")) not in
+                         set(insert_ids)]))
+
+    for index, op in enumerate(ops):
+        kind = op.get("op")
+        where = f"plan_edit.operations[{index}]"
+        if kind == "task-update":
+            tid = str(op["taskId"])
+            if tid not in original:
+                errors.append(f"{where}: task {tid} is not in the plan")
+                continue
+            task = by_id[tid]
+            changes = op["changes"]
+            if "successCriteria" in changes:
+                errors.append(
+                    f"{where}: a resolver may not change task {tid}'s "
+                    "successCriteria (an obligation); put a new criterion in "
+                    "a task you insert")
+            for key in ("id", "origin", "criteriaFingerprint",
+                        "criteriaOfRecord"):
+                if key in changes:
+                    errors.append(f"{where}: a resolver may not change a "
+                                  f"task's {key}")
+            if "status" in changes:
+                target = changes["status"]
+                if target in FORBIDDEN_STATUSES:
+                    errors.append(
+                        f"{where}: a resolver may not set task {tid} to "
+                        f"{target!r} ({', '.join(FORBIDDEN_STATUSES)} are "
+                        "earned, never set)")
+                else:
+                    errors.append(
+                        f"{where}: a task-update may not change a status "
+                        f"({target!r} for task {tid}); `skip` is the only "
+                        "status move a resolver has")
+            if "dependsOn" in changes:
+                if task.get("status") in state.TASK_CLAIMED_STATUSES:
+                    errors.append(
+                        f"{where}: " + state._depends_on_claimed_refusal(
+                            tid, task.get("status")))
+                elif not (isinstance(changes["dependsOn"], list)
+                          and all(isinstance(d, str)
+                                  for d in changes["dependsOn"])):
+                    errors.append(f"{where}: dependsOn must be a list of "
+                                  "task ids")
+            if any(e.startswith(where + ":") for e in errors):
+                continue
+            for key, value in changes.items():
+                task[key] = ([str(d) for d in value]
+                             if key == "dependsOn" else value)
+            updated.append(tid)
+            if "dependsOn" in changes:
+                touched.add(tid)
+        elif kind == "skip":
+            tid = str(op["taskId"])
+            if tid not in original:
+                errors.append(f"{where}: task {tid} is not in the plan")
+                continue
+            if tid not in superseded_by:
+                errors.append(
+                    f"{where}: task {tid} is skipped but no task inserted in "
+                    "this edit names it in `supersedes`; a resolver may skip "
+                    "only a task a same-edit insert supersedes")
+                continue
+            task = by_id[tid]
+            current = task.get("status", "pending")
+            refusal = state.task_status_change_refusal(
+                current, "skipped", vigilant, source="steer",
+                justification=op["justification"])
+            if refusal:
+                errors.append(f"{where}: task {tid} cannot be skipped from "
+                              f"{current!r}: {refusal}")
+                continue
+            task["status"] = "skipped"
+            note = op["justification"]
+            if current != "failed" and str(task.get("notes") or "").strip():
+                note = f"{task['notes']}{state._JUSTIFICATION_SEPARATOR}{note}"
+            task["notes"] = note
+            skipped.append(tid)
+
+    skipped_set = set(skipped)
+    for sid in skipped:
+        replacements = set(superseded_by.get(sid, []))
+        for task in tasks:
+            tid = str(task.get("id"))
+            if tid in skipped_set:
+                continue
+            deps = [str(d) for d in task.get("dependsOn") or []]
+            if sid in deps:
+                errors.append(
+                    f"task {tid} still depends on skipped task {sid}: "
+                    "re-point it (a task-update replacing "
+                    f"{sid} with the task that supersedes it) in the same "
+                    "edit")
+            elif (sid in before.get(tid, [])
+                  and not replacements & set(deps)):
+                errors.append(
+                    f"task {tid} depended on skipped task {sid} and no "
+                    "longer names a task that supersedes it "
+                    f"({', '.join(sorted(replacements))}): the obligation "
+                    "would be dropped, not carried")
+    errors.extend(_graph_errors(tasks, touched))
+    return ({"inserted": inserted, "updated": updated, "skipped": skipped},
+            errors)
+
+
+def lint_plan_edit(plan_edit: dict, tasks_doc: dict, *,
+                   vigilant: bool) -> list[str]:
+    """Decision 7's errors for `plan_edit` against `tasks_doc`; empty when the
+    edit may be applied. Never mutates `tasks_doc`."""
+    return apply_plan_edit(plan_edit, copy.deepcopy(tasks_doc),
+                           vigilant=vigilant)[1]
+
+
 __all__ = ["HAT", "PROMPT_NAME", "REJECTED_EVENT", "BUDGET_STATUS_KEY",
            "next_task_id", "highest_numeric_id", "budget_counters",
-           "budgets_left", "parse_reply", "action_of", "dependents_of",
+           "budgets_left", "parse_reply", "apply_plan_edit", "lint_plan_edit",
+           "ORIGIN", "RESOLVED_EVENT", "ESCALATED_EVENT", "action_of", "dependents_of",
            "status_history", "rejection_reasons", "build_context"]

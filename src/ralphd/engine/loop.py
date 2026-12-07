@@ -16,6 +16,7 @@ gets exactly the same kind of adjudication a plan with an unresolved
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import hashlib
 import json
@@ -10368,7 +10369,11 @@ class LoopSupervisor:
                 continue
             if not isinstance(payload, dict):
                 continue
-            if contracts.validate_payload(hat, payload):
+            if hat == resolver_mod.HAT:
+                # the resolver's contract is its own (not a HAT_SCHEMAS key)
+                if resolver_mod.parse_reply(json.dumps(payload))[1]:
+                    continue
+            elif contracts.validate_payload(hat, payload):
                 continue
             return payload
         return None
@@ -19487,14 +19492,12 @@ class LoopSupervisor:
         self.run.update_status(**{dead_end_mod.STATUS_KEY: dead_end_mod.record(
             kind, task_ids, self._approach, state_name)})
 
-    def _resolver_prompt(self, kind: str, task_ids,
-                         detail: dict | None = None) -> str:
-        """v0.41 B: the resolver's prompt for a dead end -- `prompts/
-        resolver.md` (overlay and mounted copies honoured like every hat's),
-        the `## Dead end` block `resolver.build_context` renders from the
-        task table, the event log, the open petitions and the budgets, and
-        the usual `## Job context`. Reads nothing from git, so it assembles
-        identically in a workspace with no repository."""
+    def _resolver_context(self, kind: str, task_ids,
+                          detail: dict | None = None) -> str:
+        """v0.41 B: the `## Dead end` block `resolver.build_context` renders
+        from the task table, the event log, the open petitions and the
+        budgets. Reads nothing from git, so it assembles identically in a
+        workspace with no repository."""
         tasks_doc = self.run.read_tasks()
         tasks = tasks_doc.get("tasks") or []
         events = state.read_events(
@@ -19503,22 +19506,219 @@ class LoopSupervisor:
         open_petitions = petitions.open_unconfirmed_petitions(
             self.workspace, self.run, contract_text=self._contract_text(),
             tasks=tasks)
-        context = resolver_mod.build_context(
+        return resolver_mod.build_context(
             kind=kind, task_ids=task_ids, tasks_doc=tasks_doc, events=events,
             open_petitions=open_petitions, approach=self._approach,
             run_limit=self.cfg.dead_end_resolutions,
             task_limit=self.cfg.dead_end_resolutions_per_task,
             status=self.run.read_status(), detail=detail)
-        return self.build_prompt(resolver_mod.HAT, extra=context,
-                                 prompt_name=resolver_mod.PROMPT_NAME)
+
+    def _resolver_prompt(self, kind: str, task_ids,
+                         detail: dict | None = None) -> str:
+        """v0.41 B: the resolver's whole prompt for a dead end -- `prompts/
+        resolver.md` (overlay and mounted copies honoured like every hat's),
+        `_resolver_context`'s `## Dead end` block and the usual `## Job
+        context`."""
+        return self.build_prompt(
+            resolver_mod.HAT, extra=self._resolver_context(
+                kind, task_ids, detail),
+            prompt_name=resolver_mod.PROMPT_NAME)
+
+    def _resolver_budget_spent(self, task_ids: list[str]) -> bool:
+        """True when this dead end has no resolver dispatch left: the run's
+        (`dead_end_resolutions`) or any named task's
+        (`dead_end_resolutions_per_task`) is used up."""
+        left = resolver_mod.budgets_left(
+            self.cfg.dead_end_resolutions,
+            self.cfg.dead_end_resolutions_per_task, self.run.read_status(),
+            task_ids)
+        return left["run"] <= 0 or any(n <= 0 for n in left["perTask"].values())
+
+    def _count_resolver_dispatch(self, task_ids: list[str]) -> None:
+        """Charge one dispatch to the run and to every task the dead end
+        names, in `status.json` `deadEndResolutions` (read back on resume)."""
+        used_run, per_task = resolver_mod.budget_counters(
+            self.run.read_status())
+        for tid in task_ids:
+            per_task[tid] = per_task.get(tid, 0) + 1
+        self.run.update_status(**{resolver_mod.BUDGET_STATUS_KEY: {
+            "run": used_run + 1, "tasks": per_task}})
+
+    def _resolver_semantic_errors(self, payload: dict) -> list[str]:
+        """The half of the resolver's contract the schema cannot express:
+        exactly one well-formed action (`transitions.resolver_report_errors`),
+        then Decision 7's lint of a `plan_edit` against the plan as it stands, a
+        `petition` against an obligation already filed. Never writes."""
+        shape = transitions.resolver_report_errors(payload)
+        if shape:
+            return shape
+        edit = payload.get(transitions.RESOLVER_ACTION_PLAN_EDIT)
+        if isinstance(edit, dict):
+            return resolver_mod.lint_plan_edit(
+                edit, self.run.read_tasks(), vigilant=bool(self.cfg.vigilant))
+        filed = payload.get(transitions.RESOLVER_ACTION_PETITION)
+        if isinstance(filed, dict):
+            already = petitions.filed_petition_for_obligation(
+                self.workspace, filed["obligation"], run=self.run)
+            if already is not None:
+                return [petitions.duplicate_petition_error(already)]
+        return []
+
+    async def _escalate_dead_end(self, kind: str, task_ids: list[str],
+                                 reason: str,
+                                 question: str | None = None) -> None:
+        """`dead_end.escalated` (`kind`, `taskIds`, `approach`, `reason`:
+        `resolver` | `budget` | `contract`, and the resolver's `question`),
+        and the notifier hears of it. An escalation the resolver asked for
+        parks the run with its question; a spent budget or an exhausted
+        contract ladder escalates and leaves the kind to its fallback (an
+        `unreachable` plan parks there)."""
+        extra = {"question": question} if question else {}
+        self.run.emit(resolver_mod.ESCALATED_EVENT, kind=kind,
+                      taskIds=list(task_ids), approach=self._approach,
+                      reason=reason, **extra)
+        if reason == "resolver":
+            self._park_for_dead_end(kind, task_ids, asked=question)
+            return
+        self._notify_input_event(
+            f"run {self.cfg.run_id}: dead end ({kind}) escalated to the "
+            f"operator, reason: {reason}. Tasks involved: "
+            f"{', '.join(task_ids) or 'none'}")
 
     async def _dispatch_dead_end_resolver(
             self, kind: str, task_ids: list[str]) -> str | None:
-        """The seam the resolver plugs into: `"edited"` when a productive
-        plan edit resumed the approach, `None` when nothing was done (no
-        resolver, a spent budget, an escalation) and the dead end follows
-        its fallback."""
-        return None
+        """The seam every detected dead end reaches. Dispatches the resolver
+        (`_run_resolver`) for the kinds in `RESOLVER_DISPATCH_KINDS`; the
+        rest follow their fallback until their own trigger is wired."""
+        if kind not in self.RESOLVER_DISPATCH_KINDS:
+            return None
+        return await self._run_resolver(kind, task_ids)
+
+    async def _run_resolver(
+            self, kind: str, task_ids: list[str]) -> str | None:
+        """The resolver at a dead end. `"edited"` when a productive plan edit
+        (or a petition ruling that changed the plan) resumed the approach,
+        `"parked"` when the resolver escalated and the run waits in
+        `awaiting_input`, `None` when nothing was done (a spent budget, an
+        exhausted contract ladder, a petition that settled nothing) and the
+        dead end follows its fallback. A spent budget escalates without
+        dispatching the hat."""
+        ids = sorted(str(t) for t in task_ids)
+        if self._resolver_budget_spent(ids):
+            await self._escalate_dead_end(kind, ids, "budget")
+            return None
+        if not self.budget_left():
+            return None
+        self._count_resolver_dispatch(ids)
+        await self._gate()
+        result = await self.run_iteration(
+            resolver_mod.HAT, extra=self._resolver_context(kind, ids),
+            prompt_name=resolver_mod.PROMPT_NAME, tier=tiers.DEFAULT_TIER)
+        if result is None:
+            return None
+        event_loop = asyncio.get_running_loop()
+
+        def respond(attempt: int, prior_errors: list[str] | None):
+            if attempt == 0:
+                return last_nonblank_line(result.final_text)
+            raw, _usage = asyncio.run_coroutine_threadsafe(
+                self._ask_contract_fix(
+                    resolver_mod.HAT, prior_errors or [],
+                    final_text=result.final_text), event_loop).result()
+            return last_nonblank_line(raw)
+
+        enforcement = await asyncio.to_thread(
+            contract_enforcement.enforce_contract, resolver_mod.HAT, respond,
+            max_retries=self.cfg.contract_retry_max, state=self.run,
+            extra_validate=self._resolver_semantic_errors,
+            schema=transitions.RESOLVER_SCHEMA)
+        if not enforcement.ok or enforcement.payload is None:
+            await self._escalate_dead_end(kind, ids, "contract")
+            return None
+        payload = enforcement.payload
+        action = resolver_mod.action_of(payload)
+        body = payload[action]
+        if action == transitions.RESOLVER_ACTION_ESCALATE:
+            await self._escalate_dead_end(kind, ids, "resolver",
+                                          question=body["question"])
+            return "parked"
+        if action == transitions.RESOLVER_ACTION_PETITION:
+            return await self._resolver_petition(kind, ids, body)
+        return await self._apply_resolver_plan_edit(kind, ids, body)
+
+    async def _apply_resolver_plan_edit(self, kind: str, ids: list[str],
+                                        plan_edit: dict) -> str | None:
+        """Apply an accepted `plan_edit` in ONE `tasks.json` write, logged as
+        a steer with `origin: resolver` (one `steer.tool_call` per operation,
+        `amendment_status_applied` per skip, the usual `task` events), then
+        `dead_end.resolved`. The edit is linted again against the plan as it
+        stands now; a refusal at this point is a contract break."""
+        trial = copy.deepcopy(self.run.read_tasks())
+        summary, errors = resolver_mod.apply_plan_edit(
+            plan_edit, trial, vigilant=bool(self.cfg.vigilant))
+        if errors:
+            self.run.emit("contract.violation", hat=resolver_mod.HAT,
+                          errors=errors)
+            await self._escalate_dead_end(kind, ids, "contract")
+            return None
+        self.run.write_tasks(trial)
+        by_id = {str(t.get("id")): t for t in trial.get("tasks") or []
+                 if isinstance(t, dict)}
+        for op in plan_edit["operations"]:
+            detail = ({"inserted": True, "taskId": op["task"]["id"]}
+                      if op["op"] == "task-insert" else
+                      {"updated": True, "taskId": op["taskId"]}
+                      if op["op"] == "task-update" else
+                      {"skipped": True, "taskId": op["taskId"]})
+            self.run.emit("steer.tool_call", tool=op["op"], ok=True,
+                          source=resolver_mod.ORIGIN,
+                          origin=resolver_mod.ORIGIN, steering=[],
+                          detail=detail, error=None)
+            if op["op"] == "skip":
+                self.run.emit(
+                    "amendment_status_applied", taskId=op["taskId"],
+                    field="status", status="skipped",
+                    source=resolver_mod.ORIGIN, file=None, reason="",
+                    justification=op["justification"],
+                    previous=by_id[str(op["taskId"])].get("status"))
+        self._emit_task_changes()
+        self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
+                      action=transitions.RESOLVER_ACTION_PLAN_EDIT,
+                      taskIds=list(ids), approach=self._approach,
+                      inserted=summary["inserted"],
+                      updated=summary["updated"], skipped=summary["skipped"],
+                      **({"reason": plan_edit["reason"]}
+                         if plan_edit.get("reason") else {}))
+        return "edited"
+
+    async def _resolver_petition(self, kind: str, ids: list[str],
+                                 body: dict) -> str | None:
+        """File the resolver's petition through the existing petition
+        mechanism (`file_worker_petition`, the engine's own write path) and
+        dispatch the adjudication a worker's petition gets (the mid-run
+        episode: the review hat rules, `_review_verdict` applies the ruling).
+        `"edited"` when the ruling moved the plan, else `None`."""
+        errors = petitions.file_worker_petition(
+            self.workspace, body["obligation"], body["type"],
+            body["evidence"], run=self.run)
+        if errors:
+            self.run.emit("contract.violation", hat=resolver_mod.HAT,
+                          errors=errors)
+            await self._escalate_dead_end(kind, ids, "contract")
+            return None
+        before = json.dumps(self.run.read_tasks(), sort_keys=True)
+        await self._maybe_run_midrun_adjudication_episode()
+        self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
+                      action=transitions.RESOLVER_ACTION_PETITION,
+                      taskIds=list(ids), approach=self._approach,
+                      petition=body["obligation"], petitionType=body["type"])
+        moved = json.dumps(self.run.read_tasks(), sort_keys=True) != before
+        return "edited" if moved else None
+
+    # The kinds whose detection point dispatches the resolver. The other
+    # three reach `_dispatch_dead_end_resolver` through their own triggers
+    # (v0.41 C), which add themselves here.
+    RESOLVER_DISPATCH_KINDS = (dead_end_mod.KIND_UNREACHABLE,)
 
     async def _handle_dead_end(self, kind: str, task_ids,
                                extra: dict | None = None) -> str:
@@ -19543,6 +19743,8 @@ class LoopSupervisor:
             self._clear_dead_end()
             return "edited"
         self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+        if outcome == "parked":
+            return "parked"
         if kind == dead_end_mod.KIND_UNREACHABLE:
             self._park_for_dead_end(kind, ids)
             return "parked"
@@ -19550,7 +19752,8 @@ class LoopSupervisor:
             self._clear_dead_end()
         return "fallback"
 
-    def _park_for_dead_end(self, kind: str, task_ids: list[str]) -> None:
+    def _park_for_dead_end(self, kind: str, task_ids: list[str],
+                           asked: str | None = None) -> None:
         """Park the run in `awaiting_input` (`pauseReason:
         operator_input_needed`, `inputQuestion.kind: dead_end`) with a
         question naming the kind and the tasks. The question never expires:
@@ -19574,6 +19777,9 @@ class LoopSupervisor:
             timeout_min=getattr(self.cfg, "input_timeout_min", None),
             kind=state.DEAD_END_KIND)
         text = dead_end_mod.question_text(kind, task_ids, self.cfg.run_id)
+        if asked:
+            # the resolver escalated: its question leads, the way out follows
+            text = f"{asked}\n\n{text}"
         question.update({"deadEndKind": kind, "tasks": list(task_ids),
                          "text": text})
         self.run.update_status(
