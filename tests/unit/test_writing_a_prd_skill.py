@@ -291,3 +291,59 @@ def test_g1_sections_absent_from_the_028_revision():
         assert heading in text
     assert "## End the run cleanly" not in text, (
         "the 0.28.0 heading should have been replaced by 'Ending the run'")
+
+
+# --- J: "Run cheap checks before expensive ones" --------------------------
+#
+# Each check below fails against the guide at 5b74fdb46, which has neither the
+# heading nor the pointer nor the two rules.
+
+CHEAP_HEADING = "## Run cheap checks before expensive ones"
+
+
+def _flat_cheap_section() -> str:
+    text = SKILL_DOC.read_text()
+    assert CHEAP_HEADING in text, (
+        f"{SKILL_DOC} is missing the {CHEAP_HEADING!r} heading")
+    return re.sub(r"\s+", " ", _section_under_heading(text, CHEAP_HEADING))
+
+
+def test_j_cheap_before_expensive_heading_exists():
+    assert CHEAP_HEADING in SKILL_DOC.read_text()
+
+
+def test_j_rule_a_cheap_gates_are_tasks_the_final_gate_depends_on():
+    flat = _flat_cheap_section()
+    for term in (
+        "inexpensive gates",
+        "spec or runbook read against the live behaviour",
+        "config lint",
+        "dry run",
+        "tasks the expensive final gate depends on",
+        "`dependsOn`",
+    ):
+        assert term in flat, f"rule (a) is missing {term!r}"
+
+
+def test_j_rule_b_behaviour_task_updates_its_spec_in_the_same_task():
+    flat = _flat_cheap_section()
+    for term in (
+        "behaviour-changing task updates its spec or runbook in the same task",
+        "docs-only task",
+    ):
+        assert term in flat, f"rule (b) is missing {term!r}"
+
+
+def test_j_example_is_the_stale_paragraph_that_cost_a_full_resweep():
+    flat = _flat_cheap_section()
+    assert "stale paragraph" in flat and "sweep ran again" in flat, (
+        "the example must be the stale paragraph that cost a full re-sweep")
+
+
+def test_j_budget_and_shape_points_at_the_new_section():
+    text = SKILL_DOC.read_text()
+    flat = re.sub(
+        r"\s+", " ", _section_under_heading(text, "## Budget and shape"))
+    assert "Run cheap checks before expensive ones" in flat
+    assert "(#run-cheap-checks-before-expensive-ones)" in flat, (
+        "'Budget and shape' must link to the new section's anchor")

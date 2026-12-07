@@ -1386,8 +1386,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # +7 cases (test_ci_deps_cache.py: the health request bounded in total time (2), every pip install of the
     # job image, the job base and its tail taking the index (3), the browser image installing nothing from pip,
     # the job tail's lineage), measured the same way -> fast 11752, smoke 9700.
-    "fast": {"tests": 11752, "modules": 636},
-    "smoke": {"tests": 9700, "modules": 505},
+    # +5 cases (test_writing_a_prd_skill.py: the cheap-checks-first section, its two rules, its example and the
+    # pointer from Budget and shape), measured the same way -> fast 11757, smoke 9705.
+    "fast": {"tests": 11757, "modules": 636},
+    "smoke": {"tests": 9705, "modules": 505},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1429,7 +1431,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The fixed stage set's unit guards (every stage declared, skipped stages take no node, Prepare's
     # caught failure, disableConcurrentBuilds), measured -> 1663/83; stage() first in every Gate
     # branch closure, measured -> 1666/83.
-    "unit": {"tests": 1666, "modules": 83},
+    "unit": {"tests": 1671, "modules": 83},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
