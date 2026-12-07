@@ -1749,8 +1749,8 @@ def test_the_lifecycle_flowchart_sends_a_judge_entered_with_a_blocked_task_to_de
         assert exits and all("blocked" in ln for ln in exits), judge
 
 
-# -- cure-01-01-2 retry: the tasks stamp is the record's first landing, ------
-# -- written before the view refresh, never a moment before the landing ------
+# -- cure-01-01-2 retry 2: the tasks stamp rides the replacement that commits --
+# -- the record: statuses and moment land together, before the view refresh ---
 
 _STAMP_DOCS = (("SPEC.md", "`deferredBehindSatisfiedAt`, read from the clock"),
                ("docs/solution-tech-spec.md", "stamped on the record as `deferredBehindSatisfiedAt`"),
@@ -1759,12 +1759,16 @@ _STAMP_DOCS = (("SPEC.md", "`deferredBehindSatisfiedAt`, read from the clock"),
 
 @pytest.mark.parametrize("rel,anchor", _STAMP_DOCS, ids=[r for r, _ in _STAMP_DOCS])
 def test_the_tasks_stamp_docs_name_the_first_landing_written_before_the_refresh(rel, anchor):
-    # the code: `RunDir.write_tasks` keeps the first `on_record_landed` moment, and
-    # `privsep._write_protected_once` lands the stamped record before the chmod/view
+    # the code: `privsep._write_protected_once` calls the `on_record_commit`
+    # callback after the record's temp file is written and before the one
+    # `os.replace` that commits it (retried attempts after a landing do not),
+    # and refreshes the view only after that replacement
     flat = " ".join((REPO_ROOT / rel).read_text().split())
-    near = flat[max(0, flat.index(anchor) - 300):][:1200]
-    assert re.search(r"first (replaced|landed)", near), (rel, near)
+    near = flat[max(0, flat.index(anchor) - 300):][:1400]
+    assert re.search(r"(same|that same) replacement", near), (rel, near)
+    assert re.search(r"together or not at all", near), (rel, near)
     assert re.search(r"repair-and-retry", near), (rel, near)
-    assert re.search(r"before the (agent-readable )?view", near), (rel, near)
-    assert re.search(r"never (predates|a moment before) the (record's )?landing", near), (rel, near)
-    assert not re.search(r"then written again|and written again", near), (rel, near)
+    assert re.search(r"before the (agent-readable )?view|view (copy )?refresh(,)? (which follows|comes after)", near), (rel, near)
+    assert re.search(r"record_write", near), (rel, near)
+    assert re.search(r"never predates the (record's )?landing", near), (rel, near)
+    assert not re.search(r"then written again|and written again|stamped write", near), (rel, near)

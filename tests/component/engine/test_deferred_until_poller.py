@@ -1576,22 +1576,31 @@ def _landing_at(sup: LoopSupervisor, monkeypatch, *, lands: float,
                 chmod_fails_to: float | None = None,
                 at_view=None) -> dict:
     """Script the write that validates the fix task: the authoritative
-    record's first replacement runs at `lands` seconds. Optionally the
-    record's chmod after that replacement fails once with a transient
-    PermissionError, moving the clock to `chmod_fails_to` (the repair and
-    retry run then); `at_view()` runs when the view copy's refresh begins
-    (with the protected record as it is on disk at that instant). Returns a
-    dict counting what happened."""
+    record's replacement commits at `lands` seconds (the clock reaches
+    `lands` while the record's temp file is first written, so the commit
+    point right after it -- the last step before `os.replace` -- reads
+    `lands`). Optionally the record's chmod after that replacement fails
+    once with a transient PermissionError, moving the clock to
+    `chmod_fails_to` (the repair and retry run then); `at_view()` runs when
+    the view copy's refresh begins (with the protected record as it is on
+    disk at that instant). Returns a dict counting what happened."""
     from ralphd.engine import privsep
     real_replace, real_chmod = os.replace, os.chmod
+    real_write_text = Path.write_text
     protected, view = sup.run.protected_tasks_file, sup.run.tasks_file
-    seen = {"record_replacements": 0, "chmod_failures": 0}
+    seen = {"record_replacements": 0, "chmod_failures": 0, "tmp_writes": 0}
+
+    def write_text(self, *a, **kw):
+        out = real_write_text(self, *a, **kw)
+        if self.parent == protected.parent:
+            seen["tmp_writes"] += 1
+            if seen["tmp_writes"] == 1:
+                sup._clock.now = NOW + lands
+        return out
 
     def replace(src, dst, *a, **kw):
         if Path(dst) == protected:
             seen["record_replacements"] += 1
-            if seen["record_replacements"] == 1:
-                sup._clock.now = NOW + lands
         elif Path(dst) == view and at_view is not None:
             at_view(json.loads(protected.read_text()))
         return real_replace(src, dst, *a, **kw)
@@ -1604,6 +1613,7 @@ def _landing_at(sup: LoopSupervisor, monkeypatch, *, lands: float,
             raise PermissionError(13, "Permission denied", str(path))
         return real_chmod(path, mode, *a, **kw)
 
+    monkeypatch.setattr(Path, "write_text", write_text)
     monkeypatch.setattr(privsep.os, "replace", replace)
     monkeypatch.setattr(privsep.os, "chmod", chmod)
     return seen
@@ -1723,7 +1733,8 @@ def test_a_write_repaired_before_its_landing_is_stamped_at_the_landing(
     monkeypatch.setattr(Path, "write_text", write_text)
     _validate_fix(sup, 44.125)
     monkeypatch.undo()
-    assert failed["n"] == 1 and seen["record_replacements"] >= 2
+    # one replacement, the repaired one, carried the statuses and the stamp
+    assert failed["n"] == 1 and seen["record_replacements"] == 1
     assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(46.75)[:-1] + (
         ".750000Z")
     sup._clock.now = NOW + 60
@@ -1759,31 +1770,234 @@ def test_an_undefer_accepted_during_the_repair_loses_to_the_landed_tasks(
 
 def test_a_stop_between_the_landing_and_the_stamp_never_records_an_earlier_moment(
         tmp_path, monkeypatch):
-    """The engine dies after the record's replacement but before the
-    stamped record lands (the stamped write's temp file): the record on disk
-    shows the fix validated and carries no stamp -- never the moment the
-    write began -- and the resumed engine counts the tasks from when it
-    observes them: with the bound at +300s, one release by `tasks`."""
+    """The engine dies after the commit point stamped the moment but before
+    the replacement (while the stamped temp file is written): the record on
+    disk is the one before the write -- the fix pending and no stamp, never
+    the fix validated without its moment and never the moment the write
+    began. The tasks are counted from when a write commits them: the
+    resumed engine releases nothing at +60s, then validates the fix at +62s
+    and releases by `tasks`, stamped +62s."""
     sup = _waiting(tmp_path, bound=300, now=30)
     seen = _landing_at(sup, monkeypatch, lands=46.75)
-    real_write_text = Path.write_text
+    helper_write_text = Path.write_text
 
     def write_text(self, *a, **kw):
         if (self.parent == sup.run.protected_tasks_file.parent
-                and seen["record_replacements"] == 1):
-            raise _Stopped()
-        return real_write_text(self, *a, **kw)
+                and seen["tmp_writes"] == 1):
+            raise _Stopped()      # the stamped rewrite of the temp file
+        return helper_write_text(self, *a, **kw)
 
     monkeypatch.setattr(Path, "write_text", write_text)
     with pytest.raises(_Stopped):
         _validate_fix(sup, 44.125)
     monkeypatch.undo()
-    on_disk = _on_disk(sup)
-    assert "deferredBehindSatisfiedAt" not in on_disk
-    assert _on_disk(sup, FIX)["status"] == "validated"
+    assert seen["record_replacements"] == 0
+    assert "deferredBehindSatisfiedAt" not in _on_disk(sup)
+    assert _on_disk(sup, FIX)["status"] == "pending"
     again = _resumed(sup, 60)
+    _consume(again, ("operator", "tasks"))
+    assert not _events(again.run.root, "task.deferral_released")
+    _validate_fix(again, 62)
+    assert _on_disk(again)["deferredBehindSatisfiedAt"] == _at(62)[:-1] + (
+        ".000000Z")
     _consume(again, _BOUNDARY)
     _one_release(again, "tasks")
+
+
+# -- Decision 10, cure-01-01-2 retry 2: satisfaction and its moment commit ----
+# -- in ONE replacement of the record, or not at all --------------------------
+
+
+def _record_replacement_fails(sup: LoopSupervisor, monkeypatch, times: int,
+                              *, after_landing_chmod: bool = False) -> dict:
+    """The protected record's `os.replace` raises a transient PermissionError
+    `times` times (from the first replacement on, or -- with
+    `after_landing_chmod` -- the first replacement lands, its chmod fails
+    once, and the retry's replacement then fails)."""
+    from ralphd.engine import privsep
+    real_replace, real_chmod = os.replace, os.chmod
+    protected = sup.run.protected_tasks_file
+    seen = {"replacements": 0, "landed": 0, "failed": 0, "chmod": 0}
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) == protected:
+            seen["replacements"] += 1
+            first = seen["replacements"] == 1
+            if seen["failed"] < times and not (after_landing_chmod and first):
+                seen["failed"] += 1
+                raise PermissionError(13, "Permission denied", str(dst))
+            seen["landed"] += 1
+        return real_replace(src, dst, *a, **kw)
+
+    def chmod(path, mode, *a, **kw):
+        if (after_landing_chmod and Path(path) == protected
+                and not seen["chmod"]):
+            seen["chmod"] += 1
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(privsep.os, "replace", replace)
+    monkeypatch.setattr(privsep.os, "chmod", chmod)
+    return seen
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+@pytest.mark.parametrize("errors", [0, 1, 2], ids=["no-error", "one-error",
+                                                    "two-errors"])
+def test_failed_replacements_never_leave_satisfaction_without_its_moment(
+        tmp_path, monkeypatch, errors, order):
+    """Review probe (cure-01-01-2 attempt 2): the fix is validated at
+    +62.875s, before the +63.5s bound, and the record's replacement meets
+    0, 1 or 2 PermissionErrors. With 0 or 1 the record carries the fix
+    validated AND +62.875s, and a fresh engine at +68.25s releases once by
+    `tasks`. With 2 the write ends in RecordWriteFault and the record
+    carries NEITHER (the statuses and their moment ride one replacement):
+    the tasks never committed, so the fresh engine releases once by
+    `timeout`, the trigger actually met first."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=63.5, now=30)
+    seen = _record_replacement_fails(sup, monkeypatch, errors)
+    if errors == 2:
+        with pytest.raises(privsep.RecordWriteFault):
+            _validate_fix(sup, 62.875)
+    else:
+        _validate_fix(sup, 62.875)
+    monkeypatch.undo()
+    assert seen["failed"] == errors and seen["landed"] == (errors < 2)
+    rec, fix = _on_disk(sup), _on_disk(sup, FIX)
+    if errors < 2:
+        assert fix["status"] == "validated"
+        assert rec["deferredBehindSatisfiedAt"] == _at(62.875)[:-1] + (
+            ".875000Z")
+    else:
+        assert fix["status"] == "pending"
+        assert "deferredBehindSatisfiedAt" not in rec
+    again = _resumed(sup, 68.25)
+    _consume(again, order)
+    _one_release(again, "tasks" if errors < 2 else "timeout")
+
+
+@pytest.mark.parametrize("order", _ORDERS, ids=["-".join(o) for o in _ORDERS])
+def test_a_failed_retry_after_a_landing_keeps_the_landed_satisfaction_and_moment(
+        tmp_path, monkeypatch, order):
+    """Beyond the probe: the record lands at +62.875s (stamped), its chmod
+    fails, and the retry's replacement fails too -- RecordWriteFault. What
+    landed stands: the fix validated with +62.875s, so a fresh engine past
+    the +63.5s bound releases once by `tasks`."""
+    from ralphd.engine import privsep
+    sup = _waiting(tmp_path, bound=63.5, now=30)
+    seen = _record_replacement_fails(sup, monkeypatch, 1,
+                                     after_landing_chmod=True)
+    with pytest.raises(privsep.RecordWriteFault):
+        _validate_fix(sup, 62.875)
+    monkeypatch.undo()
+    assert seen == {"replacements": 2, "landed": 1, "failed": 1, "chmod": 1}
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(62.875)[:-1] + (
+        ".875000Z")
+    again = _resumed(sup, 68.25)
+    _consume(again, order)
+    _one_release(again, "tasks")
+
+
+def _record_write_steps(sup: LoopSupervisor, monkeypatch, *, stop_at: int,
+                        exc, sticky: bool = False) -> list:
+    """Count every file step of a record write (temp writes, replacements
+    and chmods of the protected record and its view) and raise `exc()` at
+    step number `stop_at` (1-based) -- with `sticky`, at every step from
+    there on. Returns the list of steps taken."""
+    from ralphd.engine import privsep
+    real_replace, real_chmod = os.replace, os.chmod
+    real_write_text = Path.write_text
+    protected, view = sup.run.protected_tasks_file, sup.run.tasks_file
+    ours = (protected.parent, view.parent)
+    steps: list = []
+
+    def step(name):
+        steps.append(name)
+        if len(steps) == stop_at or (sticky and len(steps) > stop_at):
+            raise exc()
+
+    def write_text(self, *a, **kw):
+        if self.parent in ours and self.name.startswith("tasks"):
+            step("write")
+        return real_write_text(self, *a, **kw)
+
+    def replace(src, dst, *a, **kw):
+        if Path(dst) in (protected, view):
+            step("replace")
+        return real_replace(src, dst, *a, **kw)
+
+    def chmod(path, mode, *a, **kw):
+        if Path(path) in (protected, view):
+            step("chmod")
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(privsep.os, "replace", replace)
+    monkeypatch.setattr(privsep.os, "chmod", chmod)
+    return steps
+
+
+@pytest.mark.parametrize("exc,sticky", [
+    (_Stopped, False), (lambda: PermissionError(13, "no"), False),
+    (lambda: PermissionError(13, "no"), True)],
+    ids=["stopped", "permission-error", "permission-errors-from-there-on"])
+def test_a_write_cut_at_any_step_never_persists_satisfaction_without_its_moment(
+        tmp_path, monkeypatch, exc, sticky):
+    """The rule over every step of the write, not only the probes: the
+    write validating the fix at +40s is cut (the engine stops, one
+    transient PermissionError, or PermissionErrors on every step from there
+    on, so the repair-and-retry fails too) at each of its file steps in
+    turn. Whatever
+    is on disk afterwards is either the record before the write (fix
+    pending, no stamp) or the fix validated WITH +40s -- never the one
+    without the other."""
+    stamp = _at(40)[:-1] + ".000000Z"
+    k, total = 1, None
+    while total is None or k <= total:
+        sup = _waiting(tmp_path / f"cut-{k}", bound=300, now=30)
+        steps = _record_write_steps(sup, monkeypatch, stop_at=k, exc=exc,
+                                    sticky=sticky)
+        try:
+            _validate_fix(sup, 40)
+            if len(steps) < k:
+                total = len(steps)
+        except BaseException as err:  # _Stopped, PermissionError, RecordWriteFault
+            if isinstance(err, (KeyboardInterrupt, SystemExit)):
+                raise
+        monkeypatch.undo()
+        status = _on_disk(sup, FIX)["status"]
+        rec = _on_disk(sup)
+        if status == "validated":
+            assert rec.get("deferredBehindSatisfiedAt") == stamp, (k, steps)
+        else:
+            assert status == "pending", (k, steps)
+            assert "deferredBehindSatisfiedAt" not in rec, (k, steps)
+        k += 1
+    assert total is not None and total >= 4
+
+
+def test_an_unreadable_petition_state_still_stamps_a_committed_status(
+        tmp_path, monkeypatch):
+    """Beyond the probe: the petition state cannot be read while the fix's
+    validation is written at +41.5s. The validated status is still
+    committed with its moment (no petitioned id is in play), so the record
+    never shows the fix done without +41.5s."""
+    sup = _waiting(tmp_path, bound=300, now=30)
+
+    def broken(doc=None):
+        raise OSError("petitions unreadable")
+
+    monkeypatch.setattr(sup, "_settled_petitioned_ids", broken)
+    _validate_fix(sup, 41.5)
+    monkeypatch.undo()
+    assert _on_disk(sup, FIX)["status"] == "validated"
+    assert _on_disk(sup)["deferredBehindSatisfiedAt"] == _at(41.5)[:-1] + (
+        ".500000Z")
+    sup._clock.now = NOW + 61
+    _consume(sup, _BOUNDARY)
+    _one_release(sup, "tasks")
 
 
 # -- E.2 / Decision 11: polls keep their cadence while a hat is running --------------

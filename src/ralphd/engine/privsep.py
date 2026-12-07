@@ -679,33 +679,33 @@ class RecordWriteFault(BaseException):
                          f"{cause!r}")
 
 
-_record_landed = threading.local()
+_record_commit = threading.local()
 
 
 @contextlib.contextmanager
-def on_record_landed(callback):
+def on_record_commit(callback):
     """While active on THIS thread, `write_protected_tasks_json` calls
-    `callback()` at the instant the authoritative record has been replaced
-    -- right after `os.replace` onto the protected path, before anything
-    else the attempt does (the record's chmod, the agent-readable view
-    refresh). The caller samples its clock there: when the record committed
-    is a fact neither the rest of the write nor a repair-and-retry may
-    move. When `callback()` returns True it has changed the document being
-    written (in place: the same object `write_protected_tasks_json` was
-    handed), and the write lands that changed document onto the protected
-    path at once -- still before the chmod and the view refresh, inside the
-    same elevated window -- so an interruption anywhere after the first
-    replacement leaves the changed record on disk. A retried attempt
-    serialises the (changed) document afresh and calls `callback()` again
-    after its own replacement; the caller keeps the moment of the FIRST
-    call, the first time this content stood. Nests and restores the
-    previous callback."""
-    previous = getattr(_record_landed, "callback", None)
-    _record_landed.callback = callback
+    `callback()` at the last moment before the authoritative record is
+    replaced: the new record's temp file is already written, and the
+    `os.replace` that commits it is the next step. The caller samples its
+    clock there and may change the document being written (in place: the
+    same object `write_protected_tasks_json` was handed) -- the moment this
+    record commits, stamped into it. When `callback()` returns True the
+    temp file is rewritten from the changed document before that same
+    replacement, so the change and the rest of the record commit together
+    in ONE replacement: no interruption, failed retry or slow view refresh
+    can leave the record holding the new content without the change, or
+    the change without the content. Once a replacement of this write has
+    landed, a repair-and-retry of the same write (its chmod or anything
+    after failed) does not call `callback()` again: that content already
+    stood, at the moment already stamped. Nests and restores the previous
+    callback."""
+    previous = getattr(_record_commit, "callback", None)
+    _record_commit.callback = callback
     try:
         yield
     finally:
-        _record_landed.callback = previous
+        _record_commit.callback = previous
 
 
 def write_protected_tasks_json(protected_path: Path, view_path: Path,
@@ -735,6 +735,16 @@ def write_protected_tasks_json(protected_path: Path, view_path: Path,
     (`privsep.separated()` is False) -- the test suite's own unprivileged
     engine, exactly like `write_root_owned_json`'s documented degrade.
     """
+    landed_before = getattr(_record_commit, "landed", None)
+    _record_commit.landed = False   # no replacement of THIS write yet
+    try:
+        _write_protected_tasks_json(protected_path, view_path, obj)
+    finally:
+        _record_commit.landed = landed_before
+
+
+def _write_protected_tasks_json(protected_path: Path, view_path: Path,
+                                 obj: Any) -> None:
     try:
         _write_protected_once(protected_path, view_path, obj)
         return
@@ -770,7 +780,7 @@ def _write_protected_once(protected_path: Path, view_path: Path,
                           obj: Any) -> None:
     """One attempt at `write_protected_tasks_json`'s writes. `obj` is
     serialised here, per attempt, so a retry lands whatever an earlier
-    attempt's `on_record_landed` callback changed in it."""
+    attempt's `on_record_commit` callback changed in it."""
     global _write_root_owned_json_warned
     text = json.dumps(obj, indent=2) + "\n"
     protected_dir = protected_path.parent
@@ -786,16 +796,18 @@ def _write_protected_once(protected_path: Path, view_path: Path,
         _ensure_protected_tasks_dir(protected_dir, elevated=elevated)
         _reject_planted_entry(tmp)
         tmp.write_text(text)
-        os.replace(tmp, protected_path)
-        landed = getattr(_record_landed, "callback", None)
-        if landed is not None and landed():
-            # The callback changed the document (the moment this record
-            # committed, stamped into it): land that before anything else
-            # can fail or be interrupted, the view refresh included.
+        commit = getattr(_record_commit, "callback", None)
+        if (commit is not None and not getattr(_record_commit, "landed", False)
+                and commit()):
+            # The callback stamped the moment this record commits into the
+            # document: rewrite the temp file so the stamp rides the SAME
+            # replacement as the rest of the record -- never a second one
+            # that could fail or be interrupted after the first landed.
             text = json.dumps(obj, indent=2) + "\n"
             _reject_planted_entry(tmp)
             tmp.write_text(text)
-            os.replace(tmp, protected_path)
+        os.replace(tmp, protected_path)
+        _record_commit.landed = True
         os.chmod(protected_path, 0o600 if elevated else 0o644)
         # The agent-readable view, refreshed INSIDE the same elevated
         # window so it keeps `write_root_owned_json`'s pre-task-004

@@ -11441,11 +11441,11 @@ class RunDir:
     # Called with the document about to be written, by `write_tasks`, so the
     # loop can stamp when a deferral's dependencies came to be satisfied (the
     # first-release-wins arbitration reads the stamp). It may return a
-    # callable, which `write_tasks` runs with the clock read at the first
-    # replacement of the protected record (`privsep.on_record_landed`);
-    # when that returns True it changed the document (stamped the moment
-    # the record committed) and the write lands it at once, before the view
-    # refresh. `None` until the loop registers itself
+    # callable, which `write_tasks` runs with the clock read at the last
+    # step before the replacement that commits the protected record
+    # (`privsep.on_record_commit`); when that returns True it changed the
+    # document (stamped the moment the record commits) and the stamp rides
+    # that same replacement. `None` until the loop registers itself
     # (`set_tasks_write_hook`).
     _tasks_write_hook: object | None = field(default=None, repr=False,
                                              compare=False)
@@ -11844,30 +11844,33 @@ class RunDir:
         """
         at_commit = (self._tasks_write_hook(data)
                      if self._tasks_write_hook is not None else None)
-        landed: list[float] = []
         clock = getattr(at_commit, "now", None)
         if callable(at_commit) and callable(clock):
-            # The moment the authoritative record committed is read at the
-            # FIRST `os.replace` of this content onto the protected path --
-            # before its chmod and the view refresh, and never again on a
-            # repair-and-retry: a slow refresh or a retry must not move it.
-            # The hook stamps that moment into `data`, and the write lands
-            # the stamped record before the view refresh, so an
-            # interruption after the replacement leaves it on disk.
-            def on_landed() -> bool:
-                if not landed:
-                    landed.append(clock())
-                return bool(at_commit(landed[0]))
+            # The moment the authoritative record commits is read at the
+            # last step before the replacement that commits it
+            # (`privsep.on_record_commit`): after the record's temp file is
+            # written, before the replacement, its chmod and the view
+            # refresh. The hook stamps that moment into `data` and the stamp
+            # rides that same replacement, so satisfaction and its moment
+            # are on disk together or not at all. A retry whose earlier
+            # attempt never replaced the record reads the clock again (that
+            # earlier content never stood); one after a replacement landed
+            # keeps the landed moment.
+            asked: list[bool] = []
 
-            with privsep.on_record_landed(on_landed):
+            def before_commit() -> bool:
+                asked.append(True)
+                return bool(at_commit(clock()))
+
+            with privsep.on_record_commit(before_commit):
+                privsep.write_protected_tasks_json(
+                    self.protected_tasks_file, self.tasks_file, data)
+            if not asked and at_commit(None):
+                # A substituted writer that never offered the commit point
+                # (only test doubles do): stamp the clock as read now.
                 privsep.write_protected_tasks_json(
                     self.protected_tasks_file, self.tasks_file, data)
         else:
-            privsep.write_protected_tasks_json(
-                self.protected_tasks_file, self.tasks_file, data)
-        if callable(at_commit) and not landed and at_commit(None):
-            # The write path reported no landing (a substituted writer):
-            # the hook stamped the clock as read now; land that too.
             privsep.write_protected_tasks_json(
                 self.protected_tasks_file, self.tasks_file, data)
         # PRD v0.37 F.2: `status.json`'s `planPhase` follows the plan --

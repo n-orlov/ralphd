@@ -1491,17 +1491,16 @@ class LoopSupervisor:
         looks at the deferral -- not when that write began, and not when
         the agent-readable view caught up. So nothing is stamped before the
         write: the returned callable stamps the clock `write_tasks` read at
-        the instant the authoritative record first replaced the old one
-        (`privsep.on_record_landed`), and returns True when that changed
-        the document; the write path then lands the stamped record at once,
-        before the record's chmod and the view refresh. A repair-and-retry
-        keeps the first replacement's moment. The persisted stamp never
-        predates the record's landing: an engine stopped between the
-        replacement and the stamped write leaves the record unstamped, and
-        the resumed loop counts the tasks from when it observes them.
+        the last step before the replacement that commits the authoritative
+        record (`privsep.on_record_commit`), and the stamp rides that same
+        replacement -- the record never shows the tasks satisfied without
+        their moment, whatever fails or stops the write. A retry after a
+        landed replacement keeps that replacement's moment; one whose
+        earlier attempt never replaced the record reads the clock again.
         Returns None when nothing is newly met. A failure to read the
-        petition state leaves the document unstamped (the observation time
-        stands in)."""
+        petition state counts no petitioned id as settled (a status the
+        write commits is still stamped; a petition-settled id is counted
+        from observation, as a waiver always is)."""
         tasks = doc.get("tasks") if isinstance(doc, dict) else None
         if not isinstance(tasks, list):
             return None
@@ -1510,30 +1509,38 @@ class LoopSupervisor:
                    and t.get("status", "pending") == "pending"]
         if not waiting:
             return None
+        status_by_id = {str(t.get("id")): t.get("status", "pending")
+                        for t in tasks if isinstance(t, dict)}
         try:
-            status_by_id = {str(t.get("id")): t.get("status", "pending")
-                            for t in tasks if isinstance(t, dict)}
             settled = self._settled_petitioned_ids(doc)
         except Exception:
-            return None
+            # The petition state could not be read: a status this write
+            # commits (completed/validated) is still stamped with its
+            # moment; only a petition-settled id waits for observation.
+            settled = None
         fresh: list[dict] = []
         for t in waiting:
             behind = t[self.DEFERRED_BEHIND_FIELD]
-            met = bool(behind) and all(
-                state.task_dependency_satisfied(
-                    i, status_by_id.get(str(i)), settled) for i in behind)
+            unmet = [i for i in behind if not state.task_dependency_satisfied(
+                i, status_by_id.get(str(i)), settled or ())]
+            met = bool(behind) and not unmet
             if not met:
-                t.pop(self.DEFERRED_BEHIND_SATISFIED_FIELD, None)
+                # An id that is petitioned while the petition state is
+                # unreadable may still be settled: keep a stamp then.
+                if not (settled is None and behind and all(
+                        status_by_id.get(str(i)) == state.TASK_STATUS_PETITIONED
+                        for i in unmet)):
+                    t.pop(self.DEFERRED_BEHIND_SATISFIED_FIELD, None)
             elif not t.get(self.DEFERRED_BEHIND_SATISFIED_FIELD):
                 fresh.append(t)
         if not fresh:
             return None
 
         def at_commit(landed: float | None = None) -> bool:
-            # `landed`: the clock at the instant the record first replaced
-            # the old one (`privsep.on_record_landed`), independent of the
-            # chmod, the view refresh and any retry after it; read now only
-            # when the write path did not report one.
+            # `landed`: the clock at the commit point of the record's
+            # replacement (`privsep.on_record_commit`), independent of the
+            # chmod, the view refresh and any retry after a landing; read
+            # now only when the write path did not offer one.
             committed = self._moment_iso(
                 self._now_epoch() if landed is None else landed)
             changed = False

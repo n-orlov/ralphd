@@ -2338,14 +2338,19 @@ actually met releases it, judged by the moment each became true and never by
 which consumer looks first or by the clock at the boundary where the loop
 looks: the tasks count from the moment the write that made every one of them
 satisfy a dependency landed on the record (the engine stamps it as
-`deferredBehindSatisfiedAt`, read from the clock at the instant the authoritative
-record first replaced the old one and written into the record at once, inside the
-same write, before the record's chmod and before the agent-readable view copy is
-refreshed -- so neither a slow or interrupted refresh nor a repair-and-retry of
-the write moves it, and a resumed engine reads that moment; nothing is stamped
-before the write, so the stamp never predates the record's landing, and an engine
-stopped between the replacement and the stamped write leaves the record unstamped,
-the resumed loop counting the tasks from when it observes them; a request accepted
+`deferredBehindSatisfiedAt`, read from the clock at the last step before the
+replacement that commits the authoritative record -- its temp file already
+written -- and carried by that same replacement, so the satisfied statuses and
+their moment land together or not at all: no stop, failed repair-and-retry or
+slow or interrupted refresh of the agent-readable view copy (the view refresh
+comes after the replacement) can leave the record showing the tasks satisfied without their
+moment. A retry after a replacement already landed keeps the moment that
+replacement carried; a retry whose earlier attempt never replaced the record
+reads the clock again, and a write that never lands (one that ends in a
+`record_write` fault) committed neither, so the tasks are not met. Nothing is
+stamped before the write begins, so the stamp never predates the record's
+landing by more than that last temp-file write, and a resumed engine reads the
+moment from the record; a request accepted
 or a bound reached while the write was still landing comes before the tasks; it
 clears the stamp if one of them stops satisfying), the
 bound from `deadlineAt`, the operator from the moment the route accepted the
