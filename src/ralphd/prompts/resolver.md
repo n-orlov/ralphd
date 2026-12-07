@@ -33,7 +33,7 @@ ladder is exhausted the run escalates to the operator):
    or skipped task never satisfies a dependency), so every such dependent gets a
    `task-update` that replaces the skipped id with the inserted task's id (keep
    its other dependencies). A dependent you leave pointing at the skipped task
-   refuses the edit.
+   refuses the edit, and that includes a dependent you skip in the same edit.
 
 Anything outside `task-insert`, `task-update` and `skip` (`task-delete`, a
 status write, a notes or standing-rules change) is outside your powers and is

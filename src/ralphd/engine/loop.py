@@ -19648,39 +19648,25 @@ class LoopSupervisor:
 
     async def _apply_resolver_plan_edit(self, kind: str, ids: list[str],
                                         plan_edit: dict) -> str | None:
-        """Apply an accepted `plan_edit` in ONE `tasks.json` write, logged as
-        a steer with `origin: resolver` (one `steer.tool_call` per operation,
-        `amendment_status_applied` per skip, the usual `task` events), then
-        `dead_end.resolved`. The edit is linted again against the plan as it
-        stands now; a refusal at this point is a contract break."""
-        trial = copy.deepcopy(self.run.read_tasks())
-        summary, errors = resolver_mod.apply_plan_edit(
-            plan_edit, trial, vigilant=bool(self.cfg.vigilant))
+        """Apply an accepted `plan_edit` through the steer application path
+        (`resolver.apply_through_steer`: the steer hat's own tool broker,
+        `source: resolver`, against a staged copy of the plan) in ONE
+        `tasks.json` write, then replay the steer audit it produced (one
+        `steer.tool_call` per operation, the status applier's own
+        `amendment_status_applied` per skip, each with `origin: resolver`),
+        the usual `task` events and `dead_end.resolved`. The edit is linted
+        again against the plan as it stands now; a refusal at this point is
+        a contract break and writes nothing."""
+        doc, summary, events, errors = resolver_mod.apply_through_steer(
+            self.run, plan_edit, vigilant=bool(self.cfg.vigilant))
         if errors:
             self.run.emit("contract.violation", hat=resolver_mod.HAT,
                           errors=errors)
             await self._escalate_dead_end(kind, ids, "contract")
             return None
-        self.run.write_tasks(trial)
-        by_id = {str(t.get("id")): t for t in trial.get("tasks") or []
-                 if isinstance(t, dict)}
-        for op in plan_edit["operations"]:
-            detail = ({"inserted": True, "taskId": op["task"]["id"]}
-                      if op["op"] == "task-insert" else
-                      {"updated": True, "taskId": op["taskId"]}
-                      if op["op"] == "task-update" else
-                      {"skipped": True, "taskId": op["taskId"]})
-            self.run.emit("steer.tool_call", tool=op["op"], ok=True,
-                          source=resolver_mod.ORIGIN,
-                          origin=resolver_mod.ORIGIN, steering=[],
-                          detail=detail, error=None)
-            if op["op"] == "skip":
-                self.run.emit(
-                    "amendment_status_applied", taskId=op["taskId"],
-                    field="status", status="skipped",
-                    source=resolver_mod.ORIGIN, file=None, reason="",
-                    justification=op["justification"],
-                    previous=by_id[str(op["taskId"])].get("status"))
+        self.run.write_tasks(doc)
+        for event_type, fields in events:
+            self.run.emit(event_type, **fields)
         self._emit_task_changes()
         self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
                       action=transitions.RESOLVER_ACTION_PLAN_EDIT,

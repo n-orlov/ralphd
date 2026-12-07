@@ -2566,21 +2566,30 @@ in `status.json` `deadEndResolutions` (`{run, tasks: {id: n}}`, absent until the
 dispatch, read back on a resume and shown by `ralphctl status --json`); a dead end for
 which the run's budget, or the budget of any task it names, is spent escalates without
 dispatching the hat. *`plan_edit`* is linted against Decision 7 by `resolver.
-apply_plan_edit`, on a copy of the task table, and applied in ONE `tasks.json` write
-through the steer application path, so it is logged and audited like a steer with
-`origin: resolver`: one `steer.tool_call` event per operation (`source` and `origin`
-`resolver`), `amendment_status_applied` per skip and the usual `task` events; an inserted
-task lands `pending` with `origin: resolver`, its `supersedes` list, the superseded task's
-`tier`, `estimatedIterations` and phase, and a criteria baseline. The edit is refused as a
+apply_plan_edit`, on a copy of the task table, and applied through the steer
+application path (`resolver.apply_through_steer`): the steer hat's own tool broker, with
+`source: resolver`, serves one `task-insert` per insert (inserts first, each after the
+inserts it depends on), one `task-update` per update and one `task-update` with `status:
+skipped` and the skip's justification per skip, against a staged copy of the plan; the
+engine then writes the result in ONE `tasks.json` write and replays the audit the tools
+produced, so the edit is logged exactly like a steer with `origin: resolver`: one
+`steer.tool_call` event per operation (`source` and `origin` `resolver`, `op` naming the
+resolver's operation), the status applier's own `amendment_status_applied` per skip
+(`previous` is the status the task held, `source` `steer`, `origin` `resolver`) and the
+usual `task` events. A steer tool that refuses an operation, or a staged plan whose ids,
+statuses or edges differ from the plan the lint approved, writes nothing and is a contract
+break. An inserted task lands `pending` with `origin: resolver`, its `supersedes` list, the
+superseded task's `tier`, `estimatedIterations` and phase, and a criteria baseline. The edit is refused as a
 whole, `tasks.json` untouched and the contract ladder asking again with the reason, when it
 changes an existing task's `successCriteria`; writes a status through `task-update`
 (`validated`, `completed`, `done` and `in-progress` by name; `skip` is the only status
 move a resolver has); skips a task no task inserted in the same edit names in `supersedes`
 (or one whose status cannot move to `skipped`); leaves a dependent of a skipped task
-naming it, or naming no task that supersedes it; uses an operation outside `task-insert`,
+naming it, or naming no task that supersedes it (a dependent the same edit also skips
+included); uses an operation outside `task-insert`,
 `task-update` and `skip` (`task-delete` included); inserts ids that do not continue the
 plan's numbering (Decision 8: the highest numeric id plus one, then the ids after it,
-zero-padded like the plan's ids); or breaks a dependency it touches (an id the plan does
+zero-padded like the plan's ids and compared as numbers, so `999` and `1000` follow `998`); or breaks a dependency it touches (an id the plan does
 not hold, a self-edge, a cycle). The same lint runs again against the plan as it stands
 when the edit is applied. *`petition`* is filed with `petitions.file_worker_petition`
 (the engine's own writer; an obligation already filed is refused by the ladder) and the

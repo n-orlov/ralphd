@@ -1426,8 +1426,11 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # ignores it), measured the same way -> fast 11987/646, smoke 9935/515.
     # Task 011 retry 2: +7 resolver blank-field contract nodes in test_resolver_hat.py.
     # B.3-B.7 (012): +32 cases / +1 module (tests/component/engine/test_resolver_actions.py), measured the same way.
-    "fast": {"tests": 12026, "modules": 647},
-    "smoke": {"tests": 9974, "modules": 516},
+    # 012 retry: +4 cases in test_resolver_actions.py (steer-path audit parity x2, ids across a
+    # digit boundary, a skipped dependent re-pointed), measured `-m fast --collect-only` -> 12030.
+    "fast": {"tests": 12030, "modules": 647},
+    # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
+    "smoke": {"tests": 9978, "modules": 516},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1654,7 +1657,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # B.1-B.2 (011) retry: +3 cases (as above), measured the same way -> 10320/561.
     # Task 011 retry 2: +7 resolver blank-field contract nodes in test_resolver_hat.py.
     # B.3-B.7 (012): +32 cases / +1 module (test_resolver_actions.py), measured the same way -> 10359/562.
-    "component": {"tests": 10359, "modules": 562},
+    # 012 retry: +4 cases in test_resolver_actions.py -> 10363.
+    "component": {"tests": 10363, "modules": 562},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

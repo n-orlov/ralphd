@@ -191,14 +191,69 @@ def test_the_edit_lands_in_one_tasks_json_write_logged_as_a_resolver_steer(
     inserted = _tasks(sup)["003"]
     assert inserted["status"] == "pending" and inserted["origin"] == "resolver"
     steers = _events(sup, "steer.tool_call")
-    assert [(e["tool"], e["source"], e["origin"], e["ok"]) for e in steers] == [
-        ("task-insert", "resolver", "resolver", True),
-        ("task-update", "resolver", "resolver", True),
-        ("skip", "resolver", "resolver", True)]
+    # the steer hat's own tools served each operation (a skip is the steer
+    # tool `task-update` with `status: skipped`), audited as the resolver's
+    assert [(e["tool"], e["op"], e["source"], e["origin"], e["ok"])
+            for e in steers] == [
+        ("task-insert", "task-insert", "resolver", "resolver", True),
+        ("task-update", "task-update", "resolver", "resolver", True),
+        ("task-update", "skip", "resolver", "resolver", True)]
     [skip_ev] = _events(sup, "amendment_status_applied")
-    assert (skip_ev["taskId"], skip_ev["status"], skip_ev["source"]) == (
-        "001", "skipped", "resolver")
+    assert (skip_ev["taskId"], skip_ev["previous"], skip_ev["status"],
+            skip_ev["origin"]) == ("001", "failed", "skipped", "resolver")
     assert "replaced by" in _tasks(sup)["001"]["notes"]
+    # no event lands before the write, and none from a refused attempt
+    kinds = [e["type"] for e in _events(sup)]
+    assert kinds.index("steer.tool_call") < kinds.index(
+        resolver_mod.RESOLVED_EVENT)
+
+
+def _strip_origin(doc: dict) -> list[dict]:
+    return [{k: v for k, v in t.items()
+             if k not in ("origin", "criteriaFingerprint", "criteriaOfRecord")}
+            for t in doc["tasks"]]
+
+
+def _audit(sup) -> list[tuple]:
+    return [(e["taskId"], e["previous"], e["status"], e["justification"])
+            for e in _events(sup, "amendment_status_applied")]
+
+
+@pytest.mark.parametrize("held", ["failed", "validation-failed"])
+def test_the_edit_audits_exactly_what_the_steer_path_audits(tmp_path, held):
+    """The same operations served by the steer hat's own broker (source
+    steer) and by a resolver plan_edit produce the same plan and the same
+    status audit -- `previous` is the status the skipped task really held."""
+    from ralphd.engine.hat_tools import SteerToolBroker
+
+    plan = _plan()
+    plan[0]["status"] = held
+    if held != "failed":
+        plan[0].pop("failureKind")
+    steer_sup = _supervisor(tmp_path / "steer", json.loads(json.dumps(plan)))
+    broker = SteerToolBroker(run=steer_sup.run, vigilant=False)
+    insert = _insert()["task"]
+    for tool, args in [
+            ("task-insert", {"task": dict(insert)}),
+            ("task-update", {"taskId": "002",
+                             "changes": {"dependsOn": ["003"]}}),
+            ("task-update", {"taskId": "001",
+                             "changes": {"status": "skipped",
+                                         **({} if held == "failed" else
+                                            {"notes": _skip()["justification"]})},
+                             "justification": _skip()["justification"]})]:
+        assert broker.execute(tool, args)["ok"], (tool, args)
+
+    sup = _supervisor(tmp_path / "resolver", json.loads(json.dumps(plan)))
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(_good_edit())]}))
+    assert _dispatch(sup) == "edited"
+
+    assert _audit(sup) == _audit(steer_sup) == [
+        ("001", held, "skipped", _skip()["justification"])]
+    assert _strip_origin(sup.run.read_tasks()) == _strip_origin(
+        steer_sup.run.read_tasks())
+    assert [(e["tool"], e["ok"]) for e in _events(sup, "steer.tool_call")] == [
+        (e["tool"], e["ok"]) for e in _events(steer_sup, "steer.tool_call")]
 
 
 def test_inserted_ids_continue_the_plans_numbering(tmp_path):
@@ -213,6 +268,74 @@ def test_inserted_ids_continue_the_plans_numbering(tmp_path):
     assert {"008", "009"} <= set(_tasks(sup))
     [resolved] = _events(sup, resolver_mod.RESOLVED_EVENT)
     assert resolved["inserted"] == ["008", "009"]
+
+
+def test_numbering_compares_ids_as_numbers_across_a_digit_boundary(tmp_path):
+    """After task 998 the next two ids are 999 and 1000, though `"1000"`
+    sorts before `"999"` as a string."""
+    plan = _plan() + [_task("998", "validated")]
+    sup = _supervisor(tmp_path, plan)
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(_edit(
+        _insert("999"), _insert("1000", supersedes=()),
+        _repoint("002", ["999"]), _skip()))]}))
+
+    assert _dispatch(sup) == "edited"
+
+    assert _events(sup, "contract.violation") == []
+    assert {"999", "1000"} <= set(_tasks(sup))
+    assert resolver_mod.lint_plan_edit(
+        {"operations": [_insert("1000"), _insert("999", supersedes=()),
+                        _repoint("002", ["1000"]), _skip()]},
+        {"tasks": plan}, vigilant=False) == []
+    assert any("numbering" in e for e in resolver_mod.lint_plan_edit(
+        {"operations": [_insert("999"), _insert("1001", supersedes=()),
+                        _repoint("002", ["999"]), _skip()]},
+        {"tasks": plan}, vigilant=False))
+
+
+def _chain_plan() -> list[dict]:
+    """001 failed; 003 (failed too) depends on it; the sweep 002 waits on
+    both."""
+    return [_task("001", "failed", validationAttempts=3),
+            _task("002", "pending", title="sweep", dependsOn=["001", "003"]),
+            _task("003", "failed", validationAttempts=3, dependsOn=["001"])]
+
+
+def _chain_edit(repoint_003: bool) -> dict:
+    ops = [_insert("004", supersedes=("001",)),
+           _insert("005", supersedes=("003",), deps=("004",)),
+           _repoint("002", ["004", "005"])]
+    if repoint_003:
+        ops.append(_repoint("003", ["004"]))
+    return _edit(*ops, _skip("001"), _skip("003"))
+
+
+def test_skipping_a_task_and_its_dependent_still_re_points_the_dependent(
+        tmp_path):
+    """Decision 7 (d) holds for a dependent the same edit also skips: 003
+    still naming skipped 001 is refused whole, and the ladder asks again."""
+    sup = _supervisor(tmp_path, _chain_plan())
+    before = sup.run.tasks_file.read_bytes()
+    seen: dict = {}
+
+    def good_after_a_look(s, prompt):
+        seen["bytes"] = s.run.tasks_file.read_bytes()
+        return _ok(_chain_edit(repoint_003=True))
+
+    attach_runner(sup, ScriptedRunner({"resolver": [
+        _reply(_chain_edit(repoint_003=False)), good_after_a_look]}))
+
+    assert _dispatch(sup, ids=("001", "003")) == "edited"
+
+    assert seen["bytes"] == before
+    [violation] = _events(sup, "contract.violation")
+    assert "task 003 still depends on skipped task 001" in "; ".join(
+        violation["errors"])
+    by_id = _tasks(sup)
+    assert (by_id["001"]["status"], by_id["003"]["status"]) == (
+        "skipped", "skipped")
+    assert by_id["003"]["dependsOn"] == ["004"]
+    assert by_id["005"]["dependsOn"] == ["004"]
 
 
 def test_ids_that_restart_the_numbering_are_refused_and_the_ladder_asks_again(

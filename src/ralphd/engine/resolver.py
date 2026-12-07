@@ -268,7 +268,9 @@ def _numbering_errors(insert_ids: list[str], tasks: list[dict]) -> list[str]:
     width = len(first)
     start = int(first)
     want = [str(start + i).zfill(width) for i in range(len(insert_ids))]
-    if sorted(insert_ids) == want:
+    # set-equal, never a string sort: `["999", "1000"]` continues a plan
+    # whose highest id is 998, though `"1000"` sorts before `"999"`
+    if len(set(insert_ids)) == len(insert_ids) and set(insert_ids) == set(want):
         return []
     return [f"inserted task ids {insert_ids} do not continue the plan's "
             f"numbering: the plan's highest numeric id is "
@@ -464,13 +466,13 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
             task["notes"] = note
             skipped.append(tid)
 
-    skipped_set = set(skipped)
+    # Every dependent of a skipped task is re-pointed, a dependent the same
+    # edit also skips included: its own record must not keep naming a task
+    # this edit kills, and its replacement inherits nothing from it.
     for sid in skipped:
         replacements = set(superseded_by.get(sid, []))
         for task in tasks:
             tid = str(task.get("id"))
-            if tid in skipped_set:
-                continue
             deps = [str(d) for d in task.get("dependsOn") or []]
             if sid in deps:
                 errors.append(
@@ -490,6 +492,159 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
             errors)
 
 
+class _StagedRun:
+    """A run directory whose `tasks.json` is held in memory: the steer tools
+    read and write `doc`, and every event they emit is buffered in `events`.
+    Every other attribute is the real run's. The caller writes `doc` back in
+    ONE `write_tasks` call and replays `events` only when the whole edit
+    landed, so a refused edit leaves `tasks.json` and `events.jsonl`
+    untouched."""
+
+    def __init__(self, run: Any, doc: dict):
+        self._run = run
+        self.doc = doc
+        self.events: list[tuple[str, dict]] = []
+
+    def read_tasks(self) -> dict:
+        return copy.deepcopy(self.doc)
+
+    def write_tasks(self, data: dict) -> None:
+        self.doc = copy.deepcopy(data)
+
+    def emit(self, event_type: str, **fields: Any) -> None:
+        self.events.append((event_type, fields))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._run, name)
+
+
+def _insert_order(ops: list[dict]) -> list[dict]:
+    """The edit's inserts, each after every insert it depends on (the lint
+    already refused a cycle), so the steer tool's edge check finds every
+    same-edit dependency already in the plan."""
+    inserts = [op for op in ops if op.get("op") == "task-insert"]
+    ids = {str(op["task"]["id"]) for op in inserts}
+    placed: set[str] = set()
+    ordered: list[dict] = []
+    while len(ordered) < len(inserts):
+        progressed = False
+        for op in inserts:
+            tid = str(op["task"]["id"])
+            if tid in placed:
+                continue
+            deps = {str(d) for d in op["task"].get("dependsOn") or []} & ids
+            if deps <= placed:
+                ordered.append(op)
+                placed.add(tid)
+                progressed = True
+        if not progressed:                       # pragma: no cover - linted
+            ordered.extend(op for op in inserts
+                           if str(op["task"]["id"]) not in placed)
+            break
+    return ordered
+
+
+def _graph_shape(doc: dict) -> list[tuple[str, str, list[str]]]:
+    return [(str(t.get("id")), str(t.get("status", "pending")),
+             [str(d) for d in t.get("dependsOn") or []])
+            for t in doc.get("tasks") or [] if isinstance(t, dict)]
+
+
+def apply_through_steer(run: Any, plan_edit: dict, *, vigilant: bool
+                        ) -> tuple[dict | None, dict, list[tuple[str, dict]],
+                                   list[str]]:
+    """Lint `plan_edit` against the plan as `run` holds it now, then apply it
+    through the steer application path: the steer hat's own tool broker
+    (`hat_tools.SteerToolBroker`, `source: resolver`) serves one
+    `task-insert` per insert (in dependency order) and one `task-update` per
+    update and per skip (`{"status": "skipped"}` with the skip's
+    justification, through `state.apply_task_status_change`, which audits
+    the move with the status the task really held), against a staged copy
+    of `tasks.json`. Inserted tasks are then stamped `origin: resolver` with
+    a criteria baseline.
+
+    Returns `(doc, summary, events, errors)`. `errors` empty means `doc` is
+    the plan to write in ONE `write_tasks` call and `events` (each
+    `steer.tool_call` and `amendment_status_applied` carrying `origin:
+    resolver`) the audit to replay after it; otherwise `doc` is `None` and
+    nothing may be written. A steer tool that refuses an operation, or a
+    staged plan whose ids, statuses or edges differ from the one the lint
+    approved, is an error."""
+    current = run.read_tasks()
+    trial = copy.deepcopy(current)
+    summary, errors = apply_plan_edit(plan_edit, trial, vigilant=vigilant)
+    if errors:
+        return None, summary, [], errors
+    # imported here: hat_tools is the steer hat's broker module, and the
+    # resolver needs it only on this one path
+    from . import hat_tools
+
+    staged = _StagedRun(run, copy.deepcopy(current))
+    broker = hat_tools.SteerToolBroker(
+        run=staged, vigilant=vigilant, source=ORIGIN,
+        tools=frozenset({"task-insert", "task-update"}))
+    trial_by_id = {str(t.get("id")): t for t in trial.get("tasks") or []
+                   if isinstance(t, dict)}
+    ops = plan_edit.get("operations") or []
+    calls: list[tuple[str, str, dict]] = []
+    for op in _insert_order(ops):
+        planned = trial_by_id[str(op["task"]["id"])]
+        task = {k: copy.deepcopy(planned[k]) for k in (
+            "id", "title", "successCriteria", "dependsOn", "supersedes",
+            "tier", "estimatedIterations", "phase") if k in planned}
+        calls.append(("task-insert", "task-insert", {"task": task}))
+    for op in ops:
+        if op.get("op") == "task-update":
+            calls.append(("task-update", "task-update",
+                          {"taskId": str(op["taskId"]),
+                           "changes": copy.deepcopy(op["changes"])}))
+        elif op.get("op") == "skip":
+            tid = str(op["taskId"])
+            changes: dict = {"status": "skipped"}
+            held = next((t for t in staged.doc.get("tasks") or []
+                         if isinstance(t, dict) and str(t.get("id")) == tid),
+                        {})
+            if held.get("status") != "failed":
+                # a failed task's applier writes the justification into
+                # `notes`; any other skip appends it to the task's notes
+                prior = str(held.get("notes") or "").strip()
+                changes["notes"] = (
+                    f"{held['notes']}{state._JUSTIFICATION_SEPARATOR}"
+                    f"{op['justification']}" if prior
+                    else op["justification"])
+            calls.append(("skip", "task-update",
+                          {"taskId": tid, "changes": changes,
+                           "justification": op["justification"]}))
+    for op_name, tool, args in calls:
+        before = len(staged.events)
+        record = broker.execute(tool, args)
+        for name, fields in staged.events[before:]:
+            if name in (hat_tools.EVENT_TOOL_CALL,
+                        "amendment_status_applied"):
+                fields["origin"] = ORIGIN
+            if name == hat_tools.EVENT_TOOL_CALL:
+                fields["op"] = op_name
+        if not record.get("ok"):
+            errors.append(f"the steer tool refused {op_name} "
+                          f"{args.get('taskId') or args['task']['id']}: "
+                          f"{record.get('error')}")
+    doc = staged.doc
+    inserted = set(summary["inserted"])
+    for task in doc.get("tasks") or []:
+        if isinstance(task, dict) and str(task.get("id")) in inserted:
+            task["origin"] = ORIGIN
+            task["criteriaFingerprint"] = hashlib.sha256(
+                task["successCriteria"].encode("utf-8")).hexdigest()
+            task["criteriaOfRecord"] = task["successCriteria"]
+    if not errors and _graph_shape(doc) != _graph_shape(trial):
+        errors.append("the steer application path produced a plan other "
+                      "than the one the lint approved (an edge or a status "
+                      "differs); nothing was written")
+    if errors:
+        return None, summary, [], errors
+    return doc, summary, staged.events, []
+
+
 def lint_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                    vigilant: bool) -> list[str]:
     """Decision 7's errors for `plan_edit` against `tasks_doc`; empty when the
@@ -501,5 +656,6 @@ def lint_plan_edit(plan_edit: dict, tasks_doc: dict, *,
 __all__ = ["HAT", "PROMPT_NAME", "REJECTED_EVENT", "BUDGET_STATUS_KEY",
            "next_task_id", "highest_numeric_id", "budget_counters",
            "budgets_left", "parse_reply", "apply_plan_edit", "lint_plan_edit",
+           "apply_through_steer",
            "ORIGIN", "RESOLVED_EVENT", "ESCALATED_EVENT", "action_of", "dependents_of",
            "status_history", "rejection_reasons", "build_context"]

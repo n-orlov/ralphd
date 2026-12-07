@@ -625,10 +625,13 @@ restructures and never relaxes: it may not change a `successCriteria`, set a tas
 
 The engine applies the reply. A `plan_edit` is linted by `resolver.apply_plan_edit`
 on a copy of the task table (the four refusals, the closed operation set, ids that
-continue the plan's numbering, intact dependencies) and, when clean, written in ONE
-`tasks.json` write and logged as a steer (`steer.tool_call` per operation,
-`source`/`origin` `resolver`; inserted tasks carry `origin: resolver`); a refused edit
-changes nothing and goes through the contract ladder, whose exhaustion escalates. A
+continue the plan's numbering as numbers, intact dependencies) and, when clean, applied by
+`resolver.apply_through_steer` through the steer hat's own tool broker (`source:
+resolver`) against a staged plan, written in ONE `tasks.json` write and logged as a steer
+(`steer.tool_call` per operation, `source`/`origin` `resolver`; the status applier's own
+`amendment_status_applied` per skip, with the status the task held as `previous`;
+inserted tasks carry `origin: resolver`); a refused edit changes nothing and goes through
+the contract ladder, whose exhaustion escalates. A
 `petition` is filed with `petitions.file_worker_petition` and adjudicated by the
 mid-run adjudication episode, as a worker's is. An `escalate` parks the run in
 `awaiting_input` with the resolver's question. The per-run and per-task budgets are
