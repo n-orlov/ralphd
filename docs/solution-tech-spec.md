@@ -2043,12 +2043,14 @@ held and re-applies the drop, so the uid boundary is restored rather than left a
 cannot be looked at is repaired in a window of its own, never nested inside the look, so that drop is the
 re-assertion's own, and a failed repair of it ends the start; that mount is re-asserted a second time before
 the start goes on, and a failure of the second re-assertion (including one that cannot even look at the
-directory) puts back what the directory had when the start first re-asserted it -- `migrate_task_record` keeps
-one per-start `originals` map that `_reassert_or_restore` restores to -- never the first repair's root-owned
-0700; a drop refused at the close of the migration's
-other windows (`privsep._startup_window`: the look, the read-back of a migrated copy, the legacy removal) is
-re-applied and ends the start with the same `record_write` fault, never a bare error, and puts back no
-directory metadata: an earlier repair of the same start stays in place). A resume that moves
+directory, or whose privilege raise is refused before it can) puts back what the directory had when the start first
+re-asserted it -- `migrate_task_record` keeps one per-start `originals` map that `_reassert_or_restore` restores to
+-- never the first repair's root-owned 0700; a refused raise changed nothing itself, so
+`privsep._put_back_directories` restores the saved owner, group and mode in a fresh window of its own (up to three
+immediate attempts, re-dropping to the agent uid if a closing drop is refused); a raise or drop refused at the windows that
+look for the mounted record (`privsep._startup_window` given `originals`) is re-applied and ends the start with the same
+`record_write` fault, never a bare error, and puts back the same saved metadata; the read-back of a migrated copy and the legacy
+removal windows put back no directory metadata: the mount already holds the committed record and keeps the repair). A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it

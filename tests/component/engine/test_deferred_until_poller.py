@@ -5950,10 +5950,14 @@ def test_a_refused_drop_after_a_failed_startup_read_back_is_the_named_fault(
     assert "planning" not in built[0].runner.phases_seen
 
 
-@pytest.mark.parametrize("second", ["verify-stat", "chmod", "look", "drop"],
+@pytest.mark.parametrize("second", ["verify-stat", "chmod", "look", "drop",
+                                    "raise", "raise-twice", "window-raise"],
                          ids=["finding-verification-stat-refused",
                               "second-chmod-denied", "second-look-refused",
-                              "second-closing-drop-refused"])
+                              "second-closing-drop-refused",
+                              "second-privilege-raise-refused",
+                              "second-raise-refused-twice",
+                              "look-window-raise-refused"])
 def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
         tmp_path, monkeypatch, second):
     """The finding (cure-01-01-10's verifier, at 92a0cb78a): the occupied
@@ -5973,7 +5977,16 @@ def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
     nothing itself, and the first repair's change is still put back), and
     the drop closing the second re-assertion's window refused once (the
     engine is back at the agent uid). The next start finishes the same
-    approach from the original record without planning."""
+    approach from the original record without planning.
+
+    The finding of cure-01-01-10's verifier at 9464cb310 and two cases of
+    its rule: the privilege RAISE that opens the second re-assertion's
+    window is refused (an EAGAIN from `setresuid`, before anything of that
+    window ran), once or twice running; and the raise opening the window
+    that looks at the record again right after the first repair is refused.
+    The first repair's change is still put back, in a window of its own once
+    privilege is available again, and the engine is left at the agent
+    uid."""
     from ralphd.engine import privsep
     sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
     mount = _mount(tmp_path, monkeypatch)
@@ -5991,7 +6004,8 @@ def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
     state = _virtual_record_dir_owner(monkeypatch, mount, denial="none")
     creds = _fake_credentials(monkeypatch, state, [])
     original = state["owner"]
-    fault = {"armed": False, "first_look": 0, "denied": 0, "reasserts": 0}
+    fault = {"armed": False, "first_look": 0, "denied": 0, "reasserts": 0,
+             "window": False}
     owned_stat, owned_lstat = os.stat, os.lstat
     owned_chmod, live_setresuid = os.chmod, os.setresuid
     real_reassert = privsep._reassert_record_dir
@@ -6008,6 +6022,10 @@ def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
             return real_reassert(path, *a, **kw)
         finally:
             fault["armed"] = False
+            # The first repair has landed: the next window to open is the
+            # one that looks at the record again.
+            fault["window"] = (second == "window-raise"
+                               and fault["reasserts"] == 1)
 
     def stat_(path, *a, **kw):
         if (not fault["first_look"] and isinstance(path, (str, os.PathLike))
@@ -6039,6 +6057,14 @@ def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
                 and not fault["denied"]):
             fault["denied"] += 1
             raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        raising = (r, e, s) == (0, 0, 0)
+        if (fault["armed"] and raising and fault["denied"]
+                < {"raise": 1, "raise-twice": 2}.get(second, 0)):
+            fault["denied"] += 1   # the raise opening the window, refused
+            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        if fault["window"] and raising and not fault["denied"]:
+            fault["denied"] += 1
+            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
         return live_setresuid(r, e, s)
 
     monkeypatch.setattr(privsep, "_reassert_record_dir", reassert)
@@ -6050,8 +6076,8 @@ def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
 
     assert amain() == 1
     assert fault["first_look"] == 1
-    assert fault["reasserts"] == 2
-    assert fault["denied"] == (2 if second == "look" else 1)
+    assert fault["reasserts"] == (1 if second == "window-raise" else 2)
+    assert fault["denied"] == (2 if second in ("look", "raise-twice") else 1)
     # The first repair did land: root, before anything was put back.
     assert state["chowns"][0] == (0, 0)
     state["armed"] = False

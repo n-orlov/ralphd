@@ -9278,16 +9278,23 @@ is re-asserted twice in one start (repaired before its record is looked at
 again, then re-asserted before the start goes on), and "original" always means
 what the directory had when the start first re-asserted it: when the second
 re-assertion fails (its chmod denied, its verification `stat` refused, the
-directory it would look at refused, or the drop closing its window refused)
-after the first one succeeded, the mount gets back the owner, group and mode it
-had before the first repair, never the root-owned 0700 the first repair left. A drop
-refused at the close of the migration's other startup windows (the look for
-the mounted record, the read-back of a freshly migrated copy, the removal of
-the superseded run-directory copy) ends the start with the same single fault
-as well, the drop re-applied first, never a bare error out of startup (these
-windows put back no directory metadata: a directory an earlier re-assertion of
-the same start already repaired keeps that repair, an empty mount still being
-handed back to the agent uid); a
+directory it would look at refused, the privilege raise opening its window
+refused, or the drop closing its window refused) after the first one
+succeeded, the mount gets back the owner, group and mode it had before the
+first repair, never the root-owned 0700 the first repair left. A refused raise
+changed nothing of its own, so the saved owner, group and mode are put back in
+a fresh privilege window as soon as privilege is available again (up to three
+immediate attempts, the engine left at the agent uid), and the start ends with
+the one `record_write` fault. A privilege raise or drop refused at the windows
+that look for the mounted record (the first look, and the one after the
+mount's repair) ends the start with the same single fault, the drop re-applied
+first, and puts back the same saved metadata of every directory an earlier
+re-assertion of that start repaired. A drop refused at the close of the
+read-back of a freshly migrated copy or of the removal of the superseded
+run-directory copy ends the start with the same single fault as well, the drop
+re-applied first, never a bare error out of startup (those two windows put back
+no directory metadata: the mount already holds the committed record and keeps
+the repair, an empty mount still being handed back to the agent uid); a
 mounted copy that already committed before it stays committed, and the
 run-directory record it came from is kept unless it was already removed after
 the mounted copy verified. A directory that cannot be

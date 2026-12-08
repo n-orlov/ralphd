@@ -697,7 +697,7 @@ def migrate_task_record(run) -> None:
         log.error("could not repair the legacy task record dir %s: %r",
                   legacy_dir, exc)
     unseeded = False
-    with _startup_window(target):
+    with _startup_window(target, originals):
         present = _record_presence(target)
     if present is None:
         # The mount itself cannot be inspected (a fault left it unreadable):
@@ -720,7 +720,7 @@ def migrate_task_record(run) -> None:
             raise RecordWriteFault(target, exc, message=(
                 f"the task record directory {record_dir} could not be "
                 f"re-asserted at startup: {exc!r}")) from exc
-    with _startup_window(target):
+    with _startup_window(target, originals):
         if present is None:
             present = _record_presence(target)
         if present is None or (repair_failed and not present):
@@ -832,7 +832,9 @@ def migrate_task_record(run) -> None:
 
 
 @contextlib.contextmanager
-def _startup_window(target: Path) -> Iterator[bool]:
+def _startup_window(target: Path,
+                    originals: dict[Path, os.stat_result] | None = None
+                    ) -> Iterator[bool]:
     """A `root_for_write()` window of the startup migration whose closing
     drop back to the agent uid, when refused, ends the start with the named
     `record_write` fault instead of a bare `OSError` (H.3). The drop is
@@ -841,7 +843,15 @@ def _startup_window(target: Path) -> Iterator[bool]:
     the engine is back at the agent uid rather than left at root. A failure
     of the window's own body is raised unchanged -- unless the drop closing
     the window is refused while it propagates, which is the same refused
-    drop and ends the start the same way."""
+    drop and ends the start the same way.
+
+    The raise that OPENS the window can be refused too (an EAGAIN from
+    `setresuid`): the same fault. When `originals` is given -- the start's
+    record of what each record directory had before this start's first
+    re-assertion of it -- a refused raise or drop puts those directories
+    back (`_put_back_directories`, in windows of their own once privilege
+    is available again), so a start that ends on the fault after an earlier
+    successful repair leaves them as it found them, not root-owned 0700."""
     body_failure: BaseException | None = None
     try:
         with root_for_write() as elevated:
@@ -854,9 +864,12 @@ def _startup_window(target: Path) -> Iterator[bool]:
         if exc is body_failure:
             raise
         _restore_after_failed_drop(target.parent, None)
+        if originals:
+            _put_back_directories(originals)
         raise RecordWriteFault(target, exc, message=(
-            f"the engine could not drop back to the agent uid after reading "
-            f"the task record at {target} during startup: {exc!r}")) from exc
+            f"the engine could not raise to, or drop back from, root around "
+            f"reading the task record at {target} during startup: "
+            f"{exc!r}")) from exc
 
 
 class MigrationBlocked(OSError):
@@ -1086,14 +1099,16 @@ def _reassert_or_restore(path: Path,
     start FIRST re-asserted it, so a later re-assertion that fails puts back
     those original owner, group and mode, never the intermediate state an
     earlier, successful re-assertion of this same start left behind; a later
-    re-assertion that cannot even look at the directory puts them back too
-    before it raises. Without `originals` the directory gets back what this
+    re-assertion that cannot even look at the directory, or whose privilege
+    raise is refused before it can, puts them back too before it raises. Without `originals` the directory gets back what this
     re-assertion found."""
     restore_to: os.stat_result | None = None
     elevated = False
+    entered = False
     body_failure: BaseException | None = None
     try:
         with root_for_write() as elevated:
+            entered = True
             try:
                 before = os.lstat(path)
             except BaseException as exc:
@@ -1121,6 +1136,16 @@ def _reassert_or_restore(path: Path,
                 _restore_dir_metadata(path, restore_to, elevated=elevated)
                 raise
     except BaseException as exc:
+        if not entered:
+            # The raise that opens the window was refused: this
+            # re-assertion changed nothing, but an earlier one of this same
+            # start may have (the repair that let the record be looked at).
+            # Its directory gets back what the start found, in a fresh
+            # window once privilege is available again.
+            earlier = (originals or {}).get(path)
+            if earlier is not None:
+                _put_back_directories({path: earlier})
+            raise
         if exc is body_failure or restore_to is None or not elevated:
             raise   # restored above, or nothing was ever changed
         # Only the window's exit raises here: the drop that closes it.
@@ -1155,6 +1180,41 @@ def _restore_after_failed_drop(path: Path,
     if before is not None:
         with root_for_write() as elevated:
             _restore_dir_metadata(path, before, elevated=elevated)
+
+
+def _put_back_directories(originals: dict[Path, os.stat_result]) -> None:
+    """Put each record directory in `originals` back to the owner, group and
+    mode the start found it with, in a raised window of its own (H.3).
+
+    For a start that ends on a `record_write` fault whose own window could
+    not be opened or closed: the directory's earlier, successful
+    re-assertion in this same start has landed, and nothing else is going to
+    undo it. Each directory gets up to `_RESTORE_PASSES` attempts, never
+    slept, so a raise or drop that is refused once is cured by the next one
+    (privilege available again). An attempt that ends with the engine left at
+    root -- the closing drop refused -- re-drops it (`_restore_after_failed_
+    drop`), so this never ends with the effective uid raised. Best effort:
+    the start's own fault is what the caller raises, and an unconfirmed
+    restore is logged."""
+    for path, before in originals.items():
+        errors: list[OSError] = []
+        for _ in range(_RESTORE_PASSES):
+            try:
+                with root_for_write() as elevated:
+                    confirmed = _restore_dir_metadata(
+                        path, before, elevated=elevated)
+                if confirmed:
+                    break
+            except OSError as exc:
+                errors.append(exc)
+                try:
+                    _restore_after_failed_drop(path, before)
+                    break
+                except OSError as again:
+                    errors.append(again)
+        else:
+            log.error("could not put the record directory %s back to its "
+                      "pre-start owner, group and mode: %r", path, errors)
 
 
 def _drop_to_agent_uid(agent_uid: int) -> bool:
