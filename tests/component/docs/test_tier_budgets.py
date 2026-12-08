@@ -1530,7 +1530,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-9: +7 nodes in the same module (a failed no-mount startup re-assertion
     # restores the directory's owner, group and mode; a refused restore; the helper) -> fast 12543.
     # cure-01-01-9 retry: +4 nodes (a transiently refused restore is retried) -> fast 12547.
-    "fast": {"tests": 12547, "modules": 651},
+    # cure-01-01-9 retry 2: +6 nodes (a refused privilege drop still restores) -> fast 12553.
+    "fast": {"tests": 12553, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1591,7 +1592,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # a mount; only an empty mount is handed back; an uninspectable release) -> smoke 10439.
     # cure-01-01-9: +7 nodes in the same module -> smoke 10446.
     # cure-01-01-9 retry: +4 nodes in the same module -> smoke 10450.
-    "smoke": {"tests": 10450, "modules": 520},
+    # cure-01-01-9 retry 2: +6 nodes in the same module -> smoke 10456.
+    "smoke": {"tests": 10456, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1880,7 +1882,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # a mount; only an empty mount is handed back; an uninspectable release) -> component 10861.
     # cure-01-01-9: +7 nodes in the same module -> component 10868.
     # cure-01-01-9 retry: +4 nodes in the same module -> component 10872.
-    "component": {"tests": 10872, "modules": 566},
+    # cure-01-01-9 retry 2: +6 nodes in the same module -> component 10878.
+    "component": {"tests": 10878, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

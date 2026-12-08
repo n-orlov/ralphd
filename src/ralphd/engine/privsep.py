@@ -991,19 +991,86 @@ def _reassert_or_restore(path: Path) -> None:
     that same window, and the original failure is raised. A directory that
     cannot be looked at is never changed at all. Restoring is best effort and
     only widens nothing: it re-applies what the directory had, never more.
-    The record and the public view are not touched on any path."""
-    with root_for_write() as elevated:
-        before = os.lstat(path)   # uninspectable: nothing changed, fault
-        try:
-            _repair_protected_tasks_dir(path)
-            if not stat.S_ISDIR(os.stat(path).st_mode):
-                raise NotADirectoryError(
-                    20, "not a directory after its repair", str(path))
-        except BaseException:
-            # Any failure, not only an OSError: whatever ended the repair
-            # (an interrupt included), the directory gets back what it had.
+    The record and the public view are not touched on any path.
+
+    The window's own exit is part of the re-assertion too: when the drop
+    back to the agent uid that closes it is refused (an EAGAIN from
+    `setresuid`), the repair has landed but the re-assertion has still
+    failed, so the directory is put back all the same -- under the raise
+    the failed drop left held, which is then dropped again, or (when the
+    agent uid is already back in effect) in a window of its own."""
+    before: os.stat_result | None = None
+    elevated = False
+    body_failure: BaseException | None = None
+    try:
+        with root_for_write() as elevated:
+            before = os.lstat(path)   # uninspectable: nothing changed, fault
+            try:
+                _repair_protected_tasks_dir(path)
+                if not stat.S_ISDIR(os.stat(path).st_mode):
+                    raise NotADirectoryError(
+                        20, "not a directory after its repair", str(path))
+            except BaseException as exc:
+                # Any failure, not only an OSError: whatever ended the
+                # repair (an interrupt included), the directory gets back
+                # what it had.
+                body_failure = exc
+                _restore_dir_metadata(path, before, elevated=elevated)
+                raise
+    except BaseException as exc:
+        if exc is body_failure or before is None or not elevated:
+            raise   # restored above, or nothing was ever changed
+        # Only the window's exit raises here: the drop that closes it.
+        _restore_after_failed_drop(
+            path, None if body_failure is not None else before)
+        raise
+
+
+def _restore_after_failed_drop(path: Path,
+                               before: os.stat_result | None) -> None:
+    """A raised window's closing drop to the agent uid was refused after a
+    re-assertion changed `path` (H.3). Put the directory back to `before`
+    (when given -- None: it was already put back inside the window) and
+    leave the engine at the agent uid again, never at the root the refused
+    drop left in effect: the uid boundary is restored, not widened.
+
+    The refused drop leaves the credentials as they were (real, effective
+    and saved uid 0), so the restore runs under that still-held raise and
+    the drop is re-applied, up to `_RESTORE_PASSES` times; when the
+    effective uid is already the agent's, the restore borrows an ordinary
+    window of its own."""
+    agent = agent_identity()
+    with _window_lock:
+        if (_window_depth == 0 and agent is not None
+                and os.getresuid() == (0, 0, 0)):
+            try:
+                if before is not None:
+                    _restore_dir_metadata(path, before, elevated=True)
+            finally:
+                _drop_to_agent_uid(agent.uid)
+            return
+    if before is not None:
+        with root_for_write() as elevated:
             _restore_dir_metadata(path, before, elevated=elevated)
-            raise
+
+
+def _drop_to_agent_uid(agent_uid: int) -> bool:
+    """Re-apply the drop a raised window failed to make: effective uid back
+    to the agent's, real and saved uid kept root. Immediate passes, never
+    slept; returns whether the agent uid reads back in effect. Called with
+    `_window_lock` held."""
+    errors: list[OSError] = []
+    for _ in range(_RESTORE_PASSES):
+        try:
+            os.setresuid(0, agent_uid, 0)
+        except OSError as exc:
+            errors.append(exc)
+        if os.getresuid() == (0, agent_uid, 0):
+            return True
+    log.error("could not drop the engine's effective uid back to the agent "
+              "uid %d after %d passes: %r", agent_uid, _RESTORE_PASSES,
+              errors)
+    return False
 
 
 # How many passes `_restore_dir_metadata` makes at putting a failed

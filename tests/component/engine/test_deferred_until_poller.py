@@ -36,6 +36,7 @@ import json
 import os
 import re
 import signal
+import stat
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 
@@ -5051,6 +5052,126 @@ def test_a_restore_refused_once_is_retried_until_the_metadata_reads_back(
 
     pinned = len(state["chowns"])
     assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in again.runner.phases_seen
+    assert state["chowns"][pinned] == (0, 0)   # re-asserted root-owned
+    final = _m(json.loads((legacy / "tasks.json").read_text()))
+    assert final["status"] == "completed"
+
+
+def _fake_credentials(monkeypatch, state: dict, drops: list) -> dict:
+    """A fake privilege layer with live credentials: `os.getresuid` reports
+    what `os.setresuid` last set (resting at the separated shape: real and
+    saved root, effective the agent's), so the real `privsep.separated()`
+    answers from them. Once the re-assertion has chowned the record
+    directory, each drop back to the agent uid takes the next errno from
+    `drops` (None: let it through) and is refused with it, leaving the
+    credentials exactly as they were, as the kernel does -- or, for a
+    ("landed", errno) entry, reporting the errno after the drop took
+    effect."""
+    from ralphd.engine import privsep
+    agent = privsep.agent_identity().uid
+    creds = {"ids": (0, agent, 0), "refused": 0}
+    pending = list(drops)
+
+    def setresuid(r, e, s):
+        if (e == agent and state["armed"] and state["chowns"] and pending):
+            code = pending.pop(0)
+            if isinstance(code, tuple):   # ("landed", errno)
+                creds["ids"] = (r, e, s)
+                code = code[1]
+            if code is not None:
+                creds["refused"] += 1
+                raise OSError(code, os.strerror(code))
+        creds["ids"] = (r, e, s)
+
+    monkeypatch.setattr(os, "setresuid", setresuid)
+    monkeypatch.setattr(os, "getresuid", lambda: creds["ids"])
+    monkeypatch.setattr(privsep, "separated", lambda: (
+        creds["ids"][0] == 0 and creds["ids"][2] == 0
+        and creds["ids"][1] == agent))
+    creds["agent"] = agent
+    return creds
+
+
+@pytest.mark.parametrize("denial,drops,dropped", [
+    ("none", [errno.EAGAIN], True),
+    ("none", [errno.EAGAIN, errno.EAGAIN], True),
+    ("chmod-after-chown", [errno.EAGAIN], True),
+    ("stat-after-chmod", [errno.EINTR, errno.EAGAIN], True),
+    ("none", [errno.EPERM] * 8, False),
+    ("none", [("landed", errno.EINTR)], True),
+], ids=["finding-drop-eagain-once", "drop-and-redrop-refused",
+        "chmod-denied-then-drop-refused", "stat-refused-then-drops-refused",
+        "drop-refused-for-good", "drop-reported-failed-after-it-landed"])
+def test_a_refused_privilege_drop_still_restores_the_directory(
+        tmp_path, monkeypatch, denial, drops, dropped):
+    """The finding (cure-01-01-9's verifier, at 2f6e463ec): with no record
+    mount, the re-assertion's chown and chmod landed, then the drop back to
+    the agent uid that closes the privileged window met a one-time EAGAIN.
+    The start ended with one record_write fault, but the directory stayed
+    0:0 mode 0700 instead of its original owner, group and mode 01750: the
+    error rose outside the rollback.
+
+    Through the real entry point, with live fake credentials, a refused
+    drop after the repair started is part of the failed re-assertion: the
+    directory gets its original owner, group and mode (setgid and sticky
+    bits included) back, both task files are byte for byte as they were,
+    the start ends with exactly one resumable record_write fault before any
+    supervisor, and the engine is left at the agent uid again (real and
+    saved root) whenever a re-applied drop is let through. The repaired
+    start then re-asserts the directory and finishes the same approach.
+    Beyond the finding: the first re-applied drop refused too, a refused
+    drop after a denied chmod or a refused verification stat (restored
+    inside the window), and a drop refused every time (the directory is
+    still restored and the start still ends with one fault), and a drop
+    reported failed after it took effect (the restore borrows a window of
+    its own)."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    real_chmod(legacy, 0o1750)
+    original_mode = stat.S_IMODE(os.stat(legacy).st_mode)
+    source = (legacy / "tasks.json").read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, legacy, denial=denial)
+    creds = _fake_credentials(monkeypatch, state, drops)
+    original = state["owner"]
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    assert creds["refused"] >= 1
+    assert state["chowns"][0] == (0, 0)   # the repair did start
+    resting = (0, creds["agent"], 0)
+    assert (creds["ids"] == resting) is dropped
+    state["armed"] = False
+    assert state["owner"] == original
+    assert stat.S_IMODE(os.stat(legacy).st_mode) == original_mode
+    assert (legacy / "tasks.json").read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+    assert not [e for e in new if _event_type(e) in (
+        "iteration", "iteration.start", "phase", "task.status")]
+
+    creds["ids"] = resting   # a fresh process starts separated again
+    pinned = len(state["chowns"])
+    assert amain() == 0
+    assert creds["ids"] == resting
     assert len(built) == 1
     again = built[0]
     status = again.run.read_status()

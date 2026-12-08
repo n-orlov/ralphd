@@ -9258,8 +9258,14 @@ the directory that is refused while restoring (a one-time `EAGAIN` or `EINTR`,
 for example) does not end the restore, which re-reads the directory and
 re-applies only what still differs, for up to three passes. A restore still
 unconfirmed after them is logged, and the start ends with the same single
-fault. A directory that cannot be inspected before the repair is not changed
-at all. The resumed episode starts without the
+fault. The drop back to the agent uid that closes the privilege window is part
+of the re-assertion: when it is refused after the repair started, the start
+ends with the same single fault and the directory gets its original owner,
+group and mode back all the same, under the raise the refused drop left in
+effect, after which the drop is re-applied (up to three immediate passes) so
+the engine is back at the agent uid with real and saved uid root; a drop
+refused every time is logged. A directory that cannot be inspected before the
+repair is not changed at all. The resumed episode starts without the
 `faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record
