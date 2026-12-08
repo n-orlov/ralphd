@@ -2022,10 +2022,23 @@ waiting thread never mistakes another window's raise for "no boundary". A
 protected task-record write that meets `PermissionError` re-asserts the record
 directory's owner and mode and retries once; a second failure ends the run
 `aborted` with fault class `record_write` (status and the `run.fault` event), an
-infrastructure fault that `resume` continues. That ending never re-reads a record
+infrastructure fault that `resume` continues. A fault a condition poll left
+queued when the job ends reaches that ending whether the job core returns or
+exits with an ordinary error; the fault outranks the error, and an ordinary
+error with no fault queued is never turned into one. That ending never re-reads a record
 the failure left unreadable (the engine's record read serves the last good record,
 and the status write keeps its published `planPhase`), and engine start re-asserts
-the record directory's owner and mode before anything reads it. A resume that moves
+the record directory's owner and mode before anything reads it (a denied
+re-assertion, or a directory that cannot even be inspected, ends the start with the same `record_write` fault whether or not a
+record mount exists, leaving the record and the view untouched, the record's
+directory included: such a start hands back to the agent uid only an empty record
+mount, never the directory holding the record; without a mount the re-assertion is all or nothing for the
+directory's owner, group and mode: a failure after the chown or the chmod already landed puts the original
+metadata back, in the same privilege window, before the fault is raised, re-reading the directory
+and re-applying what still differs for up to three passes, so a transiently refused restore is retried
+until it reads back; a refused drop back to the agent uid at the window's close is a failed re-assertion
+too: `privsep._restore_after_failed_drop` restores the directory under the raise the refused drop left
+held and re-applies the drop, so the uid boundary is restored rather than left at root). A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it

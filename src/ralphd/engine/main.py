@@ -201,7 +201,9 @@ def _end_startup_on_record_write_fault(cfg: JobConfig, run: RunDir,
     `aborted`, `faultClass: "record_write"`, one `run.fault` event. The
     approach and every counter in status.json stay as they were, so
     `ralphctl resume` continues the same approach once the record directory
-    can be repaired. Nothing here reads or writes the task record."""
+    can be repaired. Nothing here reads or writes the task record, and the
+    directory holding it keeps its owner and mode: only an unseeded record
+    mount is handed back (`privsep.release_unseeded_record_mount`)."""
     reason = (f"infra fault: record_write -- {fault}. The authoritative task "
               f"record was left where it is and nothing was planned; "
               f"`ralphctl resume` migrates it once its directory can be "
@@ -217,10 +219,13 @@ def _end_startup_on_record_write_fault(cfg: JobConfig, run: RunDir,
                       pendingTerminalState=None, endedAt=utcnow(),
                       reason=reason,
                       faultClass=privsep.RecordWriteFault.FAULT_CLASS)
-    # The shutdown funnel's own release (`amain()`'s last steps): a mount the
-    # migration re-protected is handed back so a host-side `ralphctl rm` can
-    # still remove it.
-    privsep.release_protected_tasks_dir(run)
+    # The shutdown funnel's release (`amain()`'s last steps) narrowed to what
+    # a blocked start may touch: an EMPTY mount the migration re-protected is
+    # handed back so a host-side `ralphctl rm` can still remove it. Without a
+    # mount the record's own directory is the run-dir location, and it stays
+    # exactly as the start found it (never chowned to the agent, never
+    # widened), as does a mount that still holds a record.
+    privsep.release_unseeded_record_mount(run)
 
 
 async def amain() -> int:

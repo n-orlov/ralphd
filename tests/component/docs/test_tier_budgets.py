@@ -1518,7 +1518,20 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # legacy repair leaves the mount unseeded), measured collect -> fast 12501.
     # Task 020: +3 test_deferred_until_poller.py nodes (a denied legacy repair
     # ends the real startup; verified-before-removal), measured collect -> fast 12504.
-    "fast": {"tests": 12504, "modules": 651},
+    # Task cure-01-01-8: +10 test_deferred_until_poller.py nodes (a queued
+    # record_write fault at shutdown) -> fast 12514.
+    # Task cure-01-02-2: +5 nodes in test_deferred_until_poller.py (a denied startup
+    # re-assertion without a record mount) -> fast 12519.
+    # cure-01-02-2 retry: +6 nodes in the same module (an uninspectable record
+    # directory at startup, with and without a mount) -> fast 12525.
+    # cure-01-02-2 retry 2: +11 nodes in the same module (a blocked start under a
+    # fake uid boundary leaves the record's directory as it found it, with and without
+    # a mount; only an empty mount is handed back; an uninspectable release) -> fast 12536.
+    # cure-01-01-9: +7 nodes in the same module (a failed no-mount startup re-assertion
+    # restores the directory's owner, group and mode; a refused restore; the helper) -> fast 12543.
+    # cure-01-01-9 retry: +4 nodes (a transiently refused restore is retried) -> fast 12547.
+    # cure-01-01-9 retry 2: +6 nodes (a refused privilege drop still restores) -> fast 12553.
+    "fast": {"tests": 12553, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1570,7 +1583,17 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # legacy repair leaves the mount unseeded), measured collect -> smoke 10404.
     # Task 020: +3 test_deferred_until_poller.py nodes (a denied legacy repair
     # ends the real startup; verified-before-removal), measured collect -> smoke 10407.
-    "smoke": {"tests": 10407, "modules": 520},
+    # Task cure-01-01-8: +10 nodes in the same module -> smoke 10417.
+    # Task cure-01-02-2: +5 nodes in test_deferred_until_poller.py (a denied startup
+    # re-assertion without a record mount) -> smoke 10422.
+    # cure-01-02-2 retry: +6 nodes in the same module -> smoke 10428.
+    # cure-01-02-2 retry 2: +11 nodes in the same module (a blocked start under a
+    # fake uid boundary leaves the record's directory as it found it, with and without
+    # a mount; only an empty mount is handed back; an uninspectable release) -> smoke 10439.
+    # cure-01-01-9: +7 nodes in the same module -> smoke 10446.
+    # cure-01-01-9 retry: +4 nodes in the same module -> smoke 10450.
+    # cure-01-01-9 retry 2: +6 nodes in the same module -> smoke 10456.
+    "smoke": {"tests": 10456, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1850,7 +1873,17 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-7 retry: +7 test_deferred_until_poller.py nodes -> component 10822.
     # cure-01-01-7 retry 2: +4 test_deferred_until_poller.py nodes -> component 10826.
     # Task 020: +3 test_deferred_until_poller.py nodes -> component 10829.
-    "component": {"tests": 10829, "modules": 566},
+    # Task cure-01-01-8: +10 nodes in the same module -> component 10839.
+    # Task cure-01-02-2: +5 nodes in test_deferred_until_poller.py (a denied startup
+    # re-assertion without a record mount) -> component 10844.
+    # cure-01-02-2 retry: +6 nodes in the same module -> component 10850.
+    # cure-01-02-2 retry 2: +11 nodes in the same module (a blocked start under a
+    # fake uid boundary leaves the record's directory as it found it, with and without
+    # a mount; only an empty mount is handed back; an uninspectable release) -> component 10861.
+    # cure-01-01-9: +7 nodes in the same module -> component 10868.
+    # cure-01-01-9 retry: +4 nodes in the same module -> component 10872.
+    # cure-01-01-9 retry 2: +6 nodes in the same module -> component 10878.
+    "component": {"tests": 10878, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

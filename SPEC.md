@@ -3435,7 +3435,10 @@ behind the mount lives under `config_root()`, bind-mounted READ-ONLY at
 already deletes `config_root(run_id)` so `ralphctl rm --force` and the hub's
 `DELETE /api/runs/<id>` take it with the rest of the run's state, and
 `privsep.release_protected_tasks_dir` hands it back to the agent uid at the
-engine's own shutdown funnel so those unprivileged deletes can. A run dir
+engine's own shutdown funnel so those unprivileged deletes can; a start whose
+record migration is blocked runs `privsep.release_unseeded_record_mount`
+instead, which hands back only an empty mount and leaves any directory holding
+the record as it found it. A run dir
 created before this move is lifted into the mount once, at engine startup,
 by `privsep.migrate_task_record()` — before the API listens and before any
 iteration exists — and the superseded copy is removed rather than left as a
@@ -9223,7 +9226,10 @@ iteration is not recorded as a failed one. The fault outranks any other poll
 failure: when several polls fail together it is the one raised, an ordinary
 failure of a sibling poll (a one-off event-append `OSError`, say) is raised
 only once no poll still running could end in the fault, and a fault still
-queued when the job ends is raised then. The fault ending never depends on
+queued when the job ends is raised then, whether the job core returns or
+unwinds with an ordinary error (the fault outranks that error, which is logged
+and never converted: an ordinary error with no fault queued ends the run as it
+always did, and a cancel stays a cancel). The fault ending never depends on
 reading the record the failed write left behind: when the record directory is
 left unreadable, even unsearchable, the engine's own record read serves the
 last good record (never `{}` and never the agent-readable view), and the
@@ -9232,8 +9238,35 @@ cannot be read at all, so the run still ends `aborted` with
 `faultClass: "record_write"` and one `run.fault`. It is an infrastructure fault:
 `ralphctl resume` continues the same approach from the last record that landed.
 Engine start re-asserts the record directory's owner and mode before anything
-reads it, the run-directory location included when there is no record mount,
-and the resumed episode starts without the `faultClass` key. When a resume
+reads it, the run-directory location included when there is no record mount.
+A re-assertion that is denied, or a record directory that cannot even be
+inspected (its `stat` or `lstat` refused), ends the start the same way with or
+without a mount: before any hat runs it ends `aborted` with `faultClass: "record_write"`
+and one `run.fault`, exits non-zero without raising, and leaves the committed
+record and the agent-readable view untouched: their bytes, the record's owner
+and mode, and its directory's owner and mode. Such a start hands back to the
+agent uid only an empty record mount, never a directory that holds the record
+(the run-directory location when there is no mount), so a later start whose
+repair succeeds loads that record on the same approach. A re-assertion of the
+run-directory record directory (no mount) is all or nothing for the directory's
+own metadata: its owner, group and mode are read first, and when the repair or
+the check after it fails, whatever already landed (the chown before a denied
+chmod, the chmod before a refused verification `stat`) is put back on that
+directory inside the same privilege window before the fault is raised. Putting
+it back is confirmed by reading the directory back: a chown, chmod or look at
+the directory that is refused while restoring (a one-time `EAGAIN` or `EINTR`,
+for example) does not end the restore, which re-reads the directory and
+re-applies only what still differs, for up to three passes. A restore still
+unconfirmed after them is logged, and the start ends with the same single
+fault. The drop back to the agent uid that closes the privilege window is part
+of the re-assertion: when it is refused after the repair started, the start
+ends with the same single fault and the directory gets its original owner,
+group and mode back all the same, under the raise the refused drop left in
+effect, after which the drop is re-applied (up to three immediate passes) so
+the engine is back at the agent uid with real and saved uid root; a drop
+refused every time is logged. A directory that cannot be inspected before the
+repair is not changed at all. The resumed episode starts without the
+`faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record
 it holds; it seeds the mount from the agent-readable view only when the

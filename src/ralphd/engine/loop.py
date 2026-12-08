@@ -5443,12 +5443,30 @@ class LoopSupervisor:
             state = self._promote_recorded_finishing_state(status)
         else:
             while True:
+                # E.2: a poll is the loop's own, not any call's; none
+                # outlives the job -- whichever way the core ends.
                 try:
                     state = await self._run_job_core()
-                finally:
-                    # E.2: a poll is the loop's own, not any call's; none
-                    # outlives the job.
+                except Exception as core_error:
                     late = await self._abandon_condition_polls()
+                    if late is not None:
+                        # H.3: a protected-record write fault already queued
+                        # outranks an ordinary error unwinding the core (the
+                        # same precedence `_raise_poll_failure` applies to
+                        # poll failures): the run ends `record_write`, and
+                        # the ordinary error is logged, never converted.
+                        log.warning(
+                            "job core ended with %s: %s; a queued record "
+                            "write fault takes precedence",
+                            type(core_error).__name__, core_error)
+                        raise late from core_error
+                    raise
+                except BaseException:
+                    # A fault (or a cancel) already unwinding stays the
+                    # ending; the polls are still abandoned.
+                    await self._abandon_condition_polls()
+                    raise
+                late = await self._abandon_condition_polls()
                 if late is not None:
                     # H.3: a poll's record write that could not land is the
                     # run's `record_write` fault, however late it surfaced.

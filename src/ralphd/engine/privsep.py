@@ -635,9 +635,36 @@ def migrate_task_record(run) -> None:
         # run-dir record directory, when there is one, before anything reads
         # it -- a `record_write` fault may have left it unusable, and resume
         # continues from the record inside it.
+        # H.3: a directory that cannot be re-asserted ends the start with the
+        # same resumable `record_write` fault a mounted start's denied repair
+        # does -- never a bare PermissionError out of startup. Nothing but the
+        # directory's own owner and mode is touched, so the committed record
+        # and the public view stay as they are and a later start whose repair
+        # succeeds loads that record.
+        # Every inspection of the directory is inside the fault handler:
+        # a directory that cannot even be looked at (its `lstat` or `stat`
+        # denied) is not one this start can re-assert either. Only a
+        # directory KNOWN to be absent (nothing to re-assert: a fresh run)
+        # or known not to be a directory starts without the repair; the
+        # repair is then confirmed by the directory reading back as one.
         legacy_dir = legacy_protected_tasks_dir(run.root)
-        if legacy_dir.is_dir() and not legacy_dir.is_symlink():
-            _repair_protected_tasks_dir(legacy_dir)
+        try:
+            st = os.lstat(legacy_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            return
+        try:
+            _reassert_or_restore(legacy_dir)
+        except OSError as exc:
+            log.error("could not repair the task record dir %s: %r",
+                      legacy_dir, exc)
+            raise RecordWriteFault(
+                legacy_dir / TASK_RECORD_FILENAME, exc, message=(
+                    f"the task record directory {legacy_dir} could not be "
+                    f"re-asserted at startup: {exc!r}")) from exc
         return
     target = record_dir / TASK_RECORD_FILENAME
     legacy_dir = legacy_protected_tasks_dir(run.root)
@@ -952,6 +979,161 @@ def _repair_protected_tasks_dir(path: Path) -> None:
             os.chmod(path, 0o700)
 
 
+def _reassert_or_restore(path: Path) -> None:
+    """The no-mount startup's re-assertion of the record directory, all or
+    nothing for the directory's own metadata (H.3).
+
+    The directory's owner, group and mode are read first, inside the same
+    protected window the repair runs in; if the repair, or the check that it
+    left a directory behind, then fails, whatever part of the change already
+    landed (the chown to root before a denied chmod, the chmod before a
+    verification stat that is refused) is put back on that same directory in
+    that same window, and the original failure is raised. A directory that
+    cannot be looked at is never changed at all. Restoring is best effort and
+    only widens nothing: it re-applies what the directory had, never more.
+    The record and the public view are not touched on any path.
+
+    The window's own exit is part of the re-assertion too: when the drop
+    back to the agent uid that closes it is refused (an EAGAIN from
+    `setresuid`), the repair has landed but the re-assertion has still
+    failed, so the directory is put back all the same -- under the raise
+    the failed drop left held, which is then dropped again, or (when the
+    agent uid is already back in effect) in a window of its own."""
+    before: os.stat_result | None = None
+    elevated = False
+    body_failure: BaseException | None = None
+    try:
+        with root_for_write() as elevated:
+            before = os.lstat(path)   # uninspectable: nothing changed, fault
+            try:
+                _repair_protected_tasks_dir(path)
+                if not stat.S_ISDIR(os.stat(path).st_mode):
+                    raise NotADirectoryError(
+                        20, "not a directory after its repair", str(path))
+            except BaseException as exc:
+                # Any failure, not only an OSError: whatever ended the
+                # repair (an interrupt included), the directory gets back
+                # what it had.
+                body_failure = exc
+                _restore_dir_metadata(path, before, elevated=elevated)
+                raise
+    except BaseException as exc:
+        if exc is body_failure or before is None or not elevated:
+            raise   # restored above, or nothing was ever changed
+        # Only the window's exit raises here: the drop that closes it.
+        _restore_after_failed_drop(
+            path, None if body_failure is not None else before)
+        raise
+
+
+def _restore_after_failed_drop(path: Path,
+                               before: os.stat_result | None) -> None:
+    """A raised window's closing drop to the agent uid was refused after a
+    re-assertion changed `path` (H.3). Put the directory back to `before`
+    (when given -- None: it was already put back inside the window) and
+    leave the engine at the agent uid again, never at the root the refused
+    drop left in effect: the uid boundary is restored, not widened.
+
+    The refused drop leaves the credentials as they were (real, effective
+    and saved uid 0), so the restore runs under that still-held raise and
+    the drop is re-applied, up to `_RESTORE_PASSES` times; when the
+    effective uid is already the agent's, the restore borrows an ordinary
+    window of its own."""
+    agent = agent_identity()
+    with _window_lock:
+        if (_window_depth == 0 and agent is not None
+                and os.getresuid() == (0, 0, 0)):
+            try:
+                if before is not None:
+                    _restore_dir_metadata(path, before, elevated=True)
+            finally:
+                _drop_to_agent_uid(agent.uid)
+            return
+    if before is not None:
+        with root_for_write() as elevated:
+            _restore_dir_metadata(path, before, elevated=elevated)
+
+
+def _drop_to_agent_uid(agent_uid: int) -> bool:
+    """Re-apply the drop a raised window failed to make: effective uid back
+    to the agent's, real and saved uid kept root. Immediate passes, never
+    slept; returns whether the agent uid reads back in effect. Called with
+    `_window_lock` held."""
+    errors: list[OSError] = []
+    for _ in range(_RESTORE_PASSES):
+        try:
+            os.setresuid(0, agent_uid, 0)
+        except OSError as exc:
+            errors.append(exc)
+        if os.getresuid() == (0, agent_uid, 0):
+            return True
+    log.error("could not drop the engine's effective uid back to the agent "
+              "uid %d after %d passes: %r", agent_uid, _RESTORE_PASSES,
+              errors)
+    return False
+
+
+# How many passes `_restore_dir_metadata` makes at putting a failed
+# re-assertion's directory back: each pass re-reads the directory and
+# re-applies only what still differs, so a one-off refusal (an EAGAIN or
+# EINTR from the kernel, a briefly busy filesystem) on one pass is cured by
+# the next one. Immediate, never slept: the window stays as short as it was.
+_RESTORE_PASSES = 3
+
+
+def _restore_dir_metadata(path: Path, before: os.stat_result, *,
+                          elevated: bool) -> bool:
+    """Put `path`'s owner, group and mode back to `before`'s, changing only
+    what no longer matches, and confirm it by reading the directory back.
+
+    A pass whose chown or chmod (or the look at the directory that precedes
+    them) is refused does not end the restore: up to `_RESTORE_PASSES`
+    passes run, each re-reading the directory and re-applying only what
+    still differs, until it reads back as `before`. When the directory
+    cannot be looked at, both are re-applied: what it had is known, what it
+    has is not. Returns whether the restore was confirmed; an unconfirmed
+    one is logged, and the caller's own failure is what it raises."""
+    owner = (before.st_uid, before.st_gid)
+    mode = stat.S_IMODE(before.st_mode)
+    errors: list[OSError] = []
+
+    def look() -> os.stat_result | None:
+        try:
+            return os.lstat(path)
+        except OSError as exc:
+            errors.append(exc)
+            return None
+
+    def restored(now: os.stat_result | None) -> bool:
+        return now is not None and stat.S_IMODE(now.st_mode) == mode and (
+            not elevated or (now.st_uid, now.st_gid) == owner)
+
+    for _ in range(_RESTORE_PASSES):
+        now = look()
+        if restored(now):
+            return True
+        chowned = False
+        if elevated and (now is None or (now.st_uid, now.st_gid) != owner):
+            chowned = True
+            try:
+                os.chown(path, *owner)
+            except OSError as exc:
+                errors.append(exc)
+        # After the chown, which can clear mode bits: the mode is re-applied
+        # whenever it differs, cannot be seen, or a chown was just tried.
+        if chowned or now is None or stat.S_IMODE(now.st_mode) != mode:
+            try:
+                os.chmod(path, mode)
+            except OSError as exc:
+                errors.append(exc)
+    if restored(look()):
+        return True
+    log.error("could not restore the owner, group and mode of %s to "
+              "%d:%d %o after %d passes: %r", path, owner[0], owner[1], mode,
+              _RESTORE_PASSES, errors)
+    return False
+
+
 def _write_protected_once(protected_path: Path, view_path: Path,
                           obj: Any) -> None:
     """One attempt at `write_protected_tasks_json`'s writes. `obj` is
@@ -1048,7 +1230,15 @@ def release_protected_tasks_dir(run) -> None:
     if agent is None:
         return
     protected_dir = protected_tasks_dir(run.root)
-    if not protected_dir.is_dir():
+    try:
+        if not protected_dir.is_dir():
+            return
+    except OSError as exc:
+        # H.3: a directory this process cannot even look at is not one it
+        # can hand back either -- best effort at exit, never a bare error
+        # out of the shutdown funnel.
+        log.warning("could not inspect %s to release it to the agent uid: "
+                    "%r", protected_dir, exc)
         return
     with root_for_write():
         try:
@@ -1060,6 +1250,37 @@ def release_protected_tasks_dir(run) -> None:
         except OSError as exc:  # pragma: no cover - best effort at exit
             log.warning("could not release %s back to the agent uid: %r",
                         protected_dir, exc)
+
+
+def release_unseeded_record_mount(run) -> None:
+    """The release a start whose record migration was blocked
+    (`RecordWriteFault` out of `migrate_task_record`) runs instead of
+    `release_protected_tasks_dir`: it hands back the record MOUNT only, and
+    only while it holds no record file -- an unseeded mount the migration may
+    have re-protected, so a host-side `ralphctl rm` can still remove it.
+
+    H.3: a blocked start leaves the committed record exactly as it found it.
+    Without a record mount the record's directory IS the run-dir location,
+    and handing it back would chown the record to the agent and widen both
+    modes (0600 -> 0644, 0700 -> 0755); a mount that still holds a record
+    (one the start could not rule out) is the record's directory too. Neither
+    is touched here. Best effort and never raises: a mount that cannot be
+    inspected is left alone.
+    """
+    if not separated() or agent_identity() is None:
+        return
+    record_dir = task_record_dir()
+    if record_dir is None:
+        return
+    with root_for_write():
+        try:
+            if any(True for _ in record_dir.iterdir()):
+                return
+        except OSError as exc:
+            log.warning("could not inspect the record mount %s; left as it "
+                        "is: %r", record_dir, exc)
+            return
+    release_protected_tasks_dir(run)
 
 
 # --------------------------------------------------------------------------
