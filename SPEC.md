@@ -9235,8 +9235,13 @@ cannot be read at all, so the run still ends `aborted` with
 `faultClass: "record_write"` and one `run.fault`. It is an infrastructure fault:
 `ralphctl resume` continues the same approach from the last record that landed.
 Engine start re-asserts the record directory's owner and mode before anything
-reads it, the run-directory location included when there is no record mount,
-and the resumed episode starts without the `faultClass` key. When a resume
+reads it, the run-directory location included when there is no record mount.
+A re-assertion that is denied ends the start the same way with or without a
+mount: before any hat runs it ends `aborted` with `faultClass: "record_write"`
+and one `run.fault`, exits non-zero, and leaves the committed record and the
+agent-readable view untouched, so a later start whose repair succeeds loads
+that record on the same approach. The resumed episode starts without the
+`faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record
 it holds; it seeds the mount from the agent-readable view only when the

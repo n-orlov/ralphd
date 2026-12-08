@@ -2028,7 +2028,9 @@ exits with an ordinary error; the fault outranks the error, and an ordinary
 error with no fault queued is never turned into one. That ending never re-reads a record
 the failure left unreadable (the engine's record read serves the last good record,
 and the status write keeps its published `planPhase`), and engine start re-asserts
-the record directory's owner and mode before anything reads it. A resume that moves
+the record directory's owner and mode before anything reads it (a denied
+re-assertion ends the start with the same `record_write` fault whether or not a
+record mount exists, leaving the record and the view untouched). A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it

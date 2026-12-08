@@ -635,9 +635,23 @@ def migrate_task_record(run) -> None:
         # run-dir record directory, when there is one, before anything reads
         # it -- a `record_write` fault may have left it unusable, and resume
         # continues from the record inside it.
+        # H.3: a directory that cannot be re-asserted ends the start with the
+        # same resumable `record_write` fault a mounted start's denied repair
+        # does -- never a bare PermissionError out of startup. Nothing but the
+        # directory's own owner and mode is touched, so the committed record
+        # and the public view stay as they are and a later start whose repair
+        # succeeds loads that record.
         legacy_dir = legacy_protected_tasks_dir(run.root)
         if legacy_dir.is_dir() and not legacy_dir.is_symlink():
-            _repair_protected_tasks_dir(legacy_dir)
+            try:
+                _repair_protected_tasks_dir(legacy_dir)
+            except OSError as exc:
+                log.error("could not repair the task record dir %s: %r",
+                          legacy_dir, exc)
+                raise RecordWriteFault(
+                    legacy_dir / TASK_RECORD_FILENAME, exc, message=(
+                        f"the task record directory {legacy_dir} could not be "
+                        f"re-asserted at startup: {exc!r}")) from exc
         return
     target = record_dir / TASK_RECORD_FILENAME
     legacy_dir = legacy_protected_tasks_dir(run.root)
