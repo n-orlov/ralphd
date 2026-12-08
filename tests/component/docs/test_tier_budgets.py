@@ -1533,7 +1533,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-9 retry 2: +6 nodes (a refused privilege drop still restores) -> fast 12553.
     # cure-01-01-10: +10 nodes in test_deferred_until_poller.py (a denied mounted start restores the directory) -> fast 12563.
     # cure-01-01-10 retry: +10 nodes in test_deferred_until_poller.py (a refused drop closing a startup migration window) -> fast 12573.
-    "fast": {"tests": 12573, "modules": 651},
+    # cure-01-01-10 retry 2: +4 nodes in test_deferred_until_poller.py (a failed second mount re-assertion) -> fast 12577.
+    "fast": {"tests": 12577, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1597,7 +1598,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-9 retry 2: +6 nodes in the same module -> smoke 10456.
     # cure-01-01-10: +10 nodes in the same module -> smoke 10466.
     # cure-01-01-10 retry: +10 nodes in the same module -> smoke 10476.
-    "smoke": {"tests": 10476, "modules": 520},
+    # cure-01-01-10 retry 2: +4 nodes in the same module -> smoke 10480.
+    "smoke": {"tests": 10480, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1889,7 +1891,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-9 retry 2: +6 nodes in the same module -> component 10878.
     # cure-01-01-10: +10 nodes in the same module -> component 10888.
     # cure-01-01-10 retry: +10 nodes in the same module -> component 10898.
-    "component": {"tests": 10898, "modules": 566},
+    # cure-01-01-10 retry 2: +4 nodes in the same module -> component 10902.
+    "component": {"tests": 10902, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

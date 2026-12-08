@@ -2041,9 +2041,14 @@ until it reads back; a refused drop back to the agent uid at the window's close 
 too: `privsep._restore_after_failed_drop` restores the directory under the raise the refused drop left
 held and re-applies the drop, so the uid boundary is restored rather than left at root; a mount whose record
 cannot be looked at is repaired in a window of its own, never nested inside the look, so that drop is the
-re-assertion's own, and a failed repair of it ends the start; a drop refused at the close of the migration's
+re-assertion's own, and a failed repair of it ends the start; that mount is re-asserted a second time before
+the start goes on, and a failure of the second re-assertion (including one that cannot even look at the
+directory) puts back what the directory had when the start first re-asserted it -- `migrate_task_record` keeps
+one per-start `originals` map that `_reassert_or_restore` restores to -- never the first repair's root-owned
+0700; a drop refused at the close of the migration's
 other windows (`privsep._startup_window`: the look, the read-back of a migrated copy, the legacy removal) is
-re-applied and ends the start with the same `record_write` fault, never a bare error). A resume that moves
+re-applied and ends the start with the same `record_write` fault, never a bare error, and puts back no
+directory metadata: an earlier repair of the same start stays in place). A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it

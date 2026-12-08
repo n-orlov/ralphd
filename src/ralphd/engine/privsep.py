@@ -684,9 +684,14 @@ def migrate_task_record(run) -> None:
     # seeds the mount, and the view is not refreshed. A later start whose
     # repair succeeds lifts the record then.
     repair_failed = False
+    # What each record directory had when this start first re-asserted it:
+    # the mount can be re-asserted twice in one start (repaired before an
+    # unsearchable record is looked at again, then re-asserted below), and a
+    # failed second re-assertion puts back these, not the first one's result.
+    originals: dict[Path, os.stat_result] = {}
     try:
         if legacy_dir.is_dir() and not legacy_dir.is_symlink():
-            _reassert_record_dir(legacy_dir)
+            _reassert_record_dir(legacy_dir, originals)
     except OSError as exc:
         repair_failed = True
         log.error("could not repair the legacy task record dir %s: %r",
@@ -708,7 +713,7 @@ def migrate_task_record(run) -> None:
         # does: the directory has its original metadata back, and neither
         # copy has been touched.
         try:
-            _reassert_record_dir(record_dir)
+            _reassert_record_dir(record_dir, originals)
         except OSError as exc:
             log.error("could not repair the task record dir %s: %r",
                       record_dir, exc)
@@ -795,7 +800,7 @@ def migrate_task_record(run) -> None:
         # directory that cannot be re-asserted ends the start the same way a
         # blocked migration does (task 020).
         try:
-            _reassert_record_dir(record_dir)
+            _reassert_record_dir(record_dir, originals)
         except OSError as exc:
             raise RecordWriteFault(target, exc, message=(
                 f"the task record directory {record_dir} could not be "
@@ -1021,7 +1026,9 @@ def _repair_protected_tasks_dir(path: Path) -> None:
             os.chmod(path, 0o700)
 
 
-def _reassert_record_dir(path: Path) -> None:
+def _reassert_record_dir(path: Path,
+                         originals: dict[Path, os.stat_result] | None = None
+                         ) -> None:
     """The startup re-assertion of a record directory the migration reads or
     writes (the record mount, or the legacy run-directory one beside it):
     all or nothing for the directory's own metadata, exactly as
@@ -1032,7 +1039,10 @@ def _reassert_record_dir(path: Path) -> None:
     so a start that ends on a `record_write` fault leaves the directory's
     owner, group and mode as it found them, mount or no mount. A directory
     that is absent, or an entry that is not a directory (a planted file or
-    link), has no metadata to put back: the ordinary repair recreates it."""
+    link), has no metadata to put back: the ordinary repair recreates it.
+
+    `originals` is the start's own record of what each directory had when
+    the start first re-asserted it (see `_reassert_or_restore`)."""
     try:
         st = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -1043,10 +1053,12 @@ def _reassert_record_dir(path: Path) -> None:
     if st is not None and not stat.S_ISDIR(st.st_mode):
         _repair_protected_tasks_dir(path)
         return
-    _reassert_or_restore(path)
+    _reassert_or_restore(path, originals)
 
 
-def _reassert_or_restore(path: Path) -> None:
+def _reassert_or_restore(path: Path,
+                         originals: dict[Path, os.stat_result] | None = None
+                         ) -> None:
     """The no-mount startup's re-assertion of the record directory, all or
     nothing for the directory's own metadata (H.3).
 
@@ -1065,13 +1077,37 @@ def _reassert_or_restore(path: Path) -> None:
     `setresuid`), the repair has landed but the re-assertion has still
     failed, so the directory is put back all the same -- under the raise
     the failed drop left held, which is then dropped again, or (when the
-    agent uid is already back in effect) in a window of its own."""
-    before: os.stat_result | None = None
+    agent uid is already back in effect) in a window of its own.
+
+    One start can re-assert the same directory twice -- a record mount whose
+    record could not be looked at is repaired before the look is retried,
+    then re-asserted again before the start goes on. `originals` (one dict
+    per start, keyed by directory) keeps what the directory had when the
+    start FIRST re-asserted it, so a later re-assertion that fails puts back
+    those original owner, group and mode, never the intermediate state an
+    earlier, successful re-assertion of this same start left behind; a later
+    re-assertion that cannot even look at the directory puts them back too
+    before it raises. Without `originals` the directory gets back what this
+    re-assertion found."""
+    restore_to: os.stat_result | None = None
     elevated = False
     body_failure: BaseException | None = None
     try:
         with root_for_write() as elevated:
-            before = os.lstat(path)   # uninspectable: nothing changed, fault
+            try:
+                before = os.lstat(path)
+            except BaseException as exc:
+                # Uninspectable: this re-assertion changes nothing. An
+                # earlier re-assertion of this same start may have, and
+                # that is put back.
+                body_failure = exc
+                restore_to = (originals or {}).get(path)
+                if restore_to is not None:
+                    _restore_dir_metadata(path, restore_to,
+                                          elevated=elevated)
+                raise
+            restore_to = (before if originals is None
+                          else originals.setdefault(path, before))
             try:
                 _repair_protected_tasks_dir(path)
                 if not stat.S_ISDIR(os.stat(path).st_mode):
@@ -1082,14 +1118,14 @@ def _reassert_or_restore(path: Path) -> None:
                 # repair (an interrupt included), the directory gets back
                 # what it had.
                 body_failure = exc
-                _restore_dir_metadata(path, before, elevated=elevated)
+                _restore_dir_metadata(path, restore_to, elevated=elevated)
                 raise
     except BaseException as exc:
-        if exc is body_failure or before is None or not elevated:
+        if exc is body_failure or restore_to is None or not elevated:
             raise   # restored above, or nothing was ever changed
         # Only the window's exit raises here: the drop that closes it.
         _restore_after_failed_drop(
-            path, None if body_failure is not None else before)
+            path, None if body_failure is not None else restore_to)
         raise
 
 
