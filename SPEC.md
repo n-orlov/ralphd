@@ -9244,60 +9244,62 @@ inspected (its `stat` or `lstat` refused), ends the start the same way with or
 without a mount: before any hat runs it ends `aborted` with `faultClass: "record_write"`
 and one `run.fault`, exits non-zero without raising, and leaves the committed
 record and the agent-readable view untouched: their bytes, the record's owner
-and mode, and its directory's owner and mode. Such a start hands back to the
+and mode, and, while privilege transitions work (case (a) below), its
+directory's owner and mode. Such a start hands back to the
 agent uid only an empty record mount, never a directory that holds the record
 (the run-directory location when there is no mount), so a later start whose
-repair succeeds loads that record on the same approach. A re-assertion of a record
-directory is all or nothing for the directory's own metadata, whichever
-directory it is: the record mount, the run-directory one beside it while the
-authority still sits there (a start that finds a mount), or the run-directory
-one when there is no mount. Its owner, group and mode are read first, and when the repair or
-the check after it fails, whatever already landed (the chown before a denied
-chmod, the chmod before a refused verification `stat`) is put back on that
-directory inside the same privilege window before the fault is raised. Putting
-it back is confirmed by reading the directory back: a chown, chmod or look at
-the directory that is refused while restoring (a one-time `EAGAIN` or `EINTR`,
-for example) does not end the restore, which re-reads the directory and
-re-applies only what still differs, for up to three passes. A restore still
-unconfirmed after them is logged, and the start ends with the same single
-fault. The drop back to the agent uid that closes the privilege window is part
-of the re-assertion: when it is refused after the repair started, the start
-ends with the same single fault and the directory gets its original owner,
-group and mode back all the same, under the raise the refused drop left in
-effect, after which the drop is re-applied (up to three immediate passes) so
-the engine is back at the agent uid with real and saved uid root; a drop
-refused every time is logged. That includes a record mount whose record cannot
-even be looked at (its `stat` refused): the mount's repair then runs in a
-privilege window of its own, never nested inside the window that took the
-look, so a drop refused after that repair is the re-assertion's own, the mount
-gets its original owner, group and mode back, and the start ends with one new
-`record_write` fault; a failed repair of such a mount ends the start too,
-whether or not the look then succeeds. An empty mount is put back first and
-then handed back to the agent uid like any blocked start's mount. Such a mount
+repair succeeds loads that record on the same approach.
+A re-assertion of a record directory first reads that directory's owner, group
+and mode, whichever directory it is: the record mount, the run-directory one
+beside it while the authority still sits there (a start that finds a mount), or
+the run-directory one when there is no mount. A record mount whose record cannot
+even be looked at (its `stat` refused) is repaired in a privilege window of its
+own, never nested inside the window that took the look; a failed repair of such
+a mount ends the start too, whether or not the look then succeeds. Such a mount
 is re-asserted twice in one start (repaired before its record is looked at
 again, then re-asserted before the start goes on), and "original" always means
-what the directory had when the start first re-asserted it: when the second
-re-assertion fails (its chmod denied, its verification `stat` refused, the
-directory it would look at refused, the privilege raise opening its window
-refused, or the drop closing its window refused) after the first one
-succeeded, the mount gets back the owner, group and mode it had before the
-first repair, never the root-owned 0700 the first repair left. A refused raise
-changed nothing of its own, so the saved owner, group and mode are put back in
-a fresh privilege window as soon as privilege is available again (up to three
-immediate attempts, the engine left at the agent uid), and the start ends with
-the one `record_write` fault. A privilege raise or drop refused at the windows
-that look for the mounted record (the first look, and the one after the
-mount's repair) ends the start with the same single fault, the drop re-applied
-first, and puts back the same saved metadata of every directory an earlier
-re-assertion of that start repaired. A drop refused at the close of the
-read-back of a freshly migrated copy or of the removal of the superseded
-run-directory copy ends the start with the same single fault as well, the drop
-re-applied first, never a bare error out of startup (those two windows put back
-no directory metadata: the mount already holds the committed record and keeps
-the repair, an empty mount still being handed back to the agent uid); a
-mounted copy that already committed before it stays committed, and the
+what the directory had when the start first re-asserted it, never the
+root-owned 0700 a first repair left. What a failed re-assertion leaves on the
+directory comes in exactly two cases.
+
+(a) A refused chown or chmod, with privilege transitions working: when the
+repair or the check after it fails (the chown landed and the chmod is denied,
+the chmod landed and the verification `stat` is refused, or a mount's second
+re-assertion is denied or cannot look at the directory after the first one
+succeeded), the directory gets back the owner, group and mode it had before the
+start, with or without a record mount, inside the same privilege window and
+before the fault is raised. Putting it back is confirmed by reading the
+directory back: a chown, chmod or look refused while restoring (a one-time
+`EAGAIN` or `EINTR`, for example) does not end the restore, which re-reads the
+directory and re-applies only what still differs, for up to three passes; a
+restore still unconfirmed after them is logged.
+
+(b) A refused or interrupted privilege transition (`setresuid` or `setresgid`
+failing with `EAGAIN`, or interrupted with `EINTR`) during a startup repair,
+rollback or re-assertion window: the raise that opens a window, the drop back
+to the agent uid that closes it, or either one at the windows that look for the
+mounted record. The engine tries to put the saved owner, group and mode back
+(under the raise a refused drop left in effect, or in a fresh privilege window
+after a refused raise, up to three immediate attempts) and to re-apply the drop
+(up to three immediate passes), but nothing about the directory or the uid is
+guaranteed in this case: the directory's metadata may be left partly changed,
+and the effective uid may be left at root instead of the agent uid (a drop
+refused every time is logged and leaves it there). This corner is tracked as
+GH #355.
+
+In both cases the start ends the same way: before any supervisor or planner
+starts, with exactly one resumable `record_write` fault (the run `aborted`,
+one `run.fault`, never a bare error out of startup), both task copies (the
+committed record and the agent-readable view) byte for byte as they were, and a
+later start, once privilege is available, re-asserts the directory and resumes
+the same approach. An empty mount is then handed back to the agent uid like any
+blocked start's mount. The windows that read back a freshly migrated copy or
+remove the superseded run-directory copy put back no directory metadata (the
+mount already holds the committed record and keeps the repair): a mounted copy
+that already committed before such a failure stays committed, and the
 run-directory record it came from is kept unless it was already removed after
-the mounted copy verified. A directory that cannot be
+the mounted copy verified.
+A directory that cannot be
 inspected before the repair is not changed at all. The resumed episode starts without the
 `faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty

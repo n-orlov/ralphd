@@ -1847,3 +1847,75 @@ def test_no_spec_paragraph_pairs_a_dead_ordering_edge_with_review_as_a_live_rout
             seen += 1
             assert "dead-end handling" in para and "never to whole-result review" in para
     assert seen
+
+
+# cure-01-01-11 (v0.41 G, Definition of Done 7; operator steer 007, GH #355): the
+# startup re-assertion guarantee states exactly two cases and never promises restored
+# directory metadata or a restored effective uid after a refused or interrupted
+# privilege transition. The code: `privsep._restore_after_failed_drop` and
+# `privsep._put_back_directories` only try, for up to three immediate attempts, and
+# test_deferred_until_poller.py::test_a_refused_privilege_drop_still_restores_the_
+# directory[drop-refused-for-good] expects the agent uid NOT to be restored.
+
+_STARTUP_DOCS = [
+    ("SPEC.md", "What a failed re-assertion leaves on the"),
+    ("docs/solution-tech-spec.md", "What a failed re-assertion leaves on the directory"),
+]
+
+
+def _startup_guarantee(rel: str, anchor: str) -> str:
+    flat = " ".join((REPO_ROOT / rel).read_text().split())
+    at = flat.index(anchor)
+    return flat[max(0, at - 2200):at + 3200]
+
+
+@pytest.mark.parametrize("rel,anchor", _STARTUP_DOCS, ids=[r for r, _ in _STARTUP_DOCS])
+def test_the_startup_reassertion_docs_state_exactly_the_two_cases(rel, anchor):
+    near = _startup_guarantee(rel, anchor)
+    assert "comes in exactly two cases" in near, (rel, near)
+    case_a = near[near.index("(a) A refused chown or chmod"):near.index("(b) A refused or interrupted")]
+    assert "with privilege transitions working" in case_a, (rel, case_a)
+    assert re.search(r"mounted and unmounted|with or without a record mount", case_a), (rel, case_a)
+    assert re.search(r"owner, group and mode", case_a), (rel, case_a)
+    case_b = near[near.index("(b) A refused or interrupted privilege transition"):]
+    assert re.search(r"`?setresuid`?(/| or )`?setresgid`?", case_b), (rel, case_b)
+    assert "EAGAIN" in case_b and "EINTR" in case_b, (rel, case_b)
+    assert re.search(r"metadata may be left partly changed", case_b), (rel, case_b)
+    assert re.search(r"effective uid may be left at root", case_b), (rel, case_b)
+    assert "GH #355" in case_b, (rel, case_b)
+    assert re.search(r"before any supervisor or planner", case_b), (rel, case_b)
+    assert re.search(r"exactly one resumable `record_write` fault", case_b), (rel, case_b)
+    assert re.search(r"both task copies[^.]*byte for byte as they were", case_b), (rel, case_b)
+    assert re.search(r"once privilege is available", case_b), (rel, case_b)
+
+
+@pytest.mark.parametrize("rel,anchor", _STARTUP_DOCS, ids=[r for r, _ in _STARTUP_DOCS])
+def test_the_startup_reassertion_docs_promise_no_restore_after_a_refused_transition(rel, anchor):
+    near = _startup_guarantee(rel, anchor)
+    # the promises the docs made before steer 007, none of which a test proves in general
+    for promise in (
+        r"the uid boundary is restored",
+        r"the engine is back at the agent uid",
+        r"the engine left at the agent uid",
+        r"original owner,? group and mode back all the same",
+        r"as soon as privilege is available again",
+        r"retried until it reads back",
+        r"the drop closing its window refused\) after the first one succeeded, the mount gets back",
+        r"refused at the windows that look for the mounted record[^.]*puts back the same saved metadata",
+    ):
+        assert not re.search(promise, near), (rel, promise)
+    case_b = near[near.index("(b) A refused or interrupted privilege transition"):]
+    case_b = case_b[:case_b.index("GH #355")]
+    # case (b) names the restore only as an attempt
+    assert re.search(r"tr(y|ies) to put the saved", case_b), (rel, case_b)
+    assert not re.search(r"\b(is|are) put back\b|\bgets? (back|its original)", case_b), (rel, case_b)
+
+
+def test_spec_qualifies_the_untouched_directory_metadata_of_a_denied_start():
+    # beyond the finding: the earlier SPEC sentence about a denied re-assertion leaving the
+    # directory's owner and mode untouched holds only while privilege transitions work
+    flat = " ".join((REPO_ROOT / "SPEC.md").read_text().split())
+    at = flat.index("A re-assertion that is denied, or a record directory that cannot even be inspected")
+    sentence = flat[at:flat.index("Such a start hands back", at)]
+    assert re.search(r"while privilege transitions work \(case \(a\) below\), its directory's owner and mode",
+                     sentence), sentence
