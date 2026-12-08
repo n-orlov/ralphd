@@ -9247,9 +9247,11 @@ record and the agent-readable view untouched: their bytes, the record's owner
 and mode, and its directory's owner and mode. Such a start hands back to the
 agent uid only an empty record mount, never a directory that holds the record
 (the run-directory location when there is no mount), so a later start whose
-repair succeeds loads that record on the same approach. A re-assertion of the
-run-directory record directory (no mount) is all or nothing for the directory's
-own metadata: its owner, group and mode are read first, and when the repair or
+repair succeeds loads that record on the same approach. A re-assertion of a record
+directory is all or nothing for the directory's own metadata, whichever
+directory it is: the record mount, the run-directory one beside it while the
+authority still sits there (a start that finds a mount), or the run-directory
+one when there is no mount. Its owner, group and mode are read first, and when the repair or
 the check after it fails, whatever already landed (the chown before a denied
 chmod, the chmod before a refused verification `stat`) is put back on that
 directory inside the same privilege window before the fault is raised. Putting

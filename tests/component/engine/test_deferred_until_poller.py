@@ -5571,3 +5571,106 @@ def test_a_status_write_whose_record_read_raises_keeps_the_published_phase(
     status = run.update_status(state="aborted", faultClass="record_write")
     assert (status["state"], status["planPhase"]) == ("aborted", before)
     assert run.read_status()["planPhase"] == before
+
+
+@pytest.mark.parametrize("original_mode", [0o750, 0o500],
+                         ids=["mode-0750", "mode-0500"])
+@pytest.mark.parametrize("denial", ["chmod-after-chown", "stat-after-chmod"])
+@pytest.mark.parametrize("occupied", [False, True], ids=["legacy", "mounted"])
+def test_a_denied_mounted_start_restores_the_directory_metadata(
+        tmp_path, monkeypatch, occupied, denial, original_mode):
+    """H.3 startup documentation (review of cure-01-01-9): the guarantee
+    that a denied start re-assertion leaves the authoritative record
+    directory's owner, group and mode as it found them holds with a record
+    mount too -- when the authority still sits in the legacy run-directory
+    directory (`legacy`), and when the mount already holds it (`mounted`) --
+    including when the failure comes after a partial change (the chown
+    landed before a denied chmod, or the chmod before a refused look).
+
+    Through the real entry point: exit 1, aborted, faultClass record_write,
+    exactly one run.fault, no hat, both task copies byte for byte as they
+    were, the directory's owner, group and mode as before, and the mount
+    stays empty when the authority never left the legacy directory. After the
+    denial clears the next start migrates or loads the original record and
+    finishes the same approach without planning."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    path = mount if occupied else legacy
+    if occupied:
+        (legacy / "tasks.json").rename(mount / "tasks.json")
+    protected = path / "tasks.json"
+    real_chmod(path, original_mode)
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, path, denial=denial)
+    original = state["owner"]
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    state["armed"] = False
+    assert state["refused"] >= 1
+    assert state["owner"] == original
+    assert os.stat(path).st_mode & 0o777 == original_mode
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    if not occupied:
+        assert not list(mount.iterdir())
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in again.runner.phases_seen
+    final = _m(json.loads((mount / "tasks.json").read_text()))
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+@pytest.mark.parametrize("occupied", [False, True], ids=["legacy", "mounted"])
+def test_a_denied_mounted_start_whose_restore_is_refused_ends_with_one_fault(
+        tmp_path, monkeypatch, occupied):
+    """Beyond the finding: when the directory also refuses having its
+    metadata put back, a start with a record mount still ends with exactly
+    one resumable record_write fault (no bare PermissionError out of the
+    entry point) and neither task copy changes."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    path = mount if occupied else legacy
+    if occupied:
+        (legacy / "tasks.json").rename(mount / "tasks.json")
+    protected = path / "tasks.json"
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(
+        monkeypatch, path, denial="chmod-after-chown", refuse_restore=True)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    state["armed"] = False
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    assert sup.run.read_status().get("faultClass") == "record_write"
+    faults = [e for e in _events(sup.run.root)[mark:]
+              if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []

@@ -686,7 +686,7 @@ def migrate_task_record(run) -> None:
     repair_failed = False
     try:
         if legacy_dir.is_dir() and not legacy_dir.is_symlink():
-            _repair_protected_tasks_dir(legacy_dir)
+            _reassert_record_dir(legacy_dir)
     except OSError as exc:
         repair_failed = True
         log.error("could not repair the legacy task record dir %s: %r",
@@ -699,7 +699,7 @@ def migrate_task_record(run) -> None:
             # unreadable): repair it, then look again. A record that still
             # cannot be ruled out is never overwritten by a migration.
             try:
-                _repair_protected_tasks_dir(record_dir)
+                _reassert_record_dir(record_dir)
             except OSError as exc:
                 log.error("could not repair the task record dir %s: %r",
                           record_dir, exc)
@@ -781,7 +781,7 @@ def migrate_task_record(run) -> None:
         # directory that cannot be re-asserted ends the start the same way a
         # blocked migration does (task 020).
         try:
-            _repair_protected_tasks_dir(record_dir)
+            _reassert_record_dir(record_dir)
         except OSError as exc:
             raise RecordWriteFault(target, exc, message=(
                 f"the task record directory {record_dir} could not be "
@@ -977,6 +977,31 @@ def _repair_protected_tasks_dir(path: Path) -> None:
         _ensure_protected_tasks_dir(path, elevated=elevated)
         if not elevated:
             os.chmod(path, 0o700)
+
+
+def _reassert_record_dir(path: Path) -> None:
+    """The startup re-assertion of a record directory the migration reads or
+    writes (the record mount, or the legacy run-directory one beside it):
+    all or nothing for the directory's own metadata, exactly as
+    `_reassert_or_restore` makes it for the no-mount start (H.3).
+
+    A denied chmod after the chown landed (or the other way round) is put
+    back on that directory in the same window before the failure is raised,
+    so a start that ends on a `record_write` fault leaves the directory's
+    owner, group and mode as it found them, mount or no mount. A directory
+    that is absent, or an entry that is not a directory (a planted file or
+    link), has no metadata to put back: the ordinary repair recreates it."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        _repair_protected_tasks_dir(path)
+        return
+    except OSError:
+        st = None   # uninspectable: _reassert_or_restore faults, untouched
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        _repair_protected_tasks_dir(path)
+        return
+    _reassert_or_restore(path)
 
 
 def _reassert_or_restore(path: Path) -> None:

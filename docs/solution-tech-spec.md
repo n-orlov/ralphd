@@ -2032,7 +2032,8 @@ the record directory's owner and mode before anything reads it (a denied
 re-assertion, or a directory that cannot even be inspected, ends the start with the same `record_write` fault whether or not a
 record mount exists, leaving the record and the view untouched, the record's
 directory included: such a start hands back to the agent uid only an empty record
-mount, never the directory holding the record; without a mount the re-assertion is all or nothing for the
+mount, never the directory holding the record; the re-assertion of any record directory (the mount, the
+run-directory one a mounted start still migrates from, or the run-directory one when there is no mount; `privsep._reassert_record_dir`) is all or nothing for the
 directory's owner, group and mode: a failure after the chown or the chmod already landed puts the original
 metadata back, in the same privilege window, before the fault is raised, re-reading the directory
 and re-applying what still differs for up to three passes, so a transiently refused restore is retried
