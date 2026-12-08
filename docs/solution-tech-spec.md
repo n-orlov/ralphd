@@ -2034,7 +2034,9 @@ record mount exists, leaving the record and the view untouched, the record's
 directory included: such a start hands back to the agent uid only an empty record
 mount, never the directory holding the record; without a mount the re-assertion is all or nothing for the
 directory's owner, group and mode: a failure after the chown or the chmod already landed puts the original
-metadata back, in the same privilege window, before the fault is raised). A resume that moves
+metadata back, in the same privilege window, before the fault is raised, re-reading the directory
+and re-applying what still differs for up to three passes, so a transiently refused restore is retried
+until it reads back). A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it

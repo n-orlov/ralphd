@@ -9252,8 +9252,14 @@ run-directory record directory (no mount) is all or nothing for the directory's
 own metadata: its owner, group and mode are read first, and when the repair or
 the check after it fails, whatever already landed (the chown before a denied
 chmod, the chmod before a refused verification `stat`) is put back on that
-directory inside the same privilege window before the fault is raised; a
-directory that cannot be inspected is not changed at all. The resumed episode starts without the
+directory inside the same privilege window before the fault is raised. Putting
+it back is confirmed by reading the directory back: a chown, chmod or look at
+the directory that is refused while restoring (a one-time `EAGAIN` or `EINTR`,
+for example) does not end the restore, which re-reads the directory and
+re-applies only what still differs, for up to three passes. A restore still
+unconfirmed after them is logged, and the start ends with the same single
+fault. A directory that cannot be inspected before the repair is not changed
+at all. The resumed episode starts without the
 `faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import errno
 import json
 import os
 import re
@@ -4800,7 +4801,8 @@ _ORIGINAL_GID = 4242
 
 
 def _virtual_record_dir_owner(monkeypatch, legacy: Path, *, denial: str,
-                              refuse_restore: bool = False) -> dict:
+                              refuse_restore: bool = False,
+                              flaky: dict | None = None) -> dict:
     """A fake uid boundary whose record directory's owner is observable: its
     owner starts as (this uid, a group no real chown could reach), a chown
     changes the owner this process then sees through `os.stat`/`os.lstat`
@@ -4809,12 +4811,23 @@ def _virtual_record_dir_owner(monkeypatch, legacy: Path, *, denial: str,
     (the verifier's first probe), or "stat-after-chmod" -- every following
     stat of it once that chmod landed (its second probe). With
     `refuse_restore` the directory also refuses every chmod and chown that
-    would put its original metadata back. Returns the shared state."""
+    would put its original metadata back. `flaky` maps "chown", "chmod" or
+    "lstat" to errnos the directory raises, once each in order, on the
+    calls that put its original metadata back (for "lstat": every look at
+    it once the re-assertion was refused) -- a transient refusal, not a
+    standing one. Returns the shared state."""
     from ralphd.engine import privsep
     from types import SimpleNamespace
     uid, gid = os.getuid(), os.getgid()
     state = {"owner": (uid, _ORIGINAL_GID), "armed": True, "refused": 0,
-             "chmods": [], "chowns": []}
+             "chmods": [], "chowns": [], "transient": 0}
+    pending = {k: list(v) for k, v in (flaky or {}).items()}
+
+    def transient(kind, path):
+        if state["armed"] and pending.get(kind):
+            state["transient"] += 1
+            code = pending[kind].pop(0)
+            raise OSError(code, os.strerror(code), str(path))
     real_stat, real_lstat, real_chmod = os.stat, os.lstat, os.chmod
     monkeypatch.setattr(privsep, "separated", lambda: True)
     monkeypatch.setattr(privsep, "agent_identity",
@@ -4832,6 +4845,8 @@ def _virtual_record_dir_owner(monkeypatch, legacy: Path, *, denial: str,
         state["chowns"].append((u, g))
         if state["armed"] and refuse_restore and (u, g) == (uid, _ORIGINAL_GID):
             refuse(1, "chown refused", path)
+        if (u, g) == (uid, _ORIGINAL_GID):
+            transient("chown", path)
         state["owner"] = (u, g)
 
     def chmod(path, mode, *a, **kw):
@@ -4842,6 +4857,8 @@ def _virtual_record_dir_owner(monkeypatch, legacy: Path, *, denial: str,
                 refuse(13, "chmod refused", path)
             if state["armed"] and refuse_restore and mode != 0o700:
                 refuse(13, "chmod refused", path)
+            if mode != 0o700:
+                transient("chmod", path)
         real_chmod(path, mode, *a, **kw)
         if (Path(path) == legacy and mode == 0o700
                 and denial == "stat-after-chmod"):
@@ -4862,6 +4879,9 @@ def _virtual_record_dir_owner(monkeypatch, legacy: Path, *, denial: str,
         return owned(real_stat(path, *a, **kw), path)
 
     def lstat(path, *a, **kw):
+        if (state["refused"] and isinstance(path, (str, os.PathLike))
+                and Path(path) == legacy):
+            transient("lstat", path)
         return owned(real_lstat(path, *a, **kw), path)
 
     monkeypatch.setattr(os, "chown", chown)
@@ -4971,6 +4991,75 @@ def test_a_restore_that_is_itself_refused_still_ends_with_one_fault(
     assert len(faults) == 1 and built == []
     assert (legacy / "tasks.json").read_bytes() == source
     assert sup.run.tasks_file.read_bytes() == view
+
+
+@pytest.mark.parametrize("denial,flaky", [
+    ("chmod-after-chown", {"chown": [errno.EAGAIN]}),
+    ("stat-after-chmod", {"chmod": [errno.EINTR]}),
+    ("chmod-after-chown", {"lstat": [errno.EIO],
+                           "chown": [errno.EAGAIN, errno.EBUSY]}),
+    ("stat-after-chmod", {"chown": [errno.EAGAIN], "chmod": [errno.EAGAIN]}),
+], ids=["finding-chown-eagain-once", "chmod-eintr-once",
+        "look-and-chown-refused-twice", "chown-and-chmod-refused-once"])
+def test_a_restore_refused_once_is_retried_until_the_metadata_reads_back(
+        tmp_path, monkeypatch, denial, flaky):
+    """The finding (cure-01-01-9's verifier, at ded5fa785): with no record
+    mount, the chown to root landed, the repair's chmod was denied, and the
+    first rollback chown met a one-time EAGAIN; the restore logged it and
+    gave up, so the start ended with the directory owned 0:0 instead of its
+    original owner -- although a second restore would have succeeded.
+
+    Through the real entry point, a restore whose chown, chmod or look at
+    the directory is refused transiently is re-applied until the directory
+    reads back with its original owner, group and mode; the start still
+    ends with exactly one resumable record_write fault, no supervisor, and
+    both task files byte for byte as they were; the repaired start then
+    re-asserts the directory and finishes the same approach.
+    Beyond the finding: a transient chmod refusal after a refused
+    verification stat, a refused look at the directory plus two refused
+    chowns, and both restores refused once on the same pass."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    real_chmod(legacy, 0o500)
+    source = (legacy / "tasks.json").read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, legacy, denial=denial,
+                                      flaky=flaky)
+    original = state["owner"]
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    assert state["transient"] == sum(len(v) for v in flaky.values())
+    state["armed"] = False
+    assert state["owner"] == original
+    assert os.stat(legacy).st_mode & 0o777 == 0o500
+    assert (legacy / "tasks.json").read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    faults = [e for e in _events(sup.run.root)[mark:]
+              if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    pinned = len(state["chowns"])
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in again.runner.phases_seen
+    assert state["chowns"][pinned] == (0, 0)   # re-asserted root-owned
+    final = _m(json.loads((legacy / "tasks.json").read_text()))
+    assert final["status"] == "completed"
 
 
 def test_a_denied_reassertion_helper_restores_before_it_raises(

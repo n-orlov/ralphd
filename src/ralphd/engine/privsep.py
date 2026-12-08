@@ -999,32 +999,72 @@ def _reassert_or_restore(path: Path) -> None:
             if not stat.S_ISDIR(os.stat(path).st_mode):
                 raise NotADirectoryError(
                     20, "not a directory after its repair", str(path))
-        except OSError:
+        except BaseException:
+            # Any failure, not only an OSError: whatever ended the repair
+            # (an interrupt included), the directory gets back what it had.
             _restore_dir_metadata(path, before, elevated=elevated)
             raise
 
 
+# How many passes `_restore_dir_metadata` makes at putting a failed
+# re-assertion's directory back: each pass re-reads the directory and
+# re-applies only what still differs, so a one-off refusal (an EAGAIN or
+# EINTR from the kernel, a briefly busy filesystem) on one pass is cured by
+# the next one. Immediate, never slept: the window stays as short as it was.
+_RESTORE_PASSES = 3
+
+
 def _restore_dir_metadata(path: Path, before: os.stat_result, *,
-                          elevated: bool) -> None:
+                          elevated: bool) -> bool:
     """Put `path`'s owner, group and mode back to `before`'s, changing only
-    what no longer matches. When the directory cannot be looked at any more,
-    both are re-applied: what it had is known, what it has is not."""
-    try:
-        now: os.stat_result | None = os.lstat(path)
-    except OSError:
-        now = None
+    what no longer matches, and confirm it by reading the directory back.
+
+    A pass whose chown or chmod (or the look at the directory that precedes
+    them) is refused does not end the restore: up to `_RESTORE_PASSES`
+    passes run, each re-reading the directory and re-applying only what
+    still differs, until it reads back as `before`. When the directory
+    cannot be looked at, both are re-applied: what it had is known, what it
+    has is not. Returns whether the restore was confirmed; an unconfirmed
+    one is logged, and the caller's own failure is what it raises."""
     owner = (before.st_uid, before.st_gid)
     mode = stat.S_IMODE(before.st_mode)
-    if elevated and (now is None or (now.st_uid, now.st_gid) != owner):
+    errors: list[OSError] = []
+
+    def look() -> os.stat_result | None:
         try:
-            os.chown(path, *owner)
+            return os.lstat(path)
         except OSError as exc:
-            log.error("could not restore the owner of %s: %r", path, exc)
-    if now is None or stat.S_IMODE(now.st_mode) != mode:
-        try:
-            os.chmod(path, mode)
-        except OSError as exc:
-            log.error("could not restore the mode of %s: %r", path, exc)
+            errors.append(exc)
+            return None
+
+    def restored(now: os.stat_result | None) -> bool:
+        return now is not None and stat.S_IMODE(now.st_mode) == mode and (
+            not elevated or (now.st_uid, now.st_gid) == owner)
+
+    for _ in range(_RESTORE_PASSES):
+        now = look()
+        if restored(now):
+            return True
+        chowned = False
+        if elevated and (now is None or (now.st_uid, now.st_gid) != owner):
+            chowned = True
+            try:
+                os.chown(path, *owner)
+            except OSError as exc:
+                errors.append(exc)
+        # After the chown, which can clear mode bits: the mode is re-applied
+        # whenever it differs, cannot be seen, or a chown was just tried.
+        if chowned or now is None or stat.S_IMODE(now.st_mode) != mode:
+            try:
+                os.chmod(path, mode)
+            except OSError as exc:
+                errors.append(exc)
+    if restored(look()):
+        return True
+    log.error("could not restore the owner, group and mode of %s to "
+              "%d:%d %o after %d passes: %r", path, owner[0], owner[1], mode,
+              _RESTORE_PASSES, errors)
+    return False
 
 
 def _write_protected_once(protected_path: Path, view_path: Path,
