@@ -9236,8 +9236,9 @@ cannot be read at all, so the run still ends `aborted` with
 `ralphctl resume` continues the same approach from the last record that landed.
 Engine start re-asserts the record directory's owner and mode before anything
 reads it, the run-directory location included when there is no record mount.
-A re-assertion that is denied ends the start the same way with or without a
-mount: before any hat runs it ends `aborted` with `faultClass: "record_write"`
+A re-assertion that is denied, or a record directory that cannot even be
+inspected (its `stat` or `lstat` refused), ends the start the same way with or
+without a mount: before any hat runs it ends `aborted` with `faultClass: "record_write"`
 and one `run.fault`, exits non-zero, and leaves the committed record and the
 agent-readable view untouched, so a later start whose repair succeeds loads
 that record on the same approach. The resumed episode starts without the

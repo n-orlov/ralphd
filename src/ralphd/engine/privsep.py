@@ -641,17 +641,34 @@ def migrate_task_record(run) -> None:
         # directory's own owner and mode is touched, so the committed record
         # and the public view stay as they are and a later start whose repair
         # succeeds loads that record.
+        # Every inspection of the directory is inside the fault handler:
+        # a directory that cannot even be looked at (its `lstat` or `stat`
+        # denied) is not one this start can re-assert either. Only a
+        # directory KNOWN to be absent (nothing to re-assert: a fresh run)
+        # or known not to be a directory starts without the repair; the
+        # repair is then confirmed by the directory reading back as one.
         legacy_dir = legacy_protected_tasks_dir(run.root)
-        if legacy_dir.is_dir() and not legacy_dir.is_symlink():
-            try:
-                _repair_protected_tasks_dir(legacy_dir)
-            except OSError as exc:
-                log.error("could not repair the task record dir %s: %r",
-                          legacy_dir, exc)
-                raise RecordWriteFault(
-                    legacy_dir / TASK_RECORD_FILENAME, exc, message=(
-                        f"the task record directory {legacy_dir} could not be "
-                        f"re-asserted at startup: {exc!r}")) from exc
+        try:
+            st = os.lstat(legacy_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            return
+        try:
+            _repair_protected_tasks_dir(legacy_dir)
+            if not stat.S_ISDIR(os.stat(legacy_dir).st_mode):
+                raise NotADirectoryError(
+                    20, "not a directory after its repair",
+                    str(legacy_dir))
+        except OSError as exc:
+            log.error("could not repair the task record dir %s: %r",
+                      legacy_dir, exc)
+            raise RecordWriteFault(
+                legacy_dir / TASK_RECORD_FILENAME, exc, message=(
+                    f"the task record directory {legacy_dir} could not be "
+                    f"re-asserted at startup: {exc!r}")) from exc
         return
     target = record_dir / TASK_RECORD_FILENAME
     legacy_dir = legacy_protected_tasks_dir(run.root)

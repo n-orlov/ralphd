@@ -4510,6 +4510,124 @@ def test_a_denied_reassertion_without_a_record_mount_ends_startup_resumably(
     assert not _events(again.run.root, "task.deferral_released")
 
 
+def _deny_inspection(legacy: Path, kind: str, deny: dict):
+    """Replacements for `os.stat`/`os.lstat` that refuse inspecting `legacy`
+    itself while `deny["on"]`: "stat-eacces" refuses every stat of it (the
+    finding's probe), "lstat-eperm" only the ones that do not follow a link,
+    "follow-eio" only the ones that do. Every other path is the real call."""
+    real_stat, real_lstat = os.stat, os.lstat
+    errors = {"stat-eacces": PermissionError(13, "stat refused"),
+              "lstat-eperm": PermissionError(1, "lstat refused"),
+              "follow-eio": OSError(5, "input/output error")}
+
+    def hit(path, follow: bool) -> bool:
+        if not deny["on"] or not isinstance(path, (str, os.PathLike)):
+            return False
+        if Path(path) != legacy:
+            return False
+        return (kind == "stat-eacces" or (kind == "lstat-eperm" and not follow)
+                or (kind == "follow-eio" and follow))
+
+    def fake_stat(path, *a, follow_symlinks=True, **kw):
+        if hit(path, follow_symlinks):
+            deny["refused"] += 1
+            raise errors[kind]
+        return real_stat(path, *a, follow_symlinks=follow_symlinks, **kw)
+
+    def fake_lstat(path, *a, **kw):
+        if hit(path, False):
+            deny["refused"] += 1
+            raise errors[kind]
+        return real_lstat(path, *a, **kw)
+
+    return fake_stat, fake_lstat
+
+
+@pytest.mark.parametrize("mounted,kind", [
+    (False, "stat-eacces"), (True, "stat-eacces"),
+    (False, "lstat-eperm"), (True, "lstat-eperm"),
+    (False, "follow-eio"), (True, "follow-eio")],
+    ids=["no-mount-stat-eacces", "mount-stat-eacces",
+         "no-mount-lstat-eperm", "mount-lstat-eperm",
+         "no-mount-follow-eio", "mount-follow-eio"])
+def test_an_uninspectable_record_directory_ends_startup_with_record_write(
+        tmp_path, monkeypatch, mounted, kind):
+    """The finding (cure-01-02-2's verifier): only the stat of the existing
+    authoritative record directory is denied (EACCES), the directory itself
+    left as the post-commit fault left it. Without a record mount the check
+    of that directory ran outside the fault handler, so a bare PermissionError
+    escaped startup with status still `starting` and no run.fault. Through
+    the real entry point, with or without a mount, startup now ends exit 1,
+    aborted, faultClass record_write, exactly one run.fault, no supervisor
+    built, neither copy changed -- and once the denial clears, the next
+    start loads the committed record (its timeout, no further poll) on the
+    same approach without planning.
+    Beyond the finding: the denial is EPERM on the inspections that do not
+    follow a link (`lstat`), or EIO on the ones that do (`stat`) -- any
+    directory this start cannot inspect is one it cannot re-assert."""
+    from ralphd.engine import privsep
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch) if mounted else None
+    assert (privsep.task_record_dir() is None) is (not mounted)
+    real_chmod = os.chmod
+    polled = len(sup._polls.calls)
+    source = _peek(legacy, real_chmod, "tasks.json")
+    mode = os.stat(legacy).st_mode & 0o777
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    deny = {"on": True, "refused": 0}
+    fake_stat, fake_lstat = _deny_inspection(legacy, kind, deny)
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    deny["on"] = False
+    assert deny["refused"] >= 1
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass"), status["verdict"]) == (
+        "aborted", "record_write", "unverified")
+    assert status["endedAt"] and "record_write" in status["reason"]
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+    assert not [e for e in new if _event_type(e) in (
+        "iteration", "iteration.start", "phase", "task.status")]
+    if mount is not None:
+        assert list(mount.iterdir()) == []
+    if kind != "follow-eio":
+        # Nothing could be looked at, so nothing was changed -- not even the
+        # directory's own mode.
+        assert os.stat(legacy).st_mode & 0o777 == mode
+    assert _peek(legacy, real_chmod, "tasks.json") == source
+    assert sup.run.tasks_file.read_bytes() == view
+
+    mark = len(_events(sup.run.root))
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    assert not [e for e in new if _event_type(e) == "run.fault"]
+    assert "planning" not in again.runner.phases_seen
+    assert again.runner.phases_seen.count("worker") >= 1
+    assert len(sup._polls.calls) == polled
+    record = (mount if mount is not None else legacy) / "tasks.json"
+    if mount is not None:
+        assert not legacy.exists()
+    final = _m(json.loads(record.read_text()))
+    assert final["status"] == "completed"
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in final and "deferredUntil" not in final
+    assert not _events(again.run.root, "task.deferral_released")
+
+
 def test_a_denied_reassertion_without_a_mount_touches_neither_copy(
         tmp_path, monkeypatch):
     """Beyond the finding, at the helper: with no record mount, the startup
