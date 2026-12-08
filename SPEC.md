@@ -9266,8 +9266,22 @@ ends with the same single fault and the directory gets its original owner,
 group and mode back all the same, under the raise the refused drop left in
 effect, after which the drop is re-applied (up to three immediate passes) so
 the engine is back at the agent uid with real and saved uid root; a drop
-refused every time is logged. A directory that cannot be inspected before the
-repair is not changed at all. The resumed episode starts without the
+refused every time is logged. That includes a record mount whose record cannot
+even be looked at (its `stat` refused): the mount's repair then runs in a
+privilege window of its own, never nested inside the window that took the
+look, so a drop refused after that repair is the re-assertion's own, the mount
+gets its original owner, group and mode back, and the start ends with one new
+`record_write` fault; a failed repair of such a mount ends the start too,
+whether or not the look then succeeds. An empty mount is put back first and
+then handed back to the agent uid like any blocked start's mount. A drop
+refused at the close of the migration's other startup windows (the look for
+the mounted record, the read-back of a freshly migrated copy, the removal of
+the superseded run-directory copy) ends the start with the same single fault
+as well, the drop re-applied first, never a bare error out of startup; a
+mounted copy that already committed before it stays committed, and the
+run-directory record it came from is kept unless it was already removed after
+the mounted copy verified. A directory that cannot be
+inspected before the repair is not changed at all. The resumed episode starts without the
 `faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record

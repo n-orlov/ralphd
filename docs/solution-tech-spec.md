@@ -2039,7 +2039,11 @@ metadata back, in the same privilege window, before the fault is raised, re-read
 and re-applying what still differs for up to three passes, so a transiently refused restore is retried
 until it reads back; a refused drop back to the agent uid at the window's close is a failed re-assertion
 too: `privsep._restore_after_failed_drop` restores the directory under the raise the refused drop left
-held and re-applies the drop, so the uid boundary is restored rather than left at root). A resume that moves
+held and re-applies the drop, so the uid boundary is restored rather than left at root; a mount whose record
+cannot be looked at is repaired in a window of its own, never nested inside the look, so that drop is the
+re-assertion's own, and a failed repair of it ends the start; a drop refused at the close of the migration's
+other windows (`privsep._startup_window`: the look, the read-back of a migrated copy, the legacy removal) is
+re-applied and ends the start with the same `record_write` fault, never a bare error). A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it

@@ -692,17 +692,31 @@ def migrate_task_record(run) -> None:
         log.error("could not repair the legacy task record dir %s: %r",
                   legacy_dir, exc)
     unseeded = False
-    with root_for_write():
+    with _startup_window(target):
         present = _record_presence(target)
+    if present is None:
+        # The mount itself cannot be inspected (a fault left it unreadable):
+        # repair it, then look again. A record that still cannot be ruled
+        # out is never overwritten by a migration.
+        # The repair runs in a window of its OWN, never nested inside the
+        # look above: `_reassert_or_restore` then owns the window's closing
+        # drop, so a drop refused after the repair landed is a failed
+        # re-assertion it puts back and re-drops (nested, the drop belonged
+        # to the outer window and its refusal escaped with the directory
+        # left root-owned). A failed re-assertion of the mount ends the
+        # start with the named fault, exactly as the resume branch below
+        # does: the directory has its original metadata back, and neither
+        # copy has been touched.
+        try:
+            _reassert_record_dir(record_dir)
+        except OSError as exc:
+            log.error("could not repair the task record dir %s: %r",
+                      record_dir, exc)
+            raise RecordWriteFault(target, exc, message=(
+                f"the task record directory {record_dir} could not be "
+                f"re-asserted at startup: {exc!r}")) from exc
+    with _startup_window(target):
         if present is None:
-            # The mount itself cannot be inspected (a fault left it
-            # unreadable): repair it, then look again. A record that still
-            # cannot be ruled out is never overwritten by a migration.
-            try:
-                _reassert_record_dir(record_dir)
-            except OSError as exc:
-                log.error("could not repair the task record dir %s: %r",
-                          record_dir, exc)
             present = _record_presence(target)
         if present is None or (repair_failed and not present):
             unseeded = True
@@ -756,7 +770,7 @@ def migrate_task_record(run) -> None:
         # remove its source. A copy that does not read back as the document
         # just written is withdrawn, so the next start migrates again from
         # the untouched legacy record.
-        with root_for_write():
+        with _startup_window(target):
             try:
                 landed = json.loads(target.read_text())
             except (OSError, ValueError) as exc:
@@ -788,7 +802,7 @@ def migrate_task_record(run) -> None:
                 f"re-asserted at startup: {exc!r}")) from exc
     if not legacy_dir.exists():
         return
-    with root_for_write():
+    with _startup_window(target):
         # H.3 (task 020): the legacy directory is removed only when what it
         # holds is already safe in the mount -- its record is known absent,
         # or it reads as exactly the committed, verified mounted record.
@@ -810,6 +824,34 @@ def migrate_task_record(run) -> None:
         except OSError as exc:  # pragma: no cover - best effort
             log.warning("could not remove the superseded record dir %s: %r",
                         legacy_dir, exc)
+
+
+@contextlib.contextmanager
+def _startup_window(target: Path) -> Iterator[bool]:
+    """A `root_for_write()` window of the startup migration whose closing
+    drop back to the agent uid, when refused, ends the start with the named
+    `record_write` fault instead of a bare `OSError` (H.3). The drop is
+    re-applied first (`_restore_after_failed_drop`, nothing to put back:
+    these windows only look, read or remove the superseded legacy copy), so
+    the engine is back at the agent uid rather than left at root. A failure
+    of the window's own body is raised unchanged -- unless the drop closing
+    the window is refused while it propagates, which is the same refused
+    drop and ends the start the same way."""
+    body_failure: BaseException | None = None
+    try:
+        with root_for_write() as elevated:
+            try:
+                yield elevated
+            except BaseException as exc:
+                body_failure = exc
+                raise
+    except OSError as exc:
+        if exc is body_failure:
+            raise
+        _restore_after_failed_drop(target.parent, None)
+        raise RecordWriteFault(target, exc, message=(
+            f"the engine could not drop back to the agent uid after reading "
+            f"the task record at {target} during startup: {exc!r}")) from exc
 
 
 class MigrationBlocked(OSError):
