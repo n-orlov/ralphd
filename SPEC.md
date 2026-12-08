@@ -9223,7 +9223,10 @@ iteration is not recorded as a failed one. The fault outranks any other poll
 failure: when several polls fail together it is the one raised, an ordinary
 failure of a sibling poll (a one-off event-append `OSError`, say) is raised
 only once no poll still running could end in the fault, and a fault still
-queued when the job ends is raised then. The fault ending never depends on
+queued when the job ends is raised then, whether the job core returns or
+unwinds with an ordinary error (the fault outranks that error, which is logged
+and never converted: an ordinary error with no fault queued ends the run as it
+always did, and a cancel stays a cancel). The fault ending never depends on
 reading the record the failed write left behind: when the record directory is
 left unreadable, even unsearchable, the engine's own record read serves the
 last good record (never `{}` and never the agent-readable view), and the

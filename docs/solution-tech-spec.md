@@ -2022,7 +2022,10 @@ waiting thread never mistakes another window's raise for "no boundary". A
 protected task-record write that meets `PermissionError` re-asserts the record
 directory's owner and mode and retries once; a second failure ends the run
 `aborted` with fault class `record_write` (status and the `run.fault` event), an
-infrastructure fault that `resume` continues. That ending never re-reads a record
+infrastructure fault that `resume` continues. A fault a condition poll left
+queued when the job ends reaches that ending whether the job core returns or
+exits with an ordinary error; the fault outranks the error, and an ordinary
+error with no fault queued is never turned into one. That ending never re-reads a record
 the failure left unreadable (the engine's record read serves the last good record,
 and the status write keeps its published `planPhase`), and engine start re-asserts
 the record directory's owner and mode before anything reads it. A resume that moves

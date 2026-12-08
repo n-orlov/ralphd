@@ -3899,6 +3899,168 @@ def test_a_record_fault_still_queued_when_the_job_ends_is_the_fault(tmp_path):
     assert sup._poll_failures == []
 
 
+# H.3: a fault already queued at shutdown reaches the ending whichever way the
+# job core leaves (it returns, or an ordinary error unwinds it).
+
+
+def _core_ending(sup, fault, *queue, error=None, state="succeeded"):
+    """Replace the job core: it queues `queue` (in order) on the supervisor's
+    own poll-failure queue, then returns `state` or raises `error`."""
+    async def core():
+        sup._poll_failures.extend(queue)
+        if error is not None:
+            raise error
+        return state
+
+    sup._run_job_core = core  # type: ignore[method-assign]
+
+
+def _fault_of(sup):
+    from ralphd.engine import privsep
+    return privsep.RecordWriteFault(sup.run.protected_tasks_file,
+                                    PermissionError(13, "denied"))
+
+
+def _fault_ending(sup, outcome) -> None:
+    status = sup.run.read_status()
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert len(_events(sup.run.root, "run.fault")) == 1
+    assert sup._poll_failures == [] and not sup._poll_futures
+
+
+@pytest.mark.parametrize("error", [
+    OSError(5, "core event append failed"), RuntimeError("core bug"),
+    ValueError("unrelated")], ids=lambda e: type(e).__name__)
+def test_a_queued_record_fault_outranks_an_ordinary_core_error(
+        tmp_path, error):
+    """The finding: the job core unwinds with an ordinary error while a
+    poll's record write fault is already queued. The fault is the ending
+    (aborted, record_write, one run.fault); the error is not."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
+               Polls(_exit(1)), Clock())
+    _core_ending(sup, None, _fault_of(sup), error=error)
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    _fault_ending(sup, outcome)
+
+
+def test_a_record_fault_queued_behind_an_ordinary_failure_outranks_the_error(
+        tmp_path):
+    """Beyond the finding: the queue holds a sibling's ordinary failure
+    first and the fault second, and the core error is a third -- still the
+    fault."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
+               Polls(_exit(1)), Clock())
+    _core_ending(sup, None, OSError(5, "event append failed"),
+                 _fault_of(sup), error=RuntimeError("core bug"))
+    _fault_ending(sup, asyncio.run(asyncio.wait_for(sup.run_job(), 30.0)))
+
+
+@pytest.mark.parametrize("queue", [(), ("ordinary",)], ids=["empty", "ordinary"])
+def test_an_ordinary_core_error_without_a_queued_fault_stays_that_error(
+        tmp_path, queue):
+    """An unrelated ordinary error is never converted into a record_write
+    fault: with nothing (or only an ordinary failure) queued it propagates
+    unchanged, emits no run.fault and records no faultClass."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
+               Polls(_exit(1)), Clock())
+    _core_ending(sup, None, *[OSError(5, "poll event failed") for _ in queue],
+                 error=OSError(5, "core event append failed"))
+    with pytest.raises(OSError, match="core event append failed"):
+        asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    assert not _events(sup.run.root, "run.fault")
+    assert sup.run.read_status().get("faultClass") is None
+    assert sup._poll_failures == [] and not sup._poll_futures
+
+
+def test_a_core_that_is_already_ending_in_the_fault_emits_one_run_fault(
+        tmp_path):
+    """Beyond the finding: the core itself raises the fault while another
+    sits in the queue -- one ending, one run.fault."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
+               Polls(_exit(1)), Clock())
+    _core_ending(sup, None, _fault_of(sup), error=_fault_of(sup))
+    _fault_ending(sup, asyncio.run(asyncio.wait_for(sup.run_job(), 30.0)))
+
+
+def test_a_cancelled_core_with_a_queued_fault_is_still_a_cancel(tmp_path):
+    """A cancel is not an ordinary error: it keeps unwinding as a cancel
+    (no record_write ending), and the polls are still abandoned."""
+    sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
+               Polls(_exit(1)), Clock())
+    _core_ending(sup, None, _fault_of(sup), error=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    assert not _events(sup.run.root, "run.fault")
+    assert sup._poll_failures == [] and not sup._poll_futures
+
+
+@pytest.mark.parametrize("ending", ["returns", "errors"])
+def test_a_real_poll_fault_queued_at_shutdown_ends_record_write_and_resumes(
+        tmp_path, monkeypatch, ending):
+    """The finding's probe shape: a real due poll exhausts both protected
+    write attempts beside an active worker and its fault sits in the real
+    queue; the job core then leaves -- by returning, or with an ordinary
+    error -- before anything raised it. Either way the run ends
+    `record_write` with one run.fault, and resume uses the committed
+    record."""
+    clock = Clock()
+    armed: dict = {}
+    polls = Polls(_exit(0, "ready"),
+                  on_call=lambda i: armed.update(on=True) if i == 1 else None)
+    sup = _sup(tmp_path / "run", {
+        "worker": [lambda s, p: _reply(_defer(_cond("30s", "5m"))),
+                   _complete_assigned, _complete_assigned],
+        "review": [_verified]}, _tasks(M, FIX), polls, clock)
+    sup._clock = clock  # type: ignore[attr-defined]
+    sup._polls = polls  # type: ignore[attr-defined]
+    _active_worker(sup, clock, polls, (31, 61, 91), [])
+    failed = _fail_record_writes_from_poll(monkeypatch, 1, armed)
+
+    queued = asyncio.Event()
+    parked = asyncio.Event()
+
+    async def leave_it_queued():
+        # Nobody raises the queued fault: the loop notes that it is there and
+        # the caller that would have raised it stops (a fault queued at the
+        # moment the core leaves), without touching the queue.
+        if sup._queued_record_write_fault():
+            queued.set()
+            await parked.wait()
+            raise asyncio.CancelledError
+
+    real_core = sup._run_job_core
+
+    async def core():
+        inner = asyncio.ensure_future(real_core())
+        seen = asyncio.ensure_future(queued.wait())
+        await asyncio.wait({inner, seen}, return_when=asyncio.FIRST_COMPLETED)
+        inner.cancel()
+        seen.cancel()
+        parked.set()
+        await asyncio.gather(inner, seen, return_exceptions=True)
+        assert sup._queued_record_write_fault() is not None
+        if ending == "errors":
+            raise OSError(5, "core event append failed")
+        return "succeeded"
+
+    sup._raise_poll_failure = leave_it_queued  # type: ignore[method-assign]
+    sup._run_job_core = core  # type: ignore[method-assign]
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    assert failed == [sup.run.protected_tasks_file] * 2
+    status = sup.run.read_status()
+    assert (outcome, status["state"], status.get("faultClass")) == (
+        "aborted", "aborted", "record_write")
+    assert len(_events(sup.run.root, "run.fault")) == 1
+    assert "deferredCondition" in _record(sup)
+    again, left = _resume_after_fault(sup, 91)
+    assert not next(t for t in left["tasks"] if t["id"] == M)[
+        "deferredCondition"].get("pollCount")
+    sup._polls.script[:] = [_exit(0, "ready")]
+    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert again.run.read_status().get("faultClass") is None
+
+
 # H.3: the fault ending never reads the record the failed write left unreadable.
 
 
