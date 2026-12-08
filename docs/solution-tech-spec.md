@@ -2043,9 +2043,10 @@ verification `stat` refused after the chmod, or a mount's second re-assertion de
 directory): the engine puts the pre-start owner, group and mode back, mounted and unmounted, in the same privilege
 window before the fault is raised, re-reading the directory and re-applying what still differs for up to three
 passes (`privsep._restore_dir_metadata`). A refusal that clears within those passes leaves the pre-start metadata; a
-refusal that outlasts them (the filesystem denying the restoring chown or chmod on every pass) leaves the directory as
-the failed step left it, for example a mount at its first repair's root-owned 0700, and the unconfirmed restore is
-logged, so the metadata is not guaranteed then. (b) A refused or interrupted privilege transition
+refusal that outlasts them (the filesystem denying the restoring chown or chmod on every pass) can leave a mix:
+each field a pass did put back keeps its pre-start value and each field still refused keeps what the failed step left
+(for example a mount still root-owned from its first repair with its pre-start mode back), and the unconfirmed restore
+is logged, so the metadata is not guaranteed then, beyond what the read-back confirmed. (b) A refused or interrupted privilege transition
 (`setresuid`/`setresgid` failing with `EAGAIN` or `EINTR`) during a startup repair, rollback or re-assertion window,
 including the raise or drop of the windows that look for the mounted record (`privsep._startup_window` given
 `originals`): `privsep._restore_after_failed_drop` and `privsep._put_back_directories` try to put the saved metadata

@@ -9274,10 +9274,12 @@ end the restore: it re-reads the directory and re-applies only what still
 differs, for up to three passes. A refusal that clears within those passes (a
 one-time `EAGAIN` or `EINTR`, for example) leaves the directory with its
 pre-start owner, group and mode. A refusal that outlasts them (the filesystem
-still denying the restoring chown or chmod on every pass) leaves the directory
-as the failed step left it, for example a mount still at the root-owned 0700 of
-its first repair, and the unconfirmed restore is logged: the directory's
-metadata is not guaranteed then.
+still denying the restoring chown or chmod on every pass) can leave a mix:
+each field a pass did put back keeps its pre-start value, and each field still
+refused keeps what the failed step left, for example a mount still root-owned
+from its first repair with its pre-start mode back. The unconfirmed restore is
+logged: the directory's metadata is not guaranteed then, beyond what the
+read-back confirmed.
 
 (b) A refused or interrupted privilege transition (`setresuid` or `setresgid`
 failing with `EAGAIN`, or interrupted with `EINTR`) during a startup repair,

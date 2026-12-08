@@ -1934,8 +1934,12 @@ def test_case_a_promises_the_metadata_only_for_a_refusal_the_rollback_outlasts(r
     near = _startup_guarantee(rel, anchor)
     case_a = near[near.index("(a) A refused chown or chmod"):near.index("(b) A refused or interrupted")]
     assert re.search(r"refusal that clears within those passes[^.]*pre-start", case_a), (rel, case_a)
-    assert re.search(r"refusal that outlasts them[^.]*leaves the directory as the failed step left it",
-                     case_a), (rel, case_a)
+    # a refusal that outlasts the passes can leave a per-field mix (an independent probe ended at
+    # root ownership with the pre-start mode), so the docs promise nothing beyond the read-back
+    assert re.search(r"refusal that outlasts them[^.]*can leave a mix", case_a), (rel, case_a)
+    assert re.search(r"each field a pass did put back keeps its pre-start value", case_a), (rel, case_a)
+    assert re.search(r"each field still\s+refused keeps what the failed step left", case_a), (rel, case_a)
+    assert not re.search(r"leaves the directory\s+as\s+the failed step left it", case_a), (rel, case_a)
     assert "unconfirmed restore is logged" in case_a, (rel, case_a)
     assert re.search(r"metadata is not guaranteed then", case_a), (rel, case_a)
     # the unconditional promises the docs made before this attempt
