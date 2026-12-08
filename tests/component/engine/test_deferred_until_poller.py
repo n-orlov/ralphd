@@ -33,6 +33,7 @@ import asyncio
 import concurrent.futures
 import errno
 import json
+import logging
 import os
 import re
 import signal
@@ -5571,3 +5572,659 @@ def test_a_status_write_whose_record_read_raises_keeps_the_published_phase(
     status = run.update_status(state="aborted", faultClass="record_write")
     assert (status["state"], status["planPhase"]) == ("aborted", before)
     assert run.read_status()["planPhase"] == before
+
+
+@pytest.mark.parametrize("original_mode", [0o750, 0o500],
+                         ids=["mode-0750", "mode-0500"])
+@pytest.mark.parametrize("denial", ["chmod-after-chown", "stat-after-chmod"])
+@pytest.mark.parametrize("occupied", [False, True], ids=["legacy", "mounted"])
+def test_a_denied_mounted_start_restores_the_directory_metadata(
+        tmp_path, monkeypatch, occupied, denial, original_mode):
+    """H.3 startup documentation (review of cure-01-01-9): the guarantee
+    that a denied start re-assertion leaves the authoritative record
+    directory's owner, group and mode as it found them holds with a record
+    mount too -- when the authority still sits in the legacy run-directory
+    directory (`legacy`), and when the mount already holds it (`mounted`) --
+    including when the failure comes after a partial change (the chown
+    landed before a denied chmod, or the chmod before a refused look).
+
+    Through the real entry point: exit 1, aborted, faultClass record_write,
+    exactly one run.fault, no hat, both task copies byte for byte as they
+    were, the directory's owner, group and mode as before, and the mount
+    stays empty when the authority never left the legacy directory. After the
+    denial clears the next start migrates or loads the original record and
+    finishes the same approach without planning."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    path = mount if occupied else legacy
+    if occupied:
+        (legacy / "tasks.json").rename(mount / "tasks.json")
+    protected = path / "tasks.json"
+    real_chmod(path, original_mode)
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, path, denial=denial)
+    original = state["owner"]
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    state["armed"] = False
+    assert state["refused"] >= 1
+    assert state["owner"] == original
+    assert os.stat(path).st_mode & 0o777 == original_mode
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    if not occupied:
+        assert not list(mount.iterdir())
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in again.runner.phases_seen
+    final = _m(json.loads((mount / "tasks.json").read_text()))
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+@pytest.mark.parametrize("occupied", [False, True], ids=["legacy", "mounted"])
+def test_a_denied_mounted_start_whose_restore_is_refused_ends_with_one_fault(
+        tmp_path, monkeypatch, occupied):
+    """Beyond the finding: when the directory also refuses having its
+    metadata put back, a start with a record mount still ends with exactly
+    one resumable record_write fault (no bare PermissionError out of the
+    entry point) and neither task copy changes."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    path = mount if occupied else legacy
+    if occupied:
+        (legacy / "tasks.json").rename(mount / "tasks.json")
+    protected = path / "tasks.json"
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(
+        monkeypatch, path, denial="chmod-after-chown", refuse_restore=True)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    state["armed"] = False
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    assert sup.run.read_status().get("faultClass") == "record_write"
+    faults = [e for e in _events(sup.run.root)[mark:]
+              if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+
+@pytest.mark.parametrize("occupied,denial,drops,dropped", [
+    (True, "none", [errno.EAGAIN], True),
+    (True, "none", [errno.EAGAIN, errno.EAGAIN], True),
+    (True, "chmod-after-chown", [errno.EAGAIN], True),
+    (False, "none", [errno.EAGAIN], True),
+    (True, "none", [errno.EPERM] * 8, False),
+    (True, "none", [("landed", errno.EINTR)], True),
+], ids=["single-closing-drop", "drop-and-redrop-refused",
+        "chmod-denied-then-drop-refused", "empty-mount-drop-refused",
+        "drop-refused-for-good", "drop-reported-failed-after-it-landed"])
+def test_an_initially_unsearchable_mount_whose_closing_drop_is_refused(
+        tmp_path, monkeypatch, occupied, denial, drops, dropped):
+    """The finding (cure-01-01-10's verifier, at 6bef56f17): the mounted
+    record's first look (`stat`) was refused with EACCES, so startup
+    repaired the mount -- nested inside the window that took the look. The
+    repair landed, then the closing drop back to the agent uid was refused
+    once with EAGAIN: it belonged to the OUTER window, so the BlockingIOError
+    escaped with the mount left (0, 0, 0700) instead of its original owner,
+    group and mode, and no new run.fault was emitted.
+
+    Through the real entry point, a refused drop after the mount's repair is
+    a failed re-assertion: the mount gets its original owner, group and mode
+    back, both task copies stay byte for byte as they were, the start ends
+    with exactly one NEW resumable record_write fault before any supervisor,
+    and the engine is back at the agent uid (real and saved root) whenever a
+    re-applied drop is let through. Beyond the finding: the first re-applied
+    drop refused too, a denied chmod before the refused drop, an EMPTY mount
+    beside a legacy authority (the mount stays empty), a drop refused every
+    time, and a drop reported failed after it took effect. The next start
+    finishes the same approach from the original record."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    if occupied:
+        (legacy / "tasks.json").rename(mount / "tasks.json")
+    protected = (mount if occupied else legacy) / "tasks.json"
+    real_chmod(mount, 0o710)
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, mount, denial=denial)
+    creds = _fake_credentials(monkeypatch, state, drops)
+    original = state["owner"]
+    looked = {"denied": 0}
+    owned_stat = os.stat
+
+    def first_look_refused(path, *a, **kw):
+        if (not looked["denied"] and isinstance(path, (str, os.PathLike))
+                and Path(path) == mount / "tasks.json"):
+            looked["denied"] += 1
+            raise PermissionError(13, "stat refused", str(path))
+        return owned_stat(path, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", first_look_refused)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    assert looked["denied"] == 1
+    assert creds["refused"] >= 1
+    assert state["chowns"][0] == (0, 0)   # the mount's repair did start
+    resting = (0, creds["agent"], 0)
+    assert (creds["ids"] == resting) is dropped
+    state["armed"] = False
+    # The repair's chown to root was put back to the original owner.
+    assert state["chowns"][1] == original
+    if occupied:
+        assert state["owner"] == original
+        assert stat.S_IMODE(os.lstat(mount).st_mode) == 0o710
+    else:
+        # An EMPTY mount, its metadata restored first, is then handed back
+        # to the agent uid by the blocked start's release (the documented
+        # hand-back: never a directory holding the record).
+        assert not list(mount.iterdir())
+        assert state["owner"] == (os.getuid(), os.getgid())
+        assert stat.S_IMODE(os.lstat(legacy).st_mode) == 0o700
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    creds["ids"] = resting   # a fresh process starts separated again
+    assert amain() == 0
+    assert creds["ids"] == resting
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in again.runner.phases_seen
+    final = _m(json.loads((mount / "tasks.json").read_text()))
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+@pytest.mark.parametrize("window", ["look", "verify", "remove"])
+def test_a_refused_drop_closing_a_startup_look_ends_with_the_named_fault(
+        tmp_path, monkeypatch, window):
+    """Beyond the finding, the same rule for the startup migration's other
+    windows: a drop refused (once, EAGAIN) at the close of the window that
+    looks for the mounted record, of the one that verifies a freshly
+    migrated copy, or of the one that removes the verified legacy copy,
+    never escapes the entry point as a bare OSError. The
+    start ends with exactly one new resumable record_write fault before any
+    supervisor, the engine is back at the agent uid, the authoritative
+    legacy record and the view are byte for byte as they were, and the next
+    start finishes the same approach."""
+    from ralphd.engine import privsep
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    source = (legacy / "tasks.json").read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    agent = privsep.agent_identity().uid
+    resting = (0, agent, 0)
+    creds = {"ids": resting, "refused": 0, "armed": False}
+    real_presence, real_loads = privsep._record_presence, json.loads
+
+    def presence(path):
+        if window == "look":
+            creds["armed"] = True
+        return real_presence(path)
+
+    def loads(text, *a, **kw):
+        if window == "verify" and creds.get("migrating"):
+            creds["armed"] = True
+        return real_loads(text, *a, **kw)
+
+    real_write = privsep.write_protected_tasks_json
+    real_rmtree = privsep.shutil.rmtree
+
+    def rmtree(path, *a, **kw):
+        if window == "remove" and Path(path) == legacy:
+            creds["armed"] = True
+        return real_rmtree(path, *a, **kw)
+
+    def write(*a, **kw):
+        real_write(*a, **kw)
+        creds["migrating"] = True
+
+    def setresuid(r, e, s):
+        if e == agent and creds["armed"] and not creds["refused"]:
+            creds["refused"] += 1
+            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        creds["ids"] = (r, e, s)
+
+    monkeypatch.setattr(privsep, "_record_presence", presence)
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", write)
+    monkeypatch.setattr(privsep.json, "loads", loads)
+    monkeypatch.setattr(privsep.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(os, "setresuid", setresuid)
+    monkeypatch.setattr(os, "getresuid", lambda: creds["ids"])
+    monkeypatch.setattr(os, "chown", lambda *a, **kw: None)
+    monkeypatch.setattr(privsep, "separated", lambda: creds["ids"] == resting)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    assert creds["refused"] == 1
+    assert creds["ids"] == resting
+    if window == "remove":
+        # Removed only after the mounted copy verified as this record.
+        assert not legacy.exists()
+        assert json.loads((mount / "tasks.json").read_text()) == json.loads(
+            source)
+    else:
+        assert (legacy / "tasks.json").read_bytes() == source
+    if window == "look":
+        assert sup.run.tasks_file.read_bytes() == view
+        assert not list(mount.iterdir())
+    else:
+        # The migrating write had already committed the mounted copy and
+        # refreshed the view from the authoritative record; the legacy
+        # source is kept unless it was removed after verifying.
+        assert json.loads(sup.run.tasks_file.read_text()) == json.loads(
+            source)
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    creds["armed"] = False
+    creds["refused"] = 1   # no further refusals
+    assert amain() == 0
+    assert len(built) == 1
+    status = built[0].run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in built[0].runner.phases_seen
+
+
+def test_a_refused_drop_after_a_failed_startup_read_back_is_the_named_fault(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the migrated copy fails its read-back (its own
+    `record_write` fault, raised inside the window) AND the drop closing
+    that window is refused once while the fault propagates. The start still
+    ends with exactly one new record_write fault (never a bare OSError out
+    of the entry point), the engine is back at the agent uid, the legacy
+    record is kept byte for byte, and the next start finishes the same
+    approach."""
+    from ralphd.engine import privsep
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    source = (legacy / "tasks.json").read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    agent = privsep.agent_identity().uid
+    resting = (0, agent, 0)
+    creds = {"ids": resting, "refused": 0, "armed": False}
+    real_write, real_loads = privsep.write_protected_tasks_json, json.loads
+
+    def write(*a, **kw):
+        real_write(*a, **kw)
+        creds["armed"] = True   # the next read-back fails, then the drop
+
+    def loads(text, *a, **kw):
+        if creds["armed"] and not creds["refused"]:
+            raise ValueError("read-back does not parse")
+        return real_loads(text, *a, **kw)
+
+    def setresuid(r, e, s):
+        if e == agent and creds["armed"] and not creds["refused"]:
+            creds["refused"] += 1
+            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        creds["ids"] = (r, e, s)
+
+    monkeypatch.setattr(privsep, "write_protected_tasks_json", write)
+    monkeypatch.setattr(privsep.json, "loads", loads)
+    monkeypatch.setattr(os, "setresuid", setresuid)
+    monkeypatch.setattr(os, "getresuid", lambda: creds["ids"])
+    monkeypatch.setattr(os, "chown", lambda *a, **kw: None)
+    monkeypatch.setattr(privsep, "separated", lambda: creds["ids"] == resting)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    assert creds["refused"] == 1
+    assert creds["ids"] == resting
+    assert (legacy / "tasks.json").read_bytes() == source
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    creds["armed"] = False
+    assert amain() == 0
+    assert len(built) == 1
+    status = built[0].run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in built[0].runner.phases_seen
+
+
+@pytest.mark.parametrize("second", ["verify-stat", "chmod", "look", "drop",
+                                    "raise", "raise-twice", "window-raise"],
+                         ids=["finding-verification-stat-refused",
+                              "second-chmod-denied", "second-look-refused",
+                              "second-closing-drop-refused",
+                              "second-privilege-raise-refused",
+                              "second-raise-refused-twice",
+                              "look-window-raise-refused"])
+def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
+        tmp_path, monkeypatch, second):
+    """The finding (cure-01-01-10's verifier, at 92a0cb78a): the occupied
+    mount's first look at its record (`stat`) was refused, so startup
+    repaired the mount (uid 1000, gid 4242, mode 0710 -> root, 0700) and
+    that repair succeeded; the start then re-asserted the mount again and
+    that second re-assertion's verification `stat` was refused. It rolled
+    back only to its OWN snapshot, the first repair's result, leaving the
+    mount root-owned 0700 -- not as the start found it.
+
+    Through the real entry point, a failed re-assertion puts back what the
+    directory had when the start FIRST re-asserted it: exit 1, aborted,
+    faultClass record_write, exactly one new run.fault, no supervisor, both
+    task copies byte for byte as they were, the mount's owner, group and
+    mode as found. Beyond the finding: the second repair's chmod denied, the
+    second re-assertion unable even to look at the mount (it changes
+    nothing itself, and the first repair's change is still put back), and
+    the drop closing the second re-assertion's window refused once (the
+    engine is back at the agent uid). The next start finishes the same
+    approach from the original record without planning.
+
+    The finding of cure-01-01-10's verifier at 9464cb310 and two cases of
+    its rule: the privilege RAISE that opens the second re-assertion's
+    window is refused (an EAGAIN from `setresuid`, before anything of that
+    window ran), once or twice running; and the raise opening the window
+    that looks at the record again right after the first repair is refused.
+    The first repair's change is still put back, in a window of its own once
+    privilege is available again, and the engine is left at the agent
+    uid."""
+    from ralphd.engine import privsep
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    (legacy / "tasks.json").rename(mount / "tasks.json")
+    protected = mount / "tasks.json"
+    real_chmod(mount, 0o710)
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, mount, denial="none")
+    creds = _fake_credentials(monkeypatch, state, [])
+    original = state["owner"]
+    fault = {"armed": False, "first_look": 0, "denied": 0, "reasserts": 0,
+             "window": False}
+    owned_stat, owned_lstat = os.stat, os.lstat
+    owned_chmod, live_setresuid = os.chmod, os.setresuid
+    real_reassert = privsep._reassert_record_dir
+
+    def is_mount(path) -> bool:
+        return isinstance(path, (str, os.PathLike)) and Path(path) == mount
+
+    def reassert(path, *a, **kw):
+        if Path(path) == mount:
+            fault["reasserts"] += 1
+            # Arm only the start's SECOND re-assertion of the mount.
+            fault["armed"] = fault["reasserts"] == 2 and fault["first_look"]
+        try:
+            return real_reassert(path, *a, **kw)
+        finally:
+            fault["armed"] = False
+            # The first repair has landed: the next window to open is the
+            # one that looks at the record again.
+            fault["window"] = (second == "window-raise"
+                               and fault["reasserts"] == 1)
+
+    def stat_(path, *a, **kw):
+        if (not fault["first_look"] and isinstance(path, (str, os.PathLike))
+                and Path(path) == protected):
+            fault["first_look"] += 1
+            raise PermissionError(13, "stat refused", str(path))
+        if (fault["armed"] and second == "verify-stat" and is_mount(path)
+                and stat.S_IMODE(owned_lstat(path).st_mode) == 0o700):
+            fault["denied"] += 1
+            raise PermissionError(13, "stat refused", str(path))
+        return owned_stat(path, *a, **kw)
+
+    def lstat_(path, *a, **kw):
+        if (fault["armed"] and second == "look" and is_mount(path)
+                and fault["denied"] < 2):
+            fault["denied"] += 1   # _reassert_record_dir's look, then its own
+            raise PermissionError(13, "lstat refused", str(path))
+        return owned_lstat(path, *a, **kw)
+
+    def chmod_(path, mode, *a, **kw):
+        if (fault["armed"] and second == "chmod" and is_mount(path)
+                and mode == 0o700):
+            fault["denied"] += 1
+            raise PermissionError(13, "chmod refused", str(path))
+        return owned_chmod(path, mode, *a, **kw)
+
+    def setresuid_(r, e, s):
+        if (fault["armed"] and second == "drop" and e == creds["agent"]
+                and not fault["denied"]):
+            fault["denied"] += 1
+            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        raising = (r, e, s) == (0, 0, 0)
+        if (fault["armed"] and raising and fault["denied"]
+                < {"raise": 1, "raise-twice": 2}.get(second, 0)):
+            fault["denied"] += 1   # the raise opening the window, refused
+            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        if fault["window"] and raising and not fault["denied"]:
+            fault["denied"] += 1
+            raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        return live_setresuid(r, e, s)
+
+    monkeypatch.setattr(privsep, "_reassert_record_dir", reassert)
+    monkeypatch.setattr(os, "stat", stat_)
+    monkeypatch.setattr(os, "lstat", lstat_)
+    monkeypatch.setattr(os, "chmod", chmod_)
+    monkeypatch.setattr(os, "setresuid", setresuid_)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    assert fault["first_look"] == 1
+    assert fault["reasserts"] == (1 if second == "window-raise" else 2)
+    assert fault["denied"] == (2 if second in ("look", "raise-twice") else 1)
+    # The first repair did land: root, before anything was put back.
+    assert state["chowns"][0] == (0, 0)
+    state["armed"] = False
+    assert state["owner"] == original
+    assert stat.S_IMODE(owned_lstat(mount).st_mode) == 0o710
+    assert creds["ids"] == (0, creds["agent"], 0)
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    fault["reasserts"] = 99   # the next start's re-assertions are let through
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert "planning" not in again.runner.phases_seen
+    final = _m(json.loads((mount / "tasks.json").read_text()))
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+@pytest.mark.parametrize("case", ["second-chmod", "legacy-stat", "mounted-chown"],
+                         ids=["finding-second-chmod-and-rollback-denied",
+                              "legacy-verify-stat-and-restore-refused",
+                              "mounted-chown-back-refused"])
+def test_a_refusal_that_outlasts_the_rollback_leaves_metadata_but_one_fault(
+        tmp_path, monkeypatch, caplog, case):
+    """The finding (cure-01-01-11's verifier, at d5ff2d3f1): with every
+    privilege transition working, the occupied mount's first repair set it
+    root-owned 0700, then the second re-assertion's chmod and all three
+    rollback chmods were refused (EACCES). The docs promised the pre-start
+    mode back; the mount stayed 0700. A standing filesystem refusal can
+    outlast the rollback's passes, so the start's guarantee is the fault,
+    not the metadata: exit 1, aborted, faultClass record_write, exactly one
+    run.fault, no supervisor, both task copies byte for byte, the failed
+    restore logged -- and once the refusal clears, the next start resumes
+    the same approach from the original record without planning.
+
+    Two more cases of that rule: no record mount, the chown and chmod
+    landed, the verification stat and every restoring chown and chmod
+    refused (the directory stays root-owned 0700); and a mounted record
+    whose repair chmod is denied after the chown landed and whose chown
+    back is refused for good (the mount stays root-owned, mode as found)."""
+    from ralphd.engine import privsep
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    if case == "legacy-stat":
+        path = legacy
+    else:
+        path = _mount(tmp_path, monkeypatch)
+        (legacy / "tasks.json").rename(path / "tasks.json")
+    protected = path / "tasks.json"
+    real_chmod(path, 0o710)
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    denial = {"second-chmod": "none", "legacy-stat": "stat-after-chmod",
+              "mounted-chown": "chmod-after-chown"}[case]
+    state = _virtual_record_dir_owner(monkeypatch, path, denial=denial,
+                                      refuse_restore=case != "second-chmod")
+    original = state["owner"]
+    fault = {"first_look": 0, "reasserts": 0, "persist": False, "denied": 0}
+    owned_stat, owned_chmod = os.stat, os.chmod
+    real_reassert = privsep._reassert_record_dir
+
+    def reassert(p, *a, **kw):
+        if case == "second-chmod" and Path(p) == path:
+            fault["reasserts"] += 1
+            # From the start's SECOND re-assertion of the mount on, every
+            # chmod of it is refused: the repair's and the rollback's.
+            if fault["reasserts"] == 2 and fault["first_look"]:
+                fault["persist"] = True
+        return real_reassert(p, *a, **kw)
+
+    def stat_(p, *a, **kw):
+        if (case == "second-chmod" and not fault["first_look"]
+                and isinstance(p, (str, os.PathLike))
+                and Path(p) == protected):
+            fault["first_look"] += 1
+            raise PermissionError(13, "stat refused", str(p))
+        return owned_stat(p, *a, **kw)
+
+    def chmod_(p, mode, *a, **kw):
+        if (fault["persist"] and isinstance(p, (str, os.PathLike))
+                and Path(p) == path):
+            fault["denied"] += 1
+            raise PermissionError(13, "chmod refused", str(p))
+        return owned_chmod(p, mode, *a, **kw)
+
+    monkeypatch.setattr(privsep, "_reassert_record_dir", reassert)
+    monkeypatch.setattr(os, "stat", stat_)
+    monkeypatch.setattr(os, "chmod", chmod_)
+    mark = len(_events(sup.run.root))
+
+    with caplog.at_level(logging.ERROR, logger="ralphd"):
+        assert amain() == 1
+    fault["persist"] = False
+    state["armed"] = False
+    assert any("could not restore the owner, group and mode" in r.getMessage()
+               for r in caplog.records)
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if case == "second-chmod":
+        # The repair's chmod and all three rollback passes, refused.
+        assert fault["first_look"] == 1 and fault["denied"] >= 4
+        assert state["chowns"][0] == (0, 0)
+        assert mode == 0o700            # not the 0710 the start found
+    elif case == "legacy-stat":
+        assert state["refused"] >= 2
+        assert state["owner"] == (0, 0) and mode == 0o700
+    else:
+        assert state["refused"] >= 2
+        assert state["owner"] == (0, 0) and mode == 0o710
+    assert (state["owner"], mode) != (original, 0o710)   # partly changed
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    faults = [e for e in _events(sup.run.root)[mark:]
+              if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    fault["reasserts"] = 99   # the refusal has cleared
+    mark = len(_events(sup.run.root))
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert not [e for e in _events(again.run.root)[mark:]
+                if _event_type(e) == "run.fault"]
+    assert "planning" not in again.runner.phases_seen
+    final = _m(json.loads((path / "tasks.json").read_text()))
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)

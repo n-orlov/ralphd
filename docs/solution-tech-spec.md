@@ -2028,17 +2028,36 @@ exits with an ordinary error; the fault outranks the error, and an ordinary
 error with no fault queued is never turned into one. That ending never re-reads a record
 the failure left unreadable (the engine's record read serves the last good record,
 and the status write keeps its published `planPhase`), and engine start re-asserts
-the record directory's owner and mode before anything reads it (a denied
-re-assertion, or a directory that cannot even be inspected, ends the start with the same `record_write` fault whether or not a
-record mount exists, leaving the record and the view untouched, the record's
-directory included: such a start hands back to the agent uid only an empty record
-mount, never the directory holding the record; without a mount the re-assertion is all or nothing for the
-directory's owner, group and mode: a failure after the chown or the chmod already landed puts the original
-metadata back, in the same privilege window, before the fault is raised, re-reading the directory
-and re-applying what still differs for up to three passes, so a transiently refused restore is retried
-until it reads back; a refused drop back to the agent uid at the window's close is a failed re-assertion
-too: `privsep._restore_after_failed_drop` restores the directory under the raise the refused drop left
-held and re-applies the drop, so the uid boundary is restored rather than left at root). A resume that moves
+the record directory's owner and mode before anything reads it. A denied
+re-assertion, or a directory that cannot even be inspected, ends the start with the same `record_write` fault
+whether or not a record mount exists, and such a start hands back to the agent uid only an empty record mount,
+never the directory holding the record. The re-assertion of any record directory (the mount, the run-directory
+one a mounted start still migrates from, or the run-directory one when there is no mount;
+`privsep._reassert_record_dir`) reads the directory's owner, group and mode first. A mount whose record cannot be
+looked at is repaired in a window of its own, never nested inside the look, a failed repair of it ends the start,
+and it is re-asserted a second time before the start goes on; `migrate_task_record` keeps one per-start
+`originals` map, so "original" is what the directory had when the start first re-asserted it, never the first
+repair's root-owned 0700. What a failed re-assertion leaves on the directory comes in exactly two cases.
+(a) A refused chown or chmod, with privilege transitions working (a chmod denied after the chown landed, a
+verification `stat` refused after the chmod, or a mount's second re-assertion denied or unable to look at the
+directory): the engine puts the pre-start owner, group and mode back, mounted and unmounted, in the same privilege
+window before the fault is raised, re-reading the directory and re-applying what still differs for up to three
+passes (`privsep._restore_dir_metadata`). A refusal that clears within those passes leaves the pre-start metadata; a
+refusal that outlasts them (the filesystem denying the restoring chown or chmod on every pass) can leave a mix:
+each field a pass did put back keeps its pre-start value and each field still refused keeps what the failed step left
+(for example a mount still root-owned from its first repair with its pre-start mode back), and the unconfirmed restore
+is logged, so the metadata is not guaranteed then, beyond what the read-back confirmed. (b) A refused or interrupted privilege transition
+(`setresuid`/`setresgid` failing with `EAGAIN` or `EINTR`) during a startup repair, rollback or re-assertion window,
+including the raise or drop of the windows that look for the mounted record (`privsep._startup_window` given
+`originals`): `privsep._restore_after_failed_drop` and `privsep._put_back_directories` try to put the saved metadata
+back and to re-apply the drop (up to three immediate attempts each), but the directory's metadata may be left
+partly changed and the effective uid may be left at root rather than the agent uid; this corner is tracked as
+GH #355. In both cases startup ends before any supervisor or planner with exactly one resumable `record_write`
+fault, never a bare error, both task copies are left byte for byte as they were, and a later start re-asserts the
+directory and resumes the same approach once privilege is available. The read-back of a migrated copy and the
+legacy removal windows put back no directory metadata: the mount already holds the committed record and keeps the
+repair, a mounted copy that already committed stays committed, and the run-directory record it came from is kept
+unless it was already removed after the mounted copy verified. A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it
