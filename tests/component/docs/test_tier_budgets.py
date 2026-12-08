@@ -1524,7 +1524,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # re-assertion without a record mount) -> fast 12519.
     # cure-01-02-2 retry: +6 nodes in the same module (an uninspectable record
     # directory at startup, with and without a mount) -> fast 12525.
-    "fast": {"tests": 12525, "modules": 651},
+    # cure-01-02-2 retry 2: +11 nodes in the same module (a blocked start under a
+    # fake uid boundary leaves the record's directory as it found it, with and without
+    # a mount; only an empty mount is handed back; an uninspectable release) -> fast 12536.
+    "fast": {"tests": 12536, "modules": 651},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1580,7 +1583,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task cure-01-02-2: +5 nodes in test_deferred_until_poller.py (a denied startup
     # re-assertion without a record mount) -> smoke 10422.
     # cure-01-02-2 retry: +6 nodes in the same module -> smoke 10428.
-    "smoke": {"tests": 10428, "modules": 520},
+    # cure-01-02-2 retry 2: +11 nodes in the same module (a blocked start under a
+    # fake uid boundary leaves the record's directory as it found it, with and without
+    # a mount; only an empty mount is handed back; an uninspectable release) -> smoke 10439.
+    "smoke": {"tests": 10439, "modules": 520},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1864,7 +1870,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task cure-01-02-2: +5 nodes in test_deferred_until_poller.py (a denied startup
     # re-assertion without a record mount) -> component 10844.
     # cure-01-02-2 retry: +6 nodes in the same module -> component 10850.
-    "component": {"tests": 10850, "modules": 566},
+    # cure-01-02-2 retry 2: +11 nodes in the same module (a blocked start under a
+    # fake uid boundary leaves the record's directory as it found it, with and without
+    # a mount; only an empty mount is handed back; an uninspectable release) -> component 10861.
+    "component": {"tests": 10861, "modules": 566},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

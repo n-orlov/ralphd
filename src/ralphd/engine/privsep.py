@@ -1079,7 +1079,15 @@ def release_protected_tasks_dir(run) -> None:
     if agent is None:
         return
     protected_dir = protected_tasks_dir(run.root)
-    if not protected_dir.is_dir():
+    try:
+        if not protected_dir.is_dir():
+            return
+    except OSError as exc:
+        # H.3: a directory this process cannot even look at is not one it
+        # can hand back either -- best effort at exit, never a bare error
+        # out of the shutdown funnel.
+        log.warning("could not inspect %s to release it to the agent uid: "
+                    "%r", protected_dir, exc)
         return
     with root_for_write():
         try:
@@ -1091,6 +1099,37 @@ def release_protected_tasks_dir(run) -> None:
         except OSError as exc:  # pragma: no cover - best effort at exit
             log.warning("could not release %s back to the agent uid: %r",
                         protected_dir, exc)
+
+
+def release_unseeded_record_mount(run) -> None:
+    """The release a start whose record migration was blocked
+    (`RecordWriteFault` out of `migrate_task_record`) runs instead of
+    `release_protected_tasks_dir`: it hands back the record MOUNT only, and
+    only while it holds no record file -- an unseeded mount the migration may
+    have re-protected, so a host-side `ralphctl rm` can still remove it.
+
+    H.3: a blocked start leaves the committed record exactly as it found it.
+    Without a record mount the record's directory IS the run-dir location,
+    and handing it back would chown the record to the agent and widen both
+    modes (0600 -> 0644, 0700 -> 0755); a mount that still holds a record
+    (one the start could not rule out) is the record's directory too. Neither
+    is touched here. Best effort and never raises: a mount that cannot be
+    inspected is left alone.
+    """
+    if not separated() or agent_identity() is None:
+        return
+    record_dir = task_record_dir()
+    if record_dir is None:
+        return
+    with root_for_write():
+        try:
+            if any(True for _ in record_dir.iterdir()):
+                return
+        except OSError as exc:
+            log.warning("could not inspect the record mount %s; left as it "
+                        "is: %r", record_dir, exc)
+            return
+    release_protected_tasks_dir(run)
 
 
 # --------------------------------------------------------------------------

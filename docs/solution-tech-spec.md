@@ -2030,7 +2030,9 @@ the failure left unreadable (the engine's record read serves the last good recor
 and the status write keeps its published `planPhase`), and engine start re-asserts
 the record directory's owner and mode before anything reads it (a denied
 re-assertion, or a directory that cannot even be inspected, ends the start with the same `record_write` fault whether or not a
-record mount exists, leaving the record and the view untouched). A resume that moves
+record mount exists, leaving the record and the view untouched, the record's
+directory included: such a start hands back to the agent uid only an empty record
+mount, never the directory holding the record). A resume that moves
 a record from the run-directory location into an empty record mount repairs that
 directory first and seeds the mount from the agent-readable view only when the
 authoritative record is known to be absent (no directory or file), never when it

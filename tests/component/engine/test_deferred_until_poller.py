@@ -4666,6 +4666,219 @@ def test_a_denied_reassertion_without_a_mount_touches_neither_copy(
     assert (legacy / "tasks.json").read_bytes() == source
 
 
+def _fake_uid_boundary(monkeypatch, legacy: Path, denial: str, deny: dict):
+    """A fake uid boundary (no root needed): `separated()` is True, the agent
+    is this process's own uid, `setresuid` is a no-op, and a chown to root is
+    recorded instead of performed (a chown to the agent's own uid is real).
+    While `deny["on"]`, `legacy` refuses `denial`: "chown-eperm" (the
+    verifier's probe: its repair's chown to root), "chmod-eacces" (its
+    repair's chmod) or "stat-eacces" (every stat of it). Returns the list of
+    (path, uid) every chown was asked for."""
+    from ralphd.engine import privsep
+    from types import SimpleNamespace
+    uid, gid = os.getuid(), os.getgid()
+    chowns: list[tuple[Path, int]] = []
+    real_chown, real_chmod = os.chown, os.chmod
+    monkeypatch.setattr(privsep, "separated", lambda: True)
+    monkeypatch.setattr(privsep, "agent_identity",
+                        lambda: SimpleNamespace(name="agent", uid=uid,
+                                                gid=gid))
+    monkeypatch.setattr(os, "setresuid", lambda r, e, s: None)
+
+    def chown(path, u, g, *a, **kw):
+        chowns.append((Path(path), u))
+        if deny["on"] and denial == "chown-eperm" and Path(path) == legacy:
+            deny["refused"] += 1
+            raise PermissionError(1, "chown refused", str(path))
+        if u == 0:
+            return None
+        return real_chown(path, u, g, *a, **kw)
+
+    def chmod(path, mode, *a, **kw):
+        if deny["on"] and denial == "chmod-eacces" and Path(path) == legacy:
+            deny["refused"] += 1
+            raise PermissionError(13, "chmod refused", str(path))
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(os, "chown", chown)
+    monkeypatch.setattr(os, "chmod", chmod)
+    if denial == "stat-eacces":
+        fake_stat, fake_lstat = _deny_inspection(legacy, "stat-eacces", deny)
+        monkeypatch.setattr(os, "stat", fake_stat)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+    return chowns
+
+
+@pytest.mark.parametrize("mounted,denial", [
+    (False, "chown-eperm"), (False, "stat-eacces"), (False, "chmod-eacces"),
+    (True, "chown-eperm"), (True, "stat-eacces"), (True, "chmod-eacces")],
+    ids=["no-mount-chown-eperm", "no-mount-stat-eacces",
+         "no-mount-chmod-eacces", "mount-chown-eperm", "mount-stat-eacces",
+         "mount-chmod-eacces"])
+def test_a_blocked_start_under_the_uid_boundary_leaves_the_record_untouched(
+        tmp_path, monkeypatch, mounted, denial):
+    """The finding (cure-01-02-2's verifier, at b28ff9eea): under a fake uid
+    boundary, with no record mount, a start whose re-assertion of the record
+    directory is denied recorded the record_write fault -- but its fault
+    cleanup then handed the record's directory back to the agent: the record
+    chowned to the agent and widened 0600 -> 0644, the directory 0700 ->
+    0755. With the directory's stat denied, that cleanup's own check raised a
+    bare PermissionError out of the real entry point after the fault was
+    recorded. The mounted start did neither.
+
+    Through the real entry point, with or without a mount, the blocked start
+    now returns exit 1 (no exception), aborted, faultClass record_write,
+    exactly one run.fault, no supervisor built; the committed record keeps
+    its bytes, its mode (0600) and its directory's mode (0700), nothing is
+    chowned to the agent inside that directory, and the view is unchanged.
+    Only an EMPTY record mount is handed back to the agent. Once the denial
+    clears, the next start (still under the boundary) loads that record on
+    the same approach without planning.
+    Beyond the finding: a denied chmod (EACCES) in place of the chown, and the
+    mounted counterpart of every denial."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    mount = _mount(tmp_path, monkeypatch) if mounted else None
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    source = (legacy / "tasks.json").read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    polled = len(sup._polls.calls)
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    deny = {"on": True, "refused": 0}
+    agent = os.getuid()
+    chowns = _fake_uid_boundary(monkeypatch, legacy, denial, deny)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    deny["on"] = False
+    assert deny["refused"] >= 1
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass"), status["verdict"]) == (
+        "aborted", "record_write", "unverified")
+    assert status["endedAt"] and "record_write" in status["reason"]
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+    assert not [e for e in new if _event_type(e) in (
+        "iteration", "iteration.start", "phase", "task.status")]
+    assert os.stat(legacy).st_mode & 0o777 == 0o700
+    assert os.stat(legacy / "tasks.json").st_mode & 0o777 == 0o600
+    assert (legacy / "tasks.json").read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    assert not [p for p, u in chowns if u == agent and (
+        p == legacy or legacy in p.parents)]
+    if mount is not None:
+        assert list(mount.iterdir()) == []
+        assert (mount, agent) in chowns
+        assert os.stat(mount).st_mode & 0o777 == 0o755
+
+    mark = len(_events(sup.run.root))
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    assert not [e for e in new if _event_type(e) == "run.fault"]
+    assert "planning" not in again.runner.phases_seen
+    assert again.runner.phases_seen.count("worker") >= 1
+    assert len(sup._polls.calls) == polled
+    record = (mount if mount is not None else legacy) / "tasks.json"
+    final = _m(json.loads(record.read_text()))
+    assert final["status"] == "completed"
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+    assert "deferredCondition" not in final and "deferredUntil" not in final
+
+
+@pytest.mark.parametrize("layout", ["no-mount", "mount-holding-a-record",
+                                    "uninspectable-mount", "empty-mount"])
+def test_the_blocked_start_release_hands_back_only_an_empty_mount(
+        tmp_path, monkeypatch, layout):
+    """Beyond the finding, at the release a blocked start runs: a directory
+    that holds the committed record -- the run-dir record directory with no
+    mount, or a mount that still holds a record -- keeps its owner and both
+    modes, and a mount that cannot be inspected is left alone without an
+    error; only an empty mount is handed back to the agent (0755)."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    atomic_write_json(legacy / "tasks.json",
+                      {"version": 1, "tasks": _tasks(M, FIX)})
+    os.chmod(legacy / "tasks.json", 0o600)
+    os.chmod(legacy, 0o700)
+    monkeypatch.delenv(privsep.TASK_RECORD_DIR_ENV, raising=False)
+    monkeypatch.setattr(privsep, "DEFAULT_TASK_RECORD_DIR",
+                        tmp_path / "no-such-mount")
+    held = legacy
+    if layout != "no-mount":
+        mount = _mount(tmp_path, monkeypatch)
+        os.chmod(mount, 0o700)
+        if layout == "mount-holding-a-record":
+            atomic_write_json(mount / "tasks.json",
+                              {"version": 1, "tasks": _tasks(M)})
+            os.chmod(mount / "tasks.json", 0o600)
+            held = mount
+    deny = {"on": layout == "uninspectable-mount", "refused": 0}
+    chowns = _fake_uid_boundary(
+        monkeypatch, tmp_path / "record-mount", "stat-eacces", deny)
+    real_iterdir = Path.iterdir
+
+    def iterdir(self):
+        if deny["on"] and self == tmp_path / "record-mount":
+            deny["refused"] += 1
+            raise PermissionError(13, "listing refused", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    privsep.release_unseeded_record_mount(RunDir(root))
+    deny["on"] = False
+    for d in {legacy, held}:
+        assert os.stat(d).st_mode & 0o777 == 0o700
+        assert os.stat(d / "tasks.json").st_mode & 0o777 == 0o600
+    if layout == "empty-mount":
+        assert chowns == [(tmp_path / "record-mount", os.getuid())]
+        assert os.stat(tmp_path / "record-mount").st_mode & 0o777 == 0o755
+    else:
+        assert chowns == []
+    if layout == "uninspectable-mount":
+        assert deny["refused"] >= 1
+        assert os.stat(tmp_path / "record-mount").st_mode & 0o777 == 0o700
+
+
+def test_the_shutdown_release_of_an_uninspectable_directory_does_not_raise(
+        tmp_path, monkeypatch):
+    """Beyond the finding: the shutdown funnel's own release
+    (`release_protected_tasks_dir`) of a record directory whose stat is
+    denied logs and returns -- never a bare PermissionError out of the
+    engine's exit -- and changes nothing."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    atomic_write_json(legacy / "tasks.json",
+                      {"version": 1, "tasks": _tasks(M, FIX)})
+    os.chmod(legacy / "tasks.json", 0o600)
+    os.chmod(legacy, 0o700)
+    monkeypatch.delenv(privsep.TASK_RECORD_DIR_ENV, raising=False)
+    monkeypatch.setattr(privsep, "DEFAULT_TASK_RECORD_DIR",
+                        tmp_path / "no-such-mount")
+    deny = {"on": True, "refused": 0}
+    chowns = _fake_uid_boundary(monkeypatch, legacy, "stat-eacces", deny)
+    privsep.release_protected_tasks_dir(RunDir(root))
+    deny["on"] = False
+    assert deny["refused"] >= 1
+    assert chowns == []
+    assert os.stat(legacy).st_mode & 0o777 == 0o700
+    assert os.stat(legacy / "tasks.json").st_mode & 0o777 == 0o600
+
+
 def test_a_start_without_a_mount_or_a_record_directory_is_not_a_fault(
         tmp_path, monkeypatch):
     """Beyond the finding: a fresh run dir (no record directory to

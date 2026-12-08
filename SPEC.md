@@ -3435,7 +3435,10 @@ behind the mount lives under `config_root()`, bind-mounted READ-ONLY at
 already deletes `config_root(run_id)` so `ralphctl rm --force` and the hub's
 `DELETE /api/runs/<id>` take it with the rest of the run's state, and
 `privsep.release_protected_tasks_dir` hands it back to the agent uid at the
-engine's own shutdown funnel so those unprivileged deletes can. A run dir
+engine's own shutdown funnel so those unprivileged deletes can; a start whose
+record migration is blocked runs `privsep.release_unseeded_record_mount`
+instead, which hands back only an empty mount and leaves any directory holding
+the record as it found it. A run dir
 created before this move is lifted into the mount once, at engine startup,
 by `privsep.migrate_task_record()` — before the API listens and before any
 iteration exists — and the superseded copy is removed rather than left as a
@@ -9239,9 +9242,12 @@ reads it, the run-directory location included when there is no record mount.
 A re-assertion that is denied, or a record directory that cannot even be
 inspected (its `stat` or `lstat` refused), ends the start the same way with or
 without a mount: before any hat runs it ends `aborted` with `faultClass: "record_write"`
-and one `run.fault`, exits non-zero, and leaves the committed record and the
-agent-readable view untouched, so a later start whose repair succeeds loads
-that record on the same approach. The resumed episode starts without the
+and one `run.fault`, exits non-zero without raising, and leaves the committed
+record and the agent-readable view untouched: their bytes, the record's owner
+and mode, and its directory's owner and mode. Such a start hands back to the
+agent uid only an empty record mount, never a directory that holds the record
+(the run-directory location when there is no mount), so a later start whose
+repair succeeds loads that record on the same approach. The resumed episode starts without the
 `faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record
