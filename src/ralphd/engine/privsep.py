@@ -1050,7 +1050,9 @@ def _reassert_record_dir(path: Path,
     A denied chmod after the chown landed (or the other way round) is put
     back on that directory in the same window before the failure is raised,
     so a start that ends on a `record_write` fault leaves the directory's
-    owner, group and mode as it found them, mount or no mount. A directory
+    owner, group and mode as it found them, mount or no mount -- unless the
+    restore is itself refused on every pass (`_restore_dir_metadata`), which
+    is logged and leaves what the failed step left. A directory
     that is absent, or an entry that is not a directory (a planted file or
     link), has no metadata to put back: the ordinary repair recreates it.
 

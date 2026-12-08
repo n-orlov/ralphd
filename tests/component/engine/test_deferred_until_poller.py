@@ -33,6 +33,7 @@ import asyncio
 import concurrent.futures
 import errno
 import json
+import logging
 import os
 import re
 import signal
@@ -6104,4 +6105,126 @@ def test_a_failed_second_mount_reassertion_restores_the_startup_metadata(
     assert status.get("approach") == before.get("approach")
     assert "planning" not in again.runner.phases_seen
     final = _m(json.loads((mount / "tasks.json").read_text()))
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+@pytest.mark.parametrize("case", ["second-chmod", "legacy-stat", "mounted-chown"],
+                         ids=["finding-second-chmod-and-rollback-denied",
+                              "legacy-verify-stat-and-restore-refused",
+                              "mounted-chown-back-refused"])
+def test_a_refusal_that_outlasts_the_rollback_leaves_metadata_but_one_fault(
+        tmp_path, monkeypatch, caplog, case):
+    """The finding (cure-01-01-11's verifier, at d5ff2d3f1): with every
+    privilege transition working, the occupied mount's first repair set it
+    root-owned 0700, then the second re-assertion's chmod and all three
+    rollback chmods were refused (EACCES). The docs promised the pre-start
+    mode back; the mount stayed 0700. A standing filesystem refusal can
+    outlast the rollback's passes, so the start's guarantee is the fault,
+    not the metadata: exit 1, aborted, faultClass record_write, exactly one
+    run.fault, no supervisor, both task copies byte for byte, the failed
+    restore logged -- and once the refusal clears, the next start resumes
+    the same approach from the original record without planning.
+
+    Two more cases of that rule: no record mount, the chown and chmod
+    landed, the verification stat and every restoring chown and chmod
+    refused (the directory stays root-owned 0700); and a mounted record
+    whose repair chmod is denied after the chown landed and whose chown
+    back is refused for good (the mount stays root-owned, mode as found)."""
+    from ralphd.engine import privsep
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    if case == "legacy-stat":
+        path = legacy
+    else:
+        path = _mount(tmp_path, monkeypatch)
+        (legacy / "tasks.json").rename(path / "tasks.json")
+    protected = path / "tasks.json"
+    real_chmod(path, 0o710)
+    source = protected.read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    denial = {"second-chmod": "none", "legacy-stat": "stat-after-chmod",
+              "mounted-chown": "chmod-after-chown"}[case]
+    state = _virtual_record_dir_owner(monkeypatch, path, denial=denial,
+                                      refuse_restore=case != "second-chmod")
+    original = state["owner"]
+    fault = {"first_look": 0, "reasserts": 0, "persist": False, "denied": 0}
+    owned_stat, owned_chmod = os.stat, os.chmod
+    real_reassert = privsep._reassert_record_dir
+
+    def reassert(p, *a, **kw):
+        if case == "second-chmod" and Path(p) == path:
+            fault["reasserts"] += 1
+            # From the start's SECOND re-assertion of the mount on, every
+            # chmod of it is refused: the repair's and the rollback's.
+            if fault["reasserts"] == 2 and fault["first_look"]:
+                fault["persist"] = True
+        return real_reassert(p, *a, **kw)
+
+    def stat_(p, *a, **kw):
+        if (case == "second-chmod" and not fault["first_look"]
+                and isinstance(p, (str, os.PathLike))
+                and Path(p) == protected):
+            fault["first_look"] += 1
+            raise PermissionError(13, "stat refused", str(p))
+        return owned_stat(p, *a, **kw)
+
+    def chmod_(p, mode, *a, **kw):
+        if (fault["persist"] and isinstance(p, (str, os.PathLike))
+                and Path(p) == path):
+            fault["denied"] += 1
+            raise PermissionError(13, "chmod refused", str(p))
+        return owned_chmod(p, mode, *a, **kw)
+
+    monkeypatch.setattr(privsep, "_reassert_record_dir", reassert)
+    monkeypatch.setattr(os, "stat", stat_)
+    monkeypatch.setattr(os, "chmod", chmod_)
+    mark = len(_events(sup.run.root))
+
+    with caplog.at_level(logging.ERROR, logger="ralphd"):
+        assert amain() == 1
+    fault["persist"] = False
+    state["armed"] = False
+    assert any("could not restore the owner, group and mode" in r.getMessage()
+               for r in caplog.records)
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if case == "second-chmod":
+        # The repair's chmod and all three rollback passes, refused.
+        assert fault["first_look"] == 1 and fault["denied"] >= 4
+        assert state["chowns"][0] == (0, 0)
+        assert mode == 0o700            # not the 0710 the start found
+    elif case == "legacy-stat":
+        assert state["refused"] >= 2
+        assert state["owner"] == (0, 0) and mode == 0o700
+    else:
+        assert state["refused"] >= 2
+        assert state["owner"] == (0, 0) and mode == 0o710
+    assert (state["owner"], mode) != (original, 0o710)   # partly changed
+    assert protected.read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    assert status.get("approach") == before.get("approach")
+    faults = [e for e in _events(sup.run.root)[mark:]
+              if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+
+    fault["reasserts"] = 99   # the refusal has cleared
+    mark = len(_events(sup.run.root))
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert not [e for e in _events(again.run.root)[mark:]
+                if _event_type(e) == "run.fault"]
+    assert "planning" not in again.runner.phases_seen
+    final = _m(json.loads((path / "tasks.json").read_text()))
     assert final["deferralTimedOut"]["deadlineAt"] == _at(60)

@@ -9243,9 +9243,9 @@ A re-assertion that is denied, or a record directory that cannot even be
 inspected (its `stat` or `lstat` refused), ends the start the same way with or
 without a mount: before any hat runs it ends `aborted` with `faultClass: "record_write"`
 and one `run.fault`, exits non-zero without raising, and leaves the committed
-record and the agent-readable view untouched: their bytes, the record's owner
-and mode, and, while privilege transitions work (case (a) below), its
-directory's owner and mode. Such a start hands back to the
+record and the agent-readable view untouched: their bytes and the record's
+owner and mode. What it leaves on the record's directory is set out in the two
+cases below. Such a start hands back to the
 agent uid only an empty record mount, never a directory that holds the record
 (the run-directory location when there is no mount), so a later start whose
 repair succeeds loads that record on the same approach.
@@ -9266,13 +9266,18 @@ directory comes in exactly two cases.
 repair or the check after it fails (the chown landed and the chmod is denied,
 the chmod landed and the verification `stat` is refused, or a mount's second
 re-assertion is denied or cannot look at the directory after the first one
-succeeded), the directory gets back the owner, group and mode it had before the
-start, with or without a record mount, inside the same privilege window and
-before the fault is raised. Putting it back is confirmed by reading the
-directory back: a chown, chmod or look refused while restoring (a one-time
-`EAGAIN` or `EINTR`, for example) does not end the restore, which re-reads the
-directory and re-applies only what still differs, for up to three passes; a
-restore still unconfirmed after them is logged.
+succeeded), the engine puts back the owner, group and mode the directory had
+before the start, with or without a record mount, inside the same privilege
+window and before the fault is raised. Putting it back is confirmed by reading
+the directory back, and a chown, chmod or look refused while restoring does not
+end the restore: it re-reads the directory and re-applies only what still
+differs, for up to three passes. A refusal that clears within those passes (a
+one-time `EAGAIN` or `EINTR`, for example) leaves the directory with its
+pre-start owner, group and mode. A refusal that outlasts them (the filesystem
+still denying the restoring chown or chmod on every pass) leaves the directory
+as the failed step left it, for example a mount still at the root-owned 0700 of
+its first repair, and the unconfirmed restore is logged: the directory's
+metadata is not guaranteed then.
 
 (b) A refused or interrupted privilege transition (`setresuid` or `setresgid`
 failing with `EAGAIN`, or interrupted with `EINTR`) during a startup repair,

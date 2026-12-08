@@ -1912,10 +1912,33 @@ def test_the_startup_reassertion_docs_promise_no_restore_after_a_refused_transit
 
 
 def test_spec_qualifies_the_untouched_directory_metadata_of_a_denied_start():
-    # beyond the finding: the earlier SPEC sentence about a denied re-assertion leaving the
-    # directory's owner and mode untouched holds only while privilege transitions work
+    # beyond the finding: the earlier SPEC sentence about a denied re-assertion promises
+    # nothing about the directory's own metadata and defers to the two cases, since
+    # neither a refused transition (b) nor a refusal outlasting the rollback (a) keeps it
     flat = " ".join((REPO_ROOT / "SPEC.md").read_text().split())
     at = flat.index("A re-assertion that is denied, or a record directory that cannot even be inspected")
     sentence = flat[at:flat.index("Such a start hands back", at)]
-    assert re.search(r"while privilege transitions work \(case \(a\) below\), its directory's owner and mode",
-                     sentence), sentence
+    assert "What it leaves on the record's directory is set out in the two cases below" in sentence, sentence
+    assert not re.search(r"its directory's owner and mode", sentence), sentence
+
+
+# cure-01-01-11, third attempt (its verifier at d5ff2d3f1): with privilege transitions
+# working, a filesystem refusal can outlast the rollback's three passes (the second
+# repair's chmod and every restoring chmod denied), leaving the mount at its first
+# repair's 0700. Case (a) promises the pre-start metadata only for a refusal that clears
+# within the passes. The code: test_deferred_until_poller.py::test_a_refusal_that_
+# outlasts_the_rollback_leaves_metadata_but_one_fault (three cases).
+
+@pytest.mark.parametrize("rel,anchor", _STARTUP_DOCS, ids=[r for r, _ in _STARTUP_DOCS])
+def test_case_a_promises_the_metadata_only_for_a_refusal_the_rollback_outlasts(rel, anchor):
+    near = _startup_guarantee(rel, anchor)
+    case_a = near[near.index("(a) A refused chown or chmod"):near.index("(b) A refused or interrupted")]
+    assert re.search(r"refusal that clears within those passes[^.]*pre-start", case_a), (rel, case_a)
+    assert re.search(r"refusal that outlasts them[^.]*leaves the directory as the failed step left it",
+                     case_a), (rel, case_a)
+    assert "unconfirmed restore is logged" in case_a, (rel, case_a)
+    assert re.search(r"metadata is not guaranteed then", case_a), (rel, case_a)
+    # the unconditional promises the docs made before this attempt
+    for promise in (r"the directory gets back the owner, group and mode it had before",
+                    r"the pre-start owner, group and mode are put back"):
+        assert not re.search(promise, case_a), (rel, promise)

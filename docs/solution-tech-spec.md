@@ -2040,9 +2040,12 @@ and it is re-asserted a second time before the start goes on; `migrate_task_reco
 repair's root-owned 0700. What a failed re-assertion leaves on the directory comes in exactly two cases.
 (a) A refused chown or chmod, with privilege transitions working (a chmod denied after the chown landed, a
 verification `stat` refused after the chmod, or a mount's second re-assertion denied or unable to look at the
-directory): the pre-start owner, group and mode are put back, mounted and unmounted, in the same privilege window
-before the fault is raised, re-reading the directory and re-applying what still differs for up to three passes; a
-restore still unconfirmed after them is logged. (b) A refused or interrupted privilege transition
+directory): the engine puts the pre-start owner, group and mode back, mounted and unmounted, in the same privilege
+window before the fault is raised, re-reading the directory and re-applying what still differs for up to three
+passes (`privsep._restore_dir_metadata`). A refusal that clears within those passes leaves the pre-start metadata; a
+refusal that outlasts them (the filesystem denying the restoring chown or chmod on every pass) leaves the directory as
+the failed step left it, for example a mount at its first repair's root-owned 0700, and the unconfirmed restore is
+logged, so the metadata is not guaranteed then. (b) A refused or interrupted privilege transition
 (`setresuid`/`setresgid` failing with `EAGAIN` or `EINTR`) during a startup repair, rollback or re-assertion window,
 including the raise or drop of the windows that look for the mounted record (`privsep._startup_window` given
 `originals`): `privsep._restore_after_failed_drop` and `privsep._put_back_directories` try to put the saved metadata
