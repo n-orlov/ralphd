@@ -9247,7 +9247,13 @@ record and the agent-readable view untouched: their bytes, the record's owner
 and mode, and its directory's owner and mode. Such a start hands back to the
 agent uid only an empty record mount, never a directory that holds the record
 (the run-directory location when there is no mount), so a later start whose
-repair succeeds loads that record on the same approach. The resumed episode starts without the
+repair succeeds loads that record on the same approach. A re-assertion of the
+run-directory record directory (no mount) is all or nothing for the directory's
+own metadata: its owner, group and mode are read first, and when the repair or
+the check after it fails, whatever already landed (the chown before a denied
+chmod, the chmod before a refused verification `stat`) is put back on that
+directory inside the same privilege window before the fault is raised; a
+directory that cannot be inspected is not changed at all. The resumed episode starts without the
 `faultClass` key. When a resume
 moves a record that still lives in the run-directory location into an empty
 record mount, startup repairs that directory first and then lifts the record

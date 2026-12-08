@@ -4796,6 +4796,216 @@ def test_a_blocked_start_under_the_uid_boundary_leaves_the_record_untouched(
     assert "deferredCondition" not in final and "deferredUntil" not in final
 
 
+_ORIGINAL_GID = 4242
+
+
+def _virtual_record_dir_owner(monkeypatch, legacy: Path, *, denial: str,
+                              refuse_restore: bool = False) -> dict:
+    """A fake uid boundary whose record directory's owner is observable: its
+    owner starts as (this uid, a group no real chown could reach), a chown
+    changes the owner this process then sees through `os.stat`/`os.lstat`
+    (nothing real is chowned), and the directory refuses, per `denial`:
+    "chmod-after-chown" -- the chmod to 0700 once the chown to root landed
+    (the verifier's first probe), or "stat-after-chmod" -- every following
+    stat of it once that chmod landed (its second probe). With
+    `refuse_restore` the directory also refuses every chmod and chown that
+    would put its original metadata back. Returns the shared state."""
+    from ralphd.engine import privsep
+    from types import SimpleNamespace
+    uid, gid = os.getuid(), os.getgid()
+    state = {"owner": (uid, _ORIGINAL_GID), "armed": True, "refused": 0,
+             "chmods": [], "chowns": []}
+    real_stat, real_lstat, real_chmod = os.stat, os.lstat, os.chmod
+    monkeypatch.setattr(privsep, "separated", lambda: True)
+    monkeypatch.setattr(privsep, "agent_identity",
+                        lambda: SimpleNamespace(name="agent", uid=uid,
+                                                gid=gid))
+    monkeypatch.setattr(os, "setresuid", lambda r, e, s: None)
+
+    def refuse(code, what, path):
+        state["refused"] += 1
+        raise PermissionError(code, what, str(path))
+
+    def chown(path, u, g, *a, **kw):
+        if Path(path) != legacy:
+            return None
+        state["chowns"].append((u, g))
+        if state["armed"] and refuse_restore and (u, g) == (uid, _ORIGINAL_GID):
+            refuse(1, "chown refused", path)
+        state["owner"] = (u, g)
+
+    def chmod(path, mode, *a, **kw):
+        if Path(path) == legacy:
+            state["chmods"].append(mode)
+            if state["armed"] and denial == "chmod-after-chown" and (
+                    mode == 0o700 or refuse_restore):
+                refuse(13, "chmod refused", path)
+            if state["armed"] and refuse_restore and mode != 0o700:
+                refuse(13, "chmod refused", path)
+        real_chmod(path, mode, *a, **kw)
+        if (Path(path) == legacy and mode == 0o700
+                and denial == "stat-after-chmod"):
+            state["chmodded"] = True
+
+    def owned(result, path):
+        if Path(path) != legacy:
+            return result
+        fields = list(result)
+        fields[4], fields[5] = state["owner"]
+        return os.stat_result(fields)
+
+    def stat_(path, *a, **kw):
+        if (state["armed"] and state.get("chmodded")
+                and isinstance(path, (str, os.PathLike))
+                and Path(path) == legacy):
+            refuse(13, "stat refused", path)
+        return owned(real_stat(path, *a, **kw), path)
+
+    def lstat(path, *a, **kw):
+        return owned(real_lstat(path, *a, **kw), path)
+
+    monkeypatch.setattr(os, "chown", chown)
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(os, "stat", stat_)
+    monkeypatch.setattr(os, "lstat", lstat)
+    return state
+
+
+@pytest.mark.parametrize("original_mode", [0o500, 0o750],
+                         ids=["mode-0500", "mode-0750"])
+@pytest.mark.parametrize("denial", ["chmod-after-chown", "stat-after-chmod"])
+def test_a_failed_startup_reassertion_restores_the_directory_metadata(
+        tmp_path, monkeypatch, denial, original_mode):
+    """The finding (cure-01-02-2's verifier, at 033bf0024): with no record
+    mount, a start whose re-assertion fails halfway left what had already
+    landed -- a denied chmod after the chown left the group changed, a
+    refused verification stat after the chmod left mode 0700 where 0500 had
+    been.
+
+    Through the real entry point the start ends exit 1, aborted, faultClass
+    record_write, exactly one run.fault, no supervisor, and the directory has
+    its original owner, group and mode again; both task files are byte for
+    byte as they were. After the denial clears the next start (same
+    boundary) re-asserts the directory root-owned 0700, loads the original
+    record and finishes the same approach without planning.
+    Beyond the finding: a second original mode (0750), and the restored
+    directory is the one the repaired start then pins."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    real_chmod(legacy, original_mode)
+    source = (legacy / "tasks.json").read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    polled = len(sup._polls.calls)
+    before = sup.run.read_status()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, legacy, denial=denial)
+    original = state["owner"]
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    state["armed"] = False
+    assert state["refused"] >= 1
+    assert state["owner"] == original
+    assert os.stat(legacy).st_mode & 0o777 == original_mode
+    assert (legacy / "tasks.json").read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass"), status["verdict"]) == (
+        "aborted", "record_write", "unverified")
+    assert status.get("approach") == before.get("approach")
+    new = _events(sup.run.root)[mark:]
+    faults = [e for e in new if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and faults[0]["faultClass"] == "record_write"
+    assert built == []
+    assert not [e for e in new if _event_type(e) in (
+        "iteration", "iteration.start", "phase", "task.status")]
+
+    mark = len(_events(sup.run.root))
+    pinned = len(state["chowns"])
+    assert amain() == 0
+    assert len(built) == 1
+    again = built[0]
+    status = again.run.read_status()
+    assert status["state"] == "succeeded" and status.get("faultClass") is None
+    assert status.get("approach") == before.get("approach")
+    assert not [e for e in _events(again.run.root)[mark:]
+                if _event_type(e) == "run.fault"]
+    assert "planning" not in again.runner.phases_seen
+    assert len(sup._polls.calls) == polled
+    assert state["chowns"][pinned] == (0, 0)   # re-asserted root-owned
+    final = _m(json.loads((legacy / "tasks.json").read_text()))
+    assert final["status"] == "completed"
+    assert final["deferralTimedOut"]["deadlineAt"] == _at(60)
+
+
+@pytest.mark.parametrize("denial", ["chmod-after-chown", "stat-after-chmod"])
+def test_a_restore_that_is_itself_refused_still_ends_with_one_fault(
+        tmp_path, monkeypatch, denial):
+    """Beyond the finding: when the directory also refuses having its
+    original metadata put back, the start still ends with exactly one
+    resumable record_write fault (no bare PermissionError out of the entry
+    point, no second fault), and nothing in either task file changes."""
+    sup, legacy = _post_commit_timeout_fault(tmp_path, monkeypatch)
+    real_chmod = os.chmod
+    real_chmod(legacy, 0o700)
+    real_chmod(legacy / "tasks.json", 0o600)
+    real_chmod(legacy, 0o500)
+    source = (legacy / "tasks.json").read_bytes()
+    view = sup.run.tasks_file.read_bytes()
+    built: list = []
+    amain = _engine_entrypoint(tmp_path, monkeypatch, sup, built)
+    state = _virtual_record_dir_owner(monkeypatch, legacy, denial=denial,
+                                      refuse_restore=True)
+    mark = len(_events(sup.run.root))
+
+    assert amain() == 1
+    state["armed"] = False
+    status = sup.run.read_status()
+    assert (status["state"], status.get("faultClass")) == (
+        "aborted", "record_write")
+    faults = [e for e in _events(sup.run.root)[mark:]
+              if _event_type(e) == "run.fault"]
+    assert len(faults) == 1 and built == []
+    assert (legacy / "tasks.json").read_bytes() == source
+    assert sup.run.tasks_file.read_bytes() == view
+
+
+def test_a_denied_reassertion_helper_restores_before_it_raises(
+        tmp_path, monkeypatch):
+    """Beyond the finding, at the helper: the repair's chown to root lands,
+    its chmod is denied, and `migrate_task_record` raises the fault naming
+    the record only after the directory has its original owner, group and
+    mode back."""
+    from ralphd.engine import privsep
+    root = tmp_path / "run"
+    legacy = root / ".tasks-protected"
+    legacy.mkdir(parents=True)
+    atomic_write_json(legacy / "tasks.json",
+                      {"version": 1, "tasks": _tasks(M, FIX)})
+    atomic_write_json(root / "tasks.json", {"version": 1, "tasks": _tasks(M)})
+    os.chmod(legacy / "tasks.json", 0o600)
+    os.chmod(legacy, 0o500)
+    monkeypatch.delenv(privsep.TASK_RECORD_DIR_ENV, raising=False)
+    monkeypatch.setattr(privsep, "DEFAULT_TASK_RECORD_DIR",
+                        tmp_path / "no-such-mount")
+    state = _virtual_record_dir_owner(monkeypatch, legacy,
+                                      denial="chmod-after-chown")
+    original = state["owner"]
+    with pytest.raises(privsep.RecordWriteFault) as raised:
+        _engine_start(root)
+    assert raised.value.path == legacy / "tasks.json"
+    assert isinstance(raised.value.cause, PermissionError)
+    assert state["chowns"][0] == (0, 0) and state["owner"] == original
+    assert os.stat(legacy).st_mode & 0o777 == 0o500
+    state["armed"] = False
+    _engine_start(root)
+    assert state["owner"] == (0, 0)
+    assert os.stat(legacy).st_mode & 0o777 == 0o700
+
+
 @pytest.mark.parametrize("layout", ["no-mount", "mount-holding-a-record",
                                     "uninspectable-mount", "empty-mount"])
 def test_the_blocked_start_release_hands_back_only_an_empty_mount(

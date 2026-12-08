@@ -657,11 +657,7 @@ def migrate_task_record(run) -> None:
         if st is not None and not stat.S_ISDIR(st.st_mode):
             return
         try:
-            _repair_protected_tasks_dir(legacy_dir)
-            if not stat.S_ISDIR(os.stat(legacy_dir).st_mode):
-                raise NotADirectoryError(
-                    20, "not a directory after its repair",
-                    str(legacy_dir))
+            _reassert_or_restore(legacy_dir)
         except OSError as exc:
             log.error("could not repair the task record dir %s: %r",
                       legacy_dir, exc)
@@ -981,6 +977,54 @@ def _repair_protected_tasks_dir(path: Path) -> None:
         _ensure_protected_tasks_dir(path, elevated=elevated)
         if not elevated:
             os.chmod(path, 0o700)
+
+
+def _reassert_or_restore(path: Path) -> None:
+    """The no-mount startup's re-assertion of the record directory, all or
+    nothing for the directory's own metadata (H.3).
+
+    The directory's owner, group and mode are read first, inside the same
+    protected window the repair runs in; if the repair, or the check that it
+    left a directory behind, then fails, whatever part of the change already
+    landed (the chown to root before a denied chmod, the chmod before a
+    verification stat that is refused) is put back on that same directory in
+    that same window, and the original failure is raised. A directory that
+    cannot be looked at is never changed at all. Restoring is best effort and
+    only widens nothing: it re-applies what the directory had, never more.
+    The record and the public view are not touched on any path."""
+    with root_for_write() as elevated:
+        before = os.lstat(path)   # uninspectable: nothing changed, fault
+        try:
+            _repair_protected_tasks_dir(path)
+            if not stat.S_ISDIR(os.stat(path).st_mode):
+                raise NotADirectoryError(
+                    20, "not a directory after its repair", str(path))
+        except OSError:
+            _restore_dir_metadata(path, before, elevated=elevated)
+            raise
+
+
+def _restore_dir_metadata(path: Path, before: os.stat_result, *,
+                          elevated: bool) -> None:
+    """Put `path`'s owner, group and mode back to `before`'s, changing only
+    what no longer matches. When the directory cannot be looked at any more,
+    both are re-applied: what it had is known, what it has is not."""
+    try:
+        now: os.stat_result | None = os.lstat(path)
+    except OSError:
+        now = None
+    owner = (before.st_uid, before.st_gid)
+    mode = stat.S_IMODE(before.st_mode)
+    if elevated and (now is None or (now.st_uid, now.st_gid) != owner):
+        try:
+            os.chown(path, *owner)
+        except OSError as exc:
+            log.error("could not restore the owner of %s: %r", path, exc)
+    if now is None or stat.S_IMODE(now.st_mode) != mode:
+        try:
+            os.chmod(path, mode)
+        except OSError as exc:
+            log.error("could not restore the mode of %s: %r", path, exc)
 
 
 def _write_protected_once(protected_path: Path, view_path: Path,
