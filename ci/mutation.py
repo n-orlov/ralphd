@@ -16,14 +16,17 @@ and an area's score is a statement about that area's source.
   source file's mutants (rounded up, so every file with a mutant is represented), chosen by a
   generator seeded with the seed and the file's path. The same seed over the same source gives the
   same ids.
-* `--diff BASE` keeps only the mutants inside the functions that `git diff BASE` changed in the
-  area's files. It takes no seed and has no sample.
+* `--diff BASE` generates only the mutants inside the functions that `git diff BASE` changed in
+  the area's files: no other function's mutant is in the tree or the manifest, and a file with no
+  changed function is not written. A function's ids are the same as in a whole-area run. It takes
+  no seed and has no sample.
 * A mutant that changes only a string literal carries `"string_literal": true` in the manifest, so
   the scorer can leave it out.
 
 The output directory (default `mutation/AREA`) holds `manifest.json` and `mutants/<repo path>`: the
-mutated copy of every area file that has a mutant, in mutmut's own layout. The tree holds all of
-the area's mutants; the manifest says which of them the run takes.
+mutated copy of every area file that has a mutant, in mutmut's own layout. In full and sample
+mode the tree holds all of the area's mutants and the manifest says which of them the run takes;
+in diff mode the tree and the manifest hold the changed functions' mutants and nothing else.
 
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS).
@@ -195,11 +198,16 @@ def is_string_literal_only(original, mutated) -> bool:
     return _strings_blanked(original) == _strings_blanked(mutated)
 
 
-def file_mutants(rel_path: str, source: str) -> tuple[str, list[dict]]:
+def file_mutants(rel_path: str, source: str,
+                 functions: set[str] | None = None) -> tuple[str, list[dict]]:
     """The mutated source of one file and its mutants, in mutmut's order.
 
     Each mutant is `{"id", "file", "function", "line", "string_literal"}`. `function` is mutmut's
     function key; `line` is the first line of the mutated node in the original file.
+
+    `functions`, when given, is the set of function keys to mutate: no mutant of any other function
+    is generated, so neither the code nor the list holds one. mutmut numbers a function's mutants
+    within that function, so a function's ids are the same whichever other functions are mutated.
     """
     import libcst as cst
     from libcst.metadata import MetadataWrapper, PositionProvider
@@ -210,6 +218,7 @@ def file_mutants(rel_path: str, source: str) -> tuple[str, list[dict]]:
     )
     from mutmut.mutation.mutators import mutation_operators
     from mutmut.mutation.pragma_handling import get_ignored_lines
+    from mutmut.mutation.trampoline_templates import mangle_function_name
     from mutmut.utils.format_utils import get_mutant_name, mangled_name_from_mutant_name
 
     module = cst.parse_module(source)
@@ -219,20 +228,32 @@ def file_mutants(rel_path: str, source: str) -> tuple[str, list[dict]]:
     module = wrapper.visit(visitor)
     positions = wrapper.resolve(PositionProvider)
 
-    mutated = combine_mutations_to_source(
-        module, visitor.mutations, visitor.ignored_classes, visitor.ignored_functions)
-
-    # combine_mutations_to_source names a function's mutants 1, 2, ... in the order the visitor
-    # found them, walking the module's functions and the methods of its classes in source order.
-    grouped = group_by_top_level_node(visitor.mutations)
-    ordered = []
+    # mutmut's units: the module's functions and the methods of its classes, in source order,
+    # each with its function key.
+    units: list[tuple[cst.FunctionDef, str]] = []
     for statement in module.body:
         if isinstance(statement, cst.FunctionDef):
-            ordered.extend(grouped.get(statement, ()))
+            units.append((statement, mangle_function_name(name=statement.name.value,
+                                                          class_name=None)))
         elif isinstance(statement, cst.ClassDef) and isinstance(statement.body, cst.IndentedBlock):
             for method in statement.body.body:
                 if isinstance(method, cst.FunctionDef):
-                    ordered.extend(grouped.get(method, ()))
+                    units.append((method, mangle_function_name(name=method.name.value,
+                                                               class_name=statement.name.value)))
+    if functions is not None:
+        units = [(node, key) for node, key in units if key in functions]
+    wanted = {node for node, _ in units}
+    mutations = [m for m in visitor.mutations if m.contained_by_top_level_function in wanted]
+    if not mutations:
+        return source, []
+
+    mutated = combine_mutations_to_source(
+        module, mutations, visitor.ignored_classes, visitor.ignored_functions)
+
+    # combine_mutations_to_source names a function's mutants 1, 2, ... in the order the visitor
+    # found them, walking the units in source order.
+    grouped = group_by_top_level_node(mutations)
+    ordered = [m for node, _ in units for m in grouped.get(node, ())]
     if len(ordered) != len(mutated.mutant_names):
         raise GenerateError(f"{rel_path}: mutmut named {len(mutated.mutant_names)} mutants for "
                             f"{len(ordered)} mutations")
@@ -276,9 +297,12 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
     tree = out / "mutants"
     per_file: dict[str, list[dict]] = {}
     for rel in files:
+        if changed is not None and not changed.get(rel):
+            per_file[rel] = []  # diff mode: a file with no changed function is not mutated
+            continue
         source = (root / rel).read_text(encoding="utf-8")
         try:
-            code, mutants = file_mutants(rel, source)
+            code, mutants = file_mutants(rel, source, None if changed is None else changed[rel])
         except Exception as exc:  # a file libcst cannot parse is never mutated (mutmut copies it)
             if exc.__class__.__name__ == "ParserSyntaxError":
                 per_file[rel] = []
@@ -290,13 +314,8 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
             target.write_text(code, encoding="utf-8")
         per_file[rel] = mutants
 
-    if changed is not None:
-        mode = "diff"
-        selected = {rel: [m for m in ms if m["function"] in changed.get(rel, set())]
-                    for rel, ms in per_file.items()}
-    else:
-        selected = per_file
-        mode = "full"
+    selected = per_file
+    mode = "diff" if changed is not None else "full"
     total = sum(len(ms) for ms in per_file.values())
     if sample is not None:
         keep = set(sample_ids({rel: [m["id"] for m in ms] for rel, ms in per_file.items()}, sample))

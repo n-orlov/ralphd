@@ -170,8 +170,22 @@ def _git(root: Path, *args: str) -> None:
                    cwd=root, check=True, capture_output=True)
 
 
+CAPS = '''\
+def cap(spent, limit):
+    return spent >= limit
+'''
+
+
+def _written(out: Path) -> list[str]:
+    return sorted(p.relative_to(out / "mutants").as_posix() for p in (out / "mutants").rglob("*.py"))
+
+
 def test_a_diff_manifest_names_only_mutants_inside_the_function_the_diff_changed(
         fixture_root, tmp_path):
+    # The spend area gets a second file, which the diff leaves alone.
+    table = dict(TABLE, **{"src/ralphd/engine/caps.py": "spend"})
+    (fixture_root / "tests/data/layers/area-table.json").write_text(json.dumps(table))
+    (fixture_root / "src/ralphd/engine/caps.py").write_text(CAPS)
     _git(fixture_root, "init", "-q")
     _git(fixture_root, "add", "-A")
     _git(fixture_root, "commit", "-q", "-m", "base")
@@ -184,14 +198,29 @@ def test_a_diff_manifest_names_only_mutants_inside_the_function_the_diff_changed
     assert scoped["mode"] == "diff" and scoped["base"] == "HEAD" and scoped["seed"] is None
     assert scoped["mutants"], "the changed function has mutants"
     assert {m["function"] for m in scoped["mutants"]} == {"x_cost"}
-    assert {m["function"] for m in everything["mutants"]} > {"x_cost", "x_label"}
+    assert {m["file"] for m in everything["mutants"]} == {"src/ralphd/engine/caps.py",
+                                                          "src/ralphd/engine/pricing.py"}
+    assert {m["function"] for m in everything["mutants"]} > {"x_cost", "x_label", "x_cap"}
     assert _ids(scoped) == [i for m, i in zip(everything["mutants"], _ids(everything))
                             if m["function"] == "x_cost"]
 
-    # A diff that changes no function of the area leaves nothing to mutate.
+    # Only the changed function's mutants are generated: the count says so, the unchanged file
+    # is not written, and the mutated file holds no mutant of another function.
+    assert scoped["generated"] == len(scoped["mutants"]) < everything["generated"]
+    assert _written(tmp_path / "all") == ["src/ralphd/engine/caps.py",
+                                          "src/ralphd/engine/pricing.py"]
+    assert _written(tmp_path / "diff") == ["src/ralphd/engine/pricing.py"]
+    code = (tmp_path / "diff" / "mutants" / "src/ralphd/engine/pricing.py").read_text()
+    for mutant_id in _ids(scoped):
+        assert mutant_id.rsplit(".", 1)[1] in code
+    assert "x_cost__mutmut_" in code
+    assert "x_label__mutmut_" not in code and "Meterǁtotal__mutmut_" not in code
+
+    # A diff that changes no function of the area leaves nothing to mutate and writes no tree.
     pricing.write_text(PRICING)
     none = mutation.generate(fixture_root, "spend", tmp_path / "none", diff="HEAD")
-    assert none["mutants"] == []
+    assert none["mutants"] == [] and none["generated"] == 0
+    assert not (tmp_path / "none" / "mutants").exists()
 
 
 def test_a_diff_is_read_as_the_new_files_changed_lines():
