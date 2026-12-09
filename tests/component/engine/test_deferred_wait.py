@@ -155,7 +155,7 @@ def test_a_deadline_bound_leaves_the_task_untouched_and_dispatches_once(tmp_path
         "worker": [lambda s, p: _ok(
             "nothing else to do\n" + json.dumps({"verdict": "no_verdict"}))],
         "review": [],
-    }, tasks, iterations=2, job_timeout_s=1)  # deadline arrives well before 2099
+    }, tasks, iterations=2, job_timeout_s=60)  # a deadline well before 2099, far past the run's own start
 
     task = sup.run.read_tasks()["tasks"][0]
     assert task["status"] == "pending"
