@@ -111,6 +111,22 @@ below already runs during that pass. Then:
   the pipeline retries the shard on another node. Without the pressure file the watchdog is off and
   a log line says so.
 
+    ci/mutation.py merge [--out FILE] [--manifest FILE] SHARD_RESULT ...
+
+`merge` combines the shard results of one area into `mutation/AREA.json` (or `--out`): the score,
+`n`, the counts of every outcome, the threshold and every mutant's id and outcome, once each.
+
+* score is killed / (killed + survived) as a percentage over the scored mutants, and `n` is
+  killed + survived. String-literal-only mutants, uncovered mutants, timeouts and suspicious runs
+  are not scored; their counts are in the result (`uncovered`, `timeout`, `string_literal`,
+  `suspicious`), so a timeout never counts as a kill.
+* threshold_pp is `1.96 * sqrt(2 p (1 - p) / n)` percentage points for this run's own p = score/100
+  and n, floored at 1 pp (the least drop that counts as a regression, `compare` reads it).
+* a mutant id in two shards, shards of two areas, or (with `--manifest`) a manifest mutant that no
+  shard ran is refused (exit 2): the merged file holds each id exactly once.
+* `measured` is the shard measurements as `plan --from` reads them: the slowest setup, the mean
+  seconds per mutant weighted by each shard's mutants and the largest child RSS.
+
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
 data with coverage.py, which the wheelhouse installs too.
@@ -1692,6 +1708,92 @@ def _shard_command(args) -> int:
     return 0
 
 
+# --- merging shard results -----------------------------------------------------------------------
+
+MERGE_SCHEMA = 1
+THRESHOLD_Z = 1.96
+THRESHOLD_FLOOR_PP = 1.0
+OUTCOMES = ("killed", "survived", "timeout", "uncovered", "suspicious", "string-literal")
+
+
+def threshold_pp(score: float | None, n: int) -> float:
+    """The drop, in percentage points, that is more than noise for a run with this score (percent)
+    and n scored mutants: 1.96 * sqrt(2 p (1 - p) / n), never under 1 pp."""
+    if not n or score is None:
+        return THRESHOLD_FLOOR_PP
+    p = score / 100.0
+    return max(THRESHOLD_FLOOR_PP, round(100.0 * THRESHOLD_Z * math.sqrt(2 * p * (1 - p) / n), 2))
+
+
+def merge_results(shards: Sequence[Mapping], manifest: Mapping | None = None) -> dict:
+    """One area result from its shard results: counts, score, threshold and every mutant once."""
+    if not shards:
+        raise GenerateError("merge: no shard result")
+    areas = {s.get("area") for s in shards}
+    if len(areas) != 1 or None in areas:
+        raise GenerateError(f"merge: the shard results are of {sorted(map(str, areas))}, not one area")
+    area = areas.pop()
+    if manifest is not None and manifest.get("area") != area:
+        raise GenerateError(f"merge: the manifest is of {manifest.get('area')!r}, the shards of {area!r}")
+    seen: dict[str, int] = {}
+    mutants = []
+    for index, shard in enumerate(shards):
+        for mutant in shard["mutants"]:
+            if mutant["id"] in seen:
+                raise GenerateError(f"merge: mutant {mutant['id']} is in shards {seen[mutant['id']]} "
+                                    f"and {index}: every id is run once")
+            if mutant["outcome"] not in OUTCOMES:
+                raise GenerateError(f"merge: mutant {mutant['id']} has the outcome "
+                                    f"{mutant['outcome']!r}, not one of {', '.join(OUTCOMES)}")
+            seen[mutant["id"]] = index
+            mutants.append({"id": mutant["id"], "file": mutant.get("file"), "line": mutant.get("line"),
+                            "outcome": mutant["outcome"]})
+    if manifest is not None:
+        missing = [m["id"] for m in manifest["mutants"] if m["id"] not in seen]
+        if missing:
+            raise GenerateError(f"merge: {len(missing)} mutants of the manifest are in no shard, "
+                                f"first {missing[0]}")
+    counts = {o: sum(1 for m in mutants if m["outcome"] == o) for o in OUTCOMES}
+    n = counts["killed"] + counts["survived"]
+    score = round(100.0 * counts["killed"] / n, 2) if n else None
+    weights = [s.get("count", len(s["mutants"])) for s in shards]
+    measured = [s.get("measured") for s in shards]
+    result = {
+        "schema": MERGE_SCHEMA, "area": area, "score": score, "n": n,
+        "killed": counts["killed"], "survived": counts["survived"], "uncovered": counts["uncovered"],
+        "timeout": counts["timeout"], "suspicious": counts["suspicious"],
+        "string_literal": counts["string-literal"], "threshold_pp": threshold_pp(score, n),
+        "mode": manifest.get("mode") if manifest else None,
+        "seed": manifest.get("seed") if manifest else None,
+        "base": manifest.get("base") if manifest else None,
+        "shards": [{"start": s.get("start"), "count": s.get("count"), "max_children": s.get("max_children"),
+                    "per_test_bound": s.get("per_test_bound")} for s in shards],
+        "mutants": sorted(mutants, key=lambda m: m["id"]),
+    }
+    if all(isinstance(m, dict) for m in measured):
+        total = sum(weights) or 1
+        result["measured"] = {
+            "setup_seconds": max(m["setup_seconds"] for m in measured),
+            "seconds_per_mutant": round(sum(m["seconds_per_mutant"] * w
+                                            for m, w in zip(measured, weights)) / total, 3),
+            "peak_child_rss_gb": max(m["peak_child_rss_gb"] for m in measured),
+        }
+    return result
+
+
+def _merge_command(args) -> int:
+    shards = [json.loads(path.read_text(encoding="utf-8")) for path in args.shards]
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8")) if args.manifest else None
+    result = merge_results(shards, manifest)
+    out = args.out or Path("mutation") / f"{result['area']}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"{result['area']}: score {result['score']} over n={result['n']} "
+          f"(threshold {result['threshold_pp']} pp, {result['uncovered']} uncovered, "
+          f"{result['timeout']} timeout) -> {out}")
+    return 0
+
+
 def _seed(text: str) -> int | str:
     return int(text) if text.lstrip("-").isdigit() else text
 
@@ -1735,6 +1837,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     shard.add_argument("--shard-plan", type=Path, default=None, metavar="FILE")
     shard.add_argument("--root", type=Path, default=REPO_ROOT)
 
+    merge = sub.add_parser("merge", help="one scored mutation/AREA.json from an area's shard results")
+    merge.add_argument("shards", nargs="+", type=Path, metavar="SHARD_RESULT")
+    merge.add_argument("--out", type=Path, default=None, metavar="FILE", help="default: mutation/AREA.json")
+    merge.add_argument("--manifest", type=Path, default=None, metavar="FILE",
+                       help="the area's manifest: every mutant of it must be in a shard")
+
     excludes = sub.add_parser("excludes", help=f"check {EXCLUDE_FILE} against the tests")
     excludes.add_argument("--root", type=Path, default=REPO_ROOT)
     excludes.add_argument("--write", action="store_true", help="rewrite the file from the tests")
@@ -1772,6 +1880,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_command(args)
         if args.command == "shard":
             return _shard_command(args)
+        if args.command == "merge":
+            return _merge_command(args)
         return _excludes_command(args)
     except GenerateError as exc:
         print(f"mutation.py: {exc}", file=sys.stderr)
