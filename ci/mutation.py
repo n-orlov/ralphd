@@ -49,11 +49,16 @@ tree's `src` (so the package the tests import is the mutated copy) and `MUTANT_U
 the id, and prints `killed`, `survived`, `timeout`, `no tests` or `suspicious`, with mutmut's own
 meaning for the exit codes.
 
-`ci/mutation-exclude.txt` lists the tests that read `src/` by path: they read the unmutated file
-whatever `PYTHONPATH` says, so they cannot see a mutant and are never part of the map. An entry is
-a test module (`tests/unit/test_x.py`) or a test (`tests/unit/test_x.py::test_name`, with a class
-before the name when there is one). `excludes` is the guard: every entry names a test that exists
-and reads `src/` by path, and every such test is listed. `excludes --write` rewrites the file.
+`ci/mutation-exclude.txt` lists the tests that read `src/` by path, that is, read a Python source
+file of the package as text: through the checkout (`REPO / "src/ralphd/x.py"`), where they read the
+unmutated file and can never fail for a mutant, or through the import (`Path(mod.__file__)`,
+`inspect.getsource`), where under `PYTHONPATH` they read the mutants tree's rewritten file and fail
+for the wrong reason. Either way they are never part of the map. A test that builds its own `src/`
+under `tmp_path`, only lists or compares source paths, or hands them to the product is not one of
+them. An entry is a test module (`tests/unit/test_x.py`) or a test (`tests/unit/test_x.py::test_name`,
+with a class before the name when there is one). `excludes` is the guard: every entry names a test
+that exists and reads `src/` by path, and every such test is listed. `excludes --write` rewrites the
+file.
 
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
@@ -92,8 +97,9 @@ SOURCE_ROOT = "src/ralphd"
 EXCLUDE_FILE = "ci/mutation-exclude.txt"
 EXCLUDE_HEADER = """\
 # The tests that read `src/` by path (ci/mutation.py, "the tests that read src by path"): they read
-# the unmutated file whatever PYTHONPATH says, so no mutant can fail them, and the test map leaves
-# them out. One entry per line: a test module, or `module::[Class::]test` (no parameter ids).
+# a Python source file of the package as text, through the checkout or through the import, so a
+# mutant can either never fail them or fail them for the wrong reason, and the test map leaves them
+# out. One entry per line: a test module, or `module::[Class::]test` (no parameter ids).
 # `ci/mutation.py excludes` checks the list against the tests, `excludes --write` regenerates it.
 # An entry is never added to hide a surviving mutant.
 """
@@ -488,33 +494,267 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
 
 # --- the tests that read src by path ---------------------------------------------------------------
 
-# A test that reads the unmutated `src/` by path cannot see a mutant, whatever PYTHONPATH says.
-# Which tests do is decided statically, per test, over its own module: a test reads src by path
-# when the code it reaches (itself, the module-level functions, fixtures and constants it names,
-# and the methods of its class) builds a path under the repository's `src` (`REPO / "src"`, with a
-# repository-looking left side) and names a Python file or a `*.py` glob.
+# A test reads src by path when its own code reads a Python source file of the package as text: a
+# file under the checkout's `src/` (`REPO / "src/ralphd/x.py"`, `SRC.rglob("*.py")`), or a module's
+# file as the import found it (`Path(mod.__file__).read_text()`, `inspect.getsource(fn)`). The
+# second kind reads the mutants tree's rewritten file under PYTHONPATH and fails for the wrong
+# reason; the first reads the unmutated file and can never fail for a mutant. Neither belongs in
+# the test map. Which tests do is decided statically, per test, over its own module: the test, the
+# module-level helpers, fixtures and constants it names and the methods of its class are followed,
+# and a path counts only when it reaches a read (`read_text`/`read_bytes`/`open`, `open(p)`, a
+# copy, a subprocess such as grep, or a module helper whose parameter it binds and which reads that
+# parameter). A path whose value traces back to `tmp_path` (a repository the test builds for
+# itself) is never the checkout; a path the test only compares, hands to the product or puts on a
+# subprocess's PYTHONPATH is not read.
 
-_REPO_NAME = re.compile(r"__file__|\w*(?:REPO|ROOT|SRC|PKG)\w*|\brepo\b")
+_REPO_NAME = re.compile(r"\w*(?:REPO|ROOT|repo|root)\w*")
+_TMP_NAMES = frozenset({"tmp_path", "tmpdir", "tmp_path_factory", "tmpdir_factory"})
+_TMP_CALLS = frozenset({"mkdtemp", "TemporaryDirectory", "mktemp", "gettempdir"})
+_WRAPPERS = frozenset({"Path", "PurePath", "PosixPath", "str", "fspath", "sorted", "list", "tuple",
+                       "iter", "reversed", "set"})
+_PATH_METHODS = frozenset({"resolve", "absolute", "expanduser"})
+_READ_METHODS = frozenset({"read_text", "read_bytes", "open"})
+_COPIES = frozenset({"copytree", "copy", "copy2", "copyfile"})
+_SUBPROCESS = frozenset({"run", "check_output", "check_call", "call", "Popen"})
+# what a path value is: the checkout (root), a directory or file of unknown type under its src/,
+# a Python file under its src/, a directory of the imported package, a Python file of it
+ROOT, SRC, SRC_PY, PKG, PKG_PY = "root", "src", "src.py", "pkg", "pkg.py"
+_RANK = {SRC_PY: 5, PKG_PY: 4, SRC: 3, PKG: 2, ROOT: 1}
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
 
-def _leftmost(node: ast.AST) -> ast.AST:
-    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        node = node.left
-    return node
+def _best(kinds) -> str | None:
+    return max((k for k in kinds if k), key=_RANK.__getitem__, default=None)
 
 
-def _reads_directly(node: ast.AST) -> tuple[bool, bool]:
-    """(builds a path under the repository's src, names a Python file) for one subtree."""
-    src = py = False
-    for sub in ast.walk(node):
-        if (isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div)
-                and isinstance(sub.right, ast.Constant) and sub.right.value == "src"
-                and _REPO_NAME.search(ast.unparse(_leftmost(sub)))):
-            src = True
-        elif (isinstance(sub, ast.Constant) and isinstance(sub.value, str)
-              and sub.value.endswith(".py") and len(sub.value) < 120 and "\n" not in sub.value):
-            py = True
-    return src, py
+def _const(node: ast.AST) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _call_name(node: ast.Call) -> str:
+    return node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+
+
+def _bindings(fn: ast.AST) -> dict[str, list[ast.AST]]:
+    """Local name -> the values a function (its nested functions included) binds it to; a loop or
+    comprehension variable is bound to what it iterates over."""
+    binds: dict[str, list[ast.AST]] = {}
+    for sub in ast.walk(fn):
+        pairs = []
+        if isinstance(sub, ast.Assign):
+            pairs = [(t, sub.value) for t in sub.targets]
+        elif isinstance(sub, (ast.AnnAssign, ast.NamedExpr)) and sub.value is not None:
+            pairs = [(sub.target, sub.value)]
+        elif isinstance(sub, (ast.For, ast.AsyncFor, ast.comprehension)):
+            pairs = [(sub.target, sub.iter)]
+        elif isinstance(sub, ast.withitem) and sub.optional_vars is not None:
+            pairs = [(sub.optional_vars, sub.context_expr)]
+        for target, value in pairs:
+            if isinstance(target, ast.Name):
+                binds.setdefault(target.id, []).append(value)
+            elif isinstance(target, ast.Tuple):  # for name, path in ...: each name, the whole value
+                for elt in target.elts:
+                    if isinstance(elt, ast.Name):
+                        binds.setdefault(elt.id, []).append(value)
+    return binds
+
+
+def _params(fn: ast.AST) -> list[str]:
+    args = fn.args
+    return [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+
+
+def _parametrized(fn: ast.AST, name: str) -> ast.AST | None:
+    """The argvalues of the `@pytest.mark.parametrize` that names parameter `name` of `fn`."""
+    for deco in fn.decorator_list:
+        if (isinstance(deco, ast.Call) and _call_name(deco) == "parametrize" and len(deco.args) >= 2
+                and name in [n.strip() for n in (_const(deco.args[0]) or "").split(",")]):
+            return deco.args[1]
+    return None
+
+
+def _returns(fn: ast.AST) -> list[ast.AST]:
+    if isinstance(fn, ast.Lambda):
+        return [fn.body]
+    return [sub.value for sub in ast.walk(fn)
+            if isinstance(sub, (ast.Return, ast.Yield)) and sub.value is not None]
+
+
+class _Module:
+    """One test module: what its top level binds, and which path values reach a read."""
+
+    def __init__(self, defs: Mapping[str, ast.AST], imported: set[str], product: set[str]):
+        self.defs = defs
+        self.imported = imported
+        self.product = product  # the names this module imports from the package itself
+        self._binds: dict[int, dict[str, list[ast.AST]]] = {}
+
+    def binds(self, fn: ast.AST | None) -> dict[str, list[ast.AST]]:
+        if fn is None:
+            return {}
+        if id(fn) not in self._binds:
+            self._binds[id(fn)] = _bindings(fn)
+        return self._binds[id(fn)]
+
+    def _function(self, name: str) -> ast.AST | None:
+        node = self.defs.get(name)
+        return node if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+
+    def from_package(self, node: ast.AST, fn: ast.AST | None, env: Mapping, depth: int = 0) -> bool:
+        """Whether `node` is a module, class or function of the package (`loop`, `loop.Supervisor.x`)."""
+        if depth > 40:
+            return False
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return any(self.from_package(e, fn, env, depth + 1) for e in node.elts)
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return False
+        bound = self.binds(fn).get(node.id)
+        if bound:
+            return any(self.from_package(v, fn, env, depth + 1) for v in bound)
+        if (id(fn), node.id) in env:
+            value, scope = env[(id(fn), node.id)]
+            return self.from_package(value, scope, env, depth + 1)
+        if node.id in self.product:
+            return True
+        target = self.defs.get(node.id)
+        if isinstance(target, (ast.Assign, ast.AnnAssign)) and target.value is not None:
+            return self.from_package(target.value, None, env, depth + 1)
+        return False
+
+    def kind(self, node: ast.AST, fn: ast.AST | None, env: Mapping, depth: int = 0) -> str | None:
+        """What the path value `node` (evaluated inside function `fn`) is, or None."""
+        if depth > 40:
+            return None
+        if isinstance(node, ast.Name):
+            if node.id in _TMP_NAMES:
+                return None
+            if node.id == "__file__":
+                return ROOT  # the test's own file: in the checkout, and not under src/
+            bound = self.binds(fn).get(node.id)
+            if bound:
+                return _best(self.kind(v, fn, env, depth + 1) for v in bound)
+            if (id(fn), node.id) in env:
+                value, scope = env[(id(fn), node.id)]
+                return self.kind(value, scope, env, depth + 1)
+            if fn is not None and not isinstance(fn, ast.Lambda) and node.id in _params(fn):
+                values = _parametrized(fn, node.id)  # a parameter: parametrized, a fixture, or unknown
+                if values is not None:
+                    return self.kind(values, None, env, depth + 1)
+                fixture = self._function(node.id)
+                return _best(self.kind(v, fixture, env, depth + 1)
+                             for v in _returns(fixture)) if fixture else None
+            target = self.defs.get(node.id)
+            if isinstance(target, (ast.Assign, ast.AnnAssign)) and target.value is not None:
+                return self.kind(target.value, None, env, depth + 1)
+            if node.id in self.imported and _REPO_NAME.fullmatch(node.id):
+                return ROOT  # an imported checkout constant
+            return None
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return _best(self.kind(e, fn, env, depth + 1) for e in node.elts)
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp)):
+            return self.kind(node.elt, fn, env, depth + 1)
+        if isinstance(node, ast.IfExp):
+            return _best([self.kind(node.body, fn, env, depth + 1),
+                          self.kind(node.orelse, fn, env, depth + 1)])
+        if isinstance(node, ast.Starred):
+            return self.kind(node.value, fn, env, depth + 1)
+        if isinstance(node, ast.Attribute):
+            if node.attr == "__file__":
+                return PKG_PY if self.from_package(node.value, fn, env) else None
+            inner = self.kind(node.value, fn, env, depth + 1)
+            if node.attr == "parent":
+                return {PKG_PY: PKG, PKG: PKG, SRC_PY: SRC, SRC: SRC, ROOT: ROOT}.get(inner)
+            return None
+        if isinstance(node, ast.Subscript):
+            if isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
+                inner = self.kind(node.value.value, fn, env, depth + 1)
+                return {PKG_PY: PKG, PKG: PKG, SRC_PY: ROOT, SRC: ROOT, ROOT: ROOT}.get(inner)
+            return self.kind(node.value, fn, env, depth + 1)  # an element of a listing
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            return self._join(self.kind(node.left, fn, env, depth + 1), node.right)
+        if isinstance(node, ast.Call):
+            name = _call_name(node)
+            func = node.func
+            if name in _TMP_CALLS:
+                return None
+            if name == "getsourcefile" and node.args:
+                return PKG_PY if self.from_package(node.args[0], fn, env) else None
+            if isinstance(func, ast.Attribute) and name in _PATH_METHODS:
+                return self.kind(func.value, fn, env, depth + 1)
+            if isinstance(func, ast.Attribute) and name in ("glob", "rglob", "joinpath") and node.args:
+                inner = self.kind(func.value, fn, env, depth + 1)
+                return self._join(inner, node.args[0])
+            if isinstance(func, ast.Attribute) and name == "iterdir":
+                return self.kind(func.value, fn, env, depth + 1)
+            if name in _WRAPPERS and node.args:
+                return self.kind(node.args[0], fn, env, depth + 1)
+            helper = self._function(name) if isinstance(func, ast.Name) else None
+            if helper is not None:
+                inner_env = self._call_env(helper, node, fn, env)
+                return _best(self.kind(v, helper, inner_env, depth + 1) for v in _returns(helper))
+        return None
+
+    @staticmethod
+    def _join(inner: str | None, right: ast.AST) -> str | None:
+        """The kind of `inner / right` (or `inner.glob(right)`)."""
+        part = _const(right)
+        py = part is not None and part.endswith(".py")
+        if part is not None and not py and "." in part.rsplit("/", 1)[-1].lstrip("."):
+            return None  # a file that is not Python source (`prompts/x.md`, `*.yaml`)
+        if inner == ROOT:
+            if part is not None and part.split("/")[0] == "src":
+                return SRC_PY if py else SRC
+            return None
+        if inner in (SRC, PKG):
+            return (SRC_PY if inner == SRC else PKG_PY) if py else inner
+        return None
+
+    def _call_env(self, helper: ast.AST, call: ast.Call, fn: ast.AST | None, env: Mapping) -> dict:
+        """`env` plus the helper's parameters bound to the call's arguments."""
+        params = _params(helper)
+        bound = dict(env)
+        for name, arg in zip(params, call.args):
+            bound[(id(helper), name)] = (arg, fn)
+        for kw in call.keywords:
+            if kw.arg in params:
+                bound[(id(helper), kw.arg)] = (kw.value, fn)
+        return bound
+
+    def reads(self, fn: ast.AST, env: Mapping | None = None, depth: int = 0) -> set[str]:
+        """The kinds of path a definition reads (and, for a source read through `inspect`, PKG_PY)."""
+        env = env or {}
+        scope = fn if isinstance(fn, _FUNCS) else None
+        found: set[str] = set()
+        if depth > 4:
+            return found
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.Call):
+                continue
+            name = _call_name(sub)
+            func = sub.func
+            targets: list[ast.AST] = []
+            if name in ("getsource", "getsourcelines") and sub.args:
+                if self.from_package(sub.args[0], scope, env):
+                    found.add(PKG_PY)
+            elif (name in _READ_METHODS and isinstance(func, ast.Attribute)
+                  and not (isinstance(func.value, ast.Name) and func.value.id in ("io", "tokenize"))):
+                targets = [func.value]
+            elif (name == "open" or name in _COPIES) and sub.args:  # open(p), io.open(p), a copy
+                targets = [sub.args[0]]
+            elif name in _SUBPROCESS and sub.args and isinstance(sub.args[0], (ast.List, ast.Tuple)):
+                targets = list(sub.args[0].elts)
+            elif isinstance(func, ast.Name) and self._function(name) is not None:
+                helper = self._function(name)
+                if any(self.kind(a, scope, env) for a in
+                       list(sub.args) + [kw.value for kw in sub.keywords]):
+                    found |= self.reads(helper, self._call_env(helper, sub, scope, env), depth + 1)
+            for target in targets:
+                kind = self.kind(target, scope, env)
+                if kind and kind != ROOT:
+                    found.add(kind)
+        return found
 
 
 def module_tests(source: str) -> dict[str, bool]:
@@ -539,7 +779,19 @@ def module_tests(source: str) -> dict[str, bool]:
                 for name in ast.walk(target):
                     if isinstance(name, ast.Name):
                         defs.setdefault(name.id, node)
-    direct = {key: _reads_directly(node) for key, node in defs.items()}
+    imported = {(alias.asname or alias.name).split(".")[0] for node in ast.walk(tree)
+                if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+    product = {alias.asname or alias.name for node in ast.walk(tree)
+               if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "ralphd"
+               for alias in node.names}
+    product |= {alias.asname or alias.name.split(".")[0] for node in ast.walk(tree)
+                if isinstance(node, ast.Import) for alias in node.names
+                if alias.name.split(".")[0] == "ralphd"}
+    module = _Module(defs, imported, product)
+    direct = {key: module.reads(node) for key, node in defs.items()}
+    named_py = {key: any(isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                         and sub.value.endswith(".py") and "\n" not in sub.value
+                         for sub in ast.walk(node)) for key, node in defs.items()}
 
     def reached(key: str) -> set[str]:
         seen, todo = {key}, [key]
@@ -562,8 +814,11 @@ def module_tests(source: str) -> dict[str, bool]:
 
     found = {}
     for test in tests:
-        parts = [direct[k] for k in reached(test)]
-        found[test] = any(s for s, _ in parts) and any(p for _, p in parts)
+        keys = reached(test)
+        kinds = set().union(*(direct[k] for k in keys))
+        py = any(named_py[k] for k in keys)
+        # a read of a src/ or package file of unknown type counts when the code names a .py file
+        found[test] = bool(kinds & {SRC_PY, PKG_PY}) or (bool(kinds & {SRC, PKG}) and py)
     return found
 
 

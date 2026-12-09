@@ -259,10 +259,18 @@ def test_a_test_in_the_exclude_list_is_absent_from_the_stats(fixture, tmp_path):
 
 
 READER = '''\
+import inspect
 from pathlib import Path
+
+import pytest
+
+from ralphd.engine import pricing as mod
+from ralphd.engine.pricing import f
 
 REPO = Path(__file__).resolve().parents[2]
 SOURCES = REPO / "src" / "pkg"
+PROMPTS = SOURCES / "prompts"
+MOD_PY = SOURCES / "mod.py"
 
 
 def test_reads_the_source_by_path():
@@ -274,15 +282,64 @@ def test_reads_it_through_a_helper(tmp_path):
 
 
 def _all_sources():
-    return sorted(SOURCES.rglob("*.py"))
+    return [p.read_text() for p in sorted(SOURCES.rglob("*.py"))]
+
+
+def _offences(path, *, designated=None):
+    return path.read_text().count("x") if path != designated else 0
+
+
+def test_reads_through_a_helper_parameter():
+    assert _offences(MOD_PY) >= 0
+
+
+def test_compares_a_source_path_it_never_reads(tmp_path):
+    planted = tmp_path / "rogue.py"
+    planted.write_text("x = 1\\n")
+    assert _offences(planted, designated=MOD_PY) == 1
+
+
+@pytest.mark.parametrize("path", sorted(SOURCES.rglob("*.py")))
+def test_reads_each_parametrized_source(path):
+    assert path.read_text() is not None
+
+
+def test_reads_the_imported_function_source():
+    assert "def f" in inspect.getsource(f)
+
+
+def test_reads_the_imported_module_file():
+    assert Path(mod.__file__).read_text()
+
+
+def test_lists_the_package_without_reading_it():
+    assert sorted(p.name for p in Path(mod.__file__).parent.glob("*.py"))
 
 
 def test_reads_prompts_only():
     assert (SOURCES / "prompt.md").exists()
+    assert (PROMPTS / "verdict.md").read_text()
 
 
 def test_builds_its_own_src(tmp_path):
     assert (tmp_path / "src" / "mod.py").parent
+
+
+def _own_repo(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "engine.py").write_text("ENGINE = 1\\n")
+    return repo
+
+
+def test_writes_and_reads_the_src_of_a_repo_it_built(tmp_path):
+    repo = _own_repo(tmp_path)
+    (repo / "src" / "engine.py").write_text("ENGINE = 2\\n")
+    assert (repo / "src" / "engine.py").read_text() == f(repo)
+
+
+def test_hands_the_checkout_to_the_product():
+    assert f(REPO / "src") is None
 
 
 class TestGroup:
@@ -293,9 +350,16 @@ class TestGroup:
         assert 1
 
     def _scan(self):
-        return list(REPO.glob("src/**/*.py")) or (REPO / "src" / "a.py").exists()
+        return [p.read_text() for p in REPO.glob("src/**/*.py")]
 '''
-READS = {"test_reads_the_source_by_path", "test_reads_it_through_a_helper", "TestGroup::test_scans"}
+READS = {"test_reads_the_source_by_path", "test_reads_it_through_a_helper",
+         "test_reads_through_a_helper_parameter", "test_reads_each_parametrized_source",
+         "test_reads_the_imported_function_source", "test_reads_the_imported_module_file",
+         "TestGroup::test_scans"}
+NOT_READS = {"test_compares_a_source_path_it_never_reads", "test_lists_the_package_without_reading_it",
+             "test_reads_prompts_only", "test_builds_its_own_src",
+             "test_writes_and_reads_the_src_of_a_repo_it_built", "test_hands_the_checkout_to_the_product",
+             "TestGroup::test_plain"}
 
 
 def _guard_root(tmp_path: Path, entries: list[str]) -> Path:
@@ -311,8 +375,7 @@ def _guard_root(tmp_path: Path, entries: list[str]) -> Path:
 def test_the_detector_finds_the_tests_that_read_src_by_path_and_no_others():
     found = mutation.module_tests(READER)
     assert {name for name, reads in found.items() if reads} == READS
-    assert set(found) == READS | {"test_reads_prompts_only", "test_builds_its_own_src",
-                                  "TestGroup::test_plain"}
+    assert set(found) == READS | NOT_READS
 
 
 def test_the_exclude_list_guard_passes_on_the_checked_in_list():
@@ -345,12 +408,16 @@ def test_the_exclude_list_guard_fails_naming_an_entry_that_names_no_test(tmp_pat
 
 def test_the_exclude_list_guard_fails_for_a_listed_test_that_reads_nothing_and_an_unlisted_reader(
         tmp_path, capsys):
-    root = _guard_root(tmp_path, ["tests/unit/test_reads.py::test_reads_prompts_only",
+    # a `tmp_path / "repo" / "src"` is the test's own repository, never the checkout: that test
+    # exercises the imported code, so an entry naming it fails like any other non-reader
+    own = "tests/unit/test_reads.py::test_writes_and_reads_the_src_of_a_repo_it_built"
+    root = _guard_root(tmp_path, ["tests/unit/test_reads.py::test_reads_prompts_only", own,
                                   "tests/unit/test_reads.py::test_reads_the_source_by_path"])
 
     assert mutation.main(["excludes", "--root", str(root)]) != 0
     err = capsys.readouterr().err
     assert "tests/unit/test_reads.py::test_reads_prompts_only: " in err
     assert "does not read src by path" in err
+    assert f"{own}: {own} does not read src by path" in err
     assert "tests/unit/test_reads.py::TestGroup::test_scans: reads src by path and is not in" in err
     assert "tests/unit/test_reads.py::test_reads_it_through_a_helper: reads src by path" in err
