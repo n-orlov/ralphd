@@ -3,15 +3,24 @@ and a branch floor per area, `ci/coverage_floor.py check` holds each gate's `cov
 to it with 0.1 pp of rounding allowance and refuses a floor file that lowers a number against
 origin/main's copy, and `raise` only ever moves a floor up.
 
-Every case runs over planted `areas.json` and floor files in a tmp dir: the tool is a plain script
-whose `main` is called in-process, so no coverage data and no git repository is needed.
+Every case of the tool runs over planted `areas.json` and floor files in a tmp dir: the tool is a
+plain script whose `main` is called in-process, so no coverage data and no git repository is needed.
+The gate's own step, `ci/jenkins-coverage.sh`, runs for real in a tmp git checkout whose fixture
+`origin/main` carries a floor file, with no shard data, under a `docker` stub that records its
+arguments and runs the container's command locally (never the real daemon): the comparison with
+origin/main's copy runs even when the coverage step produced no data.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import shutil
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -200,3 +209,113 @@ def test_the_gate_checks_the_floor_against_the_copy_on_origin_main():
                  "--base coverage/base-floor.json", "--only-stages"):
         assert flag in check.group(0)
     assert "-e ONLY_STAGES" in script
+
+
+# A `docker` that records `run` and executes the container's command here, with the container's
+# own PATH (its python is this interpreter): the step's flags are parsed the way docker reads them.
+DOCKER_STUB = f"""#!{sys.executable}
+import json, os, subprocess, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_DOCKER_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args[:1] != ["run"]:
+    sys.exit(0)
+i, env, cwd = 1, dict(os.environ), None
+while args[i].startswith("-"):
+    flag = args[i]
+    if flag in ("--user", "-e", "-v", "-w", "--name", "--label"):
+        value = args[i + 1]
+        i += 2
+        if flag == "-e":
+            key, _, val = value.partition("=")
+            env[key] = val if "=" in value else os.environ.get(key, "")
+        elif flag == "-w":
+            cwd = value
+    else:
+        i += 1
+env["PATH"] = os.environ["FAKE_CONTAINER_PATH"]
+sys.exit(subprocess.run(args[i + 1:], env=env, cwd=cwd).returncode)
+"""
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """A controller checkout of a branch, cloned from a bare origin whose main carries a floor file
+    (written by the test through `push_main_floor`), and an environment with the docker stub."""
+    git_env = {"GIT_CONFIG_NOSYSTEM": "1", "HOME": str(tmp_path / "home"),
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    origin, seed, ws = tmp_path / "origin.git", tmp_path / "seed", tmp_path / "ws"
+    base_env = {**os.environ, **git_env}
+
+    def run(cwd, *args):
+        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, timeout=60, env=base_env)
+
+    run(tmp_path, "init", "--quiet", "--bare", "--initial-branch=main", str(origin))
+    run(tmp_path, "clone", "--quiet", str(origin), str(seed))
+    (seed / "README").write_text("x")
+    run(seed, "add", "README")
+    run(seed, "commit", "--quiet", "-m", "first")
+    run(seed, "push", "--quiet", "origin", "HEAD:main")
+
+    def push_main_floor(**numbers):
+        (seed / "ci").mkdir(exist_ok=True)
+        _floor(seed / "ci", "coverage-floor.json", **numbers)
+        run(seed, "add", "ci/coverage-floor.json")
+        run(seed, "commit", "--quiet", "-m", "floor")
+        run(seed, "push", "--quiet", "origin", "HEAD:main")
+
+    run(tmp_path, "clone", "--quiet", "--single-branch", "--branch", "main", str(origin), str(ws))
+    run(ws, "checkout", "--quiet", "-b", "feature")
+    (ws / "ci").mkdir()
+    shutil.copy(REPO / "ci" / "coverage_floor.py", ws / "ci" / "coverage_floor.py")
+    bindir, container = tmp_path / "agent-bin", tmp_path / "container-bin"
+    bindir.mkdir()
+    container.mkdir()
+    docker = bindir / "docker"
+    docker.write_text(DOCKER_STUB)
+    docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
+    for name in ("python", "python3"):
+        (container / name).symlink_to(sys.executable)
+    env = {**base_env, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+           "FAKE_CONTAINER_PATH": f"{container}{os.pathsep}/usr/bin{os.pathsep}/bin",
+           "FAKE_DOCKER_LOG": str(tmp_path / "docker.log"), "WHEELHOUSE": str(tmp_path / "wheelhouse"),
+           "WORKSPACE": str(ws)}
+    env.pop("ONLY_STAGES", None)
+    return ws, env, push_main_floor
+
+
+def _coverage_step(ws: Path, env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run(["sh", str(REPO / "ci" / "jenkins-coverage.sh"), "python:3.12.3"], cwd=ws,
+                          env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_the_gate_step_compares_with_origin_mains_floor_when_no_shard_left_data(checkout):
+    """No shard left a coverage data file, and the checkout's floor file lowers origin/main's: the
+    step still fetches main, runs the check (in the step's container), skips the measurement with a
+    message and fails naming the area the floor file lowers."""
+    ws, env, push_main_floor = checkout
+    push_main_floor(judges=(90.0, 80.0), spend=(95.0, 90.0))
+    _floor(ws / "ci", "coverage-floor.json", judges=(90.0, 80.0), spend=(94.0, 90.0))
+    proc = _coverage_step(ws, env)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0, out
+    assert "no shard left a coverage data file" in out
+    assert "base is ci/coverage-floor.json of origin/main" in out
+    assert "skipped the measurement" in out and "no data" in out
+    failing = [line for line in out.splitlines() if "FAIL" in line]
+    assert len(failing) == 1 and "spend" in failing[0] and "lines" in failing[0], out
+    runs = [json.loads(line) for line in Path(env["FAKE_DOCKER_LOG"]).read_text().splitlines()]
+    assert [r[:4] for r in runs] == [["run", "--rm", "--user", "1000:1000"]], runs
+    assert not (ws / "coverage" / "areas.json").exists()
+
+
+def test_the_gate_step_passes_without_data_when_the_floor_holds_against_origin_main(checkout):
+    ws, env, push_main_floor = checkout
+    push_main_floor(judges=(90.0, 80.0))
+    _floor(ws / "ci", "coverage-floor.json", judges=(90.5, 80.0))
+    proc = _coverage_step(ws, env)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "skipped the measurement" in out
+    assert "no number lowered" in out and "passed" in out

@@ -12,15 +12,17 @@
 # It then checks the areas against the rise-only floor (ci/coverage_floor.py check, ci/coverage-floor.json):
 # a measurement more than 0.1 pp below its floor, or a floor file that lowers a number against
 # origin/main's copy (fetched here, written to coverage/base-floor.json), fails the step. A build
-# limited by ONLY_STAGES, or one with no data, skips the measurement and says so.
+# limited by ONLY_STAGES, or one with no data, skips the measurement and says so; the comparison
+# with origin/main's copy runs either way (with no data, in a container that runs only the check).
 #
 # Runs through ci/jenkins-step.sh, the shared wrapper of the controller's steps: a throwaway
 # container of <image> (a python with venv) as the lane uid and gid 1000:1000, never the agent's
 # own account, with the wheelhouse mounted read-only, in the controller's checkout, so the sources
 # the data files name (relative to each shard's checkout, ci/coveragerc) are the build's own. The
 # script makes coverage/ writable for that uid, and the wrapper's umask 0 leaves what the
-# container writes deletable by the agent. With no data file there is nothing to combine, and the
-# step says so and succeeds. A data file that does not combine fails it. The coverage package
+# container writes deletable by the agent. With no data file there is nothing to combine: the step
+# says so and runs only the floor check, which skips the measurement and still compares the floor
+# file with the base. A data file that does not combine fails it. The coverage package
 # comes from the wheelhouse ($WHEELHOUSE, ci/jenkins-wheelhouse.sh locate), never an index.
 #
 # POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md).
@@ -40,16 +42,11 @@ for f in .lanes/*/src/.coverage.*; do
   cp "$f" "coverage/${f##*/}"
   count=$((count + 1))
 done
-if [ "$count" -eq 0 ]; then
-  echo "coverage: no shard left a coverage data file"
-  echo "coverage floor: skipped the measurement: the coverage step produced no data"
-  exit 0
-fi
-echo "coverage: combining $count per-shard data files"
 
 # The floor file of origin/main is the base the floor may only rise from. A branch build's checkout
 # fetches only its own branch, so main is fetched afresh (ci/jenkins-lane.sh does the same); with no
-# origin/main, or none that carries a floor file, the check compares nothing and says so.
+# origin/main, or none that carries a floor file, the check compares nothing and says so. This runs
+# whether or not any shard left data: a floor file that lowers a number fails the build either way.
 if ! git fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
   echo "coverage floor: could not fetch main from origin; the floor file is not compared with it"
 fi
@@ -63,6 +60,18 @@ fi
 # the lane uid reads the copies and writes the combined file and the reports next to them
 chmod a+rwx coverage
 chmod a+r coverage/.coverage.* coverage/base-floor.json 2>/dev/null || true
+
+if [ "$count" -eq 0 ]; then
+  # Nothing to combine and no coverage/areas.json: the check skips the measurement, says so and
+  # compares the floor file with the base. ci/coverage_floor.py needs only the image's python.
+  echo "coverage: no shard left a coverage data file"
+  "$here/ci/jenkins-step.sh" coverage-floor "$image" -e ONLY_STAGES -- sh -euc '
+    python ci/coverage_floor.py check --areas coverage/areas.json --floor ci/coverage-floor.json --base coverage/base-floor.json --only-stages "${ONLY_STAGES:-}"
+  '
+  exit 0
+fi
+echo "coverage: combining $count per-shard data files"
+
 "$here/ci/jenkins-step.sh" coverage "$image" -e ONLY_STAGES -- sh -euc '
   python -m venv /tmp/covenv
   /tmp/covenv/bin/python -m pip install --quiet --no-index --find-links "$WHEELHOUSE" "coverage>=7.4"

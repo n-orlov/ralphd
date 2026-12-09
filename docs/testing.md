@@ -413,9 +413,11 @@ measurement further below fails and names the area. The floor only rises. The ch
 floor file with the copy on `origin/main` and fails when a number is lowered or an area dropped, so
 a deleted or merged test that loses coverage cannot be paid for by editing the floor down. To raise
 it after a green gate build, run `ci/coverage_floor.py raise --areas <that build's areas.json>`:
-each number moves up to the measurement when that is higher and stays otherwise. The check is
-skipped, and says so, in a build with `ONLY_STAGES` or without coverage data. The tool's own
-tests are `tests/component/docs/test_coverage_floor.py`. See docs/ci.md "Coverage floor".
+each number moves up to the measurement when that is higher and stays otherwise. In a build with
+`ONLY_STAGES` or without coverage data the measurement is skipped, and the log says so; the
+comparison with `origin/main`'s floor file still runs. The tool's own tests, and a run of the
+gate's coverage step over a fixture `origin/main`, are `tests/component/docs/test_coverage_floor.py`.
+See docs/ci.md "Coverage floor".
 
 ## Where a new test goes, and the per-task recipe
 

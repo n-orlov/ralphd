@@ -962,7 +962,9 @@ wheelhouse mounted read-only.
   number against it fails, naming the area. With no `origin/main`, or none that carries a
   floor file, nothing is compared and the log says so. The measurement is skipped, with the
   reason in the log and a pass, when the coverage step produced no data or the build ran with
-  `ONLY_STAGES` (it measured only some shards); the comparison with the base still runs. To
+  `ONLY_STAGES` (it measured only some shards); the comparison with the base still runs (with no
+  shard data the step fetches main all the same and runs only the check, in the same image as the
+  lane uid). To
   raise the floor, take `coverage/areas.json` of a green gate build and run
   `ci/coverage_floor.py raise --areas <that file>`: each number moves up to the measurement
   when the measurement is higher and stays when it is lower, and an area the file lacks is
