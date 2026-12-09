@@ -32,8 +32,32 @@ in diff mode the tree and the manifest hold the changed functions' mutants and n
 reused output directory loses its earlier `mutants` tree and manifest first, so the tree only ever
 holds this run's files.
 
+    ci/mutation.py map --area AREA [--out DIR] [--coverage-data FILE] [--exclude FILE] [--jobs N]
+    ci/mutation.py run --out DIR --mutant ID [--timeout SECONDS]
+    ci/mutation.py excludes [--write]
+
+`map` makes the generated tree runnable and hands mutmut its stats. The test map comes from one
+coverage run of `tests/unit/` and `tests/component/` with `--cov-context=test` over the unmutated
+source (the run is skipped when `--coverage-data` names an existing data file): a function's tests
+are the ones whose context executed a line of the function's body, and mutmut's own
+`mutants/mutmut-stats.json` carries that map (`tests_by_mangled_function_name`, with each test's
+duration from the same run). A test named in `ci/mutation-exclude.txt` is left out of the map. The
+tree is completed with the rest of `src/` so that it is a whole package.
+
+`run` runs one mutant against the tests mapped to its function: pytest with `PYTHONPATH` at the
+tree's `src` (so the package the tests import is the mutated copy) and `MUTANT_UNDER_TEST` set to
+the id, and prints `killed`, `survived`, `timeout`, `no tests` or `suspicious`, with mutmut's own
+meaning for the exit codes.
+
+`ci/mutation-exclude.txt` lists the tests that read `src/` by path: they read the unmutated file
+whatever `PYTHONPATH` says, so they cannot see a mutant and are never part of the map. An entry is
+a test module (`tests/unit/test_x.py`) or a test (`tests/unit/test_x.py::test_name`, with a class
+before the name when there is one). `excludes` is the guard: every entry names a test that exists
+and reads `src/` by path, and every such test is listed. `excludes --write` rewrites the file.
+
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
-needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS).
+needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
+data with coverage.py, which the wheelhouse installs too.
 """
 from __future__ import annotations
 
@@ -41,13 +65,18 @@ import argparse
 import ast
 import json
 import math
+import os
 import random
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
+from xml.etree import ElementTree
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -60,6 +89,15 @@ FULL_LIMIT = 3000
 SAMPLE_FRACTION = 0.2
 SCHEMA = 1
 SOURCE_ROOT = "src/ralphd"
+EXCLUDE_FILE = "ci/mutation-exclude.txt"
+EXCLUDE_HEADER = """\
+# The tests that read `src/` by path (ci/mutation.py, "the tests that read src by path"): they read
+# the unmutated file whatever PYTHONPATH says, so no mutant can fail them, and the test map leaves
+# them out. One entry per line: a test module, or `module::[Class::]test` (no parameter ids).
+# `ci/mutation.py excludes` checks the list against the tests, `excludes --write` regenerates it.
+# An entry is never added to hide a surviving mutant.
+"""
+TEST_ROOTS = ("tests/unit", "tests/component")  # the layers whose tests are mapped to mutants
 
 
 class GenerateError(Exception):
@@ -170,25 +208,28 @@ def old_source(new_source: str, hunks: Sequence[Hunk]) -> str:
     return "\n".join(old) + "\n"
 
 
-def function_spans(source: str) -> dict[str, tuple[int, int]]:
+def function_spans(source: str, *, body: bool = False) -> dict[str, tuple[int, int]]:
     """mutmut's function key (`x_name`, `xǁClassǁname`) -> the function's first and last line,
     for the module-level functions and the methods of module-level classes: the units mutmut
-    mutates and hashes."""
+    mutates and hashes. With `body`, the span starts at the first statement of the body, so the
+    lines that run when the function is defined (decorators, signature) are left out."""
     from mutmut.mutation.trampoline_templates import mangle_function_name
 
     spans: dict[str, tuple[int, int]] = {}
     for node in ast.parse(source).body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            spans[mangle_function_name(name=node.name, class_name=None)] = _span(node)
+            spans[mangle_function_name(name=node.name, class_name=None)] = _span(node, body)
         elif isinstance(node, ast.ClassDef):
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     key = mangle_function_name(name=item.name, class_name=node.name)
-                    spans[key] = _span(item)
+                    spans[key] = _span(item, body)
     return spans
 
 
-def _span(node: ast.AST) -> tuple[int, int]:
+def _span(node: ast.AST, body: bool = False) -> tuple[int, int]:
+    if body:
+        return node.body[0].lineno, node.end_lineno
     first = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
     return first, node.end_lineno
 
@@ -445,6 +486,320 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
     return manifest
 
 
+# --- the tests that read src by path ---------------------------------------------------------------
+
+# A test that reads the unmutated `src/` by path cannot see a mutant, whatever PYTHONPATH says.
+# Which tests do is decided statically, per test, over its own module: a test reads src by path
+# when the code it reaches (itself, the module-level functions, fixtures and constants it names,
+# and the methods of its class) builds a path under the repository's `src` (`REPO / "src"`, with a
+# repository-looking left side) and names a Python file or a `*.py` glob.
+
+_REPO_NAME = re.compile(r"__file__|\w*(?:REPO|ROOT|SRC|PKG)\w*|\brepo\b")
+
+
+def _leftmost(node: ast.AST) -> ast.AST:
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        node = node.left
+    return node
+
+
+def _reads_directly(node: ast.AST) -> tuple[bool, bool]:
+    """(builds a path under the repository's src, names a Python file) for one subtree."""
+    src = py = False
+    for sub in ast.walk(node):
+        if (isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div)
+                and isinstance(sub.right, ast.Constant) and sub.right.value == "src"
+                and _REPO_NAME.search(ast.unparse(_leftmost(sub)))):
+            src = True
+        elif (isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+              and sub.value.endswith(".py") and len(sub.value) < 120 and "\n" not in sub.value):
+            py = True
+    return src, py
+
+
+def module_tests(source: str) -> dict[str, bool]:
+    """Test name (`name`, or `Class::name`; no parameter ids) -> whether the test reads src by path."""
+    tree = ast.parse(source)
+    defs: dict[str, ast.AST] = {}
+    tests: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs[node.name] = node
+            if node.name.startswith("test"):
+                tests.append(node.name)
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defs[f"{node.name}::{item.name}"] = item
+                    if node.name.startswith("Test") and item.name.startswith("test"):
+                        tests.append(f"{node.name}::{item.name}")
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        defs.setdefault(name.id, node)
+    direct = {key: _reads_directly(node) for key, node in defs.items()}
+
+    def reached(key: str) -> set[str]:
+        seen, todo = {key}, [key]
+        owner = key.split("::")[0] if "::" in key else None
+        while todo:
+            for sub in ast.walk(defs[todo.pop()]):
+                names = []
+                if isinstance(sub, ast.Name):
+                    names.append(sub.id)
+                elif isinstance(sub, ast.arg):  # a fixture, by parameter name
+                    names.append(sub.arg)
+                elif (owner and isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name)
+                      and sub.value.id in ("self", "cls")):
+                    names.append(f"{owner}::{sub.attr}")
+                for name in names:
+                    if name in defs and name not in seen:
+                        seen.add(name)
+                        todo.append(name)
+        return seen
+
+    found = {}
+    for test in tests:
+        parts = [direct[k] for k in reached(test)]
+        found[test] = any(s for s, _ in parts) and any(p for _, p in parts)
+    return found
+
+
+def _test_modules(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for base in TEST_ROOTS
+                  for p in (root / base).rglob("test_*.py") if "__pycache__" not in p.parts)
+
+
+def source_readers(root: Path) -> tuple[set[str], set[str]]:
+    """(every test, the tests that read src by path) of the unit and component layers, as
+    `tests/unit/test_x.py::[Class::]name` ids."""
+    everything: set[str] = set()
+    readers: set[str] = set()
+    for rel in _test_modules(root):
+        try:
+            found = module_tests((root / rel).read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        for name, reads in found.items():
+            everything.add(f"{rel}::{name}")
+            if reads:
+                readers.add(f"{rel}::{name}")
+    return everything, readers
+
+
+def reader_entries(root: Path) -> list[str]:
+    """The exclude list the tree calls for: a module when all of its tests read src, else its
+    reading tests one by one."""
+    everything, readers = source_readers(root)
+    entries = []
+    for rel in sorted({t.split("::")[0] for t in readers}):
+        mine = {t for t in everything if t.split("::")[0] == rel}
+        entries.extend([rel] if mine <= readers else sorted(mine & readers))
+    return entries
+
+
+def read_excludes(path: Path) -> list[str]:
+    """The entries of an exclude file: one per line, `#` comments and blank lines ignored."""
+    entries = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            entries.append(line)
+    return entries
+
+
+def is_excluded(test_id: str, entries: Sequence[str]) -> bool:
+    """True when `test_id` (a node id, parameters allowed) is an entry, or inside one."""
+    base = test_id.split("[", 1)[0]
+    return any(base == e or base.startswith(e + "::") for e in entries)
+
+
+def check_excludes(root: Path, entries: Sequence[str]) -> list[str]:
+    """The problems of an exclude list, each naming its entry: an entry that names no test, an
+    entry whose tests do not read src by path, and a test that reads src by path but is not listed."""
+    everything, readers = source_readers(root)
+    problems = []
+    covered: set[str] = set()
+    for entry in entries:
+        mine = {t for t in everything if t == entry or t.startswith(entry + "::")}
+        if not mine:
+            problems.append(f"{entry}: names no test of tests/unit or tests/component (stale entry)")
+            continue
+        covered |= mine
+        not_reading = sorted(t for t in mine if t not in readers)
+        if not_reading:
+            problems.append(f"{entry}: {not_reading[0]} does not read src by path")
+    for test in sorted(readers - covered):
+        problems.append(f"{test}: reads src by path and is not in the exclude list")
+    return problems
+
+
+# --- the test map ----------------------------------------------------------------------------------
+
+_CONTEXT_SUFFIX = re.compile(r"\|(?:run|setup|teardown)$")
+
+
+def test_map(root: Path, manifest: Mapping, data_file: Path,
+             excluded: Sequence[str] = ()) -> dict[str, set[str]]:
+    """mutmut's `tests_by_mangled_function_name` for the manifest's functions.
+
+    `data_file` is coverage.py data from a run with per-test contexts (`--cov-context=test`) over
+    the unmutated source. A function's tests are those whose context executed a line of its body;
+    a test in `excluded` is left out, and so is a function no test executes."""
+    from coverage import CoverageData
+
+    root = Path(root)
+    data = CoverageData(basename=str(data_file))
+    data.read()
+    measured = set(data.measured_files())
+    functions: dict[str, dict[str, str]] = {}
+    for mutant in manifest["mutants"]:
+        functions.setdefault(mutant["file"], {})[mutant["function"]] = (
+            mutant["id"].rpartition("__mutmut_")[0])
+
+    found: dict[str, set[str]] = {}
+    for rel, keys in sorted(functions.items()):
+        name = next((c for c in (rel, str((root / rel).resolve()), str(root / rel))
+                     if c in measured), None)
+        if name is None:
+            continue
+        spans = function_spans((root / rel).read_text(encoding="utf-8"), body=True)
+        contexts = data.contexts_by_lineno(name)
+        for function, qualified in keys.items():
+            first, last = spans[function]
+            tests = {_CONTEXT_SUFFIX.sub("", context)
+                     for line, found_in in contexts.items() if first <= line <= last
+                     for context in found_in}
+            tests = {t for t in tests if t and not is_excluded(t, excluded)}
+            if tests:
+                found[qualified] = tests
+    return found
+
+
+def junit_durations(junit: Path, root: Path) -> dict[str, float]:
+    """Node id -> seconds, from a junit file of the same run (the classname is the module's
+    dotted path, then the class if any)."""
+    root = Path(root)
+    exists: dict[str, bool] = {}
+    durations: dict[str, float] = {}
+    for case in ElementTree.parse(junit).getroot().iter("testcase"):
+        parts = (case.get("classname") or "").split(".")
+        for cut in range(len(parts), 0, -1):
+            path = "/".join(parts[:cut]) + ".py"
+            if exists.setdefault(path, (root / path).is_file()):
+                node = "::".join([path, *parts[cut:], case.get("name") or ""])
+                durations[node] = durations.get(node, 0.0) + float(case.get("time") or 0)
+                break
+    return durations
+
+
+def write_stats(tree: Path, tests: Mapping[str, set[str]],
+                durations: Mapping[str, float] | None = None) -> Path:
+    """Hand the test map to mutmut as its stats: `<tree>/mutmut-stats.json`, in the format that
+    `mutmut.stats.load_stats` reads (it refuses a key it does not know)."""
+    durations = durations or {}
+    every = sorted(set().union(*tests.values())) if tests else []
+    spent = {test: durations.get(test, 0.0) for test in every}
+    path = Path(tree) / "mutmut-stats.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "tests_by_mangled_function_name": {k: sorted(v) for k, v in sorted(tests.items())},
+        "duration_by_test": spent,
+        "stats_time": sum(spent.values()),
+    }, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+def complete_tree(root: Path, tree: Path) -> None:
+    """Make `<tree>/src` a whole package: every file of the repository's `src/` that the tree has
+    no mutated copy of is copied in, so that PYTHONPATH at `<tree>/src` imports the mutants and
+    everything around them from one place."""
+    root, tree = Path(root), Path(tree)
+    for path in sorted((root / "src").rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        target = tree / path.relative_to(root)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+
+
+def coverage_command(root: Path, junit: Path, jobs: int = 8,
+                     python: str = sys.executable) -> list[str]:
+    """The clean run whose per-test coverage contexts are the test map: the unit and component
+    layers, in parallel, outside the docker, browser and nightly lanes."""
+    return [python, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            "-m", "not docker and not browser and not nightly",
+            "-n", str(jobs), "--dist", "loadfile", "--max-worker-restart=2", "--timeout=120",
+            f"--junitxml={junit}", "--cov=ralphd", f"--cov-config={Path(root) / 'ci' / 'coveragerc'}",
+            "--cov-context=test", "--cov-report=", *TEST_ROOTS]
+
+
+def run_coverage(root: Path, data_file: Path, junit: Path, jobs: int = 8) -> int:
+    """Run `coverage_command` in `root`, writing coverage data to `data_file`; its exit status."""
+    env = {k: v for k, v in os.environ.items() if k not in ("COVERAGE_CORE", "COVERAGE_RCFILE")}
+    env["COVERAGE_FILE"] = str(Path(data_file).resolve())
+    return subprocess.run(coverage_command(root, junit, jobs), cwd=root, env=env).returncode
+
+
+# --- running a mutant ------------------------------------------------------------------------------
+
+# mutmut's meaning of a pytest exit status (mutmut.stats.status_by_exit_code): 1 and 3 are a kill.
+_STATUS = {0: "survived", 1: "killed", 3: "killed", 5: "no tests"}
+
+
+class MutantRun(NamedTuple):
+    status: str  # killed | survived | timeout | no tests | suspicious
+    returncode: int | None
+    output: str  # the tail of the run's output
+
+
+def mutant_env(tree: Path, mutant_id: str, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment of a run against a mutant: PYTHONPATH starts with the tree's `src`, so
+    `import ralphd` finds the mutated copy first, and MUTANT_UNDER_TEST names the active mutant."""
+    out = dict(os.environ if env is None else env)
+    src = str((Path(tree) / "src").resolve())
+    out["PYTHONPATH"] = os.pathsep.join(filter(None, [src, out.get("PYTHONPATH", "")]))
+    out["MUTANT_UNDER_TEST"] = mutant_id
+    return out
+
+
+def pytest_command(tests: Sequence[str], python: str = sys.executable,
+                   per_test_timeout: int | None = None) -> list[str]:
+    """The command that runs the mapped tests of one mutant: stop at the first failure."""
+    argv = [python, "-m", "pytest", "-x", "-q", "-p", "no:randomly", "-p", "no:cacheprovider"]
+    if per_test_timeout:
+        argv.append(f"--timeout={per_test_timeout}")
+    return argv + list(tests)
+
+
+def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
+               timeout: float | None = None, command=pytest_command,
+               env: Mapping[str, str] | None = None) -> MutantRun:
+    """Run `tests` in `root` against one mutant of the tree and classify the result.
+
+    `command(tests)` builds the argv (pytest by default). A run past `timeout` seconds is killed
+    with its whole process group and is a `timeout`."""
+    if not tests:
+        return MutantRun("no tests", None, "")
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(command(list(tests)), cwd=root, env=mutant_env(tree, mutant_id, env),
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code: int | None = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            code = None
+        log.seek(0)
+        tail = log.read()[-4000:].decode("utf-8", "replace")
+    if code is None:
+        return MutantRun("timeout", None, tail)
+    return MutantRun(_STATUS.get(code, "suspicious"), code, tail)
+
+
 # --- command line ---------------------------------------------------------------------------------
 
 def _seed(text: str) -> int | str:
@@ -463,17 +818,93 @@ def main(argv: Sequence[str] | None = None) -> int:
                      help="only the mutants inside the functions changed since BASE")
     gen.add_argument("--root", type=Path, default=REPO_ROOT)
     gen.add_argument("--out", type=Path, default=None, help="default: mutation/AREA")
+
+    mapping = sub.add_parser("map", help="the test map of a generated area, handed to mutmut")
+    mapping.add_argument("--area", required=True)
+    mapping.add_argument("--root", type=Path, default=REPO_ROOT)
+    mapping.add_argument("--out", type=Path, default=None, help="default: mutation/AREA")
+    mapping.add_argument("--coverage-data", type=Path, default=None, metavar="FILE",
+                         help="coverage data of a run with --cov-context=test "
+                              "(default: OUT/coverage.data, measured if missing)")
+    mapping.add_argument("--exclude", type=Path, default=None, metavar="FILE",
+                         help=f"default: {EXCLUDE_FILE} in the root")
+    mapping.add_argument("--jobs", type=int, default=8, help="pytest workers of the coverage run")
+
+    run = sub.add_parser("run", help="run one mutant against its mapped tests")
+    run.add_argument("--out", type=Path, required=True)
+    run.add_argument("--mutant", required=True)
+    run.add_argument("--root", type=Path, default=REPO_ROOT)
+    run.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
+
+    excludes = sub.add_parser("excludes", help=f"check {EXCLUDE_FILE} against the tests")
+    excludes.add_argument("--root", type=Path, default=REPO_ROOT)
+    excludes.add_argument("--write", action="store_true", help="rewrite the file from the tests")
     args = parser.parse_args(argv)
 
-    out = args.out or Path("mutation") / args.area
     try:
-        manifest = generate(args.root, args.area, out, sample=args.sample, diff=args.diff)
+        if args.command == "generate":
+            out = args.out or Path("mutation") / args.area
+            manifest = generate(args.root, args.area, out, sample=args.sample, diff=args.diff)
+            print(f"{args.area}: {len(manifest['mutants'])} of {manifest['generated']} mutants "
+                  f"({manifest['mode']}) -> {out}")
+            return 0
+        if args.command == "map":
+            return _map_command(args)
+        if args.command == "run":
+            return _run_command(args)
+        return _excludes_command(args)
     except GenerateError as exc:
         print(f"mutation.py: {exc}", file=sys.stderr)
         return 2
-    print(f"{args.area}: {len(manifest['mutants'])} of {manifest['generated']} mutants "
-          f"({manifest['mode']}) -> {out}")
+
+
+def _map_command(args) -> int:
+    out = args.out or Path("mutation") / args.area
+    root = args.root.resolve()
+    manifest_path = out / "manifest.json"
+    if not manifest_path.is_file():
+        raise GenerateError(f"{manifest_path} is missing: run `generate --area {args.area}` first")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data_file = args.coverage_data or out / "coverage.data"
+    junit = out / "junit.xml"
+    if not data_file.is_file():
+        code = run_coverage(root, data_file, junit, args.jobs)
+        if code != 0:
+            raise GenerateError(f"the coverage run over {' and '.join(TEST_ROOTS)} exited {code}: "
+                                "the test map is built from a clean run only")
+    exclude = args.exclude or root / EXCLUDE_FILE
+    excluded = read_excludes(exclude) if exclude.is_file() else []
+    tests = test_map(root, manifest, data_file, excluded)
+    durations = junit_durations(junit, root) if junit.is_file() else {}
+    complete_tree(root, out / "mutants")
+    stats = write_stats(out / "mutants", tests, durations)
+    wanted = {m["id"].rpartition("__mutmut_")[0] for m in manifest["mutants"]}
+    print(f"{args.area}: {len(tests)} of {len(wanted)} functions have tests -> {stats}")
     return 0
+
+
+def _run_command(args) -> int:
+    stats = json.loads((args.out / "mutants" / "mutmut-stats.json").read_text(encoding="utf-8"))
+    function = args.mutant.rpartition("__mutmut_")[0]
+    tests = stats["tests_by_mangled_function_name"].get(function, [])
+    result = run_mutant(args.root.resolve(), args.out / "mutants", args.mutant, tests,
+                        timeout=args.timeout)
+    print(f"{args.mutant}: {result.status}")
+    return 0
+
+
+def _excludes_command(args) -> int:
+    root = args.root.resolve()
+    path = root / EXCLUDE_FILE
+    if args.write:
+        path.write_text(EXCLUDE_HEADER + "".join(f"{e}\n" for e in reader_entries(root)),
+                        encoding="utf-8")
+        print(f"wrote {path}")
+        return 0
+    problems = check_excludes(root, read_excludes(path) if path.is_file() else [])
+    for problem in problems:
+        print(f"{EXCLUDE_FILE}: {problem}", file=sys.stderr)
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
