@@ -142,8 +142,8 @@ after score, threshold and verdict, lists the lost kills, writes the comparison 
 * the changed functions are those of DIFF_RESULT, the diff-mode result of the same build (mutants
   of the functions `git diff` changed between the two shas, scored at AFTER), else the AFTER
   file's `changed_functions` (mangled function names). Their mutants are scored on their own in
-  the `changed` section (with DIFF_RESULT's outcomes when given, else AFTER's) and the verdict never
-  reads them.
+  the `changed` section (with DIFF_RESULT's outcomes when given, else AFTER's), which lists each of
+  them by id, file, line and outcome, and the verdict never reads them.
 * the verdict is `fail` when the after score of the pair is lower than the before score of the pair
   by more than the BEFORE file's recorded `threshold_pp` (never recomputed here); a drop of exactly
   the threshold passes. A pair with no scored mutant fails when BEFORE scored any.
@@ -1893,6 +1893,7 @@ def compare_results(before: Mapping, after: Mapping, diff: Mapping | None = None
     threshold = float(before["threshold_pp"])
     drop = round(100.0 * (killed_before - killed_after) / n, 6) if n else None
     failed = drop > threshold if n else any(m["outcome"] in SCORED for m in old.values())
+    changed_scored = diff_mutants if diff is not None else changed_after
     return {
         "schema": COMPARE_SCHEMA, "area": before["area"], "verdict": "fail" if failed else "pass",
         "before": {"score": _percent(killed_before, n), "n": n, "killed": killed_before},
@@ -1902,7 +1903,10 @@ def compare_results(before: Mapping, after: Mapping, diff: Mapping | None = None
         "uncovered": sum(1 for i in old if "uncovered" in (old[i]["outcome"], new[i]["outcome"])),
         "lost_kills": lost, "lost_to_uncovered": lost_uncovered,
         "changed": {"functions": sorted(changed), "mode": "diff" if diff is not None else "after",
-                    **_tally(diff_mutants if diff is not None else changed_after)},
+                    **_tally(changed_scored),
+                    "mutants": [{"id": m["id"], "file": m.get("file"), "line": m.get("line"),
+                                 "outcome": m["outcome"]}
+                                for m in sorted(changed_scored, key=lambda m: m["id"])]},
     }
 
 
@@ -1912,6 +1916,9 @@ def format_comparison(c: Mapping) -> list[str]:
              f"threshold {c['threshold_pp']} pp verdict {c['verdict']}",
              f"  paired n={c['n']}, {c['timeout']} timeout and {c['uncovered']} uncovered left out, "
              f"{len(c['lost_kills'])} lost kills"]
+    if not c["n"] and c["verdict"] == "fail":
+        lines.append("  no mutant is scored on both sides, though the before run scored some: "
+                     "the drop cannot be measured, so the area fails")
     lines += [f"  lost kill {m['id']} {m['file']}:{m['line']}" for m in c["lost_kills"]]
     lines += [f"  killed before, no test covers it now: {m['id']} {m['file']}:{m['line']}"
               for m in c["lost_to_uncovered"]]
@@ -1920,6 +1927,8 @@ def format_comparison(c: Mapping) -> list[str]:
         lines.append(f"  changed functions ({len(ch['functions'])}, {ch['mode']} mode): score {ch['score']} "
                      f"over n={ch['n']}, {ch['timeout']} timeout, {ch['uncovered']} uncovered, "
                      f"not in the verdict")
+        lines += [f"  changed-function mutant {m['id']} {m['file']}:{m['line']} {m['outcome']}"
+                  for m in ch["mutants"]]
     return lines
 
 

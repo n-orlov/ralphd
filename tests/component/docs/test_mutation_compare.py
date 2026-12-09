@@ -205,6 +205,15 @@ def test_a_changed_function_is_scored_apart_and_flipping_its_outcomes_leaves_the
     assert (first["n"], first["killed"], first["score"]) == (100, 60, 60.0)
     assert (second["n"], second["killed"], second["score"]) == (100, 30, 30.0)
     assert "changed functions (1, diff mode): score 60.0 over n=100" in results[0][2]
+    # the section lists every one of the changed function's mutants, by id, file, line and
+    # outcome (the diff result's), in the written file and in the printed output alike
+    for (_, c, out), g_diff in zip(results, (diff_outcomes, flipped)):
+        expected = [{"id": _id(300 + i, "x_g"), "file": FILE, "line": 400 + i, "outcome": o}
+                    for i, o in enumerate(g_diff)]
+        assert c["changed"]["mutants"] == expected
+        listed = [line.split()[2:] for line in out.splitlines()
+                  if line.startswith("  changed-function mutant ")]
+        assert listed == [[m["id"], f"{FILE}:{m['line']}", m["outcome"]] for m in expected]
 
 
 def test_a_changed_function_whose_ids_exist_on_one_side_only_does_not_refuse_the_pair(tmp_path, capsys):
@@ -218,6 +227,8 @@ def test_a_changed_function_whose_ids_exist_on_one_side_only_does_not_refuse_the
     assert mutation.main(["compare", str(paths["before"]), str(paths["after"])]) == 0
     c = json.loads(paths["after"].read_text())["comparison"]
     assert (c["n"], c["changed"]["mode"], c["changed"]["n"], c["changed"]["score"]) == (300, "after", 90, 0.0)
+    assert [m["id"] for m in c["changed"]["mutants"]] == [_id(300 + i, "x_g") for i in range(90)]
+    assert {m["outcome"] for m in c["changed"]["mutants"]} == {"survived"}
     assert c["lost_kills"] == []
 
 
@@ -229,3 +240,4 @@ def test_an_area_mismatch_and_an_empty_pair_are_handled(run):
     all_timeouts = _area(["timeout"] * N)
     code, out, _, written = run(before, all_timeouts)
     assert code == 1 and written["comparison"]["n"] == 0 and written["comparison"]["timeout"] == N
+    assert "the drop cannot be measured, so the area fails" in out
