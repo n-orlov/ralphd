@@ -1,8 +1,10 @@
 # Coverage for the gate's shards (ci/jenkins-tier.sh shard): every shard writes its own data
 # file, relative to the checkout it ran in, so the controller (ci/jenkins-coverage.sh) can
-# combine files measured under different lane roots without a path map.
+# combine files measured under different lane roots without a path map. Branch coverage is on, so
+# the combined report and coverage/areas.json (ci/coverage_areas.py) carry line and branch figures.
 [run]
 source = ralphd
+branch = True
 relative_files = True
 
 [paths]

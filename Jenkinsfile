@@ -1512,7 +1512,7 @@ pipeline {
                                          'retried: ' + names.join(', ')
             }
           }
-          archiveArtifacts artifacts: 'ci-summary/**, allure-history/**, junit/**, coverage/report.txt, coverage/coverage.xml, .lanes/*/evidence/**',
+          archiveArtifacts artifacts: 'ci-summary/**, allure-history/**, junit/**, coverage/report.txt, coverage/coverage.xml, coverage/areas.json, .lanes/*/evidence/**',
                            allowEmptyArchive: true
         }
       }

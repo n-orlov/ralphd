@@ -6,6 +6,8 @@
 #   coverage/.coverage   the combined data file
 #   coverage/report.txt  `coverage report`, which the build archives
 #   coverage/coverage.xml
+#   coverage/areas.json  line and branch coverage per source area (ci/coverage_areas.py), the
+#                        areas of tests/data/layers/area-table.json, longest prefix first
 #
 # Runs through ci/jenkins-step.sh, the shared wrapper of the controller's steps: a throwaway
 # container of <image> (a python with venv) as the lane uid and gid 1000:1000, never the agent's
@@ -51,5 +53,6 @@ chmod a+r coverage/.coverage.*
   export COVERAGE_FILE=coverage/.coverage
   /tmp/covenv/bin/coverage report --rcfile=ci/coveragerc > coverage/report.txt
   /tmp/covenv/bin/coverage xml --rcfile=ci/coveragerc -o coverage/coverage.xml
+  /tmp/covenv/bin/python ci/coverage_areas.py --data coverage/.coverage --rcfile ci/coveragerc --out coverage/areas.json
   tail -n 3 coverage/report.txt
 '

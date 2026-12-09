@@ -165,8 +165,10 @@ under `.lanes/<id>/src`, a container as uid 1000, a venv of its own, and that on
 modules (`pytest -m "<marker>" -n 4 --dist loadfile`, without `-n` for an e2e-gate shard, which drives
 docker). In `finally` it stashes the shard's results: `junit-<id>.xml`, `allure-results-<id>/`,
 and the coverage data file `.coverage.<id>`, whose name is unique to the shard.
-`pytest-cov` measures with `ci/coveragerc` (relative file names, so files from different
-checkouts combine without a path map) and `COVERAGE_CORE=sysmon`. The stage's bound is
+`pytest-cov` measures with `ci/coveragerc` (branch coverage on, relative file names, so files
+from different checkouts combine without a path map) and `COVERAGE_CORE=sysmon`, which coverage
+replaces with its default core wherever `sys.monitoring` cannot measure branches (Python before
+3.14). The stage's bound is
 `SHARD_MINUTES` (30) around checkout and run, inside the node: time spent queued for a node is not
 the shard's.
 
@@ -940,7 +942,13 @@ wheelhouse mounted read-only.
   It never marks a build unstable on its own: the stages decide.
 - **Shards line and coverage**: the controller prints `N/M shards passed` (M the plan's shards, N the
   ones whose tests passed), and `ci/jenkins-coverage.sh` combines the per-shard coverage data files
-  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived). The combine runs
+  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived). The gate measures
+  branch coverage, so the report carries line and branch figures, and `ci/coverage_areas.py` splits
+  the combined data file over the areas of `tests/data/layers/area-table.json` (the longest
+  matching prefix wins, so `src/ralphd/engine/petitions.py` counts under `judges` only) into
+  `coverage/areas.json`, archived beside the report: per area the files, the statements and
+  branches counted and run, and the line and branch percentages in one decimal (an area with no
+  branch counts 100.0). The combine runs
   through `ci/jenkins-step.sh` in `$PY_IMAGE` as the lane uid, installing `coverage` offline from the
   read-only wheelhouse; the script makes `coverage/` writable for that uid first.
 - **Allure**: every lane's Allure results merged into one
