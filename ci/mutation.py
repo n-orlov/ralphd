@@ -128,6 +128,30 @@ below already runs during that pass. Then:
 * `measured` is the shard measurements as `plan --from` reads them: the slowest setup, the mean
   seconds per mutant weighted by each shard's mutants and the largest child RSS.
 
+    ci/mutation.py compare [--diff DIFF_RESULT] BEFORE AFTER
+
+`compare` applies the paired check to the results of one area at two shas. BEFORE and AFTER are
+`mutation/AREA.json` files of the same area (merge's output); it prints the area's before score,
+after score, threshold and verdict, lists the lost kills, writes the comparison under the key
+`comparison` of the AFTER file and exits 1 when the area fails (2 when the pair is refused).
+
+* the pair is the mutants scored (killed or survived) on both sides. A mutant of a function that
+  changed between the two shas leaves it, as does a mutant that is a timeout on either side; a
+  mutant killed before that no test covers any more is listed apart as lost to `uncovered`. Their
+  counts are reported apart (`timeout`, `uncovered`), and no timeout is ever a lost kill.
+* the changed functions are those of DIFF_RESULT, the diff-mode result of the same build (mutants
+  of the functions `git diff` changed between the two shas, scored at AFTER), else the AFTER
+  file's `changed_functions` (mangled function names). Their mutants are scored on their own in
+  the `changed` section (with DIFF_RESULT's outcomes when given, else AFTER's) and the verdict never
+  reads them.
+* the verdict is `fail` when the after score of the pair is lower than the before score of the pair
+  by more than the BEFORE file's recorded `threshold_pp` (never recomputed here); a drop of exactly
+  the threshold passes. A pair with no scored mutant fails when BEFORE scored any.
+* the mutant ids of the two files must be the same set once the changed functions are left out;
+  otherwise the pair is refused, naming the first id (in sorted order) that is on one side only.
+* `lost_kills` lists, by id, file and line, the mutants killed before and surviving after, whether
+  or not the area passes. They are a note for review, not a ground on their own.
+
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
 data with coverage.py, which the wheelhouse installs too.
@@ -1796,6 +1820,120 @@ def _merge_command(args) -> int:
     return 0
 
 
+# --- the paired comparison -----------------------------------------------------------------------
+
+COMPARE_SCHEMA = 1
+SCORED = ("killed", "survived")
+
+
+def function_of(mutant_id: str) -> str:
+    """The mangled function name of a mutant id (`ralphd.engine.pricing.x_cost`)."""
+    return mutant_id.rpartition("__mutmut_")[0]
+
+
+def _percent(killed: int, n: int) -> float | None:
+    return round(100.0 * killed / n, 2) if n else None
+
+
+def _tally(mutants: Sequence[Mapping]) -> dict:
+    counts = {o: sum(1 for m in mutants if m["outcome"] == o) for o in OUTCOMES}
+    n = counts["killed"] + counts["survived"]
+    return {"score": _percent(counts["killed"], n), "n": n, "killed": counts["killed"],
+            "survived": counts["survived"], "timeout": counts["timeout"],
+            "uncovered": counts["uncovered"]}
+
+
+def _by_id(side: str, result: Mapping) -> dict[str, Mapping]:
+    out: dict[str, Mapping] = {}
+    for mutant in result.get("mutants", []):
+        if mutant["id"] in out:
+            raise GenerateError(f"compare: mutant {mutant['id']} is twice in the {side} file")
+        out[mutant["id"]] = mutant
+    return out
+
+
+def _where(new: Mapping, old: Mapping) -> dict:
+    return {"id": new["id"], "file": new.get("file") or old.get("file"),
+            "line": new.get("line") or old.get("line")}
+
+
+def compare_results(before: Mapping, after: Mapping, diff: Mapping | None = None) -> dict:
+    """The paired comparison of two results of one area: before/after scores over the pair, the
+    before run's threshold, the verdict, the lost kills and the changed functions' own section."""
+    if before.get("area") != after.get("area") or before.get("area") is None:
+        raise GenerateError(f"compare: the files are of areas {before.get('area')!r} and "
+                            f"{after.get('area')!r}, not one area")
+    if not isinstance(before.get("threshold_pp"), (int, float)):
+        raise GenerateError("compare: the before file records no threshold_pp: it is "
+                            "computed when the before run is merged, never here")
+    if diff is not None and diff.get("area") not in (None, before["area"]):
+        raise GenerateError(f"compare: the diff result is of {diff.get('area')!r}, "
+                            f"the area is {before['area']!r}")
+    changed = set(after.get("changed_functions") or [])
+    diff_mutants = list(diff["mutants"]) if diff is not None else []
+    changed |= {function_of(m["id"]) for m in diff_mutants}
+    old, new = _by_id("before", before), _by_id("after", after)
+    old = {i: m for i, m in old.items() if function_of(i) not in changed}
+    changed_after = [m for i, m in new.items() if function_of(i) in changed]
+    new = {i: m for i, m in new.items() if function_of(i) not in changed}
+    if set(old) != set(new):
+        differing = set(old) ^ set(new)
+        first = min(differing)
+        side = "the before file only" if first in old else "the after file only"
+        raise GenerateError(f"compare: the mutant ids differ: {first} is in {side} "
+                            f"({len(differing)} ids differ in all)")
+    paired = [i for i in sorted(old) if old[i]["outcome"] in SCORED and new[i]["outcome"] in SCORED]
+    killed_before = sum(1 for i in paired if old[i]["outcome"] == "killed")
+    killed_after = sum(1 for i in paired if new[i]["outcome"] == "killed")
+    n = len(paired)
+    lost = [_where(new[i], old[i]) for i in paired
+            if old[i]["outcome"] == "killed" and new[i]["outcome"] == "survived"]
+    lost_uncovered = [_where(new[i], old[i]) for i in sorted(old)
+                      if old[i]["outcome"] == "killed" and new[i]["outcome"] == "uncovered"]
+    threshold = float(before["threshold_pp"])
+    drop = round(100.0 * (killed_before - killed_after) / n, 6) if n else None
+    failed = drop > threshold if n else any(m["outcome"] in SCORED for m in old.values())
+    return {
+        "schema": COMPARE_SCHEMA, "area": before["area"], "verdict": "fail" if failed else "pass",
+        "before": {"score": _percent(killed_before, n), "n": n, "killed": killed_before},
+        "after": {"score": _percent(killed_after, n), "n": n, "killed": killed_after},
+        "drop_pp": drop, "threshold_pp": threshold, "n": n,
+        "timeout": sum(1 for i in old if "timeout" in (old[i]["outcome"], new[i]["outcome"])),
+        "uncovered": sum(1 for i in old if "uncovered" in (old[i]["outcome"], new[i]["outcome"])),
+        "lost_kills": lost, "lost_to_uncovered": lost_uncovered,
+        "changed": {"functions": sorted(changed), "mode": "diff" if diff is not None else "after",
+                    **_tally(diff_mutants if diff is not None else changed_after)},
+    }
+
+
+def format_comparison(c: Mapping) -> list[str]:
+    lines = [f"{c['area']}: before {c['before']['score']} ({c['before']['killed']}/{c['n']}) "
+             f"after {c['after']['score']} ({c['after']['killed']}/{c['n']}) "
+             f"threshold {c['threshold_pp']} pp verdict {c['verdict']}",
+             f"  paired n={c['n']}, {c['timeout']} timeout and {c['uncovered']} uncovered left out, "
+             f"{len(c['lost_kills'])} lost kills"]
+    lines += [f"  lost kill {m['id']} {m['file']}:{m['line']}" for m in c["lost_kills"]]
+    lines += [f"  killed before, no test covers it now: {m['id']} {m['file']}:{m['line']}"
+              for m in c["lost_to_uncovered"]]
+    ch = c["changed"]
+    if ch["functions"]:
+        lines.append(f"  changed functions ({len(ch['functions'])}, {ch['mode']} mode): score {ch['score']} "
+                     f"over n={ch['n']}, {ch['timeout']} timeout, {ch['uncovered']} uncovered, "
+                     f"not in the verdict")
+    return lines
+
+
+def _compare_command(args) -> int:
+    before = json.loads(args.before.read_text(encoding="utf-8"))
+    after = json.loads(args.after.read_text(encoding="utf-8"))
+    diff = json.loads(args.diff.read_text(encoding="utf-8")) if args.diff else None
+    comparison = compare_results(before, after, diff)
+    after["comparison"] = comparison
+    args.after.write_text(json.dumps(after, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("\n".join(format_comparison(comparison)))
+    return 1 if comparison["verdict"] == "fail" else 0
+
+
 def _seed(text: str) -> int | str:
     return int(text) if text.lstrip("-").isdigit() else text
 
@@ -1845,6 +1983,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     merge.add_argument("--manifest", type=Path, default=None, metavar="FILE",
                        help="the area's manifest: every mutant of it must be in a shard")
 
+    compare = sub.add_parser("compare", help="the paired check of an area's result against its before")
+    compare.add_argument("before", type=Path, metavar="BEFORE")
+    compare.add_argument("after", type=Path, metavar="AFTER", help="the comparison is written into it")
+    compare.add_argument("--diff", type=Path, default=None, metavar="DIFF_RESULT",
+                         help="the diff-mode result of the functions changed between the two shas")
+
     excludes = sub.add_parser("excludes", help=f"check {EXCLUDE_FILE} against the tests")
     excludes.add_argument("--root", type=Path, default=REPO_ROOT)
     excludes.add_argument("--write", action="store_true", help="rewrite the file from the tests")
@@ -1884,6 +2028,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _shard_command(args)
         if args.command == "merge":
             return _merge_command(args)
+        if args.command == "compare":
+            return _compare_command(args)
         return _excludes_command(args)
     except GenerateError as exc:
         print(f"mutation.py: {exc}", file=sys.stderr)
