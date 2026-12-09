@@ -17,16 +17,20 @@ and an area's score is a statement about that area's source.
   generator seeded with the seed and the file's path. The same seed over the same source gives the
   same ids.
 * `--diff BASE` generates only the mutants inside the functions that `git diff BASE` changed in
-  the area's files: no other function's mutant is in the tree or the manifest, and a file with no
-  changed function is not written. A function's ids are the same as in a whole-area run. It takes
-  no seed and has no sample.
+  the area's files: mutmut's visitor never walks another function, so no other function's mutant
+  is created, in the tree or in the manifest, and a file with no changed function is not written.
+  A function changed when a line added to it lies in its new span or a line removed from it lay in
+  its span in the base, so deleting a line next to a function leaves that function alone. A
+  function's ids are the same as in a whole-area run. It takes no seed and has no sample.
 * A mutant that changes only a string literal carries `"string_literal": true` in the manifest, so
   the scorer can leave it out.
 
 The output directory (default `mutation/AREA`) holds `manifest.json` and `mutants/<repo path>`: the
 mutated copy of every area file that has a mutant, in mutmut's own layout. In full and sample
 mode the tree holds all of the area's mutants and the manifest says which of them the run takes;
-in diff mode the tree and the manifest hold the changed functions' mutants and nothing else.
+in diff mode the tree and the manifest hold the changed functions' mutants and nothing else. A
+reused output directory loses its earlier `mutants` tree and manifest first, so the tree only ever
+holds this run's files.
 
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS).
@@ -38,10 +42,12 @@ import ast
 import json
 import math
 import random
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -102,28 +108,66 @@ def sample_ids(per_file: Mapping[str, Sequence[str]], seed: int | str,
 
 # --- diff mode ------------------------------------------------------------------------------------
 
-def parse_diff_ranges(diff_text: str) -> dict[str, list[tuple[int, int]]]:
-    """Repo path -> the line ranges (new file, 1-based, inclusive) a `git diff -U0` changed.
+class Hunk(NamedTuple):
+    """One hunk of a `git diff -U0`: the old and the new file's line range and the removed lines.
 
-    A pure deletion changes the line it leaves behind, so it is a one-line range at that point.
-    """
-    ranges: dict[str, list[tuple[int, int]]] = {}
+    A range of count 0 is empty and sits after its start line (git's convention), so a pure
+    insertion has `old_count == 0` and a pure deletion has `new_count == 0`."""
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    removed: tuple[str, ...]
+
+
+def parse_diff(diff_text: str) -> dict[str, list[Hunk]]:
+    """Repo path (new name) -> the hunks of a zero-context `git diff`, in file order.
+
+    A hunk's body is read by its own counts, so a removed line whose text starts with `-- ` is
+    never taken for a file header."""
+    hunks: dict[str, list[Hunk]] = {}
     current: str | None = None
+    old_left = new_left = 0
     for line in diff_text.splitlines():
+        if old_left or new_left:
+            if line.startswith("-") and old_left:
+                old_left -= 1
+                if current is not None:
+                    last = hunks[current][-1]
+                    hunks[current][-1] = last._replace(removed=last.removed + (line[1:],))
+            elif line.startswith("+") and new_left:
+                new_left -= 1
+            continue  # a "\ No newline at end of file" line
         if line.startswith("+++ "):
             target = line[4:].strip()
             current = target[2:] if target.startswith("b/") else None
             if current is not None:
-                ranges.setdefault(current, [])
-        elif line.startswith("@@") and current is not None:
-            new = line.split("+", 1)[1].split("@@", 1)[0].split()[0]
-            start, _, count = new.partition(",")
-            start_n, count_n = int(start), int(count) if count else 1
-            if count_n == 0:
-                ranges[current].append((max(start_n, 1), max(start_n, 1)))
-            else:
-                ranges[current].append((start_n, start_n + count_n - 1))
-    return ranges
+                hunks.setdefault(current, [])
+        elif line.startswith("@@"):
+            old, new = line.split("@@")[1].split()[:2]
+            (old_start, old_left), (new_start, new_left) = _range(old), _range(new)
+            if current is not None:
+                hunks[current].append(Hunk(old_start, old_left, new_start, new_left, ()))
+    return hunks
+
+
+def _range(text: str) -> tuple[int, int]:
+    start, _, count = text[1:].partition(",")
+    return int(start), int(count) if count else 1
+
+
+def old_source(new_source: str, hunks: Sequence[Hunk]) -> str:
+    """The base's text of a file, rebuilt from its new text and its zero-context hunks."""
+    lines = new_source.splitlines()
+    old: list[str] = []
+    at = 1  # the next new line not yet copied
+    for hunk in hunks:
+        upto = hunk.new_start + (hunk.new_count == 0)  # copy the new lines before this one
+        old.extend(lines[at - 1:upto - 1])
+        old.extend(hunk.removed)
+        at = upto + hunk.new_count
+    old.extend(lines[at - 1:])
+    return "\n".join(old) + "\n"
 
 
 def function_spans(source: str) -> dict[str, tuple[int, int]]:
@@ -149,12 +193,36 @@ def _span(node: ast.AST) -> tuple[int, int]:
     return first, node.end_lineno
 
 
-def changed_functions(source: str, ranges: Sequence[tuple[int, int]]) -> set[str]:
-    """The function keys of `source` whose lines overlap one of the changed `ranges`."""
-    return {
-        key for key, (first, last) in function_spans(source).items()
-        if any(lo <= last and first <= hi for lo, hi in ranges)
-    }
+def changed_functions(source: str, hunks: Sequence[Hunk]) -> set[str]:
+    """The function keys of `source` (the new text) that the hunks change.
+
+    A function changed when a line added to it is inside its new span, or a line removed from it
+    was inside its span in the base (the base's text is rebuilt from the hunks), so deleting a
+    function's last statement changes it and deleting a line just past its end does not."""
+    added = [(h.new_start, h.new_start + h.new_count - 1) for h in hunks if h.new_count]
+    removed = [(h.old_start, h.old_start + h.old_count - 1) for h in hunks if h.old_count]
+    try:
+        keys = _overlapping(function_spans(source), added)
+    except SyntaxError:  # a file that does not parse is never mutated
+        return set()
+    if removed:
+        try:
+            base_spans = function_spans(old_source(source, hunks))
+        except SyntaxError:  # a base that does not parse: a deletion between two lines of a
+            base_spans = None  # function changes it
+        if base_spans is None:
+            gaps = [(h.new_start, h.new_start + 1) for h in hunks if not h.new_count]
+            keys |= {key for key, (first, last) in function_spans(source).items()
+                     if any(first <= lo and hi <= last for lo, hi in gaps)}
+        else:
+            keys |= _overlapping(base_spans, removed) & set(function_spans(source))
+    return keys
+
+
+def _overlapping(spans: Mapping[str, tuple[int, int]],
+                 ranges: Sequence[tuple[int, int]]) -> set[str]:
+    return {key for key, (first, last) in spans.items()
+            if any(lo <= last and first <= hi for lo, hi in ranges)}
 
 
 def git_diff(root: Path, base: str, files: Sequence[str]) -> str:
@@ -198,6 +266,33 @@ def is_string_literal_only(original, mutated) -> bool:
     return _strings_blanked(original) == _strings_blanked(mutated)
 
 
+def _scoped_visitor(base):
+    """mutmut's MutationVisitor, restricted to a set of units (diff mode, Decision 6).
+
+    A unit outside the scope is not walked at all, and no code outside a unit in the scope (a
+    module- or class-level statement) gets a mutation: generation itself is scoped, so nothing
+    is created and then thrown away. Inside the scope the walk and the operators are mutmut's,
+    so a unit's mutations, their order and so their ids are those of a whole-file run."""
+    from mutmut.mutation.file_mutation import OuterFunctionProvider
+
+    class Scoped(base):
+        def __init__(self, *args, scope, skipped, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._scope = scope
+            self._skipped = skipped
+
+        def on_visit(self, node):
+            if node in self._skipped:
+                return False
+            return super().on_visit(node)
+
+        def _create_mutations(self, node):
+            if self.get_metadata(OuterFunctionProvider, node, None) in self._scope:
+                super()._create_mutations(node)
+
+    return Scoped
+
+
 def file_mutants(rel_path: str, source: str,
                  functions: set[str] | None = None) -> tuple[str, list[dict]]:
     """The mutated source of one file and its mutants, in mutmut's order.
@@ -221,12 +316,8 @@ def file_mutants(rel_path: str, source: str,
     from mutmut.mutation.trampoline_templates import mangle_function_name
     from mutmut.utils.format_utils import get_mutant_name, mangled_name_from_mutant_name
 
-    module = cst.parse_module(source)
-    wrapper = MetadataWrapper(module)
-    ignored = get_ignored_lines(rel_path, source, wrapper, None)
-    visitor = MutationVisitor(mutation_operators, ignored, None)
-    module = wrapper.visit(visitor)
-    positions = wrapper.resolve(PositionProvider)
+    wrapper = MetadataWrapper(cst.parse_module(source))
+    module = wrapper.module  # the copy the wrapper resolves metadata for and the visitor walks
 
     # mutmut's units: the module's functions and the methods of its classes, in source order,
     # each with its function key.
@@ -240,8 +331,17 @@ def file_mutants(rel_path: str, source: str,
                 if isinstance(method, cst.FunctionDef):
                     units.append((method, mangle_function_name(name=method.name.value,
                                                                class_name=statement.name.value)))
-    if functions is not None:
+    ignored = get_ignored_lines(rel_path, source, wrapper, None)
+    if functions is None:
+        visitor = MutationVisitor(mutation_operators, ignored, None)
+    else:
+        skipped = {node for node, key in units if key not in functions}
         units = [(node, key) for node, key in units if key in functions]
+        visitor = _scoped_visitor(MutationVisitor)(
+            mutation_operators, ignored, None, scope={node for node, _ in units}, skipped=skipped)
+    wrapper.visit(visitor)
+    positions = wrapper.resolve(PositionProvider)
+
     wanted = {node for node, _ in units}
     mutations = [m for m in visitor.mutations if m.contained_by_top_level_function in wanted]
     if not mutations:
@@ -288,13 +388,20 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
     changed: dict[str, set[str]] | None = None
     if diff is not None or diff_text is not None:
         text = diff_text if diff_text is not None else git_diff(root, diff, files)
-        ranges = parse_diff_ranges(text)
+        hunks = parse_diff(text)
         changed = {}
         for rel in files:
-            if ranges.get(rel):
-                changed[rel] = changed_functions((root / rel).read_text(encoding="utf-8"), ranges[rel])
+            if hunks.get(rel):
+                changed[rel] = changed_functions((root / rel).read_text(encoding="utf-8"), hunks[rel])
 
+    # A reused output directory is emptied of an earlier run's tree, so every file in the tree is
+    # this run's. Only the generator's own two entries are removed, never the directory itself.
     tree = out / "mutants"
+    if tree.is_dir() and not tree.is_symlink():
+        shutil.rmtree(tree)
+    elif tree.exists() or tree.is_symlink():
+        tree.unlink()
+    (out / "manifest.json").unlink(missing_ok=True)
     per_file: dict[str, list[dict]] = {}
     for rel in files:
         if changed is not None and not changed.get(rel):

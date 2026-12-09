@@ -223,15 +223,131 @@ def test_a_diff_manifest_names_only_mutants_inside_the_function_the_diff_changed
     assert not (tmp_path / "none" / "mutants").exists()
 
 
-def test_a_diff_is_read_as_the_new_files_changed_lines():
+def test_a_diff_is_read_by_its_hunks_and_the_base_is_rebuilt_from_them():
     text = ("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
             "@@ -3,0 +4,2 @@ def f():\n+a\n+b\n"
-            "@@ -9,2 +10,0 @@\n-gone\n-gone\n"
+            "@@ -9,2 +10,0 @@\n--- not a header\n-gone\n"
             "@@ -20 +21 @@\n-x\n+y\n")
-    assert mutation.parse_diff_ranges(text) == {"x.py": [(4, 5), (10, 10), (21, 21)]}
-    src = "def a():\n    pass\n\n\ndef b():\n    return 1\n"
-    assert mutation.changed_functions(src, [(6, 6)]) == {"x_b"}
-    assert mutation.changed_functions(src, [(3, 4)]) == set()
+    H = mutation.Hunk
+    assert mutation.parse_diff(text) == {"x.py": [H(3, 0, 4, 2, ()),
+                                                  H(9, 2, 10, 0, ("-- not a header", "gone")),
+                                                  H(20, 1, 21, 1, ("x",))]}
+    base = "1\n2\n3\n4\n5\n"
+    new = "1\n4\n5b\n"  # 2 and 3 deleted after line 1, 5 replaced
+    hunks = [H(2, 2, 1, 0, ("2", "3")), H(5, 1, 3, 1, ("5",))]
+    assert mutation.old_source(new, hunks) == base
+
+
+BOUNDARY_BASE = '''\
+def untouched(a):
+    return a + 1
+X = 1
+
+
+def edited(b):
+    total = b * 2
+    return total
+'''
+
+
+@pytest.mark.parametrize(("new_text", "changed"), [
+    # The module-level line right after untouched() goes (a zero-length hunk at line 2) and
+    # edited() changes: only edited() is in the diff.
+    (BOUNDARY_BASE.replace("X = 1\n", "").replace("b * 2", "b * 3"), {"x_edited"}),
+    # A deletion next to a function, with nothing else changed, changes no function.
+    (BOUNDARY_BASE.replace("X = 1\n", ""), set()),
+    # Deleting a function's last statement changes that function, though no line of its new
+    # span is new.
+    (BOUNDARY_BASE.replace("    return total\n", ""), {"x_edited"}),
+    # A line added just past a function's end changes no function.
+    (BOUNDARY_BASE.replace("X = 1\n", "X = 1\nY = 2\n"), set()),
+], ids=["deletion-after-untouched-and-edit", "deletion-only", "last-statement-deleted",
+        "addition-after"])
+def test_a_diff_changes_a_function_only_through_lines_inside_it(tmp_path, new_text, changed):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "m.py").write_text(BOUNDARY_BASE)
+    _git(root, "init", "-q")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    (root / "m.py").write_text(new_text)
+    hunks = mutation.parse_diff(mutation.git_diff(root, "HEAD", ["m.py"]))["m.py"]
+    assert mutation.old_source(new_text, hunks) == BOUNDARY_BASE
+    assert mutation.changed_functions(new_text, hunks) == changed
+
+
+def test_a_deletion_next_to_an_unchanged_function_keeps_its_mutants_out_of_the_diff_tree(
+        fixture_root, tmp_path):
+    pricing = fixture_root / "src" / "ralphd" / "engine" / "pricing.py"
+    pricing.write_text(BOUNDARY_BASE)
+    _git(fixture_root, "init", "-q")
+    _git(fixture_root, "add", "-A")
+    _git(fixture_root, "commit", "-q", "-m", "base")
+    pricing.write_text(BOUNDARY_BASE.replace("X = 1\n", "").replace("b * 2", "b * 3"))
+
+    out = tmp_path / "diff"
+    assert mutation.main(["generate", "--area", "spend", "--diff", "HEAD",
+                          "--root", str(fixture_root), "--out", str(out)]) == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["mutants"] and {m["function"] for m in manifest["mutants"]} == {"x_edited"}
+    code = (out / "mutants" / "src/ralphd/engine/pricing.py").read_text()
+    assert "x_edited__mutmut_" in code and "x_untouched__mutmut_" not in code
+
+
+def test_diff_mode_never_creates_a_mutation_outside_the_changed_function(
+        fixture_root, tmp_path, monkeypatch):
+    # A spy on mutmut's own mutation creation: whatever the generator keeps afterwards, the
+    # visitor must not create a mutation of an unchanged function in the first place.
+    from mutmut.mutation.file_mutation import MutationVisitor
+
+    created: list[str | None] = []
+    create = MutationVisitor._create_mutations
+
+    def spy(self, node):
+        before = len(self.mutations)
+        create(self, node)
+        for m in self.mutations[before:]:
+            unit = m.contained_by_top_level_function
+            created.append(unit.name.value if unit is not None else None)
+
+    monkeypatch.setattr(MutationVisitor, "_create_mutations", spy)
+    _git(fixture_root, "init", "-q")
+    _git(fixture_root, "add", "-A")
+    _git(fixture_root, "commit", "-q", "-m", "base")
+    pricing = fixture_root / "src" / "ralphd" / "engine" / "pricing.py"
+    pricing.write_text(PRICING.replace("return tokens * rate", "return tokens * rate * 2"))
+
+    scoped = mutation.generate(fixture_root, "spend", tmp_path / "diff", diff="HEAD")
+    assert created and set(created) == {"cost"}
+    assert len(created) == scoped["generated"] == len(scoped["mutants"])
+
+    created.clear()
+    mutation.generate(fixture_root, "spend", tmp_path / "all")
+    assert {"cost", "label", "total"} <= set(created)
+
+
+def test_a_reused_output_directory_holds_only_this_runs_tree(fixture_root, tmp_path):
+    out = tmp_path / "out"
+    (out / "mutants" / "src" / "ralphd" / "gone").mkdir(parents=True)
+    (out / "mutants" / "src" / "ralphd" / "gone" / "stale.py").write_text("x = 1\n")
+    (out / "keep.txt").write_text("not the generator's\n")
+    mutation.generate(fixture_root, "engine", out)
+    assert _written(out) == ["src/ralphd/loop.py"]
+
+    _git(fixture_root, "init", "-q")
+    _git(fixture_root, "add", "-A")
+    _git(fixture_root, "commit", "-q", "-m", "base")
+    pricing = fixture_root / "src" / "ralphd" / "engine" / "pricing.py"
+    pricing.write_text(PRICING.replace("return tokens * rate", "return tokens * rate * 2"))
+    manifest = mutation.generate(fixture_root, "spend", out, diff="HEAD")
+    assert _written(out) == ["src/ralphd/engine/pricing.py"]
+    assert json.loads((out / "manifest.json").read_text()) == manifest
+    assert (out / "keep.txt").read_text() == "not the generator's\n"
+
+    # A diff with nothing to mutate leaves no tree behind, not the previous run's.
+    pricing.write_text(PRICING)
+    mutation.generate(fixture_root, "spend", out, diff="HEAD")
+    assert not (out / "mutants").exists()
 
 
 def test_the_command_line_help_renders(capsys):
