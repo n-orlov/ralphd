@@ -98,10 +98,13 @@ def withDockerAuth(Closure body) {
   }
 }
 
-// node(), with the Docker Hub login around the block, and the job workspace removed when it ends.
+// node(), on a clean checkout of the commit under test (first: the login script is part of it, and a node
+// new to this job has no workspace yet), with the Docker Hub login around the block, and the job workspace
+// removed when it ends. Validate runs before the commit is fixed and takes the tip of BRANCH (MUTATION_TIP).
 def authNode(String label, Closure body) {
   node(label) {
     try {
+      checkoutNode()
       withDockerAuth(body)
     } finally {
       cleanJobWorkspace()
@@ -249,10 +252,13 @@ def decideDepsCache() {
   env.CI_DEPS_DECIDED = 'true'
 }
 
-// The commit under test, on a clean checkout of this node's workspace. Validate resolves MUTATION_SHA (SHA, else
-// the tip of BRANCH); every later node checks out exactly that commit.
-def checkoutSha() {
-  checkout([$class: 'GitSCM', branches: [[name: env.MUTATION_SHA]], userRemoteConfigs: scm.userRemoteConfigs])
+// Validate resolves MUTATION_SHA (SHA, else the tip of BRANCH); every later node checks out exactly that commit.
+def checkoutNode() {
+  if (env.MUTATION_SHA) {
+    checkout([$class: 'GitSCM', branches: [[name: env.MUTATION_SHA]], userRemoteConfigs: scm.userRemoteConfigs])
+  } else {
+    env.MUTATION_TIP = checkout(scm).GIT_COMMIT
+  }
   sh 'ci/jenkins-reap.sh'
   sh 'git clean -ffdxq'
 }
@@ -279,7 +285,6 @@ def parameterEnv() {
 def validateParameters() {
   authNode(agentLabel()) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
-      def tip = checkout(scm).GIT_COMMIT
       def resolved = [:]
       withEnv(parameterEnv()) {
         def lines = sh(returnStdout: true, script: 'ci/jenkins-step.sh mutation-validate "$PY_IMAGE" ' +
@@ -295,7 +300,7 @@ def validateParameters() {
       env.MUTATION_AREAS = resolved.areas ?: ''
       env.MUTATION_MODE = resolved.mode ?: ''
       env.MUTATION_SHARD_MINUTES = resolved.shard_minutes ?: ''
-      env.MUTATION_SHA = (params.SHA ?: '').trim() ?: tip
+      env.MUTATION_SHA = (params.SHA ?: '').trim() ?: env.MUTATION_TIP
       currentBuild.description = env.MUTATION_AREAS + ' ' + env.MUTATION_MODE +
           (env.MUTATION_MODE == 'sample' ? ' seed ' + (params.SEED ?: '').trim() : ' since ' + (params.BASE ?: '').trim()) +
           ' @ ' + env.MUTATION_SHA.take(9) + ((params.BEFORE ?: '').trim() ? ' before #' + (params.BEFORE ?: '').trim() : '')
@@ -333,7 +338,6 @@ def prepareAreas() {
   def lane = 'mutation-prepare'
   twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> mutationLabel() }) { String nodeLabel ->
     timeout(time: PREPARE_MINUTES, unit: 'MINUTES') {
-      checkoutSha()
       def base = ''
       if (env.MUTATION_MODE == 'diff') {
         // The lane's clone carries the workspace's objects, so a commit hash names the base in it.
@@ -380,8 +384,7 @@ def shardBranch(Map shard) {
   return {
     twoTries(name: shard.id, minutes: shardBound(), label: { int attempt -> mutationLabel() }) { String nodeLabel ->
       timeout(time: shardBound(), unit: 'MINUTES') {
-        checkoutSha()
-        unstash 'mutation-tree-' + shard.area
+          unstash 'mutation-tree-' + shard.area
         withEnv(['WHEELHOUSE=' + wheelhouse()]) {
           def input = pwd() + '/mutation-prep'
           withEnv(['MUTATION_INPUT=' + input]) {
@@ -417,7 +420,6 @@ def mergeAreas() {
   }
   authNode(agentLabel()) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
-      checkoutSha()
       unstash 'mutation-plan'
       for (int i = 0; i < resultStashes.size(); i++) {
         unstash resultStashes[i]
