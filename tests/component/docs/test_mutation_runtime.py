@@ -72,25 +72,62 @@ def _print_and_exit(text: str, code: int):
                           f"import sys; sys.stdout.write({text!r}); sys.exit({code})"]
 
 
-THREAD_TIMEOUT = ("+++++ Timeout +++++\nTimeout (>10.0s) from pytest-timeout.\n"
-                  "~~~~ Stack of MainThread ~~~~\n")
-SIGNAL_TIMEOUT = ("FAILED tests/unit/test_x.py::test_f - Failed: Timeout >10.0s\n"
-                  "1 failed in 10.02s\n")
-ASSERTION = "FAILED tests/unit/test_x.py::test_f - AssertionError: assert 1 == 2\n1 failed\n"
-BOTH = SIGNAL_TIMEOUT + ASSERTION
+def _thread_method_expiry(monkeypatch) -> str:
+    """What pytest-timeout's thread method (the repo's `timeout_method`) prints when a test runs
+    into `--timeout`: its own `timeout_timer`, called in-process on a stand-in item, writing to a
+    real terminal writer. Its closing os._exit(1) is caught; the exit status is the 1 the fake run
+    below exits with."""
+    import io
+    from types import SimpleNamespace
+
+    import pytest_timeout
+    from _pytest._io import TerminalWriter
+
+    buffer = io.StringIO()
+    writer = TerminalWriter(buffer)
+
+    class Exited(Exception):
+        pass
+
+    def exit_(code):
+        raise Exited(code)
+
+    monkeypatch.setattr(pytest_timeout.os, "_exit", exit_)
+    config = SimpleNamespace(get_terminal_writer=lambda: writer,
+                             pluginmanager=SimpleNamespace(getplugin=lambda name: None))
+    with pytest.raises(Exited):
+        pytest_timeout.timeout_timer(SimpleNamespace(config=config),
+                                     SimpleNamespace(disable_debugger_detection=True))
+    return "tests/unit/test_x.py .." + buffer.getvalue()
 
 
-@pytest.mark.parametrize(("output", "status"), [
-    (THREAD_TIMEOUT, "timeout"),
-    (SIGNAL_TIMEOUT, "timeout"),
-    (ASSERTION, "killed"),
-    (BOTH, "killed"),  # a test failed by an assertion too: the mutant was caught
-])
+def _signal_method_failure(test: str = "tests/unit/test_x.py::test_f") -> str:
+    """The short summary line of a test the signal method failed by `--timeout`."""
+    import pytest_timeout
+    return f"FAILED {test} - Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}\n"
+
+
+ASSERTION = "FAILED tests/unit/test_x.py::test_g - AssertionError: assert 1 == 2\n1 failed\n"
+
+
 def test_a_mutant_whose_only_failing_test_failed_by_the_bound_is_a_timeout_not_a_kill(
-        tmp_path, output, status):
-    result = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["tests/unit/test_x.py"],
-                                 command=_print_and_exit(output, 1))
-    assert result.status == status
+        tmp_path, monkeypatch):
+    parts = {"thread": _thread_method_expiry(monkeypatch), "signal": _signal_method_failure(),
+             "assertion": ASSERTION}
+    assert "+ Timeout +" in parts["thread"] and "~ Stack of " in parts["thread"]  # the plugin's own
+    expected = {
+        "thread": "timeout",  # pytest-timeout's thread method (the repo's setting) ended the run
+        "signal": "timeout",
+        "assertion": "killed",
+        "signal+assertion": "killed",  # a test failed by an assertion too: the mutant was caught
+        "assertion+thread": "killed",  # an assertion failure summarised before the bound hit
+    }
+    seen = {}
+    for case in expected:
+        output = "".join(parts[name] for name in case.split("+"))
+        seen[case] = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["tests/unit/test_x.py"],
+                                         command=_print_and_exit(output, 1)).status
+    assert seen == expected
 
 
 def test_a_run_that_is_stopped_is_aborted_not_scored(tmp_path):
@@ -100,6 +137,9 @@ def test_a_run_that_is_stopped_is_aborted_not_scored(tmp_path):
     result = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], command=forever,
                                  stop=stop, poll=0.01)
     assert result.status == "aborted"
+    with pytest.raises(mutation.CleanPassStopped):  # the shard's clean pass is killed the same way
+        mutation.clean_pass(tmp_path, tmp_path, ["t"], tmp_path / "junit.xml", stop=stop,
+                            command=forever, poll=0.01)
 
 
 class Pressure:
@@ -168,7 +208,7 @@ def test_a_shard_records_its_children_bound_and_each_outcome(tmp_path):
     seen: dict[str, object] = {}
     statuses = {1: "killed", 2: "survived", 3: "timeout", 5: "no tests"}
 
-    def clean(root, tree, tests, junit):
+    def clean(root, tree, tests, junit, *, stop):
         seen["clean"] = list(tests)
         return 7.5, {"tests/unit/test_p.py::test_a": 5.0}
 
@@ -196,7 +236,7 @@ def test_a_stalled_shard_exits_with_the_infrastructure_status_and_writes_no_resu
     monkeypatch.setattr(mutation, "PRESSURE_FILE", str(pressure))
     monkeypatch.setattr(mutation, "STALL_INTERVAL", 0.0)
     monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
-    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit: (1.0, {}))
+    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop: (1.0, {}))
 
     def blocks_until_stopped(root, tree, mutant_id, tests, *, stop, **kwargs):
         stop.wait(30)  # returns the moment the watchdog stops the shard
@@ -209,3 +249,57 @@ def test_a_stalled_shard_exits_with_the_infrastructure_status_and_writes_no_resu
     assert code == mutation.INFRASTRUCTURE_EXIT
     assert mutation.INFRASTRUCTURE_MARKER in capsys.readouterr().err
     assert not result.exists()
+
+
+class FakeClock:
+    """The watchdog's injected clock: a sleep advances simulated time and never waits."""
+
+    def __init__(self, pressure: Path, script: dict[float, float]) -> None:
+        self.now, self.pressure, self.script, self.sampled = 0.0, pressure, script, []
+        self.write()
+
+    def write(self) -> None:
+        value = self.script.get(self.now, 0.0)
+        self.pressure.write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"
+                                 f"full avg10={value:.2f} avg60=0.00 avg300=0.00 total=1\n")
+
+    def sleep(self, seconds: float) -> None:
+        self.sampled.append(self.now)
+        self.now += seconds
+        self.write()
+
+
+@pytest.mark.parametrize(("script", "stalls"), [
+    ({0.0: 50.0, 10.0: 50.0, 20.0: 50.0}, True),
+    ({0.0: 50.0, 10.0: 50.0, 20.0: 10.0}, False),
+])
+def test_the_watchdog_watches_the_clean_pass_of_the_shard_setup(tmp_path, script, stalls):
+    out = _area(tmp_path)
+    clock = FakeClock(tmp_path / "memory", script)
+    ran: list[str] = []
+
+    def clean(root, tree, tests, junit, *, stop):
+        # the setup blocks until the watchdog stops it, or until simulated second 40 passes
+        while not stop.is_set() and clock.now < 40.0:
+            stop.wait(0.01)
+        if stop.is_set():
+            raise mutation.CleanPassStopped("stopped")
+        return 1.0, {}
+
+    def runner(root, tree, mutant_id, tests, **kwargs):
+        ran.append(mutant_id)
+        return mutation.MutantRun("killed", 1, "")
+
+    watchdog = mutation.StallWatchdog(clock.pressure, log=lambda line: None)
+    run = lambda: mutation.run_shard(  # noqa: E731
+        tmp_path, out, 0, 5, timing=TIMING, memory=(8 * GIB, "MemAvailable"), watchdog=watchdog,
+        clean=clean, runner=runner, peak_gb=lambda: 1.0, sleep=clock.sleep)
+    if stalls:
+        with pytest.raises(mutation.ShardStalled):
+            run()
+        assert clock.sampled[:2] == [0.0, 10.0] and clock.now == 20.0  # tripped at the third sample
+        assert ran == []  # no mutant ran after a stall during setup
+    else:
+        assert run()["per_test_bound"] == 10.0
+        assert watchdog.streak == 0 and ran  # the low sample reset the streak; the shard ran on
+

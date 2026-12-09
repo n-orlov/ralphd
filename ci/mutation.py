@@ -92,18 +92,22 @@ written.
 shard's result: every mutant's id, file, line and outcome (`killed`, `survived`, `timeout`,
 `uncovered`, `suspicious` or `string-literal`, the last one never run), and the `measured` object
 `plan --from` reads. It first does the shard's setup, mutmut's clean pass: the covering tests of its
-mutants, serially, once, unmutated; a failing clean pass is an error, never a result. Then:
+mutants, serially, once, unmutated; a failing clean pass is an error, never a result. The watchdog
+below already runs during that pass. Then:
 
 * `max_children` is the shard's memory (the cgroup limit, else `MemAvailable`) x 0.8 over the area's
   peak child RSS (GB is 2**30 bytes; the plan's `peak_rss_gb`, else 2.5), rounded down and clamped
   to 1-6. It is never given by hand; it is in the result with the memory and its source.
 * the per-test bound is 4x the slowest clean-pass duration of the covering tests, clamped to 10-120 s,
   passed to pytest as `--timeout`; it is in the result. It is the mutation run's bound only. A mutant
-  whose only failing test failed by the bound (pytest-timeout's own message) is a `timeout`, never a
-  kill, as is a run past its wall time (4x its tests' clean durations plus the bound).
-* the memory-stall watchdog samples `full avg10` of `/proc/pressure/memory` every 10 s. Three
-  consecutive samples at or above 50 stop the shard: running mutants are killed, no result is
-  written, and the exit status is 75 with a line starting `mutation.py: infrastructure failure`, so
+  whose only failing test failed by the bound is a `timeout`, never a kill, as is a run past its wall
+  time (4x its tests' clean durations plus the bound). pytest-timeout's thread method marks the
+  bound with its `+++ Timeout +++` separator and stack dump; the signal method with a failure
+  reading `Timeout (>Ns) from pytest-timeout.`
+* the memory-stall watchdog starts before the clean pass and samples `full avg10` of
+  `/proc/pressure/memory` every 10 s until the shard ends. Three consecutive samples at or above 50
+  stop the shard: the clean pass or the running mutants are killed, no result is written, and the
+  exit status is 75 with a line starting `mutation.py: infrastructure failure`, so
   the pipeline retries the shard on another node. Without the pressure file the watchdog is off and
   a log line says so.
 
@@ -1088,10 +1092,14 @@ def pytest_command(tests: Sequence[str], python: str = sys.executable,
     return argv + list(tests)
 
 
-# pytest-timeout's own words for a test that ran into `--timeout`: the thread method (the repo's
-# setting) prints the first, the signal method fails the test with the second.
-_BOUND_THREAD = re.compile(r"Timeout \(>[\d.]+s\) from pytest-timeout")
-_BOUND_FAILURE = re.compile(r"^(?:FAILED|ERROR) .* - (?:Failed: )?Timeout >[\d.]+s", re.MULTILINE)
+# pytest-timeout's own words for a test that ran into `--timeout` (pytest-timeout 2.4). The thread
+# method (the repo's setting) writes a `+++ Timeout +++` separator (the first one right after the
+# progress dots, on their line), the threads' stacks and the separator again, then ends the process
+# with os._exit(1) at the first test over the bound, so no summary follows. The signal method fails the test with PYTEST_FAILURE_MESSAGE, "Timeout (>Ns) from
+# pytest-timeout.", which the short summary repeats after the test id.
+_BOUND_THREAD = re.compile(r"\+{3,} Timeout \+{3,}$", re.MULTILINE)
+_BOUND_FAILURE = re.compile(
+    r"^(?:FAILED|ERROR) \S+ - (?:Failed: )?Timeout \(>[\d.]+s\) from pytest-timeout\.", re.MULTILINE)
 _ANY_FAILURE = re.compile(r"^(?:FAILED|ERROR) ", re.MULTILINE)
 
 
@@ -1099,10 +1107,36 @@ def failed_by_bound(output: str) -> bool:
     """True when the run's only failing test failed by the per-test bound (pytest-timeout), not by
     an assertion: a mutant that does that has slowed or hung a test, which depends on the node's
     load, so it is a `timeout` and never a kill."""
-    if _BOUND_THREAD.search(output):
-        return True  # the thread method ends the process at the first test over the bound
     failures = _ANY_FAILURE.findall(output)
+    if _BOUND_THREAD.search(output):
+        # the thread method ends the process at the test over the bound; a failure summarised
+        # before it (a run without -x) means an assertion caught the mutant first
+        return not failures
     return bool(failures) and len(failures) == len(_BOUND_FAILURE.findall(output))
+
+
+def _run_until(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], log,
+               timeout: float | None = None, stop: threading.Event | None = None,
+               poll: float = 0.5) -> tuple[int | None, bool]:
+    """Run `argv` with its output in `log` until it exits, `timeout` seconds pass or `stop` is set.
+    Past the timeout or on `stop` the whole process group is killed. Returns (exit status or None
+    when killed, whether `stop` killed it)."""
+    proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        if stop is None and deadline is None:
+            wait = None
+        else:
+            wait = poll if deadline is None else max(0.0, min(poll, deadline - time.monotonic()))
+        try:
+            return proc.wait(timeout=wait), False
+        except subprocess.TimeoutExpired:
+            stopped = stop is not None and stop.is_set()
+            if stopped or (deadline is not None and time.monotonic() >= deadline):
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                return None, stopped
 
 
 def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
@@ -1118,26 +1152,8 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     if not tests:
         return MutantRun("no tests", None, "")
     with tempfile.TemporaryFile() as log:
-        proc = subprocess.Popen(command(list(tests)), cwd=root, env=mutant_env(tree, mutant_id, env),
-                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        deadline = None if timeout is None else time.monotonic() + timeout
-        code: int | None
-        aborted = False
-        while True:
-            if stop is None and deadline is None:
-                wait = None
-            else:
-                wait = poll if deadline is None else max(0.0, min(poll, deadline - time.monotonic()))
-            try:
-                code = proc.wait(timeout=wait)
-                break
-            except subprocess.TimeoutExpired:
-                aborted = stop is not None and stop.is_set()
-                if aborted or (deadline is not None and time.monotonic() >= deadline):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-                    code = None
-                    break
+        code, aborted = _run_until(command(list(tests)), cwd=root, env=mutant_env(tree, mutant_id, env),
+                                   log=log, timeout=timeout, stop=stop, poll=poll)
         log.seek(0)
         text = log.read().decode("utf-8", "replace")
     tail = text[-4000:]
@@ -1524,19 +1540,30 @@ class ShardStalled(Exception):
     """The memory-stall watchdog stopped the shard: an infrastructure failure, retried elsewhere."""
 
 
+class CleanPassStopped(Exception):
+    """The clean pass was killed because the shard was stopped (the watchdog tripped)."""
+
+
 def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
-               python: str = sys.executable) -> tuple[float, dict[str, float]]:
+               python: str = sys.executable, *, stop: threading.Event | None = None,
+               command=None, poll: float = 0.5) -> tuple[float, dict[str, float]]:
     """mutmut's clean-test pass of a shard: the covering tests, serially, once, in one process,
-    over the tree with no mutant active. Returns the seconds it took and each test's duration."""
-    argv = [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
-            f"--junitxml={junit}", *tests]
+    over the tree with no mutant active. Returns the seconds it took and each test's duration.
+    It runs under the memory-stall watchdog like the mutants do: when `stop` is set it is killed
+    with its process group and raises CleanPassStopped. `command(tests)` builds the argv (pytest
+    by default)."""
+    argv = (command(list(tests)) if command else
+            [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
+             f"--junitxml={junit}", *tests])
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str((Path(tree) / "src").resolve()),
                                                       env.get("PYTHONPATH", "")]))
     env.pop("MUTANT_UNDER_TEST", None)
     started = time.monotonic()
-    code = subprocess.run(argv, cwd=root, env=env).returncode
+    code, stopped = _run_until(argv, cwd=root, env=env, log=None, stop=stop, poll=poll)
     seconds = time.monotonic() - started
+    if stopped:
+        raise CleanPassStopped("the clean pass was stopped")
     if code != 0:
         raise GenerateError(f"the clean pass over the shard's covering tests exited {code}: "
                             "mutants are only run against a clean suite")
@@ -1550,12 +1577,14 @@ def _peak_child_gb() -> float:
 
 def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTiming,
               memory: tuple[int, str] | None = None, watchdog: StallWatchdog | None = None,
-              clean=None, runner=None, clock=time.monotonic, peak_gb=None) -> dict:
+              clean=None, runner=None, clock=time.monotonic, peak_gb=None, sleep=None) -> dict:
     """Run mutants `start` .. `start + count` of the area manifest in `out` and return the result.
 
     The children count and the per-test bound are computed here, never given, and both are in the
-    result. Raises ShardStalled when the watchdog trips (no result is written for a stalled
-    shard)."""
+    result. The watchdog starts before the shard's setup, so it watches the clean pass as well as
+    the mutants; `sleep(seconds)` is its wait between samples (default: a wait that the shard's
+    end cuts short). Raises ShardStalled when the watchdog trips, during the clean pass or the
+    mutants (no result is written for a stalled shard)."""
     root, out = Path(root), Path(out)
     clean, runner, peak_gb = clean or clean_pass, runner or run_mutant, peak_gb or _peak_child_gb
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -1568,22 +1597,37 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
 
     memory_bytes, memory_source = memory or shard_memory()
     children = max_children(memory_bytes, timing.peak_rss_gb)
-    setup_seconds, durations = (0.0, {})
-    if covering:
-        setup_seconds, durations = clean(root, out / "mutants", covering, out / "clean-junit.xml")
-    bound = per_test_bound([durations.get(t, 0.0) for t in covering])
 
     watchdog = watchdog or StallWatchdog()
     stop = threading.Event()
     stalled = threading.Event()
+    sleep = sleep or (lambda seconds: stop.wait(seconds))
 
     def watch() -> None:
-        if watchdog.watch(lambda seconds: stop.wait(seconds), stop):
+        if watchdog.watch(sleep, stop):
             stalled.set()
             stop.set()
 
+    def raise_if_stalled() -> None:
+        if stalled.is_set():
+            raise ShardStalled(f"memory pressure `full avg10` stayed at or above {watchdog.threshold:g} "
+                               f"for {watchdog.samples} samples {watchdog.interval:g} s apart")
+
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
+    setup_seconds, durations = (0.0, {})
+    try:
+        if covering:
+            setup_seconds, durations = clean(root, out / "mutants", covering, out / "clean-junit.xml",
+                                             stop=stop)
+    except BaseException:
+        # a stall during setup is the infrastructure failure, whatever the clean pass then did
+        stop.set()
+        watcher.join(timeout=5)
+        raise_if_stalled()
+        raise
+    raise_if_stalled()
+    bound = per_test_bound([durations.get(t, 0.0) for t in covering])
     outcomes: dict[str, str] = {}
 
     def one(mutant: dict) -> None:
@@ -1605,9 +1649,7 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         stop.set()
         watcher.join(timeout=5)
     elapsed = clock() - began
-    if stalled.is_set():
-        raise ShardStalled(f"memory pressure `full avg10` stayed at or above {watchdog.threshold:g} "
-                           f"for {watchdog.samples} samples {watchdog.interval:g} s apart")
+    raise_if_stalled()
 
     mutants = []
     for m in chosen:
