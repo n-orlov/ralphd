@@ -711,7 +711,8 @@ builds nothing.
 `ci/wheelhouse.py` builds every dependency of the gate's venvs as a wheel, once per
 dependency-lock hash and architecture. There is no lock file in the repository: the lock is the
 sorted set of requirement strings in `pyproject.toml` (dependencies, the `dev` extra, the
-build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `editables`), and the hash is
+build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `editables`, and `mutmut`, pinned to 3.8.1 for
+`ci/mutation.py`), and the hash is
 16 hex digits of that set and the interpreter's major.minor. A version bump or any other edit
 leaves it alone, a changed requirement gives a new one. The directory is
 `<lock hash>-<architecture>` under `WHEELHOUSE_DIR`, written to a temporary directory and renamed,
