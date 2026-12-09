@@ -706,6 +706,71 @@ drops the no-build setting. What the docker-marked tests build as their subject 
 `RALPHD_TEST_JOB_BASE` names one) is theirs: they remove it when they exit, and the shard stage's script
 builds nothing.
 
+### The mutation job
+
+`ci/mutation.Jenkinsfile` is the pipeline of the site's mutation job (`ralphd/mutation`, a pipeline job
+in the same folder as the images job, with a `BRANCH` parameter that names the branch the Jenkinsfile
+is read from). It measures how many of an area's mutants the unit and component tests kill
+(docs/testing.md "Mutation testing" says what that means and how to read a result). It is built only
+by hand, with `buildWithParameters`; no gate, extended or nightly build starts it, and no stage of
+`Jenkinsfile` runs `ci/mutation.py`.
+
+Parameters: `BRANCH`, `SHA` (empty: the tip of `BRANCH`), `AREAS` (areas, or `all`; required), `MODE`
+(`sample` or `diff`), `SEED`, `BASE` (`diff`), `BEFORE` (the build number of an earlier build, shown in
+the build description) and `SHARD_MINUTES`. A job created with only `BRANCH` learns the others from the
+Jenkinsfile's first build, which stops in Validate for want of `AREAS`; trigger it again.
+
+The stage list is the same for every build, whatever the parameters: Validate, Prepare, Shards, Merge.
+
+- **Validate** (a node of the light class) runs `ci/mutation.py validate` on the parameters and fails the
+  build naming the first one it cannot serve: an area outside the area table, `MODE=diff` without a
+  `BASE`, a `SHARD_MINUTES` that is not a positive number, a malformed `SHA`, `SEED` or `BEFORE`. It also
+  fixes the commit every later node checks out.
+- **Prepare** (one node of the mutation class, twoTries) makes the mutants of every area in one lane
+  container (`ci/jenkins-mutation.sh prepare`): `generate` for each area, one coverage run of the unit and
+  component layers whose per-test contexts are every area's test map (`map`), and the shard plan
+  (`plan`). The prepared trees are stashed, one per area that has a mutant.
+- **Shards** is one stage holding one parallel branch per shard, named by the shard id (`spend-01`,
+  `distributed-02`). The shards are branches, not stages, because their number depends on the parameters.
+  Each branch is a node of the mutation class, run with twoTries, that checks out the commit, unstashes its
+  area's tree and runs its mutants in a lane container (`ci/jenkins-mutation.sh shard`, then
+  `ci/mutation.py shard`): the container is the same pinned python image and offline wheelhouse venv as the
+  gate's unit and component shards. A shard's bound is twice `SHARD_MINUTES` and half an hour.
+- **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`
+  (`ci/mutation.py merge`) and archives them with the plan.
+
+Shard sizing is the planner's (`ci/mutation.py plan`, `ci/mutation-plan.json`): each area is packed into
+the fewest shards whose expected time fits `SHARD_MINUTES`, and never into a shard whose mutant phase is
+under three times its setup (mutmut's clean pass of the shard's covering tests), unless the whole area
+is smaller (then it is one shard). A target that cannot hold that is refused with the least target that
+would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
+its own limits and never takes them by hand: mutmut's children are the node's memory (the cgroup limit, else
+`MemAvailable`) times 0.8 over the area's peak child memory, clamped to 1-6; each test runs under a bound of
+four times the slowest clean-pass duration of the shard's tests, between 10 s and 120 s (the gate's
+`--timeout=120` does not change); and when the node's memory pressure (`/proc/pressure/memory`, `full
+avg10`) stays at or above 50 % for three samples ten seconds apart, the shard stops with exit status 75,
+which is an infrastructure failure: twoTries runs it once more on another node.
+
+twoTries here is the gate's, with one difference: a node block that fails because the tools refused the
+request (exit status 2) is not run again, since it fails the same way on every node. An abort is never
+retried. A block that passes only on its second try is listed in the build's log.
+
+Site settings (Jenkins environment; each of the first two is also a build parameter, empty falling back to
+the setting):
+
+- `RALPHD_CI_MUTATION_LABEL`: the label of the mutation class, where Prepare and every shard run. When it is
+  empty, the heavy label.
+- `RALPHD_CI_HEAVY_LABEL`: the heavy label the mutation class falls back to. When it is empty too, the label the
+  extended shards ask for (`EXTENDED_AGENT_LABEL`, else the docker agents, else `AGENT_LABEL`).
+- `RALPHD_CI_MUTATION_SHARD_MINUTES`: the default of `SHARD_MINUTES`; 120 when unset.
+- the agent, dependency-cache and Docker Hub login settings of the gate apply as they do there
+  (`RALPHD_CI_AGENT_LABEL` for Validate and Merge; `RALPHD_CI_PIP_INDEX_URL`, `RALPHD_CI_NPM_REGISTRY`,
+  `RALPHD_CI_DEPS_HEALTH_URL`; the pull-only `DOCKER_CREDENTIALS_ID`).
+
+The labels are site settings, never node names in the repository. A mutation shard is long (tens of minutes
+to hours) and loads a node's memory, so a site points the mutation class at nodes of its own: hour-long
+shards then never queue in front of gate shards.
+
 ### The wheelhouse
 
 `ci/wheelhouse.py` builds every dependency of the gate's venvs as a wheel, once per

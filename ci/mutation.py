@@ -82,6 +82,10 @@ no room for one mutant, or shards that fit only with a mutant phase under three 
 setup -- is refused (exit 2) with the least `--shard-minutes` that would hold, and no plan is
 written.
 
+`plan --lines` prints each shard as one tab-separated line (`id`, `area`, `start`, `count`,
+expected seconds): what the pipeline's Prepare stage reads to make one branch per shard. With `--out`
+the JSON document is still written to the file.
+
 `plan --from BUILD` rewrites the plan file from an archived build: BUILD is a directory holding
 `mutation/<area>.json` (or `<area>.json`) results, each with a `measured` object of `setup_seconds`,
 `seconds_per_mutant` and `peak_child_rss_gb`. Those areas' entries are replaced and the others stay.
@@ -151,6 +155,15 @@ after score, threshold and verdict, lists the lost kills, writes the comparison 
   otherwise the pair is refused, naming the first id (in sorted order) that is on one side only.
 * `lost_kills` lists, by id, file and line, the mutants killed before and surviving after, whether
   or not the area passes. They are a note for review, not a ground on their own.
+
+    ci/mutation.py validate [--root DIR]
+
+`validate` is the pipeline's first step (ci/mutation.Jenkinsfile, stage Validate): it reads the
+build parameters from the environment (AREAS, MODE, SEED, BASE, BEFORE, SHA, SHARD_MINUTES), exits 2
+with a line naming the first parameter that cannot be served, and otherwise prints `areas=A,B`
+(`all` resolved to every area of the area table), `mode=` and `shard_minutes=`. AREAS names areas of
+the table or `all`; MODE is `sample` (with a SEED) or `diff` (with a BASE); BEFORE is empty or a
+build number; SHA is empty (the branch tip) or 7 to 40 hex digits; SHARD_MINUTES is positive.
 
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
@@ -1457,7 +1470,11 @@ def _plan_command(args) -> int:
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")
-    else:
+    if args.lines:
+        for shard in result["shards"]:
+            print("\t".join([shard["id"], shard["area"], str(shard["start"]), str(shard["count"]),
+                             f"{shard['expected_seconds']:g}"]))
+    elif not args.out:
         sys.stdout.write(text)
     return 0
 
@@ -1947,6 +1964,68 @@ def _seed(text: str) -> int | str:
     return int(text) if text.lstrip("-").isdigit() else text
 
 
+# --- the pipeline's parameters -------------------------------------------------------------------
+
+MODES = ("sample", "diff")
+_SHA_PATTERN = re.compile(r"[0-9a-fA-F]{7,40}")
+_REF_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/~^@{}-]*")
+_SEED_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
+_AREA_SEPARATORS = re.compile(r"[\s,]+")
+
+
+def validate_parameters(root: Path, env: Mapping[str, str]) -> dict:
+    """The pipeline's parameters (ci/mutation.Jenkinsfile), checked before any node is asked for:
+    the resolved areas, mode, seed, base, before and shard minutes. A parameter that cannot be
+    served raises GenerateError naming it, so a build fails in its first stage, in seconds."""
+    known = sorted(set(tier_layers.load_area_table(root).values()))
+    text = (env.get("AREAS") or "").strip()
+    if not text:
+        raise GenerateError(f"AREAS is empty: name areas ({', '.join(known)}) or `all`")
+    names = [a for a in _AREA_SEPARATORS.split(text) if a]
+    if names == ["all"]:
+        names = known
+    for name in names:
+        if name not in known:
+            raise GenerateError(f"AREAS names {name!r}, which is not an area; the area table has "
+                                f"{', '.join(known)} (or `all`)")
+    mode = (env.get("MODE") or "").strip()
+    if mode not in MODES:
+        raise GenerateError(f"MODE is {mode!r}, not one of {', '.join(MODES)}")
+    base = (env.get("BASE") or "").strip()
+    if mode == "diff" and not base:
+        raise GenerateError("BASE is empty: MODE=diff scores the functions changed since BASE, "
+                            "so it names a commit or branch")
+    if base and not _REF_PATTERN.fullmatch(base):
+        raise GenerateError(f"BASE {base!r} is not a git revision")
+    seed = (env.get("SEED") or "").strip()
+    if mode == "sample" and not _SEED_PATTERN.fullmatch(seed):
+        raise GenerateError(f"SEED is {seed!r}: MODE=sample takes a seed of letters, digits, "
+                            "`.`, `_` and `-`")
+    sha = (env.get("SHA") or "").strip()
+    if sha and not _SHA_PATTERN.fullmatch(sha):
+        raise GenerateError(f"SHA {sha!r} is not a commit hash (7 to 40 hex digits), or empty")
+    before = (env.get("BEFORE") or "").strip()
+    if before and not (before.isascii() and before.isdigit() and int(before) > 0):
+        raise GenerateError(f"BEFORE {before!r} is not a build number of an earlier mutation build")
+    minutes_text = (env.get("SHARD_MINUTES") or "").strip() or str(DEFAULT_SHARD_MINUTES)
+    try:
+        minutes = float(minutes_text)
+    except ValueError:
+        raise GenerateError(f"SHARD_MINUTES {minutes_text!r} is not a number of minutes") from None
+    if not math.isfinite(minutes) or minutes <= 0:
+        raise GenerateError(f"SHARD_MINUTES must be a positive number of minutes, not {minutes_text}")
+    return {"areas": names, "mode": mode, "seed": seed if mode == "sample" else "", "base": base,
+            "sha": sha, "before": before, "shard_minutes": minutes}
+
+
+def _validate_command(args) -> int:
+    resolved = validate_parameters(args.root.resolve(), os.environ)
+    print(f"areas={','.join(resolved['areas'])}")
+    print(f"mode={resolved['mode']}")
+    print(f"shard_minutes={resolved['shard_minutes']:g}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mutation.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2017,12 +2096,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     planner.add_argument("--from", dest="build", type=Path, default=None, metavar="BUILD",
                          help="rewrite the plan file from an archived build's results")
     planner.add_argument("--out", type=Path, default=None, help="default: stdout")
+    planner.add_argument("--lines", action="store_true",
+                         help="print one tab-separated line per shard (id, area, start, count, "
+                              "expected seconds) instead of the JSON document on stdout")
     planner.add_argument("--root", type=Path, default=REPO_ROOT)
+    check = sub.add_parser("validate", help="check the pipeline's parameters (AREAS, MODE, SEED, BASE, "
+                           "BEFORE, SHA, SHARD_MINUTES, read from the environment)")
+    check.add_argument("--root", type=Path, default=REPO_ROOT)
     args = parser.parse_args(argv)
 
     try:
         if args.command == "plan":
             return _plan_command(args)
+        if args.command == "validate":
+            return _validate_command(args)
         if args.command == "generate":
             out = args.out or Path("mutation") / args.area
             manifest = generate(args.root, args.area, out, sample=args.sample, diff=args.diff)

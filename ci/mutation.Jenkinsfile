@@ -1,0 +1,528 @@
+// The mutation pipeline of ralphd: the pipeline of the site's mutation job (the job `ralphd/mutation`;
+// see docs/ci.md "The mutation job" and docs/testing.md "Mutation testing").
+//
+// It measures, for each area, how many of the area's mutants (small deliberate changes to its source) the
+// unit and component tests kill, sharded across nodes. It runs only when someone asks for a build with
+// buildWithParameters: never in the gate, the extended matrix or the nightly run, and never on the machine
+// that drives a ralphd run. The stage list is the same for every build, whatever the parameters:
+//
+//   Validate  the parameters, checked in seconds (ci/mutation.py validate): a bad AREAS, MODE, SEED, BASE,
+//             BEFORE, SHA or SHARD_MINUTES fails the build here, naming the parameter
+//   Prepare   one node of the mutation class: every area's mutants (a sample, or the functions changed since
+//             BASE), one test map for all of them, and the shards (ci/mutation.py plan); the prepared trees
+//             are stashed
+//   Shards    PARALLEL: one branch per shard, each on a node of the mutation class, run with twoTries
+//   Merge     one scored mutation/<area>.json per area (ci/mutation.py merge), archived
+//
+// The shards are not stages: how many there are depends on the parameters, so they are the branches of one
+// parallel step inside Shards, named by shard id. The node class: RALPHD_CI_MUTATION_LABEL, else the heavy
+// label (RALPHD_CI_HEAVY_LABEL, else what the extended shards ask for); each also a build parameter. Every node
+// block has the same bounded second try on another node as the gate's (twoTries), except that a request the
+// tools refuse (exit status 2: a shard budget that cannot hold, a bad area) is not retried: it fails the same
+// way on every node. A shard that stalls on memory exits 75 (ci/mutation.py shard) and runs again elsewhere.
+// The agents provide only the docker daemon, the docker CLI, git and a POSIX sh, as for the gate.
+import groovy.transform.Field
+
+// What the Shards stage runs, from the plan Prepare made: [id:, area:, start:, count:, seconds:] per shard.
+@Field def planShards = []
+// The areas that have shards (an area with no mutants has none), and the stashes holding shard results.
+@Field def shardAreas = []
+@Field def resultStashes = []
+// [stage:, failed:, node:, error:] per node block that passed only on its second try.
+@Field def retriedStages = []
+
+// Prepare's bound, in minutes: the venv, every area's generation, the one coverage run of the test map.
+@Field def PREPARE_MINUTES = 180
+// How long the second try of a node block waits for a node other than the one that failed, on top of its bound.
+@Field def RETRY_AGENT_MINUTES = 20
+// Validate and Merge are short: a node of the light class, bounded.
+@Field def SMALL_STEP_MINUTES = 30
+
+// --- labels ----------------------------------------------------------------------------------------
+
+def agentLabel() {
+  return (env.RALPHD_CI_AGENT_LABEL ?: '').trim() ?: 'ralphd-dedicated'
+}
+
+def extendedLabel() {
+  return (env.RALPHD_CI_EXTENDED_AGENT_LABEL ?: '').trim() ?: ((env.RALPHD_CI_DOCKER_AGENT_LABEL ?: '').trim() ?: agentLabel())
+}
+
+// The heavy class: its own setting, else the label the extended shards ask for.
+def heavyLabel() {
+  return (params.HEAVY_LABEL ?: env.RALPHD_CI_HEAVY_LABEL ?: '').trim() ?: extendedLabel()
+}
+
+// The mutation class: its own setting, else the heavy label.
+def mutationLabel() {
+  return (params.MUTATION_LABEL ?: env.RALPHD_CI_MUTATION_LABEL ?: '').trim() ?: heavyLabel()
+}
+
+def shardMinutesSetting() {
+  return (params.SHARD_MINUTES ?: env.RALPHD_CI_MUTATION_SHARD_MINUTES ?: '').trim() ?: '120'
+}
+
+// --- nodes -----------------------------------------------------------------------------------------
+
+// The Docker Hub pull login (the pull-only credential, a throwaway DOCKER_CONFIG), as the gate does.
+def withDockerAuth(Closure body) {
+  def id = (params.DOCKER_CREDENTIALS_ID ?: '').trim()
+  if (!id) {
+    body()
+    return
+  }
+  def cfg = pwd(tmp: true) + '/docker-config'
+  def ok = false
+  try {
+    withEnv(['DOCKER_AUTH_CFG=' + cfg]) {
+      withCredentials([usernamePassword(credentialsId: id, usernameVariable: 'DOCKER_AUTH_USER', passwordVariable: 'DOCKER_AUTH_PASS')]) {
+        ok = sh(returnStatus: true, script: 'ci/jenkins-docker-login.sh') == 0
+      }
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err
+    }
+    echo 'docker hub login unavailable (' + err + '): pulls on this node are anonymous'
+  }
+  if (!ok) {
+    body()
+    return
+  }
+  try {
+    withEnv(['DOCKER_CONFIG=' + cfg]) {
+      body()
+    }
+  } finally {
+    sh 'rm -rf "' + cfg + '" || true'
+  }
+}
+
+// node(), with the Docker Hub login around the block, and the job workspace removed when it ends.
+def authNode(String label, Closure body) {
+  node(label) {
+    try {
+      withDockerAuth(body)
+    } finally {
+      cleanJobWorkspace()
+    }
+  }
+}
+
+// Removes this node's job workspace and its @tmp sibling. Containers write into the workspace as root or the
+// lane uid, so ci/jenkins-reap.sh hands it back first. Never fails the build.
+def cleanJobWorkspace() {
+  try {
+    withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID=']) {
+      sh '[ ! -x ci/jenkins-reap.sh ] || ci/jenkins-reap.sh || true'
+    }
+    deleteDir()
+    dir(pwd(tmp: true)) {
+      deleteDir()
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err  // an abort or a timeout, not a cleanup failure
+    }
+    echo 'workspace cleanup on ' + env.NODE_NAME + ' did not finish (' + err + '); the build goes on'
+  }
+}
+
+// A node name as a label expression atom: quoted, with `\` and `"` escaped.
+def quotedLabelAtom(String name) {
+  return '"' + name.replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
+def otherAgentLabel(String label, String failedNode) {
+  return failedNode ? '(' + label + ') && !' + quotedLabelAtom(failedNode) : label
+}
+
+def firstErrorLine(err) {
+  def s = ('' + err).trim()
+  def nl = s.indexOf('\n')
+  if (nl >= 0) {
+    s = s.substring(0, nl)
+  }
+  return s.size() > 200 ? s.substring(0, 200) + '...' : s
+}
+
+// An abort or a timeout is not a failure of the block, and a request the tools refuse (exit status 2 of
+// ci/mutation.py) fails the same way on every node: neither is run again.
+def runsAgain(err) {
+  if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+    return false
+  }
+  return !(('' + err.getMessage()).endsWith('exit code 2'))
+}
+
+// Runs body(label) in a node, at most twice: the first try asks for the block's own label; a failure of it
+// (a failed script, its bound, a lost agent) runs the block once more on another agent of the label,
+// `(<label>) && !"<failed node>"`, waiting at most RETRY_AGENT_MINUTES for one on top of the block's bound,
+// then the plain label, then fails. A block that passes only on its second try is listed (retriedStages).
+// o.name: the name the record and messages use. o.label: { int attempt -> label }. o.minutes: the body's bound.
+def twoTries(Map o, Closure body) {
+  def failedNode = ''
+  def firstError = ''
+  def label = o.label.call(1)
+  try {
+    authNode(label) {
+      failedNode = env.NODE_NAME
+      body(label)
+    }
+    return
+  } catch (err) {
+    if (!runsAgain(err)) {
+      throw err
+    }
+    firstError = firstErrorLine(err)
+    echo 'ralphd retry: ' + o.name + ' failed on ' + (failedNode ?: 'no node') + ' (' + firstError + ')'
+  }
+  if (!failedNode) {
+    error(o.name + ': its first try got no node of ' + label + ', so no second try (' + firstError + ')')
+  }
+  def passedOn = onOtherAgent(o, o.label.call(2), failedNode, body)
+  retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]
+  echo 'ralphd retry: ' + o.name + ' passed on its second try on ' + passedOn + ' after failing on ' +
+       failedNode + ' (' + firstError + ')'
+}
+
+def onOtherAgent(Map o, String label, String failedNode, Closure body) {
+  def bound = RETRY_AGENT_MINUTES + o.minutes
+  def asks = [otherAgentLabel(label, failedNode)]
+  if (asks[0] != label) {
+    asks << label
+  }
+  for (int i = 0; i < asks.size(); i++) {
+    def placedOn = ''
+    def started = System.currentTimeMillis()
+    try {
+      echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
+      timeout(time: bound, unit: 'MINUTES') {
+        authNode(asks[i]) {
+          placedOn = env.NODE_NAME
+          body(label)
+        }
+      }
+      return placedOn
+    } catch (err) {
+      // A try that ran on a node failed there; an abort comes before the bound. Only the bound running out
+      // while no node was placed moves on to the next label.
+      if (placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L) {
+        throw err
+      }
+      echo 'ralphd retry: no node of ' + asks[i] + ' was placed within ' + bound + ' minutes'
+    }
+  }
+  error(o.name + ': its second try found no node of ' + asks.join(' nor ') + ' within ' + bound + ' minutes each')
+}
+
+// --- the dependency cache and the wheelhouse ----------------------------------------------------------
+
+// This build's one decision about the site's dependency cache (ci/jenkins-deps-cache.sh), taken on its first
+// node from the site's RALPHD_CI_* variables: the cache is used only when it answered its health request (or
+// has none). Sets CI_DEPS_PIP_INDEX_URL and CI_DEPS_NPM_REGISTRY; empty means the public index.
+def decideDepsCache() {
+  if (env.CI_DEPS_DECIDED == 'true') {
+    return
+  }
+  def chosen = [CI_DEPS_PIP_INDEX_URL: '', CI_DEPS_NPM_REGISTRY: '']
+  withEnv(['DEPS_PIP_INDEX_URL=' + (env.RALPHD_CI_PIP_INDEX_URL ?: '').trim(),
+           'DEPS_NPM_REGISTRY=' + (env.RALPHD_CI_NPM_REGISTRY ?: '').trim(),
+           'DEPS_HEALTH_URL=' + (env.RALPHD_CI_DEPS_HEALTH_URL ?: '').trim()]) {
+    try {
+      def lines = sh(returnStdout: true, script: 'ci/jenkins-deps-cache.sh').trim().split('\n')
+      for (int i = 0; i < lines.size(); i++) {
+        def at = lines[i].indexOf('=')
+        if (at > 0 && chosen.containsKey(lines[i].substring(0, at).trim())) {
+          chosen[lines[i].substring(0, at).trim()] = lines[i].substring(at + 1).trim()
+        }
+      }
+    } catch (err) {
+      if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+        throw err
+      }
+      echo 'dependency cache: the health check could not run (' + err + '); this build uses the public package indexes'
+    }
+  }
+  env.CI_DEPS_PIP_INDEX_URL = chosen.CI_DEPS_PIP_INDEX_URL
+  env.CI_DEPS_NPM_REGISTRY = chosen.CI_DEPS_NPM_REGISTRY
+  env.CI_DEPS_DECIDED = 'true'
+}
+
+// The commit under test, on a clean checkout of this node's workspace. Validate resolves MUTATION_SHA (SHA, else
+// the tip of BRANCH); every later node checks out exactly that commit.
+def checkoutSha() {
+  checkout([$class: 'GitSCM', branches: [[name: env.MUTATION_SHA]], userRemoteConfigs: scm.userRemoteConfigs])
+  sh 'ci/jenkins-reap.sh'
+  sh 'git clean -ffdxq'
+}
+
+// This node's wheelhouse for the checkout's dependency lock (built here, offline afterwards): its path.
+def wheelhouse() {
+  env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+  decideDepsCache()
+  sh 'ci/jenkins-wheelhouse.sh build'
+  return sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh locate').trim()
+}
+
+// --- the stages' work ----------------------------------------------------------------------------------
+
+// The build's parameters as the tools read them, in the environment of one `sh`.
+def parameterEnv() {
+  return ['AREAS=' + (params.AREAS ?: '').trim(), 'MODE=' + (params.MODE ?: '').trim(),
+          'SEED=' + (params.SEED ?: '').trim(), 'BASE=' + (params.BASE ?: '').trim(),
+          'BEFORE=' + (params.BEFORE ?: '').trim(), 'SHA=' + (params.SHA ?: '').trim(),
+          'SHARD_MINUTES=' + shardMinutesSetting()]
+}
+
+// Validate: the parameters, resolved. Fails the build, naming the parameter, before any heavy node is asked for.
+def validateParameters() {
+  authNode(agentLabel()) {
+    timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
+      def tip = checkout(scm).GIT_COMMIT
+      def resolved = [:]
+      withEnv(parameterEnv()) {
+        def lines = sh(returnStdout: true, script: 'ci/jenkins-step.sh mutation-validate "$PY_IMAGE" ' +
+                       '-e AREAS -e MODE -e SEED -e BASE -e BEFORE -e SHA -e SHARD_MINUTES -- ' +
+                       'python3 ci/mutation.py validate').trim().split('\n')
+        for (int i = 0; i < lines.size(); i++) {
+          def at = lines[i].indexOf('=')
+          if (at > 0) {
+            resolved[lines[i].substring(0, at).trim()] = lines[i].substring(at + 1).trim()
+          }
+        }
+      }
+      env.MUTATION_AREAS = resolved.areas ?: ''
+      env.MUTATION_MODE = resolved.mode ?: ''
+      env.MUTATION_SHARD_MINUTES = resolved.shard_minutes ?: ''
+      env.MUTATION_SHA = (params.SHA ?: '').trim() ?: tip
+      currentBuild.description = env.MUTATION_AREAS + ' ' + env.MUTATION_MODE +
+          (env.MUTATION_MODE == 'sample' ? ' seed ' + (params.SEED ?: '').trim() : ' since ' + (params.BASE ?: '').trim()) +
+          ' @ ' + env.MUTATION_SHA.take(9) + ((params.BEFORE ?: '').trim() ? ' before #' + (params.BEFORE ?: '').trim() : '')
+    }
+  }
+}
+
+// One lane container (ci/jenkins-lane.sh) running ci/jenkins-mutation.sh <step> in the lane's own checkout.
+def mutationLane(String lane, int minutes, String extraOptions, String step) {
+  withEnv(['MUTATION_SEED=' + (params.SEED ?: '').trim(), 'MUTATION_BASE=' + (env.MUTATION_BASE_SHA ?: ''),
+           'BUILD_TAG=' + env.BUILD_TAG + '-' + lane, 'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-' + lane,
+           'GIT_COMMIT=' + env.MUTATION_SHA]) {
+    sh 'ci/jenkins-lane.sh ' + lane + ' ' + minutes + ' "$PY_IMAGE" --pids-limit=4096 ' + extraOptions +
+       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_SHARD_MINUTES -e MUTATION_INPUT' +
+       ' -- ci/jenkins-mutation.sh ' + step
+  }
+}
+
+// Prepare: the plan's shard lines, from the lane's result, as Maps (an id, an area and numbers only).
+def readPlanLines(String text) {
+  def shards = []
+  def lines = text.trim() ? text.trim().split('\n') as List : []
+  for (int i = 0; i < lines.size(); i++) {
+    def f = lines[i].trim().split('\t') as List
+    if (f.size() != 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/) || !(f[1] ==~ /[a-z][a-z0-9_]*/) ||
+        !(f[2] ==~ /[0-9]+/) || !(f[3] ==~ /[0-9]+/) || !(f[4] ==~ /[0-9.e+]+/)) {
+      error('the mutation plan printed a line that is not a shard: ' + lines[i])
+    }
+    shards << [id: f[0], area: f[1], start: f[2], count: f[3], seconds: f[4]]
+  }
+  return shards
+}
+
+def prepareAreas() {
+  def lane = 'mutation-prepare'
+  twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> mutationLabel() }) { String nodeLabel ->
+    timeout(time: PREPARE_MINUTES, unit: 'MINUTES') {
+      checkoutSha()
+      def base = ''
+      if (env.MUTATION_MODE == 'diff') {
+        // The lane's clone carries the workspace's objects, so a commit hash names the base in it.
+        withEnv(['MUTATION_BASE_REF=' + (params.BASE ?: '').trim()]) {
+          base = sh(returnStdout: true, script: 'git rev-parse --verify -q "$MUTATION_BASE_REF^{commit}" || ' +
+                    'git rev-parse --verify -q "origin/$MUTATION_BASE_REF^{commit}"').trim()
+        }
+      }
+      withEnv(['WHEELHOUSE=' + wheelhouse(), 'MUTATION_BASE_SHA=' + base, 'MUTATION_INPUT=']) {
+        mutationLane(lane, PREPARE_MINUTES, '', 'prepare')
+      }
+      def made = '.lanes/' + lane + '/src/mutation'
+      def shards = readPlanLines(readFile(made + '/plan.lines'))
+      def areas = []
+      for (int i = 0; i < shards.size(); i++) {
+        if (!areas.contains(shards[i].area)) {
+          areas << shards[i].area
+        }
+      }
+      // What the shards and the merge read, outside the lane's tree: the trees of the areas that have shards
+      // (not the test-run files) and every manifest and the plan.
+      sh 'rm -rf mutation-prep && mkdir mutation-prep && cp ' + made + '/plan.json mutation-prep/'
+      for (int i = 0; i < areas.size(); i++) {
+        sh 'cp -R ' + made + '/' + areas[i] + ' mutation-prep/' + areas[i] + ' && rm -f mutation-prep/' + areas[i] + '/junit.xml'
+        stash name: 'mutation-tree-' + areas[i], includes: 'mutation-prep/' + areas[i] + '/**'
+      }
+      stash name: 'mutation-plan', includes: 'mutation-prep/plan.json, mutation-prep/*/manifest.json', allowEmpty: true
+      planShards = shards
+      shardAreas = areas
+    }
+  }
+  if (!planShards) {
+    echo 'no area has a mutant to run: nothing to shard'
+  }
+}
+
+// A shard's bound: twice the target the plan packed it to, and half an hour for the venv and the clean pass.
+def shardBound() {
+  return (int) (Double.parseDouble(env.MUTATION_SHARD_MINUTES) * 2) + 30
+}
+
+// One branch of Shards: the shard's own node, checkout, clean workspace, venv and mutants, its result stashed.
+def shardBranch(Map shard) {
+  return {
+    twoTries(name: shard.id, minutes: shardBound(), label: { int attempt -> mutationLabel() }) { String nodeLabel ->
+      timeout(time: shardBound(), unit: 'MINUTES') {
+        checkoutSha()
+        unstash 'mutation-tree-' + shard.area
+        withEnv(['WHEELHOUSE=' + wheelhouse()]) {
+          def input = pwd() + '/mutation-prep'
+          withEnv(['MUTATION_INPUT=' + input]) {
+            mutationLane('mutation-' + shard.id, shardBound(), '-v ' + input + ':' + input + ':ro',
+                         'shard ' + shard.area + ' ' + shard.start + ' ' + shard.count + ' ' + shard.id)
+          }
+        }
+        sh 'mkdir -p mutation-shards && cp .lanes/mutation-' + shard.id + '/src/mutation/shards/' + shard.id + '.json mutation-shards/'
+        stash name: 'mutation-shard-' + shard.id, includes: 'mutation-shards/' + shard.id + '.json'
+        if (!resultStashes.contains('mutation-shard-' + shard.id)) {
+          resultStashes << 'mutation-shard-' + shard.id
+        }
+      }
+    }
+  }
+}
+
+def runShards() {
+  def branches = [:]
+  for (int i = 0; i < planShards.size(); i++) {
+    branches[planShards[i].id] = shardBranch(planShards[i])
+  }
+  if (branches) {
+    parallel branches
+  }
+}
+
+// Merge: each area's shard results into mutation/<area>.json, archived with the plan.
+def mergeAreas() {
+  if (!planShards) {
+    echo 'nothing to merge: no area had a mutant to run'
+    return
+  }
+  authNode(agentLabel()) {
+    timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
+      checkoutSha()
+      unstash 'mutation-plan'
+      for (int i = 0; i < resultStashes.size(); i++) {
+        unstash resultStashes[i]
+      }
+      // The step container writes as uid 1000: the directory it writes into is open to it.
+      sh 'mkdir -p mutation mutation-plan && chmod 777 mutation && cp mutation-prep/plan.json mutation-plan/'
+      for (int a = 0; a < shardAreas.size(); a++) {
+        def area = shardAreas[a]
+        def results = ''
+        for (int i = 0; i < planShards.size(); i++) {
+          if (planShards[i].area == area) {
+            results += ' mutation-shards/' + planShards[i].id + '.json'
+          }
+        }
+        sh 'ci/jenkins-step.sh mutation-merge "$PY_IMAGE" -- python3 ci/mutation.py merge --manifest mutation-prep/' +
+           area + '/manifest.json --out mutation/' + area + '.json' + results
+      }
+      archiveArtifacts artifacts: 'mutation/*.json, mutation-plan/plan.json', allowEmptyArchive: false
+    }
+  }
+}
+
+def reportRetries() {
+  if (!retriedStages) {
+    return
+  }
+  def lines = []
+  for (int i = 0; i < retriedStages.size(); i++) {
+    def r = retriedStages[i]
+    lines << (r.stage + ': failed on ' + r.failed + ', passed on ' + r.node + ' (' + r.error + ')')
+  }
+  echo 'passed only on a second try:\n' + lines.join('\n')
+}
+
+pipeline {
+  agent none
+
+  options {
+    ansiColor('xterm')
+    timestamps()
+    buildDiscarder(logRotator(numToKeepStr: '50'))
+    timeout(time: 72, unit: 'HOURS')
+  }
+
+  parameters {
+    string(name: 'BRANCH', defaultValue: 'main',
+           description: 'The branch of the repository this pipeline is read from, and the tip SHA defaults to')
+    string(name: 'SHA', defaultValue: '',
+           description: 'The commit whose mutants are run (7 to 40 hex digits). Empty: the tip of BRANCH')
+    string(name: 'AREAS', defaultValue: '',
+           description: 'Areas of tests/data/layers/area-table.json, space or comma separated, or `all`. Required: a build without it stops in Validate')
+    choice(name: 'MODE', choices: ['sample', 'diff'],
+           description: 'sample: every mutant of an area of at most 3,000, else a seeded 20 % of each file. diff: only the mutants of the functions changed since BASE')
+    string(name: 'SEED', defaultValue: '1',
+           description: 'The sample seed (MODE=sample). The same seed over the same source gives the same mutants')
+    string(name: 'BASE', defaultValue: '',
+           description: 'MODE=diff: the commit or branch the changed functions are measured from. Required for diff')
+    string(name: 'BEFORE', defaultValue: '',
+           description: 'The build number of an earlier build of this job, whose results are the before side of the paired check. Empty: none')
+    string(name: 'SHARD_MINUTES', defaultValue: '',
+           description: 'The shard target in minutes: the planner packs each area into the fewest shards that fit it. Empty: the site default (RALPHD_CI_MUTATION_SHARD_MINUTES), else 120')
+    string(name: 'MUTATION_LABEL', defaultValue: '',
+           description: 'Agent label of the mutation class. Empty: the site default (RALPHD_CI_MUTATION_LABEL), else the heavy label')
+    string(name: 'HEAVY_LABEL', defaultValue: '',
+           description: 'Agent label of the heavy class, which the mutation class falls back to. Empty: the site default (RALPHD_CI_HEAVY_LABEL), else the extended agents')
+    string(name: 'DOCKER_CREDENTIALS_ID', defaultValue: 'dockerhub-pull',
+           description: 'Jenkins username/password credential (a pull-only Docker Hub token) every node logs in with. Empty: anonymous pulls')
+  }
+
+  environment {
+    PY_IMAGE = 'python:3.12.3@sha256:3966b81808d864099f802080d897cef36c01550472ab3955fdd716d1c665acd6'
+  }
+
+  stages {
+    stage('Validate') {
+      steps {
+        script {
+          validateParameters()
+        }
+      }
+    }
+
+    stage('Prepare') {
+      steps {
+        script {
+          prepareAreas()
+        }
+      }
+    }
+
+    stage('Shards') {
+      steps {
+        script {
+          runShards()
+        }
+      }
+    }
+
+    stage('Merge') {
+      steps {
+        script {
+          mergeAreas()
+          reportRetries()
+        }
+      }
+    }
+  }
+}

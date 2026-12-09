@@ -419,6 +419,101 @@ comparison with `origin/main`'s floor file still runs. The tool's own tests, and
 gate's coverage step over a fixture `origin/main`, are `tests/component/docs/test_coverage_floor.py`.
 See docs/ci.md "Coverage floor".
 
+## Mutation testing
+
+A mutant is a copy of an area's source with one small deliberate change (`==` to `!=`, a constant
+shifted, a branch negated). The tests **kill** it when at least one of the tests that execute that
+function fails against it, and the mutant **survives** when they all pass. An area's **mutation
+score** is killed / (killed + survived), over the mutants that were run and decided. It measures what
+line coverage cannot: whether the tests would notice the code being wrong. It is a standing guard
+for deleting and merging tests (a consolidation that loses kills lowers the score), run on demand by
+its own Jenkins job and never in the gate, the extended matrix or the nightly run, nor on the machine
+that drives a ralphd run.
+
+What is mutated and what counts:
+
+- **The area.** The area of a source file is the longest key of `tests/data/layers/area-table.json`
+  that is the path or a directory prefix of it, and an area's mutants are made from its own files only
+  (`ci/mutation.py generate`): never a file of another area, because whole-file generation of the
+  largest engine and cli files stalls for hours. A mutant's id is mutmut's mutant name
+  (the dotted module, the mangled function name and the mutant's index in that function, such as `x_cost__mutmut_3`); the same source gives the same ids. `docs` has no source
+  of its own to speak of, so it has no mutation guard; its guards are coverage, clause ownership and
+  the all-area run.
+- **The tests.** The unit and component layers, mapped to mutants by coverage: one clean run with a
+  coverage context per test says which tests execute which function, and a mutant runs only against
+  those tests, with the mutated tree first on `PYTHONPATH`. mutmut 3.8.1 does the mutating; its own
+  statistics pass is not used (it hangs on test-order pollution). The tests that read `src/` by path
+  are left out through `ci/mutation-exclude.txt`, a list guarded like the ratchets
+  (`ci/mutation.py excludes`; regenerate it with `excludes --write`, never add an entry to hide a
+  survivor).
+- **The score.** String-literal-only mutants, mutants no test covers (`uncovered`) and mutants that
+  drove a test into the run's per-test bound (`timeout`) are left out of the score; their counts are
+  reported beside it. A timeout depends on the node's load, not on the tests, so it never counts as a
+  kill.
+
+### The two modes
+
+`MODE=sample` (the default) takes every mutant of an area of at most 3,000 mutants, and otherwise a
+file-stratified 20 % (every file with a mutant is represented, chosen by a generator seeded with
+`SEED` and the file's path). The same seed over the same source gives the same ids, so two builds can
+be paired. `MODE=diff` takes no seed and no sample: it generates and scores only the mutants inside
+the functions that `git diff BASE` changed in the area's files, which is the scoped check for a small
+change (a function changed when a line added to it lies in its new span, or a line removed from it lay
+in its span in the base).
+
+### Triggering a build
+
+The job is `ralphd/mutation` on the site's Jenkins. It reads `ci/mutation.Jenkinsfile` from the branch
+`BRANCH` and is built only with parameters:
+
+    curl -g -X POST -u "$JENKINS_USER:$JENKINS_TOKEN" \
+      "$JENKINS_URL/job/ralphd/job/mutation/buildWithParameters?BRANCH=my-branch&SHA=&AREAS=spend,hub&MODE=sample&SEED=1"
+    curl -g -X POST -u "$JENKINS_USER:$JENKINS_TOKEN" \
+      "$JENKINS_URL/job/ralphd/job/mutation/buildWithParameters?BRANCH=my-branch&AREAS=judges&MODE=diff&BASE=origin/main"
+
+| Parameter | Meaning |
+|---|---|
+| `BRANCH` | the branch whose `ci/mutation.Jenkinsfile` runs (default `main`) |
+| `SHA` | the commit whose mutants are run; empty means the tip of `BRANCH` |
+| `AREAS` | areas of the area table, space or comma separated, or `all`. Required |
+| `MODE` | `sample` or `diff` |
+| `SEED` | the sample seed (`sample`; default `1`) |
+| `BASE` | the commit or branch the changed functions are measured from (`diff`; required there) |
+| `BEFORE` | the build number of an earlier build of the job, for a paired check (below); empty means none |
+| `SHARD_MINUTES` | the shard target; empty means the site's `RALPHD_CI_MUTATION_SHARD_MINUTES`, else 120 |
+
+The first stage validates the parameters in seconds and fails the build naming the parameter (an unknown
+area, `MODE=diff` with no `BASE`, a `SHARD_MINUTES` that is not positive). The stage list is the same
+for every build, whatever the parameters ([CI](ci.md#the-mutation-job)). A sample of an area takes
+hours; an all-area build takes most of a day. Run one only through the job, never locally.
+
+### Reading the result
+
+Each build archives `mutation/<area>.json` per area that had a mutant (an area with none, such as
+`docs`, has no file) and `mutation-plan/plan.json`, the shard plan the build ran. Read a file with
+`jq`, a field at a time, never whole:
+
+    curl -g -s -u "$JENKINS_USER:$JENKINS_TOKEN" \
+      "$JENKINS_URL/job/ralphd/job/mutation/<n>/artifact/mutation/spend.json" \
+      | jq '{score, n, killed, survived, uncovered, timeout, threshold_pp}'
+
+- `score` is the percentage killed over `n` = killed + survived. `uncovered`, `timeout`,
+  `string_literal` and `suspicious` are the counts left out of it.
+- `threshold_pp` is the drop between two runs that is more than noise: `1.96 * sqrt(2 p (1 - p) / n)`
+  percentage points for this run's own kill ratio `p` and `n`, never under 1 pp. A paired comparison of
+  an area at two commits (`ci/mutation.py compare BEFORE AFTER`) fails only when the score of the
+  mutants scored in both runs falls by more than the before file's `threshold_pp`; it lists the
+  mutants killed before and surviving after (the lost kills) whether or not the area passes, and it
+  refuses two files whose mutant ids differ.
+- `mutants` holds every mutant's id, file, line and outcome (`killed`, `survived`, `timeout`,
+  `uncovered`, `suspicious`, `string-literal`); `measured` is the setup seconds, seconds per mutant and
+  peak child memory the planner reads back (`ci/mutation.py plan --from <build directory>` rewrites
+  `ci/mutation-plan.json` from an archived build); `shards` records each shard's children and per-test
+  bound.
+
+A surviving mutant is a statement: this change to the source passes every covering test. Read the
+survivors of a file before concluding a test is redundant.
+
 ## Where a new test goes, and the per-task recipe
 
 Place a new test by what it needs, from the cheapest layer up, and take the first that fits:
