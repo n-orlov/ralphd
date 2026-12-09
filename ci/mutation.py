@@ -120,8 +120,9 @@ below already runs during that pass. Then:
   killed + survived. String-literal-only mutants, uncovered mutants, timeouts and suspicious runs
   are not scored; their counts are in the result (`uncovered`, `timeout`, `string_literal`,
   `suspicious`), so a timeout never counts as a kill.
-* threshold_pp is `1.96 * sqrt(2 p (1 - p) / n)` percentage points for this run's own p = score/100
-  and n, floored at 1 pp (the least drop that counts as a regression, `compare` reads it).
+* threshold_pp is `1.96 * sqrt(2 p (1 - p) / n)` percentage points for this run's own exact
+  p = killed / n (from the counts, never the rounded score) and n, rounded to 0.01 pp and floored
+  at 1 pp (the least drop that counts as a regression, `compare` reads it).
 * a mutant id in two shards, shards of two areas, or (with `--manifest`) a manifest mutant that no
   shard ran is refused (exit 2): the merged file holds each id exactly once.
 * `measured` is the shard measurements as `plan --from` reads them: the slowest setup, the mean
@@ -1716,12 +1717,13 @@ THRESHOLD_FLOOR_PP = 1.0
 OUTCOMES = ("killed", "survived", "timeout", "uncovered", "suspicious", "string-literal")
 
 
-def threshold_pp(score: float | None, n: int) -> float:
-    """The drop, in percentage points, that is more than noise for a run with this score (percent)
-    and n scored mutants: 1.96 * sqrt(2 p (1 - p) / n), never under 1 pp."""
-    if not n or score is None:
+def threshold_pp(killed: int, n: int) -> float:
+    """The drop, in percentage points, that is more than noise for a run with `killed` kills of n
+    scored mutants: 1.96 * sqrt(2 p (1 - p) / n) for the exact p = killed / n (never the rounded
+    score), rounded to 0.01 pp and never under 1 pp."""
+    if not n:
         return THRESHOLD_FLOOR_PP
-    p = score / 100.0
+    p = killed / n
     return max(THRESHOLD_FLOOR_PP, round(100.0 * THRESHOLD_Z * math.sqrt(2 * p * (1 - p) / n), 2))
 
 
@@ -1762,7 +1764,7 @@ def merge_results(shards: Sequence[Mapping], manifest: Mapping | None = None) ->
         "schema": MERGE_SCHEMA, "area": area, "score": score, "n": n,
         "killed": counts["killed"], "survived": counts["survived"], "uncovered": counts["uncovered"],
         "timeout": counts["timeout"], "suspicious": counts["suspicious"],
-        "string_literal": counts["string-literal"], "threshold_pp": threshold_pp(score, n),
+        "string_literal": counts["string-literal"], "threshold_pp": threshold_pp(counts["killed"], n),
         "mode": manifest.get("mode") if manifest else None,
         "seed": manifest.get("seed") if manifest else None,
         "base": manifest.get("base") if manifest else None,

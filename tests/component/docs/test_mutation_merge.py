@@ -49,7 +49,7 @@ def test_two_shards_merge_to_the_scored_area_result():
     merged = mutation.merge_results(_fixture_shards())
     assert (merged["killed"], merged["survived"], merged["string_literal"]) == (6, 2, 3)
     assert (merged["score"], merged["n"], merged["uncovered"], merged["timeout"]) == (75.0, 8, 2, 1)
-    assert merged["threshold_pp"] == mutation.threshold_pp(75.0, 8) > 1.0
+    assert merged["threshold_pp"] == mutation.threshold_pp(6, 8) == 42.44
     assert merged["measured"] == {"setup_seconds": 110.0, "seconds_per_mutant": round((2.0 * 9 + 102.0 * 5) / 14, 3),
                                   "peak_child_rss_gb": 11.0}
 
@@ -103,8 +103,14 @@ def test_the_threshold_is_the_formula_in_points_floored_at_one(score, n, pp):
     assert merged["threshold_pp"] == pp
 
 
-def test_the_unfloored_formula_gives_a_quarter_point_at_the_floor_case():
+def test_the_threshold_comes_from_the_exact_counts_and_the_floor_case_is_a_quarter_point_unfloored():
     assert round(100 * 1.96 * (2 * 0.9 * 0.1 / 100_000) ** 0.5, 2) == 0.26
+    # 65 of 107: the score shows 60.75, but p = 65/107 = 0.607476... gives 13.0851 pp -> 13.09. The
+    # rounded score would give 13.08 and call a same-id drop of 14 kills (13.0841 pp) a regression
+    # the exact formula does not.
+    merged = mutation.merge_results([_shard("spend", 0, ["killed"] * 65 + ["survived"] * 42)])
+    assert (merged["score"], merged["n"], merged["threshold_pp"]) == (60.75, 107, 13.09)
+    assert 100 * 14 / 107 < merged["threshold_pp"]
 
 
 def test_every_id_of_every_shard_is_in_the_merged_file_exactly_once():
