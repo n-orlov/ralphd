@@ -55,32 +55,63 @@ def _shards(result: dict, area: str) -> list[dict]:
     return [s for s in result["shards"] if s["area"] == area]
 
 
-@pytest.mark.parametrize("mutants, per_mutant, minutes, shards, floor", [
+def _refused(root, tmp_path, capsys, *args) -> str:
+    out = tmp_path / "refused-out.json"
+    capsys.readouterr()
+    assert mutation.main(["plan", "--root", str(root), "--out", str(out), *args]) == 2
+    assert not out.exists(), "a refused budget writes no plan"
+    return capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mutants, per_mutant, minutes, shards, floor, refused", [
     # (1) 10,000 mutants at 2 s: room for 3,300 per 7,200 s shard, so four shards of 2,500.
-    (10_000, 2, 120, 4, None),
+    #     Refused: a 1,200 s target leaves 600 s, no room for one 601 s mutant.
+    (10_000, 2, 120, 4, None, (4, 601, 20)),
     # (2) 4,000 at 1 s in 3,600 s: two shards, split evenly, never a greedy 3,000 + 1,000.
-    (4_000, 1, 60, 2, 3 * 600),
+    #     Refused: in 2,100 s the fewest shards that fit are three of about 1,333 s, under 3x setup.
+    (4_000, 1, 60, 2, 3 * 600, (4_000, 1, 35)),
     # (3) 500 at 1 s: a small area is one shard.
-    (500, 1, 120, 1, None),
+    #     Refused: 1,100 s does not fit 900 s, and a split would be under 3x setup.
+    (500, 1, 120, 1, None, (500, 1, 15)),
 ])
 def test_an_area_takes_the_fewest_shards_that_fit_and_splits_evenly(
-        tmp_path, capsys, mutants, per_mutant, minutes, shards, floor):
+        tmp_path, capsys, mutants, per_mutant, minutes, shards, floor, refused):
     root = _root(tmp_path)
-    plan = _plan_file(tmp_path / "plan.json", spend={
-        "setup_seconds": 600, "seconds_per_mutant": per_mutant, "peak_rss_gb": 1.5})
+
+    def plan_file(per):
+        return _plan_file(tmp_path / "plan.json", spend={
+            "setup_seconds": 600, "seconds_per_mutant": per, "peak_rss_gb": 1.5})
+
+    def check(planned, total, per, target):
+        assert sum(s["count"] for s in planned) == total
+        assert [s["start"] for s in planned] == [sum(s["count"] for s in planned[:i])
+                                                 for i in range(len(planned))]
+        assert all(s["expected_seconds"] <= target * 60 for s in planned)
+        assert all(s["expected_seconds"] == 600 + s["count"] * per for s in planned)
+        if len(planned) > 1:
+            assert all(s["mutant_seconds"] >= 3 * 600 for s in planned), planned
+
+    plan = plan_file(per_mutant)
     result = _run(root, tmp_path, capsys, "--plan", str(plan), "--count", f"spend={mutants}",
                   "--shard-minutes", str(minutes))
     planned = _shards(result, "spend")
     assert len(planned) == shards
-    assert sum(s["count"] for s in planned) == mutants
-    assert [s["start"] for s in planned] == [sum(s["count"] for s in planned[:i])
-                                             for i in range(len(planned))]
-    assert all(s["expected_seconds"] <= minutes * 60 for s in planned)
-    assert all(s["expected_seconds"] == 600 + s["count"] * per_mutant for s in planned)
+    check(planned, mutants, per_mutant, minutes)
     if floor is not None:
         assert all(s["mutant_seconds"] >= floor for s in planned), planned
-        assert not any(s["below_3x_setup"] for s in planned)
     assert [s["id"] for s in planned] == [f"spend-{i:02d}" for i in range(1, shards + 1)]
+
+    # A budget that cannot hold both rules is refused, never planned with a shard over the target,
+    # an empty shard or a mutant phase under 3x setup; the least target it names does hold.
+    bad_mutants, bad_per, bad_minutes = refused
+    plan = plan_file(bad_per)
+    err = _refused(root, tmp_path, capsys, "--plan", str(plan), "--count", f"spend={bad_mutants}",
+                   "--shard-minutes", str(bad_minutes))
+    least = float(err.rsplit("the least target that holds is ", 1)[1].split()[0])
+    assert least > bad_minutes
+    result = _run(root, tmp_path, capsys, "--plan", str(plan), "--count", f"spend={bad_mutants}",
+                  "--shard-minutes", str(least))
+    check(_shards(result, "spend"), bad_mutants, bad_per, least)
 
 
 def test_an_area_with_no_plan_entry_takes_its_setup_from_the_covering_tests_and_a_2_5_gb_child(

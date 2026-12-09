@@ -67,18 +67,20 @@ file.
 `plan` packs each area's mutants into shards for the pipeline. Every shard pays a setup (mutmut's
 clean-test pass, serial in one process) and then runs its mutants, so an area takes the fewest shards
 whose expected time, setup plus mutants times seconds per mutant, fits `--shard-minutes` (else
-$SHARD_MINUTES, else 120), and the mutants are split evenly between them: a shard's mutant phase is
-never shorter than the split forces, so no shard is mostly setup. An area whose mutants fit one shard
-is one shard. The counts come from `--count AREA=N` or from `--manifests DIR/AREA/manifest.json`
-(default `mutation`); an area with no mutants has no shard. Expected times come from
-`ci/mutation-plan.json`, per area `setup_seconds`, `seconds_per_mutant` and `peak_rss_gb` (the peak
-resident size of one mutmut child). An area with no entry falls back: setup is the recorded seconds of
-its covering tests (the area's `tests/component/<area>/` modules and the unit modules that import
-its source) in `ci/shard-plan.json`, seconds per mutant is 2, and a child is 2.5 GB. Where each value
-came from (`plan` or `fallback`) is part of the output, a JSON document on stdout (or `--out`) with
-the areas and the flat list of shards (`id`, `area`, `start`, `count`, expected seconds). A shard
-whose expected mutant phase is under three times its setup, which happens only when the budget cannot
-hold both, is flagged `below_3x_setup`.
+$SHARD_MINUTES, else 120), and the mutants are split evenly between them. No shard's expected
+mutant phase is under three times its setup, so no shard is mostly setup; an area whose mutants
+fit one shard is one shard, however short. The counts come from `--count AREA=N` or from
+`--manifests DIR/AREA/manifest.json` (default `mutation`); an area with no mutants has no shard.
+Expected times come from `ci/mutation-plan.json`, per area `setup_seconds`, `seconds_per_mutant`
+and `peak_rss_gb` (the peak resident size of one mutmut child). An area with no entry falls back:
+setup is the recorded seconds of its covering tests (the area's `tests/component/<area>/` modules
+and the unit modules that import its source) in `ci/shard-plan.json`, seconds per mutant is 2,
+and a child is 2.5 GB. Where each value came from (`plan` or `fallback`) is part of the output, a
+JSON document on stdout (or `--out`) with the areas and the flat list of shards (`id`, `area`,
+`start`, `count`, expected seconds). A budget that cannot hold both rules -- a setup that leaves
+no room for one mutant, or shards that fit only with a mutant phase under three times the
+setup -- is refused (exit 2) with the least `--shard-minutes` that would hold, and no plan is
+written.
 
 `plan --from BUILD` rewrites the plan file from an archived build: BUILD is a directory holding
 `mutation/<area>.json` (or `<area>.json`) results, each with a `measured` object of `setup_seconds`,
@@ -1178,30 +1180,56 @@ def area_timing(root: Path, area: str, plan: Mapping, shard_plan: Mapping) -> Ar
     return AreaTiming(setup, per, rss, setup_source, per_source, rss_source)
 
 
+def _even_split(mutants: int, count: int) -> list[int]:
+    base, extra = divmod(mutants, count)
+    return [base + (1 if index < extra else 0) for index in range(count)]
+
+
+def _least_feasible_minutes(mutants: int, timing: AreaTiming) -> float:
+    """The smallest shard target, in minutes, at which `mutants` pack under both rules: the most
+    shards whose smallest even part still runs 3x setup (or one shard) give the shortest target."""
+    per, floor = timing.seconds_per_mutant, SETUP_MULTIPLE * timing.setup_seconds
+    count = max(1, min(mutants, int(mutants * per // floor) if floor > 0 else mutants))
+    while count > 1 and (mutants // count) * per < floor - 1e-9:
+        count -= 1
+    return (timing.setup_seconds + math.ceil(mutants / count) * per) / 60
+
+
 def pack_shards(mutants: int, timing: AreaTiming, shard_seconds: float) -> list[dict]:
     """The fewest shards whose expected time (setup plus mutants) fits `shard_seconds`, with the
-    mutants split as evenly as whole mutants allow, so no shard's mutant phase is shorter than the
-    split forces."""
+    mutants split as evenly as whole mutants allow. A plan that would break either rule -- a shard
+    over the target, or one of several shards whose mutant phase is under 3x its setup -- is refused
+    with the least target that would hold, never emitted."""
     if mutants <= 0:
         return []
-    room = shard_seconds - timing.setup_seconds
-    if room <= 0:
-        raise GenerateError(f"a setup of {timing.setup_seconds:g} s leaves no room for a mutant in "
-                            f"a shard of {shard_seconds:g} s")
-    count = max(1, math.ceil(mutants * timing.seconds_per_mutant / room - 1e-9))
-    while count < mutants and math.ceil(mutants / count) * timing.seconds_per_mutant > room + 1e-9:
+    per, setup = timing.seconds_per_mutant, timing.setup_seconds
+    floor = SETUP_MULTIPLE * setup
+
+    def refuse(why: str) -> GenerateError:
+        least = _least_feasible_minutes(mutants, timing)
+        return GenerateError(
+            f"{mutants} mutants at {setup:g} s setup and {per:g} s per mutant cannot be planned "
+            f"in shards of {shard_seconds / 60:g} min: {why}; the least target that holds is "
+            f"{math.ceil(least * 10) / 10:g} min")
+
+    room = shard_seconds - setup
+    if room + 1e-9 < per:
+        raise refuse(f"a setup of {setup:g} s leaves room for no mutant")
+    count = max(1, math.ceil(mutants * per / room - 1e-9))
+    while math.ceil(mutants / count) * per > room + 1e-9:
         count += 1
-    base, extra = divmod(mutants, count)
+    sizes = _even_split(mutants, count)
+    if count > 1 and min(sizes) * per < floor - 1e-9:
+        raise refuse(f"the {count} shards that fit would run {min(sizes) * per:g} s of mutants, "
+                     f"under {SETUP_MULTIPLE}x the setup ({floor:g} s)")
     shards, start = [], 0
-    for index in range(count):
-        size = base + (1 if index < extra else 0)
-        phase = size * timing.seconds_per_mutant
+    for size in sizes:
+        phase = size * per
         shards.append({
             "start": start, "count": size,
-            "setup_seconds": round(timing.setup_seconds, 1),
+            "setup_seconds": round(setup, 1),
             "mutant_seconds": round(phase, 1),
-            "expected_seconds": round(timing.setup_seconds + phase, 1),
-            "below_3x_setup": count > 1 and phase < SETUP_MULTIPLE * timing.setup_seconds,
+            "expected_seconds": round(setup + phase, 1),
         })
         start += size
     return shards
