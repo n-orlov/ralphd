@@ -34,7 +34,8 @@ class StubEventApi:
 
     def __init__(self, events_path: Path, state: str = "running"):
         self.events_path = events_path
-        self.status = {"state": state}
+        self.status: dict | bytes = {"state": state}
+        self.authorization: str | None = None
         self.stopping = False
         outer = self
 
@@ -42,7 +43,9 @@ class StubEventApi:
             def do_GET(self):  # BaseHTTPRequestHandler API name
                 path = self.path.split("?", 1)[0]
                 if path == "/status":
-                    payload = json.dumps(outer.status).encode()
+                    outer.authorization = self.headers.get("Authorization")
+                    payload = (outer.status if isinstance(outer.status, bytes)
+                               else json.dumps(outer.status).encode())
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(payload)))
@@ -251,3 +254,89 @@ def test_trailing_log_events_after_the_terminal_marker_do_not_hold_the_stream(wa
     ], state="succeeded")
 
     assert w.wait_exit() == 0
+
+
+# -- the end-of-stream decision itself, in-process -----------------------------
+#
+# The black-box tests above run `ralphctl watch` as a subprocess, which the gate's coverage does not
+# measure. The same decision is driven here in-process, case by case, so the cli area's coverage of
+# it never rests on a race (a `--no-detach` follower that only sometimes reads the terminal event
+# before its engine is killed).
+
+MARKER = {"id": 2, "ts": "2026-01-01T00:01:00Z", "type": "state", "state": "succeeded"}
+BEFORE = [{"id": 1, "ts": "2026-01-01T00:00:00Z", "type": "state", "state": "running"}, MARKER]
+
+
+def _closed_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+# (case, the log after the marker, what /status answers or "unreachable"/"no api", the marker's id,
+#  does the stream end)
+END_OF_STREAM = [
+    ("a later state event supersedes the marker, whatever the API says",
+     [{"id": 3, "type": "state", "state": "running"}], {"state": "succeeded"}, 2, False),
+    ("the marker is the log's last word and the engine is live",
+     [], {"state": "running"}, 2, False),
+    ("the marker is the log's last word and the API reports it terminal",
+     [], {"state": "succeeded"}, 2, True),
+    ("a trailing log event and an older state event do not supersede it",
+     [{"id": 3, "type": "log", "message": "on_complete_cmd finished (rc=0)"}], {"state": "failed"},
+     2, True),
+    ("an unparsable log line is skipped, not read as a later state event",
+     ["{not json"], {"state": "succeeded"}, 2, True),
+    ("an unusable marker id falls back to the live API", [], {"state": "running"}, "2", False),
+    ("an API that is gone is not live", [], "unreachable", 2, True),
+    ("a run that never recorded an API is not live", [], "no api", 2, True),
+    ("an API answer that is not JSON is not live", [], b"<html>", 2, True),
+    ("an API answer that is not an object is not live", [], b"[]", 2, True),
+]
+
+
+@pytest.mark.parametrize("case,after,status,marker_id,ends", END_OF_STREAM,
+                         ids=[c[0] for c in END_OF_STREAM])
+def test_a_terminal_marker_ends_the_stream_only_when_nothing_supersedes_it_and_the_engine_is_idle(
+        tmp_path, monkeypatch, case, after, status, marker_id, ends):
+    from ralphd.cli import main as cli
+
+    registry = tmp_path / "registry"
+    monkeypatch.setenv("RALPHD_REGISTRY", str(registry))
+    run_dir, api = _seed(registry, "decide", BEFORE)
+    try:
+        with open(run_dir / "events.jsonl", "a") as f:
+            f.writelines((ev if isinstance(ev, str) else json.dumps(ev)) + "\n" for ev in after)
+        if status == "unreachable":
+            (run_dir / "host.json").write_text(json.dumps(
+                {"runId": "decide", "apiUrl": f"http://127.0.0.1:{_closed_port()}"}))
+        elif status == "no api":
+            (run_dir / "host.json").write_text(json.dumps({"runId": "decide"}))
+        else:
+            api.status = status
+        assert cli._terminal_event_ends_stream("decide", dict(MARKER, id=marker_id)) is ends, case
+    finally:
+        api.close()
+
+
+def test_the_liveness_probe_sends_the_runs_api_token_and_an_unreadable_log_defers_to_it(
+        tmp_path, monkeypatch):
+    from ralphd.cli import main as cli
+
+    registry = tmp_path / "registry"
+    monkeypatch.setenv("RALPHD_REGISTRY", str(registry))
+    run_dir, api = _seed(registry, "token", BEFORE)
+    try:
+        token_dir = cli.control_creds_dir("token")
+        token_dir.mkdir(parents=True)
+        (token_dir / ".api-token").write_text("tok-example\n")
+        (run_dir / "events.jsonl").unlink()  # the log cannot be read: only the API decides
+
+        assert cli._terminal_event_ends_stream("token", MARKER) is False  # the API says running
+        assert api.authorization == "Bearer tok-example"
+        api.status = {"state": "succeeded"}
+        assert cli._terminal_event_ends_stream("token", MARKER) is True
+    finally:
+        api.close()
