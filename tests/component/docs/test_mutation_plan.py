@@ -1,0 +1,148 @@
+"""The mutation shard planner (docs/testing.md "Mutation testing"): `ci/mutation.py plan` packs each
+area's mutants into the fewest shards whose expected time fits SHARD_MINUTES, from
+`ci/mutation-plan.json`, and `plan --from <build>` rewrites that file from an archived build. The
+durations here are recorded fixtures: nothing runs a mutant or a test.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[3]
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("mutation", REPO / "ci" / "mutation.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+mutation = _load()
+
+TABLE = {"src/ralphd/": "engine", "src/ralphd/engine/pricing.py": "spend"}
+UNIT_IMPORTS_PRICING = "from ralphd.engine import pricing\n\n\ndef test_x():\n    pass\n"
+UNIT_IMPORTS_LOOP = "import ralphd.loop\n"
+
+
+def _root(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    (root / "tests" / "data" / "layers").mkdir(parents=True)
+    (root / "tests" / "data" / "layers" / "area-table.json").write_text(json.dumps(TABLE))
+    (root / "src" / "ralphd" / "engine").mkdir(parents=True)
+    (root / "src" / "ralphd" / "engine" / "pricing.py").write_text("def cost():\n    return 1\n")
+    (root / "src" / "ralphd" / "loop.py").write_text("def tick():\n    return 1\n")
+    (root / "src" / "ralphd" / "__init__.py").write_text("")
+    return root
+
+
+def _plan_file(path: Path, **areas: dict) -> Path:
+    path.write_text(json.dumps({"schema": 1, "areas": areas}))
+    return path
+
+
+def _run(root, tmp_path, capsys, *args) -> dict:
+    out = tmp_path / "plan-out.json"
+    assert mutation.main(["plan", "--root", str(root), "--out", str(out), *args]) == 0
+    return json.loads(out.read_text())
+
+
+def _shards(result: dict, area: str) -> list[dict]:
+    return [s for s in result["shards"] if s["area"] == area]
+
+
+@pytest.mark.parametrize("mutants, per_mutant, minutes, shards, floor", [
+    # (1) 10,000 mutants at 2 s: room for 3,300 per 7,200 s shard, so four shards of 2,500.
+    (10_000, 2, 120, 4, None),
+    # (2) 4,000 at 1 s in 3,600 s: two shards, split evenly, never a greedy 3,000 + 1,000.
+    (4_000, 1, 60, 2, 3 * 600),
+    # (3) 500 at 1 s: a small area is one shard.
+    (500, 1, 120, 1, None),
+])
+def test_an_area_takes_the_fewest_shards_that_fit_and_splits_evenly(
+        tmp_path, capsys, mutants, per_mutant, minutes, shards, floor):
+    root = _root(tmp_path)
+    plan = _plan_file(tmp_path / "plan.json", spend={
+        "setup_seconds": 600, "seconds_per_mutant": per_mutant, "peak_rss_gb": 1.5})
+    result = _run(root, tmp_path, capsys, "--plan", str(plan), "--count", f"spend={mutants}",
+                  "--shard-minutes", str(minutes))
+    planned = _shards(result, "spend")
+    assert len(planned) == shards
+    assert sum(s["count"] for s in planned) == mutants
+    assert [s["start"] for s in planned] == [sum(s["count"] for s in planned[:i])
+                                             for i in range(len(planned))]
+    assert all(s["expected_seconds"] <= minutes * 60 for s in planned)
+    assert all(s["expected_seconds"] == 600 + s["count"] * per_mutant for s in planned)
+    if floor is not None:
+        assert all(s["mutant_seconds"] >= floor for s in planned), planned
+        assert not any(s["below_3x_setup"] for s in planned)
+    assert [s["id"] for s in planned] == [f"spend-{i:02d}" for i in range(1, shards + 1)]
+
+
+def test_an_area_with_no_plan_entry_takes_its_setup_from_the_covering_tests_and_a_2_5_gb_child(
+        tmp_path, capsys):
+    root = _root(tmp_path)
+    for rel, text in {"tests/unit/test_price.py": UNIT_IMPORTS_PRICING,
+                      "tests/unit/test_loop.py": UNIT_IMPORTS_LOOP,
+                      "tests/component/spend/test_caps.py": "",
+                      "tests/component/engine/test_run.py": ""}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    seconds = {"tests/unit/test_price.py": 30.5, "tests/unit/test_loop.py": 99.0,
+               "tests/component/spend/test_caps.py": 12.25, "tests/component/engine/test_run.py": 500.0}
+    shard_plan = tmp_path / "shard-plan.json"
+    shard_plan.write_text(json.dumps({"selections": {
+        "unit": {"module_seconds": {k: v for k, v in seconds.items() if "unit" in k}},
+        "component": {"module_seconds": {k: v for k, v in seconds.items() if "component" in k}}}}))
+    plan = _plan_file(tmp_path / "plan.json", engine={
+        "setup_seconds": 5, "seconds_per_mutant": 1, "peak_rss_gb": 1})
+
+    result = _run(root, tmp_path, capsys, "--plan", str(plan), "--shard-plan", str(shard_plan),
+                  "--count", "spend=100", "--count", "engine=100", "--shard-minutes", "60")
+    spend, engine = result["areas"]["spend"], result["areas"]["engine"]
+    assert spend["setup_seconds"] == 30.5 + 12.25
+    assert spend["setup_source"] == "fallback"
+    assert spend["peak_rss_gb"] == 2.5 and spend["peak_rss_source"] == "fallback"
+    assert spend["seconds_per_mutant_source"] == "fallback"
+    assert [s["setup_seconds"] for s in _shards(result, "spend")] == [round(30.5 + 12.25, 1)]
+    # An area with an entry uses it, whatever the shard plan says of its tests.
+    assert (engine["setup_seconds"], engine["setup_source"]) == (5, "plan")
+    assert (engine["peak_rss_gb"], engine["peak_rss_source"]) == (1, "plan")
+
+
+def test_plan_from_an_archived_build_writes_the_areas_recorded_measurements(tmp_path, capsys):
+    root = _root(tmp_path)
+    build = tmp_path / "build-7"
+    (build / "mutation").mkdir(parents=True)
+    (build / "mutation" / "spend.json").write_text(json.dumps({
+        "score": 75.0, "n": 8,
+        "measured": {"setup_seconds": 412.0, "seconds_per_mutant": 1.75, "peak_child_rss_gb": 3.25}}))
+    (build / "mutation" / "unmeasured.json").write_text(json.dumps({"score": 1.0}))
+    plan = _plan_file(tmp_path / "plan.json",
+                      engine={"setup_seconds": 9, "seconds_per_mutant": 1, "peak_rss_gb": 1},
+                      spend={"setup_seconds": 1, "seconds_per_mutant": 1, "peak_rss_gb": 1})
+
+    assert mutation.main(["plan", "--root", str(root), "--plan", str(plan), "--from", str(build)]) == 0
+    written = json.loads(plan.read_text())
+    assert written["areas"]["spend"] == {
+        "setup_seconds": 412.0, "seconds_per_mutant": 1.75, "peak_rss_gb": 3.25}
+    assert written["areas"]["engine"]["setup_seconds"] == 9, "an area the build did not measure stays"
+    # The rewritten file is what the planner then reads.
+    result = _run(root, tmp_path, capsys, "--plan", str(plan), "--count", "spend=100")
+    assert result["areas"]["spend"]["setup_source"] == "plan"
+    assert result["areas"]["spend"]["setup_seconds"] == 412.0
+
+    (build / "mutation" / "spend.json").write_text(json.dumps({"measured": {"setup_seconds": 1}}))
+    assert mutation.main(["plan", "--root", str(root), "--plan", str(plan), "--from", str(build)]) == 2
+    assert json.loads(plan.read_text()) == written, "a result that lacks a value leaves the file alone"
+
+
+def test_the_checked_in_plan_file_is_a_schema_1_plan_the_planner_reads():
+    plan = mutation.read_plan(REPO / mutation.PLAN_FILE)
+    assert plan["schema"] == 1
+    for entry in plan["areas"].values():
+        assert set(entry) == {"setup_seconds", "seconds_per_mutant", "peak_rss_gb"}

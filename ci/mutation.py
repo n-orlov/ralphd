@@ -60,6 +60,30 @@ with a class before the name when there is one). `excludes` is the guard: every 
 that exists and reads `src/` by path, and every such test is listed. `excludes --write` rewrites the
 file.
 
+    ci/mutation.py plan [--areas A,B|all] [--manifests DIR] [--count AREA=N ...] [--shard-minutes M]
+                        [--plan FILE] [--shard-plan FILE] [--out FILE]
+    ci/mutation.py plan --from BUILD [--plan FILE]
+
+`plan` packs each area's mutants into shards for the pipeline. Every shard pays a setup (mutmut's
+clean-test pass, serial in one process) and then runs its mutants, so an area takes the fewest shards
+whose expected time, setup plus mutants times seconds per mutant, fits `--shard-minutes` (else
+$SHARD_MINUTES, else 120), and the mutants are split evenly between them: a shard's mutant phase is
+never shorter than the split forces, so no shard is mostly setup. An area whose mutants fit one shard
+is one shard. The counts come from `--count AREA=N` or from `--manifests DIR/AREA/manifest.json`
+(default `mutation`); an area with no mutants has no shard. Expected times come from
+`ci/mutation-plan.json`, per area `setup_seconds`, `seconds_per_mutant` and `peak_rss_gb` (the peak
+resident size of one mutmut child). An area with no entry falls back: setup is the recorded seconds of
+its covering tests (the area's `tests/component/<area>/` modules and the unit modules that import
+its source) in `ci/shard-plan.json`, seconds per mutant is 2, and a child is 2.5 GB. Where each value
+came from (`plan` or `fallback`) is part of the output, a JSON document on stdout (or `--out`) with
+the areas and the flat list of shards (`id`, `area`, `start`, `count`, expected seconds). A shard
+whose expected mutant phase is under three times its setup, which happens only when the budget cannot
+hold both, is flagged `below_3x_setup`.
+
+`plan --from BUILD` rewrites the plan file from an archived build: BUILD is a directory holding
+`mutation/<area>.json` (or `<area>.json`) results, each with a `measured` object of `setup_seconds`,
+`seconds_per_mutant` and `peak_child_rss_gb`. Those areas' entries are replaced and the others stay.
+
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
 data with coverage.py, which the wheelhouse installs too.
@@ -104,6 +128,15 @@ EXCLUDE_HEADER = """\
 # An entry is never added to hide a surviving mutant.
 """
 TEST_ROOTS = ("tests/unit", "tests/component")  # the layers whose tests are mapped to mutants
+PLAN_FILE = "ci/mutation-plan.json"
+SHARD_PLAN_FILE = "ci/shard-plan.json"
+SHARD_MINUTES_ENV = "SHARD_MINUTES"
+DEFAULT_SHARD_MINUTES = 120
+PLAN_SCHEMA = 1
+# The stated fallbacks of an area with no entry in ci/mutation-plan.json.
+FALLBACK_SECONDS_PER_MUTANT = 2.0
+FALLBACK_PEAK_RSS_GB = 2.5
+SETUP_MULTIPLE = 3  # a shard's mutant phase should be at least this many times its setup
 
 
 class GenerateError(Exception):
@@ -1057,6 +1090,233 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
 
 # --- command line ---------------------------------------------------------------------------------
 
+# --- the shard planner ----------------------------------------------------------------------------
+
+class AreaTiming(NamedTuple):
+    setup_seconds: float
+    seconds_per_mutant: float
+    peak_rss_gb: float
+    setup_source: str
+    per_mutant_source: str
+    rss_source: str
+
+
+def _import_files(root: Path, tree: ast.AST) -> set[str]:
+    """The repo-relative source files of the package that a module imports."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module)
+            names.update(f"{node.module}.{alias.name}" for alias in node.names)
+    found = set()
+    for name in names:
+        if name.split(".")[0] != "ralphd":
+            continue
+        base = Path("src", *name.split("."))
+        for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+            if (root / candidate).is_file():
+                found.add(candidate.as_posix())
+    return found
+
+
+def covering_modules(root: Path, area: str, modules: Sequence[str]) -> list[str]:
+    """The unit and component modules among `modules` that cover the area: a component module under
+    `tests/component/<area>/`, and a unit module that imports a source file the area table gives
+    the area."""
+    table = tier_layers.load_area_table(root)
+    covering = []
+    for rel in modules:
+        if tier_layers.layer_of(rel) == "component":
+            if tier_layers.area_of(rel) == area:
+                covering.append(rel)
+        elif tier_layers.layer_of(rel) == "unit" and (root / rel).is_file():
+            try:
+                tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+            except SyntaxError:
+                continue
+            if any(tier_layers.area_for_path(f, table) == area for f in _import_files(root, tree)):
+                covering.append(rel)
+    return sorted(covering)
+
+
+def recorded_module_seconds(shard_plan: Mapping) -> dict[str, float]:
+    """module -> recorded seconds over the unit and component selections of a shard plan."""
+    seconds: dict[str, float] = {}
+    for name in ("unit", "component"):
+        seconds.update((shard_plan.get("selections", {}).get(name) or {}).get("module_seconds", {}))
+    return seconds
+
+
+def read_plan(path: Path) -> dict:
+    if not path.is_file():
+        return {"schema": PLAN_SCHEMA, "areas": {}}
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    if plan.get("schema") != PLAN_SCHEMA or not isinstance(plan.get("areas"), dict):
+        raise GenerateError(f"{path}: not a schema {PLAN_SCHEMA} mutation plan")
+    return plan
+
+
+def area_timing(root: Path, area: str, plan: Mapping, shard_plan: Mapping) -> AreaTiming:
+    """The expected times of an area: its plan entry, else the stated fallbacks."""
+    entry = plan.get("areas", {}).get(area) or {}
+    if "setup_seconds" in entry:
+        setup, setup_source = float(entry["setup_seconds"]), "plan"
+    else:
+        seconds = recorded_module_seconds(shard_plan)
+        modules = covering_modules(root, area, sorted(seconds))
+        setup, setup_source = round(sum(seconds[m] for m in modules), 3), "fallback"
+    if "seconds_per_mutant" in entry:
+        per, per_source = float(entry["seconds_per_mutant"]), "plan"
+    else:
+        per, per_source = FALLBACK_SECONDS_PER_MUTANT, "fallback"
+    if "peak_rss_gb" in entry:
+        rss, rss_source = float(entry["peak_rss_gb"]), "plan"
+    else:
+        rss, rss_source = FALLBACK_PEAK_RSS_GB, "fallback"
+    return AreaTiming(setup, per, rss, setup_source, per_source, rss_source)
+
+
+def pack_shards(mutants: int, timing: AreaTiming, shard_seconds: float) -> list[dict]:
+    """The fewest shards whose expected time (setup plus mutants) fits `shard_seconds`, with the
+    mutants split as evenly as whole mutants allow, so no shard's mutant phase is shorter than the
+    split forces."""
+    if mutants <= 0:
+        return []
+    room = shard_seconds - timing.setup_seconds
+    if room <= 0:
+        raise GenerateError(f"a setup of {timing.setup_seconds:g} s leaves no room for a mutant in "
+                            f"a shard of {shard_seconds:g} s")
+    count = max(1, math.ceil(mutants * timing.seconds_per_mutant / room - 1e-9))
+    while count < mutants and math.ceil(mutants / count) * timing.seconds_per_mutant > room + 1e-9:
+        count += 1
+    base, extra = divmod(mutants, count)
+    shards, start = [], 0
+    for index in range(count):
+        size = base + (1 if index < extra else 0)
+        phase = size * timing.seconds_per_mutant
+        shards.append({
+            "start": start, "count": size,
+            "setup_seconds": round(timing.setup_seconds, 1),
+            "mutant_seconds": round(phase, 1),
+            "expected_seconds": round(timing.setup_seconds + phase, 1),
+            "below_3x_setup": count > 1 and phase < SETUP_MULTIPLE * timing.setup_seconds,
+        })
+        start += size
+    return shards
+
+
+def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, plan: Mapping,
+                shard_plan: Mapping) -> dict:
+    """The shard plan of the pipeline: per area its timing and sources, and every shard."""
+    if shard_minutes <= 0:
+        raise GenerateError(f"SHARD_MINUTES must be positive, not {shard_minutes:g}")
+    areas, flat = {}, []
+    for area in sorted(counts):
+        timing = area_timing(root, area, plan, shard_plan)
+        shards = pack_shards(counts[area], timing, shard_minutes * 60)
+        for number, shard in enumerate(shards, 1):
+            shard.update(id=f"{area}-{number:02d}", area=area)
+        areas[area] = {
+            "mutants": counts[area],
+            "setup_seconds": timing.setup_seconds, "setup_source": timing.setup_source,
+            "seconds_per_mutant": timing.seconds_per_mutant,
+            "seconds_per_mutant_source": timing.per_mutant_source,
+            "peak_rss_gb": timing.peak_rss_gb, "peak_rss_source": timing.rss_source,
+            "shards": [s["id"] for s in shards],
+        }
+        flat.extend(shards)
+    return {"schema": PLAN_SCHEMA, "shard_minutes": shard_minutes, "areas": areas, "shards": flat}
+
+
+MEASURED_KEYS = {"setup_seconds": "setup_seconds", "seconds_per_mutant": "seconds_per_mutant",
+                 "peak_child_rss_gb": "peak_rss_gb"}
+
+
+def archived_measurements(build: Path) -> dict[str, dict[str, float]]:
+    """area -> plan entry, from the `measured` object of an archived build's `<area>.json` files."""
+    results = build / "mutation" if (build / "mutation").is_dir() else build
+    found = {}
+    for path in sorted(results.glob("*.json")):
+        measured = json.loads(path.read_text(encoding="utf-8")).get("measured")
+        if not isinstance(measured, dict):
+            continue
+        missing = [key for key in MEASURED_KEYS if key not in measured]
+        if missing:
+            raise GenerateError(f"{path}: `measured` lacks {', '.join(missing)}")
+        found[path.stem] = {MEASURED_KEYS[k]: round(float(measured[k]), 3) for k in MEASURED_KEYS}
+    if not found:
+        raise GenerateError(f"{build}: no `mutation/<area>.json` result with a `measured` object")
+    return found
+
+
+def rewrite_plan(path: Path, build: Path) -> dict[str, dict[str, float]]:
+    """Replace the entries of the areas `build` measured in the plan file, leaving the others."""
+    measured = archived_measurements(build)
+    plan = read_plan(path)
+    plan["areas"].update(measured)
+    plan["areas"] = {area: plan["areas"][area] for area in sorted(plan["areas"])}
+    path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    return measured
+
+
+def area_counts(root: Path, areas: str | None, manifests: Path, given: Mapping[str, int]) -> dict:
+    """area -> mutant count: `given` counts first, else the area's manifest."""
+    known = sorted(set(tier_layers.load_area_table(root).values()))
+    if areas in (None, "", "all"):
+        wanted = set(given)
+        if areas == "all" or not given:
+            wanted |= {a for a in known if (manifests / a / "manifest.json").is_file()}
+    else:
+        wanted = {a.strip() for a in areas.split(",") if a.strip()}
+    counts = {}
+    for area in sorted(wanted):
+        if area not in known:
+            raise GenerateError(f"unknown area {area!r}; the area table has {known}")
+        if area in given:
+            counts[area] = given[area]
+            continue
+        manifest = manifests / area / "manifest.json"
+        if not manifest.is_file():
+            raise GenerateError(f"{manifest} is missing and no --count {area}=N was given")
+        counts[area] = len(json.loads(manifest.read_text(encoding="utf-8"))["mutants"])
+    return counts
+
+
+def _count_pair(text: str) -> tuple[str, int]:
+    area, _, number = text.partition("=")
+    if not area or not number.isdigit():
+        raise argparse.ArgumentTypeError(f"{text!r} is not AREA=N")
+    return area, int(number)
+
+
+def _plan_command(args) -> int:
+    root = args.root.resolve()
+    plan_path = args.plan or root / PLAN_FILE
+    if args.build is not None:
+        for area, entry in rewrite_plan(plan_path, args.build).items():
+            print(f"{area}: {entry}")
+        return 0
+    minutes = args.shard_minutes
+    if minutes is None:
+        text = os.environ.get(SHARD_MINUTES_ENV, "")
+        try:
+            minutes = float(text) if text else DEFAULT_SHARD_MINUTES
+        except ValueError:
+            raise GenerateError(f"{SHARD_MINUTES_ENV}={text!r} is not a number of minutes")
+    shard_path = args.shard_plan or root / SHARD_PLAN_FILE
+    shard_plan = json.loads(shard_path.read_text(encoding="utf-8")) if shard_path.is_file() else {}
+    counts = area_counts(root, args.areas, args.manifests, dict(args.count or []))
+    result = plan_shards(root, counts, minutes, read_plan(plan_path), shard_plan)
+    text = json.dumps(result, indent=2) + "\n"
+    if args.out:
+        args.out.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def _seed(text: str) -> int | str:
     return int(text) if text.lstrip("-").isdigit() else text
 
@@ -1094,9 +1354,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     excludes = sub.add_parser("excludes", help=f"check {EXCLUDE_FILE} against the tests")
     excludes.add_argument("--root", type=Path, default=REPO_ROOT)
     excludes.add_argument("--write", action="store_true", help="rewrite the file from the tests")
+    planner = sub.add_parser("plan", help="pack each area's mutants into shards that fit SHARD_MINUTES")
+    planner.add_argument("--areas", default=None, help="comma-separated areas, or `all` (default: "
+                         "the --count areas, else every area with a manifest)")
+    planner.add_argument("--manifests", type=Path, default=Path("mutation"), metavar="DIR",
+                         help="DIR/AREA/manifest.json gives an area's mutant count (default: mutation)")
+    planner.add_argument("--count", action="append", type=_count_pair, metavar="AREA=N",
+                         help="the mutant count of an area, instead of its manifest")
+    planner.add_argument("--shard-minutes", type=float, default=None, metavar="M",
+                         help=f"default: ${SHARD_MINUTES_ENV}, else {DEFAULT_SHARD_MINUTES}")
+    planner.add_argument("--plan", type=Path, default=None, metavar="FILE",
+                         help=f"default: {PLAN_FILE} in the root")
+    planner.add_argument("--shard-plan", type=Path, default=None, metavar="FILE",
+                         help=f"the fallback's recorded durations (default: {SHARD_PLAN_FILE})")
+    planner.add_argument("--from", dest="build", type=Path, default=None, metavar="BUILD",
+                         help="rewrite the plan file from an archived build's results")
+    planner.add_argument("--out", type=Path, default=None, help="default: stdout")
+    planner.add_argument("--root", type=Path, default=REPO_ROOT)
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "plan":
+            return _plan_command(args)
         if args.command == "generate":
             out = args.out or Path("mutation") / args.area
             manifest = generate(args.root, args.area, out, sample=args.sample, diff=args.diff)
