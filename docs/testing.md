@@ -403,6 +403,20 @@ move never adds one. Draining the lists, onto a fake clock and out of nested col
 work. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned.
 
+### The coverage floor
+
+`ci/coverage-floor.json` is the lowest line and branch coverage per area (the nine areas of the area
+table) that a gate build may measure, one decimal each. The gate's controller measures coverage per
+area (`coverage/areas.json`, `ci/coverage_areas.py`) and `ci/coverage_floor.py check` holds it to
+the floor, allowing **0.1 pp** for rounding: a measurement up to 0.1 pp below the floor passes, a
+measurement further below fails and names the area. The floor only rises. The check compares the
+floor file with the copy on `origin/main` and fails when a number is lowered or an area dropped, so
+a deleted or merged test that loses coverage cannot be paid for by editing the floor down. To raise
+it after a green gate build, run `ci/coverage_floor.py raise --areas <that build's areas.json>`:
+each number moves up to the measurement when that is higher and stays otherwise. The check is
+skipped, and says so, in a build with `ONLY_STAGES` or without coverage data. The tool's own
+tests are `tests/component/docs/test_coverage_floor.py`. See docs/ci.md "Coverage floor".
+
 ## Where a new test goes, and the per-task recipe
 
 Place a new test by what it needs, from the cheapest layer up, and take the first that fits:

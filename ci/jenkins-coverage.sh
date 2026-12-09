@@ -9,6 +9,11 @@
 #   coverage/areas.json  line and branch coverage per source area (ci/coverage_areas.py), the
 #                        areas of tests/data/layers/area-table.json, longest prefix first
 #
+# It then checks the areas against the rise-only floor (ci/coverage_floor.py check, ci/coverage-floor.json):
+# a measurement more than 0.1 pp below its floor, or a floor file that lowers a number against
+# origin/main's copy (fetched here, written to coverage/base-floor.json), fails the step. A build
+# limited by ONLY_STAGES, or one with no data, skips the measurement and says so.
+#
 # Runs through ci/jenkins-step.sh, the shared wrapper of the controller's steps: a throwaway
 # container of <image> (a python with venv) as the lane uid and gid 1000:1000, never the agent's
 # own account, with the wheelhouse mounted read-only, in the controller's checkout, so the sources
@@ -37,14 +42,28 @@ for f in .lanes/*/src/.coverage.*; do
 done
 if [ "$count" -eq 0 ]; then
   echo "coverage: no shard left a coverage data file"
+  echo "coverage floor: skipped the measurement: the coverage step produced no data"
   exit 0
 fi
 echo "coverage: combining $count per-shard data files"
 
+# The floor file of origin/main is the base the floor may only rise from. A branch build's checkout
+# fetches only its own branch, so main is fetched afresh (ci/jenkins-lane.sh does the same); with no
+# origin/main, or none that carries a floor file, the check compares nothing and says so.
+if ! git fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
+  echo "coverage floor: could not fetch main from origin; the floor file is not compared with it"
+fi
+if git show refs/remotes/origin/main:ci/coverage-floor.json > coverage/base-floor.json 2>/dev/null; then
+  echo "coverage floor: base is ci/coverage-floor.json of origin/main"
+else
+  rm -f coverage/base-floor.json
+  echo "coverage floor: origin/main has no ci/coverage-floor.json"
+fi
+
 # the lane uid reads the copies and writes the combined file and the reports next to them
 chmod a+rwx coverage
-chmod a+r coverage/.coverage.*
-"$here/ci/jenkins-step.sh" coverage "$image" -- sh -euc '
+chmod a+r coverage/.coverage.* coverage/base-floor.json 2>/dev/null || true
+"$here/ci/jenkins-step.sh" coverage "$image" -e ONLY_STAGES -- sh -euc '
   python -m venv /tmp/covenv
   /tmp/covenv/bin/python -m pip install --quiet --no-index --find-links "$WHEELHOUSE" "coverage>=7.4"
   cd coverage
@@ -55,4 +74,5 @@ chmod a+r coverage/.coverage.*
   /tmp/covenv/bin/coverage xml --rcfile=ci/coveragerc -o coverage/coverage.xml
   /tmp/covenv/bin/python ci/coverage_areas.py --data coverage/.coverage --rcfile ci/coveragerc --out coverage/areas.json
   tail -n 3 coverage/report.txt
+  /tmp/covenv/bin/python ci/coverage_floor.py check --areas coverage/areas.json --floor ci/coverage-floor.json --base coverage/base-floor.json --only-stages "${ONLY_STAGES:-}"
 '

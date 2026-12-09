@@ -951,6 +951,24 @@ wheelhouse mounted read-only.
   branch counts 100.0). The combine runs
   through `ci/jenkins-step.sh` in `$PY_IMAGE` as the lane uid, installing `coverage` offline from the
   read-only wheelhouse; the script makes `coverage/` writable for that uid first.
+- **Coverage floor**: `ci/coverage-floor.json` holds a line and a branch floor per area, one
+  decimal each (`{"areas": {"judges": {"lines": 94.1, "branches": 89.3}, ...}}`), and the same
+  step ends with `ci/coverage_floor.py check`, so a floor that is not met fails the controller's
+  coverage step and turns the build unstable. `check` holds every measured percentage in
+  `coverage/areas.json` to its floor with **0.1 pp of rounding allowance**: a measurement up to
+  0.1 pp below passes (0.05 pp below passes, 0.2 pp below fails, naming the area and the kind).
+  The floor only rises. The step fetches main afresh and takes `ci/coverage-floor.json` of
+  `origin/main` as the base (`coverage/base-floor.json`); a floor file that lowers or drops a
+  number against it fails, naming the area. With no `origin/main`, or none that carries a
+  floor file, nothing is compared and the log says so. The measurement is skipped, with the
+  reason in the log and a pass, when the coverage step produced no data or the build ran with
+  `ONLY_STAGES` (it measured only some shards); the comparison with the base still runs. To
+  raise the floor, take `coverage/areas.json` of a green gate build and run
+  `ci/coverage_floor.py raise --areas <that file>`: each number moves up to the measurement
+  when the measurement is higher and stays when it is lower, and an area the file lacks is
+  added. `raise` never lowers a number; a floor file edited down by hand fails the next
+  build's comparison with `origin/main`. Test deletions are governed by this floor together
+  with the mutation score and the clause owners (docs/testing.md "The coverage floor").
 - **Allure**: every lane's Allure results merged into one
   report by `scripts/allure_report.sh`. Its `history/` is archived as
   `allure-history/` and copied into the next build of the same branch, so
