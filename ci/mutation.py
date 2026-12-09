@@ -86,6 +86,27 @@ written.
 `mutation/<area>.json` (or `<area>.json`) results, each with a `measured` object of `setup_seconds`,
 `seconds_per_mutant` and `peak_child_rss_gb`. Those areas' entries are replaced and the others stay.
 
+    ci/mutation.py shard --out DIR --start N --count N --result FILE [--plan FILE] [--shard-plan FILE]
+
+`shard` runs mutants `start` .. `start + count` of a generated and mapped area (`DIR`) and writes the
+shard's result: every mutant's id, file, line and outcome (`killed`, `survived`, `timeout`,
+`uncovered`, `suspicious` or `string-literal`, the last one never run), and the `measured` object
+`plan --from` reads. It first does the shard's setup, mutmut's clean pass: the covering tests of its
+mutants, serially, once, unmutated; a failing clean pass is an error, never a result. Then:
+
+* `max_children` is the shard's memory (the cgroup limit, else `MemAvailable`) x 0.8 over the area's
+  peak child RSS (GB is 2**30 bytes; the plan's `peak_rss_gb`, else 2.5), rounded down and clamped
+  to 1-6. It is never given by hand; it is in the result with the memory and its source.
+* the per-test bound is 4x the slowest clean-pass duration of the covering tests, clamped to 10-120 s,
+  passed to pytest as `--timeout`; it is in the result. It is the mutation run's bound only. A mutant
+  whose only failing test failed by the bound (pytest-timeout's own message) is a `timeout`, never a
+  kill, as is a run past its wall time (4x its tests' clean durations plus the bound).
+* the memory-stall watchdog samples `full avg10` of `/proc/pressure/memory` every 10 s. Three
+  consecutive samples at or above 50 stop the shard: running mutants are killed, no result is
+  written, and the exit status is 75 with a line starting `mutation.py: infrastructure failure`, so
+  the pipeline retries the shard on another node. Without the pressure file the watchdog is off and
+  a log line says so.
+
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
 data with coverage.py, which the wheelhouse installs too.
@@ -104,6 +125,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -1061,32 +1084,69 @@ def pytest_command(tests: Sequence[str], python: str = sys.executable,
     """The command that runs the mapped tests of one mutant: stop at the first failure."""
     argv = [python, "-m", "pytest", "-x", "-q", "-p", "no:randomly", "-p", "no:cacheprovider"]
     if per_test_timeout:
-        argv.append(f"--timeout={per_test_timeout}")
+        argv.append(f"--timeout={per_test_timeout:g}")
     return argv + list(tests)
+
+
+# pytest-timeout's own words for a test that ran into `--timeout`: the thread method (the repo's
+# setting) prints the first, the signal method fails the test with the second.
+_BOUND_THREAD = re.compile(r"Timeout \(>[\d.]+s\) from pytest-timeout")
+_BOUND_FAILURE = re.compile(r"^(?:FAILED|ERROR) .* - (?:Failed: )?Timeout >[\d.]+s", re.MULTILINE)
+_ANY_FAILURE = re.compile(r"^(?:FAILED|ERROR) ", re.MULTILINE)
+
+
+def failed_by_bound(output: str) -> bool:
+    """True when the run's only failing test failed by the per-test bound (pytest-timeout), not by
+    an assertion: a mutant that does that has slowed or hung a test, which depends on the node's
+    load, so it is a `timeout` and never a kill."""
+    if _BOUND_THREAD.search(output):
+        return True  # the thread method ends the process at the first test over the bound
+    failures = _ANY_FAILURE.findall(output)
+    return bool(failures) and len(failures) == len(_BOUND_FAILURE.findall(output))
 
 
 def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
                timeout: float | None = None, command=pytest_command,
-               env: Mapping[str, str] | None = None) -> MutantRun:
+               env: Mapping[str, str] | None = None, stop: threading.Event | None = None,
+               poll: float = 0.5) -> MutantRun:
     """Run `tests` in `root` against one mutant of the tree and classify the result.
 
     `command(tests)` builds the argv (pytest by default). A run past `timeout` seconds is killed
-    with its whole process group and is a `timeout`."""
+    with its whole process group and is a `timeout`; so is a run whose only failing test failed by
+    the per-test bound (`failed_by_bound`). A run still going when `stop` is set is killed and is
+    `aborted`."""
     if not tests:
         return MutantRun("no tests", None, "")
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(command(list(tests)), cwd=root, env=mutant_env(tree, mutant_id, env),
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            code: int | None = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            code = None
+        deadline = None if timeout is None else time.monotonic() + timeout
+        code: int | None
+        aborted = False
+        while True:
+            if stop is None and deadline is None:
+                wait = None
+            else:
+                wait = poll if deadline is None else max(0.0, min(poll, deadline - time.monotonic()))
+            try:
+                code = proc.wait(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                aborted = stop is not None and stop.is_set()
+                if aborted or (deadline is not None and time.monotonic() >= deadline):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    code = None
+                    break
         log.seek(0)
-        tail = log.read()[-4000:].decode("utf-8", "replace")
+        text = log.read().decode("utf-8", "replace")
+    tail = text[-4000:]
+    if aborted:
+        return MutantRun("aborted", None, tail)
     if code is None:
         return MutantRun("timeout", None, tail)
+    if code in (1, 3) and failed_by_bound(text):
+        return MutantRun("timeout", code, tail)
     return MutantRun(_STATUS.get(code, "suspicious"), code, tail)
 
 
@@ -1345,6 +1405,251 @@ def _plan_command(args) -> int:
     return 0
 
 
+# --- the shard runtime ------------------------------------------------------------------------------
+
+GIB = 2**30
+CHILD_MEMORY_FRACTION = 0.8
+CHILD_RANGE = (1, 6)
+BOUND_MULTIPLE = 4
+BOUND_RANGE = (10.0, 120.0)
+CGROUP_LIMIT_FILES = ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")
+MEMINFO_FILE = "/proc/meminfo"
+PRESSURE_FILE = "/proc/pressure/memory"
+STALL_PERCENT = 50.0
+STALL_SAMPLES = 3
+STALL_INTERVAL = 10.0
+INFRASTRUCTURE_EXIT = 75  # EX_TEMPFAIL: the shard did not fail on its tests, the node stalled
+INFRASTRUCTURE_MARKER = "mutation.py: infrastructure failure"
+SHARD_SCHEMA = 1
+_UNLIMITED = 2**60  # cgroup v1 reports "no limit" as a number near 2**63
+
+
+def _read(path: str | Path) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def shard_memory(cgroup_files: Sequence[str | Path] = CGROUP_LIMIT_FILES,
+                 meminfo: str | Path = MEMINFO_FILE) -> tuple[int, str]:
+    """The memory the shard may use, in bytes, and where it came from: the container's cgroup limit
+    when it has one (`max` and a v1 "unlimited" are not limits), else `MemAvailable`."""
+    for path in cgroup_files:
+        text = (_read(path) or "").strip()
+        if text.isdigit() and 0 < int(text) < _UNLIMITED:
+            return int(text), "cgroup"
+    for line in (_read(meminfo) or "").splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024, "MemAvailable"
+    raise GenerateError(f"no memory figure: no cgroup limit and no MemAvailable in {meminfo}")
+
+
+def max_children(memory_bytes: int, child_gb: float) -> int:
+    """mutmut's `max_children`: the shard's memory x 0.8 over one child's peak RSS (GB is 2**30
+    bytes), rounded down and clamped to 1-6. A child of no measured size takes the top clamp."""
+    low, high = CHILD_RANGE
+    if child_gb <= 0:
+        return high
+    return max(low, min(high, math.floor(memory_bytes * CHILD_MEMORY_FRACTION / (child_gb * GIB))))
+
+
+def per_test_bound(clean_seconds: Sequence[float]) -> float:
+    """The per-test bound of the mutants' runs: 4x the slowest clean-pass duration of the shard's
+    covering tests, clamped to 10-120 s. This bound is the mutation run's only; the gate's
+    `--timeout=120` is not touched."""
+    low, high = BOUND_RANGE
+    return round(max(low, min(high, BOUND_MULTIPLE * max(clean_seconds, default=0.0))), 3)
+
+
+def pressure_full_avg10(text: str) -> float | None:
+    """`full avg10` of a /proc/pressure/memory text, or None when it has no such figure."""
+    for line in text.splitlines():
+        fields = line.split()
+        if fields[:1] == ["full"]:
+            for field in fields[1:]:
+                key, _, value = field.partition("=")
+                if key == "avg10":
+                    try:
+                        return float(value)
+                    except ValueError:
+                        return None
+    return None
+
+
+class StallWatchdog:
+    """Memory-stall watchdog: the shard has stalled when `full avg10` of the node's memory pressure
+    is at or above `threshold` percent in `samples` consecutive samples `interval` seconds apart.
+    With no pressure file (no PSI on the node) it is off, and says so through `log`.
+
+    `sample()` takes one sample and returns True once the stall holds; `watch(sleep)` samples,
+    then `sleep(interval)`s, until the stall holds (True) or `stop` is set (False). `sleep` is
+    injected, so a test never waits."""
+
+    def __init__(self, path: str | Path | None = None, *, threshold: float | None = None,
+                 samples: int | None = None, interval: float | None = None, log=print) -> None:
+        self.path = Path(PRESSURE_FILE if path is None else path)
+        self.threshold = STALL_PERCENT if threshold is None else threshold
+        self.samples = STALL_SAMPLES if samples is None else samples
+        self.interval = STALL_INTERVAL if interval is None else interval
+        self.log = log
+        self.streak = 0
+        self.enabled = self.path.is_file()
+        if not self.enabled:
+            self._off("not found")
+
+    def _off(self, why: str) -> None:
+        self.enabled = False
+        self.log(f"mutation.py: memory-stall watchdog off: {self.path} {why} (no PSI on this node)")
+
+    def sample(self) -> bool:
+        if not self.enabled:
+            return False
+        value = pressure_full_avg10(_read(self.path) or "")
+        if value is None:
+            self._off("is unreadable")
+            return False
+        self.streak = self.streak + 1 if value >= self.threshold else 0
+        return self.streak >= self.samples
+
+    def watch(self, sleep, stop: threading.Event | None = None) -> bool:
+        while self.enabled and not (stop is not None and stop.is_set()):
+            if self.sample():
+                return True
+            sleep(self.interval)
+        return False
+
+
+class ShardStalled(Exception):
+    """The memory-stall watchdog stopped the shard: an infrastructure failure, retried elsewhere."""
+
+
+def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
+               python: str = sys.executable) -> tuple[float, dict[str, float]]:
+    """mutmut's clean-test pass of a shard: the covering tests, serially, once, in one process,
+    over the tree with no mutant active. Returns the seconds it took and each test's duration."""
+    argv = [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
+            f"--junitxml={junit}", *tests]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str((Path(tree) / "src").resolve()),
+                                                      env.get("PYTHONPATH", "")]))
+    env.pop("MUTANT_UNDER_TEST", None)
+    started = time.monotonic()
+    code = subprocess.run(argv, cwd=root, env=env).returncode
+    seconds = time.monotonic() - started
+    if code != 0:
+        raise GenerateError(f"the clean pass over the shard's covering tests exited {code}: "
+                            "mutants are only run against a clean suite")
+    return seconds, junit_durations(junit, root)
+
+
+def _peak_child_gb() -> float:
+    import resource
+    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024)  # KiB -> GiB
+
+
+def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTiming,
+              memory: tuple[int, str] | None = None, watchdog: StallWatchdog | None = None,
+              clean=None, runner=None, clock=time.monotonic, peak_gb=None) -> dict:
+    """Run mutants `start` .. `start + count` of the area manifest in `out` and return the result.
+
+    The children count and the per-test bound are computed here, never given, and both are in the
+    result. Raises ShardStalled when the watchdog trips (no result is written for a stalled
+    shard)."""
+    root, out = Path(root), Path(out)
+    clean, runner, peak_gb = clean or clean_pass, runner or run_mutant, peak_gb or _peak_child_gb
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    chosen = manifest["mutants"][start:start + count]
+    stats = json.loads((out / "mutants" / "mutmut-stats.json").read_text(encoding="utf-8"))
+    by_function = stats["tests_by_mangled_function_name"]
+    function = lambda mutant: mutant["id"].rpartition("__mutmut_")[0]  # noqa: E731
+    runnable = [m for m in chosen if not m.get("string_literal") and by_function.get(function(m))]
+    covering = sorted({t for m in runnable for t in by_function[function(m)]})
+
+    memory_bytes, memory_source = memory or shard_memory()
+    children = max_children(memory_bytes, timing.peak_rss_gb)
+    setup_seconds, durations = (0.0, {})
+    if covering:
+        setup_seconds, durations = clean(root, out / "mutants", covering, out / "clean-junit.xml")
+    bound = per_test_bound([durations.get(t, 0.0) for t in covering])
+
+    watchdog = watchdog or StallWatchdog()
+    stop = threading.Event()
+    stalled = threading.Event()
+
+    def watch() -> None:
+        if watchdog.watch(lambda seconds: stop.wait(seconds), stop):
+            stalled.set()
+            stop.set()
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    outcomes: dict[str, str] = {}
+
+    def one(mutant: dict) -> None:
+        if stop.is_set():
+            return
+        tests = by_function[function(mutant)]
+        wall = BOUND_MULTIPLE * sum(durations.get(t, 0.0) for t in tests) + bound
+        result = runner(root, out / "mutants", mutant["id"], tests, timeout=wall, stop=stop,
+                        command=lambda t: pytest_command(t, per_test_timeout=bound))
+        if result.status != "aborted":
+            outcomes[mutant["id"]] = result.status
+
+    from concurrent.futures import ThreadPoolExecutor
+    began = clock()
+    try:
+        with ThreadPoolExecutor(max_workers=children) as pool:
+            list(pool.map(one, runnable))
+    finally:
+        stop.set()
+        watcher.join(timeout=5)
+    elapsed = clock() - began
+    if stalled.is_set():
+        raise ShardStalled(f"memory pressure `full avg10` stayed at or above {watchdog.threshold:g} "
+                           f"for {watchdog.samples} samples {watchdog.interval:g} s apart")
+
+    mutants = []
+    for m in chosen:
+        if m.get("string_literal"):
+            outcome = "string-literal"
+        elif m["id"] in outcomes:
+            outcome = "uncovered" if outcomes[m["id"]] == "no tests" else outcomes[m["id"]]
+        else:
+            outcome = "uncovered"
+        mutants.append({"id": m["id"], "file": m.get("file"), "line": m.get("line"), "outcome": outcome})
+    return {
+        "schema": SHARD_SCHEMA, "area": manifest["area"], "start": start, "count": len(chosen),
+        "max_children": children, "memory_bytes": memory_bytes, "memory_source": memory_source,
+        "child_rss_gb": timing.peak_rss_gb, "per_test_bound": bound,
+        "watchdog": {"enabled": watchdog.enabled, "threshold": watchdog.threshold,
+                     "samples": watchdog.samples, "interval": watchdog.interval},
+        "measured": {"setup_seconds": round(setup_seconds, 3),
+                     "seconds_per_mutant": round(elapsed / len(runnable), 3) if runnable else 0.0,
+                     "peak_child_rss_gb": round(peak_gb(), 3)},
+        "mutants": mutants,
+    }
+
+
+def _shard_command(args) -> int:
+    root = args.root.resolve()
+    plan = read_plan(args.plan or root / PLAN_FILE)
+    shard_plan_file = args.shard_plan or root / SHARD_PLAN_FILE
+    shard_plan = json.loads(shard_plan_file.read_text(encoding="utf-8")) if shard_plan_file.is_file() else {}
+    area = json.loads((args.out / "manifest.json").read_text(encoding="utf-8"))["area"]
+    timing = area_timing(root, area, plan, shard_plan)
+    try:
+        result = run_shard(root, args.out, args.start, args.count, timing=timing)
+    except ShardStalled as exc:
+        print(f"{INFRASTRUCTURE_MARKER}: memory stall: {exc}", file=sys.stderr)
+        return INFRASTRUCTURE_EXIT
+    args.result.parent.mkdir(parents=True, exist_ok=True)
+    args.result.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"{area}: shard {args.start}+{result['count']} with {result['max_children']} children, "
+          f"per-test bound {result['per_test_bound']:g} s -> {args.result}")
+    return 0
+
+
 def _seed(text: str) -> int | str:
     return int(text) if text.lstrip("-").isdigit() else text
 
@@ -1378,6 +1683,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--mutant", required=True)
     run.add_argument("--root", type=Path, default=REPO_ROOT)
     run.add_argument("--timeout", type=float, default=None, metavar="SECONDS")
+
+    shard = sub.add_parser("shard", help="run one shard's mutants with computed children and bound")
+    shard.add_argument("--out", type=Path, required=True, help="the area's generated and mapped directory")
+    shard.add_argument("--start", type=int, required=True)
+    shard.add_argument("--count", type=int, required=True)
+    shard.add_argument("--result", type=Path, required=True, metavar="FILE")
+    shard.add_argument("--plan", type=Path, default=None, metavar="FILE")
+    shard.add_argument("--shard-plan", type=Path, default=None, metavar="FILE")
+    shard.add_argument("--root", type=Path, default=REPO_ROOT)
 
     excludes = sub.add_parser("excludes", help=f"check {EXCLUDE_FILE} against the tests")
     excludes.add_argument("--root", type=Path, default=REPO_ROOT)
@@ -1414,6 +1728,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _map_command(args)
         if args.command == "run":
             return _run_command(args)
+        if args.command == "shard":
+            return _shard_command(args)
         return _excludes_command(args)
     except GenerateError as exc:
         print(f"mutation.py: {exc}", file=sys.stderr)
