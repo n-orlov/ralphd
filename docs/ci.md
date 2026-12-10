@@ -279,12 +279,14 @@ from its labels; an expression with other than names, `!`, `&&`, `||` and parent
 busy stage holds one slot like a heavy-io one, so an extended browser shard never shares a worker with
 gate work; on the gate's own nodes it takes none, so Browser gate still runs beside it there.
 
-**Retry: once more, on another agent, after any failure.** One bad agent (a full disk, a broken docker
-daemon, a dropped connection, a host too loaded for a test's bound) must not fail the build. Every node
-block of the build runs through `twoTries` in the `Jenkinsfile`, which wraps that block, and nothing else,
-in the build's one `retry(count: 2)`. It has no conditions, so any failure of the first try reruns the
-block once: a failed script or test, the block's own bound running out, or the agent lost. An abort never
-does (`retry` lets a user's abort through). The node blocks are:
+**Retry: once more, on another agent, after an infrastructure failure.** One bad agent (a full disk, a broken docker
+daemon, a dropped connection, a host too loaded for a test's bound) must not fail the build, and a failing test
+must never be run again until it passes. Every node block of the build runs through `twoTries` in the
+`Jenkinsfile`, which wraps that block, and nothing else, in the build's one `retry(count: 2)`. A failed first try
+is classified on its node, before the node's workspace goes, by `ci/failure_class.py` (below), and the rule is:
+**an infrastructure failure runs the block once more, a test failure does not.** A block that fails as a test
+failure fails the stage with that failure, on its first try. An abort never retries either (`retry` lets a user's
+abort through). The node blocks are:
 
 - each shard and each fixed lane (lint, the browser lanes);
 - Prepare's own node, which reads the plans into lists of its own and sets them whole, so a retry never
@@ -330,12 +332,48 @@ try that passed.
 not hidden either. `twoTries` records the stage, the node that failed, the node that passed and the first
 try's error in `retriedStages`. The controller then:
 
-- writes `retried.tsv`, one tab-separated line per retried stage;
-- adds a warning line to the build page listing them, and `retried: <stages>` to the build description;
+- writes `retried.tsv` (every failed try, see below);
+- adds a warning line to the build page listing the retried stages, and `retried: <stages>` to the build
+  description;
 - passes the file to `ci/jenkins-report.sh`, which puts a `retried` count and a **Retried stages** table
   in the CI summary (`ci-summary/retried.tsv`).
 
 A stage that fails on both tries fails the build as before.
+
+**The class of a failed try.** `ci/failure_class.py` reads what the failed try left on its node (the exit status
+of the step that failed, the junit files, the tail of the lane's log that `ci/jenkins-lane.sh` keeps in
+`.tries/<lane>.log`, and Jenkins' own error text) and prints one line, the class and a reason that starts with
+the case that named it. It runs in a throwaway container of `PY_IMAGE` through `ci/jenkins-step.sh`, as the other
+tool steps do. The cases:
+
+| class | case | the evidence |
+|---|---|---|
+| `infrastructure` | `agent-lost` | Jenkins' error text says the node went offline, was removed, or its channel closed |
+| `infrastructure` | `health-check-failed` | exit status 75, or `node-health: FAIL` (`ci/node-health`) before any test ran |
+| `infrastructure` | `prepare-failed` | Prepare's own node block failed (it runs no test) |
+| `infrastructure` | `image-pull-failed` | an image could not be pulled (that block of Prepare, or the pull's own error before any test ran) |
+| `infrastructure` | `wheelhouse-failed` | the wheelhouse could not be built, found or installed from (that block of Prepare, or its error before any test ran) |
+| `infrastructure` | `xdist-worker-crash` | pytest-xdist reports `maximum crashed workers reached`, past `--max-worker-restart` |
+| `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case |
+| `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
+| `test` | `test-timeout` | a test ran past `--timeout` (pytest-timeout's own words in the junit or the log), even when that took its worker down |
+| `test` | `test-failure` | everything else: a failed assertion, a failing lint lane, pytest refusing to start, a step that failed after the tests ran |
+
+The order is the rule, so that a test failure is never disguised as infrastructure: Jenkins' own error text
+comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a crash past
+`--max-worker-restart` is infrastructure; any other failed test case is a `test`; only when no test case ran
+are the markers of a node that failed before the tests (the health check, an image pull, the wheelhouse, a
+missing junit, the bound) read, so a failing test that prints "pull access denied" stays a `test`. The lint lane
+writes no junit and is told so (`--kind lint`), so a lint finding is a `test`. When the node cannot run the
+classifier after a failure (the agent, its docker or its checkout is gone) the try is classed `infrastructure`
+with the case `classifier-unavailable`. A try that failed outside its block's body (on its node, or asking for
+one) is `infrastructure` with the case `agent-lost`.
+
+**Every failed try is recorded.** `twoTries` puts each failed try, with its class and reason, in `failedTries`;
+the controller writes them to `retried.tsv`, one tab-separated line per failed try: the stage, the node it failed
+on, the node the block then passed on (empty when it was not run again, or failed again), the error, the class,
+the reason and the try (1 or 2). The CI summary's **Retried stages** table lists every line, and its `retried`
+count is the tries that passed on another node.
 
 There is no retry around the Gate stage or a whole lane group. Two node blocks are not retried: the
 Arm64 image and Risky paths stages, which keep their declarative `agent { label }`, and the
@@ -792,9 +830,10 @@ four times the slowest clean-pass duration of the shard's tests, between 10 s an
 avg10`) stays at or above 50 % for three samples ten seconds apart, the shard stops with exit status 75,
 which is an infrastructure failure: twoTries runs it once more on another node.
 
-twoTries here is the gate's, with one difference: a node block that fails because the tools refused the
-request (exit status 2) is not run again, since it fails the same way on every node. An abort is never
-retried. A block that passes only on its second try is listed in the build's log.
+twoTries here is the mutation job's own copy, not the gate's classified one: it runs a failed first try once more
+on another agent whatever failed, except a node block that fails because the tools refused the request (exit
+status 2), which fails the same way on every node. An abort is never retried. A block that passes only on its
+second try is listed in the build's log.
 
 Site settings (Jenkins environment; each of the first two is also a build parameter, empty falling back to
 the setting):

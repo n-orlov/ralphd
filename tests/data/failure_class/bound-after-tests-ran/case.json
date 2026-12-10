@@ -1,0 +1,11 @@
+{
+  "args": {
+    "status": 143,
+    "kind": "shard",
+    "bound": true
+  },
+  "expect": {
+    "class": "test",
+    "case": "test-failure"
+  }
+}

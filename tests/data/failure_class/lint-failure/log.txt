@@ -1,0 +1,2 @@
+ci/x.py:3:1: F821 Undefined name `y`
+Found 1 error.

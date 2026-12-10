@@ -1,0 +1,3 @@
+[gw3] node down: Not properly terminated
+replacing crashed worker gw3
+INTERNALERROR> maximum crashed workers reached: 2

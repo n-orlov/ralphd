@@ -1095,9 +1095,9 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
      "    stage(lane.name) {\n      {"),
     ("stage-after-the-node",
      "    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
-     "        twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n",
+     "        twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n",
      "    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
-     "      twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n"
+     "      twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n"
      "        stage(lane.name) {\n"),
     ("catch-before-the-lane-stage",
      "  return {\n    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n        twoTries(name: lane.name",

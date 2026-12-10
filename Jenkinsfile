@@ -9,11 +9,14 @@
 //   Lint                                 ruff, the E9/F63/F7/F821 selection
 //   Browser gate                         pytest -m "e2e and browser and gate"
 // Every gate shard and lane is a stage with a bound of 30 minutes or less. Every node block
-// (each shard and lane, each of Prepare's) runs at most twice (twoTries): any failure of the
-// first try (a failed test or script, its bound, a lost agent) runs it once more on another
+// (each shard and lane, each of Prepare's) runs at most twice (twoTries): a failed first try is
+// classified (ci/failure_class.py), and only an infrastructure failure (a lost agent, a failed
+// health check, Prepare, an image pull or the wheelhouse failing, an xdist worker crash past
+// --max-worker-restart, no junit, the bound before any test) runs it once more on another
 // agent of its label, `(<label>) && !"<failed node>"`, with a bounded wait that falls back
-// to the plain label and then fails, never waits forever. A stage that passes only on its
-// retry is listed as retried in the CI summary and on the build page; the build stays green.
+// to the plain label and then fails, never waits forever. A test failure is never run again.
+// Every failed try is listed with its class and reason (retried.tsv); a stage that passes only on
+// its retry is listed as retried in the CI summary and on the build page; the build stays green.
 // Every node block removes its job workspace when it ends, pass or fail (cleanJobWorkspace),
 // never the per-agent caches beside it. Shards that need a docker host take
 // the per-host L2 lock. The full matrix (EXTENDED, and the nightly timer on main) adds the
@@ -154,10 +157,15 @@ def cleanJobWorkspace() {
   }
 }
 
-// One retry for every node block of the build, on any failure, on another agent (twoTries).
+// One retry for every node block of the build, on an infrastructure failure, on another agent (twoTries).
 //
-// The first try asks for the block's own label. Any failure of it (a failed script or test, its own bound
-// running out, the agent lost) runs the block once more; an abort never does (retry() lets an abort through).
+// The first try asks for the block's own label. A failure of it is classified on the node, before the node's
+// workspace goes (classifiedTry, ci/failure_class.py: the exit status, the junit and the log tail the try left).
+// An infrastructure failure (the agent lost, a failed health check, Prepare, an image pull or the wheelhouse
+// failing, an xdist worker crash past --max-worker-restart, no junit at all, the block's bound running out
+// before any test ran) runs the block once more. A test failure (an assertion, a test that ran past --timeout,
+// a lint finding) never does: the first try's failure is the block's. An abort never retries either
+// (retry() lets an abort through).
 // The second try asks for `(<label>) && !"<node of the first try>"`, the node name quoted for the label
 // expression, so it lands on another agent of the same label (FALLBACK_AGENT_LABEL's, for a shard, when that
 // is set). It never waits forever: it waits for such a node, and for the locks the block takes on it, at most
@@ -166,12 +174,14 @@ def cleanJobWorkspace() {
 // placed either it fails, naming the stage and both labels. A first try that never got a node at all is not
 // retried: a label nothing can schedule does not change by waiting again.
 //
-// A stage that passes only on its second try is a flake and stays visible: retriedStages records the stage,
-// the node that failed, the node that passed and the first try's error on one line, and the controller lists
-// them in the CI summary and on the build page without failing the build.
+// Every failed try stays visible: failedTries records the stage, which try, the node, the class and the
+// reason, and the controller writes them to retried.tsv and the CI summary. A stage that passes only on its
+// second try is a flake and is listed apart (retriedStages) on the build page, without failing the build.
 @Field def RETRY_AGENT_MINUTES = 20
 // [stage:, failed:, node:, error:] per stage that passed only on its second try.
 @Field def retriedStages = []
+// [stage:, attempt:, node:, retry:, error:, cls:, reason:] per failed try (retry: the node it passed on, else '').
+@Field def failedTries = []
 
 // A node name as a label expression atom: quoted, with `\` and `"` escaped.
 def quotedLabelAtom(String name) {
@@ -210,44 +220,145 @@ def agentCacheDir(String name) {
 // o.label: { int attempt -> label } (1 is the first try): the label the try asks for before any exclusion,
 // which the body also gets, so the wait scale follows the label class, never the exclusion. o.minutes: the
 // body's own bound (the body applies it). o.boundFirst: the first try's wait for a node is bounded by o.minutes
-// too (Prepare's visits to other labels).
+// too (Prepare's visits to other labels). o.kind: what ci/failure_class.py is told the block is (`shard`, the
+// default; `lint`, a lane that writes no junit; Prepare's own blocks `prepare`, `images`, `wheelhouse`).
 def twoTries(Map o, Closure body) {
   def attempt = 0
   def failedNode = ''
   def firstError = ''
+  def firstFailure = null
+  def firstTry = null
+  def failure = [cls: '', reason: '', node: '']
+  def tried = { String l -> classifiedTry(o, l, body, failure) }
   retry(count: 2) {
     attempt++
     def label = o.label.call(attempt)
+    failure.cls = ''
+    failure.reason = ''
+    failure.node = ''
     if (attempt == 1) {
       try {
         if (o.boundFirst) {
           timeout(time: o.minutes, unit: 'MINUTES') {
             authNode(label) {
               failedNode = env.NODE_NAME
-              body(label)
+              tried(label)
             }
           }
         } else {
           authNode(label) {
             failedNode = env.NODE_NAME
-            body(label)
+            tried(label)
           }
         }
       } catch (err) {
         firstError = firstErrorLine(err)
-        echo 'ralphd retry: ' + o.name + ' failed on ' + (failedNode ?: 'no node') + ' (' + firstError + ')'
+        firstFailure = err
+        firstTry = recordFailedTry(o, 1, failedNode, failure, firstError)
+        echo 'ralphd retry: ' + o.name + ' failed on ' + (failedNode ?: 'no node') + ' as ' + firstTry.cls + ' (' +
+             firstTry.reason + '; ' + firstError + ')'
         throw err
       }
     } else {
       if (!failedNode) {
         error(o.name + ': its first try got no node of ' + label + ', so no second try (' + firstError + ')')
       }
-      def passedOn = onOtherAgent(o, label, failedNode, body)
+      if (firstTry.cls != 'infrastructure') {
+        echo 'ralphd retry: ' + o.name + ' is not run again: its failure on ' + failedNode + ' is a ' + firstTry.cls +
+             ' failure (' + firstTry.reason + ')'
+        throw firstFailure
+      }
+      def passedOn = ''
+      try {
+        passedOn = onOtherAgent(o, label, failedNode, tried)
+      } catch (err) {
+        recordFailedTry(o, 2, '', failure, firstErrorLine(err))
+        throw err
+      }
+      firstTry.retry = passedOn
       retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]
       echo 'ralphd retry: ' + o.name + ' passed on its second try on ' + passedOn + ' after failing on ' +
            failedNode + ' (' + firstError + ')'
     }
   }
+}
+
+// body(label) on the node this try holds. A failure is classified here, on the node, while its workspace still
+// holds the try's junit and log (the node block removes it when it ends): the class and reason go to `failure`,
+// the failure goes on unchanged. A bound that ran out is told to the classifier: the body's own timeout ended it
+// after as long as the block's bound.
+def classifiedTry(Map o, String label, Closure body, Map failure) {
+  def started = System.currentTimeMillis()
+  try {
+    body(label)
+  } catch (err) {
+    failure.node = env.NODE_NAME
+    def bound = err.getClass().getSimpleName() == 'FlowInterruptedException' &&
+                System.currentTimeMillis() - started >= o.minutes * 60000L - 5000L
+    def found = classifyFailure(o, err, bound)
+    failure.cls = found.cls
+    failure.reason = found.reason
+    throw err
+  }
+}
+
+// An exit status in a failure's text (`script returned exit code 75`): its digits, '' when there is none.
+def exitStatusOf(String text) {
+  def key = 'exit code '
+  def at = text.indexOf(key)
+  if (at < 0) {
+    return ''
+  }
+  def digits = ''
+  for (int i = at + key.length(); i < text.length(); i++) {
+    def c = text.substring(i, i + 1)
+    if ('0123456789'.indexOf(c) < 0) {
+      break
+    }
+    digits += c
+  }
+  return digits
+}
+
+// [cls:, reason:] of the failed try that just ended on this node, from ci/failure_class.py (in a throwaway
+// container of PY_IMAGE, as the other tool steps run): the step's exit status, the junit files and the log the
+// lane kept (ci/jenkins-lane.sh, .tries) and Jenkins' own error text. A node that cannot run the classifier
+// after a failure (the agent, its docker or its checkout gone) is itself infrastructure.
+def classifyFailure(Map o, err, boolean bound) {
+  try {
+    def text = '' + err
+    writeFile file: '.tries/error.txt', text: text
+    def args = ' --kind ' + (o.kind ?: 'shard') + (bound ? ' --bound' : '')
+    def status = exitStatusOf(text)
+    if (status) {
+      args += ' --status ' + status
+    }
+    def out = sh(returnStdout: true,
+                 script: 'ci/jenkins-step.sh failure-class "$PY_IMAGE" -- python ci/failure_class.py' + args +
+                         ' --error-file .tries/error.txt --junit ".lanes/*/src/junit-*.xml" --log ".tries/*.log"').trim()
+    def line = out.substring(out.lastIndexOf('\n') + 1)
+    def tab = line.indexOf('\t')
+    def cls = tab > 0 ? line.substring(0, tab) : ''
+    if (cls == 'infrastructure' || cls == 'test') {
+      return [cls: cls, reason: line.substring(tab + 1)]
+    }
+    return [cls: 'infrastructure', reason: 'classifier-unavailable: it printed no class (' + firstErrorLine(out) + ')']
+  } catch (classifyErr) {
+    return [cls: 'infrastructure', reason: 'classifier-unavailable: the node could not run it (' + firstErrorLine(classifyErr) + ')']
+  }
+}
+
+// One failed try on the record (failedTries). A try that failed outside its body (on its node, or asking for
+// one) was never classified: the node or the request failed, which is infrastructure.
+def recordFailedTry(Map o, int attempt, String node, Map failure, String error) {
+  if (!failure.cls) {
+    failure.cls = 'infrastructure'
+    failure.reason = 'agent-lost: the try failed outside its body, on its node or asking for one'
+  }
+  def entry = [stage: o.name, attempt: attempt, node: failure.node ?: node, retry: '', error: error,
+               cls: failure.cls, reason: failure.reason]
+  failedTries << entry
+  return entry
 }
 
 // The second try: body(label) on a node of otherAgentLabel, else of the plain label, each wait bounded
@@ -550,7 +661,7 @@ def laneLabel(Map lane) {
 def onImageAgent(Closure body) {
   // A failed step runs once more on another node of the label (twoTries), as a shard does; the body is
   // idempotent (it asks the registry, pulls and tags again).
-  twoTries(name: 'Prepare images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->
+  twoTries(name: 'Prepare images', kind: 'images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->
     timeout(time: IMAGE_MINUTES, unit: 'MINUTES') {
       checkout scm
       sh 'ci/jenkins-reap.sh'
@@ -763,7 +874,7 @@ def prepareOtherWheelhouses(Map prepared) {
     try {
       // A failed visit visits another node of the label once more (twoTries, as a shard retries); each
       // try's wait and work are bounded, the first by OTHER_WHEELHOUSE_MINUTES.
-      twoTries(name: 'Prepare wheelhouse (' + label + ')', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,
+      twoTries(name: 'Prepare wheelhouse (' + label + ')', kind: 'wheelhouse', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,
                label: { int attempt -> label }) { String nodeLabel ->
         timeout(time: OTHER_WHEELHOUSE_MINUTES, unit: 'MINUTES') {
           placed = true
@@ -960,8 +1071,8 @@ def stashLane(String id) {
 
 // One stage of the plan: its own node, checkout, clean workspace, venv and one shard,
 // its junit and its coverage file (named by the shard id) stashed in `finally`. twoTries
-// wraps the node block alone: any failure runs this shard once more on another node, and
-// the second try's stash and result are the ones the controller reads. Stages are
+// wraps the node block alone: an infrastructure failure runs this shard once more on another node (a test
+// failure does not), and the second try's stash and result are the ones the controller reads. Stages are
 // generated from the plan, never written by hand. stage() is the closure's first step, before
 // catchError and before twoTries asks for a node: parallel branches advance one CPS step at a time,
 // so every branch, run or skipped (skippedBranch), must reach stage() on the same step for the
@@ -1026,7 +1137,7 @@ def laneBranch(Map lane) {
   return {
     stage(lane.name) {
       catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-        twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->
+        twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->
             withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-' + lane.id,
                      'RALPHD_RUN_ID=' + env.RALPHD_RUN_ID + '-' + lane.id,
                      'RALPHD_TEST_WAIT_SCALE=' + stageWaitScale(nodeLabel)]) {
@@ -1191,7 +1302,7 @@ pipeline {
             // A failed step runs once more on another node of the label (twoTries), as a shard does. The plans
             // are read into lists of their own and set whole, so the retry never doubles a shard, and a retry
             // that fails before it reads them keeps the first try's.
-            twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->
+            twoTries(name: 'Prepare', kind: 'prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->
               timeout(time: PREPARE_MINUTES, unit: 'MINUTES') {
                 env.GIT_COMMIT = checkout(scm).GIT_COMMIT
                 def nightly = params.EXTENDED || selectionNamesFullMatrix() || !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
@@ -1457,15 +1568,17 @@ pipeline {
           }
           copyArtifacts projectName: env.JOB_NAME, selector: lastCompleted(), filter: 'allure-history/**',
                         target: 'previous', optional: true, fingerprintArtifacts: false
-          // The stages that passed only on their second try (twoTries), one tab-separated line each: stage,
-          // failed node, node it passed on, first error. ci/jenkins-report.sh lists them in the CI summary.
+          // Every failed try (twoTries), one tab-separated line each: stage, the node it failed on, the node the
+          // block then passed on ('' when it did not), the error, the class (infrastructure or test), the reason
+          // (ci/failure_class.py) and the try (1 or 2). ci/jenkins-report.sh lists them in the CI summary.
           def retried = []
-          for (int i = 0; i < retriedStages.size(); i++) {
-            def r = retriedStages[i]
-            retried << r.stage + '\t' + r.failed + '\t' + r.node + '\t' + r.error.replace('\t', ' ')
+          for (int i = 0; i < failedTries.size(); i++) {
+            def r = failedTries[i]
+            retried << r.stage + '\t' + r.node + '\t' + r.retry + '\t' + r.error.replace('\t', ' ') + '\t' + r.cls +
+                       '\t' + r.reason.replace('\t', ' ') + '\t' + r.attempt
           }
           writeFile file: 'retried.tsv', text: retried ? retried.join('\n') + '\n' : ''
-          echo retried ? 'retried (passed only on a second try, on another agent):\n' + retried.join('\n') : 'no stage was retried'
+          echo retried ? 'failed tries (a stage with a node in its third column passed on a second try, on another agent):\n' + retried.join('\n') : 'no try failed'
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
             // The Allure CLI is cached beside the job workspaces, not in the one this node block removes.
             withEnv(['ALLURE_TOOL_CACHE=' + agentCacheDir('.ralphd-allure-tool-cache')]) {

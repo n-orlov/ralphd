@@ -1,0 +1,1 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" tests="2"><testcase classname="tests.unit.test_a" name="test_one" time="0.01"></testcase><testcase classname="tests.unit.test_a" name="test_two" time="0.01"></testcase></testsuite></testsuites>

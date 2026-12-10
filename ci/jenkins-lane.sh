@@ -198,7 +198,13 @@ cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap 'cleanup; exit 143' TERM INT
 
 echo "lane $lane: $image, ${shown:-no limits}, bound ${minutes} min, commit $commit"
-docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
+# The lane's output is also kept in $ws/.tries/<lane>.log (and its exit status beside it), outside the mount,
+# so the Jenkinsfile's twoTries can read the tail of a failed try (ci/failure_class.py) before the node's
+# workspace is removed. The exit status stays docker's own.
+tries="$ws/.tries"
+mkdir -p "$tries"
+rm -f "$tries/$lane.status"
+{ st=0; docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   --user 0:0 \
   -v "$root:$root" -w "$root/src" \
   -e CI_UID=1000 -e CI_GID=1000 -e CI_DOCKER_GID="$docker_gid" -e CI_LANE_ROOT="$root" \
@@ -209,5 +215,8 @@ docker run --rm --init --name "$name" --label "ralphd.ci=${BUILD_TAG:-local}" \
   -e RALPHD_RUN_ID -e RALPHD_EXPECT_ARCH -e RALPHD_TEST_WAIT_SCALE -e SHARD_TARGET_SECONDS -e SHARD_COUNT -e SHARD_WORKERS \
   -e RALPHD_L2_NO_BUILD=1 -e RALPHD_L2_REGISTRY="${IMAGE_REGISTRY:-}" \
   -e RALPHD_TEST_JOB_BASE -e RALPHD_TEST_PIP_INDEX_URL="${CI_DEPS_PIP_INDEX_URL:-}" \
-  "$@" &
+  "$@" || st=$?; echo "$st" >"$tries/$lane.status"; } 2>&1 | awk -v out="$tries/$lane.log" '{ print; print > out; fflush(); fflush(out) }' &
 wait $!
+status=143
+[ ! -s "$tries/$lane.status" ] || status=$(cat "$tries/$lane.status")
+exit "$status"

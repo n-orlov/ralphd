@@ -315,6 +315,7 @@
     "tests/component/docs/test_docs_consistency.py": 14.73,
     "tests/component/docs/test_docs_semantics.py": 9.8,
     "tests/component/docs/test_extended_plan.py": 61.65,
+    "tests/component/docs/test_failure_class.py": 1.0,
     "tests/component/docs/test_gate_concurrency.py": 1.13,
     "tests/component/docs/test_hermetic_environment.py": 185.13,
     "tests/component/docs/test_home_isolation_default.py": 18.68,
@@ -1356,12 +1357,13 @@
     {
      "id": "component-23",
      "class": "light",
-     "recorded_seconds": 239.4,
+     "recorded_seconds": 240.4,
      "modules": [
       "tests/component/cli/test_cli_resume.py",
       "tests/component/cli/test_cli_route_task_selection.py",
       "tests/component/cli/test_cli_status_finishing.py",
       "tests/component/cli/test_doctor_codex_runtime.py",
+      "tests/component/docs/test_failure_class.py",
       "tests/component/docs/test_llm_profile_examples.py",
       "tests/component/docs/test_mutation_merge.py",
       "tests/component/docs/test_stub_claude.py",

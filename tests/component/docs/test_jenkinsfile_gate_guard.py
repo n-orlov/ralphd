@@ -1,7 +1,7 @@
 """Guard (PRD E.3, E.4, steer 001): the Jenkinsfile's gate is a set of self-contained stages
 generated from the shard plan (ci/shard-plan.json), each on a parameter-labelled node, bounded,
-run once more on another agent after any failure (a pass on that retry reported as retried, never
-hidden), with its job workspace removed when its node block ends, with a per-resource lock that only
+run once more on another agent after an infrastructure failure only (every failed try classed and listed, a
+pass on that retry reported as retried, never hidden), with its job workspace removed when its node block ends, with a per-resource lock that only
 the L2 stages take, and the union of the gate's and the full matrix's selections is every collected node.
 
 Every check returns a list of problems. Each runs against the real files (none) and against a
@@ -43,7 +43,8 @@ MAX_STAGE_MINUTES = 30
 # An extended shard (ci/extended-plan.json) holds whole e2e or browser modules, so its own bound is
 # larger; the tier arm's inner bounds (600 + 2400 s) and the lane reserve still have to fit inside it.
 MAX_EXTENDED_MINUTES = 60
-# The one retry of the build: twoTries' own, around every node block, on any failure (no conditions).
+# The one retry of the build: twoTries' own, around every node block; it runs the block again only for a
+# failed try ci/failure_class.py classed as infrastructure (twoTries itself holds the condition).
 RETRY = "retry(count: 2)"
 # The node blocks that run through twoTries, and the label closure each one's tries ask for.
 TWO_TRIES_SITES = {"shardBranch": "shardAttemptLabel(shard, attempt)", "laneBranch": "laneLabel(lane)",
@@ -578,16 +579,18 @@ def other_agent_label(jenkinsfile: Path, label: str, failed: str) -> str | None:
 
 def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
     """Every node block of the build (each shard, each lane, Prepare's own node, each image step's node, each
-    visit to another label's wheelhouse) runs through twoTries, which wraps it in the build's one retry: any
-    failure (no conditions) runs it once more, on `(<label>) && !"<failed node>"`, so on another agent. The
-    second try's wait is bounded and falls back to the plain label once before it fails naming the stage;
-    a first try that never got a node is not retried. A pass on the second try is recorded (retriedStages)
-    and the body is handed the try's label class, never the exclusion. Nothing else retries."""
+    visit to another label's wheelhouse) runs through twoTries, which wraps it in the build's one retry. A failed
+    try is classified on its node (classifiedTry, ci/failure_class.py); only an infrastructure failure runs the
+    block once more, on `(<label>) && !"<failed node>"`, so on another agent, and a test failure is the block's
+    failure as it stands. Every failed try is recorded with its class and reason (failedTries). The second try's
+    wait is bounded and falls back to the plain label once before it fails naming the stage; a first try that
+    never got a node is not retried. A pass on the second try is recorded (retriedStages) and the body is handed
+    the try's label class, never the exclusion. Nothing else retries."""
     code = _code(jenkinsfile.read_text())
     problems = []
     retries = re.findall(r"\bretry\([^)]*\)", code)
     if retries != [RETRY]:
-        problems.append(f"the build retries through {retries}, not twoTries' one {RETRY} (any failure, once)")
+        problems.append(f"the build retries through {retries}, not twoTries' one {RETRY}")
     two = _method(code, "twoTries")
     if RETRY not in two:
         problems.append(f"twoTries lacks {RETRY}")
@@ -600,16 +603,42 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
         if "def label = o.label.call(attempt)" not in inside or "attempt++" not in inside \
                 or not 0 <= two.find("def attempt = 0") < two.find(RETRY):
             problems.append("twoTries does not ask its label closure for each try's label, counted outside the retry")
-        if not re.search(r"\bnode\(label\) \{\s*failedNode = env\.NODE_NAME\s*body\(label\)", first):
+        if "def tried = { String l -> classifiedTry(o, l, body, failure) }" not in two:
+            problems.append("twoTries does not run its body through classifiedTry, which classes a failed try on its node")
+        if not re.search(r"\bnode\(label\) \{\s*failedNode = env\.NODE_NAME\s*tried\(label\)", first):
             problems.append("twoTries' first try does not run the body on a node of its label, noting that node")
-        if not re.search(r"catch \(err\) \{[^}]*throw err\s*\}", first):
-            problems.append("twoTries' first try does not hand its failure on to the retry")
+        if not re.search(r"catch \(err\) \{[^}]*recordFailedTry\(o, 1, failedNode, failure, firstError\)[^}]*throw err\s*\}", first):
+            problems.append("twoTries' first try does not record its class and hand its failure on to the retry")
         if not re.search(r"if \(!failedNode\) \{\s*error\(", second):
             problems.append("twoTries retries a first try that never got a node (a label nothing schedules)")
-        on_other = "def passedOn = onOtherAgent(o, label, failedNode, body)"
+        condition = "if (firstTry.cls != 'infrastructure') {"
+        on_other = "passedOn = onOtherAgent(o, label, failedNode, tried)"
         record = "retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]"
-        if not 0 <= second.find(on_other) < second.find(record):
-            problems.append("twoTries' second try does not run on another agent and then record the pass as retried")
+        if condition not in second or not re.search(
+                re.escape(condition) + r"[^}]*throw firstFailure\s*\}", second):
+            problems.append("twoTries runs a first try that was not an infrastructure failure again "
+                            "(it must throw the first failure unless firstTry.cls is infrastructure)")
+        if not 0 <= second.find(condition) < second.find(on_other) < second.find(record):
+            problems.append("twoTries' second try does not check the class, run on another agent and then record "
+                            "the pass as retried, in that order")
+        if "recordFailedTry(o, 2," not in second or "firstTry.retry = passedOn" not in second:
+            problems.append("twoTries does not record a failed second try, or the node a retried try passed on")
+    classified = _method(code, "classifiedTry")
+    if not re.search(r"try \{\s*body\(label\)\s*\} catch \(err\) \{.*classifyFailure\(o, err, bound\).*"
+                     r"failure\.cls = found\.cls\s*failure\.reason = found\.reason\s*throw err", classified, re.S):
+        problems.append("classifiedTry does not class a failed try on its node and hand the failure on unchanged")
+    classify = _method(code, "classifyFailure")
+    for want in ("ci/failure_class.py", "--junit", "--log", "--error-file", "--status", "--bound",
+                 "cls == 'infrastructure' || cls == 'test'"):
+        if want not in classify:
+            problems.append(f"classifyFailure lacks {want!r}")
+    if "'classifier-unavailable" not in classify:
+        problems.append("classifyFailure does not class a node that cannot run the classifier")
+    recorded = _method(code, "recordFailedTry")
+    if "failedTries << entry" not in recorded or "cls: failure.cls, reason: failure.reason" not in recorded:
+        problems.append("recordFailedTry does not put a failed try's class and reason on the record")
+    if "@Field def failedTries = []" not in code:
+        problems.append("the build keeps no list of failed tries")
     other = _method(code, "onOtherAgent")
     for want in ("def bound = RETRY_AGENT_MINUTES + o.minutes", "def asks = [otherAgentLabel(label, failedNode)]",
                  "asks << label"):
@@ -682,9 +711,10 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
 
 
 def check_retried_stages_are_reported(jenkinsfile: Path, report_sh: Path) -> list[str]:
-    """A stage that passed only on its second try stays visible without failing the build: the controller
-    writes retriedStages to retried.tsv (stage, failed node, retry node, first error), adds it to the build page
-    and the build description, and ci/jenkins-report.sh puts it in the CI summary as its own count and table."""
+    """Every failed try stays visible without failing the build for it: the controller writes failedTries to
+    retried.tsv (stage, failed node, retry node, error, class, reason, try), adds the stages that passed only on
+    their second try to the build page and the build description, and ci/jenkins-report.sh puts the lines in the CI
+    summary as a count of the retried and a table with each try's class and reason."""
     code = _code(jenkinsfile.read_text())
     problems = []
     post = _braces(code, code.index("\n  post {"))
@@ -693,8 +723,11 @@ def check_retried_stages_are_reported(jenkinsfile: Path, report_sh: Path) -> lis
         problems.append("the controller does not write the retried stages to retried.tsv")
     elif always.find("writeFile file: 'retried.tsv'") > always.find("ci/jenkins-report.sh"):
         problems.append("retried.tsv is written after the CI summary is built")
-    if "retried << r.stage + '\\t' + r.failed + '\\t' + r.node + '\\t' + r.error" not in always:
-        problems.append("a retried.tsv line is not stage, failed node, retry node, first error")
+    if ("retried << r.stage + '\\t' + r.node + '\\t' + r.retry + '\\t' + r.error.replace('\\t', ' ') + '\\t' + r.cls +"
+            not in always or "'\\t' + r.reason.replace('\\t', ' ') + '\\t' + r.attempt" not in always):
+        problems.append("a retried.tsv line is not stage, failed node, retry node, error, class, reason, try")
+    if "for (int i = 0; i < failedTries.size(); i++)" not in always:
+        problems.append("retried.tsv does not list every failed try")
     if "if (retriedStages) {" not in always or "addSummary(" not in _braces(always, always.index("if (retriedStages) {")):
         problems.append("the build page does not list the retried stages")
     if "currentBuild.description" not in always.split("if (retriedStages) {", 1)[-1]:
@@ -1222,6 +1255,8 @@ def test_every_node_block_removes_its_job_workspace_and_keeps_the_agent_caches()
 @pytest.mark.parametrize("name,source,old,new", [
     ("retried-not-written", "J", "writeFile file: 'retried.tsv'", "echo 'retried.tsv'"),
     ("retried-line-without-the-error", "J", " + '\\t' + r.error.replace('\\t', ' ')", ""),
+    ("retried-line-without-the-class", "J", " + '\\t' + r.cls +\n", " +\n"),
+    ("retried-lists-only-the-retried", "J", "for (int i = 0; i < failedTries.size(); i++)", "for (int i = 0; i < retriedStages.size(); i++)"),
     ("retried-not-on-the-build-page", "J", "addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',",
      "echo(icon: 'symbol-warning-outline plugin-ionicons-api',"),
     ("retried-fails-the-build", "J", "            if (retriedStages) {\n              def items = []\n",
@@ -1522,9 +1557,16 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("unscheduled-first-try-retried", "      if (!failedNode) {\n        error(", "      if (false) {\n        error("),
     ("pass-on-the-retry-not-recorded",
      "      retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]\n", ""),
+    ("retry-unconditionally", "      if (firstTry.cls != 'infrastructure') {", "      if (false) {"),
+    ("retry-unconditionally-after-a-test-failure", "        throw firstFailure\n", "        echo 'run it again'\n"),
+    ("failed-try-not-classified", "def tried = { String l -> classifiedTry(o, l, body, failure) }", "def tried = { String l -> body(l) }"),
+    ("failed-try-not-recorded", "  failedTries << entry\n", ""),
+    ("class-not-in-the-record", "cls: failure.cls, reason: failure.reason]", "cls: '', reason: '']"),
+    ("classifier-not-run", "python ci/failure_class.py", "python ci/other.py"),
+    ("failed-second-try-not-recorded", "        recordFailedTry(o, 2, '', failure, firstErrorLine(err))\n", ""),
     ("retry-wait-above-30-minutes", "@Field def RETRY_AGENT_MINUTES = 20\n", "@Field def RETRY_AGENT_MINUTES = 600\n"),
     ("lane-node-outside-twotries",
-     "twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->",
+     "twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->",
      "def nodeLabel = laneLabel(lane)\n      node(nodeLabel) {"),
     ("work-before-the-lane-node", "      twoTries(name: lane.name", "      sh 'ci/jenkins-reap.sh'\n      twoTries(name: lane.name"),
     ("work-after-the-shard-node", "        }\n      }\n    }\n  }\n}\n\n// A fixed lane",
@@ -1534,13 +1576,13 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
      "    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(shard.id) {\n"),
     ("shard-body-unbounded", "timeout(time: shardMinutes(shard), unit: 'MINUTES') {", "if (true) {"),
     ("image-step-not-retried",
-     "twoTries(name: 'Prepare images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->",
+     "twoTries(name: 'Prepare images', kind: 'images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->",
      "node(imageAgentLabel()) {"),
     ("prepare-node-not-retried",
-     "twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->",
+     "twoTries(name: 'Prepare', kind: 'prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->",
      "node(agentLabel()) {"),
     ("wheelhouse-visit-not-retried",
-     "twoTries(name: 'Prepare wheelhouse (' + label + ')', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,\n"
+     "twoTries(name: 'Prepare wheelhouse (' + label + ')', kind: 'wheelhouse', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,\n"
      "               label: { int attempt -> label }) { String nodeLabel ->", "node(label) {"),
     ("retried-stash-listed-twice", "  if (!stashNames.contains(name)) {\n    stashNames << name\n  }", "  stashNames << name"),
     ("prepare-retry-doubles-the-plan", "                  gate << [id: f[0]", "                  planShards << [id: f[0]"),

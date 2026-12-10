@@ -1,0 +1,10 @@
+{
+  "args": {
+    "status": null,
+    "kind": "shard"
+  },
+  "expect": {
+    "class": "infrastructure",
+    "case": "agent-lost"
+  }
+}

@@ -17,11 +17,12 @@
 #                          evidence), published as the build's "CI summary"
 #   ci-summary/counts.txt  pass=, fail=, skip=, flaky= lines the Jenkinsfile
 #                          reads for the build page and the README badges
-#   ci-summary/retried.tsv the stages that passed only on their second try, on
-#                          another agent (the Jenkinsfile's twoTries), copied from
-#                          $RETRIED_FILE (default retried.tsv: stage, failed node,
-#                          node it passed on, first error, tab-separated) and
-#                          listed on the summary page as flakes
+#   ci-summary/retried.tsv every failed try of a node block (the Jenkinsfile's twoTries), with
+#                          the class ci/failure_class.py gave it, copied from
+#                          $RETRIED_FILE (default retried.tsv, tab-separated: stage, failed
+#                          node, node it then passed on or empty, error, class, reason, try)
+#                          and listed on the summary page; the retried tile counts the
+#                          tries that passed on another node
 #
 # Needs nothing of the agent but docker and a POSIX sh with the few file tools it uses (cp, mv,
 # mkdir, rm, chmod, ls, sed, awk, grep, cat, dirname): no bash, no python3, no java. Every tool
@@ -173,7 +174,9 @@ flaky=$(count flaky)
 retried=0
 if [ -s "$retried_file" ]; then
   cp "$retried_file" ci-summary/retried.tsv
-  retried=$(grep -c . ci-summary/retried.tsv || true)
+  # A line per failed try; the third field names the node a stage then passed on, empty for a try that was not
+  # run again (a test failure, or a second try that failed too).
+  retried=$(awk -F '\t' '$3 != ""' ci-summary/retried.tsv | grep -c . || true)
 fi
 {
   cat <<'EOF'
@@ -219,13 +222,13 @@ EOF
   fi
   echo '</pre></details>'
   echo '<h2>Retried stages</h2>'
-  if [ "$retried" -gt 0 ]; then
-    echo '<p>Passed only on a second try, on another agent: flakes the build did not fail for.</p>'
-    echo '<table><thead><tr><th>Stage</th><th>Failed on</th><th>Passed on</th><th>First error</th></tr></thead><tbody>'
-    html_escape < ci-summary/retried.tsv | awk -F '\t' '{ printf "<tr><td>%s</td><td>%s</td><td>%s</td><td><code>%s</code></td></tr>\n", $1, $2, $3, $4 }'
+  if [ -s ci-summary/retried.tsv ]; then
+    echo '<p>Every failed try, with its class (ci/failure_class.py). An infrastructure failure ran once more on another agent (Passed on names it); a test failure did not run again.</p>'
+    echo '<table><thead><tr><th>Stage</th><th>Failed on</th><th>Passed on</th><th>Class</th><th>Reason</th><th>Try</th><th>Error</th></tr></thead><tbody>'
+    html_escape < ci-summary/retried.tsv | awk -F '\t' '{ printf "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><code>%s</code></td><td>%s</td><td><code>%s</code></td></tr>\n", $1, $2, $3, $5, $6, $7, $4 }'
     echo '</tbody></table>'
   else
-    echo '<p class="muted">None: no stage passed only on its second try.</p>'
+    echo '<p class="muted">None: no try failed.</p>'
   fi
   echo '<h2>Inner bounds that ran out</h2>'
   any_expired=0

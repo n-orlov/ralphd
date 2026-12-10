@@ -1,0 +1,10 @@
+{
+  "args": {
+    "status": 1,
+    "kind": "prepare"
+  },
+  "expect": {
+    "class": "infrastructure",
+    "case": "prepare-failed"
+  }
+}

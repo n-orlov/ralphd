@@ -1,0 +1,1 @@
+node-health: FAIL disk: 9.49 GB free in /home/agent/workspace, 10 GB needed

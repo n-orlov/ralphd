@@ -63,7 +63,9 @@ while i < len(args) and args[i].startswith("-"):
         i += 1
 image, command = args[i], args[i + 1:]
 if os.environ.get("FAKE_DOCKER_NOEXEC"):
-    sys.exit(0)
+    if os.environ.get("FAKE_DOCKER_SAY"):
+        print(os.environ["FAKE_DOCKER_SAY"])
+    sys.exit(int(os.environ.get("FAKE_DOCKER_EXIT", "0")))
 text = " ".join(command)
 if "wheelhouse.py name" in text:
     print("fixed-lock-amd64")
@@ -261,6 +263,18 @@ def test_a_lane_runs_its_command_in_the_image_behind_the_entry_script_with_its_o
         assert any(want in o for o in options), (want, options)
     assert not any(o.startswith("RALPHD_JOB_STARTED_AT") for o in options), "the start is stamped in the container"
     assert (agent.workspace / ".lanes" / "unit-01" / "src" / "ci" / "jenkins-lane-entry.sh").is_file()
+    agent.assert_no_trap_was_hit()
+
+
+def test_a_lane_keeps_its_output_and_its_exit_status_for_the_failure_class(agent):
+    done = agent.run("jenkins-lane.sh", "unit-01", "7", "img:1", "--", "ci/jenkins-tier.sh", "shard", "unit-01",
+                     FAKE_DOCKER_NOEXEC="1", FAKE_DOCKER_SAY="Error response from daemon: pull access denied",
+                     FAKE_DOCKER_EXIT="3")
+    assert done.returncode == 3, done.stderr
+    assert "pull access denied" in done.stdout
+    kept = agent.workspace / ".tries"
+    assert "pull access denied" in (kept / "unit-01.log").read_text()
+    assert (kept / "unit-01.status").read_text().strip() == "3"
     agent.assert_no_trap_was_hit()
 
 
