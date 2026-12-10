@@ -397,7 +397,10 @@ def test_a_shard_stopped_before_its_last_mutant_does_not_claim_done(tmp_path):
         return mutation.MutantRun("aborted", None, "")
 
     def no_child_process(root, tree, mutant_id, tests, **kwargs):
-        if mutant_id.endswith("_3"):  # Popen fails with EAGAIN; the other three are still scored
+        # Popen fails with EAGAIN on the last runnable mutant (_4 is a string literal), so the
+        # three before it are always scored: `pool.map` hands back results in order, and an error
+        # from an earlier mutant would cancel whichever later ones had not started yet
+        if mutant_id.endswith("_5"):
             raise BlockingIOError(11, "Resource temporarily unavailable")
         return mutation.MutantRun("killed", None, "")
 
