@@ -1661,14 +1661,37 @@ async def _instant_sleep(delay, result=None):
     return await _real_asyncio_sleep(0, result)
 
 
+class _AsyncioWithRealSleep:
+    """uvicorn's server module's view of `asyncio` while the instant sleep is
+    patched in: everything is `asyncio`'s own except `sleep`, which stays
+    real. uvicorn's server loop ticks with `await asyncio.sleep(0.1)`; with
+    the instant sleep that loop spins (about a million ticks a test in a real
+    `amain()`), holding the GIL from the executor threads doing the engine's
+    record writes, so a test that should take a fraction of a second runs
+    into its own wait under coverage on a busy node."""
+
+    sleep = staticmethod(_real_asyncio_sleep)
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+
+def _uvicorn_server_module():
+    import uvicorn.server
+    return uvicorn.server
+
+
 def _patch_sleep_for_this_test() -> None:
     asyncio.sleep = _instant_sleep    # type: ignore[assignment]
+    _uvicorn_server_module().asyncio = _AsyncioWithRealSleep()
 
 
 @pytest.fixture(autouse=True)
 def _undo_instant_sleep_patches():
     yield
     asyncio.sleep = _real_asyncio_sleep    # type: ignore[assignment]
+    if "uvicorn.server" in sys.modules:
+        sys.modules["uvicorn.server"].asyncio = asyncio
 
 
 
