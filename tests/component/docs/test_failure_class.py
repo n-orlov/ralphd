@@ -6,13 +6,17 @@ One fixture directory per case under tests/data/failure_class/: `case.json` (the
 kind of block, whether the stage bound fired, and the class and case slug the case expects), `error.txt`
 (Jenkins' own error text), `log.txt` (the try's log) and, when the try wrote one, `junit-*.xml`. The
 reason the classifier prints starts with the case slug. The eight infrastructure cases the retry rule names
-are required to exist; the rest are what must never be read as infrastructure.
+are required to exist; the rest are what must never be read as infrastructure. Every pytest-made fixture
+(the xdist crashes, the timeouts, the plain failures) is the log and junit of a real pytest run with the
+lanes' flags (`-q -n 4 --dist loadfile --max-worker-restart=2 --timeout=N`, `timeout_method = thread`),
+with only the host name and paths replaced.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -119,3 +123,79 @@ def test_an_unknown_kind_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as stopped:
         fc.main(["--kind", "nope"])
     assert stopped.value.code == 2
+
+
+def _junit(tmp_path, *bodies: str):
+    """A junit file with one test case per body: '' passed, else an <error> with that text."""
+    cases = "".join(
+        f'<testcase classname="tests.test_a" name="test_{i}" time="0.0">'
+        + (f'<error message="failed on setup with &quot;x&quot;">{body}</error>' if body else "") + "</testcase>"
+        for i, body in enumerate(bodies))
+    path = tmp_path / "junit-1.xml"
+    path.write_text(f'<?xml version="1.0"?><testsuites><testsuite name="pytest">{cases}</testsuite></testsuites>')
+    return fc.read_junit([path])
+
+
+def _crash(worker: int, test: str) -> str:
+    return f"worker 'gw{worker}' crashed while running 'tests/test_{test}.py::test_x'"
+
+
+def test_a_crash_is_read_only_from_xdists_whole_crash_record(tmp_path):
+    junit = _junit(tmp_path, _crash(0, "a"), "def test_x():\n>  assert 0, " + repr(_crash(1, "b")), "")
+    assert junit.crashed == ("tests/test_a.py::test_x",)
+    assert junit.failed == 2
+
+
+def test_workers_crashing_under_different_tests_past_the_restart_limit_are_infrastructure(tmp_path):
+    for limit in (0, 1, 2, 5):
+        at = _junit(tmp_path, *(_crash(i, f"t{i}") for i in range(limit)), "")
+        past = _junit(tmp_path, *(_crash(i, f"t{i}") for i in range(limit + 1)), "")
+        cls, reason = fc.classify(status=1, junit=at, log="", error="", max_worker_restart=limit)
+        assert cls == "test", (limit, reason)
+        cls, reason = fc.classify(status=1, junit=past, log="", error="", max_worker_restart=limit)
+        assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), (limit, reason)
+
+
+def test_one_test_that_ends_its_worker_on_every_run_is_a_test_failure_however_many_workers_it_took(tmp_path):
+    # A test past --timeout under the thread method: its stack dump dies with the worker, so the only trace
+    # is xdist running it again on each replacement worker until --max-worker-restart is spent.
+    junit = _junit(tmp_path, _crash(0, "slow"), _crash(4, "slow"), _crash(5, "slow"), _crash(6, "other"))
+    cls, reason = fc.classify(status=1, junit=junit, log="", error="")
+    assert (cls, reason.split(":")[0]) == ("test", "test-crash"), reason
+    assert "tests/test_slow.py::test_x" in reason
+
+
+def test_printed_crash_lines_never_turn_a_failed_test_into_a_retry(tmp_path):
+    words = "\n".join(["[gw0] node down: Not properly terminated"] * 5
+                      + ["maximum crashed workers reached: 2", "xdist: maximum crashed workers reached: 2"])
+    failed = _junit(tmp_path, "def test_x():\n>  assert False\nE  AssertionError: maximum crashed workers reached", "")
+    assert fc.classify(status=1, junit=failed, log=words, error="")[0] == "test"
+    no_crash_record = _junit(tmp_path, "", "")
+    assert fc.classify(status=1, junit=no_crash_record, log="maximum crashed workers reached: 2", error="")[0] == "test"
+
+
+def test_node_down_lines_count_the_workers_that_crashed_between_tests_when_no_test_failed(tmp_path):
+    log = "..[gw0] node down: Not properly terminated\n[gw1] node down: Not properly terminated\n"
+    junit = _junit(tmp_path, _crash(2, "a"), "")
+    assert fc.classify(status=1, junit=junit, log=log, error="")[0] == "test"
+    log += "F[gw3] node down: Not properly terminated\n"
+    cls, reason = fc.classify(status=1, junit=junit, log=log, error="")
+    assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), reason
+
+
+def test_the_restart_limit_is_the_one_every_lane_passes_to_pytest():
+    found = {}
+    for rel in ("ci/jenkins-tier.sh", "ci/verify_task.py", "ci/mutation.py"):
+        for value in re.findall(r"--max-worker-restart=(\d+)", (REPO / rel).read_text()):
+            found.setdefault(int(value), []).append(rel)
+    assert set(found) == {fc.MAX_WORKER_RESTART}, found
+
+
+def test_the_restart_limit_is_a_command_line_setting(tmp_path, capsys):
+    crashes = _junit(tmp_path, _crash(0, "a"), _crash(1, "b"))
+    path = tmp_path / "junit-1.xml"
+    assert crashes.crashed
+    fc.main(["--junit", str(path), "--max-worker-restart", "1"])
+    assert capsys.readouterr().out.startswith("infrastructure\txdist-worker-crash: ")
+    fc.main(["--junit", str(path)])
+    assert capsys.readouterr().out.startswith("test\ttest-failure: ")

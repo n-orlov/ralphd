@@ -1,0 +1,24 @@
+bringing up nodes...
+bringing up nodes...
+
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_______________________________ test_says_crash ________________________________
+[gw0] linux -- Python 3.12.16 /workspace/.venv/bin/python
+
+    def test_says_crash():
+        print("[gw0] node down: Not properly terminated")
+        print("maximum crashed workers reached: 2")
+        print("worker gw0 crashed while running x")
+>       assert False, "maximum crashed workers reached: 2"
+E       AssertionError: maximum crashed workers reached: 2
+E       assert False
+
+tests/test_a.py:7: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[gw0] node down: Not properly terminated
+maximum crashed workers reached: 2
+worker gw0 crashed while running x
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_says_crash - AssertionError: maximum crashed wor...
+1 failed, 1 passed in 0.65s

@@ -1566,7 +1566,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 017: +1 module (test_failure_class.py, 33 nodes) and +9 nodes in test_jenkinsfile_gate_guard.py
     # (the retry runs only for an infrastructure failure) -> fast 12861.
     # T2a 017: +1 node in test_host_scripts_on_a_bare_agent.py (a lane keeps its log and exit status) -> fast 12862.
-    "fast": {"tests": 12862, "modules": 663},
+    # T2a 017 retry: +10 nodes in test_failure_class.py (3 real-pytest crash/assertion fixtures, 7 crash-record
+    # rules: xdist's own records, one test re-crashing is a test, the restart limit) -> fast 12872.
+    "fast": {"tests": 12872, "modules": 663},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1661,7 +1663,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 017: +1 module (test_failure_class.py, 33 nodes) and +9 nodes in test_jenkinsfile_gate_guard.py
     # (the retry runs only for an infrastructure failure) -> smoke 10746.
     # T2a 017: +1 node in test_host_scripts_on_a_bare_agent.py (a lane keeps its log and exit status) -> smoke 10747.
-    "smoke": {"tests": 10747, "modules": 532},
+    # T2a 017 retry: +10 nodes in test_failure_class.py (3 real-pytest crash/assertion fixtures, 7 crash-record
+    # rules: xdist's own records, one test re-crashing is a test, the restart limit) -> smoke 10757.
+    "smoke": {"tests": 10757, "modules": 532},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1986,7 +1990,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 017: +1 module (test_failure_class.py, 33 nodes) and +9 nodes in test_jenkinsfile_gate_guard.py
     # (the retry runs only for an infrastructure failure) -> component 11188.
     # T2a 017: +1 node in test_host_scripts_on_a_bare_agent.py (a lane keeps its log and exit status) -> component 11189.
-    "component": {"tests": 11189, "modules": 578},
+    # T2a 017 retry: +10 nodes in test_failure_class.py (3 real-pytest crash/assertion fixtures, 7 crash-record
+    # rules: xdist's own records, one test re-crashing is a test, the restart limit) -> component 11199.
+    "component": {"tests": 11199, "modules": 578},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

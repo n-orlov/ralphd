@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="2" time="0.570" timestamp="2026-12-10T10:02:02.388992+00:00" hostname="example.invalid"><testcase classname="tests.test_a" name="test_one" time="0.000" /><testcase classname="tests.test_a" name="test_says_crash" time="0.000"><failure message="AssertionError: maximum crashed workers reached: 2&#10;assert False">def test_says_crash():
+        print("[gw0] node down: Not properly terminated")
+        print("maximum crashed workers reached: 2")
+        print("worker gw0 crashed while running x")
+&gt;       assert False, "maximum crashed workers reached: 2"
+E       AssertionError: maximum crashed workers reached: 2
+E       assert False
+
+tests/test_a.py:7: AssertionError</failure></testcase></testsuite></testsuites>

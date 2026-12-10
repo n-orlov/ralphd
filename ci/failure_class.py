@@ -15,17 +15,32 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
     prepare-failed        Prepare's own node block failed (it runs no test)
     image-pull-failed     an image could not be pulled (a registry, a network or a rate limit)
     wheelhouse-failed     the wheelhouse could not be built, found or installed from
-    xdist-worker-crash    pytest-xdist gave up after `--max-worker-restart` crashed workers
+    xdist-worker-crash    more xdist workers crashed than `--max-worker-restart` allows, each under a
+                          different test
     no-junit              the try ended with no junit at all (none written, or none readable)
     bound-before-tests    the stage bound fired before any test ran
 
-Everything else is `test`: `test-timeout` (pytest-timeout ended a test), `test-failure` (any other failure,
-including a test failure whose output happens to mention a pull or a wheelhouse). The order below is the
-rule: a test that ran and failed is never disguised as infrastructure, so the markers that only make sense
-before the tests start are looked for only when no test case ran.
+Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (one test
+ended its xdist worker on more than one run), `test-failure` (any other failure, including a test failure
+whose output happens to mention a pull, a wheelhouse or a crashed worker). The order below is the rule: a
+test that ran and failed is never disguised as infrastructure, so the markers that only make sense before
+the tests start are looked for only when no test case ran.
+
+A worker crash is read from xdist's own records, never from words in the log: xdist writes one junit
+error per test a crashed worker was running, whose whole text is `worker 'gwN' crashed while running
+'<nodeid>'` (a test cannot make its own failure read exactly that; its traceback is in the text). Under
+`--dist loadfile` xdist runs a crashed worker's test again on the replacement worker. A test that ran
+past `--timeout` under pytest-timeout's `thread` method ends its worker with `os._exit` and loses its
+stack dump with the worker, so it shows as that one test crashing worker after worker until
+`--max-worker-restart` is spent: the same test in two or more crash records is `test-crash`. Workers that
+crashed under different tests, more of them than `--max-worker-restart` allows, are the node's fault
+(memory, a killed process): `xdist-worker-crash`. Without -q xdist also prints `[gwN] node down:` for a
+worker that crashed between tests; those lines are counted only when no test case failed, so no printed
+line can turn a failed test into a retry.
 
     ci/failure_class.py [--status N] [--junit FILE_OR_GLOB]... [--log FILE_OR_GLOB]...
                         [--error-file FILE] [--kind shard|lint|prepare|images|wheelhouse] [--bound]
+                        [--max-worker-restart N]
 
 --status      the exit status of the step that failed (Jenkins: `script returned exit code N`)
 --junit       junit XML files the try wrote (globs are expanded here); none found is `no junit`
@@ -34,6 +49,7 @@ before the tests start are looked for only when no test case ran.
 --kind        shard (default: a pytest lane), lint (a lane that writes no junit, so none is expected),
               or one of Prepare's own blocks (prepare, images, wheelhouse), which run no test
 --bound       the stage bound fired
+--max-worker-restart  the lane's pytest-xdist `--max-worker-restart` (default MAX_WORKER_RESTART, every lane's)
 
 Exit status 0 with the line on stdout; 2 for a usage error. Stdlib only.
 """
@@ -41,8 +57,10 @@ from __future__ import annotations
 
 import argparse
 import glob
+import re
 import sys
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,7 +93,12 @@ WHEELHOUSE = (
     "is not a complete wheelhouse", "cannot read the wheelhouse marker", "ci/jenkins-wheelhouse.sh:",
     "the lane has no wheelhouse", "No matching distribution found", "Could not find a version that satisfies",
 )
-XDIST_CRASH = ("maximum crashed workers reached",)
+# Every lane runs pytest with `--max-worker-restart=2` (ci/jenkins-tier.sh, ci/verify_task.py, ci/mutation.py).
+MAX_WORKER_RESTART = 2
+# xdist's crash record: the whole text of the junit error it writes for the test a crashed worker was running.
+CRASH_RECORD = re.compile(r"worker 'gw\d+' crashed while running '(?P<nodeid>[^\n]+)'")
+# xdist's own line for any crashed worker, printed even under -q (after the progress dots, or alone).
+NODE_DOWN = re.compile(r"^[.FEsxXp]*\[gw\d+\] node down: ", re.MULTILINE)
 # pytest-timeout's own words: a test that ran past `--timeout` is a test failure, even when it took its worker down.
 TEST_TIMEOUT = ("from pytest-timeout", "+ Timeout +")
 # pytest refused to start or broke while collecting: the tree is at fault, not the node.
@@ -93,11 +116,13 @@ class Junit:
     cases: int
     failed: int
     messages: tuple[str, ...]
+    crashed: tuple[str, ...] = ()  # the node id of each xdist crash record, one per crashed worker
 
 
 def read_junit(files: Iterable[Path]) -> Junit:
     n = bad = cases = failed = 0
     messages: list[str] = []
+    crashed: list[str] = []
     for path in files:
         n += 1
         try:
@@ -111,8 +136,11 @@ def read_junit(files: Iterable[Path]) -> Junit:
                 if child.tag in ("failure", "error"):
                     failed += 1
                     messages.append((child.get("message") or "") + " " + (child.text or "")[:400])
+                    record = CRASH_RECORD.fullmatch((child.text or "").strip())
+                    if record:
+                        crashed.append(record["nodeid"])
                     break
-    return Junit(n, bad, cases, failed, tuple(messages))
+    return Junit(n, bad, cases, failed, tuple(messages), tuple(crashed))
 
 
 def tail(path: Path) -> str:
@@ -133,7 +161,7 @@ def _hit(text: str, markers: Sequence[str]) -> str:
 
 
 def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: str = "shard",
-             bound: bool = False) -> tuple[str, str]:
+             bound: bool = False, max_worker_restart: int = MAX_WORKER_RESTART) -> tuple[str, str]:
     """The class and the reason (`<case>: <detail>`) of one failed try."""
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}")
@@ -157,8 +185,19 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     hit = _hit("\n".join(junit.messages) + "\n" + log, TEST_TIMEOUT)
     if hit:
         return test("test-timeout", f"a test ran past --timeout ({hit.strip()!r})")
-    if _hit(log, XDIST_CRASH):
-        return infra("xdist-worker-crash", "pytest-xdist gave up after --max-worker-restart crashed workers")
+    # Crashed xdist workers, from xdist's own records (see the module docstring).
+    if junit.crashed:
+        nodeid, runs = Counter(junit.crashed).most_common(1)[0]
+        if runs > 1:
+            return test("test-crash", f"{nodeid!r} ended its xdist worker on each of its {runs} runs (a test past "
+                        "--timeout under pytest-timeout's thread method ends its worker this way)")
+    crashes = len(junit.crashed)
+    if junit.failed == len(junit.crashed):
+        # No test failed on its own, so xdist's node-down lines may add the workers that crashed between tests.
+        crashes = max(crashes, len(NODE_DOWN.findall(log)))
+    if crashes > max_worker_restart:
+        return infra("xdist-worker-crash", f"{crashes} xdist workers crashed, each under a different test, more "
+                     f"than --max-worker-restart={max_worker_restart} allows")
     if junit.failed:
         return test("test-failure", f"{junit.failed} of {junit.cases} test cases failed")
     # No test failed. Before any test ran, the node's own faults are looked for.
@@ -201,6 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--error-file")
     ap.add_argument("--kind", choices=KINDS, default="shard")
     ap.add_argument("--bound", action="store_true")
+    ap.add_argument("--max-worker-restart", type=int, default=MAX_WORKER_RESTART)
     args = ap.parse_args(argv)
     error = ""
     if args.error_file:
@@ -210,7 +250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             error = ""
     log = "\n".join(tail(p) for p in _paths(args.log))
     cls, reason = classify(status=args.status, junit=read_junit(_paths(args.junit)), log=log, error=error,
-                           kind=args.kind, bound=args.bound)
+                           kind=args.kind, bound=args.bound, max_worker_restart=args.max_worker_restart)
     print(f"{cls}\t{' '.join(reason.split())}")
     return 0
 
