@@ -130,7 +130,7 @@ def test_a_mutant_whose_only_failing_test_failed_by_the_bound_is_a_timeout_not_a
     assert seen == expected
 
 
-def test_a_run_that_is_stopped_is_aborted_not_scored(tmp_path):
+def test_a_run_that_is_stopped_or_killed_for_memory_is_never_a_kill(tmp_path):
     stop = threading.Event()
     stop.set()
     forever = lambda tests: [sys.executable, "-c", "import threading; threading.Event().wait()"]  # noqa: E731
@@ -140,6 +140,10 @@ def test_a_run_that_is_stopped_is_aborted_not_scored(tmp_path):
     with pytest.raises(mutation.CleanPassStopped):  # the shard's clean pass is killed the same way
         mutation.clean_pass(tmp_path, tmp_path, ["t"], tmp_path / "junit.xml", stop=stop,
                             command=forever, poll=0.01)
+    # the kernel's OOM killer ends a run by SIGKILL: no test failed, so nothing caught the mutant
+    oom = lambda tests: [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]  # noqa: E731
+    run = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], command=oom)
+    assert (run.status, run.returncode) == ("suspicious", -9)
 
 
 class Pressure:
@@ -242,7 +246,8 @@ def _children_of(tmp_path, timing, peak_gb, memory_gib=6.0):
     return result, lines
 
 
-def test_a_shard_sizes_its_children_by_its_own_measured_child_not_the_planners_guess(tmp_path, capsys):
+def test_a_shard_sizes_its_children_by_its_measured_child_and_a_later_build_by_its_mutants_peak(
+        tmp_path, capsys):
     # (rss source, recorded GB, clean-pass peak GB) -> (children, child GB, source) on 6 GiB: 0.8 x 6 GiB over the child
     checkpoints = {
         # no plan entry: the 2.5 GB fallback would give 1 child; the clean pass's own 0.5 GB gives 9 -> 6
@@ -258,6 +263,40 @@ def test_a_shard_sizes_its_children_by_its_own_measured_child_not_the_planners_g
         sizing = [line for line in capsys.readouterr().out.splitlines() if line.startswith("mutation.py: shard:")]
         assert len(sizing) == 1 and f"children={expected[0]} " in sizing[0], name
         assert f"({expected[2]})" in sizing[0], name
+
+    # The clean pass is unmutated code; a mutant may use more memory. On a 1 GiB shard a 0.259 GB
+    # clean pass sizes 3 children (0.8 GiB / 0.259), but the mutants then peak at 0.431 GB, where the
+    # same formula allows 1. The result records the larger peak, `plan --from` makes it the area's
+    # figure, and the next build sizes by it, not by its own clean pass.
+    peak = {"gb": 0.259}
+
+    def runner(*args, **kwargs):
+        peak["gb"] = 0.431  # what the mutant's run measured: more than the clean pass
+        return mutation.MutantRun("killed", 1, "")
+
+    def shard(root: Path, timing):
+        root.mkdir(parents=True)
+        return mutation.run_shard(
+            root, _area(root), 0, 5, timing=timing, memory=(1 * GIB, "cgroup"),
+            watchdog=mutation.StallWatchdog(root / "absent", log=lambda line: None),
+            clean=lambda root, tree, tests, junit, *, stop: (1.0, {}), runner=runner,
+            peak_gb=lambda: peak["gb"], progress_log=lambda line: None)
+
+    first = shard(tmp_path / "estimate-first", mutation.AreaTiming(1.0, 1.0, 2.5, "plan", "plan", "fallback"))
+    assert (first["max_children"], first["child_rss_gb"], first["child_rss_source"]) == (3, 0.259, "clean pass")
+    assert first["measured"]["peak_child_rss_gb"] == 0.431, "the recorded peak is taken after the mutants ran"
+
+    build = tmp_path / "estimate-build" / "mutation"
+    build.mkdir(parents=True)
+    (build / "spend.json").write_text(json.dumps(mutation.merge_results([first])))
+    plan_file = tmp_path / "estimate-plan.json"
+    mutation.rewrite_plan(plan_file, build.parent)
+    timing = mutation.area_timing(tmp_path, "spend", mutation.read_plan(plan_file), {})
+    assert (timing.peak_rss_gb, timing.rss_source) == (0.431, "plan")
+
+    peak["gb"] = 0.259  # the next build's clean pass measures the same small figure again
+    second = shard(tmp_path / "estimate-second", timing)
+    assert (second["max_children"], second["child_rss_gb"], second["child_rss_source"]) == (1, 0.431, "plan")
 
 
 def test_a_stalled_shard_exits_with_the_infrastructure_status_and_writes_no_result(

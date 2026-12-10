@@ -877,13 +877,17 @@ is smaller (then it is one shard). A target that cannot hold that is refused wit
 would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
 its own limits and never takes them by hand: mutmut's children are the node's memory (the cgroup limit, else
 `MemAvailable`) times 0.8 over the area's peak child memory, clamped to 1-6 (the plan's recorded figure; an
-area with none is sized by the peak of the shard's own clean pass, which is one process over every covering
-test and so bounds a mutant's run, and only without either by the stated 2.5 GB; the shard prints one
-`mutation.py: shard:` line with the children, memory, child size and where each came from); each test runs under a bound of
-four times the slowest clean-pass duration of the shard's tests, between 10 s and 120 s (the gate's
-`--timeout=120` does not change); and when the node's memory pressure (`/proc/pressure/memory`, `full
-avg10`) stays at or above 50 % for three samples ten seconds apart, the shard stops with exit status 75,
-which is an infrastructure failure: twoTries runs it once more on another node.
+area with none is sized by the peak of the shard's own clean pass, and only without either by the stated
+2.5 GB; the shard prints one `mutation.py: shard:` line with the children, memory, child size and where each
+came from). The clean-pass peak is an estimate of a mutant's run, not a bound: a mutant's code can use
+more memory than the unmutated code. So the result's `peak_child_rss_gb` is the peak over the clean pass
+and every mutant's run, which `plan --from` records as the area's figure for later builds; a mutant run
+the kernel kills for memory ends by a signal and is `suspicious`, never a kill; and memory pressure trips
+the memory-stall watchdog. Each test runs under a bound of four times the slowest clean-pass duration of the
+shard's tests, between 10 s and 120 s (the gate's `--timeout=120` does not change). When the node's memory
+pressure (`/proc/pressure/memory`, `full avg10`) stays at or above 50 % for three samples ten seconds
+apart, the shard stops with exit status 75, which is an infrastructure failure: twoTries runs it once
+more on another node.
 
 twoTries here is the mutation job's own copy, not the gate's classified one: it runs a failed first try once more
 on another agent whatever failed, except a node block that fails because the tools refused the request (exit

@@ -101,9 +101,12 @@ below already runs during that pass. Then:
 
 * `max_children` is the shard's memory (the cgroup limit, else `MemAvailable`) x 0.8 over the area's
   peak child RSS (GB is 2**30 bytes), rounded down and clamped to 1-6. The child RSS is the plan's
-  `peak_rss_gb`; an area with no plan entry uses the peak of the shard's own clean pass (one process
-  over every covering test, so an upper bound of one mutant's run), and only a clean pass that
-  measured nothing falls back to 2.5. It is never given by hand; it is in the result with the memory,
+  `peak_rss_gb`; an area with no plan entry uses the peak of the shard's own clean pass, and only a
+  clean pass that measured nothing falls back to 2.5. The clean-pass peak is an estimate of one
+  mutant's run, not a bound: mutated code may use more memory. The result's `measured`
+  `peak_child_rss_gb` is the peak over the clean pass and every mutant's run, so `plan --from`
+  gives later builds the larger figure; a mutant run killed by a signal (the kernel's OOM killer)
+  is `suspicious`, never a kill. It is never given by hand; it is in the result with the memory,
   its source, the child RSS and its source (`child_rss_source`: plan, clean pass or fallback), and
   one console line `mutation.py: shard: ...` prints them with the node's CPU count.
 * the per-test bound is 4x the slowest clean-pass duration of the covering tests, clamped to 10-120 s,
@@ -1564,8 +1567,9 @@ def max_children(memory_bytes: int, child_gb: float) -> int:
 def child_rss(timing: AreaTiming, peak_gb) -> tuple[float, str]:
     """The peak RSS of one mutmut child that sizes `max_children`, in GB, and where it came from:
     the plan's recorded figure when the area has one, else the peak of the shard's own clean pass
-    (one pytest process over every covering test, so an upper bound of a mutant's run, which runs a
-    subset of them), else the stated fallback. The fallback is a guess that serves the planner before
+    (one pytest process over every covering test: an estimate of a mutant's run, not a bound, since
+    mutated code may use more memory; the shard's measured peak, taken after its mutants ran, is
+    what `plan --from` records), else the stated fallback. The fallback is a guess that serves the planner before
     any build has measured the area; a shard that has measured its own child never sizes itself by
     the guess."""
     if timing.rss_source == "plan":
