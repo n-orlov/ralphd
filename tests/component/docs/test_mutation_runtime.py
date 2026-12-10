@@ -315,6 +315,7 @@ class FakeTicker:
         self.clock, self.asked, self.queue = clock, [], queue.Queue()
         self.lines: list[str] = []
         self.printed = threading.Condition()
+        self.closed = False
 
     def log(self, line: str) -> None:
         with self.printed:
@@ -334,6 +335,7 @@ class FakeTicker:
                 "the heartbeat printed no progress line"
 
     def close(self) -> None:
+        self.closed = True
         self.queue.put(None)
 
 
@@ -410,17 +412,32 @@ def test_a_shard_stopped_before_its_last_mutant_does_not_claim_done(tmp_path):
     def clean_ok(root, tree, tests, junit, *, stop):
         return 1.0, {}
 
-    # checkpoint: (clean pass, mutant runner, error the shard raises, done on the last line)
+    def clean_returns_after_the_stall(root, tree, tests, junit, *, stop):
+        # the stall trips as the clean pass finishes: it returns normally, with the shard stopped
+        assert stop.wait(30)
+        return 1.0, {}
+
+    class TrippedWatchdog(mutation.StallWatchdog):
+        def watch(self, sleep, stop=None) -> bool:
+            return True  # the stall holds at the first sample
+
+    # checkpoint: (clean pass, mutant runner, error the shard raises, done on the last line, watchdog)
+    absent = tmp_path / "absent"
     checkpoints = {
-        "stopped by its stop event": (clean_ok, stopped_under_the_mutant, None, "0"),
-        "a mutant run raised": (clean_ok, no_child_process, BlockingIOError, "3"),
-        "the clean pass raised": (clean_pass_error, no_child_process, OSError, "0"),
+        "stopped by its stop event": (clean_ok, stopped_under_the_mutant, None, "0",
+                                      mutation.StallWatchdog),
+        "a mutant run raised": (clean_ok, no_child_process, BlockingIOError, "3",
+                                mutation.StallWatchdog),
+        "the clean pass raised": (clean_pass_error, no_child_process, OSError, "0",
+                                  mutation.StallWatchdog),
+        "the stall tripped as the clean pass returned": (
+            clean_returns_after_the_stall, no_child_process, mutation.ShardStalled, "0", TrippedWatchdog),
     }
-    for name, (clean, runner, error, done) in checkpoints.items():
+    for name, (clean, runner, error, done, watchdog) in checkpoints.items():
         clock = ProgressClock()
         ticker = FakeTicker(clock)
         shard = {"timing": TIMING, "memory": (int(2.5 * GIB), "MemAvailable"),
-                 "watchdog": mutation.StallWatchdog(tmp_path / "absent", log=lambda line: None),
+                 "watchdog": watchdog(absent, log=lambda line: None),
                  "clean": clean, "runner": runner, "peak_gb": lambda: 1.0, "clock": clock,
                  "ticker": ticker, "progress_log": ticker.log}
         out = _area(tmp_path / name.replace(" ", "-"))
@@ -431,3 +448,4 @@ def test_a_shard_stopped_before_its_last_mutant_does_not_claim_done(tmp_path):
                 mutation.run_shard(tmp_path, out, 0, 5, **shard)
         last = _fields(ticker.lines[-1])
         assert (last["phase"], last["done"], last["total"]) == ("stopped", done, "4"), name
+        assert ticker.closed, f"{name}: the heartbeat outlived the shard"

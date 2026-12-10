@@ -1771,6 +1771,9 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         if covering:
             setup_seconds, durations = clean(root, out / "mutants", covering, out / "clean-junit.xml",
                                              stop=stop)
+        # a stall found as the clean pass returns ends the heartbeat like any other early end: the
+        # check is inside the `try`, so the heartbeat thread never outlives the shard
+        raise_if_stalled()
     except BaseException:
         # a stall during setup is the infrastructure failure, whatever the clean pass then did
         stop.set()
@@ -1780,7 +1783,6 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         progress.emit("stopped")
         raise_if_stalled()
         raise
-    raise_if_stalled()
     progress.emit("running")
     bound = per_test_bound([durations.get(t, 0.0) for t in covering])
     outcomes: dict[str, str] = {}
