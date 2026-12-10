@@ -511,6 +511,20 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
   `ci/mutation-plan.json` from an archived build); `shards` records each shard's children and per-test
   bound.
 
+A shard prints its own progress to the console of its `mutation-<area>-<n>` lane, so a running build
+can be read without waiting for its results:
+
+    mutation.py: progress: spend 1204/2547 mutants killed=1010 survived=170 timeout=9 uncovered=15 elapsed=0:41:07 phase=running
+
+The line gives the mutants run so far of the mutants the shard will run (`done/total`), how they were
+scored so far, the time since the shard started and its phase: `setup` (the clean pass, before the
+first mutant), `running`, then `done` on the last line, where `done` equals `total`. A phase of `stopped`
+on the last line means the shard was stopped by its memory-stall watchdog before it finished. The line
+repeats every `PROGRESS_INTERVAL` seconds (60, in `ci/mutation.py`; never more than 300) whether or
+not a mutant finished in between, so a count that does not move is a slow stretch but a console that
+prints nothing for more than two intervals is hung, not slow: look at the shard's processes and the
+node, not at its estimate. `seconds_per_mutant` in `measured` is the shard's wall time over its mutants.
+
 A surviving mutant is a statement: this change to the source passes every covering test. Read the
 survivors of a file before concluding a test is redundant.
 

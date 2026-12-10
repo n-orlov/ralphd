@@ -1520,6 +1520,7 @@ PRESSURE_FILE = "/proc/pressure/memory"
 STALL_PERCENT = 50.0
 STALL_SAMPLES = 3
 STALL_INTERVAL = 10.0
+PROGRESS_INTERVAL = 60.0  # seconds: a shard prints a progress line at least this often (at most 300)
 INFRASTRUCTURE_EXIT = 75  # EX_TEMPFAIL: the shard did not fail on its tests, the node stalled
 INFRASTRUCTURE_MARKER = "mutation.py: infrastructure failure"
 SHARD_SCHEMA = 1
@@ -1656,6 +1657,60 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     return seconds, junit_durations(junit, root)
 
 
+class Ticker:
+    """The heartbeat's wait: `wait(seconds)` returns True once `close()` has been called, False after
+    `seconds` have passed. A test injects one that never waits."""
+
+    def __init__(self) -> None:
+        self._closed = threading.Event()
+
+    def wait(self, seconds: float) -> bool:
+        return self._closed.wait(seconds)
+
+    def close(self) -> None:
+        self._closed.set()
+
+
+class Progress:
+    """The shard's progress line, printed to the shard's console (so Jenkins shows it): mutants done
+    of total, the killed/survived/timeout/uncovered counts so far, the time since the shard began
+    and the phase. `heartbeat` prints one every `PROGRESS_INTERVAL` seconds even when no mutant
+    finished, so a shard silent for more than two intervals is hung, not slow."""
+
+    def __init__(self, area: str, total: int, *, clock=time.monotonic, log=None) -> None:
+        self.area, self.total, self.clock = area, total, clock
+        self.log = log or (lambda line: print(line, flush=True))
+        self.began = clock()
+        self.counts = {"killed": 0, "survived": 0, "timeout": 0, "uncovered": 0}
+        self.done = 0
+        self.phase = "setup"
+        self._lock = threading.Lock()
+
+    def record(self, status: str) -> None:
+        key = "uncovered" if status in ("no tests", "uncovered") else status
+        with self._lock:
+            self.done += 1
+            if key in self.counts:
+                self.counts[key] += 1
+
+    def line(self) -> str:
+        seconds = int(self.clock() - self.began)
+        hours, rest = divmod(seconds, 3600)
+        counts = " ".join(f"{name}={count}" for name, count in self.counts.items())
+        return (f"mutation.py: progress: {self.area} {self.done}/{self.total} mutants {counts} "
+                f"elapsed={hours}:{rest // 60:02d}:{rest % 60:02d} phase={self.phase}")
+
+    def emit(self, phase: str | None = None) -> None:
+        with self._lock:
+            if phase:
+                self.phase = phase
+            self.log(self.line())
+
+    def heartbeat(self, ticker: Ticker) -> None:
+        while not ticker.wait(PROGRESS_INTERVAL):
+            self.emit()
+
+
 def _peak_child_gb() -> float:
     import resource
     return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024)  # KiB -> GiB
@@ -1663,14 +1718,17 @@ def _peak_child_gb() -> float:
 
 def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTiming,
               memory: tuple[int, str] | None = None, watchdog: StallWatchdog | None = None,
-              clean=None, runner=None, clock=time.monotonic, peak_gb=None, sleep=None) -> dict:
+              clean=None, runner=None, clock=time.monotonic, peak_gb=None, sleep=None,
+              ticker: Ticker | None = None, progress_log=None) -> dict:
     """Run mutants `start` .. `start + count` of the area manifest in `out` and return the result.
 
     The children count and the per-test bound are computed here, never given, and both are in the
     result. The watchdog starts before the shard's setup, so it watches the clean pass as well as
     the mutants; `sleep(seconds)` is its wait between samples (default: a wait that the shard's
     end cuts short). Raises ShardStalled when the watchdog trips, during the clean pass or the
-    mutants (no result is written for a stalled shard)."""
+    mutants (no result is written for a stalled shard). A progress line goes to `progress_log` (the
+    console) at least every `PROGRESS_INTERVAL` seconds, waited by `ticker`, from before the setup
+    to the last mutant."""
     root, out = Path(root), Path(out)
     clean, runner, peak_gb = clean or clean_pass, runner or run_mutant, peak_gb or _peak_child_gb
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -1680,6 +1738,11 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     function = lambda mutant: mutant["id"].rpartition("__mutmut_")[0]  # noqa: E731
     runnable = [m for m in chosen if not m.get("string_literal") and by_function.get(function(m))]
     covering = sorted({t for m in runnable for t in by_function[function(m)]})
+    progress = Progress(manifest["area"], len(runnable), clock=clock, log=progress_log)
+    ticker = ticker or Ticker()
+    beat = threading.Thread(target=progress.heartbeat, args=(ticker,), daemon=True)
+    beat.start()
+    progress.emit()
 
     memory_bytes, memory_source = memory or shard_memory()
     children = max_children(memory_bytes, timing.peak_rss_gb)
@@ -1709,10 +1772,12 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     except BaseException:
         # a stall during setup is the infrastructure failure, whatever the clean pass then did
         stop.set()
+        ticker.close()
         watcher.join(timeout=5)
         raise_if_stalled()
         raise
     raise_if_stalled()
+    progress.emit("running")
     bound = per_test_bound([durations.get(t, 0.0) for t in covering])
     outcomes: dict[str, str] = {}
 
@@ -1725,6 +1790,7 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
                         command=lambda t: pytest_command(t, per_test_timeout=bound))
         if result.status != "aborted":
             outcomes[mutant["id"]] = result.status
+            progress.record(result.status)
 
     from concurrent.futures import ThreadPoolExecutor
     began = clock()
@@ -1733,7 +1799,10 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
             list(pool.map(one, runnable))
     finally:
         stop.set()
+        ticker.close()
         watcher.join(timeout=5)
+        beat.join(timeout=5)
+        progress.emit("done" if progress.done == progress.total else "stopped")
     elapsed = clock() - began
     raise_if_stalled()
 

@@ -1572,7 +1572,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # nears the 120-s bound; gate build 42 timed it out on a loaded agent) -> fast 12875.
     # T2a 017 retry 2: +4 nodes in test_failure_class.py (the four-workers-at-once timeout fixture, its named
     # test over both worker-killing timeout fixtures, one more crash rule) -> fast 12879.
-    "fast": {"tests": 12879, "modules": 663},
+    # Task 036: +2 tests in tests/component/docs/test_mutation_runtime.py (the shard's progress lines) -> fast 12881.
+    "fast": {"tests": 12881, "modules": 663},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1673,7 +1674,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # nears the 120-s bound; gate build 42 timed it out on a loaded agent) -> smoke 10760.
     # T2a 017 retry 2: +4 nodes in test_failure_class.py (the four-workers-at-once timeout fixture, its named
     # test over both worker-killing timeout fixtures, one more crash rule) -> smoke 10764.
-    "smoke": {"tests": 10764, "modules": 532},
+    # Task 036: +2 tests in tests/component/docs/test_mutation_runtime.py (the shard's progress lines) -> smoke 10766.
+    "smoke": {"tests": 10766, "modules": 532},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2004,7 +2006,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # nears the 120-s bound; gate build 42 timed it out on a loaded agent) -> component 11202.
     # T2a 017 retry 2: +4 nodes in test_failure_class.py (the four-workers-at-once timeout fixture, its named
     # test over both worker-killing timeout fixtures, one more crash rule) -> component 11206.
-    "component": {"tests": 11206, "modules": 578},
+    # Task 036: +2 tests in tests/component/docs/test_mutation_runtime.py (the shard's progress lines) -> component 11208.
+    "component": {"tests": 11208, "modules": 578},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

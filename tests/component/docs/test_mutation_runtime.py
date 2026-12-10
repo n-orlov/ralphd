@@ -303,3 +303,104 @@ def test_the_watchdog_watches_the_clean_pass_of_the_shard_setup(tmp_path, script
         assert run()["per_test_bound"] == 10.0
         assert watchdog.streak == 0 and ran  # the low sample reset the streak; the shard ran on
 
+
+
+class FakeTicker:
+    """The progress heartbeat's wait, driven by the test: `tick()` makes one interval pass at once
+    (the clock moves on, the heartbeat wakes and prints) and `close()` ends the heartbeat. Nothing
+    waits for real time."""
+
+    def __init__(self, clock: "ProgressClock") -> None:
+        import queue
+        self.clock, self.asked, self.queue = clock, [], queue.Queue()
+        self.lines: list[str] = []
+        self.printed = threading.Condition()
+
+    def log(self, line: str) -> None:
+        with self.printed:
+            self.lines.append(line)
+            self.printed.notify_all()
+
+    def wait(self, seconds: float) -> bool:
+        self.asked.append(seconds)
+        return self.queue.get() is None
+
+    def tick(self) -> None:
+        with self.printed:
+            before = len(self.lines)
+            self.clock.now += mutation.PROGRESS_INTERVAL
+            self.queue.put(True)
+            assert self.printed.wait_for(lambda: len(self.lines) > before, timeout=30), \
+                "the heartbeat printed no progress line"
+
+    def close(self) -> None:
+        self.queue.put(None)
+
+
+class ProgressClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _fields(line: str) -> dict[str, str]:
+    assert line.startswith("mutation.py: progress: spend ")
+    done, _, total = line.split()[3].partition("/")
+    return {"done": done, "total": total} | dict(p.split("=") for p in line.split() if "=" in p)
+
+
+def test_a_shard_prints_progress_lines_with_a_heartbeat_and_a_last_line_with_done_equal_total(tmp_path):
+    out = _area(tmp_path)
+    clock = ProgressClock()
+    ticker = FakeTicker(clock)
+    statuses = {1: "killed", 2: "survived", 3: "timeout", 5: "no tests"}
+
+    def clean(root, tree, tests, junit, *, stop):
+        ticker.tick()  # a long setup still prints, with nothing done
+        return 7.5, {"tests/unit/test_p.py::test_a": 5.0}
+
+    def runner(root, tree, mutant_id, tests, **kwargs):
+        number = int(mutant_id.rpartition("_")[2])
+        if number == 3:  # two intervals pass with no mutant finishing
+            ticker.tick()
+            ticker.tick()
+        clock.now += 5.0
+        return mutation.MutantRun(statuses[number], None, "")
+
+    mutation.run_shard(tmp_path, out, 0, 5, timing=TIMING, memory=(int(2.5 * GIB), "MemAvailable"),
+                       watchdog=mutation.StallWatchdog(tmp_path / "absent", log=lambda line: None),
+                       clean=clean, runner=runner, peak_gb=lambda: 1.0, clock=clock, ticker=ticker,
+                       progress_log=ticker.log)
+    assert 0 < mutation.PROGRESS_INTERVAL <= 300
+    assert set(ticker.asked) == {mutation.PROGRESS_INTERVAL}  # the heartbeat waits one interval at a time
+
+    shown = [_fields(line) for line in ticker.lines]
+    counts = ("done", "killed", "survived", "timeout", "uncovered")
+    # start, setup heartbeat, running; two heartbeats while mutant 3 runs; the last line
+    assert [tuple(f[k] for k in counts) for f in shown] == [
+        ("0", "0", "0", "0", "0"), ("0", "0", "0", "0", "0"), ("0", "0", "0", "0", "0"),
+        ("2", "1", "1", "0", "0"), ("2", "1", "1", "0", "0"), ("4", "1", "1", "1", "1")]
+    assert all(f["total"] == "4" for f in shown)
+    assert [f["phase"] for f in shown] == ["setup", "setup", "running", "running", "running", "done"]
+    assert [f["elapsed"] for f in shown] == [
+        "0:00:00", "0:01:00", "0:01:00", "0:02:10", "0:03:10", "0:03:20"]
+    assert shown[-1]["done"] == shown[-1]["total"]
+
+
+def test_a_shard_stopped_before_its_last_mutant_does_not_claim_done(tmp_path):
+    out = _area(tmp_path)
+    clock = ProgressClock()
+    ticker = FakeTicker(clock)
+
+    def runner(root, tree, mutant_id, tests, *, stop, **kwargs):
+        stop.set()  # the shard is stopped under the mutant
+        return mutation.MutantRun("aborted", None, "")
+
+    mutation.run_shard(tmp_path, out, 0, 5, timing=TIMING, memory=(int(2.5 * GIB), "MemAvailable"),
+                       watchdog=mutation.StallWatchdog(tmp_path / "absent", log=lambda line: None),
+                       clean=lambda *a, **k: (1.0, {}), runner=runner, peak_gb=lambda: 1.0,
+                       clock=clock, ticker=ticker, progress_log=ticker.log)
+    last = _fields(ticker.lines[-1])
+    assert last["phase"] == "stopped" and last["done"] == "0" and last["total"] == "4"
