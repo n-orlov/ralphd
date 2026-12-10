@@ -353,7 +353,7 @@ tool steps do. The cases:
 | `infrastructure` | `prepare-failed` | Prepare's own node block failed (it runs no test) |
 | `infrastructure` | `image-pull-failed` | an image could not be pulled (that block of Prepare, or the pull's own error before any test ran) |
 | `infrastructure` | `wheelhouse-failed` | the wheelhouse could not be built, found or installed from (that block of Prepare, or its error before any test ran) |
-| `infrastructure` | `xdist-worker-crash` | more xdist workers were lost than `--max-worker-restart` allows (2 in every lane) and no test ran past `--timeout`: workers that held no test (no test case failed), or workers lost under more different tests than the limit, none of which left a `test-timeout` record. Read from the plugin's `summary` record in the junit (see below) |
+| `infrastructure` | `xdist-worker-crash` | more xdist workers were lost than `--max-worker-restart` allows (2 in every lane), from more independent causes than the limit, and no test ran past `--timeout`: each different test a worker died under counts once and each worker lost holding no test counts once, and no `test-timeout` record was left. Read from the plugin's `summary` record in the junit (see below) |
 | `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case, whatever its log says: pytest that never started (a conftest that does not import, an option it refuses, an internal error) writes no junit either, so that try runs once more on another node and fails there again |
 | `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
 | `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (its `disk budget exceeded` line, see "The mutation job"), or its disk check failed before it started, and no test case failed |
@@ -391,8 +391,9 @@ is not this session's. `tests/e2e/test_xdist_evidence_session.py` starts real qu
 `test-timeout` records, four workers killed by a signal leave four `worker-down` records over the limit and no
 `test-timeout`, and an assertion whose text is a record leaves nothing. Each session's junit and log are then handed to
 `ci/failure_class.py`: four independent kills past the limit are `infrastructure`, timeouts are `test` however many workers
-went down with them (also with a kill beside them), and a kill within the limit or one test that ends its worker on every
-run is a `test` crash.
+went down with them (also with a kill beside them), workers killed under different tests together with idle workers lost
+past the limit are `infrastructure`, and a kill within the limit or one test that ends its worker on every run is a `test`
+crash.
 
 The order is the rule, so that a test failure is never disguised as infrastructure: Jenkins' own error text
 comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a worker lost under a
@@ -416,9 +417,12 @@ reads what `ci/xdist_evidence.py` put in the junit, and only the records whose `
 - any `test-timeout` record: a test ran past `--timeout`, so the try is `test-timeout`, however many workers it
   took down and even when the junit labels the tests as crashes; a test that timed out is never run again.
 - crash records with no `test-timeout` record, when the `summary` says the limit was exceeded, no other test case
-  failed and the workers were lost under more different tests than the limit allows: `xdist-worker-crash`. A
-  node that kills four workers under four tests is the node's fault, and the rerun is on another one. One test
-  that ends its worker on every run, or a loss within the limit, stays a `test-crash`.
+  failed and the independent losses outnumber the limit: `xdist-worker-crash`. The independent losses are the
+  different tests the workers died under (one test lost on several runs counts once) plus the workers lost
+  holding no test (the `summary`'s `down` less the crash records), so two workers lost under two tests beside
+  one idle worker lost are three, past a limit of 2. A node that kills workers under tests and idle ones alike
+  is the node's fault, and the rerun is on another one. One test that ends its worker on every run, or a loss
+  within the limit, stays a `test-crash`.
 - no crash record and no failed test case: the `summary`'s `down` against its `limit` (the log's `[gwN] node
   down:` lines only when the lane did not load the plugin).
 

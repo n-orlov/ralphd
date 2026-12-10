@@ -16,8 +16,9 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
     image-pull-failed     an image could not be pulled (a registry, a network or a rate limit)
     wheelhouse-failed     the wheelhouse could not be built, found or installed from
     xdist-worker-crash    more xdist workers were lost than `--max-worker-restart` allows and no test ran past
-                          `--timeout`: workers that held no test, or workers lost under more different tests than
-                          the limit with no `test-timeout` record (ci/xdist_evidence.py)
+                          `--timeout`, from more independent causes than the limit: each different test a worker
+                          died under counts once, each worker lost holding no test counts once, and there is no
+                          `test-timeout` record (ci/xdist_evidence.py)
     no-junit              the try ended with no junit at all (none written, or none readable), whatever the log
                           says: pytest that refused to start (a conftest that does not import, an unknown option,
                           an internal error) writes none either, so it is run once more and fails again there
@@ -45,8 +46,9 @@ properties whose `token` is the file's `ralphd.evidence.session`, never a word o
 
 * a `test-timeout` record: a test ran past `--timeout`, however many workers that took down: `test-timeout`;
 * crash records and no `test-timeout` record, the `summary` over the limit, no other failed test case and more
-  different tests lost than the limit allows: the node lost them, `xdist-worker-crash`; one test that ends its
-  worker on every run, or a loss within the limit, is `test-crash`;
+  independent losses than the limit allows -- the different tests lost under, plus the workers lost holding no
+  test (the summary's `down` less the crash records) -- the node lost them, `xdist-worker-crash`; one test that
+  ends its worker on every run (one cause), or a loss within the limit, is `test-crash`;
 * no failed test case: the `summary`'s `down` against its `limit` (the log's `[gwN] node down:` lines count only
   for a try whose junit has no summary, i.e. a lane that did not load the plugin), `xdist-worker-crash`.
 
@@ -249,11 +251,15 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
         tests = Counter(junit.crashed)
         nodeid, runs = tests.most_common(1)[0]
         limit = evidence.get("limit") if evidence else None
+        # The independent causes of the losses: each different test a worker died under (a test that ends its
+        # worker on every run is one cause however often xdist ran it again), and each worker that went down
+        # holding no test (the summary's `down` less the crash records: only the node can have taken those).
+        idle = max(0, int(evidence.get("down") or 0) - len(junit.crashed)) if evidence else 0
         if (evidence and evidence.get("exceeded") and isinstance(limit, int) and junit.failed == len(junit.crashed)
-                and len(tests) > limit):
+                and len(tests) + idle > limit):
             return infra("xdist-worker-crash", f"{evidence.get('down')} xdist workers were lost, under {len(tests)} "
-                         f"different tests and none of them ran past --timeout, more than --max-worker-restart="
-                         f"{limit} allows")
+                         f"different tests and {idle} holding no test, none of them past --timeout: more independent "
+                         f"losses than --max-worker-restart={limit} allows")
         return test("test-crash", f"{len(junit.crashed)} xdist worker(s) died running {len(tests)} test(s), "
                     f"{nodeid!r} on {runs} run(s)")
     if junit.failed:

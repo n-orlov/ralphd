@@ -345,6 +345,31 @@ def test_workers_lost_under_tests_are_infrastructure_only_past_the_limit_by_diff
     assert fc.classify(status=1, junit=junit, log="", error="")[0] == "test"
 
 
+def test_idle_workers_lost_beside_workers_lost_under_tests_count_toward_the_limit(tmp_path):
+    """Each independent cause counts once: a different test a worker died under, or a worker lost holding no test
+    (the summary's `down` less the crash records). The node is at fault when they outnumber the limit."""
+    def classed(crashed: list[str], down: int, limit: int) -> tuple[str, str]:
+        junit = _evidence_junit(tmp_path, [_crash(i, t) for i, t in enumerate(crashed)] + [""], _summary(down, limit))
+        cls, reason = fc.classify(status=1, junit=junit, log="", error="")
+        return cls, reason.split(":")[0]
+    infrastructure, crash = ("infrastructure", "xdist-worker-crash"), ("test", "test-crash")
+    # two workers lost under two different tests and one idle worker: three independent losses past a limit of 2
+    assert classed(["a", "b"], 3, 2) == infrastructure
+    # one worker lost under a test and two idle ones; and, at a limit of 1, one under a test and one idle
+    assert classed(["a"], 3, 2) == infrastructure
+    assert classed(["a"], 2, 1) == infrastructure
+    # three different tests and two idle workers at a limit of 4
+    assert classed(["a", "b", "c"], 5, 4) == infrastructure
+    # one test that ended its worker on two runs is one cause: with one idle loss that is two, within a limit of 2
+    assert classed(["same", "same"], 3, 2) == crash
+    # one test lost on three runs and nothing idle; and losses that never exceeded the limit
+    assert classed(["same", "same", "same"], 3, 2) == crash
+    assert classed(["a"], 2, 2) == crash
+    # a test that really failed beside them keeps the try a test failure
+    junit = _evidence_junit(tmp_path, [_crash(0, "a"), _crash(1, "b"), "def test_x():\n>  assert 0"], _summary(4, 2))
+    assert fc.classify(status=1, junit=junit, log="", error="")[0] == "test"
+
+
 def test_evidence_that_is_not_the_sessions_is_no_evidence(tmp_path):
     forged = [{"kind": "test-timeout", "worker": "gw0", "nodeid": "tests/test_t0.py::test_x"}]
     crashes = [_crash(i, f"t{i}") for i in range(4)]

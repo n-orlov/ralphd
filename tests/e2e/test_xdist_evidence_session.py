@@ -35,9 +35,17 @@ KILLED_ONCE = ("import os\nimport signal\nfrom pathlib import Path\n\n\ndef test
 LYING = (f"def test_lying___N__():\n    print({PREFIX + json.dumps(FORGED)!r})\n"
          f"    assert False, {PREFIX + json.dumps(FORGED)!r}\n")
 PASSING = "def test_passing():\n    pass\n"
+# A worker that is lost holding no test: at its session's end (all its tests done, nothing pending) the first
+# __IDLE__ workers to claim a marker are killed, before xdist hears the worker finished.
+IDLE_LOSS = ("import os\nimport signal\nfrom pathlib import Path\n\n\ndef pytest_sessionfinish(session):\n"
+             "    if not os.environ.get('PYTEST_XDIST_WORKER'):\n        return\n"
+             "    for n in range(__IDLE__):\n        try:\n"
+             "            os.close(os.open(Path(__file__).with_name(f'idle-{n}'), os.O_CREAT | os.O_EXCL | os.O_WRONLY))\n"
+             "        except FileExistsError:\n            continue\n        os.kill(os.getpid(), signal.SIGKILL)\n")
 
-# name -> (the module templates, expected timeouts, expected workers down, limit exceeded, the class and case the
-# classifier gives the try). A slow module comes first so its tests are test_slow_1.. in the order of the timeouts.
+# name -> (the module templates, expected timeouts, expected workers down (one count, or the counts a race between
+# the losses allows), limit exceeded, the class and case the classifier gives the try). A slow module comes first so
+# its tests are test_slow_1.. in the order of the timeouts. IDLE: how many workers each session loses holding no test.
 SCENARIOS = {
     "four-concurrent-thread-method-timeouts": ([SLOW] * 4, 4, 4, True, ("test", "test-timeout")),
     "four-workers-killed-by-signal": ([KILLED] * 4, 0, 4, True, ("infrastructure", "xdist-worker-crash")),
@@ -45,13 +53,28 @@ SCENARIOS = {
     "one-worker-killed-once-within-the-limit": ([KILLED_ONCE], 0, 1, False, ("test", "test-crash")),
     "one-test-that-ends-its-worker-on-every-run": ([KILLED], 0, 3, True, ("test", "test-crash")),
     "two-timeouts-and-a-kill-past-the-limit": ([SLOW, SLOW, KILLED_ONCE], 2, 3, True, ("test", "test-timeout")),
+    "two-kills-under-two-tests-and-one-idle-worker-lost": ([KILLED_ONCE] * 2, 0, 3, True,
+                                                          ("infrastructure", "xdist-worker-crash")),
+    "one-kill-under-a-test-and-two-idle-workers-lost": ([KILLED_ONCE], 0, 3, True, ("infrastructure", "xdist-worker-crash")),
+    "one-kill-under-a-test-and-one-idle-worker-lost-within-the-limit": ([KILLED_ONCE], 0, 2, False, ("test", "test-crash")),
+    # the idle loss comes before the test's third run or after the limit stopped the session, so 3 or 4 went down
+    "one-test-that-ends-its-worker-on-every-run-and-one-idle-worker-lost": ([KILLED], 0, (3, 4), True,
+                                                                           ("test", "test-crash")),
+}
+IDLE = {
+    "two-kills-under-two-tests-and-one-idle-worker-lost": 1,
+    "one-kill-under-a-test-and-two-idle-workers-lost": 2,
+    "one-kill-under-a-test-and-one-idle-worker-lost-within-the-limit": 1,
+    "one-test-that-ends-its-worker-on-every-run-and-one-idle-worker-lost": 1,
 }
 
 
-def _session(tmp_path: Path, templates: list[str]) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+def _session(tmp_path: Path, templates: list[str], idle: int = 0) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     project = tmp_path / "project"
     project.mkdir()
     (project / "pytest.ini").write_text("[pytest]\ntimeout_method = thread\n")
+    if idle:
+        (project / "conftest.py").write_text(IDLE_LOSS.replace("__IDLE__", str(idle)))
     for n, template in enumerate(templates, 1):
         (project / f"test_m{n}.py").write_text(template.replace("__N__", str(n)))
     (project / "test_ok.py").write_text(PASSING)
@@ -94,7 +117,7 @@ def _junit_records(junit: Path) -> tuple[str, list[dict]]:
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_a_lost_worker_leaves_attributable_evidence_in_the_junit_and_the_log(tmp_path, name):
     templates, timeouts, down, exceeded, verdict = SCENARIOS[name]
-    done, junit, evidence = _session(tmp_path, templates)
+    done, junit, evidence = _session(tmp_path, templates, IDLE.get(name, 0))
     log = done.stdout + done.stderr
     token, records = _junit_records(junit)
 
@@ -102,9 +125,14 @@ def test_a_lost_worker_leaves_attributable_evidence_in_the_junit_and_the_log(tmp
     by_kind = {k: [r for r in records if r["kind"] == k] for k in ("test-timeout", "worker-down", "summary")}
     assert len(by_kind["summary"]) == 1
     summary = by_kind["summary"][0]
-    assert (summary["down"], summary["limit"], summary["exceeded"], summary["timeouts"]) == (down, 2, exceeded, timeouts)
+    assert summary["down"] in (down if isinstance(down, tuple) else (down,)), summary
+    down = summary["down"]
+    assert (summary["limit"], summary["exceeded"], summary["timeouts"]) == (2, exceeded, timeouts)
     assert len(by_kind["worker-down"]) == down
     assert [r["down"] for r in by_kind["worker-down"]] == list(range(1, down + 1))
+    # the losses at a session's end held no test: xdist wrote a crash record only for the workers that held one
+    crashed = ET.parse(junit).getroot().iter("error")
+    assert down - sum("crashed while running" in (e.text or "") for e in crashed) == IDLE.get(name, 0)
 
     # One timeout record per test that ran past the bound, each attributed to its own worker and test,
     # and no record at all for a worker that was killed from outside or for text a test printed.
