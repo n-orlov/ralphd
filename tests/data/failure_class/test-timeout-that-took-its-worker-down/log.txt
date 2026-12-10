@@ -1,14 +1,28 @@
 bringing up nodes...
 bringing up nodes...
 
-..[gw0] node down: Not properly terminated
+....[gw2] node down: Not properly terminated
+
+ralphd-evidence {"kind": "test-timeout", "nodeid": "tests/test_a.py::test_slow", "pid": 3771786, "timeout": 1.0, "token": "d89b6634aaa22d87", "v": 1, "worker": "gw2"}
+
+ralphd-evidence {"down": 1, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 1, "token": "d89b6634aaa22d87", "v": 1, "worker": "gw2"}
 F[gw4] node down: Not properly terminated
+
+ralphd-evidence {"kind": "test-timeout", "nodeid": "tests/test_a.py::test_slow", "pid": 3771801, "timeout": 1.0, "token": "d89b6634aaa22d87", "v": 1, "worker": "gw4"}
+
+ralphd-evidence {"down": 2, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 1, "token": "d89b6634aaa22d87", "v": 1, "worker": "gw4"}
 F[gw5] node down: Not properly terminated
+
+ralphd-evidence {"kind": "test-timeout", "nodeid": "tests/test_a.py::test_slow", "pid": 3771806, "timeout": 1.0, "token": "d89b6634aaa22d87", "v": 1, "worker": "gw5"}
+
+ralphd-evidence {"down": 3, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 1, "token": "d89b6634aaa22d87", "v": 1, "worker": "gw5"}
 F                                                                        [100%]
+ralphd-evidence {"down": 3, "exceeded": true, "kind": "summary", "limit": 2, "timeouts": 3, "token": "d89b6634aaa22d87", "v": 1}
+
 =================================== FAILURES ===================================
 _______________________________ tests/test_a.py ________________________________
-[gw0] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw0' crashed while running 'tests/test_a.py::test_slow'
+[gw2] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw2' crashed while running 'tests/test_a.py::test_slow'
 _______________________________ tests/test_a.py ________________________________
 [gw4] linux -- Python 3.12.16 /workspace/.venv/bin/python
 worker 'gw4' crashed while running 'tests/test_a.py::test_slow'
@@ -16,7 +30,7 @@ _______________________________ tests/test_a.py ________________________________
 [gw5] linux -- Python 3.12.16 /workspace/.venv/bin/python
 worker 'gw5' crashed while running 'tests/test_a.py::test_slow'
 =========================== short test summary info ============================
-FAILED tests/test_a.py::test_slow - worker 'gw0' crashed while running 'tests...
+FAILED tests/test_a.py::test_slow - worker 'gw2' crashed while running 'tests...
 FAILED tests/test_a.py::test_slow - worker 'gw4' crashed while running 'tests...
 FAILED tests/test_a.py::test_slow - worker 'gw5' crashed while running 'tests...
-3 failed, 2 passed in 10.16s
+3 failed, 4 passed in 4.22s

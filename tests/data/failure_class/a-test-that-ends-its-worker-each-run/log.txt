@@ -1,14 +1,22 @@
 bringing up nodes...
 bringing up nodes...
 
-...[gw0] node down: Not properly terminated
-F[gw4] node down: Not properly terminated
+...[gw2] node down: Not properly terminated
+
+ralphd-evidence {"down": 1, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "3af02bec735401ea", "v": 1, "worker": "gw2"}
+F.[gw4] node down: Not properly terminated
+
+ralphd-evidence {"down": 2, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "3af02bec735401ea", "v": 1, "worker": "gw4"}
 F[gw5] node down: Not properly terminated
+
+ralphd-evidence {"down": 3, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "3af02bec735401ea", "v": 1, "worker": "gw5"}
 F                                                                        [100%]
+ralphd-evidence {"down": 3, "exceeded": true, "kind": "summary", "limit": 2, "timeouts": 0, "token": "3af02bec735401ea", "v": 1}
+
 =================================== FAILURES ===================================
 _______________________________ tests/test_c.py ________________________________
-[gw0] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw0' crashed while running 'tests/test_c.py::test_crash'
+[gw2] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw2' crashed while running 'tests/test_c.py::test_crash'
 _______________________________ tests/test_c.py ________________________________
 [gw4] linux -- Python 3.12.16 /workspace/.venv/bin/python
 worker 'gw4' crashed while running 'tests/test_c.py::test_crash'
@@ -16,7 +24,7 @@ _______________________________ tests/test_c.py ________________________________
 [gw5] linux -- Python 3.12.16 /workspace/.venv/bin/python
 worker 'gw5' crashed while running 'tests/test_c.py::test_crash'
 =========================== short test summary info ============================
-FAILED tests/test_c.py::test_crash - worker 'gw0' crashed while running 'test...
+FAILED tests/test_c.py::test_crash - worker 'gw2' crashed while running 'test...
 FAILED tests/test_c.py::test_crash - worker 'gw4' crashed while running 'test...
 FAILED tests/test_c.py::test_crash - worker 'gw5' crashed while running 'test...
-3 failed, 3 passed in 1.16s
+3 failed, 4 passed in 1.19s

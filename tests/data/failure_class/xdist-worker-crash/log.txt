@@ -1,9 +1,23 @@
 bringing up nodes...
 [gw0] node down: Not properly terminated
+
+ralphd-evidence {"down": 1, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "d2905f4b58abde9e", "v": 1, "worker": "gw0"}
 [gw1] node down: Not properly terminated
-[gw3] node down: Not properly terminated
+
+ralphd-evidence {"down": 2, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "d2905f4b58abde9e", "v": 1, "worker": "gw1"}
 [gw2] node down: Not properly terminated
+
+ralphd-evidence {"down": 3, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "d2905f4b58abde9e", "v": 1, "worker": "gw2"}
+[gw3] node down: Not properly terminated
+
+ralphd-evidence {"down": 4, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "d2905f4b58abde9e", "v": 1, "worker": "gw3"}
 [gw4] node down: Not properly terminated
+
+ralphd-evidence {"down": 5, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "d2905f4b58abde9e", "v": 1, "worker": "gw4"}
 [gw5] node down: Not properly terminated
 
-no tests ran in 0.92s
+ralphd-evidence {"down": 6, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "d2905f4b58abde9e", "v": 1, "worker": "gw5"}
+
+ralphd-evidence {"down": 6, "exceeded": true, "kind": "summary", "limit": 2, "timeouts": 0, "token": "d2905f4b58abde9e", "v": 1}
+
+no tests ran in 0.78s

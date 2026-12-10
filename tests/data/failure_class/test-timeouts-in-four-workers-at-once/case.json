@@ -5,6 +5,6 @@
   },
   "expect": {
     "class": "test",
-    "case": "test-crash"
+    "case": "test-timeout"
   }
 }

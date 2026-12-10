@@ -2,26 +2,44 @@ bringing up nodes...
 bringing up nodes...
 
 [gw0] node down: Not properly terminated
-F[gw3] node down: Not properly terminated
-F[gw2] node down: Not properly terminated
+
+ralphd-evidence {"kind": "test-timeout", "nodeid": "tests/test_t1.py::test_waits_on_an_event_nobody_sets", "pid": 3771691, "timeout": 1.0, "token": "93444be18c773076", "v": 1, "worker": "gw0"}
+
+ralphd-evidence {"down": 1, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 1, "token": "93444be18c773076", "v": 1, "worker": "gw0"}
 F[gw1] node down: Not properly terminated
+
+ralphd-evidence {"kind": "test-timeout", "nodeid": "tests/test_t2.py::test_waits_on_an_event_nobody_sets", "pid": 3771694, "timeout": 1.0, "token": "93444be18c773076", "v": 1, "worker": "gw1"}
+
+ralphd-evidence {"down": 2, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 1, "token": "93444be18c773076", "v": 1, "worker": "gw1"}
+F[gw2] node down: Not properly terminated
+
+ralphd-evidence {"kind": "test-timeout", "nodeid": "tests/test_t3.py::test_waits_on_an_event_nobody_sets", "pid": 3771697, "timeout": 1.0, "token": "93444be18c773076", "v": 1, "worker": "gw2"}
+
+ralphd-evidence {"down": 3, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 1, "token": "93444be18c773076", "v": 1, "worker": "gw2"}
+F[gw3] node down: Not properly terminated
+
+ralphd-evidence {"kind": "test-timeout", "nodeid": "tests/test_t4.py::test_waits_on_an_event_nobody_sets", "pid": 3771700, "timeout": 1.0, "token": "93444be18c773076", "v": 1, "worker": "gw3"}
+
+ralphd-evidence {"down": 4, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 1, "token": "93444be18c773076", "v": 1, "worker": "gw3"}
 F                                                                        [100%]
+ralphd-evidence {"down": 4, "exceeded": true, "kind": "summary", "limit": 2, "timeouts": 4, "token": "93444be18c773076", "v": 1}
+
 =================================== FAILURES ===================================
-_______________________________ tests/test_t3.py _______________________________
+_______________________________ tests/test_t1.py _______________________________
 [gw0] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw0' crashed while running 'tests/test_t3.py::test_waits_on_an_event_nobody_sets'
+worker 'gw0' crashed while running 'tests/test_t1.py::test_waits_on_an_event_nobody_sets'
+_______________________________ tests/test_t2.py _______________________________
+[gw1] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw1' crashed while running 'tests/test_t2.py::test_waits_on_an_event_nobody_sets'
+_______________________________ tests/test_t3.py _______________________________
+[gw2] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw2' crashed while running 'tests/test_t3.py::test_waits_on_an_event_nobody_sets'
 _______________________________ tests/test_t4.py _______________________________
 [gw3] linux -- Python 3.12.16 /workspace/.venv/bin/python
 worker 'gw3' crashed while running 'tests/test_t4.py::test_waits_on_an_event_nobody_sets'
-_______________________________ tests/test_t2.py _______________________________
-[gw2] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw2' crashed while running 'tests/test_t2.py::test_waits_on_an_event_nobody_sets'
-_______________________________ tests/test_t1.py _______________________________
-[gw1] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw1' crashed while running 'tests/test_t1.py::test_waits_on_an_event_nobody_sets'
 =========================== short test summary info ============================
-FAILED tests/test_t3.py::test_waits_on_an_event_nobody_sets - worker 'gw0' cr...
+FAILED tests/test_t1.py::test_waits_on_an_event_nobody_sets - worker 'gw0' cr...
+FAILED tests/test_t2.py::test_waits_on_an_event_nobody_sets - worker 'gw1' cr...
+FAILED tests/test_t3.py::test_waits_on_an_event_nobody_sets - worker 'gw2' cr...
 FAILED tests/test_t4.py::test_waits_on_an_event_nobody_sets - worker 'gw3' cr...
-FAILED tests/test_t2.py::test_waits_on_an_event_nobody_sets - worker 'gw2' cr...
-FAILED tests/test_t1.py::test_waits_on_an_event_nobody_sets - worker 'gw1' cr...
-4 failed in 2.12s
+4 failed in 12.46s

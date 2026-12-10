@@ -1,0 +1,37 @@
+bringing up nodes...
+bringing up nodes...
+
+[gw3] node down: Not properly terminated
+
+ralphd-evidence {"down": 1, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "61c33f388f848226", "v": 1, "worker": "gw3"}
+F[gw0] node down: Not properly terminated
+
+ralphd-evidence {"down": 2, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "61c33f388f848226", "v": 1, "worker": "gw0"}
+F[gw2] node down: Not properly terminated
+
+ralphd-evidence {"down": 3, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "61c33f388f848226", "v": 1, "worker": "gw2"}
+F[gw1] node down: Not properly terminated
+
+ralphd-evidence {"down": 4, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "61c33f388f848226", "v": 1, "worker": "gw1"}
+F                                                                        [100%]
+ralphd-evidence {"down": 4, "exceeded": true, "kind": "summary", "limit": 2, "timeouts": 0, "token": "61c33f388f848226", "v": 1}
+
+=================================== FAILURES ===================================
+_______________________________ tests/test_k4.py _______________________________
+[gw3] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw3' crashed while running 'tests/test_k4.py::test_killed_4'
+_______________________________ tests/test_k1.py _______________________________
+[gw0] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw0' crashed while running 'tests/test_k1.py::test_killed_1'
+_______________________________ tests/test_k3.py _______________________________
+[gw2] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw2' crashed while running 'tests/test_k3.py::test_killed_3'
+_______________________________ tests/test_k2.py _______________________________
+[gw1] linux -- Python 3.12.16 /workspace/.venv/bin/python
+worker 'gw1' crashed while running 'tests/test_k2.py::test_killed_2'
+=========================== short test summary info ============================
+FAILED tests/test_k4.py::test_killed_4 - worker 'gw3' crashed while running '...
+FAILED tests/test_k1.py::test_killed_1 - worker 'gw0' crashed while running '...
+FAILED tests/test_k3.py::test_killed_3 - worker 'gw2' crashed while running '...
+FAILED tests/test_k2.py::test_killed_2 - worker 'gw1' crashed while running '...
+4 failed in 1.06s

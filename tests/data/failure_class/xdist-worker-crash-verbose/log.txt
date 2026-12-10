@@ -1,33 +1,46 @@
 ============================= test session starts ==============================
-platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /workspace/.venv/bin/python
-hypothesis profile 'default'
-rootdir: /workspace
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0
+rootdir: /tmp/fcgen/proj/xdist-worker-crash-verbose
 configfile: pytest.ini
-plugins: hypothesis-6.170.35, anyio-4.16.0, xdist-3.8.0, timeout-2.4.0, asyncio-1.5.0, allure-pytest-2.16.2, platformdirs-4.14.10, cov-7.1.0
-timeout: 120.0s
+plugins: hypothesis-6.170.35, anyio-4.16.0, xdist-3.8.0, timeout-2.4.0, asyncio-1.5.0, allure-pytest-2.16.2, platformdirs-4.14.10
+timeout: 1.0s
 timeout method: thread
 timeout func_only: False
 asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
 created: 4/4 workers
 [gw0] node down: Not properly terminated
 
+ralphd-evidence {"down": 1, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "548b71832d51ce6e", "v": 1, "worker": "gw0"}
+
 replacing crashed worker gw0
 [gw1] node down: Not properly terminated
+
+ralphd-evidence {"down": 2, "error": "Not properly terminated", "exceeded": false, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "548b71832d51ce6e", "v": 1, "worker": "gw1"}
 
 replacing crashed worker gw1
 [gw3] node down: Not properly terminated
 
+ralphd-evidence {"down": 3, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "548b71832d51ce6e", "v": 1, "worker": "gw3"}
+
 maximum crashed workers reached: 2
 [gw2] node down: Not properly terminated
+
+ralphd-evidence {"down": 4, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "548b71832d51ce6e", "v": 1, "worker": "gw2"}
 
 maximum crashed workers reached: 2
 [gw4] node down: Not properly terminated
 
+ralphd-evidence {"down": 5, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "548b71832d51ce6e", "v": 1, "worker": "gw4"}
+
 maximum crashed workers reached: 2
 [gw5] node down: Not properly terminated
 
+ralphd-evidence {"down": 6, "error": "Not properly terminated", "exceeded": true, "kind": "worker-down", "limit": 2, "timeouts": 0, "token": "548b71832d51ce6e", "v": 1, "worker": "gw5"}
+
 maximum crashed workers reached: 2
 
+ralphd-evidence {"down": 6, "exceeded": true, "kind": "summary", "limit": 2, "timeouts": 0, "token": "548b71832d51ce6e", "v": 1}
+
 ================== xdist: maximum crashed workers reached: 2 ===================
--------------- generated xml file: /workspace/junit-v.xml --------------
-============================ no tests ran in 1.02s =============================
+-- generated xml file: /tmp/fcgen/proj/xdist-worker-crash-verbose/junit-1.xml --
+============================ no tests ran in 0.78s =============================

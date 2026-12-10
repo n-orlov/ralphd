@@ -801,7 +801,7 @@ def shard_attempt_label(jenkinsfile: Path, attempt: int, fallback: str, own: str
 
 def check_fallback_label(jenkinsfile: Path) -> list[str]:
     """FALLBACK_AGENT_LABEL is a string parameter that is empty by default. A shard's first try asks for its
-    own label. Its second try (after any failure) asks for the fallback label when one is set and for its own
+    own label. Its second try (after an infrastructure failure) asks for the fallback label when one is set and for its own
     label again when it is empty, both without the node the first try failed on (twoTries). Each try asks
     shardAttemptLabel with its own attempt number, inside twoTries' label closure."""
     code = _code(jenkinsfile.read_text())

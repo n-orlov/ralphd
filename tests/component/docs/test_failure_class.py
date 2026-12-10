@@ -8,11 +8,14 @@ kind of block, whether the stage bound fired, and the class and case slug the ca
 reason the classifier prints starts with the case slug. The eight infrastructure cases the retry rule names
 are required to exist; the rest are what must never be read as infrastructure. Every pytest-made fixture
 (the xdist crashes, the timeouts, the plain failures) is the log and junit of a real pytest run with the
-lanes' flags (`-q -n 4 --dist loadfile --max-worker-restart=2 --timeout=N`, `timeout_method = thread`),
-with only the host name and paths replaced. In the two worker-lost runs (`xdist-worker-crash`, and its `-v`
-copy) a conftest SIGKILLs each worker as it finishes collecting, standing in for the kernel killing workers
-that hold no test; in `test-timeouts-in-four-workers-at-once` four tests block on an event nobody sets and run
-past `--timeout=1` in four workers at once.
+lanes' flags (`-q -p ci.xdist_evidence -n 4 --dist loadfile --max-worker-restart=2 --timeout=N`,
+`timeout_method = thread`), with only the host name and paths replaced, so each carries the junit properties
+of ci/xdist_evidence.py that 037 added. In the two worker-lost runs (`xdist-worker-crash`, and its `-v` copy)
+a conftest SIGKILLs each worker as it finishes collecting, standing in for the kernel killing workers that hold
+no test; in `test-timeouts-in-four-workers-at-once` four tests block on an event nobody sets and run past
+`--timeout=1` in four workers at once; in `four-workers-killed-under-tests` four tests SIGKILL their own
+worker, which is what four independent kernel kills under four tests leave, and the junit labels all four
+tests as crashes just as it does for the timeouts.
 """
 
 from __future__ import annotations
@@ -93,12 +96,38 @@ def test_a_plain_failure_and_a_test_timeout_are_test_failures(name, capsys):
 
 @pytest.mark.parametrize("name", ("test-timeout-that-took-its-worker-down", "test-timeouts-in-four-workers-at-once"))
 def test_a_test_timeout_that_took_its_xdist_worker_down_is_a_test_failure(name, capsys):
-    # One test past --timeout on every run, and four tests past it at once in four workers: under xdist the
-    # thread method's dump dies with the worker, and either must fail the stage, never run it again.
+    # One test past --timeout on every run, and four tests past it at once in four workers: the thread method's
+    # dump dies with the worker, but the plugin's record of the timeout does not. Either fails the stage.
     argv, _ = _argv(name)
     fc.main(argv)
     cls, _, reason = capsys.readouterr().out.rstrip("\n").partition("\t")
-    assert (cls, reason.split(":")[0]) == ("test", "test-crash"), reason
+    assert (cls, reason.split(":")[0]) == ("test", "test-timeout"), reason
+
+
+def test_four_workers_killed_under_four_tests_are_infrastructure_though_the_junit_says_crashed(capsys):
+    argv, expect = _argv("four-workers-killed-under-tests")
+    junit = fc.read_junit([CASES / "four-workers-killed-under-tests" / "junit-1.xml"])
+    assert len(set(junit.crashed)) == 4 and junit.failed == 4 and not junit.timeouts  # four crash records, no timeout
+    assert (junit.summary["down"], junit.summary["limit"], junit.summary["exceeded"]) == (4, 2, True)
+    fc.main(argv)
+    cls, _, reason = capsys.readouterr().out.rstrip("\n").partition("\t")
+    assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), reason
+    assert expect == {"class": "infrastructure", "case": "xdist-worker-crash"}
+
+
+def test_a_plain_assertion_that_names_a_worker_crash_is_a_test_failure(capsys):
+    argv, _ = _argv("assertion-that-names-a-worker-crash")
+    log = (CASES / "assertion-that-names-a-worker-crash" / "log.txt").read_text()
+    assert "maximum crashed workers reached" in log and "node down" in log
+    fc.main(argv)
+    assert capsys.readouterr().out.startswith("test\ttest-failure: ")
+
+
+def test_an_abrupt_failed_run_with_no_junit_is_infrastructure(capsys):
+    argv, _ = _argv("no-junit")
+    assert not list((CASES / "no-junit").glob("junit-*.xml"))
+    fc.main(argv)
+    assert capsys.readouterr().out.startswith("infrastructure\tno-junit: ")
 
 
 def test_a_failure_with_no_evidence_at_all_is_a_missing_junit(tmp_path):
@@ -225,3 +254,78 @@ def test_the_restart_limit_is_a_command_line_setting(tmp_path, capsys):
     assert capsys.readouterr().out.startswith("infrastructure\txdist-worker-crash: ")
     fc.main(argv)
     assert capsys.readouterr().out.startswith("test\ttest-failure: ")
+
+
+TOKEN = "0123456789abcdef"
+
+
+def _evidence_junit(tmp_path, bodies, *records, token=TOKEN, session=True, name="junit-1.xml"):
+    """A junit file like _junit's, with the plugin's properties: the session's token and one record each."""
+    cases = "".join(
+        f'<testcase classname="tests.test_a" name="test_{i}" time="0.0">'
+        + (f'<error message="x">{body}</error>' if body else "") + "</testcase>" for i, body in enumerate(bodies))
+    props = (f'<property name="ralphd.evidence.session" value="{token}" />' if session else "") + "".join(
+        '<property name="ralphd.evidence" value="%s" />' % json.dumps({"v": 1, "token": token, **r}).replace('"', "&quot;")
+        for r in records)
+    path = tmp_path / name
+    path.write_text(f'<?xml version="1.0"?><testsuites><testsuite name="pytest"><properties>{props}</properties>'
+                    f"{cases}</testsuite></testsuites>")
+    return fc.read_junit([path])
+
+
+def _summary(down: int, limit: int | None = 2, timeouts: int = 0) -> dict:
+    return {"kind": "summary", "down": down, "limit": limit, "exceeded": limit is not None and down > limit,
+            "timeouts": timeouts}
+
+
+def test_crash_records_are_a_test_timeout_only_where_a_worker_left_a_timeout_record(tmp_path):
+    crashes = [_crash(i, f"t{i}") for i in range(4)]
+    timeout = {"kind": "test-timeout", "worker": "gw1", "nodeid": "tests/test_t1.py::test_x", "timeout": 1.0}
+    # four workers lost under four tests, one of them past its --timeout: that test failed, so the stage fails
+    junit = _evidence_junit(tmp_path, crashes, timeout, _summary(4, timeouts=1))
+    cls, reason = fc.classify(status=1, junit=junit, log="", error="")
+    assert (cls, reason.split(":")[0]) == ("test", "test-timeout"), reason
+    assert "tests/test_t1.py::test_x in gw1" in reason
+    # the same crashes with no timeout record are the node's
+    junit = _evidence_junit(tmp_path, crashes, _summary(4))
+    assert fc.classify(status=1, junit=junit, log="", error="")[0] == "infrastructure"
+
+
+def test_workers_lost_under_tests_are_infrastructure_only_past_the_limit_by_different_tests(tmp_path):
+    for limit in (0, 1, 2, 5):
+        for lost in {n for n in (limit, limit + 1) if n}:
+            crashes = [_crash(i, f"t{i}") for i in range(lost)]
+            junit = _evidence_junit(tmp_path, crashes, _summary(lost, limit))
+            cls, reason = fc.classify(status=1, junit=junit, log="", error="")
+            want = ("infrastructure", "xdist-worker-crash") if lost > limit else ("test", "test-crash")
+            assert (cls, reason.split(":")[0]) == want, (limit, lost, reason)
+    # one test that ends its worker on every run is that test's failure however often xdist ran it again
+    junit = _evidence_junit(tmp_path, [_crash(i, "same") for i in range(4)], _summary(4))
+    assert fc.classify(status=1, junit=junit, log="", error="")[0] == "test"
+    # a test that really failed beside the lost workers is a test failure
+    junit = _evidence_junit(tmp_path, [_crash(i, f"t{i}") for i in range(3)] + ["def test_x():\n>  assert 0"], _summary(3))
+    assert fc.classify(status=1, junit=junit, log="", error="")[0] == "test"
+
+
+def test_evidence_that_is_not_the_sessions_is_no_evidence(tmp_path):
+    forged = [{"kind": "test-timeout", "worker": "gw0", "nodeid": "tests/test_t0.py::test_x"}]
+    crashes = [_crash(i, f"t{i}") for i in range(4)]
+    wrong = _evidence_junit(tmp_path, crashes, *forged, _summary(4, 2), token=TOKEN)
+    text = (tmp_path / "junit-1.xml").read_text().replace(f'"ralphd.evidence.session" value="{TOKEN}"',
+                                                          '"ralphd.evidence.session" value="fedcba9876543210"')
+    (tmp_path / "junit-1.xml").write_text(text)
+    other = fc.read_junit([tmp_path / "junit-1.xml"])
+    assert wrong.timeouts and not other.timeouts and other.summary is None
+    assert fc.classify(status=1, junit=other, log="", error="")[0] == "test"  # no evidence: crash records are a test's
+    no_session = _evidence_junit(tmp_path, crashes, *forged, session=False)
+    assert not no_session.timeouts and no_session.summary is None
+
+
+def test_the_evidence_counts_the_workers_lost_with_no_test_not_the_log(tmp_path):
+    quiet = _evidence_junit(tmp_path, [""], _summary(2, 2))
+    assert fc.classify(status=1, junit=quiet, log=_down(*range(9)), error="")[0] == "test"  # the log is not read
+    lost = _evidence_junit(tmp_path, [""], _summary(3, 2))
+    cls, reason = fc.classify(status=5, junit=lost, log="", error="")
+    assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), reason
+    unlimited = _evidence_junit(tmp_path, [""], _summary(9, None))
+    assert fc.classify(status=1, junit=unlimited, log="", error="")[0] == "test"

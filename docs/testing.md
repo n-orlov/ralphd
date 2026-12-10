@@ -598,8 +598,8 @@ matrix, which no local recipe runs.
 Nothing reruns a failing test. There is no `--reruns` in `pyproject.toml` or in the `Jenkinsfile`,
 the `dev` extra does not carry a rerun plugin, and `tests/conftest.py` adds no marker that changes
 how often a node runs. A node that cannot pass on a host is fixed, moved or given a fake terminal,
-never retried inside its session. CI's one retry is a different thing: any failed stage runs its whole
-session once more on another agent, so one bad agent does not fail the build, and a stage that passes
+never retried inside its session. CI's one retry is a different thing: a stage whose failed try was classed as an infrastructure failure runs its whole
+session once more on another agent, so one bad agent does not fail the build (a failed test never runs again), and a stage that passes
 only there is listed as retried in the CI summary and on the build page
 ([Retry](ci.md#placement-labels-lock-and-retry)). A test that fails on both agents fails the build. The two nodes that once needed a host (a real pty and a real signal) live in
 `tests/e2e/`: `test_cli_logs_pty_termios.py::test_sigint_restores_termios_mode` and

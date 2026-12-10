@@ -353,11 +353,11 @@ tool steps do. The cases:
 | `infrastructure` | `prepare-failed` | Prepare's own node block failed (it runs no test) |
 | `infrastructure` | `image-pull-failed` | an image could not be pulled (that block of Prepare, or the pull's own error before any test ran) |
 | `infrastructure` | `wheelhouse-failed` | the wheelhouse could not be built, found or installed from (that block of Prepare, or its error before any test ran) |
-| `infrastructure` | `xdist-worker-crash` | more xdist workers went down than `--max-worker-restart` allows (2 in every lane) while no test case failed: no worker died running a test (xdist's `[gwN] node down:` lines, with no crash record in the junit) |
+| `infrastructure` | `xdist-worker-crash` | more xdist workers were lost than `--max-worker-restart` allows (2 in every lane) and no test ran past `--timeout`: workers that held no test (no test case failed), or workers lost under more different tests than the limit, none of which left a `test-timeout` record. Read from the plugin's `summary` record in the junit (see below) |
 | `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case |
 | `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
-| `test` | `test-timeout` | a test ran past `--timeout` (pytest-timeout's own words in the junit or the log), as in a lane without xdist, where it leaves no junit |
-| `test` | `test-crash` | any of xdist's crash records: a worker died running a test, which is how a test past `--timeout` shows under xdist, whether one test or several at once |
+| `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or pytest-timeout's own words in the junit or the log, as in a lane without xdist |
+| `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
 | `test` | `test-failure` | everything else: a failed assertion, a failing lint lane, pytest refusing to start, a step that failed after the tests ran |
 
 **What a lost xdist worker leaves.** Under pytest-timeout's `thread` method a test past `--timeout` writes its
@@ -389,31 +389,36 @@ is not this session's. `tests/e2e/test_xdist_evidence_session.py` starts real qu
 `test-timeout`, and an assertion whose text is a record leaves nothing.
 
 The order is the rule, so that a test failure is never disguised as infrastructure: Jenkins' own error text
-comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a worker that died
-running a test is a `test`; any other failed test case is a `test`; workers that went down running no test,
-past `--max-worker-restart`, are infrastructure; only when no test case ran
-are the markers of a node that failed before the tests (the health check, an image pull, the wheelhouse, a
+comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a worker lost under a
+test is a `test` unless the evidence says the node lost it (below); any other failed test case is a `test`;
+workers that went down running no test, past `--max-worker-restart`, are infrastructure; only when no test case
+ran are the markers of a node that failed before the tests (the health check, an image pull, the wheelhouse, a
 missing junit, the bound) read, so a failing test that prints "pull access denied" stays a `test`. The lint lane
 writes no junit and is told so (`--kind lint`), so a lint finding is a `test`. When the node cannot run the
 classifier after a failure (the agent, its docker or its checkout is gone) the try is classed `infrastructure`
 with the case `classifier-unavailable`. A try that failed outside its block's body (on its node, or asking for
 one) is `infrastructure` with the case `agent-lost`.
 
-A worker that died running a test is read from xdist's own records, never from words in the log. For each
-test a dead worker was running, xdist writes a junit error whose whole text is `worker 'gwN' crashed while
-running '<nodeid>'`. A test's own failure cannot read exactly that, because its traceback is part of the text.
-Such a record is always `test-crash`, a `test`, however many workers died and under however many different
-tests. pytest-timeout's `thread` method ends a worker with `os._exit(1)` when a test runs past `--timeout`, and
-the stack it dumps goes to the worker's stdout, which xdist's worker discards. So a test that timed out leaves
-exactly what a worker the kernel killed under that test leaves (the crash record, `[gwN] node down: Not
-properly terminated`, the same exit status), and several tests timing out at once in several workers look
-exactly like several workers killed for memory. Nothing the try leaves tells them apart, and a test that timed
-out is never run again, so a worker that died under a test fails the stage, even when the node killed it.
-Only the workers that went down while running no test point at the node alone. xdist prints `[gwN] node down:`
-for every worker that goes down, even under `-q`, and writes a crash record only for one that held a test, so
-when no test case failed and more of those lines than `--max-worker-restart` allows are in the log, the try is
-`xdist-worker-crash`. The lines count only then, so text a test prints (`maximum crashed workers reached` in an
-assertion, say) never makes a failed test retry.
+**Lost workers are classed from the evidence, never from the log's words.** For each test a dead worker was
+running, xdist writes a junit error whose whole text is `worker 'gwN' crashed while running '<nodeid>'`; a test's
+own failure cannot read exactly that, because its traceback is part of the text. By itself that record cannot say
+why the worker died: a test past `--timeout` under the `thread` method and a worker the kernel killed under the
+test leave the same record, the same `[gwN] node down` line and the same exit status. The classifier therefore
+reads what `ci/xdist_evidence.py` put in the junit, and only the records whose `token` is the junit's
+`ralphd.evidence.session`:
+
+- any `test-timeout` record: a test ran past `--timeout`, so the try is `test-timeout`, however many workers it
+  took down and even when the junit labels the tests as crashes; a test that timed out is never run again.
+- crash records with no `test-timeout` record, when the `summary` says the limit was exceeded, no other test case
+  failed and the workers were lost under more different tests than the limit allows: `xdist-worker-crash`. A
+  node that kills four workers under four tests is the node's fault, and the rerun is on another one. One test
+  that ends its worker on every run, or a loss within the limit, stays a `test-crash`.
+- no crash record and no failed test case: the `summary`'s `down` against its `limit` (the log's `[gwN] node
+  down:` lines only when the lane did not load the plugin).
+
+A lane that did not load the plugin leaves no `summary`, and a crash record there is a `test-crash`. Text a test
+prints (`maximum crashed workers reached` in an assertion, say, or a forged evidence line) is no record and never
+makes a failed test retry; an abrupt end with no junit at all is `no-junit`.
 
 **Every failed try is recorded.** `twoTries` puts each failed try, with its class and reason, in `failedTries`;
 the controller writes them to `retried.tsv`, one tab-separated line per failed try: the stage, the node it failed

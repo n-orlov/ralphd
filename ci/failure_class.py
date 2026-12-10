@@ -15,32 +15,34 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
     prepare-failed        Prepare's own node block failed (it runs no test)
     image-pull-failed     an image could not be pulled (a registry, a network or a rate limit)
     wheelhouse-failed     the wheelhouse could not be built, found or installed from
-    xdist-worker-crash    more xdist workers went down than `--max-worker-restart` allows, while no test
-                          case failed (none of them died running a test)
+    xdist-worker-crash    more xdist workers were lost than `--max-worker-restart` allows and no test ran past
+                          `--timeout`: workers that held no test, or workers lost under more different tests than
+                          the limit with no `test-timeout` record (ci/xdist_evidence.py)
     no-junit              the try ended with no junit at all (none written, or none readable)
     bound-before-tests    the stage bound fired before any test ran
 
 Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (an xdist
-worker died while running a test), `test-failure` (any other failure, including a test failure whose output
+worker died while running a test and nothing says the node lost it), `test-failure` (any other failure, including a test failure whose output
 happens to mention a pull, a wheelhouse or a crashed worker). The order below is the rule: a
 test that ran and failed is never disguised as infrastructure, so the markers that only make sense before
 the tests start are looked for only when no test case ran.
 
-A worker that died running a test is read from xdist's own records, never from words in the log: xdist
-writes one junit error per test a dead worker was running, whose whole text is `worker 'gwN' crashed while
-running '<nodeid>'` (a test cannot make its own failure read exactly that; its traceback is in the text).
-Such a record is always `test-crash`, however many workers died and under however many different tests. A
-test that runs past `--timeout` under pytest-timeout's `thread` method ends its worker with `os._exit(1)`,
-and the stack dump it writes goes to the worker's stdout, which xdist's worker discards. So the record, the
-`[gwN] node down: Not properly terminated` line and the exit status of a timed-out test are exactly those
-of a worker the kernel killed under that test, and several tests timing out at once in several workers look
-exactly like several workers killed for memory. Nothing a try leaves can tell those apart, and a test that
-timed out is never run again, so a worker that died under a test is the test's failure. The workers that
-can only be the node's fault are the ones that went down while running no test: xdist prints `[gwN] node
-down:` for every worker that goes down (even under -q) and writes a crash record only for one that held a
-test. So when no test case failed (no crash record, no failure) and more workers went down than
-`--max-worker-restart` allows, the try is `xdist-worker-crash`. A printed line is counted only then, so no
-text a test prints can turn a failed test into a retry.
+A worker that died running a test leaves xdist's own junit error, whose whole text is `worker 'gwN' crashed
+while running '<nodeid>'` (a test cannot make its own failure read exactly that; its traceback is in the text).
+That record cannot say why the worker died: a test past `--timeout` under pytest-timeout's `thread` method ends
+its worker with `os._exit(1)` and its stack dump dies with the worker, exactly as when the kernel kills the
+worker under that test. So the classifier reads what ci/xdist_evidence.py puts in the junit (the `ralphd.evidence`
+properties whose `token` is the file's `ralphd.evidence.session`, never a word of the log):
+
+* a `test-timeout` record: a test ran past `--timeout`, however many workers that took down: `test-timeout`;
+* crash records and no `test-timeout` record, the `summary` over the limit, no other failed test case and more
+  different tests lost than the limit allows: the node lost them, `xdist-worker-crash`; one test that ends its
+  worker on every run, or a loss within the limit, is `test-crash`;
+* no failed test case: the `summary`'s `down` against its `limit` (the log's `[gwN] node down:` lines count only
+  for a try whose junit has no summary, i.e. a lane that did not load the plugin), `xdist-worker-crash`.
+
+Text a test prints (`maximum crashed workers reached`, a forged evidence line) is no evidence, so it never turns a
+failed test into a retry.
 
     ci/failure_class.py [--status N] [--junit FILE_OR_GLOB]... [--log FILE_OR_GLOB]...
                         [--error-file FILE] [--kind shard|lint|prepare|images|wheelhouse] [--bound]
@@ -61,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -103,6 +106,9 @@ MAX_WORKER_RESTART = 2
 CRASH_RECORD = re.compile(r"worker 'gw\d+' crashed while running '(?P<nodeid>[^\n]+)'")
 # xdist's own line for any worker that went down, printed even under -q (after the progress dots, or alone).
 NODE_DOWN = re.compile(r"^[.FEsxXp]*\[gw\d+\] node down: ", re.MULTILINE)
+# ci/xdist_evidence.py's junit properties (the records, and the session's token that makes them this session's).
+EVIDENCE = "ralphd.evidence"
+EVIDENCE_SESSION = "ralphd.evidence.session"
 # pytest-timeout's own words: a test that ran past `--timeout` is a test failure, even when it took its worker down.
 TEST_TIMEOUT = ("from pytest-timeout", "+ Timeout +")
 # pytest refused to start or broke while collecting: the tree is at fault, not the node.
@@ -121,12 +127,39 @@ class Junit:
     failed: int
     messages: tuple[str, ...]
     crashed: tuple[str, ...] = ()  # the node id of each xdist crash record, one per worker that died under a test
+    timeouts: tuple[tuple[str, str], ...] = ()  # (worker, node id) of each `test-timeout` evidence record of the session
+    summary: dict | None = None  # the session's `summary` evidence record (down, limit, exceeded, timeouts), when it left one
+
+
+def read_evidence(root: ET.Element) -> list[dict]:
+    """The `ralphd.evidence` records of one junit file (ci/xdist_evidence.py) that belong to its session.
+
+    They are properties of the test suite, which a test cannot write to, and a record counts only when its
+    `token` is the one the file's `ralphd.evidence.session` property names: the session's own random value."""
+    token = ""
+    values: list[str] = []
+    for prop in root.iter("property"):
+        if prop.get("name") == EVIDENCE_SESSION:
+            token = prop.get("value") or ""
+        elif prop.get("name") == EVIDENCE:
+            values.append(prop.get("value") or "")
+    found: list[dict] = []
+    for value in values if token else ():
+        try:
+            record = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("token") == token and record.get("v") == 1:
+            found.append(record)
+    return found
 
 
 def read_junit(files: Iterable[Path]) -> Junit:
     n = bad = cases = failed = 0
     messages: list[str] = []
     crashed: list[str] = []
+    timeouts: list[tuple[str, str]] = []
+    summary: dict | None = None
     for path in files:
         n += 1
         try:
@@ -134,6 +167,11 @@ def read_junit(files: Iterable[Path]) -> Junit:
         except (ET.ParseError, OSError):
             bad += 1
             continue
+        for record in read_evidence(root):
+            if record.get("kind") == "test-timeout":
+                timeouts.append((str(record.get("worker")), str(record.get("nodeid"))))
+            elif record.get("kind") == "summary":
+                summary = record
         for case in root.iter("testcase"):
             cases += 1
             for child in case:
@@ -144,7 +182,7 @@ def read_junit(files: Iterable[Path]) -> Junit:
                     if record:
                         crashed.append(record["nodeid"])
                     break
-    return Junit(n, bad, cases, failed, tuple(messages), tuple(crashed))
+    return Junit(n, bad, cases, failed, tuple(messages), tuple(crashed), tuple(timeouts), summary)
 
 
 def tail(path: Path) -> str:
@@ -189,17 +227,33 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     hit = _hit("\n".join(junit.messages) + "\n" + log, TEST_TIMEOUT)
     if hit:
         return test("test-timeout", f"a test ran past --timeout ({hit.strip()!r})")
-    # xdist workers that died, from xdist's own records (see the module docstring).
+    # What the plugin ci/xdist_evidence.py wrote down, when the lane loaded it (`junit.summary` is set only then).
+    evidence = junit.summary
+    if junit.timeouts:
+        who = ", ".join(sorted(f"{nodeid} in {worker}" for worker, nodeid in set(junit.timeouts))[:3])
+        return test("test-timeout", f"{len(junit.timeouts)} test(s) ran past --timeout under pytest-timeout's thread "
+                    f"method and ended their workers ({who})")
+    # xdist workers that died under a test, from xdist's own records (see the module docstring).
     if junit.crashed:
         tests = Counter(junit.crashed)
         nodeid, runs = tests.most_common(1)[0]
+        limit = evidence.get("limit") if evidence else None
+        if (evidence and evidence.get("exceeded") and isinstance(limit, int) and junit.failed == len(junit.crashed)
+                and len(tests) > limit):
+            return infra("xdist-worker-crash", f"{evidence.get('down')} xdist workers were lost, under {len(tests)} "
+                         f"different tests and none of them ran past --timeout, more than --max-worker-restart="
+                         f"{limit} allows")
         return test("test-crash", f"{len(junit.crashed)} xdist worker(s) died running {len(tests)} test(s), "
-                    f"{nodeid!r} on {runs} run(s): a test past --timeout under pytest-timeout's thread method "
-                    "ends its worker exactly this way")
+                    f"{nodeid!r} on {runs} run(s)")
     if junit.failed:
         return test("test-failure", f"{junit.failed} of {junit.cases} test cases failed")
     # No test case failed: a worker that went down held no test, so only the node can have taken it.
-    down = len(NODE_DOWN.findall(log))
+    if evidence:
+        down, max_worker_restart = int(evidence.get("down") or 0), evidence.get("limit")
+        if max_worker_restart is None:
+            max_worker_restart = down
+    else:
+        down = len(NODE_DOWN.findall(log))
     if down > max_worker_restart:
         return infra("xdist-worker-crash", f"{down} xdist workers went down running no test, more than "
                      f"--max-worker-restart={max_worker_restart} allows")
