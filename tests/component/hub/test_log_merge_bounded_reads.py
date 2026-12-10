@@ -198,6 +198,9 @@ async def test_growing_ignored_older_entries_inside_the_newest_iteration_does_no
     look-back's bound by itself, checked through every surface this cure
     touches -- see `_assert_older_thinking_marker_stays_bounded_across_every_surface`.
 
+    The fourth to seventh scenarios below are their own tests now (see the
+    note above `test_an_interleaved_ignored_suffix_stays_bounded_through_every_surface`).
+
     Extended again (task cure-01-03-2) with a THIRD scenario: 1,000 opaque
     1,000-byte `ignored` events sitting directly between a thinking flood
     and the `message_end` that repeats the already-streamed text -- see
@@ -277,6 +280,18 @@ async def test_growing_ignored_older_entries_inside_the_newest_iteration_does_no
     await _assert_ignored_gap_after_thinking_matches_full_render_through_every_surface(
         gap_root, monkeypatch)
 
+
+# The scenarios below were the fourth to seventh of
+# `test_growing_ignored_older_entries_inside_the_newest_iteration_does_not_grow_bytes_read`.
+# Run as one test they took about 100 s of the 120 s per-test bound under the gate's branch
+# coverage, and a loaded agent pushed them past it (gate build 42, T2a task 017): each family
+# is its own test, so no test holds more than a fraction of the bound.
+
+
+async def test_an_interleaved_ignored_suffix_stays_bounded_through_every_surface(tmp_path, monkeypatch):
+    """The fourth and fifth scenarios (task 006, PRD P and P.6): the rendered suffix's visible
+    events interleaved with non-rendering `ignored` events, shifted by one, with older padding,
+    and the `toolcallSeen` variant."""
     interleaved_root = tmp_path / "interleaved-suffix"
     interleaved_root.mkdir()
     await _assert_interleaved_ignored_suffix_is_bounded_across_every_surface(
@@ -313,6 +328,11 @@ async def test_growing_ignored_older_entries_inside_the_newest_iteration_does_no
     await _assert_interleaved_toolcall_suffix_is_bounded_on_disk_and_live(
         toolcall_root, monkeypatch)
 
+
+async def test_a_recognized_nonrendering_gap_preserves_collapse_state_through_every_surface(
+        tmp_path, monkeypatch):
+    """The sixth scenario (task 007, PRD Q): a recognized but non-rendering `message_end` flood
+    between the thinking run and the replayed text, in three silent shapes."""
     empty_message_end_line = json.dumps(
         {"type": "message_end", "message": {"content": []}, "padding": "x" * 1000})
     q_empty_root = tmp_path / "recognized-nonrendering-empty"
@@ -338,6 +358,10 @@ async def test_growing_ignored_older_entries_inside_the_newest_iteration_does_no
         q_empty_text_root, monkeypatch, "empty-text-item-message-end",
         empty_text_message_end_line)
 
+
+async def test_a_silent_prelude_publishes_unknown_state_at_both_setter_depths(tmp_path, monkeypatch):
+    """The seventh scenario (task cure-01-03-2, cure-01-01-3): the silent flood BEFORE the streamed
+    text, at both setter depths review's probe names."""
     silent_prelude_root = tmp_path / "recognized-nonrendering-silent-prelude"
     silent_prelude_root.mkdir()
     await _assert_silent_prelude_publishes_unknown_state_not_empty_state(
