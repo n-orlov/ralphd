@@ -228,6 +228,38 @@ def test_a_shard_records_its_children_bound_and_each_outcome(tmp_path):
     assert result["measured"]["setup_seconds"] == 7.5 and result["measured"]["peak_child_rss_gb"] == 1.25
 
 
+def _children_of(tmp_path, timing, peak_gb, memory_gib=6.0):
+    """The `max_children` and child RSS a shard records for `timing`, its clean pass peaking at `peak_gb`."""
+    tmp_path.mkdir(parents=True)
+    out = _area(tmp_path)
+    lines: list[str] = []
+    result = mutation.run_shard(
+        tmp_path, out, 0, 5, timing=timing, memory=(int(memory_gib * GIB), "MemAvailable"),
+        watchdog=mutation.StallWatchdog(tmp_path / "absent", log=lambda line: None),
+        clean=lambda root, tree, tests, junit, *, stop: (1.0, {}),
+        runner=lambda *args, **kwargs: mutation.MutantRun("killed", None, ""),
+        peak_gb=lambda: peak_gb, progress_log=lines.append)
+    return result, lines
+
+
+def test_a_shard_sizes_its_children_by_its_own_measured_child_not_the_planners_guess(tmp_path, capsys):
+    # (rss source, recorded GB, clean-pass peak GB) -> (children, child GB, source) on 6 GiB: 0.8 x 6 GiB over the child
+    checkpoints = {
+        # no plan entry: the 2.5 GB fallback would give 1 child; the clean pass's own 0.5 GB gives 9 -> 6
+        "measured, small": (("fallback", 2.5, 0.5), (6, 0.5, "clean pass")),
+        "measured, mid": (("fallback", 2.5, 1.5), (3, 1.5, "clean pass")),  # 4.8 / 1.5 = 3.2
+        "nothing measured": (("fallback", 2.5, 0.0), (1, 2.5, "fallback")),
+        "recorded by the plan": (("plan", 2.0, 0.5), (2, 2.0, "plan")),  # the plan's figure stands
+    }
+    for name, ((rss_source, recorded_gb, measured_gb), expected) in checkpoints.items():
+        timing = mutation.AreaTiming(1.0, 1.0, recorded_gb, "plan", "plan", rss_source)
+        result, _ = _children_of(tmp_path / name.replace(" ", "-"), timing, measured_gb)
+        assert (result["max_children"], result["child_rss_gb"], result["child_rss_source"]) == expected, name
+        sizing = [line for line in capsys.readouterr().out.splitlines() if line.startswith("mutation.py: shard:")]
+        assert len(sizing) == 1 and f"children={expected[0]} " in sizing[0], name
+        assert f"({expected[2]})" in sizing[0], name
+
+
 def test_a_stalled_shard_exits_with_the_infrastructure_status_and_writes_no_result(
         tmp_path, monkeypatch, capsys):
     out = _area(tmp_path)

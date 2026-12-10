@@ -100,8 +100,12 @@ mutants, serially, once, unmutated; a failing clean pass is an error, never a re
 below already runs during that pass. Then:
 
 * `max_children` is the shard's memory (the cgroup limit, else `MemAvailable`) x 0.8 over the area's
-  peak child RSS (GB is 2**30 bytes; the plan's `peak_rss_gb`, else 2.5), rounded down and clamped
-  to 1-6. It is never given by hand; it is in the result with the memory and its source.
+  peak child RSS (GB is 2**30 bytes), rounded down and clamped to 1-6. The child RSS is the plan's
+  `peak_rss_gb`; an area with no plan entry uses the peak of the shard's own clean pass (one process
+  over every covering test, so an upper bound of one mutant's run), and only a clean pass that
+  measured nothing falls back to 2.5. It is never given by hand; it is in the result with the memory,
+  its source, the child RSS and its source (`child_rss_source`: plan, clean pass or fallback), and
+  one console line `mutation.py: shard: ...` prints them with the node's CPU count.
 * the per-test bound is 4x the slowest clean-pass duration of the covering tests, clamped to 10-120 s,
   passed to pytest as `--timeout`; it is in the result. It is the mutation run's bound only. A mutant
   whose only failing test failed by the bound is a `timeout`, never a kill, as is a run past its wall
@@ -1557,6 +1561,21 @@ def max_children(memory_bytes: int, child_gb: float) -> int:
     return max(low, min(high, math.floor(memory_bytes * CHILD_MEMORY_FRACTION / (child_gb * GIB))))
 
 
+def child_rss(timing: AreaTiming, peak_gb) -> tuple[float, str]:
+    """The peak RSS of one mutmut child that sizes `max_children`, in GB, and where it came from:
+    the plan's recorded figure when the area has one, else the peak of the shard's own clean pass
+    (one pytest process over every covering test, so an upper bound of a mutant's run, which runs a
+    subset of them), else the stated fallback. The fallback is a guess that serves the planner before
+    any build has measured the area; a shard that has measured its own child never sizes itself by
+    the guess."""
+    if timing.rss_source == "plan":
+        return timing.peak_rss_gb, "plan"
+    measured = peak_gb()
+    if measured > 0:
+        return round(measured, 3), "clean pass"
+    return timing.peak_rss_gb, timing.rss_source
+
+
 def per_test_bound(clean_seconds: Sequence[float]) -> float:
     """The per-test bound of the mutants' runs: 4x the slowest clean-pass duration of the shard's
     covering tests, clamped to 10-120 s. This bound is the mutation run's only; the gate's
@@ -1747,7 +1766,6 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     progress.emit()
 
     memory_bytes, memory_source = memory or shard_memory()
-    children = max_children(memory_bytes, timing.peak_rss_gb)
 
     watchdog = watchdog or StallWatchdog()
     stop = threading.Event()
@@ -1783,6 +1801,12 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         progress.emit("stopped")
         raise_if_stalled()
         raise
+    child_gb, child_source = child_rss(timing, peak_gb)
+    children = max_children(memory_bytes, child_gb)
+    print(f"mutation.py: shard: {manifest['area']} children={children} memory_gib={memory_bytes / GIB:.2f} "
+          f"({memory_source}) child_rss_gb={child_gb:.2f} ({child_source}) cpus={os.cpu_count()} "
+          f"runnable={len(runnable)} covering_tests={len(covering)} clean_pass_seconds={setup_seconds:.0f} "
+          f"sum_of_test_seconds={sum(durations.get(t, 0.0) for t in covering):.0f}", flush=True)
     progress.emit("running")
     bound = per_test_bound([durations.get(t, 0.0) for t in covering])
     outcomes: dict[str, str] = {}
@@ -1824,7 +1848,7 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     return {
         "schema": SHARD_SCHEMA, "area": manifest["area"], "start": start, "count": len(chosen),
         "max_children": children, "memory_bytes": memory_bytes, "memory_source": memory_source,
-        "child_rss_gb": timing.peak_rss_gb, "per_test_bound": bound,
+        "child_rss_gb": child_gb, "child_rss_source": child_source, "per_test_bound": bound,
         "watchdog": {"enabled": watchdog.enabled, "threshold": watchdog.threshold,
                      "samples": watchdog.samples, "interval": watchdog.interval},
         "measured": {"setup_seconds": round(setup_seconds, 3),

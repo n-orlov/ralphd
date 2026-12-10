@@ -870,7 +870,10 @@ under three times its setup (mutmut's clean pass of the shard's covering tests),
 is smaller (then it is one shard). A target that cannot hold that is refused with the least target that
 would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
 its own limits and never takes them by hand: mutmut's children are the node's memory (the cgroup limit, else
-`MemAvailable`) times 0.8 over the area's peak child memory, clamped to 1-6; each test runs under a bound of
+`MemAvailable`) times 0.8 over the area's peak child memory, clamped to 1-6 (the plan's recorded figure; an
+area with none is sized by the peak of the shard's own clean pass, which is one process over every covering
+test and so bounds a mutant's run, and only without either by the stated 2.5 GB; the shard prints one
+`mutation.py: shard:` line with the children, memory, child size and where each came from); each test runs under a bound of
 four times the slowest clean-pass duration of the shard's tests, between 10 s and 120 s (the gate's
 `--timeout=120` does not change); and when the node's memory pressure (`/proc/pressure/memory`, `full
 avg10`) stays at or above 50 % for three samples ten seconds apart, the shard stops with exit status 75,
