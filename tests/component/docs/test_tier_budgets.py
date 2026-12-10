@@ -1561,7 +1561,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 016: +31 nodes / +1 module (test_node_health.py) -> fast 12801.
     # T2a 016 retry: +15 nodes in test_node_health.py (unrounded boundaries, cgroup v1
     # discovery, the plan class and the check before the reap) -> fast 12818.
-    "fast": {"tests": 12818, "modules": 662},
+    # T2a 016 retry 2: +1 node in test_node_health.py (a client that ignores
+    # SIGTERM still fails within the bound) -> fast 12819.
+    "fast": {"tests": 12819, "modules": 662},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1651,7 +1653,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 016: +31 nodes / +1 module (test_node_health.py) -> smoke 10686.
     # T2a 016 retry: +15 nodes in test_node_health.py (unrounded boundaries, cgroup v1
     # discovery, the plan class and the check before the reap) -> smoke 10703.
-    "smoke": {"tests": 10703, "modules": 531},
+    # T2a 016 retry 2: +1 node in test_node_health.py (a client that ignores
+    # SIGTERM still fails within the bound) -> smoke 10704.
+    "smoke": {"tests": 10704, "modules": 531},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1971,7 +1975,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 016: +31 nodes / +1 module (test_node_health.py) -> component 11128 / 577.
     # T2a 016 retry: +15 nodes in test_node_health.py, +2 in test_jenkinsfile_gate_guard.py
     # (no health check; the reap before it) -> component 11145.
-    "component": {"tests": 11145, "modules": 577},
+    # T2a 016 retry 2: +1 node in test_node_health.py (a client that ignores
+    # SIGTERM still fails within the bound) -> component 11146.
+    "component": {"tests": 11146, "modules": 577},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

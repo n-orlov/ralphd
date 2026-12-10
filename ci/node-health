@@ -7,6 +7,7 @@
 # an hour into the shard. docs/ci.md "Node health" describes the checks and their settings.
 #
 #   docker   `docker info` answers (exit 0) within NODE_DOCKER_TIMEOUT seconds (default 20).
+#            The bound is hard: at it the client is ended (TERM, then KILL) and never waited for.
 #            Docker and heavy shards only: a light shard never asks the daemon here.
 #   disk     the free space of the workspace, and (docker and heavy shards) of the docker root
 #            directory `docker info` names, is at least NODE_MIN_DISK_GB gigabytes (default 10). A
@@ -33,7 +34,7 @@
 # cgroup is found: the daemon's pid file, /proc/<pid>/cgroup under NODE_PROC, then the directory under
 # the cgroup root), and WORKSPACE (the directory whose disk is measured; default $PWD).
 #
-# POSIX sh on the agent (docs/ci.md "The agent contract"): docker, df, awk, cat, kill, sleep, wait.
+# POSIX sh on the agent (docs/ci.md "The agent contract"): docker, df, awk, cat, head, kill, sleep, wait.
 
 set -eu
 
@@ -81,25 +82,33 @@ docker_root=""
 if [ "$class" = light ]; then
   note docker "a light shard does not ask the daemon"
 else
-  docker info --format '{{.DockerRootDir}}' >"$tmp/out" 2>"$tmp/err" &
-  dpid=$!
-  # The watcher ends the daemon query when the bound is up; it polls once a second so it can go as
-  # soon as the query is done, and it is waited for before anything is removed (never a stale pid).
+  # The query runs in a background wrapper that records the client's pid and, once it ends, its
+  # status. This shell never waits on the client: it polls for the status for at most the bound, then
+  # ends the client (TERM, then KILL, which no client can ignore) and the wrapper by the pids it
+  # captured, and goes on. So the check ends within the bound plus one tick whatever the client does.
   (
-    n=0
-    while [ "$n" -lt "$limit" ]; do
-      sleep 1
-      [ -f "$tmp/done" ] && exit 0
-      n=$((n + 1))
-    done
-    : >"$tmp/late"
-    kill "$dpid" 2>/dev/null || true
+    docker info --format '{{.DockerRootDir}}' >"$tmp/out" 2>"$tmp/err" </dev/null &
+    echo "$!" >"$tmp/qpid"
+    qrc=0
+    wait "$!" || qrc=$?
+    echo "$qrc" >"$tmp/rc"
   ) >/dev/null 2>&1 </dev/null &
-  wpid=$!
-  rc=0
-  wait "$dpid" || rc=$?
-  : >"$tmp/done"
-  wait "$wpid" || true
+  wrapper=$!
+  # A fractional sleep (GNU, busybox) polls ten times a second; a POSIX-only sleep once a second.
+  if sleep 0.1 2>/dev/null; then tick=0.1 ticks=$((limit * 10)); else tick=1 ticks=$limit; fi
+  n=0
+  while [ ! -s "$tmp/rc" ] && [ "$n" -lt "$ticks" ]; do
+    sleep "$tick"
+    n=$((n + 1))
+  done
+  rc=""
+  [ -s "$tmp/rc" ] && rc=$(head -n 1 "$tmp/rc")
+  if [ -z "$rc" ]; then
+    : >"$tmp/late"
+    qpid=$(head -n 1 "$tmp/qpid" 2>/dev/null || true)
+    kill -TERM "$wrapper" $qpid 2>/dev/null || true
+    kill -KILL "$wrapper" $qpid 2>/dev/null || true
+  fi
   if [ -f "$tmp/late" ]; then
     fail docker "docker info did not answer within ${limit} s"
   elif [ "$rc" -ne 0 ]; then

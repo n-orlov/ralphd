@@ -21,11 +21,12 @@ GIB_KB = 1048576  # one GB in the kilobytes df and meminfo report
 INFRASTRUCTURE_STATUS = 75
 DOCKER_ROOT = "/fake/docker-root"
 
-# `docker info`: FAKE_DOCKER says what the daemon does. A hung one is replaced by a sleep the script's
-# watcher ends at its bound.
+# `docker info`: FAKE_DOCKER says what the daemon does. A hung one is replaced by a sleep the script
+# ends at its bound; a stuck one also ignores SIGTERM, so only the script's KILL ends it.
 FAKE_DOCKER = """#!/bin/sh
 case "${FAKE_DOCKER:-ok}" in
   hung) exec sleep 30 ;;
+  stuck) trap '' TERM; exec sleep 30 ;;
   down) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
   *) echo "$FAKE_DOCKER_ROOT" ;;
 esac
@@ -47,7 +48,8 @@ def _write(path: Path, text: str, mode: int = 0o644) -> Path:
 
 
 def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50, root_gb: float = 50,
-               mem_gb: float = 8, cpu_max: str | None = "max 100000", **env: str) -> subprocess.CompletedProcess:
+               mem_gb: float = 8, cpu_max: str | None = "max 100000", run_timeout: float = 60,
+               **env: str) -> subprocess.CompletedProcess:
     bin_dir = tmp_path / "bin"
     _write(bin_dir / "docker", FAKE_DOCKER, 0o755)
     _write(bin_dir / "df", FAKE_DF, 0o755)
@@ -72,7 +74,8 @@ def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50
         "FAKE_ROOT_KB": str(int(root_gb * GIB_KB)),
         **env,
     }
-    return subprocess.run(["sh", str(SCRIPT), *args], env=full, capture_output=True, text=True, timeout=60)
+    return subprocess.run(["sh", str(SCRIPT), *args], env=full, capture_output=True, text=True,
+                          timeout=run_timeout)
 
 
 def failures(result: subprocess.CompletedProcess) -> list[str]:
@@ -98,6 +101,16 @@ def test_the_class_defaults_to_docker(tmp_path):
 @pytest.mark.parametrize("shard_class", ["docker", "heavy"])
 def test_a_hung_docker_info_fails_naming_the_docker_check(tmp_path, shard_class):
     result = run_health(tmp_path, shard_class, docker="hung")
+    assert result.returncode == INFRASTRUCTURE_STATUS
+    assert failures(result) == ["docker"]
+    assert "did not answer within 1 s" in result.stderr
+
+
+def test_a_client_that_ignores_sigterm_still_fails_within_the_bound(tmp_path):
+    """The bound holds whatever the client does: one that ignores SIGTERM and never answers is failed,
+    naming the docker check, within the 1 s bound plus slack (the run is cut off at 3 s, so a script that
+    waits on the client raises TimeoutExpired), never after the client's own 30 s."""
+    result = run_health(tmp_path, "docker", docker="stuck", run_timeout=3)
     assert result.returncode == INFRASTRUCTURE_STATUS
     assert failures(result) == ["docker"]
     assert "did not answer within 1 s" in result.stderr

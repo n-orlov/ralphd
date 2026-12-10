@@ -561,7 +561,7 @@ log names what is wrong. A healthy node prints one `node-health: <check> ok` lin
 
 | Check | Fails when | Docker and heavy shards | Light shards |
 |---|---|---|---|
-| `docker` | `docker info` does not exit 0 within `NODE_DOCKER_TIMEOUT` seconds (default 20) | yes | skipped: a light shard never asks the daemon |
+| `docker` | `docker info` does not exit 0 within `NODE_DOCKER_TIMEOUT` seconds (default 20); at the bound the client is ended (TERM, then KILL) and never waited for, so the check fails on time even when the client ignores TERM | yes | skipped: a light shard never asks the daemon |
 | `disk` | the workspace has under `NODE_MIN_DISK_GB` free (default 10 GB); for a docker or heavy shard the docker root directory `docker info` names has too | workspace and docker root | the workspace |
 | `memory` | `MemAvailable` in `/proc/meminfo` is under `NODE_MIN_MEM_GB` (default 2 GB) | yes | yes |
 | `quota` | dockerd's cgroup, or a parent of it, caps it below one CPU: a quota under its period, in `cpu.max` of cgroup v2 or in `cpu.cfs_quota_us` and `cpu.cfs_period_us` of the v1 hierarchy holding the `cpu` controller | yes | yes |
@@ -578,7 +578,8 @@ on the agent (`NODE_MIN_DISK_GB`, `NODE_MIN_MEM_GB`, `NODE_DOCKER_TIMEOUT`); a r
 never a site value. A docker root the node cannot read (a remote daemon), a dockerd cgroup it cannot
 find (a remote or rootless daemon) and a meminfo it cannot read are reported as `skipped`, never as
 healthy and never as a failure. The script is a POSIX sh script of the agent contract (`docker`, `df`, `awk`,
-`kill`, `read`, `sleep`), driven over fakes by `tests/component/docs/test_node_health.py` with the 20 s bound injected small.
+`kill`, `read`, `sleep`), driven over fakes by `tests/component/docs/test_node_health.py` with the 20 s bound injected small (a fake
+client that ignores TERM included).
 
 ## Images and the wheelhouse
 
