@@ -1,6 +1,6 @@
 {
   "args": {
-    "status": 1,
+    "status": 5,
     "kind": "shard"
   },
   "expect": {

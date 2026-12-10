@@ -9,7 +9,10 @@ reason the classifier prints starts with the case slug. The eight infrastructure
 are required to exist; the rest are what must never be read as infrastructure. Every pytest-made fixture
 (the xdist crashes, the timeouts, the plain failures) is the log and junit of a real pytest run with the
 lanes' flags (`-q -n 4 --dist loadfile --max-worker-restart=2 --timeout=N`, `timeout_method = thread`),
-with only the host name and paths replaced.
+with only the host name and paths replaced. In the two worker-lost runs (`xdist-worker-crash`, and its `-v`
+copy) a conftest SIGKILLs each worker as it finishes collecting, standing in for the kernel killing workers
+that hold no test; in `test-timeouts-in-four-workers-at-once` four tests block on an event nobody sets and run
+past `--timeout=1` in four workers at once.
 """
 
 from __future__ import annotations
@@ -88,6 +91,16 @@ def test_a_plain_failure_and_a_test_timeout_are_test_failures(name, capsys):
     assert (cls, reason.split(":")[0]) == ("test", name)
 
 
+@pytest.mark.parametrize("name", ("test-timeout-that-took-its-worker-down", "test-timeouts-in-four-workers-at-once"))
+def test_a_test_timeout_that_took_its_xdist_worker_down_is_a_test_failure(name, capsys):
+    # One test past --timeout on every run, and four tests past it at once in four workers: under xdist the
+    # thread method's dump dies with the worker, and either must fail the stage, never run it again.
+    argv, _ = _argv(name)
+    fc.main(argv)
+    cls, _, reason = capsys.readouterr().out.rstrip("\n").partition("\t")
+    assert (cls, reason.split(":")[0]) == ("test", "test-crash"), reason
+
+
 def test_a_failure_with_no_evidence_at_all_is_a_missing_junit(tmp_path):
     cls, reason = fc.classify(status=None, junit=fc.read_junit([]), log="", error="")
     assert (cls, reason.split(":")[0]) == ("infrastructure", "no-junit")
@@ -146,19 +159,33 @@ def test_a_crash_is_read_only_from_xdists_whole_crash_record(tmp_path):
     assert junit.failed == 2
 
 
-def test_workers_crashing_under_different_tests_past_the_restart_limit_are_infrastructure(tmp_path):
+def _down(*workers: int) -> str:
+    return "".join(f"[gw{w}] node down: Not properly terminated\n" for w in workers)
+
+
+def test_workers_that_died_under_different_tests_are_test_failures_however_many_there_are(tmp_path):
+    # Tests past --timeout in several workers at once: each thread-method timeout os._exits its worker and its
+    # dump dies with it, so the records are those of workers killed under those tests. Never a retry.
     for limit in (0, 1, 2, 5):
-        at = _junit(tmp_path, *(_crash(i, f"t{i}") for i in range(limit)), "")
-        past = _junit(tmp_path, *(_crash(i, f"t{i}") for i in range(limit + 1)), "")
-        cls, reason = fc.classify(status=1, junit=at, log="", error="", max_worker_restart=limit)
-        assert cls == "test", (limit, reason)
-        cls, reason = fc.classify(status=1, junit=past, log="", error="", max_worker_restart=limit)
-        assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), (limit, reason)
+        crashes = [_crash(i, f"t{i}") for i in range(limit + 3)]
+        junit = _junit(tmp_path, *crashes, "")
+        cls, reason = fc.classify(status=1, junit=junit, log=_down(*range(limit + 3)), error="",
+                                  max_worker_restart=limit)
+        assert (cls, reason.split(":")[0]) == ("test", "test-crash"), (limit, reason)
+
+
+def test_workers_that_went_down_running_no_test_past_the_restart_limit_are_infrastructure(tmp_path):
+    for limit in (0, 1, 2, 5):
+        for junit in (_junit(tmp_path, ""), _junit(tmp_path)):  # tests that passed, or none ran
+            cls, reason = fc.classify(status=5, junit=junit, log=_down(*range(limit)), error="",
+                                      max_worker_restart=limit)
+            assert reason.split(":")[0] != "xdist-worker-crash", (limit, reason)
+            cls, reason = fc.classify(status=5, junit=junit, log=_down(*range(limit + 1)), error="",
+                                      max_worker_restart=limit)
+            assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), (limit, reason)
 
 
 def test_one_test_that_ends_its_worker_on_every_run_is_a_test_failure_however_many_workers_it_took(tmp_path):
-    # A test past --timeout under the thread method: its stack dump dies with the worker, so the only trace
-    # is xdist running it again on each replacement worker until --max-worker-restart is spent.
     junit = _junit(tmp_path, _crash(0, "slow"), _crash(4, "slow"), _crash(5, "slow"), _crash(6, "other"))
     cls, reason = fc.classify(status=1, junit=junit, log="", error="")
     assert (cls, reason.split(":")[0]) == ("test", "test-crash"), reason
@@ -166,21 +193,19 @@ def test_one_test_that_ends_its_worker_on_every_run_is_a_test_failure_however_ma
 
 
 def test_printed_crash_lines_never_turn_a_failed_test_into_a_retry(tmp_path):
-    words = "\n".join(["[gw0] node down: Not properly terminated"] * 5
-                      + ["maximum crashed workers reached: 2", "xdist: maximum crashed workers reached: 2"])
+    words = _down(0, 1, 2, 3, 4) + "maximum crashed workers reached: 2\nxdist: maximum crashed workers reached: 2"
     failed = _junit(tmp_path, "def test_x():\n>  assert False\nE  AssertionError: maximum crashed workers reached", "")
     assert fc.classify(status=1, junit=failed, log=words, error="")[0] == "test"
     no_crash_record = _junit(tmp_path, "", "")
     assert fc.classify(status=1, junit=no_crash_record, log="maximum crashed workers reached: 2", error="")[0] == "test"
 
 
-def test_node_down_lines_count_the_workers_that_crashed_between_tests_when_no_test_failed(tmp_path):
-    log = "..[gw0] node down: Not properly terminated\n[gw1] node down: Not properly terminated\n"
+def test_node_down_lines_count_only_when_no_test_case_failed(tmp_path):
+    # One worker died under a test (its record) and five more went down: the record makes it the test's.
     junit = _junit(tmp_path, _crash(2, "a"), "")
-    assert fc.classify(status=1, junit=junit, log=log, error="")[0] == "test"
-    log += "F[gw3] node down: Not properly terminated\n"
-    cls, reason = fc.classify(status=1, junit=junit, log=log, error="")
-    assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), reason
+    cls, reason = fc.classify(status=1, junit=junit, log=_down(0, 1, 2, 3, 4, 5), error="")
+    assert (cls, reason.split(":")[0]) == ("test", "test-crash"), reason
+    assert fc.classify(status=1, junit=_junit(tmp_path, ""), log=_down(0, 1, 3), error="")[0] == "infrastructure"
 
 
 def test_the_restart_limit_is_the_one_every_lane_passes_to_pytest():
@@ -192,10 +217,11 @@ def test_the_restart_limit_is_the_one_every_lane_passes_to_pytest():
 
 
 def test_the_restart_limit_is_a_command_line_setting(tmp_path, capsys):
-    crashes = _junit(tmp_path, _crash(0, "a"), _crash(1, "b"))
-    path = tmp_path / "junit-1.xml"
-    assert crashes.crashed
-    fc.main(["--junit", str(path), "--max-worker-restart", "1"])
+    _junit(tmp_path, "", "")
+    log = tmp_path / "log.txt"
+    log.write_text(_down(0, 1))
+    argv = ["--status", "5", "--junit", str(tmp_path / "junit-1.xml"), "--log", str(log)]
+    fc.main(argv + ["--max-worker-restart", "1"])
     assert capsys.readouterr().out.startswith("infrastructure\txdist-worker-crash: ")
-    fc.main(["--junit", str(path)])
+    fc.main(argv)
     assert capsys.readouterr().out.startswith("test\ttest-failure: ")

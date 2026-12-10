@@ -11,8 +11,8 @@
 // Every gate shard and lane is a stage with a bound of 30 minutes or less. Every node block
 // (each shard and lane, each of Prepare's) runs at most twice (twoTries): a failed first try is
 // classified (ci/failure_class.py), and only an infrastructure failure (a lost agent, a failed
-// health check, Prepare, an image pull or the wheelhouse failing, an xdist worker crash past
-// --max-worker-restart, no junit, the bound before any test) runs it once more on another
+// health check, Prepare, an image pull or the wheelhouse failing, xdist workers lost running no
+// test past --max-worker-restart, no junit, the bound before any test) runs it once more on another
 // agent of its label, `(<label>) && !"<failed node>"`, with a bounded wait that falls back
 // to the plain label and then fails, never waits forever. A test failure is never run again.
 // Every failed try is listed with its class and reason (retried.tsv); a stage that passes only on
@@ -162,9 +162,9 @@ def cleanJobWorkspace() {
 // The first try asks for the block's own label. A failure of it is classified on the node, before the node's
 // workspace goes (classifiedTry, ci/failure_class.py: the exit status, the junit and the log tail the try left).
 // An infrastructure failure (the agent lost, a failed health check, Prepare, an image pull or the wheelhouse
-// failing, an xdist worker crash past --max-worker-restart, no junit at all, the block's bound running out
-// before any test ran) runs the block once more. A test failure (an assertion, a test that ran past --timeout,
-// a lint finding) never does: the first try's failure is the block's. An abort never retries either
+// failing, xdist workers lost running no test past --max-worker-restart, no junit at all, the block's bound running out
+// before any test ran) runs the block once more. A test failure (an assertion, a test that ran past --timeout
+// or whose xdist worker died, a lint finding) never does: the first try's failure is the block's. An abort never retries either
 // (retry() lets an abort through).
 // The second try asks for `(<label>) && !"<node of the first try>"`, the node name quoted for the label
 // expression, so it lands on another agent of the same label (FALLBACK_AGENT_LABEL's, for a shard, when that

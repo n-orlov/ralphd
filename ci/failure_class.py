@@ -15,28 +15,32 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
     prepare-failed        Prepare's own node block failed (it runs no test)
     image-pull-failed     an image could not be pulled (a registry, a network or a rate limit)
     wheelhouse-failed     the wheelhouse could not be built, found or installed from
-    xdist-worker-crash    more xdist workers crashed than `--max-worker-restart` allows, each under a
-                          different test
+    xdist-worker-crash    more xdist workers went down than `--max-worker-restart` allows, while no test
+                          case failed (none of them died running a test)
     no-junit              the try ended with no junit at all (none written, or none readable)
     bound-before-tests    the stage bound fired before any test ran
 
-Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (one test
-ended its xdist worker on more than one run), `test-failure` (any other failure, including a test failure
-whose output happens to mention a pull, a wheelhouse or a crashed worker). The order below is the rule: a
+Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (an xdist
+worker died while running a test), `test-failure` (any other failure, including a test failure whose output
+happens to mention a pull, a wheelhouse or a crashed worker). The order below is the rule: a
 test that ran and failed is never disguised as infrastructure, so the markers that only make sense before
 the tests start are looked for only when no test case ran.
 
-A worker crash is read from xdist's own records, never from words in the log: xdist writes one junit
-error per test a crashed worker was running, whose whole text is `worker 'gwN' crashed while running
-'<nodeid>'` (a test cannot make its own failure read exactly that; its traceback is in the text). Under
-`--dist loadfile` xdist runs a crashed worker's test again on the replacement worker. A test that ran
-past `--timeout` under pytest-timeout's `thread` method ends its worker with `os._exit` and loses its
-stack dump with the worker, so it shows as that one test crashing worker after worker until
-`--max-worker-restart` is spent: the same test in two or more crash records is `test-crash`. Workers that
-crashed under different tests, more of them than `--max-worker-restart` allows, are the node's fault
-(memory, a killed process): `xdist-worker-crash`. Without -q xdist also prints `[gwN] node down:` for a
-worker that crashed between tests; those lines are counted only when no test case failed, so no printed
-line can turn a failed test into a retry.
+A worker that died running a test is read from xdist's own records, never from words in the log: xdist
+writes one junit error per test a dead worker was running, whose whole text is `worker 'gwN' crashed while
+running '<nodeid>'` (a test cannot make its own failure read exactly that; its traceback is in the text).
+Such a record is always `test-crash`, however many workers died and under however many different tests. A
+test that runs past `--timeout` under pytest-timeout's `thread` method ends its worker with `os._exit(1)`,
+and the stack dump it writes goes to the worker's stdout, which xdist's worker discards. So the record, the
+`[gwN] node down: Not properly terminated` line and the exit status of a timed-out test are exactly those
+of a worker the kernel killed under that test, and several tests timing out at once in several workers look
+exactly like several workers killed for memory. Nothing a try leaves can tell those apart, and a test that
+timed out is never run again, so a worker that died under a test is the test's failure. The workers that
+can only be the node's fault are the ones that went down while running no test: xdist prints `[gwN] node
+down:` for every worker that goes down (even under -q) and writes a crash record only for one that held a
+test. So when no test case failed (no crash record, no failure) and more workers went down than
+`--max-worker-restart` allows, the try is `xdist-worker-crash`. A printed line is counted only then, so no
+text a test prints can turn a failed test into a retry.
 
     ci/failure_class.py [--status N] [--junit FILE_OR_GLOB]... [--log FILE_OR_GLOB]...
                         [--error-file FILE] [--kind shard|lint|prepare|images|wheelhouse] [--bound]
@@ -95,9 +99,9 @@ WHEELHOUSE = (
 )
 # Every lane runs pytest with `--max-worker-restart=2` (ci/jenkins-tier.sh, ci/verify_task.py, ci/mutation.py).
 MAX_WORKER_RESTART = 2
-# xdist's crash record: the whole text of the junit error it writes for the test a crashed worker was running.
+# xdist's crash record: the whole text of the junit error it writes for the test a dead worker was running.
 CRASH_RECORD = re.compile(r"worker 'gw\d+' crashed while running '(?P<nodeid>[^\n]+)'")
-# xdist's own line for any crashed worker, printed even under -q (after the progress dots, or alone).
+# xdist's own line for any worker that went down, printed even under -q (after the progress dots, or alone).
 NODE_DOWN = re.compile(r"^[.FEsxXp]*\[gw\d+\] node down: ", re.MULTILINE)
 # pytest-timeout's own words: a test that ran past `--timeout` is a test failure, even when it took its worker down.
 TEST_TIMEOUT = ("from pytest-timeout", "+ Timeout +")
@@ -116,7 +120,7 @@ class Junit:
     cases: int
     failed: int
     messages: tuple[str, ...]
-    crashed: tuple[str, ...] = ()  # the node id of each xdist crash record, one per crashed worker
+    crashed: tuple[str, ...] = ()  # the node id of each xdist crash record, one per worker that died under a test
 
 
 def read_junit(files: Iterable[Path]) -> Junit:
@@ -185,21 +189,20 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     hit = _hit("\n".join(junit.messages) + "\n" + log, TEST_TIMEOUT)
     if hit:
         return test("test-timeout", f"a test ran past --timeout ({hit.strip()!r})")
-    # Crashed xdist workers, from xdist's own records (see the module docstring).
+    # xdist workers that died, from xdist's own records (see the module docstring).
     if junit.crashed:
-        nodeid, runs = Counter(junit.crashed).most_common(1)[0]
-        if runs > 1:
-            return test("test-crash", f"{nodeid!r} ended its xdist worker on each of its {runs} runs (a test past "
-                        "--timeout under pytest-timeout's thread method ends its worker this way)")
-    crashes = len(junit.crashed)
-    if junit.failed == len(junit.crashed):
-        # No test failed on its own, so xdist's node-down lines may add the workers that crashed between tests.
-        crashes = max(crashes, len(NODE_DOWN.findall(log)))
-    if crashes > max_worker_restart:
-        return infra("xdist-worker-crash", f"{crashes} xdist workers crashed, each under a different test, more "
-                     f"than --max-worker-restart={max_worker_restart} allows")
+        tests = Counter(junit.crashed)
+        nodeid, runs = tests.most_common(1)[0]
+        return test("test-crash", f"{len(junit.crashed)} xdist worker(s) died running {len(tests)} test(s), "
+                    f"{nodeid!r} on {runs} run(s): a test past --timeout under pytest-timeout's thread method "
+                    "ends its worker exactly this way")
     if junit.failed:
         return test("test-failure", f"{junit.failed} of {junit.cases} test cases failed")
+    # No test case failed: a worker that went down held no test, so only the node can have taken it.
+    down = len(NODE_DOWN.findall(log))
+    if down > max_worker_restart:
+        return infra("xdist-worker-crash", f"{down} xdist workers went down running no test, more than "
+                     f"--max-worker-restart={max_worker_restart} allows")
     # No test failed. Before any test ran, the node's own faults are looked for.
     if not ran:
         if status == HEALTH_STATUS or _hit(seen, HEALTH):

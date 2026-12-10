@@ -1,27 +1,9 @@
 bringing up nodes...
-bringing up nodes...
-
+[gw0] node down: Not properly terminated
+[gw1] node down: Not properly terminated
 [gw3] node down: Not properly terminated
-F[gw0] node down: Not properly terminated
-F[gw2] node down: Not properly terminated
-F[gw1] node down: Not properly terminated
-F                                                                        [ 30%]
-=================================== FAILURES ===================================
-_______________________________ tests/test_c4.py _______________________________
-[gw3] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw3' crashed while running 'tests/test_c4.py::test_crash'
-_______________________________ tests/test_c1.py _______________________________
-[gw0] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw0' crashed while running 'tests/test_c1.py::test_crash'
-_______________________________ tests/test_c3.py _______________________________
-[gw2] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw2' crashed while running 'tests/test_c3.py::test_crash'
-_______________________________ tests/test_c2.py _______________________________
-[gw1] linux -- Python 3.12.16 /workspace/.venv/bin/python
-worker 'gw1' crashed while running 'tests/test_c2.py::test_crash'
-=========================== short test summary info ============================
-FAILED tests/test_c4.py::test_crash - worker 'gw3' crashed while running 'tes...
-FAILED tests/test_c1.py::test_crash - worker 'gw0' crashed while running 'tes...
-FAILED tests/test_c3.py::test_crash - worker 'gw2' crashed while running 'tes...
-FAILED tests/test_c2.py::test_crash - worker 'gw1' crashed while running 'tes...
-4 failed in 0.97s
+[gw2] node down: Not properly terminated
+[gw4] node down: Not properly terminated
+[gw5] node down: Not properly terminated
+
+no tests ran in 0.92s
