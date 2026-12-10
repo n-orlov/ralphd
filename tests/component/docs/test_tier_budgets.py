@@ -1582,7 +1582,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # filling under the shard, the clean pass's scratch; 1 in test_mutation_pipeline.py: the shard branch's node-health;
     # 3 failure_class fixtures: disk-budget-exceeded, no-space-left-on-device, assertion-that-names-no-space; 1 usage
     # case in test_node_health.py) -> fast 12922.
-    "fast": {"tests": 12922, "modules": 665},
+    # Task 040 retry: +3 nodes (1 in test_mutation_runtime.py: a clean pass that died of a full disk before its
+    # junit; 2 failure_class fixtures: environment-error-in-the-clean-pass, assertion-that-names-an-io-error) -> fast 12925.
+    "fast": {"tests": 12925, "modules": 665},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1689,7 +1691,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 038: +7 nodes in test_failure_class.py (xdist evidence read from the junit, four-workers-killed fixture) -> smoke 10786.
     # Task 038 retry: +10 nodes in test_failure_class.py (pytest runs that wrote no junit are no-junit) -> smoke 10796.
     # Task 040: +10 nodes (the same ten) -> smoke 10806.
-    "smoke": {"tests": 10806, "modules": 534},
+    # Task 040 retry: +3 nodes (the same three) -> smoke 10809.
+    "smoke": {"tests": 10809, "modules": 534},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2027,7 +2030,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 038: +8 nodes in test_failure_class.py (xdist evidence read from the junit, four-workers-killed fixture) -> component 11225.
     # Task 038 retry: +10 nodes in test_failure_class.py (pytest runs that wrote no junit are no-junit) -> component 11235.
     # Task 040: +10 nodes (the same ten) -> component 11245.
-    "component": {"tests": 11245, "modules": 579},
+    # Task 040 retry: +3 nodes (the same three) -> component 11248.
+    "component": {"tests": 11248, "modules": 579},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

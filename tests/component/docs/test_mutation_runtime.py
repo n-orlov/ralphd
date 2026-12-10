@@ -7,8 +7,10 @@ sleeps.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -656,31 +658,76 @@ def test_the_clean_pass_keeps_no_finished_tests_tmp_dir_and_writes_its_own_under
     assert seen["tmpdir"] == str(tmp_path / "scratch" / "clean" / "tmp")
 
 
-def test_a_run_that_failed_only_by_running_out_of_room_is_infrastructure_and_never_scored(tmp_path, capsys):
-    full = ("E   OSError: [Errno 28] No space left on device: '/tmp/pytest-of-agent/pytest-3/test_x0/state.json'\n"
-            "FAILED tests/unit/test_x.py::test_x - OSError: [Errno 28] No space left on device\n")
+# A fake mutant run: its tests write their scratch into TMPDIR, then, by the active mutant's number, fail by
+# an assertion (a kill), fail because the scratch write itself hit an environment error, or pass.
+_FAKE_RUN = """
+import errno, os, sys
+n = int(os.environ["MUTANT_UNDER_TEST"].rpartition("_")[2])
+how = {how!r}.get(n, "pass")
+with open(os.path.join(os.environ["TMPDIR"], "state.json"), "w") as f:
+    f.write("x" * 4096)
+if how == "assert":
+    print("E   AssertionError: the message says No space left on device"); sys.exit(1)
+if how == "missing":  # the mutant broke a path: its own OSError is a kill
+    print("E   FileNotFoundError: [Errno 2] No such file or directory: 'state.jsno'"); sys.exit(1)
+if how.startswith("errno"):
+    _, number, code = how.split(":")
+    try:
+        raise OSError(int(number), os.strerror(int(number)), "state.json")  # the scratch write failed
+    except OSError as exc:
+        print(f"E   OSError: {{exc}}"); sys.exit(int(code))
+"""
+
+
+def _fake_run(how: dict[int, str]):
+    return lambda tests: [sys.executable, "-c", _FAKE_RUN.format(how=how)]
+
+
+def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_never_scored(tmp_path, capsys):
+    import errno
+
     asserts = ("E   AssertionError: the message says No space left on device\n"
                "FAILED tests/unit/test_x.py::test_x - AssertionError\n")
-    checkpoints = {  # what the failing run printed -> the status it gets
-        "a test that hit ENOSPC": (full, 1, "infrastructure"),
-        "an assertion that only quotes the words": (asserts, 1, "killed"),
-        "ENOSPC in a run that passed": (full, 0, "survived"),
+    full = ("E   OSError: [Errno 28] No space left on device: '/tmp/pytest-of-agent/pytest-3/test_x0/state.json'\n"
+            "FAILED tests/unit/test_x.py::test_x - OSError: [Errno 28] No space left on device\n")
+    plenty, none_left = (lambda path: 100 * GIB), (lambda path: 10 * 2**20)
+    checkpoints = {  # what the failing run printed, its exit status, the disk it left -> the status it gets
+        "a test that hit ENOSPC": (full, 1, plenty, "infrastructure"),
+        "ENOSPC in a run pytest interrupted (exit 2)": (full, 2, plenty, "infrastructure"),
+        "ENOSPC in a run that passed": (full, 0, plenty, "survived"),
+        "an assertion that only quotes the words": (asserts, 1, plenty, "killed"),
+        "a failed run with no words, on a disk left full": ("F\n", 1, none_left, "infrastructure"),
+        "a failed run with no words, on a disk with room": ("F\n", 1, plenty, "killed"),
+        "a passed run on a disk left full": (".\n", 0, none_left, "survived"),
     }
-    for name, (text, code, status) in checkpoints.items():
-        run = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], command=_print_and_exit(text, code))
+    for number in (errno.EIO, errno.EDQUOT, errno.EROFS, errno.ENFILE):
+        for code in (1, 2, 3, 4):
+            checkpoints[f"[Errno {number}], exit {code}"] = (f"E   OSError: [Errno {number}] {os.strerror(number)}\n",
+                                                            code, plenty, "infrastructure")
+    for name, (text, code, room, status) in checkpoints.items():
+        run = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], command=_print_and_exit(text, code),
+                                  room=room)
         assert run.status == status, name
 
-    # in the shard: left out of the score, reported, never a kill
-    out = _area(tmp_path)
-    statuses = {1: "killed", 2: "infrastructure", 3: "survived", 5: "infrastructure"}
-    result = _quiet_shard(tmp_path, out, 5, runner=lambda root, tree, mutant_id, tests, **kw: mutation.MutantRun(
-        statuses[int(mutant_id.rpartition("_")[2])], 1, ""))
+    # in the shard, through real runs that write scratch: the environment failures are left out of the score
+    # and reported, never a kill and never a survivor; a mutant's own OSError (a broken path) stays a kill
+    out = _area(tmp_path, 8)
+    how = {1: "assert", 2: f"errno:{errno.EIO}:1", 3: "pass", 5: f"errno:{errno.ENOSPC}:2",
+           6: f"errno:{errno.ENOSPC}:1", 7: "missing", 8: f"errno:{errno.EIO}:3"}
+    def runner(*args, command, **kwargs):  # the shard's own pytest command is replaced by the fake run
+        return mutation.run_mutant(*args, command=_fake_run(how), room=plenty, **kwargs)
+
+    result = _quiet_shard(tmp_path, out, 8, runner=runner)
     outcomes = {m["id"].rpartition("_")[2]: m["outcome"] for m in result["mutants"]}
-    assert outcomes == {"1": "killed", "2": "suspicious", "3": "survived", "4": "string-literal", "5": "suspicious"}
-    assert result["infrastructure"] == [f"ralphd.engine.pricing.x_cost__mutmut_{i}" for i in (2, 5)]
+    assert outcomes == {"1": "killed", "2": "suspicious", "3": "survived", "4": "string-literal",
+                        "5": "suspicious", "6": "suspicious", "7": "killed", "8": "suspicious"}
+    assert result["infrastructure"] == [f"ralphd.engine.pricing.x_cost__mutmut_{i}" for i in (2, 5, 6, 8)]
     merged = mutation.merge_results([result])
-    assert (merged["n"], merged["killed"], merged["survived"], merged["suspicious"]) == (2, 1, 1, 2)
-    assert capsys.readouterr().out.count("mutation.py: infrastructure:") == 2
+    assert (merged["n"], merged["killed"], merged["survived"], merged["suspicious"]) == (3, 2, 1, 4)
+    printed = capsys.readouterr().out
+    assert printed.count("mutation.py: infrastructure:") == 4
+    assert "(input/output error)" in printed and "(no space left on device)" in printed
+    assert not (out / "scratch").exists() or not any((out / "scratch").rglob("state.json"))
 
 
 def test_the_disk_filling_under_the_shard_is_infrastructure_not_a_traceback(tmp_path, monkeypatch, capsys):
@@ -713,3 +760,40 @@ def test_the_disk_filling_under_the_shard_is_infrastructure_not_a_traceback(tmp_
     with pytest.raises(OSError) as full:
         mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, command=_print_and_exit("", 1))
     assert full.value.errno == errno.ENOSPC
+
+
+def test_a_clean_pass_that_died_of_a_full_disk_before_its_junit_is_infrastructure(tmp_path, monkeypatch, capsys):
+    """The child's ENOSPC while it writes its junit leaves no junit: what it printed (kept by the shard in
+    memory, not in a file on the full disk) is the evidence, and the shard exits with the infrastructure
+    status, never with 2 (a refused request, which the mutation Jenkinsfile does not retry)."""
+    import errno
+
+    junit_error = ("INTERNALERROR> OSError: [Errno 28] No space left on device: '/w/junit.xml'\n")
+    plenty = lambda path: 100 * GIB
+    junit = tmp_path / "none" / "junit.xml"  # never written
+    cases = {  # what the child printed, its exit status, the room it left -> the errno raised (None: not clean)
+        "ENOSPC writing the junit, exit 3": (junit_error, 3, plenty, errno.ENOSPC),
+        "ENOSPC writing the junit, exit 2": (junit_error, 2, plenty, errno.ENOSPC),
+        "EIO, exit 1": ("E   OSError: [Errno 5] Input/output error\n", 1, plenty, errno.EIO),
+        "no words, a disk left full": ("", 2, lambda path: 0, errno.ENOSPC),
+        "a suite that is not clean": ("E   assert 1 == 2\n", 1, plenty, None),
+    }
+    for name, (text, code, room, expected) in cases.items():
+        with pytest.raises(OSError if expected else mutation.GenerateError) as raised:
+            mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, command=_print_and_exit(text, code), room=room)
+        assert expected is None or raised.value.errno == expected, name
+    # the console still shows the child's output
+    assert junit_error.strip() in capsys.readouterr().out
+
+    # the shard command: the infrastructure status and line, no traceback, no result
+    out = _area(tmp_path)
+    monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
+    monkeypatch.setattr(mutation, "clean_pass", functools.partial(
+        mutation.clean_pass, command=_print_and_exit(junit_error, 3), room=plenty))
+    result = tmp_path / "shards" / "result.json"
+    args = ["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "5", "--result", str(result)]
+    status = mutation.main(args)
+    err = capsys.readouterr().err
+    assert status == mutation.INFRASTRUCTURE_EXIT != 2, err
+    assert mutation.INFRASTRUCTURE_MARKER + ": no space left on device" in err and "No space left on device" in err
+    assert "Traceback" not in err and not result.exists()

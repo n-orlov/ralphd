@@ -358,6 +358,7 @@ tool steps do. The cases:
 | `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
 | `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (its `disk budget exceeded` line, see "The mutation job"), or its disk check failed before it started, and no test case failed |
 | `infrastructure` | `no-space` | the log says `No space left on device` and no test case failed: the node's disk filled under the step (a result or coverage file that could not be written). A test case that failed with those words in its message (an assertion that quotes them) is a `test-failure`, whatever the log says |
+| `infrastructure` | `environment-error` | the log names another environment error (`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no test case failed: the node's storage failed under the step. A test case that failed with those words in its message is a `test-failure` |
 | `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or pytest-timeout's own words in the junit or the log, as in a lane without xdist |
 | `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
 | `test` | `test-failure` | everything else: a failed assertion, a collection error (pytest writes it to the junit as a failed case), a failing lint lane, a step that failed after the tests ran |
@@ -923,13 +924,20 @@ what it holds:
   `mutation.py: infrastructure failure: disk budget exceeded: ...` with the free space, the floor, what it holds
   and the budget, and exits 75, the status of the memory stall: a test failure is 1 and a refused request 2.
   A full disk found anywhere else (the result, the clean pass) ends the same way with
-  `mutation.py: infrastructure failure: no space left on device`.
-- a mutant run that fails by running out of room (`[Errno 28]` in its output) says nothing about its mutant. It
-  is `suspicious` in the result, never killed or survived, listed under `infrastructure`, and left out of the
-  score.
+  `mutation.py: infrastructure failure: no space left on device`, and another environment error (an I/O error, a
+  read-only file system, a quota, the system's file table) with its own words in the same line. The clean pass's
+  output reaches the console through a pipe whose tail the shard keeps in memory, so a clean pass that died of a
+  full disk before it wrote its junit is still read as infrastructure, never as a suite that is not clean (that is
+  exit status 2, which is not run again).
+- a mutant run that fails (any exit status but 0) with an environment error in its output (`[Errno 28]`, `[Errno
+  122]`, `[Errno 5]`, `[Errno 30]` or `[Errno 23]`), or that leaves less than 256 MiB free on its scratch's file
+  system, says nothing about its mutant. It is `suspicious` in the result, never killed or survived, listed under
+  `infrastructure`, and left out of the score.
 
-`ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded` and a log with `No space left
-on device` and no failed test case as `infrastructure` / `no-space`; a test case that failed with those words in its
+`ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded`, a log with `No space left
+on device` and no failed test case as `infrastructure` / `no-space`, and a log with another environment error
+(`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no
+failed test case as `infrastructure` / `environment-error`; a test case that failed with those words in its
 message is still a `test-failure`.
 
 The mutation job classifies a failed try on its node, as the gate does (`ci/failure_class.py`, through

@@ -1193,15 +1193,41 @@ class MutantRun(NamedTuple):
     scratch_bytes: int = 0  # the most the run's own scratch held while it ran
 
 
-# A test run that failed because the machine ran out of room (ENOSPC, or a quota, EDQUOT), not because
-# the mutant changed what the test checks: python prints the errno as `[Errno 28]`. Such a run says
-# nothing about the mutant, so it is `infrastructure`, never a kill.
-_NO_SPACE = re.compile(r"\[Errno (?:28|122)\]")
+# A test run that failed because the machine failed it, not because the mutant changed what the test
+# checks: the disk ran out of room (ENOSPC, or a quota, EDQUOT), the storage failed (EIO), the filesystem
+# went read-only under it (EROFS, what the kernel does to a filesystem after an I/O error) or the system ran
+# out of file handles (ENFILE). Python prints such an error as `[Errno N]` (`OSError: [Errno 5] Input/output
+# error`). Such a run says nothing about the mutant, so it is `infrastructure`, never a kill. A test whose
+# own assertion only quotes the words (`No space left on device`, without the errno) is not one of them.
+ENVIRONMENT_ERRNOS = {
+    errno.ENOSPC: "no space left on device", errno.EDQUOT: "no space left on device (disk quota exceeded)",
+    errno.EIO: "input/output error", errno.EROFS: "read-only file system",
+    errno.ENFILE: "too many open files in the system",
+}
+_ENVIRONMENT_ERROR = re.compile(r"\[Errno ({})\]".format("|".join(str(n) for n in ENVIRONMENT_ERRNOS)))
+_NO_SPACE_ERRNOS = (errno.ENOSPC, errno.EDQUOT)
+# A failed run that leaves the scratch's filesystem with less than this free ran out of room, even when its
+# log (written to the same full disk) could not say so.
+LOW_ROOM_BYTES = 256 * 2**20
 LOG_TAIL_BYTES = 4 << 20  # how much of a run's log is read back: its end, where pytest summarises
 
 
+def environment_error(text: str) -> int | None:
+    """The errno of the first environment error (ENVIRONMENT_ERRNOS) the output names, or None."""
+    hit = _ENVIRONMENT_ERROR.search(text)
+    return int(hit.group(1)) if hit else None
+
+
 def out_of_space(text: str) -> bool:
-    return bool(_NO_SPACE.search(text))
+    return environment_error(text) in _NO_SPACE_ERRNOS
+
+
+def free_bytes(path: str | Path) -> int | None:
+    """The free bytes of the filesystem holding `path`, or None when it cannot be read."""
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
 
 
 def tree_bytes(path: str | Path) -> int:
@@ -1336,7 +1362,7 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
                timeout: float | None = None, command=pytest_command,
                env: Mapping[str, str] | None = None, stop: threading.Event | None = None,
                poll: float = 0.5, scratch: Path | None = None,
-               scratch_limit: int | None = None) -> MutantRun:
+               scratch_limit: int | None = None, room=free_bytes) -> MutantRun:
     """Run `tests` in `root` against one mutant of the tree and classify the result.
 
     `command(tests)` builds the argv (pytest by default). A run past `timeout` seconds is killed
@@ -1347,8 +1373,11 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     With `scratch` (a directory the caller owns and removes: `Scratch.run()`), the run's TMPDIR, its
     pytest basetemp and its log all live in it, so what the run writes is that directory and no
     other. A run whose scratch grows past `scratch_limit` bytes (RUN_SCRATCH_LIMIT) is killed with its
-    process group: it writes without end, which is a `timeout`, never a kill. A run that fails by
-    running out of room (`[Errno 28]` in its output) is `infrastructure`, never a kill."""
+    process group: it writes without end, which is a `timeout`, never a kill. A run that fails
+    (any exit status but 0) with an environment error in its output (`environment_error`: `[Errno 28]`,
+    `[Errno 5]`, ...), or that leaves the filesystem of its scratch (`room(path)`, the free bytes) with
+    less than LOW_ROOM_BYTES free, is `infrastructure`, never a kill and never a survivor: the machine
+    failed it, whatever pytest's exit status then says."""
     if not tests:
         return MutantRun("no tests", None, "")
     limit = RUN_SCRATCH_LIMIT if scratch_limit is None else scratch_limit
@@ -1374,8 +1403,14 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
         return MutantRun("aborted", None, tail, peak[0])
     if code is None:
         return MutantRun("timeout", None, tail, peak[0])
-    if code in (1, 3) and out_of_space(text):
+    if code != 0 and environment_error(text) is not None:
         return MutantRun("infrastructure", code, tail, peak[0])
+    if code != 0:
+        left = room(scratch if scratch is not None else root)
+        if left is not None and left < LOW_ROOM_BYTES:
+            return MutantRun("infrastructure", code,
+                             (tail + f"\nmutation.py: {left} bytes left on the run's filesystem "
+                              "([Errno 28] No space left on device)")[-4000:], peak[0])
     if code in (1, 3) and failed_by_bound(text):
         return MutantRun("timeout", code, tail, peak[0])
     return MutantRun(_STATUS.get(code, "suspicious"), code, tail, peak[0])
@@ -1855,17 +1890,55 @@ class CleanPassStopped(Exception):
     """The clean pass was killed because the shard was stopped (the watchdog tripped)."""
 
 
+class OutputTee:
+    """A pipe a child writes its output to: a thread copies it to this process's stdout as it comes (the
+    console still shows the child's output live) and keeps its last `keep` bytes in memory, so what the
+    child said is read back even when the disk is too full to hold a log of it. `fd` is the write end the
+    child gets; `close()` closes it, waits for the copy and returns the kept tail, decoded."""
+
+    def __init__(self, keep: int = LOG_TAIL_BYTES, sink=None) -> None:
+        self._read, self.fd = os.pipe()
+        self._keep, self._sink, self._tail = keep, sink, bytearray()
+        self._thread = threading.Thread(target=self._pump, name="clean-pass-output", daemon=True)
+        self._thread.start()
+
+    def _pump(self) -> None:
+        sink = self._sink if self._sink is not None else getattr(sys.stdout, "buffer", None)
+        with os.fdopen(self._read, "rb", buffering=0) as source:
+            while chunk := source.read(65536):
+                self._tail += chunk
+                del self._tail[:-self._keep]
+                try:
+                    if sink is not None:
+                        sink.write(chunk)
+                        sink.flush()
+                    else:
+                        sys.stdout.write(chunk.decode("utf-8", "replace"))
+                        sys.stdout.flush()
+                except (OSError, ValueError):  # a console that cannot take it loses the copy, not the tail
+                    continue
+
+    def close(self, wait: float = 5.0) -> str:
+        with contextlib.suppress(OSError):
+            os.close(self.fd)
+        self._thread.join(wait)
+        return bytes(self._tail).decode("utf-8", "replace")
+
+
 def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
                python: str = sys.executable, *, stop: threading.Event | None = None,
                command=None, poll: float = 0.5,
-               scratch: Path | None = None) -> tuple[float, dict[str, float]]:
+               scratch: Path | None = None, room=free_bytes) -> tuple[float, dict[str, float]]:
     """mutmut's clean-test pass of a shard: the covering tests, serially, once, in one process,
     over the tree with no mutant active. Returns the seconds it took and each test's duration.
     It runs under the memory-stall watchdog like the mutants do: when `stop` is set it is killed
     with its process group and raises CleanPassStopped. `command(tests)` builds the argv (pytest
-    by default). With `scratch` the pass writes its temporary files there, and a pass that fails by
-    running out of room raises OSError(ENOSPC): the shard reports that as infrastructure, not as a
-    suite that is not clean."""
+    by default). With `scratch` the pass writes its temporary files there. Its output goes to this
+    process's stdout through an OutputTee, which keeps the tail. A pass that fails with an environment
+    error (`environment_error`) in that tail or in its junit, or that leaves its filesystem with less than
+    LOW_ROOM_BYTES free (`room(path)`), raises OSError with that errno (ENOSPC for the room): the shard
+    reports it as infrastructure, not as a suite that is not clean, also when the child died before it
+    could write any junit."""
     argv = (command(list(tests)) if command else
             [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider", *RETENTION,
              f"--junitxml={junit}", *tests])
@@ -1877,18 +1950,27 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
         (Path(scratch) / "tmp").mkdir(parents=True, exist_ok=True)
         env["TMPDIR"] = str(Path(scratch) / "tmp")
     started = time.monotonic()
-    code, stopped = _run_until(argv, cwd=root, env=env, log=None, stop=stop, poll=poll)
+    tee = OutputTee()
+    try:
+        code, stopped = _run_until(argv, cwd=root, env=env, log=tee.fd, stop=stop, poll=poll)
+    finally:
+        output = tee.close()
     seconds = time.monotonic() - started
     if stopped:
         raise CleanPassStopped("the clean pass was stopped")
     if code != 0:
         try:
-            full = out_of_space(Path(junit).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            full = False
-        if full:
-            raise OSError(errno.ENOSPC, f"the clean pass over the shard's covering tests exited {code} "
-                                        "with a test out of room ([Errno 28])")
+            recorded = Path(junit).read_text(encoding="utf-8", errors="replace")
+        except OSError:  # no junit: the child died before it wrote one
+            recorded = ""
+        found = environment_error(output) or environment_error(recorded)
+        if found is None:
+            left = room(scratch if scratch is not None else root)
+            if left is not None and left < LOW_ROOM_BYTES:
+                found = errno.ENOSPC
+        if found is not None:
+            raise OSError(found, f"the clean pass over the shard's covering tests exited {code} by an "
+                                 f"environment error ({os.strerror(found)}, [Errno {found}])")
         raise GenerateError(f"the clean pass over the shard's covering tests exited {code}: "
                             "mutants are only run against a clean suite")
     return seconds, junit_durations(junit, root)
@@ -2087,8 +2169,9 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
             outcomes[mutant["id"]] = result.status
             progress.record(result.status)
             if result.status == "infrastructure":
-                print(f"mutation.py: infrastructure: {mutant['id']} failed by running out of room "
-                      f"([Errno 28]), so it says nothing about the mutant: left out of the score", flush=True)
+                why = ENVIRONMENT_ERRNOS.get(environment_error(result.output) or errno.ENOSPC)
+                print(f"mutation.py: infrastructure: {mutant['id']} failed by an environment error ({why}), "
+                      "so it says nothing about the mutant: left out of the score", flush=True)
 
     from concurrent.futures import ThreadPoolExecutor
     began = clock()
@@ -2158,11 +2241,11 @@ def _shard_command(args) -> int:
         print(f"{INFRASTRUCTURE_MARKER}: {exc}", file=sys.stderr)
         return INFRASTRUCTURE_EXIT
     except OSError as exc:
-        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+        if exc.errno not in ENVIRONMENT_ERRNOS:
             raise
-        # the disk filled under the shard (in the clean pass, in a file of its own, or while the small result
-        # was written): the node's fault, whatever the shard was doing
-        print(f"{INFRASTRUCTURE_MARKER}: no space left on device: {exc}", file=sys.stderr)
+        # the disk filled (or failed) under the shard, in the clean pass, in a file of its own, or while the
+        # small result was written: the node's fault, whatever the shard was doing
+        print(f"{INFRASTRUCTURE_MARKER}: {ENVIRONMENT_ERRNOS[exc.errno]}: {exc}", file=sys.stderr)
         shutil.rmtree(args.out / "scratch", ignore_errors=True)
         return INFRASTRUCTURE_EXIT
     print(f"{area}: shard {args.start}+{result['count']} with {result['max_children']} children, "

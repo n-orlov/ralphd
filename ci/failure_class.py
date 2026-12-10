@@ -26,6 +26,8 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
                           `disk budget exceeded` line, ci/mutation.py), or its disk check failed before it started
     no-space              the log says `No space left on device` and no test case failed: the node's disk filled
                           under the step (a result or coverage file that could not be written)
+    environment-error     the log names another environment error (`Input/output error`, `Read-only file system`,
+                          `Disk quota exceeded`, `Too many open files in system`) and no test case failed
 
 Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (an xdist
 worker died while running a test and nothing says the node lost it), `test-failure` (any other failure, including a
@@ -110,6 +112,10 @@ WHEELHOUSE = (
 # A mutation shard's own stop for the disk (ci/mutation.py DISK_BUDGET_MARKER), and the words of ENOSPC.
 DISK_BUDGET = ("disk budget exceeded",)
 NO_SPACE = ("No space left on device",)
+# The other environment errors a mutation shard reports as infrastructure (ci/mutation.py ENVIRONMENT_ERRNOS), in
+# the words of their errno: the storage failed, the file system went read-only, a quota or the file table ran out.
+ENVIRONMENT_ERROR = ("Input/output error", "Read-only file system", "Disk quota exceeded",
+                     "Too many open files in system")
 # Every lane runs pytest with `--max-worker-restart=2` (ci/jenkins-tier.sh, ci/verify_task.py, ci/mutation.py).
 MAX_WORKER_RESTART = 2
 # xdist's crash record: the whole text of the junit error it writes for the test a dead worker was running.
@@ -270,6 +276,9 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     hit = _hit(seen, NO_SPACE)
     if hit:
         return infra("no-space", f"the node's disk filled under the step ({hit.strip()!r})")
+    hit = _hit(seen, ENVIRONMENT_ERROR)
+    if hit:
+        return infra("environment-error", f"the node's storage failed under the step ({hit.strip()!r})")
     # Before any test ran, the node's own faults are looked for.
     if not ran:
         if status == HEALTH_STATUS or _hit(seen, HEALTH):
