@@ -83,12 +83,17 @@ setup -- is refused (exit 2) with the least `--shard-minutes` that would hold, a
 written.
 
 `plan --lines` prints each shard as one tab-separated line (`id`, `area`, `start`, `count`,
-expected seconds): what the pipeline's Prepare stage reads to make one branch per shard. With `--out`
+expected seconds, peak disk in GB): what the pipeline's Prepare stage reads to make one branch per
+shard. The peak disk is the plan's figure for what one shard of the area holds at its most (the
+area's `peak_disk_gb` entry, else the stated fallback), and is also in each shard of the JSON plan
+and in each area's entry. With `--out`
 the JSON document is still written to the file.
 
 `plan --from BUILD` rewrites the plan file from an archived build: BUILD is a directory holding
 `mutation/<area>.json` (or `<area>.json`) results, each with a `measured` object of `setup_seconds`,
-`seconds_per_mutant` and `peak_child_rss_gb`. Those areas' entries are replaced and the others stay.
+`seconds_per_mutant` and `peak_child_rss_gb` (and, when it has one, `peak_disk_gb`: the plan then
+states 1.5 times it, rounded up to 0.1 GB, so a shard that behaves as it did is never stopped by its
+own budget). Those areas' entries are replaced and the others stay.
 
     ci/mutation.py shard --out DIR --start N --count N --result FILE [--plan FILE] [--shard-plan FILE]
 
@@ -115,6 +120,25 @@ below already runs during that pass. Then:
   time (4x its tests' clean durations plus the bound). pytest-timeout's thread method marks the
   bound with its `+++ Timeout +++` separator and stack dump; the signal method with a failure
   reading `Timeout (>Ns) from pytest-timeout.`
+* the shard's disk is bounded. Everything it writes is under `OUT/scratch`: the clean pass's temporary
+  files, and for each mutant run its own directory (its TMPDIR, so pytest's basetemp, and its log),
+  which is removed the moment the run's outcome is recorded; the whole directory goes when the shard
+  ends, however it ends. So what a shard holds is its prepared tree plus at most `max_children` runs'
+  scratch, never something that grows with its mutants, and what stays per mutant is its id and
+  outcome. A run whose scratch passes 2 GiB is writing without end: it is killed with its process
+  group and is a `timeout`. The disk watch looks before the clean pass (the workspace's file system
+  must have the plan's peak and 5 GiB free) and then every 15 s: it stops the shard when the free
+  space falls under 5 GiB or the shard holds more than the plan's peak. On a stop it ends its
+  children, removes their scratch, writes no result, prints one line `mutation.py: infrastructure
+  failure: disk budget exceeded: ...` with the free space, the floor, what the shard holds and the
+  budget, and exits 75: the infrastructure status of the memory stall (a test failure is 1, a refused
+  request 2). A full disk found anywhere else (`ENOSPC` while the result is written, or in the clean
+  pass) is the same exit with `mutation.py: infrastructure failure: no space left on device`. A mutant
+  run that fails by running out of room (`[Errno 28]` in a failing run's output) says nothing about
+  its mutant: it is `suspicious`, never a kill or a survivor, listed under `infrastructure` in the
+  result, and the shard prints a line for it. The result's `measured.peak_disk_gb` is the larger of
+  the most the shard held at any look and its worst case (the prepared tree and every child on a run as
+  big as the biggest seen); `disk` has both, the budget, the floor and the biggest run's scratch.
 * the memory-stall watchdog starts before the clean pass and samples `full avg10` of
   `/proc/pressure/memory` every 10 s until the shard ends. Three consecutive samples at or above 50
   stop the shard: the clean pass or the running mutants are killed, no result is written, and the
@@ -180,6 +204,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import errno
+import functools
+import itertools
 import json
 import math
 import os
@@ -226,6 +254,8 @@ PLAN_SCHEMA = 1
 # The stated fallbacks of an area with no entry in ci/mutation-plan.json.
 FALLBACK_SECONDS_PER_MUTANT = 2.0
 FALLBACK_PEAK_RSS_GB = 2.5
+FALLBACK_PEAK_DISK_GB = 6.0  # the disk one shard is expected to hold at its peak: a prepared tree and six runs of the heaviest test, with headroom
+DISK_HEADROOM = 1.5  # `plan --from` states a measured disk peak this many times over
 SETUP_MULTIPLE = 3  # a shard's mutant phase should be at least this many times its setup
 
 
@@ -1157,9 +1187,65 @@ _STATUS = {0: "survived", 1: "killed", 3: "killed", 5: "no tests"}
 
 
 class MutantRun(NamedTuple):
-    status: str  # killed | survived | timeout | no tests | suspicious
+    status: str  # killed | survived | timeout | no tests | suspicious | infrastructure
     returncode: int | None
     output: str  # the tail of the run's output
+    scratch_bytes: int = 0  # the most the run's own scratch held while it ran
+
+
+# A test run that failed because the machine ran out of room (ENOSPC, or a quota, EDQUOT), not because
+# the mutant changed what the test checks: python prints the errno as `[Errno 28]`. Such a run says
+# nothing about the mutant, so it is `infrastructure`, never a kill.
+_NO_SPACE = re.compile(r"\[Errno (?:28|122)\]")
+LOG_TAIL_BYTES = 4 << 20  # how much of a run's log is read back: its end, where pytest summarises
+
+
+def out_of_space(text: str) -> bool:
+    return bool(_NO_SPACE.search(text))
+
+
+def tree_bytes(path: str | Path) -> int:
+    """The disk a directory tree holds, in bytes: the blocks of every file, not following links. A
+    file that goes away while it is read counts for nothing."""
+    total, stack = 0, [str(path)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            info = entry.stat(follow_symlinks=False)
+                            total += getattr(info, "st_blocks", 0) * 512 or info.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+class Scratch:
+    """Everything a shard writes while it runs, under one directory. `run()` is one mutant run's
+    own directory (`tmp/` for its TMPDIR, its log beside it): it is removed the moment the run's
+    outcome is recorded, so what a shard holds is the runs in flight (at most `max_children`), never
+    the runs it has finished. `clear()` removes the whole directory."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self._numbers = itertools.count(1)
+
+    @contextlib.contextmanager
+    def run(self, prefix: str = "run"):
+        directory = self.root / f"{prefix}-{next(self._numbers):06d}"
+        (directory / "tmp").mkdir(parents=True)
+        try:
+            yield directory
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def clear(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
 
 
 def mutant_env(tree: Path, mutant_id: str, env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1172,10 +1258,20 @@ def mutant_env(tree: Path, mutant_id: str, env: Mapping[str, str] | None = None)
     return out
 
 
+# pytest keeps every test's `tmp_path` until the session ends (`tmp_path_retention_policy=all`), and the
+# last three sessions' whole trees besides. A mutant run reads nothing of a finished test's directory, and the
+# distributed and container tests copy build contexts of hundreds of MB into theirs, so a run that maps a
+# hundred tests held gigabytes, and six children held a multiple of that. `failed` removes a passing test's
+# directory when the test ends (the policy `none` only removes sessions, when they end): a run then holds the
+# one test it is running and, under `-x`, the one that failed. The shard's disk is its children's one test each.
+RETENTION = ("-o", "tmp_path_retention_policy=failed")
+
+
 def pytest_command(tests: Sequence[str], python: str = sys.executable,
                    per_test_timeout: int | None = None) -> list[str]:
     """The command that runs the mapped tests of one mutant: stop at the first failure."""
-    argv = [python, "-m", "pytest", "-x", "-q", "-p", "no:randomly", "-p", "no:cacheprovider"]
+    argv = [python, "-m", "pytest", "-x", "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
+            *RETENTION]
     if per_test_timeout:
         argv.append(f"--timeout={per_test_timeout:g}")
     return argv + list(tests)
@@ -1206,15 +1302,16 @@ def failed_by_bound(output: str) -> bool:
 
 def _run_until(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], log,
                timeout: float | None = None, stop: threading.Event | None = None,
-               poll: float = 0.5) -> tuple[int | None, bool]:
-    """Run `argv` with its output in `log` until it exits, `timeout` seconds pass or `stop` is set.
-    Past the timeout or on `stop` the whole process group is killed. Returns (exit status or None
+               poll: float = 0.5, over=None) -> tuple[int | None, bool]:
+    """Run `argv` with its output in `log` until it exits, `timeout` seconds pass, `stop` is set or
+    `over()` (called every `poll` seconds) says the run has used too much. Past the timeout, on
+    `stop` or when `over` says so the whole process group is killed. Returns (exit status or None
     when killed, whether `stop` killed it)."""
     proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True)
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
-        if stop is None and deadline is None:
+        if stop is None and deadline is None and over is None:
             wait = None
         else:
             wait = poll if deadline is None else max(0.0, min(poll, deadline - time.monotonic()))
@@ -1222,37 +1319,66 @@ def _run_until(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], log,
             return proc.wait(timeout=wait), False
         except subprocess.TimeoutExpired:
             stopped = stop is not None and stop.is_set()
-            if stopped or (deadline is not None and time.monotonic() >= deadline):
+            if stopped or (deadline is not None and time.monotonic() >= deadline) or (over and over()):
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 return None, stopped
 
 
+def _read_tail(log, limit: int = LOG_TAIL_BYTES) -> str:
+    """The last `limit` bytes of an open log, decoded."""
+    log.seek(0, os.SEEK_END)
+    log.seek(max(0, log.tell() - limit))
+    return log.read().decode("utf-8", "replace")
+
+
 def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
                timeout: float | None = None, command=pytest_command,
                env: Mapping[str, str] | None = None, stop: threading.Event | None = None,
-               poll: float = 0.5) -> MutantRun:
+               poll: float = 0.5, scratch: Path | None = None,
+               scratch_limit: int | None = None) -> MutantRun:
     """Run `tests` in `root` against one mutant of the tree and classify the result.
 
     `command(tests)` builds the argv (pytest by default). A run past `timeout` seconds is killed
     with its whole process group and is a `timeout`; so is a run whose only failing test failed by
     the per-test bound (`failed_by_bound`). A run still going when `stop` is set is killed and is
-    `aborted`."""
+    `aborted`.
+
+    With `scratch` (a directory the caller owns and removes: `Scratch.run()`), the run's TMPDIR, its
+    pytest basetemp and its log all live in it, so what the run writes is that directory and no
+    other. A run whose scratch grows past `scratch_limit` bytes (RUN_SCRATCH_LIMIT) is killed with its
+    process group: it writes without end, which is a `timeout`, never a kill. A run that fails by
+    running out of room (`[Errno 28]` in its output) is `infrastructure`, never a kill."""
     if not tests:
         return MutantRun("no tests", None, "")
-    with tempfile.TemporaryFile() as log:
-        code, aborted = _run_until(command(list(tests)), cwd=root, env=mutant_env(tree, mutant_id, env),
-                                   log=log, timeout=timeout, stop=stop, poll=poll)
-        log.seek(0)
-        text = log.read().decode("utf-8", "replace")
+    limit = RUN_SCRATCH_LIMIT if scratch_limit is None else scratch_limit
+    peak = [0]
+
+    def over() -> bool:
+        peak[0] = max(peak[0], tree_bytes(scratch))
+        return peak[0] > limit
+
+    environment = mutant_env(tree, mutant_id, env)
+    if scratch is not None:
+        (Path(scratch) / "tmp").mkdir(parents=True, exist_ok=True)
+        environment["TMPDIR"] = str(Path(scratch) / "tmp")
+    with tempfile.NamedTemporaryFile("w+b", dir=scratch, prefix="log-") as log:  # in the scratch: it is counted
+        code, aborted = _run_until(command(list(tests)), cwd=root, env=environment, log=log,
+                                   timeout=timeout, stop=stop, poll=poll,
+                                   over=over if scratch is not None else None)
+        text = _read_tail(log)
+    if scratch is not None:
+        peak[0] = max(peak[0], tree_bytes(scratch))
     tail = text[-4000:]
     if aborted:
-        return MutantRun("aborted", None, tail)
+        return MutantRun("aborted", None, tail, peak[0])
     if code is None:
-        return MutantRun("timeout", None, tail)
+        return MutantRun("timeout", None, tail, peak[0])
+    if code in (1, 3) and out_of_space(text):
+        return MutantRun("infrastructure", code, tail, peak[0])
     if code in (1, 3) and failed_by_bound(text):
-        return MutantRun("timeout", code, tail)
-    return MutantRun(_STATUS.get(code, "suspicious"), code, tail)
+        return MutantRun("timeout", code, tail, peak[0])
+    return MutantRun(_STATUS.get(code, "suspicious"), code, tail, peak[0])
 
 
 # --- command line ---------------------------------------------------------------------------------
@@ -1266,6 +1392,8 @@ class AreaTiming(NamedTuple):
     setup_source: str
     per_mutant_source: str
     rss_source: str
+    peak_disk_gb: float = FALLBACK_PEAK_DISK_GB
+    disk_source: str = "fallback"
 
 
 def _import_files(root: Path, tree: ast.AST) -> set[str]:
@@ -1342,7 +1470,11 @@ def area_timing(root: Path, area: str, plan: Mapping, shard_plan: Mapping) -> Ar
         rss, rss_source = float(entry["peak_rss_gb"]), "plan"
     else:
         rss, rss_source = FALLBACK_PEAK_RSS_GB, "fallback"
-    return AreaTiming(setup, per, rss, setup_source, per_source, rss_source)
+    if "peak_disk_gb" in entry:
+        disk, disk_source = float(entry["peak_disk_gb"]), "plan"
+    else:
+        disk, disk_source = FALLBACK_PEAK_DISK_GB, "fallback"
+    return AreaTiming(setup, per, rss, setup_source, per_source, rss_source, disk, disk_source)
 
 
 def _even_split(mutants: int, count: int) -> list[int]:
@@ -1410,13 +1542,14 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
         timing = area_timing(root, area, plan, shard_plan)
         shards = pack_shards(counts[area], timing, shard_minutes * 60)
         for number, shard in enumerate(shards, 1):
-            shard.update(id=f"{area}-{number:02d}", area=area)
+            shard.update(id=f"{area}-{number:02d}", area=area, peak_disk_gb=timing.peak_disk_gb)
         areas[area] = {
             "mutants": counts[area],
             "setup_seconds": timing.setup_seconds, "setup_source": timing.setup_source,
             "seconds_per_mutant": timing.seconds_per_mutant,
             "seconds_per_mutant_source": timing.per_mutant_source,
             "peak_rss_gb": timing.peak_rss_gb, "peak_rss_source": timing.rss_source,
+            "peak_disk_gb": timing.peak_disk_gb, "peak_disk_source": timing.disk_source,
             "shards": [s["id"] for s in shards],
         }
         flat.extend(shards)
@@ -1425,6 +1558,12 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
 
 MEASURED_KEYS = {"setup_seconds": "setup_seconds", "seconds_per_mutant": "seconds_per_mutant",
                  "peak_child_rss_gb": "peak_rss_gb"}
+
+
+def stated_disk_gb(measured_gb: float) -> float:
+    """The peak disk the plan states for a shard that measured `measured_gb`: DISK_HEADROOM times it,
+    rounded up to 0.1 GB, so a shard that behaves as it did is never stopped by its own budget."""
+    return math.ceil(measured_gb * DISK_HEADROOM * 10) / 10
 
 
 def archived_measurements(build: Path) -> dict[str, dict[str, float]]:
@@ -1439,6 +1578,8 @@ def archived_measurements(build: Path) -> dict[str, dict[str, float]]:
         if missing:
             raise GenerateError(f"{path}: `measured` lacks {', '.join(missing)}")
         found[path.stem] = {MEASURED_KEYS[k]: round(float(measured[k]), 3) for k in MEASURED_KEYS}
+        if "peak_disk_gb" in measured:  # a result of before the disk budget has none: the plan keeps its figure
+            found[path.stem]["peak_disk_gb"] = stated_disk_gb(float(measured["peak_disk_gb"]))
     if not found:
         raise GenerateError(f"{build}: no `mutation/<area>.json` result with a `measured` object")
     return found
@@ -1508,7 +1649,7 @@ def _plan_command(args) -> int:
     if args.lines:
         for shard in result["shards"]:
             print("\t".join([shard["id"], shard["area"], str(shard["start"]), str(shard["count"]),
-                             f"{shard['expected_seconds']:g}"]))
+                             f"{shard['expected_seconds']:g}", f"{shard['peak_disk_gb']:g}"]))
     elif not args.out:
         sys.stdout.write(text)
     return 0
@@ -1530,6 +1671,10 @@ STALL_INTERVAL = 10.0
 PROGRESS_INTERVAL = 60.0  # seconds: a shard prints a progress line at least this often (at most 300)
 INFRASTRUCTURE_EXIT = 75  # EX_TEMPFAIL: the shard did not fail on its tests, the node stalled
 INFRASTRUCTURE_MARKER = "mutation.py: infrastructure failure"
+DISK_BUDGET_MARKER = "disk budget exceeded"  # the words of the shard's disk stop (docs/ci.md "The mutation job")
+DISK_INTERVAL = 15.0  # seconds: the shard looks at its disk this often (at most PROGRESS_INTERVAL)
+DISK_FLOOR_GB = 5.0  # the shard stops when the workspace's file system has less free than this
+RUN_SCRATCH_LIMIT = 2 * 2**30  # bytes: one mutant run's scratch may hold this much before the run is ended
 SHARD_SCHEMA = 1
 _UNLIMITED = 2**60  # cgroup v1 reports "no limit" as a number near 2**63
 
@@ -1646,6 +1791,62 @@ class StallWatchdog:
         return False
 
 
+class DiskWatchdog:
+    """The shard's disk watch: it has run out of room when the free space of the workspace's file
+    system is under `floor` bytes, or when what the shard itself holds (`used()`: the prepared tree
+    it started with plus its scratch) is over `budget` bytes, the peak its plan states.
+
+    `check_start()` is the look before the clean pass: the node must have the budget and the floor
+    free. `sample()` takes one look and returns the reason once the shard is out of room, else ''.
+    `watch(sleep, stop)` samples, then `sleep(interval)`s, until a look finds the shard out of room
+    (True) or `stop` is set (False); `sleep` is injected, so a test never waits. `peak` is the most
+    `used()` has been at any look. `free()` and `used()` are probes a test replaces."""
+
+    def __init__(self, path: str | Path, *, budget: int, floor: int, used, free=None,
+                 interval: float | None = None) -> None:
+        self.path = Path(path)
+        self.budget, self.floor = budget, floor
+        self.used = used
+        self.free = free or (lambda: shutil.disk_usage(self.path).free)
+        self.interval = DISK_INTERVAL if interval is None else interval
+        self.peak = 0
+        self.reason = ""
+
+    def _say(self, why: str, free: int, used: int) -> str:
+        self.reason = (f"{DISK_BUDGET_MARKER}: {why} (free {free / GIB:.2f} GiB of the workspace's file system, "
+                       f"floor {self.floor / GIB:.2f} GiB; the shard holds {used / GIB:.2f} GiB, "
+                       f"budget {self.budget / GIB:.2f} GiB)")
+        return self.reason
+
+    def check_start(self) -> str:
+        free, used = self.free(), self.used()
+        self.peak = max(self.peak, used)
+        if free < self.budget + self.floor:
+            return self._say("the node does not have the plan's peak and the floor free before the shard starts",
+                             free, used)
+        return ""
+
+    def sample(self) -> str:
+        used, free = self.used(), self.free()
+        self.peak = max(self.peak, used)
+        if free < self.floor:
+            return self._say("the free space fell under the floor", free, used)
+        if used > self.budget:
+            return self._say("the shard holds more than its plan's peak", free, used)
+        return ""
+
+    def watch(self, sleep, stop: threading.Event | None = None) -> bool:
+        while not (stop is not None and stop.is_set()):
+            if self.sample():
+                return True
+            sleep(self.interval)
+        return False
+
+
+class DiskBudgetExceeded(Exception):
+    """The disk watch stopped the shard: an infrastructure failure, retried on another node."""
+
+
 class ShardStalled(Exception):
     """The memory-stall watchdog stopped the shard: an infrastructure failure, retried elsewhere."""
 
@@ -1656,25 +1857,38 @@ class CleanPassStopped(Exception):
 
 def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
                python: str = sys.executable, *, stop: threading.Event | None = None,
-               command=None, poll: float = 0.5) -> tuple[float, dict[str, float]]:
+               command=None, poll: float = 0.5,
+               scratch: Path | None = None) -> tuple[float, dict[str, float]]:
     """mutmut's clean-test pass of a shard: the covering tests, serially, once, in one process,
     over the tree with no mutant active. Returns the seconds it took and each test's duration.
     It runs under the memory-stall watchdog like the mutants do: when `stop` is set it is killed
     with its process group and raises CleanPassStopped. `command(tests)` builds the argv (pytest
-    by default)."""
+    by default). With `scratch` the pass writes its temporary files there, and a pass that fails by
+    running out of room raises OSError(ENOSPC): the shard reports that as infrastructure, not as a
+    suite that is not clean."""
     argv = (command(list(tests)) if command else
-            [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
+            [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider", *RETENTION,
              f"--junitxml={junit}", *tests])
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str((Path(tree) / "src").resolve()),
                                                       env.get("PYTHONPATH", "")]))
     env.pop("MUTANT_UNDER_TEST", None)
+    if scratch is not None:
+        (Path(scratch) / "tmp").mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(Path(scratch) / "tmp")
     started = time.monotonic()
     code, stopped = _run_until(argv, cwd=root, env=env, log=None, stop=stop, poll=poll)
     seconds = time.monotonic() - started
     if stopped:
         raise CleanPassStopped("the clean pass was stopped")
     if code != 0:
+        try:
+            full = out_of_space(Path(junit).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            full = False
+        if full:
+            raise OSError(errno.ENOSPC, f"the clean pass over the shard's covering tests exited {code} "
+                                        "with a test out of room ([Errno 28])")
         raise GenerateError(f"the clean pass over the shard's covering tests exited {code}: "
                             "mutants are only run against a clean suite")
     return seconds, junit_durations(junit, root)
@@ -1742,20 +1956,33 @@ def _peak_child_gb() -> float:
 def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTiming,
               memory: tuple[int, str] | None = None, watchdog: StallWatchdog | None = None,
               clean=None, runner=None, clock=time.monotonic, peak_gb=None, sleep=None,
-              ticker: Ticker | None = None, progress_log=None) -> dict:
+              ticker: Ticker | None = None, progress_log=None, disk: DiskWatchdog | None = None,
+              scratch: Scratch | None = None, disk_sleep=None) -> dict:
     """Run mutants `start` .. `start + count` of the area manifest in `out` and return the result.
 
     The children count and the per-test bound are computed here, never given, and both are in the
     result. The watchdog starts before the shard's setup, so it watches the clean pass as well as
     the mutants; `sleep(seconds)` is its wait between samples (default: a wait that the shard's
     end cuts short). Raises ShardStalled when the watchdog trips, during the clean pass or the
-    mutants (no result is written for a stalled shard). A progress line goes to `progress_log` (the
+    mutants (no result is written for a stalled shard). The disk watch (`disk`, see DiskWatchdog)
+    looks before the clean pass and then every DISK_INTERVAL seconds (waited by `disk_sleep`, as the
+    memory watchdog's are by `sleep`), and raises DiskBudgetExceeded
+    the same way, once the node's free space is under the floor or the shard holds more than its
+    plan's peak. Everything the shard writes is in `scratch` (default `<out>/scratch`): a mutant
+    run's own directory is removed when its outcome is recorded, and the whole of it when the shard
+    ends, however it ends. A progress line goes to `progress_log` (the
     console) at least every `PROGRESS_INTERVAL` seconds, waited by `ticker`, from before the setup
     to the last mutant. The last line says `phase=done` only when every runnable mutant ran; a shard
     that ends early for any reason (the watchdog, an error in the clean pass or a mutant run) ends
     with `phase=stopped`."""
     root, out = Path(root), Path(out)
-    clean, runner, peak_gb = clean or clean_pass, runner or run_mutant, peak_gb or _peak_child_gb
+    scratch = scratch or Scratch(out / "scratch")
+    scratch.clear()
+    fixed = tree_bytes(out)  # the prepared tree: the part of the shard's disk that does not depend on its mutants
+    disk = disk or DiskWatchdog(out, budget=int(timing.peak_disk_gb * GIB), floor=int(DISK_FLOOR_GB * GIB),
+                                used=lambda: fixed + tree_bytes(scratch.root))
+    clean = clean or functools.partial(clean_pass, scratch=scratch.root / "clean")
+    runner, peak_gb = runner or run_mutant, peak_gb or _peak_child_gb
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     chosen = manifest["mutants"][start:start + count]
     stats = json.loads((out / "mutants" / "mutmut-stats.json").read_text(encoding="utf-8"))
@@ -1775,6 +2002,7 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     stop = threading.Event()
     stalled = threading.Event()
     sleep = sleep or (lambda seconds: stop.wait(seconds))
+    disk_sleep = disk_sleep or (lambda seconds: stop.wait(seconds))
 
     def watch() -> None:
         if watchdog.watch(sleep, stop):
@@ -1786,25 +2014,47 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
             raise ShardStalled(f"memory pressure `full avg10` stayed at or above {watchdog.threshold:g} "
                                f"for {watchdog.samples} samples {watchdog.interval:g} s apart")
 
+    out_of_room = threading.Event()
+
+    def watch_disk() -> None:
+        if disk.watch(disk_sleep, stop):
+            out_of_room.set()
+            stop.set()
+
+    def raise_if_out_of_room() -> None:
+        if out_of_room.is_set():
+            raise DiskBudgetExceeded(disk.reason)
+
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
+    disk_watcher = threading.Thread(target=watch_disk, daemon=True)
     setup_seconds, durations = (0.0, {})
     try:
+        if disk.check_start():  # before the first test runs
+            out_of_room.set()
+            raise_if_out_of_room()
+        disk_watcher.start()
         if covering:
             setup_seconds, durations = clean(root, out / "mutants", covering, out / "clean-junit.xml",
                                              stop=stop)
         # a stall found as the clean pass returns ends the heartbeat like any other early end: the
         # check is inside the `try`, so the heartbeat thread never outlives the shard
         raise_if_stalled()
+        raise_if_out_of_room()
     except BaseException:
         # a stall during setup is the infrastructure failure, whatever the clean pass then did
         stop.set()
         ticker.close()
         watcher.join(timeout=5)
+        if disk_watcher.is_alive():
+            disk_watcher.join(timeout=5)
         beat.join(timeout=5)
+        scratch.clear()
         progress.emit("stopped")
         raise_if_stalled()
+        raise_if_out_of_room()
         raise
+    shutil.rmtree(scratch.root / "clean", ignore_errors=True)
     child_gb, child_source = child_rss(timing, peak_gb)
     children = max_children(memory_bytes, child_gb)
     print(f"mutation.py: shard: {manifest['area']} children={children} memory_gib={memory_bytes / GIB:.2f} "
@@ -1814,17 +2064,31 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     progress.emit("running")
     bound = per_test_bound([durations.get(t, 0.0) for t in covering])
     outcomes: dict[str, str] = {}
+    run_peak = [0]  # the most one mutant run's own scratch held
 
     def one(mutant: dict) -> None:
+        try:
+            run(mutant)
+        except BaseException:
+            stop.set()  # an error in one run ends the others at once: the shard is over, whatever is queued
+            raise
+
+    def run(mutant: dict) -> None:
         if stop.is_set():
             return
         tests = by_function[function(mutant)]
         wall = BOUND_MULTIPLE * sum(durations.get(t, 0.0) for t in tests) + bound
-        result = runner(root, out / "mutants", mutant["id"], tests, timeout=wall, stop=stop,
-                        command=lambda t: pytest_command(t, per_test_timeout=bound))
+        with scratch.run() as directory:
+            result = runner(root, out / "mutants", mutant["id"], tests, timeout=wall, stop=stop,
+                            command=lambda t: pytest_command(t, per_test_timeout=bound), scratch=directory)
+            disk.peak = max(disk.peak, disk.used())  # a look the moment a run ends, with its scratch still there
+        run_peak[0] = max(run_peak[0], result.scratch_bytes)
         if result.status != "aborted":
             outcomes[mutant["id"]] = result.status
             progress.record(result.status)
+            if result.status == "infrastructure":
+                print(f"mutation.py: infrastructure: {mutant['id']} failed by running out of room "
+                      f"([Errno 28]), so it says nothing about the mutant: left out of the score", flush=True)
 
     from concurrent.futures import ThreadPoolExecutor
     began = clock()
@@ -1835,17 +2099,26 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         stop.set()
         ticker.close()
         watcher.join(timeout=5)
+        disk_watcher.join(timeout=5)
         beat.join(timeout=5)
+        scratch.clear()
         progress.emit("done" if progress.done == progress.total else "stopped")
     elapsed = clock() - began
     raise_if_stalled()
+    raise_if_out_of_room()
 
+    # what the shard holds at its worst: the prepared tree and every child on a run as big as the biggest seen.
+    # Its sampled peak (`disk.peak`) is usually lower, because the children rarely all hold their biggest at once;
+    # the plan states the larger of the two, so a shard of this size is never stopped by its own budget.
+    worst = fixed + children * run_peak[0]
     mutants = []
     for m in chosen:
         if m.get("string_literal"):
             outcome = "string-literal"
         elif m["id"] in outcomes:
-            outcome = "uncovered" if outcomes[m["id"]] == "no tests" else outcomes[m["id"]]
+            # a run that ran out of room says nothing about its mutant: suspicious, never scored
+            outcome = {"no tests": "uncovered", "infrastructure": "suspicious"}.get(outcomes[m["id"]],
+                                                                                  outcomes[m["id"]])
         else:
             outcome = "uncovered"
         mutants.append({"id": m["id"], "file": m.get("file"), "line": m.get("line"), "outcome": outcome})
@@ -1857,7 +2130,12 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
                      "samples": watchdog.samples, "interval": watchdog.interval},
         "measured": {"setup_seconds": round(setup_seconds, 3),
                      "seconds_per_mutant": round(elapsed / len(runnable), 3) if runnable else 0.0,
-                     "peak_child_rss_gb": round(peak_gb(), 3)},
+                     "peak_child_rss_gb": round(peak_gb(), 3),
+                     "peak_disk_gb": round(max(disk.peak, worst) / GIB, 3)},
+        "disk": {"budget_gb": round(disk.budget / GIB, 3), "floor_gb": round(disk.floor / GIB, 3),
+                 "fixed_gb": round(fixed / GIB, 3), "peak_gb": round(disk.peak / GIB, 3),
+                 "peak_run_scratch_bytes": run_peak[0], "bound_gb": round(worst / GIB, 3)},
+        "infrastructure": sorted(i for i, status in outcomes.items() if status == "infrastructure"),
         "mutants": mutants,
     }
 
@@ -1871,11 +2149,22 @@ def _shard_command(args) -> int:
     timing = area_timing(root, area, plan, shard_plan)
     try:
         result = run_shard(root, args.out, args.start, args.count, timing=timing)
+        args.result.parent.mkdir(parents=True, exist_ok=True)
+        args.result.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     except ShardStalled as exc:
         print(f"{INFRASTRUCTURE_MARKER}: memory stall: {exc}", file=sys.stderr)
         return INFRASTRUCTURE_EXIT
-    args.result.parent.mkdir(parents=True, exist_ok=True)
-    args.result.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    except DiskBudgetExceeded as exc:
+        print(f"{INFRASTRUCTURE_MARKER}: {exc}", file=sys.stderr)
+        return INFRASTRUCTURE_EXIT
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        # the disk filled under the shard (in the clean pass, in a file of its own, or while the small result
+        # was written): the node's fault, whatever the shard was doing
+        print(f"{INFRASTRUCTURE_MARKER}: no space left on device: {exc}", file=sys.stderr)
+        shutil.rmtree(args.out / "scratch", ignore_errors=True)
+        return INFRASTRUCTURE_EXIT
     print(f"{area}: shard {args.start}+{result['count']} with {result['max_children']} children, "
           f"per-test bound {result['per_test_bound']:g} s -> {args.result}")
     return 0
@@ -2229,7 +2518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     planner.add_argument("--out", type=Path, default=None, help="default: stdout")
     planner.add_argument("--lines", action="store_true",
                          help="print one tab-separated line per shard (id, area, start, count, "
-                              "expected seconds) instead of the JSON document on stdout")
+                              "expected seconds, peak disk GB) instead of the JSON document on stdout")
     planner.add_argument("--root", type=Path, default=REPO_ROOT)
     check = sub.add_parser("validate", help="check the pipeline's parameters (AREAS, MODE, SEED, BASE, "
                            "BEFORE, SHA, SHARD_MINUTES, read from the environment)")

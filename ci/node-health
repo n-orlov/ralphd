@@ -10,8 +10,10 @@
 #            The bound is hard: at it the client is ended (TERM, then KILL) and never waited for.
 #            Docker and heavy shards only: a light shard never asks the daemon here.
 #   disk     the free space of the workspace, and (docker and heavy shards) of the docker root
-#            directory `docker info` names, is at least NODE_MIN_DISK_GB gigabytes (default 10). A
-#            docker root this node cannot read (a remote daemon) is reported and left out.
+#            directory `docker info` names, is at least NODE_MIN_DISK_GB gigabytes (default 10) plus
+#            NODE_EXTRA_DISK_GB (default 0: the disk the shard itself is expected to use at its peak,
+#            which a mutation shard passes from its plan, docs/ci.md "The mutation job"). A docker
+#            root this node cannot read (a remote daemon) is reported and left out.
 #   memory   the available memory (MemAvailable of /proc/meminfo) is at least NODE_MIN_MEM_GB
 #            gigabytes (default 2).
 #   quota    dockerd's cgroup does not limit it below one CPU: the quota is compared with its period
@@ -46,9 +48,10 @@ case "$class" in
 esac
 
 min_disk=${NODE_MIN_DISK_GB:-10}
+extra_disk=${NODE_EXTRA_DISK_GB:-0}
 min_mem=${NODE_MIN_MEM_GB:-2}
 limit=${NODE_DOCKER_TIMEOUT:-20}
-for setting in "NODE_MIN_DISK_GB=$min_disk" "NODE_MIN_MEM_GB=$min_mem"; do
+for setting in "NODE_MIN_DISK_GB=$min_disk" "NODE_EXTRA_DISK_GB=$extra_disk" "NODE_MIN_MEM_GB=$min_mem"; do
   case "${setting#*=}" in
     ""|*[!0-9.]*|.|*.*.*) echo "ci/node-health: ${setting%%=*} must be a non-negative number, got '${setting#*=}'" >&2; exit 2 ;;
   esac
@@ -123,15 +126,23 @@ fi
 # free_kb <dir>: the available kilobytes of the file system holding <dir>; fails when df cannot read it.
 free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4; found = 1 } END { exit !found }'; }
 
+# The disk a try needs: the site's minimum plus what the shard says it will use at its peak.
+need_disk=$(awk -v a="$min_disk" -v b="$extra_disk" 'BEGIN { printf "%.4g", a + b }')
+if [ "$extra_disk" = 0 ]; then
+  need_what="NODE_MIN_DISK_GB"
+else
+  need_what="NODE_MIN_DISK_GB $min_disk plus NODE_EXTRA_DISK_GB $extra_disk"
+fi
+
 check_disk() {
   what=$1
   dir=$2
   if kb=$(free_kb "$dir"); then
     gb=$(kb_gb "$kb")
-    if kb_below "$kb" "$min_disk"; then
-      fail disk "$what has $gb GB free, need at least $min_disk GB (NODE_MIN_DISK_GB)"
+    if kb_below "$kb" "$need_disk"; then
+      fail disk "$what has $gb GB free, need at least $need_disk GB ($need_what)"
     else
-      ok disk "$what has $gb GB free (at least $min_disk GB)"
+      ok disk "$what has $gb GB free (at least $need_disk GB)"
     fi
     return 0
   fi

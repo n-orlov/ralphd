@@ -1,0 +1,4 @@
+mutation.py: shard: distributed children=6 memory_gib=6.00 (MemAvailable) child_rss_gb=0.26 (clean pass) cpus=8 runnable=527 covering_tests=185 clean_pass_seconds=460 sum_of_test_seconds=455
+mutation.py: progress: distributed 128/527 mutants killed=96 survived=20 timeout=12 uncovered=0 elapsed=0:21:00 phase=running
+mutation.py: progress: distributed 128/527 mutants killed=96 survived=20 timeout=12 uncovered=0 elapsed=0:22:00 phase=stopped
+mutation.py: infrastructure failure: disk budget exceeded: the free space fell under the floor (free 3.80 GiB of the workspace's file system, floor 5.00 GiB; the shard holds 1.20 GiB, budget 4.50 GiB)

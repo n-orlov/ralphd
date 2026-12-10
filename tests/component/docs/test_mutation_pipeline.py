@@ -225,6 +225,26 @@ def test_a_refused_request_is_not_run_again_but_a_failed_node_block_is():
     assert "onOtherAgent(" in two_tries
 
 
+def test_each_shard_branch_checks_its_node_for_the_plans_peak_disk_first_and_a_retry_names_the_reason():
+    text = JENKINSFILE.read_text()
+    code = _code_of(text)
+    shard = code[code.index("def shardBranch("):]
+    shard = shard[:shard.index("\n}\n")]
+    # ci/node-health on the node, with the disk the plan says this shard holds at its peak, before the venv and the lane
+    assert "'NODE_EXTRA_DISK_GB=' + shard.peakDisk" in shard
+    check = shard.index("ci/node-health heavy >.tries/node-health.log")  # its output is where the classifier reads it
+    assert check < shard.index("wheelhouse()") < shard.index("mutationLane(")
+    assert stage_names(text) == STAGES, "the check is a step inside a shard branch, not a stage"
+    # a failed try is classified on its node (ci/failure_class.py), and the retry line names the node and the reason
+    two_tries = code[code.index("def twoTries("):]
+    two_tries = two_tries[:two_tries.index("\n}\n")]
+    assert "classifiedTry(o, label, body, failure)" in two_tries
+    assert "failure.cls + ': ' + failure.reason" in two_tries
+    assert "echo 'ralphd retry: ' + o.name + ' failed on ' + (failedNode ?: 'no node') + ' (' + firstError + ')'" in two_tries
+    assert "failure.cls == 'test'" in two_tries, "a test failure is never run again"
+    assert "ci/failure_class.py" in code and '".tries/*.log"' in code
+
+
 def test_the_pipeline_plans_merges_and_archives_with_the_tools():
     code = _code_of(JENKINSFILE.read_text())
     lane = LANE_SCRIPT.read_text()
@@ -247,7 +267,7 @@ def test_the_mutation_pipeline_is_not_part_of_the_gate_or_the_extended_matrix():
 # --- the planner's output is what Prepare reads ----------------------------------------------------
 
 # The line shape ci/mutation.Jenkinsfile's readPlanLines accepts, as its regular expressions say.
-PLAN_LINE = [r"[a-z0-9][a-z0-9-]*", r"[a-z][a-z0-9_]*", r"[0-9]+", r"[0-9]+", r"[0-9.e+]+"]
+PLAN_LINE = [r"[a-z0-9][a-z0-9-]*", r"[a-z][a-z0-9_]*", r"[0-9]+", r"[0-9]+", r"[0-9.e+]+", r"[0-9.e+]+"]
 
 
 def test_the_jenkinsfile_reads_the_planner_line_shape_it_documents():
@@ -273,6 +293,7 @@ def test_each_plan_line_is_one_shard_in_the_shape_prepare_reads(tmp_path, capsys
         for field, pattern in zip(fields, PLAN_LINE, strict=True):
             assert re.fullmatch(pattern, field), (field, pattern)
         assert fields[:4] == [shard["id"], shard["area"], str(shard["start"]), str(shard["count"])]
+        assert float(fields[5]) == shard["peak_disk_gb"] > 0, "the line's last field is the shard's peak disk"
     assert {line.split("\t")[1] for line in lines} == {"spend", "hub"}, "an area with no mutant has no shard"
 
 

@@ -143,6 +143,9 @@ def test_an_area_with_no_plan_entry_takes_its_setup_from_the_covering_tests_and_
     # An area with an entry uses it, whatever the shard plan says of its tests.
     assert (engine["setup_seconds"], engine["setup_source"]) == (5, "plan")
     assert (engine["peak_rss_gb"], engine["peak_rss_source"]) == (1, "plan")
+    # the peak disk each shard holds: the plan's figure, else the stated fallback, and on every shard of the area
+    assert (spend["peak_disk_gb"], spend["peak_disk_source"]) == (mutation.FALLBACK_PEAK_DISK_GB, "fallback")
+    assert {s["peak_disk_gb"] for s in _shards(result, "spend")} == {mutation.FALLBACK_PEAK_DISK_GB}
 
 
 def test_plan_from_an_archived_build_writes_the_areas_recorded_measurements(tmp_path, capsys):
@@ -151,7 +154,8 @@ def test_plan_from_an_archived_build_writes_the_areas_recorded_measurements(tmp_
     (build / "mutation").mkdir(parents=True)
     (build / "mutation" / "spend.json").write_text(json.dumps({
         "score": 75.0, "n": 8,
-        "measured": {"setup_seconds": 412.0, "seconds_per_mutant": 1.75, "peak_child_rss_gb": 3.25}}))
+        "measured": {"setup_seconds": 412.0, "seconds_per_mutant": 1.75, "peak_child_rss_gb": 3.25,
+                     "peak_disk_gb": 2.01}}))
     (build / "mutation" / "unmeasured.json").write_text(json.dumps({"score": 1.0}))
     plan = _plan_file(tmp_path / "plan.json",
                       engine={"setup_seconds": 9, "seconds_per_mutant": 1, "peak_rss_gb": 1},
@@ -159,13 +163,15 @@ def test_plan_from_an_archived_build_writes_the_areas_recorded_measurements(tmp_
 
     assert mutation.main(["plan", "--root", str(root), "--plan", str(plan), "--from", str(build)]) == 0
     written = json.loads(plan.read_text())
+    # the disk peak the plan states is the measured one with headroom, rounded up: 2.01 x 1.5 = 3.015 -> 3.1
     assert written["areas"]["spend"] == {
-        "setup_seconds": 412.0, "seconds_per_mutant": 1.75, "peak_rss_gb": 3.25}
+        "setup_seconds": 412.0, "seconds_per_mutant": 1.75, "peak_rss_gb": 3.25, "peak_disk_gb": 3.1}
     assert written["areas"]["engine"]["setup_seconds"] == 9, "an area the build did not measure stays"
     # The rewritten file is what the planner then reads.
     result = _run(root, tmp_path, capsys, "--plan", str(plan), "--count", "spend=100")
     assert result["areas"]["spend"]["setup_source"] == "plan"
     assert result["areas"]["spend"]["setup_seconds"] == 412.0
+    assert (result["areas"]["spend"]["peak_disk_gb"], result["areas"]["spend"]["peak_disk_source"]) == (3.1, "plan")
 
     (build / "mutation" / "spend.json").write_text(json.dumps({"measured": {"setup_seconds": 1}}))
     assert mutation.main(["plan", "--root", str(root), "--plan", str(plan), "--from", str(build)]) == 2
@@ -176,4 +182,5 @@ def test_the_checked_in_plan_file_is_a_schema_1_plan_the_planner_reads():
     plan = mutation.read_plan(REPO / mutation.PLAN_FILE)
     assert plan["schema"] == 1
     for entry in plan["areas"].values():
-        assert set(entry) == {"setup_seconds", "seconds_per_mutant", "peak_rss_gb"}
+        # every figure of an entry is optional (an area with no entry takes the stated fallbacks)
+        assert set(entry) <= {"setup_seconds", "seconds_per_mutant", "peak_rss_gb", "peak_disk_gb"}

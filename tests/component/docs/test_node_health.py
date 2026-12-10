@@ -313,12 +313,21 @@ def test_the_thresholds_are_settings(tmp_path):
     strict = run_health(tmp_path, "docker", ws_gb=50, NODE_MIN_DISK_GB="60")
     assert failures(strict) == ["disk", "disk"]  # the workspace and the docker root
     assert "need at least 60 GB (NODE_MIN_DISK_GB)" in strict.stderr
+    # a shard that says what disk it holds at its peak (a mutation shard, from its plan) adds it to the minimum
+    below = run_health(tmp_path, "heavy", ws_gb=13, root_gb=40, NODE_EXTRA_DISK_GB="4.5")
+    assert failures(below) == ["disk"] and below.returncode == INFRASTRUCTURE_STATUS  # the workspace: 13 < 10 + 4.5
+    assert "need at least 14.5 GB (NODE_MIN_DISK_GB 10 plus NODE_EXTRA_DISK_GB 4.5)" in below.stderr
+    assert "the workspace has 13.00 GB free" in below.stderr and "docker root" not in below.stderr
+    assert run_health(tmp_path, "heavy", ws_gb=15, root_gb=15, NODE_EXTRA_DISK_GB="4.5").returncode == 0
+    docker_root = run_health(tmp_path, "heavy", ws_gb=40, root_gb=14, NODE_EXTRA_DISK_GB="4.5")
+    assert failures(docker_root) == ["disk"] and "the docker root has 14.00 GB free" in docker_root.stderr
 
 
 @pytest.mark.parametrize(("args", "env"), [
     (("gigantic",), {}),
     (("docker",), {"NODE_MIN_DISK_GB": "plenty"}),
     (("docker",), {"NODE_MIN_MEM_GB": "-1"}),
+    (("heavy",), {"NODE_EXTRA_DISK_GB": "a lot"}),
     (("docker",), {"NODE_DOCKER_TIMEOUT": "0"}),
     (("docker",), {"NODE_DOCKER_TIMEOUT": "soon"}),
 ])

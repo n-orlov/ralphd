@@ -22,6 +22,10 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
                           says: pytest that refused to start (a conftest that does not import, an unknown option,
                           an internal error) writes none either, so it is run once more and fails again there
     bound-before-tests    the stage bound fired before any test ran
+    disk-budget-exceeded  a mutation shard stopped itself because the node's disk was running out (its
+                          `disk budget exceeded` line, ci/mutation.py), or its disk check failed before it started
+    no-space              the log says `No space left on device` and no test case failed: the node's disk filled
+                          under the step (a result or coverage file that could not be written)
 
 Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (an xdist
 worker died while running a test and nothing says the node lost it), `test-failure` (any other failure, including a
@@ -103,6 +107,9 @@ WHEELHOUSE = (
     "is not a complete wheelhouse", "cannot read the wheelhouse marker", "ci/jenkins-wheelhouse.sh:",
     "the lane has no wheelhouse", "No matching distribution found", "Could not find a version that satisfies",
 )
+# A mutation shard's own stop for the disk (ci/mutation.py DISK_BUDGET_MARKER), and the words of ENOSPC.
+DISK_BUDGET = ("disk budget exceeded",)
+NO_SPACE = ("No space left on device",)
 # Every lane runs pytest with `--max-worker-restart=2` (ci/jenkins-tier.sh, ci/verify_task.py, ci/mutation.py).
 MAX_WORKER_RESTART = 2
 # xdist's crash record: the whole text of the junit error it writes for the test a dead worker was running.
@@ -255,10 +262,20 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     if down > max_worker_restart:
         return infra("xdist-worker-crash", f"{down} xdist workers went down running no test, more than "
                      f"--max-worker-restart={max_worker_restart} allows")
-    # No test failed. Before any test ran, the node's own faults are looked for.
+    # No test case failed: the node's disk running out is the node's fault (a test case that failed with the same
+    # words in its message was a test failure above, and never reaches here).
+    hit = _hit(seen, DISK_BUDGET)
+    if hit:
+        return infra("disk-budget-exceeded", f"the shard stopped for its disk ({hit.strip()!r})")
+    hit = _hit(seen, NO_SPACE)
+    if hit:
+        return infra("no-space", f"the node's disk filled under the step ({hit.strip()!r})")
+    # Before any test ran, the node's own faults are looked for.
     if not ran:
         if status == HEALTH_STATUS or _hit(seen, HEALTH):
-            return infra("health-check-failed", f"ci/node-health failed this node (exit status {status})")
+            failed = next((line.strip() for line in seen.splitlines() if _hit(line, HEALTH)), "")
+            return infra("health-check-failed", f"ci/node-health failed this node (exit status {status})"
+                         + (f": {failed}" if failed else ""))
         hit = _hit(seen, IMAGE_PULL)
         if hit:
             return infra("image-pull-failed", f"an image could not be pulled ({hit.strip()!r})")

@@ -19,16 +19,21 @@
 // label (RALPHD_CI_HEAVY_LABEL, else what the extended shards ask for); each also a build parameter. Every node
 // block has the same bounded second try on another node as the gate's (twoTries), except that a request the
 // tools refuse (exit status 2: a shard budget that cannot hold, a bad area) is not retried: it fails the same
-// way on every node. A shard that stalls on memory exits 75 (ci/mutation.py shard) and runs again elsewhere.
+// way on every node, and so is a failed try that ci/failure_class.py classes as a test failure. A shard that
+// stalls on memory, or stops itself because its disk is running out (`disk budget exceeded`), exits 75
+// (ci/mutation.py shard) and runs again elsewhere, as does a try that failed by `No space left on device`; the
+// retry line names the node and the reason. Each shard branch first runs ci/node-health on its node with the
+// disk the plan says the shard holds at its peak (NODE_EXTRA_DISK_GB): a node without it fails in seconds.
 // The agents provide only the docker daemon, the docker CLI, git and a POSIX sh, as for the gate.
 import groovy.transform.Field
 
-// What the Shards stage runs, from the plan Prepare made: [id:, area:, start:, count:, seconds:] per shard.
+// What the Shards stage runs, from the plan Prepare made: [id:, area:, start:, count:, seconds:, peakDisk:] per shard.
 @Field def planShards = []
 // The areas that have shards (an area with no mutants has none), and the stashes holding shard results.
 @Field def shardAreas = []
 @Field def resultStashes = []
-// [stage:, failed:, node:, error:] per node block that passed only on its second try.
+// [stage:, failed:, node:, error:] per node block that passed only on its second try (error: the class and
+// reason ci/failure_class.py gave the failed try, then Jenkins' own first line).
 @Field def retriedStages = []
 
 // Prepare's bound, in minutes: the venv, every area's generation, the one coverage run of the test map.
@@ -165,25 +170,31 @@ def runsAgain(err) {
 }
 
 // Runs body(label) in a node, at most twice: the first try asks for the block's own label; a failure of it
-// (a failed script, its bound, a lost agent) runs the block once more on another agent of the label,
-// `(<label>) && !"<failed node>"`, waiting at most RETRY_AGENT_MINUTES for one on top of the block's bound,
-// then the plain label, then fails. A block that passes only on its second try is listed (retriedStages).
+// (a failed script, its bound, a lost agent) is classified on its node (classifyFailure) and, unless it is a
+// test failure, runs once more on another agent of the label, `(<label>) && !"<failed node>"`, waiting at most
+// RETRY_AGENT_MINUTES for one on top of the block's bound, then the plain label, then fails. A block that
+// passes only on its second try is listed (retriedStages), with the failed node and the reason.
 // o.name: the name the record and messages use. o.label: { int attempt -> label }. o.minutes: the body's bound.
 def twoTries(Map o, Closure body) {
   def failedNode = ''
   def firstError = ''
+  def failure = [:]
   def label = o.label.call(1)
   try {
     authNode(label) {
       failedNode = env.NODE_NAME
-      body(label)
+      classifiedTry(o, label, body, failure)
     }
     return
   } catch (err) {
     if (!runsAgain(err)) {
       throw err
     }
-    firstError = firstErrorLine(err)
+    firstError = (failure.cls ? failure.cls + ': ' + failure.reason + '; ' : '') + firstErrorLine(err)
+    if (failure.cls == 'test') {
+      echo 'ralphd retry: ' + o.name + ' is not run again: its failure on ' + failedNode + ' is a test failure (' + firstError + ')'
+      throw err
+    }
     echo 'ralphd retry: ' + o.name + ' failed on ' + (failedNode ?: 'no node') + ' (' + firstError + ')'
   }
   if (!failedNode) {
@@ -193,6 +204,67 @@ def twoTries(Map o, Closure body) {
   retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]
   echo 'ralphd retry: ' + o.name + ' passed on its second try on ' + passedOn + ' after failing on ' +
        failedNode + ' (' + firstError + ')'
+}
+
+// body(label) on the node this try holds. A failure is classified here, on the node, while its workspace still
+// holds the lane's log (ci/jenkins-lane.sh keeps it in .tries): the class and reason go to `failure`, and the
+// failure goes on unchanged.
+def classifiedTry(Map o, String label, Closure body, Map failure) {
+  try {
+    body(label)
+  } catch (err) {
+    if (err.getClass().getSimpleName() != 'FlowInterruptedException') {
+      def found = classifyFailure(err)
+      failure.cls = found.cls
+      failure.reason = found.reason
+    }
+    throw err
+  }
+}
+
+// [cls:, reason:] of the failed try that just ended on this node, from ci/failure_class.py (in a throwaway
+// container of PY_IMAGE, as the other tool steps run): the step's exit status, the log the lane kept and Jenkins'
+// own error text. A node that cannot run the classifier after a failure is itself infrastructure.
+def classifyFailure(err) {
+  try {
+    def text = '' + err
+    writeFile file: '.tries/error.txt', text: text
+    def args = ''
+    def status = exitStatusOf(text)
+    if (status) {
+      args += ' --status ' + status
+    }
+    def out = sh(returnStdout: true,
+                 script: 'ci/jenkins-step.sh failure-class "$PY_IMAGE" -- python ci/failure_class.py' + args +
+                         ' --error-file .tries/error.txt --log ".tries/*.log"').trim()
+    def line = out.substring(out.lastIndexOf('\n') + 1)
+    def tab = line.indexOf('\t')
+    def cls = tab > 0 ? line.substring(0, tab) : ''
+    if (cls == 'infrastructure' || cls == 'test') {
+      return [cls: cls, reason: line.substring(tab + 1)]
+    }
+    return [cls: 'infrastructure', reason: 'classifier-unavailable: it printed no class (' + firstErrorLine(out) + ')']
+  } catch (classifyErr) {
+    return [cls: 'infrastructure', reason: 'classifier-unavailable: the node could not run it (' + firstErrorLine(classifyErr) + ')']
+  }
+}
+
+// An exit status in a failure's text (`script returned exit code 75`): its digits, '' when there is none.
+def exitStatusOf(String text) {
+  def key = 'exit code '
+  def at = text.indexOf(key)
+  if (at < 0) {
+    return ''
+  }
+  def digits = ''
+  for (int i = at + key.length(); i < text.length(); i++) {
+    def c = text.substring(i, i + 1)
+    if ('0123456789'.indexOf(c) < 0) {
+      break
+    }
+    digits += c
+  }
+  return digits
 }
 
 def onOtherAgent(Map o, String label, String failedNode, Closure body) {
@@ -331,11 +403,11 @@ def readPlanLines(String text) {
   def lines = text.trim() ? text.trim().split('\n') as List : []
   for (int i = 0; i < lines.size(); i++) {
     def f = lines[i].trim().split('\t') as List
-    if (f.size() != 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/) || !(f[1] ==~ /[a-z][a-z0-9_]*/) ||
-        !(f[2] ==~ /[0-9]+/) || !(f[3] ==~ /[0-9]+/) || !(f[4] ==~ /[0-9.e+]+/)) {
+    if (f.size() != 6 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/) || !(f[1] ==~ /[a-z][a-z0-9_]*/) ||
+        !(f[2] ==~ /[0-9]+/) || !(f[3] ==~ /[0-9]+/) || !(f[4] ==~ /[0-9.e+]+/) || !(f[5] ==~ /[0-9.e+]+/)) {
       error('the mutation plan printed a line that is not a shard: ' + lines[i])
     }
-    shards << [id: f[0], area: f[1], start: f[2], count: f[3], seconds: f[4]]
+    shards << [id: f[0], area: f[1], start: f[2], count: f[3], seconds: f[4], peakDisk: f[5]]
   }
   return shards
 }
@@ -391,7 +463,15 @@ def shardBranch(Map shard) {
   return {
     twoTries(name: shard.id, minutes: shardBound(), label: { int attempt -> mutationLabel() }) { String nodeLabel ->
       timeout(time: shardBound(), unit: 'MINUTES') {
-          unstash 'mutation-tree-' + shard.area
+        // The node first (ci/node-health, docs/ci.md "Node health"): its docker daemon answers, and the
+        // workspace's file system and the docker root hold the plan's peak disk for this shard (NODE_EXTRA_DISK_GB)
+        // on top of the site's minimum. A node that does not fails this try now, with status 75, before the
+        // venv, the clean pass or any test.
+        withEnv(['NODE_EXTRA_DISK_GB=' + shard.peakDisk]) {
+          // its output is kept in .tries, where the failed try's classifier reads it, so the retry line names the check
+          sh 'mkdir -p .tries; st=0; ci/node-health heavy >.tries/node-health.log 2>&1 || st=$?; cat .tries/node-health.log; exit $st'
+        }
+        unstash 'mutation-tree-' + shard.area
         withEnv(['WHEELHOUSE=' + wheelhouse()]) {
           def input = pwd() + '/mutation-prep'
           withEnv(['MUTATION_INPUT=' + input]) {

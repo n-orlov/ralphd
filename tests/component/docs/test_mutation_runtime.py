@@ -65,6 +65,8 @@ def test_a_cgroup_without_a_limit_falls_back_to_mem_available(tmp_path, limit):
 def test_the_per_test_bound_is_four_times_the_slowest_clean_test_clamped(slowest, bound):
     assert mutation.per_test_bound([0.2, slowest, 0.4]) == bound
     assert mutation.pytest_command(["t"], per_test_timeout=bound)[-2] == f"--timeout={bound:g}"
+    # a run keeps no finished test's tmp_path (pytest's default keeps them all, and the last three sessions)
+    assert ["-o", "tmp_path_retention_policy=failed"] == mutation.pytest_command(["t"])[9:11] == list(mutation.RETENTION)
 
 
 def _print_and_exit(text: str, code: int):
@@ -192,11 +194,11 @@ def test_a_missing_pressure_file_turns_the_watchdog_off_and_says_so(tmp_path):
     assert len(logged) == 1 and "watchdog off" in logged[0] and "no PSI" in logged[0]
 
 
-def _area(tmp_path: Path) -> Path:
+def _area(tmp_path: Path, count: int = 5) -> Path:
     out = tmp_path / "area"
     (out / "mutants").mkdir(parents=True)
     mutants = [{"id": f"ralphd.engine.pricing.x_cost__mutmut_{i}", "file": "src/ralphd/engine/pricing.py",
-                "function": "x_cost", "line": i, "string_literal": i == 4} for i in range(1, 6)]
+                "function": "x_cost", "line": i, "string_literal": i == 4} for i in range(1, count + 1)]
     (out / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
     (out / "mutants" / "mutmut-stats.json").write_text(json.dumps({
         "tests_by_mangled_function_name": {"ralphd.engine.pricing.x_cost": ["tests/unit/test_p.py::test_a"]},
@@ -307,7 +309,7 @@ def test_a_stalled_shard_exits_with_the_infrastructure_status_and_writes_no_resu
     monkeypatch.setattr(mutation, "PRESSURE_FILE", str(pressure))
     monkeypatch.setattr(mutation, "STALL_INTERVAL", 0.0)
     monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
-    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop: (1.0, {}))
+    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop, **kwargs: (1.0, {}))
 
     def blocks_until_stopped(root, tree, mutant_id, tests, *, stop, **kwargs):
         stop.wait(30)  # returns the moment the watchdog stops the shard
@@ -520,3 +522,194 @@ def test_a_shard_stopped_before_its_last_mutant_does_not_claim_done(tmp_path):
         last = _fields(ticker.lines[-1])
         assert (last["phase"], last["done"], last["total"]) == ("stopped", done, "4"), name
         assert ticker.closed, f"{name}: the heartbeat outlived the shard"
+
+
+# --- the shard's disk (docs/ci.md "The mutation job"): scratch bounded and cleaned, the disk watch ----------------
+
+NO_WATCHDOG = mutation.StallWatchdog(Path("/nonexistent/pressure"), log=lambda line: None)
+
+
+def _quiet_shard(root: Path, out: Path, count: int, **given):
+    """`run_shard` over fakes: three children (8 GiB over a 2 GB child), no clean pass, no memory watchdog."""
+    shard = {"timing": TIMING, "memory": (8 * GIB, "MemAvailable"), "watchdog": NO_WATCHDOG,
+             "clean": lambda root, tree, tests, junit, *, stop: (1.0, {}), "peak_gb": lambda: 1.0,
+             "progress_log": lambda line: None}
+    return mutation.run_shard(root, out, 0, count, **{**shard, **given})
+
+
+def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_ends(tmp_path):
+    out = _area(tmp_path, 41)  # 40 runnable mutants (one is a string literal) over three children
+    root = out / "scratch"
+    blob, seen, lock = 10_000, [], threading.Lock()
+
+    def runner(root_, tree, mutant_id, tests, *, scratch, **kwargs):
+        (scratch / "tmp" / "blob").write_bytes(b"x" * blob)  # what a mutant run's tests leave in their TMPDIR
+        with lock:
+            seen.append(mutation.tree_bytes(root))
+        return mutation.MutantRun("killed", 1, "", mutation.tree_bytes(scratch))
+
+    result = _quiet_shard(tmp_path, out, 41, runner=runner)
+    per_run = 4096 * -(-blob // 4096)  # the file's blocks: what the shard's own measure counts
+    assert result["max_children"] == 3 and len(seen) == 40
+    # what the shard holds is the runs in flight, never the runs it has finished: 40 runs, three children
+    assert max(seen) <= 3 * per_run, "a finished run's scratch was left behind"
+    assert not root.exists(), "the shard's scratch is gone when it ends"
+    assert result["disk"]["peak_run_scratch_bytes"] == per_run
+    # the plan states the worst case: the prepared tree and every child on a run as big as the biggest seen
+    fixed = result["disk"]["fixed_gb"] * GIB
+    assert result["disk"]["bound_gb"] == pytest.approx((fixed + 3 * per_run) / GIB, abs=0.0005)
+    assert result["measured"]["peak_disk_gb"] >= result["disk"]["bound_gb"] - 0.0005
+    per_mutant = len(json.dumps(result["mutants"])) / len(result["mutants"])
+    assert per_mutant < 300, f"{per_mutant:.0f} bytes stay per mutant"
+
+
+class DiskClock:
+    """The disk watch's injected sleep and its fake file system: a sleep moves simulated time on and never
+    waits, and the workspace's free space is a function of that time."""
+
+    def __init__(self, free_at) -> None:
+        self.now, self.free_at, self.looks = 0.0, free_at, []
+        self.gate = threading.Event()  # set once the mutants run: time does not move before
+
+    def sleep(self, seconds: float) -> None:
+        self.gate.wait(30)
+        self.now += seconds
+
+    def free(self) -> int:
+        self.looks.append(self.now)
+        return int(self.free_at(self.now) * GIB)
+
+
+def test_the_disk_watch_stops_the_shard_when_the_room_runs_out_and_says_so(tmp_path, monkeypatch, capsys):
+    # checkpoint: (free GiB over simulated seconds, GiB the shard holds from 30 s on) -> what the stop says
+    checkpoints = {
+        "free space under the floor": (lambda now: 40.0 if now < 45 else 3.0, 0.5, "the free space fell under the floor"),
+        "more than its plan's peak": (lambda now: 40.0, 9.0, "the shard holds more than its plan's peak"),
+    }
+    for name, (free_at, holds, why) in checkpoints.items():
+        out = _area(tmp_path / name.replace(" ", "-"))
+        clock = DiskClock(free_at)
+        disk = mutation.DiskWatchdog(out, budget=4 * GIB, floor=5 * GIB, interval=mutation.DISK_INTERVAL,
+                                     free=clock.free,
+                                     used=lambda clock=clock, holds=holds: int((holds if clock.now >= 30 else 0.5) * GIB))
+        started = []
+
+        def blocks_until_stopped(root, tree, mutant_id, tests, *, stop, started=started, clock=clock, **kwargs):
+            started.append(mutant_id)
+            clock.gate.set()
+            stop.wait(30)  # returns the moment the disk watch stops the shard
+            return mutation.MutantRun("aborted", None, "")
+
+        with pytest.raises(mutation.DiskBudgetExceeded) as stopped:
+            _quiet_shard(tmp_path, out, 5, runner=blocks_until_stopped, disk=disk, disk_sleep=clock.sleep)
+        line = str(stopped.value)
+        assert mutation.DISK_BUDGET_MARKER in line and why in line, name
+        assert "floor 5.00 GiB" in line and "budget 4.00 GiB" in line and "free " in line, line
+        assert not (out / "scratch").exists(), f"{name}: the stopped shard's scratch is gone"
+        assert started, f"{name}: the mutants were running when the watch stopped them"
+        assert 0 < mutation.DISK_INTERVAL <= mutation.PROGRESS_INTERVAL
+        gaps = {round(b - a, 6) for a, b in zip(clock.looks, clock.looks[1:])}
+        assert gaps <= {mutation.DISK_INTERVAL, 0.0}, f"{name}: the disk was looked at every {gaps} s"
+
+    # not enough room before the first test: no clean pass, no mutant, the same stop
+    out = _area(tmp_path / "at-the-start")
+    called = []
+    disk = mutation.DiskWatchdog(out, budget=4 * GIB, floor=5 * GIB, interval=15.0,
+                                 free=lambda: 8 * GIB, used=lambda: 0)
+    with pytest.raises(mutation.DiskBudgetExceeded) as stopped:
+        _quiet_shard(tmp_path, out, 5, disk=disk, clean=lambda *a, **k: called.append("clean") or (1.0, {}),
+                     runner=lambda *a, **k: called.append("run") or mutation.MutantRun("killed", 1, ""))
+    assert not called and "before the shard starts" in str(stopped.value)
+
+    # the command: one stderr line with the marker, no result file, the infrastructure status (not 2, not a test's)
+    out = _area(tmp_path / "command")
+    free = iter([40 * GIB, 40 * GIB])
+    usage = lambda path: type("U", (), {"free": next(free, 1 * GIB)})()  # free space shrinks after two looks
+    monkeypatch.setattr(mutation.shutil, "disk_usage", usage)
+    monkeypatch.setattr(mutation, "DISK_INTERVAL", 0.0)
+    monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
+    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop, **k: (1.0, {}))
+    monkeypatch.setattr(mutation, "run_mutant", lambda root, tree, mutant_id, tests, *, stop, **kw: (
+        stop.wait(30), mutation.MutantRun("aborted", None, ""))[1])
+    result = tmp_path / "result.json"
+    code = mutation.main(["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "5",
+                          "--result", str(result)])
+    err = capsys.readouterr().err
+    assert code == mutation.INFRASTRUCTURE_EXIT not in (0, 1, 2)
+    stop_lines = [line for line in err.splitlines() if mutation.DISK_BUDGET_MARKER in line]
+    assert len(stop_lines) == 1 and stop_lines[0].startswith(mutation.INFRASTRUCTURE_MARKER), err
+    assert not result.exists()
+
+
+def test_the_clean_pass_keeps_no_finished_tests_tmp_dir_and_writes_its_own_under_the_scratch(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run_until(argv, *, env, **kwargs):
+        seen.update(argv=list(argv), tmpdir=env["TMPDIR"])
+        return 0, False
+
+    monkeypatch.setattr(mutation, "_run_until", fake_run_until)
+    junit = tmp_path / "junit.xml"
+    junit.write_text("<testsuite><testcase classname='tests.unit.test_x' name='test_a' time='0.5'/></testsuite>")
+    mutation.clean_pass(tmp_path, tmp_path, ["tests/unit/test_x.py::test_a"], junit, scratch=tmp_path / "scratch" / "clean")
+    assert ["-o", "tmp_path_retention_policy=failed"] == seen["argv"][8:10]
+    assert seen["tmpdir"] == str(tmp_path / "scratch" / "clean" / "tmp")
+
+
+def test_a_run_that_failed_only_by_running_out_of_room_is_infrastructure_and_never_scored(tmp_path, capsys):
+    full = ("E   OSError: [Errno 28] No space left on device: '/tmp/pytest-of-agent/pytest-3/test_x0/state.json'\n"
+            "FAILED tests/unit/test_x.py::test_x - OSError: [Errno 28] No space left on device\n")
+    asserts = ("E   AssertionError: the message says No space left on device\n"
+               "FAILED tests/unit/test_x.py::test_x - AssertionError\n")
+    checkpoints = {  # what the failing run printed -> the status it gets
+        "a test that hit ENOSPC": (full, 1, "infrastructure"),
+        "an assertion that only quotes the words": (asserts, 1, "killed"),
+        "ENOSPC in a run that passed": (full, 0, "survived"),
+    }
+    for name, (text, code, status) in checkpoints.items():
+        run = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], command=_print_and_exit(text, code))
+        assert run.status == status, name
+
+    # in the shard: left out of the score, reported, never a kill
+    out = _area(tmp_path)
+    statuses = {1: "killed", 2: "infrastructure", 3: "survived", 5: "infrastructure"}
+    result = _quiet_shard(tmp_path, out, 5, runner=lambda root, tree, mutant_id, tests, **kw: mutation.MutantRun(
+        statuses[int(mutant_id.rpartition("_")[2])], 1, ""))
+    outcomes = {m["id"].rpartition("_")[2]: m["outcome"] for m in result["mutants"]}
+    assert outcomes == {"1": "killed", "2": "suspicious", "3": "survived", "4": "string-literal", "5": "suspicious"}
+    assert result["infrastructure"] == [f"ralphd.engine.pricing.x_cost__mutmut_{i}" for i in (2, 5)]
+    merged = mutation.merge_results([result])
+    assert (merged["n"], merged["killed"], merged["survived"], merged["suspicious"]) == (2, 1, 1, 2)
+    assert capsys.readouterr().out.count("mutation.py: infrastructure:") == 2
+
+
+def test_the_disk_filling_under_the_shard_is_infrastructure_not_a_traceback(tmp_path, monkeypatch, capsys):
+    import errno
+
+    out = _area(tmp_path)
+    monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
+    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop, **k: (1.0, {}))
+    monkeypatch.setattr(mutation, "run_mutant", lambda *a, **k: mutation.MutantRun("killed", 1, ""))
+    result = tmp_path / "shards" / "result.json"
+    real_write = Path.write_text
+
+    def write_text(self, *args, **kwargs):
+        if self == result:  # the small result is what finds the disk full
+            raise OSError(errno.ENOSPC, "No space left on device", str(self))
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    args = ["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "5", "--result", str(result)]
+    assert mutation.main(args) == mutation.INFRASTRUCTURE_EXIT
+    err = capsys.readouterr().err
+    assert mutation.INFRASTRUCTURE_MARKER + ": no space left on device" in err and "Traceback" not in err
+    assert not (out / "scratch").exists()
+
+    # the same in the clean pass: a suite that failed by running out of room is not "not clean"
+    junit = tmp_path / "junit.xml"
+    junit.write_text('<testsuite><testcase name="t"><failure message="OSError: [Errno 28] No space left">'
+                     "</failure></testcase></testsuite>")
+    monkeypatch.undo()
+    with pytest.raises(OSError) as full:
+        mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, command=_print_and_exit("", 1))
+    assert full.value.errno == errno.ENOSPC

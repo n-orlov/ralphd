@@ -1,5 +1,9 @@
 {
   "schema": 1,
   "regenerate": "ci/mutation.py plan --from <archived build directory>",
-  "areas": {}
+  "areas": {
+    "distributed": {
+      "peak_disk_gb": 5.7
+    }
+  }
 }

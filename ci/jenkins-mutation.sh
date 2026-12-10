@@ -14,11 +14,14 @@
 #            unit and component layers, shared by every area: `ci/mutation.py map`) and packs the
 #            mutants into shards (`ci/mutation.py plan`). Leaves mutation/<area>/ (the tree and its
 #            manifest) and mutation/plan.json and mutation/plan.lines (one tab-separated line per shard: id, area,
-#            start, count, expected seconds, which the Jenkinsfile reads and the log shows).
+#            start, count, expected seconds, peak disk in GB, which the Jenkinsfile reads and the log shows).
 #   shard    Copies the prepared tree of <area> from $MUTATION_INPUT and runs mutants start .. start +
 #            count of it (`ci/mutation.py shard`), leaving the result at mutation/shards/<id>.json.
-#            It exits 75 when the node stalled on memory (an infrastructure failure the pipeline
-#            retries on another node) and 2 when the request is refused.
+#            Everything the shard writes is under mutation/<area>/scratch, which the shard bounds and
+#            removes (ci/mutation.py, docs/ci.md "The mutation job"). It exits 75 when the node stalled
+#            on memory or its disk ran out (`disk budget exceeded`, or `no space left on device`: an
+#            infrastructure failure the pipeline retries on another node) and 2 when the request is
+#            refused.
 set -euo pipefail
 
 step=${1:?"usage: ci/jenkins-mutation.sh prepare | shard <area> <start> <count> <id>"}

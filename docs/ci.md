@@ -356,6 +356,8 @@ tool steps do. The cases:
 | `infrastructure` | `xdist-worker-crash` | more xdist workers were lost than `--max-worker-restart` allows (2 in every lane) and no test ran past `--timeout`: workers that held no test (no test case failed), or workers lost under more different tests than the limit, none of which left a `test-timeout` record. Read from the plugin's `summary` record in the junit (see below) |
 | `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case, whatever its log says: pytest that never started (a conftest that does not import, an option it refuses, an internal error) writes no junit either, so that try runs once more on another node and fails there again |
 | `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
+| `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (its `disk budget exceeded` line, see "The mutation job"), or its disk check failed before it started, and no test case failed |
+| `infrastructure` | `no-space` | the log says `No space left on device` and no test case failed: the node's disk filled under the step (a result or coverage file that could not be written). A test case that failed with those words in its message (an assertion that quotes them) is a `test-failure`, whatever the log says |
 | `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or pytest-timeout's own words in the junit or the log, as in a lane without xdist |
 | `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
 | `test` | `test-failure` | everything else: a failed assertion, a collection error (pytest writes it to the junit as a failed case), a failing lint lane, a step that failed after the tests ran |
@@ -652,7 +654,7 @@ log names what is wrong. A healthy node prints one `node-health: <check> ok` lin
 | Check | Fails when | Docker and heavy shards | Light shards |
 |---|---|---|---|
 | `docker` | `docker info` does not exit 0 within `NODE_DOCKER_TIMEOUT` seconds (default 20); at the bound the client is ended (TERM, then KILL) and never waited for, so the check fails on time even when the client ignores TERM | yes | skipped: a light shard never asks the daemon |
-| `disk` | the workspace has under `NODE_MIN_DISK_GB` free (default 10 GB); for a docker or heavy shard the docker root directory `docker info` names has too | workspace and docker root | the workspace |
+| `disk` | the workspace has under `NODE_MIN_DISK_GB` plus `NODE_EXTRA_DISK_GB` free (default 10 GB plus 0); for a docker or heavy shard the docker root directory `docker info` names has too | workspace and docker root | the workspace |
 | `memory` | `MemAvailable` in `/proc/meminfo` is under `NODE_MIN_MEM_GB` (default 2 GB) | yes | yes |
 | `quota` | dockerd's cgroup, or a parent of it, caps it below one CPU: a quota under its period, in `cpu.max` of cgroup v2 or in `cpu.cfs_quota_us` and `cpu.cfs_period_us` of the v1 hierarchy holding the `cpu` controller | yes | yes |
 
@@ -665,7 +667,10 @@ both and both are checked.
 
 The settings are the site's: global environment variables of the Jenkins controller, read by the script
 on the agent (`NODE_MIN_DISK_GB`, `NODE_MIN_MEM_GB`, `NODE_DOCKER_TIMEOUT`); a repository default is
-never a site value. A docker root the node cannot read (a remote daemon), a dockerd cgroup it cannot
+never a site value. `NODE_EXTRA_DISK_GB` is not a site setting but the shard's own request: the disk it
+holds at its peak, added to the minimum. A mutation shard passes its plan's figure (see "The mutation
+job"), so a node with room for the minimum but not for the shard fails in seconds, naming `disk`; the
+gate's shards pass none. A docker root the node cannot read (a remote daemon), a dockerd cgroup it cannot
 find (a remote or rootless daemon) and a meminfo it cannot read are reported as `skipped`, never as
 healthy and never as a failure. The script is a POSIX sh script of the agent contract (`docker`, `df`, `awk`,
 `kill`, `read`, `sleep`), driven over fakes by `tests/component/docs/test_node_health.py` with the 20 s bound injected small (a fake
@@ -889,10 +894,50 @@ pressure (`/proc/pressure/memory`, `full avg10`) stays at or above 50 % for thre
 apart, the shard stops with exit status 75, which is an infrastructure failure: twoTries runs it once
 more on another node.
 
-twoTries here is the mutation job's own copy, not the gate's classified one: it runs a failed first try once more
-on another agent whatever failed, except a node block that fails because the tools refused the request (exit
-status 2), which fails the same way on every node. An abort is never retried. A block that passes only on its
-second try is listed in the build's log.
+**A shard's disk.** A mutant run's tests write temporary files, and the distributed and container tests copy
+build contexts of hundreds of MB into theirs. pytest keeps all of a session's `tmp_path` directories (and the
+last three sessions' besides), so a run that maps a hundred tests held gigabytes, in the lane container's
+`/tmp`: its writable layer, on the node's docker root, outside the Jenkins workspace and every bind mount, and
+released only when the container is removed. Six children at once filled a shared node. The shard now bounds
+what it holds:
+
+- every mutant run has its own directory under `mutation/<area>/scratch` (its `TMPDIR`, and its log), and runs
+  pytest with `tmp_path_retention_policy=failed`, which removes a passing test's directory when the test ends. A
+  run holds the test it is running, and under `-x` the one that failed. The directory is removed the moment
+  the run's outcome is recorded, and the clean pass's the moment it ends. What stays per mutant is its id and
+  outcome. So a shard holds its prepared tree plus at most `max_children` runs' scratch, and that does not grow
+  with its mutants. A run whose scratch passes 2 GiB is writing without end: it is killed with its process
+  group and is a `timeout`.
+- the plan states the peak: each shard line and each area of the plan carries `peak_disk_gb`
+  (`ci/mutation-plan.json`'s `peak_disk_gb`, which `plan --from` writes from a build's measured peak with 1.5
+  times headroom; an area with none uses the stated fallback of 6 GB). A shard measures its worst case as the
+  prepared tree plus every child on a run as big as the biggest it saw (the result's `measured.peak_disk_gb`,
+  with the sampled peak and the biggest run in `disk`). The fallback is that figure for the biggest run measured
+  so far, one test of 0.64 GiB (a container build context copied into `tmp_path`), with the headroom. Before anything runs, the shard's branch
+  runs `ci/node-health heavy` with that figure as `NODE_EXTRA_DISK_GB` (a step of the branch, not a stage), and
+  the shard itself looks again before its clean pass: the workspace's file system must have the peak and 5 GiB
+  free.
+- while it runs, the shard looks at its disk every 15 s (the progress line's interval is 60 s). It stops when the
+  free space of the workspace's file system falls under 5 GiB, or when what it holds passes the plan's
+  peak. On a stop it ends its children, removes their scratch, writes no result, prints one line
+  `mutation.py: infrastructure failure: disk budget exceeded: ...` with the free space, the floor, what it holds
+  and the budget, and exits 75, the status of the memory stall: a test failure is 1 and a refused request 2.
+  A full disk found anywhere else (the result, the clean pass) ends the same way with
+  `mutation.py: infrastructure failure: no space left on device`.
+- a mutant run that fails by running out of room (`[Errno 28]` in its output) says nothing about its mutant. It
+  is `suspicious` in the result, never killed or survived, listed under `infrastructure`, and left out of the
+  score.
+
+`ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded` and a log with `No space left
+on device` and no failed test case as `infrastructure` / `no-space`; a test case that failed with those words in its
+message is still a `test-failure`.
+
+The mutation job classifies a failed try on its node, as the gate does (`ci/failure_class.py`, through
+`ci/jenkins-step.sh`; the lane's log is in `.tries`), and runs a failed first try once more on another agent
+unless it is a test failure, except a node block that fails because the tools refused the request (exit status
+2), which fails the same way on every node. An abort is never retried. The `ralphd retry:` line names the node
+that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
+block that passes only on its second try is listed in the build's log with them.
 
 Site settings (Jenkins environment; each of the first two is also a build parameter, empty falling back to
 the setting):

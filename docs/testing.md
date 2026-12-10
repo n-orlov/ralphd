@@ -498,7 +498,9 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
       | jq '{score, n, killed, survived, uncovered, timeout, threshold_pp}'
 
 - `score` is the percentage killed over `n` = killed + survived. `uncovered`, `timeout`,
-  `string_literal` and `suspicious` are the counts left out of it.
+  `string_literal` and `suspicious` are the counts left out of it. A mutant run that failed only by
+  running out of room (`[Errno 28]` in its output) says nothing about its mutant: it is `suspicious`,
+  never killed or survived, and its shard prints a `mutation.py: infrastructure:` line for it.
 - `threshold_pp` is the drop between two runs that is more than noise: `1.96 * sqrt(2 p (1 - p) / n)`
   percentage points for this run's own kill ratio `p` and `n`, never under 1 pp. A paired comparison of
   an area at two commits (`ci/mutation.py compare BEFORE AFTER`) fails only when the score of the
@@ -509,7 +511,8 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
   `uncovered`, `suspicious`, `string-literal`); `measured` is the setup seconds, seconds per mutant and
   peak child memory the planner reads back (`ci/mutation.py plan --from <build directory>` rewrites
   `ci/mutation-plan.json` from an archived build); `shards` records each shard's children and per-test
-  bound.
+  bound; a shard's own result also has `disk` (the budget it ran under, the floor, the most it held and
+  the largest run's scratch) and `infrastructure` (the mutants whose run ran out of room).
 
 A shard prints its own progress to the console of its `mutation-<area>-<n>` lane, so a running build
 can be read without waiting for its results:
@@ -521,13 +524,28 @@ scored so far, the time since the shard started and its phase: `setup` (the clea
 first mutant), `running`, then `done` on the last line, where `done` equals `total`. A phase of `stopped`
 on the last line means the shard ended before every mutant ran, for whatever reason, and wrote no
 result: its memory-stall watchdog stopped it (the next line is the `mutation.py: infrastructure
-failure: memory stall` marker), or an error in the clean pass or a mutant run did (the error follows on
+failure: memory stall` marker), its disk watch did (`mutation.py: infrastructure failure: disk budget
+exceeded: ...`, with the free space, the floor, what the shard held and its budget: the node's disk was
+running out, which is not a verdict on the code, and the pipeline runs the shard again on another node),
+or an error in the clean pass or a mutant run did (the error follows on
 the console, for example a child process that could not be started). Read the lines after it for the
 cause; `stopped` alone does not say which. The line
 repeats every `PROGRESS_INTERVAL` seconds (60, in `ci/mutation.py`; never more than 300) whether or
 not a mutant finished in between, so a count that does not move is a slow stretch but a console that
 prints nothing for more than two intervals is hung, not slow: look at the shard's processes and the
 node, not at its estimate. `seconds_per_mutant` in `measured` is the shard's wall time over its mutants.
+
+A shard keeps what it writes in one directory, `mutation/<area>/scratch`, and bounds it: each mutant run has
+its own directory for its temporary files and log, removed the moment the run's outcome is recorded, and
+runs pytest with `tmp_path_retention_policy=failed`, which removes a passing test's `tmp_path` when the test
+ends (pytest's default keeps every one for the session and the last three sessions' besides, which for the tests that copy a
+container build context into `tmp_path` was gigabytes per run). So a shard holds its prepared tree and at most
+one test's files per child, however many mutants it runs; nothing is kept per mutant but its id and outcome.
+The plan states the peak disk of a shard (`peak_disk_gb`): the node must have it, and the shard stops itself
+with `disk budget exceeded` (exit 75, an infrastructure failure the pipeline runs again on another node,
+never a verdict on the code) when the free space of the workspace's file system falls under 5 GiB or the shard
+holds more than the plan says ([CI](ci.md#the-mutation-job)). A mutant run whose tests failed by running out of
+room says nothing about the mutant, so it is `suspicious`, never a kill.
 
 A surviving mutant is a statement: this change to the source passes every covering test. Read the
 survivors of a file before concluding a test is redundant.
