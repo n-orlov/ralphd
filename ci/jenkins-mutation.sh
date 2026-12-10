@@ -24,6 +24,10 @@ set -euo pipefail
 step=${1:?"usage: ci/jenkins-mutation.sh prepare | shard <area> <start> <count> <id>"}
 shift
 export PYTHONDONTWRITEBYTECODE=1
+# The tests start the product's own console scripts (ralphd-engine, ralphctl) by name, as the gate's
+# tier script does: without the venv's bin first on PATH a test waits for an engine that never starts
+# until the per-test bound kills its pytest worker, which ends the whole coverage run.
+export PATH="$PWD/.venv/bin:$PATH"
 
 case "$step" in
   prepare)

@@ -283,3 +283,12 @@ def test_the_lane_script_is_valid_shell_and_takes_the_two_steps():
     text = LANE_SCRIPT.read_text()
     for step in ("prepare)", "shard)"):
         assert step in text
+
+
+def test_both_steps_run_with_the_lane_venv_first_on_path():
+    # The tests start ralphd-engine and ralphctl by name; the gate's tier script puts .venv/bin on PATH
+    # for them, and a step that did not would hang each such test until the per-test bound kills its worker.
+    text = LANE_SCRIPT.read_text()
+    export = text.find('export PATH="$PWD/.venv/bin:$PATH"')
+    assert export != -1
+    assert export < text.find('case "$step" in'), "the PATH is set before either step runs"
