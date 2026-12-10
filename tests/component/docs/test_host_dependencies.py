@@ -29,9 +29,9 @@ REPO = Path(__file__).resolve().parents[3]
 # holds the two equal). docker and git are the agent's own tools; the POSIX utilities are the few the
 # scripts use (file handling, text filtering, ids); the builtins are the POSIX sh's own commands.
 HOST_TOOLS = ("docker", "git")
-POSIX_UTILITIES = ("awk", "basename", "cat", "chmod", "cp", "dirname", "grep", "head", "id", "ls",
-                   "mkdir", "mv", "rm", "sed", "tr", "uname")
-SH_BUILTINS = (":", "[", "break", "cd", "command", "continue", "echo", "exit", "export", "printf",
+POSIX_UTILITIES = ("awk", "basename", "cat", "chmod", "cp", "df", "dirname", "grep", "head", "id", "ls",
+                   "mkdir", "mv", "rm", "sed", "sleep", "tr", "uname")
+SH_BUILTINS = (":", "[", "break", "cd", "command", "continue", "echo", "exit", "export", "kill", "printf",
                "pwd", "return", "set", "sh", "shift", "trap", "true", "wait")
 HOST_ALLOWED = frozenset((*HOST_TOOLS, *POSIX_UTILITIES, *SH_BUILTINS))
 # The wrappers that run a command inside a container: the text after their `--` is the container's.
@@ -373,7 +373,7 @@ class HostRun:
     funcs: dict[str, set[str]] = field(default_factory=dict)  # script -> functions it defines
 
 
-_SCRIPT_REF = re.compile(r'"?(?:\$\{?here\}?/|\./)?(ci/[A-Za-z0-9_.-]+\.sh)"?')
+_SCRIPT_REF = re.compile(r'"?(?:\$\{?here\}?/|\./)?(ci/(?:[A-Za-z0-9_.-]+\.sh|node-health))"?')
 
 
 def _script_of(word: Word) -> str | None:
@@ -707,7 +707,7 @@ def _tree(tmp_path: Path) -> Path:
     root = tmp_path / "tree"
     (root / "ci").mkdir(parents=True)
     shutil.copy(REPO / "Jenkinsfile", root / "Jenkinsfile")
-    for path in (REPO / "ci").glob("*.sh"):
+    for path in (*(REPO / "ci").glob("*.sh"), REPO / "ci" / "node-health"):
         shutil.copy(path, root / "ci" / path.name)
     return root
 
@@ -722,7 +722,7 @@ def test_the_host_run_scripts_are_the_ones_the_jenkinsfile_reaches():
     assert {"ci/jenkins-reap.sh", "ci/jenkins-wheelhouse.sh", "ci/jenkins-images.sh",
             "ci/jenkins-plan.sh", "ci/jenkins-risky.sh", "ci/jenkins-coverage.sh",
             "ci/jenkins-report.sh", "ci/jenkins-arm64-image.sh", "ci/jenkins-arm64-worker.sh",
-            "ci/jenkins-lane.sh", "ci/jenkins-step.sh"} <= run.scripts, sorted(run.scripts)
+            "ci/jenkins-lane.sh", "ci/jenkins-step.sh", "ci/node-health"} <= run.scripts, sorted(run.scripts)
     # what runs inside the lane's or a step's container is not the agent's
     assert not {"ci/jenkins-tier.sh", "ci/jenkins-lane-entry.sh", "ci/jenkins-venv.sh"} & run.scripts
 

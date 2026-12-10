@@ -1,0 +1,201 @@
+#!/bin/sh
+# ci/node-health [light|docker|heavy] -- check that the node a shard stage landed on can run it.
+#
+# The Jenkinsfile runs this on the agent, inside each shard stage before the shard's tests, so a node
+# whose docker daemon hangs, whose disk or memory is nearly gone, or whose daemon is throttled by a
+# cgroup CPU quota fails the stage in seconds, with an infrastructure status, instead of timing out
+# an hour into the shard. docs/ci.md "Node health" describes the checks and their settings.
+#
+#   docker   `docker info` answers (exit 0) within NODE_DOCKER_TIMEOUT seconds (default 20).
+#            Docker and heavy shards only: a light shard never asks the daemon here.
+#   disk     the free space of the workspace, and (docker and heavy shards) of the docker root
+#            directory `docker info` names, is at least NODE_MIN_DISK_GB gigabytes (default 10). A
+#            docker root this node cannot read (a remote daemon) is reported and left out.
+#   memory   the available memory (MemAvailable of /proc/meminfo) is at least NODE_MIN_MEM_GB
+#            gigabytes (default 2).
+#   quota    dockerd's cgroup does not limit it below one CPU (cpu.max of cgroup v2, or the
+#            cfs quota and period of v1, in its cgroup and every parent up to the root). A daemon whose
+#            cgroup this node cannot read is reported and left out.
+#
+# Every check runs; each failure prints `node-health: FAIL <check>: <reason>` to stderr, and the
+# script then exits 75 (EX_TEMPFAIL, the status a mutation shard's infrastructure failure carries
+# too). Exit 0 means healthy; 2 is a usage error. The thresholds and the bound are the site's
+# settings, read from the environment (global environment variables of the Jenkins site).
+#
+# For the tests, which run it over fakes: NODE_MEMINFO (the meminfo file), NODE_DOCKERD_CGROUP (the
+# dockerd cgroup directory, checked alone), NODE_DOCKERD_PIDFILE and NODE_CGROUP_ROOT (how the real
+# cgroup is found: the daemon's pid file, /proc/<pid>/cgroup under NODE_PROC, then the directory under
+# the cgroup root), and WORKSPACE (the directory whose disk is measured; default $PWD).
+#
+# POSIX sh on the agent (docs/ci.md "The agent contract"): docker, df, awk, cat, kill, sleep, wait.
+
+set -eu
+
+usage="usage: ci/node-health [light|docker|heavy]"
+class=${1:-docker}
+case "$class" in
+  light|docker|heavy) ;;
+  *) echo "ci/node-health: unknown shard class '$class'. $usage" >&2; exit 2 ;;
+esac
+
+min_disk=${NODE_MIN_DISK_GB:-10}
+min_mem=${NODE_MIN_MEM_GB:-2}
+limit=${NODE_DOCKER_TIMEOUT:-20}
+for setting in "NODE_MIN_DISK_GB=$min_disk" "NODE_MIN_MEM_GB=$min_mem"; do
+  case "${setting#*=}" in
+    ""|*[!0-9.]*|.|*.*.*) echo "ci/node-health: ${setting%%=*} must be a non-negative number, got '${setting#*=}'" >&2; exit 2 ;;
+  esac
+done
+case "$limit" in
+  ""|*[!0-9]*|0*) echo "ci/node-health: NODE_DOCKER_TIMEOUT must be a positive whole number of seconds, got '$limit'" >&2; exit 2 ;;
+esac
+
+failed=""
+fail() {
+  echo "node-health: FAIL $1: $2" >&2
+  case " $failed " in *" $1 "*) ;; *) failed="${failed:+$failed }$1" ;; esac
+}
+ok() { echo "node-health: $1 ok: $2"; }
+note() { echo "node-health: $1 skipped: $2"; }
+
+# below <value> <minimum>: succeeds when the first number is under the second.
+below() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 < b + 0) }'; }
+
+ws=${WORKSPACE:-$PWD}
+tmp="${TMPDIR:-/tmp}/node-health.$$"
+mkdir -p "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+
+# --- docker -----------------------------------------------------------------------------------
+docker_root=""
+if [ "$class" = light ]; then
+  note docker "a light shard does not ask the daemon"
+else
+  docker info --format '{{.DockerRootDir}}' >"$tmp/out" 2>"$tmp/err" &
+  dpid=$!
+  # The watcher ends the daemon query when the bound is up; it polls once a second so it can go as
+  # soon as the query is done, and it is waited for before anything is removed (never a stale pid).
+  (
+    n=0
+    while [ "$n" -lt "$limit" ]; do
+      sleep 1
+      [ -f "$tmp/done" ] && exit 0
+      n=$((n + 1))
+    done
+    : >"$tmp/late"
+    kill "$dpid" 2>/dev/null || true
+  ) >/dev/null 2>&1 </dev/null &
+  wpid=$!
+  rc=0
+  wait "$dpid" || rc=$?
+  : >"$tmp/done"
+  wait "$wpid" || true
+  if [ -f "$tmp/late" ]; then
+    fail docker "docker info did not answer within ${limit} s"
+  elif [ "$rc" -ne 0 ]; then
+    fail docker "docker info exited $rc ($(head -n 1 "$tmp/err" 2>/dev/null))"
+  else
+    ok docker "docker info answered within ${limit} s"
+    docker_root=$(head -n 1 "$tmp/out")
+  fi
+fi
+
+# --- disk -------------------------------------------------------------------------------------
+# free_gb <dir>: the available space of the file system holding <dir>, in gigabytes; fails when df cannot read it.
+free_gb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { printf "%.2f", $4 / 1048576; found = 1 } END { exit !found }'; }
+
+check_disk() {
+  what=$1
+  dir=$2
+  if gb=$(free_gb "$dir"); then
+    if below "$gb" "$min_disk"; then
+      fail disk "$what has $gb GB free, need at least $min_disk GB (NODE_MIN_DISK_GB)"
+    else
+      ok disk "$what has $gb GB free (at least $min_disk GB)"
+    fi
+    return 0
+  fi
+  return 1
+}
+check_disk "the workspace" "$ws" || fail disk "df cannot read the workspace $ws"
+if [ -n "$docker_root" ]; then
+  check_disk "the docker root" "$docker_root" || note disk "the docker root $docker_root is not readable here (a remote daemon?)"
+fi
+
+# --- memory -----------------------------------------------------------------------------------
+meminfo=${NODE_MEMINFO:-/proc/meminfo}
+if [ -r "$meminfo" ]; then
+  mem_gb=$(awk '$1 == "MemAvailable:" { v = $2 } $1 == "MemFree:" && v == "" { f = $2 }
+                END { if (v == "") v = f; if (v == "") exit 1; printf "%.2f", v / 1048576 }' "$meminfo") || mem_gb=""
+  if [ -z "$mem_gb" ]; then
+    fail memory "$meminfo names no MemAvailable"
+  elif below "$mem_gb" "$min_mem"; then
+    fail memory "$mem_gb GB of memory available, need at least $min_mem GB (NODE_MIN_MEM_GB)"
+  else
+    ok memory "$mem_gb GB available (at least $min_mem GB)"
+  fi
+else
+  note memory "$meminfo is not readable"
+fi
+
+# --- quota ------------------------------------------------------------------------------------
+# cpu_limit <cgroup dir>: prints the CPUs the directory's own quota allows, `max` when it has none;
+# fails when the directory holds neither a v2 cpu.max nor v1 cfs files.
+cpu_limit() {
+  if [ -r "$1/cpu.max" ]; then
+    awk '{ if ($1 == "max" || $2 + 0 == 0) print "max"; else print $1 / $2 }' "$1/cpu.max"
+  elif [ -r "$1/cpu.cfs_quota_us" ] && [ -r "$1/cpu.cfs_period_us" ]; then
+    awk -v p="$(cat "$1/cpu.cfs_period_us")" '{ if ($1 < 0 || p + 0 == 0) print "max"; else print $1 / p }' "$1/cpu.cfs_quota_us"
+  else
+    return 1
+  fi
+}
+
+cgroup_dirs=""
+if [ -n "${NODE_DOCKERD_CGROUP:-}" ]; then
+  cgroup_dirs=$NODE_DOCKERD_CGROUP
+else
+  croot=${NODE_CGROUP_ROOT:-/sys/fs/cgroup}
+  pidfile=${NODE_DOCKERD_PIDFILE:-/var/run/docker.pid}
+  if [ -r "$pidfile" ]; then
+    dpid=$(head -n 1 "$pidfile")
+    path=$(awk -F: '$1 == "0" { print $3; exit }' "${NODE_PROC:-/proc}/$dpid/cgroup" 2>/dev/null || true)
+    if [ -n "$path" ]; then
+      d="$croot$path"
+      # the daemon's own cgroup and every parent up to the root: a quota anywhere above limits it too
+      while [ "$d" != "$croot" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+        cgroup_dirs="${cgroup_dirs:+$cgroup_dirs }$d"
+        d=$(dirname "$d")
+      done
+      cgroup_dirs="${cgroup_dirs:+$cgroup_dirs }$croot"
+    fi
+  fi
+fi
+if [ -z "$cgroup_dirs" ]; then
+  note quota "dockerd's cgroup cannot be found on this node (a remote or rootless daemon?)"
+else
+  read_any=0
+  throttled=""
+  for d in $cgroup_dirs; do
+    if cpus=$(cpu_limit "$d"); then
+      read_any=1
+      if [ "$cpus" != max ] && below "$cpus" 1; then
+        throttled="$cpus CPUs in $d"
+        break
+      fi
+    fi
+  done
+  if [ -n "$throttled" ]; then
+    fail quota "dockerd is limited to $throttled, below one CPU"
+  elif [ "$read_any" -eq 1 ]; then
+    ok quota "dockerd's cgroup limits it to no less than one CPU"
+  else
+    note quota "no cpu quota file is readable in dockerd's cgroup"
+  fi
+fi
+
+if [ -n "$failed" ]; then
+  echo "node-health: unhealthy node ($failed), class $class" >&2
+  exit 75
+fi
+echo "node-health: healthy node, class $class"

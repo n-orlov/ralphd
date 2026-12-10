@@ -82,8 +82,8 @@ wrappers as an offence, and so a docker subcommand it cannot read (computed, or 
 option). The one named exception is `ci/jenkins-reap.sh`, which hands the workspace back to the
 agent's account as root (`--user 0:0`), an identity the wrappers never take. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
 `ci/jenkins-images.sh`, `ci/jenkins-docker-login.sh`, `ci/jenkins-registry-login.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
-`ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh` and
-`ci/jenkins-arm64-worker.sh`. The scripts that only run inside a lane's container
+`ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh`,
+`ci/jenkins-arm64-worker.sh` and `ci/node-health`. The scripts that only run inside a lane's container
 (`ci/jenkins-lane-entry.sh`, `ci/jenkins-tier.sh`, `ci/jenkins-venv.sh`) may use bash and python.
 
 The host-allowed list (the same three lines are in `tests/component/docs/test_host_dependencies.py`,
@@ -91,9 +91,9 @@ which fails when they differ):
 
 **Tools:** `docker`, `git`
 
-**POSIX utilities:** `awk`, `basename`, `cat`, `chmod`, `cp`, `dirname`, `grep`, `head`, `id`, `ls`, `mkdir`, `mv`, `rm`, `sed`, `tr`, `uname`
+**POSIX utilities:** `awk`, `basename`, `cat`, `chmod`, `cp`, `df`, `dirname`, `grep`, `head`, `id`, `ls`, `mkdir`, `mv`, `rm`, `sed`, `sleep`, `tr`, `uname`
 
-**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `printf`, `pwd`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
+**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `kill`, `printf`, `pwd`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
 
 Utilities that are common but not POSIX are not on it: `stat -c`, `mktemp`, `cp -a`, `date +%s`, bash
 arrays, `[[ ]]`, `pipefail`. The lane's start time is stamped by its entry script inside the container,
@@ -543,6 +543,31 @@ its agent (above), which runs again from its checkout.
 in `post { cleanup }` so it carries the final result. Only a red or aborted
 build of `main`, or a red nightly, makes a sound; everything else arrives
 silently.
+
+### Node health
+
+Each shard stage, gate and extended, runs `ci/node-health <class>` on its node after the clean checkout
+and before the shard's tests, as one more step of the stage: there is no stage of its own, so the stage
+list does not change. A docker shard is checked as `docker` and every other shard as `light`; the script
+also takes `heavy`, which checks what `docker` does. A node that cannot run the shard
+fails the stage in seconds, with exit status 75 (the infrastructure status the mutation shards use), instead of timing
+out an hour in. Every check runs and each failure prints `node-health: FAIL <check>: <reason>`, so the
+log names what is wrong. A healthy node prints one `node-health: <check> ok` line per check it ran, and
+`node-health: <check> skipped` for one it could not or need not run.
+
+| Check | Fails when | Docker and heavy shards | Light shards |
+|---|---|---|---|
+| `docker` | `docker info` does not exit 0 within `NODE_DOCKER_TIMEOUT` seconds (default 20) | yes | skipped: a light shard never asks the daemon |
+| `disk` | the workspace has under `NODE_MIN_DISK_GB` free (default 10 GB); for a docker or heavy shard the docker root directory `docker info` names has too | workspace and docker root | the workspace |
+| `memory` | `MemAvailable` in `/proc/meminfo` is under `NODE_MIN_MEM_GB` (default 2 GB) | yes | yes |
+| `quota` | dockerd's cgroup, or a parent of it, caps it below one CPU (`cpu.max` of cgroup v2, the cfs quota and period of v1) | yes | yes |
+
+The settings are the site's: global environment variables of the Jenkins controller, read by the script
+on the agent (`NODE_MIN_DISK_GB`, `NODE_MIN_MEM_GB`, `NODE_DOCKER_TIMEOUT`); a repository default is
+never a site value. A docker root the node cannot read (a remote daemon), a dockerd cgroup it cannot
+find (a remote or rootless daemon) and a meminfo it cannot read are reported as `skipped`, never as
+healthy and never as a failure. The script is a POSIX sh script of the agent contract (`docker`, `df`, `awk`,
+`kill`, `sleep`), driven over fakes by `tests/component/docs/test_node_health.py` with the 20 s bound injected small.
 
 ## Images and the wheelhouse
 

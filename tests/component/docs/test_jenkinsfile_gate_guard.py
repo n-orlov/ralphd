@@ -1607,12 +1607,20 @@ def test_a_shard_sized_by_a_hard_coded_value_fails(tmp_path, name, source, old, 
     assert check_shard_sizing_comes_from_per_shard_inputs(jenkinsfile, lane, tier), name
 
 
+# The node-health step of the shard closure, between its clean checkout and the lane (docs/ci.md "Node health").
+HEALTH_STEP = (
+    "                    // The health of the node first (ci/node-health, docs/ci.md \"Node health\"): a daemon that does\n"
+    "                    // not answer, a full disk or memory, a throttled dockerd fails this try now, with status 75.\n"
+    "                    sh nodeHealthCommand(shard)\n"
+)
+
+
 @pytest.mark.parametrize("name,old,new", [
     ("no-checkout", "                    checkout scm\n", ""),
     ("no-clean", "                    sh 'git clean -ffdxq'\n", ""),
     ("no-handback", "                    sh 'ci/jenkins-reap.sh'\n                    sh 'git clean", "                    sh 'git clean"),
-    ("clean-after-the-run", "                    sh 'git clean -ffdxq'\n                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n",
-     "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n                    sh 'git clean -ffdxq'\n"),
+    ("clean-after-the-run", "                    sh 'git clean -ffdxq'\n" + HEALTH_STEP + "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n",
+     HEALTH_STEP + "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n                    sh 'git clean -ffdxq'\n"),
     ("stash-not-in-finally", "                } finally {\n                  stashLane(shard.id)\n                }",
      "                } finally {\n                  echo 'done'\n                }\n                stashLane(shard.id)"),
     ("bound-after-checkout", "                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n                    checkout scm\n",

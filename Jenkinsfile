@@ -803,6 +803,15 @@ def shardCommand(Map shard) {
          ' -- ci/jenkins-tier.sh shard ' + shard.id
 }
 
+// The health check a shard stage runs on its node before the shard: the docker shards (and, once a plan
+// records one, a heavy shard) check the daemon too, a light shard does not ask it.
+def nodeHealthCommand(Map shard) {
+  if (shard.docker) {
+    return 'ci/node-health docker'
+  }
+  return 'ci/node-health light'
+}
+
 // What an extended shard stage runs: the same lane wrapper around ci/jenkins-tier.sh extended <id>,
 // sized by the plan's own resources (data, not the SHARD_* parameters of the gate's shards).
 def extendedCommand(Map shard) {
@@ -980,6 +989,9 @@ def shardBranch(Map shard) {
                     checkout scm
                     sh 'ci/jenkins-reap.sh'
                     sh 'git clean -ffdxq'
+                    // The health of the node first (ci/node-health, docs/ci.md "Node health"): a daemon that does
+                    // not answer, a full disk or memory, a throttled dockerd fails this try now, with status 75.
+                    sh nodeHealthCommand(shard)
                     withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
                       sh shardCommand(shard)
                     }
