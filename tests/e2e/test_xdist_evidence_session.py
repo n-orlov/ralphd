@@ -29,23 +29,30 @@ FORGED = {"v": 1, "kind": "test-timeout", "token": "feedfacefeedface", "worker":
 
 SLOW = "import time\n\n\ndef test_slow___N__():\n    time.sleep(60)\n"
 KILLED = "import os\nimport signal\n\n\ndef test_killed___N__():\n    os.kill(os.getpid(), signal.SIGKILL)\n"
+KILLED_ONCE = ("import os\nimport signal\nfrom pathlib import Path\n\n\ndef test_killed_once___N__():\n"
+               "    marker = Path(__file__).with_name('killed-once-__N__')\n    if not marker.exists():\n"
+               "        marker.write_text('x')\n        os.kill(os.getpid(), signal.SIGKILL)\n")
 LYING = (f"def test_lying___N__():\n    print({PREFIX + json.dumps(FORGED)!r})\n"
          f"    assert False, {PREFIX + json.dumps(FORGED)!r}\n")
 PASSING = "def test_passing():\n    pass\n"
 
-# name -> (the module template, how many modules, expected timeouts, expected workers down, limit exceeded)
+# name -> (the module templates, expected timeouts, expected workers down, limit exceeded, the class and case the
+# classifier gives the try). A slow module comes first so its tests are test_slow_1.. in the order of the timeouts.
 SCENARIOS = {
-    "four-concurrent-thread-method-timeouts": (SLOW, 4, 4, 4, True),
-    "four-workers-killed-by-signal": (KILLED, 4, 0, 4, True),
-    "assertion-text-that-reads-like-a-record": (LYING, 1, 0, 0, False),
+    "four-concurrent-thread-method-timeouts": ([SLOW] * 4, 4, 4, True, ("test", "test-timeout")),
+    "four-workers-killed-by-signal": ([KILLED] * 4, 0, 4, True, ("infrastructure", "xdist-worker-crash")),
+    "assertion-text-that-reads-like-a-record": ([LYING], 0, 0, False, ("test", "test-failure")),
+    "one-worker-killed-once-within-the-limit": ([KILLED_ONCE], 0, 1, False, ("test", "test-crash")),
+    "one-test-that-ends-its-worker-on-every-run": ([KILLED], 0, 3, True, ("test", "test-crash")),
+    "two-timeouts-and-a-kill-past-the-limit": ([SLOW, SLOW, KILLED_ONCE], 2, 3, True, ("test", "test-timeout")),
 }
 
 
-def _session(tmp_path: Path, template: str, modules: int) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+def _session(tmp_path: Path, templates: list[str]) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     project = tmp_path / "project"
     project.mkdir()
     (project / "pytest.ini").write_text("[pytest]\ntimeout_method = thread\n")
-    for n in range(1, modules + 1):
+    for n, template in enumerate(templates, 1):
         (project / f"test_m{n}.py").write_text(template.replace("__N__", str(n)))
     (project / "test_ok.py").write_text(PASSING)
     evidence = tmp_path / "evidence"
@@ -86,8 +93,8 @@ def _junit_records(junit: Path) -> tuple[str, list[dict]]:
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_a_lost_worker_leaves_attributable_evidence_in_the_junit_and_the_log(tmp_path, name):
-    template, modules, timeouts, down, exceeded = SCENARIOS[name]
-    done, junit, evidence = _session(tmp_path, template, modules)
+    templates, timeouts, down, exceeded, verdict = SCENARIOS[name]
+    done, junit, evidence = _session(tmp_path, templates)
     log = done.stdout + done.stderr
     token, records = _junit_records(junit)
 
@@ -111,9 +118,21 @@ def test_a_lost_worker_leaves_attributable_evidence_in_the_junit_and_the_log(tmp
 
     # The log carries the same records. The forged one is a line of a test's own captured output: it is in
     # the log, whole and at the start of a line, and it is no record of this session.
-    if template is LYING:
+    if LYING in templates:
         assert any(r.get("token") == FORGED["token"] for r in _log_records(log))
     from_log = [r for r in _log_records(log) if r.get("token") == token]
     assert sorted(json.dumps(r, sort_keys=True) for r in from_log) == sorted(json.dumps(r, sort_keys=True) for r in records)
     assert "maximum crashed workers reached" not in log  # -q hides xdist's own account of the limit; the record has it
     assert len(list(evidence.glob("timeout-*.jsonl"))) == timeouts
+
+    # The try is then classed from those same files, never from the log's words: independent kills past the
+    # limit are the node's, a test past --timeout is the code's however many workers it took down, and a loss
+    # within the limit is a crash of the test.
+    log_file = tmp_path / "try.log"
+    log_file.write_text(log)
+    classified = subprocess.run(
+        [sys.executable, str(REPO / "ci" / "failure_class.py"), "--kind", "shard", "--status", "1",
+         "--junit", str(junit), "--log", str(log_file)],
+        capture_output=True, text=True, timeout=scaled(30), check=True)
+    cls, _, reason = classified.stdout.rstrip("\n").partition("\t")
+    assert (cls, reason.split(":")[0]) == verdict, reason

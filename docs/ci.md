@@ -389,7 +389,10 @@ own output reaches the log only inside its failure section, and a line there who
 is not this session's. `tests/e2e/test_xdist_evidence_session.py` starts real quiet xdist sessions with `-n 4
 --dist loadfile --max-worker-restart=2 --timeout=1`: four tests past the bound at once leave four distinct
 `test-timeout` records, four workers killed by a signal leave four `worker-down` records over the limit and no
-`test-timeout`, and an assertion whose text is a record leaves nothing.
+`test-timeout`, and an assertion whose text is a record leaves nothing. Each session's junit and log are then handed to
+`ci/failure_class.py`: four independent kills past the limit are `infrastructure`, timeouts are `test` however many workers
+went down with them (also with a kill beside them), and a kill within the limit or one test that ends its worker on every
+run is a `test` crash.
 
 The order is the rule, so that a test failure is never disguised as infrastructure: Jenkins' own error text
 comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a worker lost under a

@@ -1585,7 +1585,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 040 retry: +3 nodes (1 in test_mutation_runtime.py: a clean pass that died of a full disk before its
     # junit; 2 failure_class fixtures: environment-error-in-the-clean-pass, assertion-that-names-an-io-error) -> fast 12925.
     # Task 040 retry 2: +1 node (failure_class fixture native-no-space-in-the-clean-pass) -> fast 12926.
-    "fast": {"tests": 12926, "modules": 665},
+    # cure-01-01: +3 nodes (the same three e2e nodes) -> fast 12929.
+    "fast": {"tests": 12929, "modules": 665},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1694,7 +1695,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 040: +10 nodes (the same ten) -> smoke 10806.
     # Task 040 retry: +3 nodes (the same three) -> smoke 10809.
     # Task 040 retry 2: +1 node (the same fixture) -> smoke 10810.
-    "smoke": {"tests": 10810, "modules": 534},
+    # cure-01-01: +3 nodes (the same three) -> smoke 10813.
+    "smoke": {"tests": 10813, "modules": 534},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2061,7 +2063,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # The browser hub split (tests/e2e/test_browser_hub.py into three modules by theme, so the
     # extended browser shards run them side by side): +0 nodes / +2 modules -> 169/45.
     # Task 037: +1 module (test_xdist_evidence_session.py, 3 nodes) -> 172/46.
-    "e2e": {"tests": 172, "modules": 46},
+    # cure-01-01: +3 nodes in test_xdist_evidence_session.py (the real sessions are classed too: a kill within the limit,
+    # one test that ends its worker on every run, two timeouts and a kill) -> 175/46.
+    "e2e": {"tests": 175, "modules": 46},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).
