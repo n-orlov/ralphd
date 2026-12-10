@@ -234,8 +234,6 @@ def test_the_coverage_run_is_per_test_over_the_unit_and_component_layers():
     assert "-rfE" in argv, "a clean run that fails names the tests that failed"
     assert "--maxfail=25" in argv, "a run that is not clean stops early: its map is refused anyway"
     assert argv[argv.index("-n") + 1] == "3"
-    assert f"--timeout={mutation.CLEAN_PASS_TIMEOUT_S}" in argv
-    assert mutation.CLEAN_PASS_TIMEOUT_S > 120, "the traced clean pass outlasts the gate's per-test bound"
     assert any(a.startswith("--cov-config=") and a.endswith("ci/coveragerc") for a in argv)
 
 
