@@ -704,6 +704,7 @@ class _Module:
         self.imported = imported
         self.product = product  # the names this module imports from the package itself
         self._binds: dict[int, dict[str, list[ast.AST]]] = {}
+        self._kinds: dict[tuple[int, int, int, int], tuple[Mapping, str | None]] = {}
 
     def binds(self, fn: ast.AST | None) -> dict[str, list[ast.AST]]:
         if fn is None:
@@ -740,7 +741,18 @@ class _Module:
         return False
 
     def kind(self, node: ast.AST, fn: ast.AST | None, env: Mapping, depth: int = 0) -> str | None:
-        """What the path value `node` (evaluated inside function `fn`) is, or None."""
+        """What the path value `node` (evaluated inside function `fn`) is, or None. The answer is
+        a function of the four arguments, and a name bound to values that refer to each other is
+        reached again and again by one walk (under branch coverage's tracer the walk over the whole
+        tree took longer than a CI shard's bound), so each answer is kept; the entry holds `env`
+        itself, so that its id is not reused by another mapping while the entry lives."""
+        key = (id(node), id(fn), id(env), depth)
+        hit = self._kinds.get(key)
+        if hit is None:
+            hit = self._kinds[key] = (env, self._kind(node, fn, env, depth))
+        return hit[1]
+
+    def _kind(self, node: ast.AST, fn: ast.AST | None, env: Mapping, depth: int) -> str | None:
         if depth > 40:
             return None
         if isinstance(node, ast.Name):
@@ -895,37 +907,53 @@ def module_tests(source: str) -> dict[str, bool]:
                 for name in ast.walk(target):
                     if isinstance(name, ast.Name):
                         defs.setdefault(name.id, node)
-    imported = {(alias.asname or alias.name).split(".")[0] for node in ast.walk(tree)
-                if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
-    product = {alias.asname or alias.name for node in ast.walk(tree)
-               if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "ralphd"
-               for alias in node.names}
-    product |= {alias.asname or alias.name.split(".")[0] for node in ast.walk(tree)
-                if isinstance(node, ast.Import) for alias in node.names
-                if alias.name.split(".")[0] == "ralphd"}
+    imported: set[str] = set()
+    product: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add((alias.asname or alias.name).split(".")[0])
+                if alias.name.split(".")[0] == "ralphd":
+                    product.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported.add((alias.asname or alias.name).split(".")[0])
+                if (node.module or "").split(".")[0] == "ralphd":
+                    product.add(alias.asname or alias.name)
     module = _Module(defs, imported, product)
     direct = {key: module.reads(node) for key, node in defs.items()}
-    named_py = {key: any(isinstance(sub, ast.Constant) and isinstance(sub.value, str)
-                         and sub.value.endswith(".py") and "\n" not in sub.value
-                         for sub in ast.walk(node)) for key, node in defs.items()}
+    named_py: dict[str, bool] = {}
+    # What each definition names, found by one walk of it: its names and parameters, and the
+    # attributes it takes of self or cls. A test reaches the definitions those names resolve to,
+    # a method through the test's own class.
+    names_in: dict[str, set[str]] = {}
+    self_attrs: dict[str, set[str]] = {}
+    for key, node in defs.items():
+        names_in[key], self_attrs[key], named_py[key] = set(), set(), False
+        for sub in ast.walk(node):
+            if (isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                    and sub.value.endswith(".py") and "\n" not in sub.value):
+                named_py[key] = True
+            if isinstance(sub, ast.Name):
+                names_in[key].add(sub.id)
+            elif isinstance(sub, ast.arg):  # a fixture, by parameter name
+                names_in[key].add(sub.arg)
+            elif (isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name)
+                  and sub.value.id in ("self", "cls")):
+                self_attrs[key].add(sub.attr)
 
     def reached(key: str) -> set[str]:
         seen, todo = {key}, [key]
         owner = key.split("::")[0] if "::" in key else None
         while todo:
-            for sub in ast.walk(defs[todo.pop()]):
-                names = []
-                if isinstance(sub, ast.Name):
-                    names.append(sub.id)
-                elif isinstance(sub, ast.arg):  # a fixture, by parameter name
-                    names.append(sub.arg)
-                elif (owner and isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name)
-                      and sub.value.id in ("self", "cls")):
-                    names.append(f"{owner}::{sub.attr}")
-                for name in names:
-                    if name in defs and name not in seen:
-                        seen.add(name)
-                        todo.append(name)
+            current = todo.pop()
+            names = set(names_in[current])
+            if owner:
+                names |= {f"{owner}::{attr}" for attr in self_attrs[current]}
+            for name in names:
+                if name in defs and name not in seen:
+                    seen.add(name)
+                    todo.append(name)
         return seen
 
     found = {}
