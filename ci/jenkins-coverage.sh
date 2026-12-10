@@ -93,6 +93,9 @@ echo "coverage: combining $count per-shard data files"
   # combined apart, and a file mostly covered by the extended data alone must be in ci/risky-paths.
   # Skipped, saying so, for a build with no extended data or one limited by ONLY_STAGES.
   ext=$(ls coverage/.coverage.*-ext-* 2>/dev/null | wc -l)
+  echo "risky-computed: $(ls coverage/.coverage.* 2>/dev/null | wc -l) shard data files, $ext of them extended shards"
+  ls -A coverage | head -80 | tr "\n" " "
+  echo
   if [ -n "${ONLY_STAGES:-}" ]; then
     echo "risky-computed: skipped, the build ran only some stages (ONLY_STAGES)"
   elif [ "$ext" -eq 0 ]; then
