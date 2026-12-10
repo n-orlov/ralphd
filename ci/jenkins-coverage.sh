@@ -111,8 +111,8 @@ echo "coverage: combining $count per-shard data files"
     echo "risky-computed: no gate shard left a coverage data file, so the lines the gate ran are unknown"
     status=1
   else
-    (cd coverage/gate && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
-      (cd coverage/extended && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
+    (cd coverage/gate && COVERAGE_FILE=.coverage /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
+      (cd coverage/extended && COVERAGE_FILE=.coverage /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
       /tmp/covenv/bin/python ci/risky_computed.py --gate coverage/gate/.coverage --extended coverage/extended/.coverage || status=1
   fi
   exit $status
