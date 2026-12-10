@@ -1105,7 +1105,7 @@ def coverage_command(root: Path, junit: Path, jobs: int = 8,
             "-m", "not docker and not browser and not nightly",
             "-n", str(jobs), "--dist", "loadfile", "--max-worker-restart=2", "--timeout=120",
             f"--junitxml={junit}", "--cov=ralphd", f"--cov-config={Path(root) / 'ci' / 'coveragerc'}",
-            "--cov-context=test", "--cov-report=", "--tb=short", "-rfE", *TEST_ROOTS]
+            "--cov-context=test", "--cov-report=", "--tb=short", "-rfE", "--maxfail=25", *TEST_ROOTS]
 
 
 def run_coverage(root: Path, data_file: Path, junit: Path, jobs: int = 8) -> int:

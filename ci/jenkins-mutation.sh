@@ -30,6 +30,10 @@ case "$step" in
     : "${MUTATION_AREAS:?}" "${MUTATION_MODE:?}" "${MUTATION_SHARD_MINUTES:?}"
     scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh >&2
     py=.venv/bin/python
+    # what the node had before, and what is left when the step ends (a full disk or memory shows here)
+    resources() { { echo "node resources ($1):"; df -h . /tmp; free -m; } >&2 || true; }
+    resources "before"
+    trap 'resources "after"' EXIT
     jobs=$(nproc)
     [ "$jobs" -le 8 ] || jobs=8
     mkdir -p mutation

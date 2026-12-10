@@ -232,6 +232,7 @@ def test_the_coverage_run_is_per_test_over_the_unit_and_component_layers():
     assert "--cov-context=test" in argv and "--cov=ralphd" in argv
     assert argv[-2:] == ["tests/unit", "tests/component"]
     assert "-rfE" in argv, "a clean run that fails names the tests that failed"
+    assert "--maxfail=25" in argv, "a run that is not clean stops early: its map is refused anyway"
     assert argv[argv.index("-n") + 1] == "3"
     assert any(a.startswith("--cov-config=") and a.endswith("ci/coveragerc") for a in argv)
 
