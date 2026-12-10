@@ -49,6 +49,13 @@ RENAME_MAP_FILE = "rename-map.json"
 NIGHTLY_ONLY_FILE = "reference-nightly.txt"
 AREA_TABLE_FILE = "area-table.json"
 
+# A collect-only child never runs an assert, and pytest's assertion rewriting of every test module it
+# imports is most of a cold collection's cost (no bytecode cache: a fresh lane checkout writes none,
+# `PYTHONDONTWRITEBYTECODE=1` never does): about 34 s against 13 s for the 663 modules below e2e, and
+# several times that on a loaded agent, which took a guard past the per-test bound. Markers, layers and
+# membership do not depend on it.
+COLLECT_PLAIN_ASSERT = ("--assert=plain",)
+
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 
@@ -278,7 +285,7 @@ def _collect_membership(root: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
-             "-p", "no:cacheprovider", "-p", "no:randomly"],
+             "-p", "no:cacheprovider", "-p", "no:randomly", *COLLECT_PLAIN_ASSERT],
             cwd=root, capture_output=True, text=True, env=env, timeout=COLLECT_TIMEOUT_S)
         if proc.returncode not in (0, 5) or not out.stat().st_size:
             raise AssertionError(
@@ -550,7 +557,7 @@ def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[in
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
-             "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist",
+             "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist", *COLLECT_PLAIN_ASSERT,
              f"--rootdir={root}", *sorted(modules)],
             cwd=str(root), capture_output=True, text=True, env=env, timeout=COLLECT_TIMEOUT_S)
         dump = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
