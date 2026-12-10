@@ -363,6 +363,7 @@
     "tests/component/docs/test_unit_boundary.py": 107.77,
     "tests/component/docs/test_verify_task.py": 4.64,
     "tests/component/docs/test_wheelhouse.py": 63.72,
+    "tests/component/docs/test_xdist_evidence.py": 1.0,
     "tests/component/engine/test_aborted_stream_fault_class.py": 0.98,
     "tests/component/engine/test_absolute_timestamps.py": 3.35,
     "tests/component/engine/test_answer_outcomes.py": 10.39,
@@ -1357,7 +1358,7 @@
     {
      "id": "component-23",
      "class": "light",
-     "recorded_seconds": 240.4,
+     "recorded_seconds": 241.4,
      "modules": [
       "tests/component/cli/test_cli_resume.py",
       "tests/component/cli/test_cli_route_task_selection.py",
@@ -1369,6 +1370,7 @@
       "tests/component/docs/test_stub_claude.py",
       "tests/component/docs/test_tests_conftest_resolution.py",
       "tests/component/docs/test_verify_task.py",
+      "tests/component/docs/test_xdist_evidence.py",
       "tests/component/engine/test_commit_scan_boundary.py",
       "tests/component/engine/test_cure_freeze_ordering.py",
       "tests/component/engine/test_deferred_pin_task024.py",
@@ -1614,17 +1616,19 @@
    "inseparable": [],
    "module_seconds": {
     "tests/e2e/test_l2_install_variants_docker.py": 29.73,
-    "tests/e2e/test_l2_scenarios_docker.py": 58.95
+    "tests/e2e/test_l2_scenarios_docker.py": 58.95,
+    "tests/e2e/test_xdist_evidence_session.py": 8.0
    },
    "module_peaks": {},
    "shards": [
     {
      "id": "e2e-gate-01",
      "class": "docker",
-     "recorded_seconds": 88.7,
+     "recorded_seconds": 96.7,
      "modules": [
       "tests/e2e/test_l2_install_variants_docker.py",
-      "tests/e2e/test_l2_scenarios_docker.py"
+      "tests/e2e/test_l2_scenarios_docker.py",
+      "tests/e2e/test_xdist_evidence_session.py"
      ]
     }
    ]

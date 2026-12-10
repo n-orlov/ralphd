@@ -66,8 +66,8 @@ TIER_COMMANDS = {
     "shard": [
         'scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh',
         'export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon',
-        'scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -m "$marker" "${workers[@]}" '
-        '--max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" '
+        'scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -p ci.xdist_evidence -m "$marker" '
+        '"${workers[@]}" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" '
         '--junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"',
         'workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)',
         'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
@@ -1114,6 +1114,7 @@ def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):
     ("shard-serial", 'workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)', "workers=()"),
     ("shard-bound-raised", 'run_bounded.sh 1200 "shard $id"', 'run_bounded.sh 2400 "shard $id"'),
     ("shard-shared-coverage-file", 'COVERAGE_FILE="$PWD/.coverage.$id"', 'COVERAGE_FILE="$PWD/.coverage"'),
+    ("shard-no-evidence-plugin", " -p ci.xdist_evidence", ""),
     ("shard-no-coverage-plugin", ' --cov=ralphd --cov-config=ci/coveragerc --cov-report=', ""),
     ("extended-bound-raised", 'run_bounded.sh 2400 "extended shard $id"', 'run_bounded.sh 4800 "extended shard $id"'),
     ("extended-shared-coverage-file", 'COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon\n    scripts/run_bounded.sh 2400', 'COVERAGE_FILE="$PWD/.coverage" COVERAGE_CORE=sysmon\n    scripts/run_bounded.sh 2400'),

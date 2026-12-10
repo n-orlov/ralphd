@@ -360,6 +360,34 @@ tool steps do. The cases:
 | `test` | `test-crash` | any of xdist's crash records: a worker died running a test, which is how a test past `--timeout` shows under xdist, whether one test or several at once |
 | `test` | `test-failure` | everything else: a failed assertion, a failing lint lane, pytest refusing to start, a step that failed after the tests ran |
 
+**What a lost xdist worker leaves.** Under pytest-timeout's `thread` method a test past `--timeout` writes its
+stack dump to the worker's stdout, which xdist discards, and ends its worker with `os._exit(1)`; the junit then
+holds a crash record for the test, exactly as for a worker the kernel killed under it. And under `-q` xdist prints
+no word about `--max-worker-restart` being exceeded. So the gate's shard step (`ci/jenkins-tier.sh shard`)
+loads the pytest plugin `ci/xdist_evidence.py` (`-p ci.xdist_evidence`) with `RALPHD_CI_EVIDENCE_DIR` naming a
+directory the step empties first, so that one try's evidence never mixes with another's. The plugin changes no bound: it
+reads `--timeout` and `--max-worker-restart` as given. It leaves records, each a JSON object with `v`, `kind` and
+`token` (random, the same in every record of one pytest session):
+
+- `test-timeout`: the worker (`gwN`), the test's node id and the bound. A worker appends it to its own file
+  under the directory BEFORE the timer dumps and exits, so it is on disk when the worker is gone, and the
+  controller attributes it to the worker that went down by that worker's own file, never by text in a log.
+- `worker-down`: every worker xdist reports down (not an orderly shutdown), with xdist's own first line of error,
+  how many workers have gone down so far, `--max-worker-restart` and whether the count is over it, and how many
+  `test-timeout` records that worker left. A worker killed from outside leaves a `worker-down` and no
+  `test-timeout`.
+- `summary`: the session's end (`down`, `limit`, `exceeded`, `timeouts`). Every session that loads the plugin
+  writes one, so a try with no evidence of a loss is told from a try that never loaded the plugin.
+
+The controller process writes each record as a log line, the prefix `ralphd-evidence ` and the object (the
+lane's log keeps its tail, `.tries/<lane>.log`), and as a `ralphd.evidence` property of the junit's test suite,
+beside `ralphd.evidence.session`, the session's token. The property is the record a test cannot write: a test's
+own output reaches the log only inside its failure section, and a line there whose `token` is not the session's
+is not this session's. `tests/e2e/test_xdist_evidence_session.py` starts real quiet xdist sessions with `-n 4
+--dist loadfile --max-worker-restart=2 --timeout=1`: four tests past the bound at once leave four distinct
+`test-timeout` records, four workers killed by a signal leave four `worker-down` records over the limit and no
+`test-timeout`, and an assertion whose text is a record leaves nothing.
+
 The order is the rule, so that a test failure is never disguised as infrastructure: Jenkins' own error text
 comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a worker that died
 running a test is a `test`; any other failed test case is a `test`; workers that went down running no test,

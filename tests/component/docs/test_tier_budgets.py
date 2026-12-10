@@ -1573,7 +1573,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 017 retry 2: +4 nodes in test_failure_class.py (the four-workers-at-once timeout fixture, its named
     # test over both worker-killing timeout fixtures, one more crash rule) -> fast 12879.
     # Task 036: +2 tests in tests/component/docs/test_mutation_runtime.py (the shard's progress lines) -> fast 12881.
-    "fast": {"tests": 12881, "modules": 663},
+    # Task 037: +2 modules (the evidence plugin's component and e2e tests, 8 + 3 nodes) and +1 node in
+    # test_jenkinsfile_guard.py (a shard without the plugin is rejected) -> fast 12893.
+    "fast": {"tests": 12893, "modules": 665},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1675,7 +1677,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 017 retry 2: +4 nodes in test_failure_class.py (the four-workers-at-once timeout fixture, its named
     # test over both worker-killing timeout fixtures, one more crash rule) -> smoke 10764.
     # Task 036: +2 tests in tests/component/docs/test_mutation_runtime.py (the shard's progress lines) -> smoke 10766.
-    "smoke": {"tests": 10766, "modules": 532},
+    # Task 037: +11 nodes / +2 modules (the component and the e2e module) and +1 unit node -> smoke 10778.
+    "smoke": {"tests": 10778, "modules": 534},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1722,7 +1725,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # src/ralphd/engine/deferral_poll.py adds one), measured the same way -> 1674/84.
     # A (010): +1 case (the same guard, for the new src/ralphd/engine/dead_end.py), measured the same way -> 1675/84.
     # 014: +8 cases in tests/unit/test_release_version.py, measured `-m unit --collect-only` -> 1699.
-    "unit": {"tests": 1699, "modules": 84},
+    # Task 037: +1 node in test_jenkinsfile_guard.py -> unit 1700.
+    "unit": {"tests": 1700, "modules": 84},
     # Task 001: the layer scaffolding's own two guard modules, measured
     # `.venv/bin/python -m pytest -q -m component --collect-only` -> 35/2.
     # Task 001 retry: +5 tests in the same two modules (the allowlist's launch
@@ -2007,7 +2011,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 017 retry 2: +4 nodes in test_failure_class.py (the four-workers-at-once timeout fixture, its named
     # test over both worker-killing timeout fixtures, one more crash rule) -> component 11206.
     # Task 036: +2 tests in tests/component/docs/test_mutation_runtime.py (the shard's progress lines) -> component 11208.
-    "component": {"tests": 11208, "modules": 578},
+    # Task 037: +1 module (test_xdist_evidence.py, 8 nodes) -> component 11216.
+    "component": {"tests": 11216, "modules": 579},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
@@ -2033,7 +2038,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # -> fast 11190, smoke 9185, component 9616.
     # The browser hub split (tests/e2e/test_browser_hub.py into three modules by theme, so the
     # extended browser shards run them side by side): +0 nodes / +2 modules -> 169/45.
-    "e2e": {"tests": 169, "modules": 45},
+    # Task 037: +1 module (test_xdist_evidence_session.py, 3 nodes) -> 172/46.
+    "e2e": {"tests": 172, "modules": 46},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

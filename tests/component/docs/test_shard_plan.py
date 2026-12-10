@@ -354,7 +354,7 @@ def test_a_smaller_target_in_the_environment_re_cuts_the_plan_into_more_shards()
 
 def test_an_explicit_count_in_the_environment_beats_the_target_and_gives_that_many_shards():
     cut = sp.resolve_plan(checked_in_plan(), {"SHARD_COUNT": "3", "SHARD_TARGET_SECONDS": "60"})
-    assert [len(s["shards"]) for s in cut["selections"].values()] == [3, 3, 2]
+    assert [len(s["shards"]) for s in cut["selections"].values()] == [3, 3, 3]
     assert cut["generated_with"]["count_override"] == 3
 
 

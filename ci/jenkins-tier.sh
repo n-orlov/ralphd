@@ -75,7 +75,12 @@ case "$tier" in
     fi
     # The data file's name is the shard's id: the controller combines one file per shard.
     export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon
-    scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -m "$marker" "${workers[@]}" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" --junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"
+    # What a lost worker leaves (ci/xdist_evidence.py, docs/ci.md "Retry"): a timeout record written before
+    # pytest-timeout's thread method ends the worker, and the controller's count of workers lost against
+    # --max-worker-restart, in the log and in the junit. A fresh directory per try; the bounds are unchanged.
+    rm -rf "$PWD/xdist-evidence-$id"
+    export RALPHD_CI_EVIDENCE_DIR="$PWD/xdist-evidence-$id"
+    scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -p ci.xdist_evidence -m "$marker" "${workers[@]}" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" --junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"
     ;;
 
   browser-gate)
