@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -35,6 +36,10 @@ KILLED_ONCE = ("import os\nimport signal\nfrom pathlib import Path\n\n\ndef test
 LYING = (f"def test_lying___N__():\n    print({PREFIX + json.dumps(FORGED)!r})\n"
          f"    assert False, {PREFIX + json.dumps(FORGED)!r}\n")
 PASSING = "def test_passing():\n    pass\n"
+# A module whose import warns with pytest-timeout's own words, the title line of its thread-method dump included
+# (the warnings summary prints the message's second line as a line of its own): text in the log, not evidence.
+QUOTING = ("import warnings\n\nwarnings.warn(UserWarning('quotes + Timeout + from pytest-timeout\\n' + '+' * 35 + "
+           "' Timeout ' + '+' * 36))\n\n\n")
 # A worker that is lost holding no test: at its session's end (all its tests done, nothing pending) the first
 # __IDLE__ workers to claim a marker are killed, before xdist hears the worker finished.
 IDLE_LOSS = ("import os\nimport signal\nfrom pathlib import Path\n\n\ndef pytest_sessionfinish(session):\n"
@@ -60,19 +65,34 @@ SCENARIOS = {
     # the idle loss comes before the test's third run or after the limit stopped the session, so 3 or 4 went down
     "one-test-that-ends-its-worker-on-every-run-and-one-idle-worker-lost": ([KILLED], 0, (3, 4), True,
                                                                            ("test", "test-crash")),
+    # pytest-timeout's words in a warning are no timeout: the evidence says no test ran past --timeout, so independent
+    # losses past the limit stay the node's, under four tests or beside idle losses; and four real timeouts beside the
+    # same warning stay the tests'.
+    "four-kills-under-four-tests-beside-a-warning-quoting-pytest-timeout": ([QUOTING + KILLED_ONCE] * 4, 0, 4, True,
+                                                                            ("infrastructure", "xdist-worker-crash")),
+    "one-kill-and-two-idle-losses-beside-a-warning-quoting-pytest-timeout": ([QUOTING + KILLED_ONCE], 0, 3, True,
+                                                                             ("infrastructure", "xdist-worker-crash")),
+    "four-thread-method-timeouts-beside-a-warning-quoting-pytest-timeout": ([QUOTING + SLOW] * 4, 4, 4, True,
+                                                                            ("test", "test-timeout")),
+    # pytest-timeout's signal method fails the test in its worker (no worker lost, no record): its own message is
+    # the junit's, and the try is the test's.
+    "one-signal-method-timeout": ([SLOW], 0, 0, False, ("test", "test-timeout")),
 }
+METHOD = {"one-signal-method-timeout": "signal"}
 IDLE = {
     "two-kills-under-two-tests-and-one-idle-worker-lost": 1,
     "one-kill-under-a-test-and-two-idle-workers-lost": 2,
     "one-kill-under-a-test-and-one-idle-worker-lost-within-the-limit": 1,
     "one-test-that-ends-its-worker-on-every-run-and-one-idle-worker-lost": 1,
+    "one-kill-and-two-idle-losses-beside-a-warning-quoting-pytest-timeout": 2,
 }
 
 
-def _session(tmp_path: Path, templates: list[str], idle: int = 0) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+def _session(tmp_path: Path, templates: list[str], idle: int = 0,
+             method: str = "thread") -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     project = tmp_path / "project"
     project.mkdir()
-    (project / "pytest.ini").write_text("[pytest]\ntimeout_method = thread\n")
+    (project / "pytest.ini").write_text(f"[pytest]\ntimeout_method = {method}\n")
     if idle:
         (project / "conftest.py").write_text(IDLE_LOSS.replace("__IDLE__", str(idle)))
     for n, template in enumerate(templates, 1):
@@ -117,7 +137,7 @@ def _junit_records(junit: Path) -> tuple[str, list[dict]]:
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_a_lost_worker_leaves_attributable_evidence_in_the_junit_and_the_log(tmp_path, name):
     templates, timeouts, down, exceeded, verdict = SCENARIOS[name]
-    done, junit, evidence = _session(tmp_path, templates, IDLE.get(name, 0))
+    done, junit, evidence = _session(tmp_path, templates, IDLE.get(name, 0), METHOD.get(name, "thread"))
     log = done.stdout + done.stderr
     token, records = _junit_records(junit)
 
@@ -164,3 +184,8 @@ def test_a_lost_worker_leaves_attributable_evidence_in_the_junit_and_the_log(tmp
         capture_output=True, text=True, timeout=scaled(30), check=True)
     cls, _, reason = classified.stdout.rstrip("\n").partition("\t")
     assert (cls, reason.split(":")[0]) == verdict, reason
+    if any(QUOTING in t for t in templates):
+        assert "from pytest-timeout" in log and re.search(r"^\s*\++ Timeout \++$", log, re.MULTILINE), log
+    if name in METHOD:
+        messages = [f.get("message") or "" for f in ET.parse(junit).getroot().iter("failure")]
+        assert len(messages) == 1 and "Timeout (>1.0s) from pytest-timeout." in messages[0], messages

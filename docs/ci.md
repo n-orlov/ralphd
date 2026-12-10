@@ -359,7 +359,7 @@ tool steps do. The cases:
 | `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (its `disk budget exceeded` line, see "The mutation job"), or its disk check failed before it started, and no test case failed |
 | `infrastructure` | `no-space` | the log says `No space left on device` and no test case failed: the node's disk filled under the step (a result or coverage file that could not be written). A test case that failed with those words in its message (an assertion that quotes them) is a `test-failure`, whatever the log says |
 | `infrastructure` | `environment-error` | the log names another environment error (`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no test case failed: the node's storage failed under the step. A test case that failed with those words in its message is a `test-failure` |
-| `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or pytest-timeout's own words in the junit or the log, as in a lane without xdist |
+| `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or a failed test case whose junit message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.` (its `signal` method), or, only when the try left no session evidence (no junit, as when a thread-method timeout ends a run without xdist, or a lane that did not load the plugin), a log line that is wholly pytest-timeout's `+++ Timeout +++` title around its stack dump. Where the junit holds the session's evidence the log is not read for timeouts at all: a warning or a test's output that quotes `+ Timeout +` or `from pytest-timeout` never keeps workers the node lost past the limit from being `infrastructure` |
 | `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
 | `test` | `test-failure` | everything else: a failed assertion, a collection error (pytest writes it to the junit as a failed case), a failing lint lane, a step that failed after the tests ran |
 
@@ -393,7 +393,10 @@ is not this session's. `tests/e2e/test_xdist_evidence_session.py` starts real qu
 `ci/failure_class.py`: four independent kills past the limit are `infrastructure`, timeouts are `test` however many workers
 went down with them (also with a kill beside them), workers killed under different tests together with idle workers lost
 past the limit are `infrastructure`, and a kill within the limit or one test that ends its worker on every run is a `test`
-crash.
+crash. The same sessions run beside a module whose import warns with pytest-timeout's words, its title line included
+(the warnings summary puts it in the log): kills under four tests, and a kill beside idle losses, past the limit stay
+`infrastructure`, and four timeouts stay `test`; a `signal`-method timeout fails its test case with pytest-timeout's own
+message and is `test`.
 
 The order is the rule, so that a test failure is never disguised as infrastructure: Jenkins' own error text
 comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a worker lost under a

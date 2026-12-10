@@ -30,7 +30,9 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
     environment-error     the log names another environment error (`Input/output error`, `Read-only file system`,
                           `Disk quota exceeded`, `Too many open files in system`) and no test case failed
 
-Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (an xdist
+Everything else is `test`: `test-timeout` (a test ran past `--timeout`: a `test-timeout` evidence record, a failed
+test case whose message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.`, or, only in a try that left
+no session evidence, the whole `+++ Timeout +++` line pytest-timeout's thread method writes around its stack dump), `test-crash` (an xdist
 worker died while running a test and nothing says the node lost it), `test-failure` (any other failure, including a
 test failure whose output happens to mention a pull, a wheelhouse or a crashed worker, a collection error, which
 pytest writes to the junit as a failed case, and a failing lint lane, which writes no junit by design). The order below is the rule: a
@@ -53,7 +55,9 @@ properties whose `token` is the file's `ralphd.evidence.session`, never a word o
   for a try whose junit has no summary, i.e. a lane that did not load the plugin), `xdist-worker-crash`.
 
 Text a test prints (`maximum crashed workers reached`, a forged evidence line) is no evidence, so it never turns a
-failed test into a retry.
+failed test into a retry. Nor does text in the log keep a retry from one: where the junit holds the session's
+evidence, a warning or a test's output that quotes pytest-timeout (`+ Timeout +`, `from pytest-timeout`) is not
+read, and the plugin's records alone say whether a test ran past `--timeout`.
 
     ci/failure_class.py [--status N] [--junit FILE_OR_GLOB]... [--log FILE_OR_GLOB]...
                         [--error-file FILE] [--kind shard|lint|prepare|images|wheelhouse] [--bound]
@@ -127,8 +131,13 @@ NODE_DOWN = re.compile(r"^[.FEsxXp]*\[gw\d+\] node down: ", re.MULTILINE)
 # ci/xdist_evidence.py's junit properties (the records, and the session's token that makes them this session's).
 EVIDENCE = "ralphd.evidence"
 EVIDENCE_SESSION = "ralphd.evidence.session"
-# pytest-timeout's own words: a test that ran past `--timeout` is a test failure, even when it took its worker down.
-TEST_TIMEOUT = ("from pytest-timeout", "+ Timeout +")
+# pytest-timeout's own output (pytest-timeout 2.x), a test failure even when it took its worker down: the message of
+# the test case its `signal` method fails (`Timeout (>Ns) from pytest-timeout.`), and the title line its `thread`
+# method writes around its stack dump (`terminal.sep("+", title="Timeout")`: a whole line, at most after the progress
+# characters of the line it interrupts). The title is read from the log only when the try left no session evidence
+# (ci/xdist_evidence.py records every thread-method timeout), so text in a warning or a test's output never counts.
+TIMEOUT_FAILURE = re.compile(r"Timeout \(>[0-9.]+s\) from pytest-timeout\.")
+TIMEOUT_TITLE = re.compile(r"^[.FEsxXp]*\++ Timeout \++[ \t]*$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -142,6 +151,7 @@ class Junit:
     crashed: tuple[str, ...] = ()  # the node id of each xdist crash record, one per worker that died under a test
     timeouts: tuple[tuple[str, str], ...] = ()  # (worker, node id) of each `test-timeout` evidence record of the session
     summary: dict | None = None  # the session's `summary` evidence record (down, limit, exceeded, timeouts), when it left one
+    timed_out: tuple[str, ...] = ()  # each failed test case (not a crash record) whose message is pytest-timeout's own
 
 
 def read_evidence(root: ET.Element) -> list[dict]:
@@ -173,6 +183,7 @@ def read_junit(files: Iterable[Path]) -> Junit:
     crashed: list[str] = []
     timeouts: list[tuple[str, str]] = []
     summary: dict | None = None
+    timed_out: list[str] = []
     for path in files:
         n += 1
         try:
@@ -194,8 +205,10 @@ def read_junit(files: Iterable[Path]) -> Junit:
                     record = CRASH_RECORD.fullmatch((child.text or "").strip())
                     if record:
                         crashed.append(record["nodeid"])
+                    elif TIMEOUT_FAILURE.search(child.get("message") or ""):
+                        timed_out.append(f"{case.get('classname')}::{case.get('name')}")
                     break
-    return Junit(n, bad, cases, failed, tuple(messages), tuple(crashed), tuple(timeouts), summary)
+    return Junit(n, bad, cases, failed, tuple(messages), tuple(crashed), tuple(timeouts), summary, tuple(timed_out))
 
 
 def tail(path: Path) -> str:
@@ -236,16 +249,22 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
         return infra(PREPARE_KINDS[kind], f"{kind} runs no test and its block failed"
                      + (f" (exit status {status})" if status is not None else ""))
     ran = junit.cases > 0
-    # What pytest itself says about the tests that did run.
-    hit = _hit("\n".join(junit.messages) + "\n" + log, TEST_TIMEOUT)
-    if hit:
-        return test("test-timeout", f"a test ran past --timeout ({hit.strip()!r})")
     # What the plugin ci/xdist_evidence.py wrote down, when the lane loaded it (`junit.summary` is set only then).
     evidence = junit.summary
     if junit.timeouts:
         who = ", ".join(sorted(f"{nodeid} in {worker}" for worker, nodeid in set(junit.timeouts))[:3])
         return test("test-timeout", f"{len(junit.timeouts)} test(s) ran past --timeout under pytest-timeout's thread "
                     f"method and ended their workers ({who})")
+    # A test case pytest-timeout's signal method failed: the junit's own failure message.
+    if junit.timed_out:
+        return test("test-timeout", f"{len(junit.timed_out)} test(s) ran past --timeout and pytest-timeout failed them "
+                    f"({', '.join(sorted(set(junit.timed_out))[:3])})")
+    # Only a try with no session evidence (no junit, or a lane that did not load the plugin) is read for the title
+    # pytest-timeout's thread method writes: with evidence, the plugin's records are the whole account of timeouts.
+    if evidence is None:
+        title = TIMEOUT_TITLE.search(log)
+        if title:
+            return test("test-timeout", f"a test ran past --timeout (pytest-timeout's line {title[0].strip()!r})")
     # xdist workers that died under a test, from xdist's own records (see the module docstring).
     if junit.crashed:
         tests = Counter(junit.crashed)

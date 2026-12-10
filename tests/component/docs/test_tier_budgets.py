@@ -1587,7 +1587,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 040 retry 2: +1 node (failure_class fixture native-no-space-in-the-clean-pass) -> fast 12926.
     # cure-01-01: +3 nodes (the same three e2e nodes) -> fast 12929.
     # cure-01-01 retry: +5 nodes (4 e2e sessions with idle workers lost, 1 in test_failure_class.py) -> fast 12934.
-    "fast": {"tests": 12934, "modules": 665},
+    # cure-01-01 retry 2: +7 nodes (4 e2e sessions beside a warning quoting pytest-timeout or under its signal method,
+    # 3 in test_failure_class.py) -> fast 12941.
+    "fast": {"tests": 12941, "modules": 665},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1698,7 +1700,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 040 retry 2: +1 node (the same fixture) -> smoke 10810.
     # cure-01-01: +3 nodes (the same three) -> smoke 10813.
     # cure-01-01 retry: +5 nodes (the same five) -> smoke 10818.
-    "smoke": {"tests": 10818, "modules": 534},
+    # cure-01-01 retry 2: +7 nodes (the same seven) -> smoke 10825.
+    "smoke": {"tests": 10825, "modules": 534},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2039,7 +2042,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 040 retry: +3 nodes (the same three) -> component 11248.
     # Task 040 retry 2: +1 node (the same fixture) -> component 11249.
     # cure-01-01 retry: +1 node in test_failure_class.py (idle workers lost beside workers lost under tests) -> 11250.
-    "component": {"tests": 11250, "modules": 579},
+    # cure-01-01 retry 2: +3 nodes in test_failure_class.py (the log is read for timeouts only without evidence) -> 11253.
+    "component": {"tests": 11253, "modules": 579},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
@@ -2069,7 +2073,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01: +3 nodes in test_xdist_evidence_session.py (the real sessions are classed too: a kill within the limit,
     # one test that ends its worker on every run, two timeouts and a kill) -> 175/46.
     # cure-01-01 retry: +4 nodes (sessions that also lose workers holding no test) -> 179/46.
-    "e2e": {"tests": 179, "modules": 46},
+    # cure-01-01 retry 2: +4 nodes (sessions beside a warning quoting pytest-timeout, a signal-method timeout) -> 183/46.
+    "e2e": {"tests": 183, "modules": 46},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).

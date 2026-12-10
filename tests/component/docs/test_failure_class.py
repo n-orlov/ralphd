@@ -392,3 +392,61 @@ def test_the_evidence_counts_the_workers_lost_with_no_test_not_the_log(tmp_path)
     assert (cls, reason.split(":")[0]) == ("infrastructure", "xdist-worker-crash"), reason
     unlimited = _evidence_junit(tmp_path, [""], _summary(9, None))
     assert fc.classify(status=1, junit=unlimited, log="", error="")[0] == "test"
+
+
+TITLE = "+" * 35 + " Timeout " + "+" * 36
+QUOTES = ("  tests/test_w.py:3: UserWarning: quotes + Timeout + from pytest-timeout\n  " + TITLE + "\n"
+          "E  AssertionError: Timeout (>1.0s) from pytest-timeout.\n" + TITLE + "\n.." + TITLE + "\n")
+
+
+def test_pytest_timeouts_words_in_the_log_never_override_the_sessions_evidence(tmp_path):
+    # The session's evidence says no test ran past --timeout: whatever the log quotes (a warning's text, a test's
+    # output, even whole title lines), independent losses past the limit are the node's.
+    infrastructure = ("infrastructure", "xdist-worker-crash")
+    under_tests = _evidence_junit(tmp_path, [_crash(i, f"t{i}") for i in range(4)], _summary(4))
+    cls, reason = fc.classify(status=1, junit=under_tests, log=QUOTES, error="")
+    assert (cls, reason.split(":")[0]) == infrastructure, reason
+    beside_idle = _evidence_junit(tmp_path, [_crash(0, "a"), ""], _summary(3))
+    cls, reason = fc.classify(status=1, junit=beside_idle, log=QUOTES, error="")
+    assert (cls, reason.split(":")[0]) == infrastructure, reason
+    idle_only = _evidence_junit(tmp_path, ["", ""], _summary(3))
+    cls, reason = fc.classify(status=1, junit=idle_only, log=QUOTES, error="")
+    assert (cls, reason.split(":")[0]) == infrastructure, reason
+    # A crash record whose node id quotes pytest-timeout is still only a crash record.
+    quoted = "tests/test_q.py::test_x[Timeout (>1.0s) from pytest-timeout. + Timeout +]"
+    named = _evidence_junit(tmp_path, [f"worker 'gw{i}' crashed while running '{quoted}{i}'" for i in range(3)],
+                            _summary(3))
+    assert not named.timed_out
+    assert fc.classify(status=1, junit=named, log="", error="")[0] == "infrastructure"
+
+
+def test_a_test_case_pytest_timeout_failed_is_a_test_timeout_beside_any_evidence(tmp_path):
+    path = tmp_path / "junit-1.xml"
+    path.write_text('<?xml version="1.0"?><testsuites><testsuite name="pytest"><properties>'
+                    f'<property name="ralphd.evidence.session" value="{TOKEN}" />'
+                    '<property name="ralphd.evidence" value="%s" /></properties>'
+                    '<testcase classname="tests.test_s" name="test_slow"><failure message="Failed: Timeout (&gt;1.0s) '
+                    'from pytest-timeout.">x</failure></testcase></testsuite></testsuites>'
+                    % json.dumps({"v": 1, "token": TOKEN, **_summary(0)}).replace('"', "&quot;"))
+    junit = fc.read_junit([path])
+    assert junit.timed_out == ("tests.test_s::test_slow",) and junit.summary
+    cls, reason = fc.classify(status=1, junit=junit, log="", error="")
+    assert (cls, reason.split(":")[0]) == ("test", "test-timeout"), reason
+    # an assertion that merely says "timeout" is a plain failure
+    plain = _junit(tmp_path, "def test_x():\n>  assert 0, 'Timeout + from pytest-timeout'")
+    assert fc.classify(status=1, junit=plain, log="", error="")[1].startswith("test-failure: ")
+
+
+def test_without_evidence_only_pytest_timeouts_whole_title_line_is_read_from_the_log(tmp_path):
+    none = fc.read_junit([])
+    # a warning that quotes the words, its second line indented by the warnings summary: no timeout, no junit
+    quoted = "  tests/test_w.py:3: UserWarning: quotes + Timeout + from pytest-timeout\n  " + TITLE + "\n"
+    cls, reason = fc.classify(status=1, junit=none, log=quoted, error="")
+    assert (cls, reason.split(":")[0]) == ("infrastructure", "no-junit"), reason
+    # pytest-timeout's own title line, at the start of a line or after the progress characters it interrupted
+    for log in (TITLE + "\n", "..F." + TITLE + "\n"):
+        cls, reason = fc.classify(status=1, junit=none, log=log, error="")
+        assert (cls, reason.split(":")[0]) == ("test", "test-timeout"), reason
+    # node-down lines past the limit in a lane without the plugin stay a test's when its timeout title is there
+    assert fc.classify(status=1, junit=_junit(tmp_path, ""), log=_down(0, 1, 2) + TITLE, error="")[0] == "test"
+    assert fc.classify(status=1, junit=_junit(tmp_path, ""), log=_down(0, 1, 2) + quoted, error="")[0] == "infrastructure"
