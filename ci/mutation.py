@@ -210,6 +210,7 @@ EXCLUDE_HEADER = """\
 # `ci/mutation.py excludes` checks the list against the tests, `excludes --write` regenerates it.
 # An entry is never added to hide a surviving mutant.
 """
+CLEAN_PASS_TIMEOUT_S = 600  # the per-test bound of the clean coverage pass (`coverage_command`)
 TEST_ROOTS = ("tests/unit", "tests/component")  # the layers whose tests are mapped to mutants
 PLAN_FILE = "ci/mutation-plan.json"
 SHARD_PLAN_FILE = "ci/shard-plan.json"
@@ -1128,10 +1129,15 @@ def complete_tree(root: Path, tree: Path) -> None:
 def coverage_command(root: Path, junit: Path, jobs: int = 8,
                      python: str = sys.executable) -> list[str]:
     """The clean run whose per-test coverage contexts are the test map: the unit and component
-    layers, in parallel, outside the docker, browser and nightly lanes."""
+    layers, in parallel, outside the docker, browser and nightly lanes. This pass measures what the
+    tests cost, so its per-test bound is CLEAN_PASS_TIMEOUT_S, not the gate's 120 s: the whole of both
+    layers under branch coverage with a context per test, eight workers to a node, takes the repository-
+    scanning tests past 120 s, and pytest-timeout ends a test that overruns by killing its worker, which
+    ends the run. The bound only has to stop a test that hangs; the mutants' own bound is computed (A.3)."""
     return [python, "-m", "pytest", "-v", "-p", "no:cacheprovider",
             "-m", "not docker and not browser and not nightly",
-            "-n", str(jobs), "--dist", "loadfile", "--max-worker-restart=2", "--timeout=120",
+            "-n", str(jobs), "--dist", "loadfile", "--max-worker-restart=2",
+            f"--timeout={CLEAN_PASS_TIMEOUT_S}",
             f"--junitxml={junit}", "--cov=ralphd", f"--cov-config={Path(root) / 'ci' / 'coveragerc'}",
             "--cov-context=test", "--cov-report=", "--tb=short", "-rfE", "--maxfail=25", *TEST_ROOTS]
 
