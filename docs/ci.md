@@ -1016,7 +1016,8 @@ wheelhouse mounted read-only.
   branches counted and run, and the line and branch percentages in one decimal (an area with no
   branch counts 100.0). The combine runs
   through `ci/jenkins-step.sh` in `$PY_IMAGE` as the lane uid, installing `coverage` offline from the
-  read-only wheelhouse; the script makes `coverage/` writable for that uid first.
+  read-only wheelhouse; the script makes `coverage/` writable for that uid first. An `EXTENDED`
+  build's step also runs the computed risky check ([below](#the-risky-path-rule)).
 - **Coverage floor**: `ci/coverage-floor.json` holds a line and a branch floor per area, one
   decimal each (`{"areas": {"judges": {"lines": 94.1, "branches": 89.3}, ...}}`), and the same
   step ends with `ci/coverage_floor.py check`, so a floor that is not met fails the controller's
@@ -1122,6 +1123,23 @@ with staged, unstaged and untracked files included:
 `tests/component/docs/test_risky_paths.py` holds the table's four kinds, the matching over planted
 diffs that match and that do not, the script against a planted git history, and the Jenkinsfile's
 last stage.
+
+**The computed category.** The table is also checked against what the tests cover. In an `EXTENDED`
+build the controller's coverage step (`ci/jenkins-coverage.sh`) combines the gate shards' coverage
+data files and the extended shards' (a shard whose id has `-ext-`) into two data files and runs
+[`ci/risky_computed.py`](../ci/risky_computed.py) over them. For each source file the check takes the
+union of the lines either data file ran and the part of it only the extended data ran: a file whose
+union-covered lines are **more than half** extended-only is *extended-mainly*, so a change to it is
+vouched for by the full matrix alone, and it must match a glob of `ci/risky-paths`. A file that does
+not makes the check print `risky-computed: <path>: <n> of <m> union-covered lines only in the extended
+tests, not in ci/risky-paths` for each such file and exit 1, which fails the coverage step (the build
+turns unstable) after the floor check has also run. The fix is a line in the table, under the kind
+the file belongs to. A file the gate mostly covers, or one the table already lists, passes. The check
+is skipped, with the reason in the log, for a build with no extended data (a plain gate build) or one
+limited by `ONLY_STAGES`, and exits 2 (a usage problem, not a verdict) for a data file it cannot
+read. `tests/component/docs/test_risky_computed.py` holds it over planted gate and extended data
+files and a planted table: an extended-mainly file absent from the table fails naming it, the same
+file listed passes, a file the gate mostly covers passes, and the half boundary.
 
 ## Guards
 

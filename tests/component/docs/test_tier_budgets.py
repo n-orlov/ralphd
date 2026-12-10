@@ -1551,7 +1551,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 008: +11 nodes, +1 module in test_mutation_compare.py (mutation compare) -> fast 12706/659.
     # T2a 009: +36 nodes, +1 module in test_mutation_pipeline.py (mutation pipeline) -> fast 12742/660.
     # T2a 009: +1 node in test_unit_boundary.py (coverage.py's own data file) -> fast 12743/660.
-    "fast": {"tests": 12743, "modules": 660},
+    # T2a 013: +13 nodes, +1 module in test_risky_computed.py (computed risky check) -> fast 12756/661.
+    "fast": {"tests": 12756, "modules": 661},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1631,7 +1632,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 008: +11 nodes, +1 module in test_mutation_compare.py (mutation compare) -> smoke 10591/528.
     # T2a 009: +36 nodes, +1 module in test_mutation_pipeline.py (mutation pipeline) -> smoke 10627/529.
     # T2a 009: +1 node in test_unit_boundary.py (coverage.py's own data file) -> smoke 10628/529.
-    "smoke": {"tests": 10628, "modules": 529},
+    # T2a 013: +13 nodes, +1 module in test_risky_computed.py (computed risky check) -> smoke 10641/530.
+    "smoke": {"tests": 10641, "modules": 530},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -1941,7 +1943,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # T2a 008: +11 nodes, +1 module in test_mutation_compare.py (mutation compare) -> component 11031/574.
     # T2a 009: +36 nodes, +1 module in test_mutation_pipeline.py (mutation pipeline) -> component 11067/575.
     # T2a 009: +1 node in test_unit_boundary.py (coverage.py's own data file) -> component 11068/575.
-    "component": {"tests": 11068, "modules": 575},
+    # T2a 013: +13 nodes, +1 module in test_risky_computed.py (computed risky check) -> component 11081/576.
+    "component": {"tests": 11081, "modules": 576},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

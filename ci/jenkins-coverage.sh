@@ -14,6 +14,10 @@
 # origin/main's copy (fetched here, written to coverage/base-floor.json), fails the step. A build
 # limited by ONLY_STAGES, or one with no data, skips the measurement and says so; the comparison
 # with origin/main's copy runs either way (with no data, in a container that runs only the check).
+# An EXTENDED build's step ends with the computed risky check (ci/risky_computed.py): the gate shards'
+# data and the extended shards' (`-ext-` in the shard id) are combined apart, and a source file
+# whose union-covered lines mostly ran in the extended data alone, and that ci/risky-paths does not
+# list, fails the step. It is skipped, saying so, for a build without extended data or with ONLY_STAGES.
 #
 # Runs through ci/jenkins-step.sh, the shared wrapper of the controller's steps: a throwaway
 # container of <image> (a python with venv) as the lane uid and gid 1000:1000, never the agent's
@@ -83,5 +87,33 @@ echo "coverage: combining $count per-shard data files"
   /tmp/covenv/bin/coverage xml --rcfile=ci/coveragerc -o coverage/coverage.xml
   /tmp/covenv/bin/python ci/coverage_areas.py --data coverage/.coverage --rcfile ci/coveragerc --out coverage/areas.json
   tail -n 3 coverage/report.txt
-  /tmp/covenv/bin/python ci/coverage_floor.py check --areas coverage/areas.json --floor ci/coverage-floor.json --base coverage/base-floor.json --only-stages "${ONLY_STAGES:-}"
+  status=0
+  /tmp/covenv/bin/python ci/coverage_floor.py check --areas coverage/areas.json --floor ci/coverage-floor.json --base coverage/base-floor.json --only-stages "${ONLY_STAGES:-}" || status=1
+  # The computed risky category: the gate shards and the extended shards (`-ext-` in the id) are
+  # combined apart, and a file mostly covered by the extended data alone must be in ci/risky-paths.
+  # Skipped, saying so, for a build with no extended data or one limited by ONLY_STAGES.
+  ext=$(ls coverage/.coverage.*-ext-* 2>/dev/null | wc -l)
+  if [ -n "${ONLY_STAGES:-}" ]; then
+    echo "risky-computed: skipped, the build ran only some stages (ONLY_STAGES)"
+  elif [ "$ext" -eq 0 ]; then
+    echo "risky-computed: skipped, no extended shard left a coverage data file (not an EXTENDED build)"
+  else
+    rm -rf coverage/gate coverage/extended
+    mkdir coverage/gate coverage/extended
+    for f in coverage/.coverage.*; do
+      case "${f##*/}" in
+        .coverage.*-ext-*) cp "$f" coverage/extended/ ;;
+        *) cp "$f" coverage/gate/ ;;
+      esac
+    done
+    if ls coverage/gate/.coverage.* >/dev/null 2>&1; then
+      (cd coverage/gate && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
+        (cd coverage/extended && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
+        /tmp/covenv/bin/python ci/risky_computed.py --gate coverage/gate/.coverage --extended coverage/extended/.coverage || status=1
+    else
+      echo "risky-computed: no gate shard left a coverage data file, so the lines the gate ran are unknown"
+      status=1
+    fi
+  fi
+  exit $status
 '
