@@ -1239,6 +1239,29 @@ def test_bound_and_low_level_writes_inside_the_temp_dir_and_bytecode_caching_sta
     assert list((pytester.path / "tests" / "unit" / "__pycache__").glob("planted_helper.*.pyc"))
 
 
+def test_coverage_pys_own_data_file_is_not_the_tests_write_but_a_sibling_file_still_is(pytester, monkeypatch):
+    """A coverage run with per-test contexts connects its data file from inside every test
+    (docs/testing.md "Mutation testing"): that file and its per-process siblings pass, and any other
+    file in the same directory is still a write outside the temp dir."""
+    data = pytester.path / "cov" / "data"
+    data.parent.mkdir()
+    monkeypatch.setenv("COVERAGE_FILE", str(data))
+    result = _run(pytester, (
+        "import os, sqlite3\n\n"
+        "def test_the_data_file_and_its_process_files():\n"
+        "    base = os.environ['COVERAGE_FILE']\n"
+        "    sqlite3.connect(base).close()\n"
+        "    sqlite3.connect(base + '.host.pid1.abc').close()\n"))
+    result.assert_outcomes(passed=1)
+    other = _run(pytester, (
+        "import os, sqlite3\n\n"
+        "def test_a_neighbour():\n"
+        "    sqlite3.connect(os.path.dirname(os.environ['COVERAGE_FILE']) + '/neighbour').close()\n"),
+        "tests/unit/test_planted_neighbour.py")
+    _breach(other, "write outside the temp dir", "neighbour")
+    assert not (data.parent / "neighbour").exists()
+
+
 # --- what stays legal -------------------------------------------------------
 
 def test_in_process_work_under_the_temp_dir_passes(pytester):
