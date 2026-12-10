@@ -921,7 +921,9 @@ what it holds:
   group and is a `timeout`.
 - the plan states the peak: each shard line and each area of the plan carries `peak_disk_gb`
   (`ci/mutation-plan.json`'s `peak_disk_gb`, which `plan --from` writes from a build's measured peak with 1.5
-  times headroom; an area with none uses the stated fallback of 6 GB). A shard measures its worst case as the
+  times headroom, rounded up to 0.1 GB; an archive with no peak leaves the area's existing figure in the plan,
+  and an area with none uses the stated fallback of 6 GB). `merge` keeps the biggest peak of an area's shards
+  in the area result, so the next `plan --from` has it. A shard measures its worst case as the
   prepared tree plus every child on a run as big as the biggest it saw (the result's `measured.peak_disk_gb`,
   with the sampled peak and the biggest run in `disk`). The fallback is that figure for the biggest run measured
   so far, one test of 0.64 GiB (a container build context copied into `tmp_path`), with the headroom. Before anything runs, the shard's branch

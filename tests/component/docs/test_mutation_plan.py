@@ -178,6 +178,51 @@ def test_plan_from_an_archived_build_writes_the_areas_recorded_measurements(tmp_
     assert json.loads(plan.read_text()) == written, "a result that lacks a value leaves the file alone"
 
 
+def _shard_result(area: str, start: int, disk: float | None) -> dict:
+    measured = {"setup_seconds": 100.0, "seconds_per_mutant": 2.0, "peak_child_rss_gb": 1.5}
+    if disk is not None:
+        measured["peak_disk_gb"] = disk
+    return {"schema": 1, "area": area, "start": start, "count": 1, "max_children": 2, "per_test_bound": 20.0,
+            "measured": measured,
+            "mutants": [{"id": f"ralphd.engine.pricing.x_cost__mutmut_{start + 1}", "file": "f.py",
+                         "line": 1, "outcome": "killed"}]}
+
+
+@pytest.mark.parametrize("shard_disks, area_peak, stated, plan_has, effective, source", [
+    # a measured archive: the biggest shard peak survives merge, plan --from states 1.5x rounded up to 0.1
+    ([1.43, 0.9], 1.43, 2.2, 5.7, 2.2, "plan"),          # 1.43 x 1.5 = 2.145 -> 2.2, replacing the plan's 5.7
+    ([0.9, 1.43, None], 1.43, 2.2, None, 2.2, "plan"),   # a shard without a peak does not hide the others'
+    ([0.0], 0.0, 0.1, 5.7, 0.1, "plan"),                 # a shard that rounds to no bytes: never a budget of nothing
+    ([2.0], 2.0, 3.0, 1.0, 3.0, "plan"),                 # exact multiple: 3.0, not 3.1
+    # a legacy archive: no shard measured a peak, the plan keeps its figure, other fields still refresh
+    ([None, None], None, None, 5.7, 5.7, "plan"),
+    ([None], None, None, None, mutation.FALLBACK_PEAK_DISK_GB, "fallback"),
+])
+def test_the_disk_peak_goes_from_shard_results_through_merge_and_plan_from_to_the_shard_plan(
+        tmp_path, capsys, shard_disks, area_peak, stated, plan_has, effective, source):
+    root = _root(tmp_path)
+    merged = mutation.merge_results([_shard_result("spend", i * 10, d) for i, d in enumerate(shard_disks)])
+    # (archived) the area result keeps the biggest measured peak, and has none when no shard measured one
+    assert merged["measured"].get("peak_disk_gb") == area_peak
+    build = tmp_path / "build"
+    (build / "mutation").mkdir(parents=True)
+    (build / "mutation" / "spend.json").write_text(json.dumps(merged))
+    old = {"setup_seconds": 1, "seconds_per_mutant": 1, "peak_rss_gb": 1}
+    if plan_has is not None:
+        old["peak_disk_gb"] = plan_has
+    plan = _plan_file(tmp_path / "plan.json", spend=old)
+
+    assert mutation.main(["plan", "--root", str(root), "--plan", str(plan), "--from", str(build)]) == 0
+    entry = json.loads(plan.read_text())["areas"]["spend"]
+    # (persisted) the measured fields are refreshed either way; the disk peak is stated or preserved
+    assert (entry["setup_seconds"], entry["seconds_per_mutant"], entry["peak_rss_gb"]) == (100.0, 2.0, 1.5)
+    assert entry.get("peak_disk_gb") == (stated if stated is not None else plan_has)
+    # (effective) the planner's shard lines carry the figure the shard is checked against
+    result = _run(root, tmp_path, capsys, "--plan", str(plan), "--count", "spend=10")
+    assert (result["areas"]["spend"]["peak_disk_gb"], result["areas"]["spend"]["peak_disk_source"]) == (effective, source)
+    assert {s["peak_disk_gb"] for s in _shards(result, "spend")} == {effective}
+
+
 def test_the_checked_in_plan_file_is_a_schema_1_plan_the_planner_reads():
     plan = mutation.read_plan(REPO / mutation.PLAN_FILE)
     assert plan["schema"] == 1

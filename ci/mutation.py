@@ -92,8 +92,11 @@ the JSON document is still written to the file.
 `plan --from BUILD` rewrites the plan file from an archived build: BUILD is a directory holding
 `mutation/<area>.json` (or `<area>.json`) results, each with a `measured` object of `setup_seconds`,
 `seconds_per_mutant` and `peak_child_rss_gb` (and, when it has one, `peak_disk_gb`: the plan then
-states 1.5 times it, rounded up to 0.1 GB, so a shard that behaves as it did is never stopped by its
-own budget). Those areas' entries are replaced and the others stay.
+states 1.5 times it, rounded up to 0.1 GB (at least 0.1), so a shard that behaves as it did is never stopped by its
+own budget). Those areas' entries are replaced and the others stay. A result that has no
+`peak_disk_gb` (an archive of before the disk budget) leaves the area's existing `peak_disk_gb` in
+the plan as it is, and the other measured values are still refreshed. `merge` carries the biggest
+`peak_disk_gb` of the shards that have one into the area result's `measured`.
 
     ci/mutation.py shard --out DIR --start N --count N --result FILE [--plan FILE] [--shard-plan FILE]
 
@@ -1641,8 +1644,9 @@ MEASURED_KEYS = {"setup_seconds": "setup_seconds", "seconds_per_mutant": "second
 
 def stated_disk_gb(measured_gb: float) -> float:
     """The peak disk the plan states for a shard that measured `measured_gb`: DISK_HEADROOM times it,
-    rounded up to 0.1 GB, so a shard that behaves as it did is never stopped by its own budget."""
-    return math.ceil(measured_gb * DISK_HEADROOM * 10) / 10
+    rounded up to 0.1 GB, so a shard that behaves as it did is never stopped by its own budget. A
+    shard that rounds to no bytes at all still gets 0.1 GB: a budget of nothing would stop any shard."""
+    return max(0.1, math.ceil(measured_gb * DISK_HEADROOM * 10) / 10)
 
 
 def archived_measurements(build: Path) -> dict[str, dict[str, float]]:
@@ -1668,6 +1672,10 @@ def rewrite_plan(path: Path, build: Path) -> dict[str, dict[str, float]]:
     """Replace the entries of the areas `build` measured in the plan file, leaving the others."""
     measured = archived_measurements(build)
     plan = read_plan(path)
+    for area, entry in measured.items():
+        old = plan["areas"].get(area, {})
+        if "peak_disk_gb" not in entry and "peak_disk_gb" in old:  # a result of before the disk budget: keep the plan's figure
+            entry["peak_disk_gb"] = old["peak_disk_gb"]
     plan["areas"].update(measured)
     plan["areas"] = {area: plan["areas"][area] for area in sorted(plan["areas"])}
     path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
@@ -2368,6 +2376,9 @@ def merge_results(shards: Sequence[Mapping], manifest: Mapping | None = None) ->
                                             for m, w in zip(measured, weights)) / total, 3),
             "peak_child_rss_gb": max(m["peak_child_rss_gb"] for m in measured),
         }
+        disks = [m["peak_disk_gb"] for m in measured if "peak_disk_gb" in m]
+        if disks:  # the biggest a shard held; a shard of before the disk budget has none, and the others still count
+            result["measured"]["peak_disk_gb"] = max(disks)
     return result
 
 
