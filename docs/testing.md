@@ -519,7 +519,11 @@ can be read without waiting for its results:
 The line gives the mutants run so far of the mutants the shard will run (`done/total`), how they were
 scored so far, the time since the shard started and its phase: `setup` (the clean pass, before the
 first mutant), `running`, then `done` on the last line, where `done` equals `total`. A phase of `stopped`
-on the last line means the shard was stopped by its memory-stall watchdog before it finished. The line
+on the last line means the shard ended before every mutant ran, for whatever reason, and wrote no
+result: its memory-stall watchdog stopped it (the next line is the `mutation.py: infrastructure
+failure: memory stall` marker), or an error in the clean pass or a mutant run did (the error follows on
+the console, for example a child process that could not be started). Read the lines after it for the
+cause; `stopped` alone does not say which. The line
 repeats every `PROGRESS_INTERVAL` seconds (60, in `ci/mutation.py`; never more than 300) whether or
 not a mutant finished in between, so a count that does not move is a slow stretch but a console that
 prints nothing for more than two intervals is hung, not slow: look at the shard's processes and the

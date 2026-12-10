@@ -390,17 +390,41 @@ def test_a_shard_prints_progress_lines_with_a_heartbeat_and_a_last_line_with_don
 
 
 def test_a_shard_stopped_before_its_last_mutant_does_not_claim_done(tmp_path):
-    out = _area(tmp_path)
-    clock = ProgressClock()
-    ticker = FakeTicker(clock)
+    """`phase=stopped` is any early end, not only the watchdog's: the last line never says done."""
 
-    def runner(root, tree, mutant_id, tests, *, stop, **kwargs):
-        stop.set()  # the shard is stopped under the mutant
+    def stopped_under_the_mutant(root, tree, mutant_id, tests, *, stop, **kwargs):
+        stop.set()  # the shard is stopped under the mutant (what the watchdog does)
         return mutation.MutantRun("aborted", None, "")
 
-    mutation.run_shard(tmp_path, out, 0, 5, timing=TIMING, memory=(int(2.5 * GIB), "MemAvailable"),
-                       watchdog=mutation.StallWatchdog(tmp_path / "absent", log=lambda line: None),
-                       clean=lambda *a, **k: (1.0, {}), runner=runner, peak_gb=lambda: 1.0,
-                       clock=clock, ticker=ticker, progress_log=ticker.log)
-    last = _fields(ticker.lines[-1])
-    assert last["phase"] == "stopped" and last["done"] == "0" and last["total"] == "4"
+    def no_child_process(root, tree, mutant_id, tests, **kwargs):
+        if mutant_id.endswith("_3"):  # Popen fails with EAGAIN; the other three are still scored
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        return mutation.MutantRun("killed", None, "")
+
+    def clean_pass_error(root, tree, tests, junit, *, stop):
+        raise OSError("the clean pass could not start")
+
+    def clean_ok(root, tree, tests, junit, *, stop):
+        return 1.0, {}
+
+    # checkpoint: (clean pass, mutant runner, error the shard raises, done on the last line)
+    checkpoints = {
+        "stopped by its stop event": (clean_ok, stopped_under_the_mutant, None, "0"),
+        "a mutant run raised": (clean_ok, no_child_process, BlockingIOError, "3"),
+        "the clean pass raised": (clean_pass_error, no_child_process, OSError, "0"),
+    }
+    for name, (clean, runner, error, done) in checkpoints.items():
+        clock = ProgressClock()
+        ticker = FakeTicker(clock)
+        shard = {"timing": TIMING, "memory": (int(2.5 * GIB), "MemAvailable"),
+                 "watchdog": mutation.StallWatchdog(tmp_path / "absent", log=lambda line: None),
+                 "clean": clean, "runner": runner, "peak_gb": lambda: 1.0, "clock": clock,
+                 "ticker": ticker, "progress_log": ticker.log}
+        out = _area(tmp_path / name.replace(" ", "-"))
+        if error is None:
+            mutation.run_shard(tmp_path, out, 0, 5, **shard)
+        else:
+            with pytest.raises(error):
+                mutation.run_shard(tmp_path, out, 0, 5, **shard)
+        last = _fields(ticker.lines[-1])
+        assert (last["phase"], last["done"], last["total"]) == ("stopped", done, "4"), name

@@ -1728,7 +1728,9 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     end cuts short). Raises ShardStalled when the watchdog trips, during the clean pass or the
     mutants (no result is written for a stalled shard). A progress line goes to `progress_log` (the
     console) at least every `PROGRESS_INTERVAL` seconds, waited by `ticker`, from before the setup
-    to the last mutant."""
+    to the last mutant. The last line says `phase=done` only when every runnable mutant ran; a shard
+    that ends early for any reason (the watchdog, an error in the clean pass or a mutant run) ends
+    with `phase=stopped`."""
     root, out = Path(root), Path(out)
     clean, runner, peak_gb = clean or clean_pass, runner or run_mutant, peak_gb or _peak_child_gb
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -1774,6 +1776,8 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         stop.set()
         ticker.close()
         watcher.join(timeout=5)
+        beat.join(timeout=5)
+        progress.emit("stopped")
         raise_if_stalled()
         raise
     raise_if_stalled()
