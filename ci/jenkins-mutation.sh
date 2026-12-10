@@ -33,18 +33,7 @@ case "$step" in
     # what the node had before, and what is left when the step ends (a full disk or memory shows here)
     resources() { { echo "node resources ($1):"; df -h . /tmp; free -m; } >&2 || true; }
     resources "before"
-    # While the step runs, one line every 20 s of what the container's cgroup holds (processes, memory,
-    # kills by the memory limit): a worker that dies without a message is read against these.
-    watch_cgroup() {
-      cg=/sys/fs/cgroup
-      while sleep 20; do
-        echo "cgroup: pids=$(cat $cg/pids.current 2>/dev/null || echo ?) mem=$(cat $cg/memory.current 2>/dev/null || echo ?)" \
-          "events=$(tr '\n' ' ' <$cg/memory.events 2>/dev/null || echo ?) procs=$(ls /proc | grep -c '^[0-9]')" >&2
-      done
-    }
-    watch_cgroup &
-    watcher=$!
-    trap 'kill "$watcher" 2>/dev/null || true; resources "after"' EXIT
+    trap 'resources "after"' EXIT
     jobs=$(nproc)
     [ "$jobs" -le 8 ] || jobs=8
     mkdir -p mutation
