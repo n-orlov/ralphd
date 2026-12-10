@@ -41,9 +41,17 @@ cd "$ws"
 rm -rf coverage
 mkdir -p coverage
 count=0
+mkdir -p coverage/gate coverage/extended
 for f in .lanes/*/src/.coverage.*; do
   [ -f "$f" ] || continue
   cp "$f" "coverage/${f##*/}"
+  # The same copy, apart, for the computed risky check: `coverage report` and `coverage xml`
+  # combine the data files next to the combined file themselves and delete them, so the split is
+  # made here, before any coverage command runs.
+  case "${f##*/}" in
+    .coverage.*-ext-*) cp "$f" "coverage/extended/${f##*/}" ;;
+    *) cp "$f" "coverage/gate/${f##*/}" ;;
+  esac
   count=$((count + 1))
 done
 
@@ -63,7 +71,8 @@ fi
 
 # the lane uid reads the copies and writes the combined file and the reports next to them
 chmod a+rwx coverage
-chmod a+r coverage/.coverage.* coverage/base-floor.json 2>/dev/null || true
+chmod a+rwx coverage/gate coverage/extended
+chmod a+r coverage/.coverage.* coverage/gate/.coverage.* coverage/extended/.coverage.* coverage/base-floor.json 2>/dev/null || true
 
 if [ "$count" -eq 0 ]; then
   # Nothing to combine and no coverage/areas.json: the check skips the measurement, says so and
@@ -92,31 +101,19 @@ echo "coverage: combining $count per-shard data files"
   # The computed risky category: the gate shards and the extended shards (`-ext-` in the id) are
   # combined apart, and a file mostly covered by the extended data alone must be in ci/risky-paths.
   # Skipped, saying so, for a build with no extended data or one limited by ONLY_STAGES.
-  ext=$(ls coverage/.coverage.*-ext-* 2>/dev/null | wc -l)
-  echo "risky-computed: $(ls coverage/.coverage.* 2>/dev/null | wc -l) shard data files, $ext of them extended shards"
-  ls -A coverage | head -80 | tr "\n" " "
-  echo
+  ext=$(ls coverage/extended/.coverage.* 2>/dev/null | wc -l)
+  echo "risky-computed: $(ls -A coverage/gate coverage/extended 2>/dev/null | grep -c "^.coverage\.") shard data files, $ext of them extended shards"
   if [ -n "${ONLY_STAGES:-}" ]; then
     echo "risky-computed: skipped, the build ran only some stages (ONLY_STAGES)"
   elif [ "$ext" -eq 0 ]; then
     echo "risky-computed: skipped, no extended shard left a coverage data file (not an EXTENDED build)"
+  elif ! ls coverage/gate/.coverage.* >/dev/null 2>&1; then
+    echo "risky-computed: no gate shard left a coverage data file, so the lines the gate ran are unknown"
+    status=1
   else
-    rm -rf coverage/gate coverage/extended
-    mkdir coverage/gate coverage/extended
-    for f in coverage/.coverage.*; do
-      case "${f##*/}" in
-        .coverage.*-ext-*) cp "$f" coverage/extended/ ;;
-        *) cp "$f" coverage/gate/ ;;
-      esac
-    done
-    if ls coverage/gate/.coverage.* >/dev/null 2>&1; then
-      (cd coverage/gate && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
-        (cd coverage/extended && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
-        /tmp/covenv/bin/python ci/risky_computed.py --gate coverage/gate/.coverage --extended coverage/extended/.coverage || status=1
-    else
-      echo "risky-computed: no gate shard left a coverage data file, so the lines the gate ran are unknown"
-      status=1
-    fi
+    (cd coverage/gate && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
+      (cd coverage/extended && /tmp/covenv/bin/coverage combine --keep --rcfile=../../ci/coveragerc .coverage.*) &&
+      /tmp/covenv/bin/python ci/risky_computed.py --gate coverage/gate/.coverage --extended coverage/extended/.coverage || status=1
   fi
   exit $status
 '

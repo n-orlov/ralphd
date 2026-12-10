@@ -144,3 +144,13 @@ def test_the_controller_runs_the_check_on_the_two_combined_data_files():
     assert "--extended" in script
     ci_doc = (REPO / "docs" / "ci.md").read_text(encoding="utf-8")
     assert "ci/risky_computed.py" in ci_doc
+
+
+def test_the_controller_splits_gate_and_extended_data_before_any_coverage_command():
+    # `coverage report` and `coverage xml` combine the data files beside the combined file and
+    # delete them, so the controller copies the extended shards' files apart first.
+    script = (REPO / "ci" / "jenkins-coverage.sh").read_text(encoding="utf-8")
+    split = script.index(".coverage.*-ext-*) cp")
+    assert split < script.index("covenv/bin/coverage combine")
+    assert split < script.index("covenv/bin/coverage report")
+    assert split < script.index("covenv/bin/coverage xml")
