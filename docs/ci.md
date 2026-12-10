@@ -977,7 +977,8 @@ for. A selection carries its base class and each shard carries its own:
 
 The light budget is `LIGHT_BUDGET` in `ci/shard_plan.py`, recorded in each plan as `light_budget`:
 a peak memory in megabytes (`memory_mb`) and a count of busy CPUs (`cpus`). A peak above either is
-heavy; a peak equal to the budget is light. The recorded source is the plan's `module_peaks` (per
+heavy; a peak equal to the budget is light. Peaks are kept and compared exactly as recorded, never
+rounded, so a peak a fraction above the budget is heavy. The recorded source is the plan's `module_peaks` (per
 selection in `ci/shard-plan.json`, once at the top of `ci/extended-plan.json`): module to
 `{"memory_mb": N, "cpus": N}`, either figure optional. A shard records the largest figure of its modules
 as `peak_memory_mb` and `peak_cpus`, and a re-cut keeps them, so a shard's class follows its modules.

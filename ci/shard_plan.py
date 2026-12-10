@@ -246,13 +246,14 @@ PEAK_KEYS = {"memory_mb": "peak_memory_mb", "cpus": "peak_cpus"}
 
 def shard_peaks(module_peaks: Mapping[str, Mapping[str, float]], modules: Iterable[str]) -> dict:
     """What a shard recorded: the largest peak memory (`peak_memory_mb`) and CPU (`peak_cpus`)
-    any of its modules recorded in `module_peaks`. A figure no module recorded is left out."""
+    any of its modules recorded in `module_peaks`, exactly as recorded: never rounded, so a peak
+    a fraction above the light budget stays above it. A figure no module recorded is left out."""
     out: dict[str, float] = {}
     for module in modules:
         for key, field in PEAK_KEYS.items():
             value = module_peaks.get(module, {}).get(key)
             if value is not None:
-                out[field] = max(out.get(field, 0.0), round(float(value), 1))
+                out[field] = max(out.get(field, 0.0), float(value))
     return out
 
 
@@ -289,7 +290,7 @@ def class_problems(name: str, selection: Mapping, base: str, module_peaks: Mappi
         if have != recorded:
             problems.append(f"{name}: shard {shard['id']} records peaks {have}, its modules "
                             f"recorded {recorded}")
-        want = class_of(base, have)
+        want = class_of(base, recorded)
         if got != want:
             why = ("its recorded peaks are above the light budget" if want == HEAVY else
                    "its recorded peaks are within the light budget")
