@@ -226,6 +226,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import NamedTuple
 from xml.etree import ElementTree
@@ -1645,8 +1646,11 @@ MEASURED_KEYS = {"setup_seconds": "setup_seconds", "seconds_per_mutant": "second
 def stated_disk_gb(measured_gb: float) -> float:
     """The peak disk the plan states for a shard that measured `measured_gb`: DISK_HEADROOM times it,
     rounded up to 0.1 GB, so a shard that behaves as it did is never stopped by its own budget. A
-    shard that rounds to no bytes at all still gets 0.1 GB: a budget of nothing would stop any shard."""
-    return max(0.1, math.ceil(measured_gb * DISK_HEADROOM * 10) / 10)
+    shard that rounds to no bytes at all still gets 0.1 GB: a budget of nothing would stop any shard.
+    The product is taken in decimal, on the figures as written: in binary floating point 1.6 x 1.5 x 10
+    is 24.000000000000004, which would round an exact 2.4 GB up to 2.5."""
+    tenths = math.ceil(Decimal(repr(float(measured_gb))) * Decimal(repr(DISK_HEADROOM)) * 10)
+    return max(0.1, tenths / 10)
 
 
 def archived_measurements(build: Path) -> dict[str, dict[str, float]]:

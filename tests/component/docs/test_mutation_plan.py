@@ -194,6 +194,11 @@ def _shard_result(area: str, start: int, disk: float | None) -> dict:
     ([0.9, 1.43, None], 1.43, 2.2, None, 2.2, "plan"),   # a shard without a peak does not hide the others'
     ([0.0], 0.0, 0.1, 5.7, 0.1, "plan"),                 # a shard that rounds to no bytes: never a budget of nothing
     ([2.0], 2.0, 3.0, 1.0, 3.0, "plan"),                 # exact multiple: 3.0, not 3.1
+    # exact tenths that binary floating point puts just above the boundary (x 1.5 x 10 = n.000...04): not n + 0.1
+    ([1.4, None, 1.6], 1.6, 2.4, 5.7, 2.4, "plan"),      # 2.4, not 2.5
+    ([0.2], 0.2, 0.3, None, 0.3, "plan"),                # 0.3, not 0.4
+    ([0.8, 3.2], 3.2, 4.8, 1.0, 4.8, "plan"),            # 4.8, not 4.9
+    ([5.4], 5.4, 8.1, 5.7, 8.1, "plan"),                 # 8.1, not 8.2
     # a legacy archive: no shard measured a peak, the plan keeps its figure, other fields still refresh
     ([None, None], None, None, 5.7, 5.7, "plan"),
     ([None], None, None, None, mutation.FALLBACK_PEAK_DISK_GB, "fallback"),
