@@ -1101,7 +1101,7 @@ def coverage_command(root: Path, junit: Path, jobs: int = 8,
                      python: str = sys.executable) -> list[str]:
     """The clean run whose per-test coverage contexts are the test map: the unit and component
     layers, in parallel, outside the docker, browser and nightly lanes."""
-    return [python, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+    return [python, "-m", "pytest", "-v", "-p", "no:cacheprovider",
             "-m", "not docker and not browser and not nightly",
             "-n", str(jobs), "--dist", "loadfile", "--max-worker-restart=2", "--timeout=120",
             f"--junitxml={junit}", "--cov=ralphd", f"--cov-config={Path(root) / 'ci' / 'coveragerc'}",
