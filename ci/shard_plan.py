@@ -20,6 +20,10 @@ as checked in, or re-cut it from the recorded seconds it holds per module when
 $SHARD_TARGET_SECONDS or $SHARD_COUNT asks for a different cut than the plan was written with
 (`resolve_plan`). Neither one collects tests.
 
+Every shard and lane has a `class` (`light`, `docker` or `heavy`): the selection's base class, or
+`heavy` when a recorded peak (`--peaks`, kept in the plan's `module_peaks`) is above LIGHT_BUDGET.
+`--check` fails on a shard whose class is missing or not what its peaks give.
+
 A module is never split: a shard holds whole modules, so a module longer than the target is a
 shard on its own. With a target, no shard's recorded time exceeds it unless the shard is one
 module. Modules are placed longest first, then rebalanced over the same number of shards when
@@ -55,14 +59,30 @@ TARGET_ENV = "SHARD_TARGET_SECONDS"
 COUNT_ENV = "SHARD_COUNT"
 
 # name -> (marker expression of pytest -m, label parameter the shards' node() takes,
-#          whether the shards need a docker host)
+#          whether the shards need a docker host, the selection's base class)
 SELECTIONS: dict[str, dict] = {
-    "unit": {"marker": "unit", "label_parameter": "AGENT_LABEL", "needs_docker_label": False},
+    "unit": {"marker": "unit", "label_parameter": "AGENT_LABEL", "needs_docker_label": False,
+             "class": "light"},
     "component": {"marker": "component", "label_parameter": "AGENT_LABEL",
-                  "needs_docker_label": False},
+                  "needs_docker_label": False, "class": "light"},
     "e2e-gate": {"marker": "e2e and gate", "label_parameter": "DOCKER_AGENT_LABEL",
-                 "needs_docker_label": True},
+                 "needs_docker_label": True, "class": "docker"},
 }
+
+# The class of a shard or lane (PRD C.1): the kind of worker it asks for. A selection has a base
+# class (`light` for unit and component, `docker` for the e2e-gate shards, which drive a docker
+# host); a shard is `heavy` instead when its RECORDED peak memory or CPU is above the light budget.
+# `mutation` is the class of the shards of ci/mutation.Jenkinsfile and never appears in a plan file
+# of the gate or the extended matrix.
+CLASSES = ("light", "docker", "heavy")
+MUTATION_CLASS = "mutation"
+HEAVY = "heavy"
+
+# The most a `light` shard may peak at, in megabytes of memory and in CPUs busy at once.
+LIGHT_BUDGET: dict[str, float] = {"memory_mb": 4096.0, "cpus": 4.0}
+
+# The gate's fixed lanes beside the shards (the Jenkinsfile's GATE_LANES) and their class.
+LANES: dict[str, str] = {"lint": "light", "browser-gate": "light"}
 
 # Modules that must share one shard, per selection: module -> group. A group is
 # {"modules": [...], "reason": "..."}. Empty for every selection: the L2 harness runs each
@@ -219,19 +239,85 @@ def cut(module_seconds: Mapping[str, float], *, target: float | None,
     return shards
 
 
+# --- classes ---------------------------------------------------------------------------------
+
+PEAK_KEYS = {"memory_mb": "peak_memory_mb", "cpus": "peak_cpus"}
+
+
+def shard_peaks(module_peaks: Mapping[str, Mapping[str, float]], modules: Iterable[str]) -> dict:
+    """What a shard recorded: the largest peak memory (`peak_memory_mb`) and CPU (`peak_cpus`)
+    any of its modules recorded in `module_peaks`. A figure no module recorded is left out."""
+    out: dict[str, float] = {}
+    for module in modules:
+        for key, field in PEAK_KEYS.items():
+            value = module_peaks.get(module, {}).get(key)
+            if value is not None:
+                out[field] = max(out.get(field, 0.0), round(float(value), 1))
+    return out
+
+
+def over_light_budget(peaks: Mapping[str, float]) -> bool:
+    """True when a recorded peak (`peak_memory_mb`, `peak_cpus`) is above the light budget."""
+    return any(peaks.get(field, 0.0) > LIGHT_BUDGET[key] for key, field in PEAK_KEYS.items())
+
+
+def class_of(base: str, peaks: Mapping[str, float]) -> str:
+    """The class of a shard of a selection whose base class is `base`: `heavy` when a recorded
+    peak is above the light budget, else the base class."""
+    return HEAVY if over_light_budget(peaks) else base
+
+
+def class_problems(name: str, selection: Mapping, base: str, module_peaks: Mapping) -> list[str]:
+    """What is wrong with the classes of one selection of a plan file: the selection's own class
+    not `base`, a shard with no class or an unknown one, a shard's class that is not what its
+    recorded peaks give (a `heavy` shard under the light budget, a shard over it that is not
+    `heavy`), and peaks on a shard that are not the largest its modules recorded."""
+    problems: list[str] = []
+    if selection.get("class") != base:
+        problems.append(f"{name}: class is {selection.get('class')!r}, want {base!r}")
+    for shard in selection.get("shards", []):
+        got = shard.get("class")
+        if got is None:
+            problems.append(f"{name}: shard {shard['id']} has no class")
+            continue
+        if got not in CLASSES:
+            problems.append(f"{name}: shard {shard['id']} has class {got!r}, not one of "
+                            f"{', '.join(CLASSES)}")
+            continue
+        recorded = shard_peaks(module_peaks, shard["modules"])
+        have = {f: shard[f] for f in PEAK_KEYS.values() if f in shard}
+        if have != recorded:
+            problems.append(f"{name}: shard {shard['id']} records peaks {have}, its modules "
+                            f"recorded {recorded}")
+        want = class_of(base, have)
+        if got != want:
+            why = ("its recorded peaks are above the light budget" if want == HEAVY else
+                   "its recorded peaks are within the light budget")
+            problems.append(f"{name}: shard {shard['id']} has class {got!r}, want {want!r}: {why}")
+    return problems
+
+
 def _selection_shards(name: str, module_seconds: Mapping[str, float], *,
-                      target: float | None, count: int | None) -> list[dict]:
+                      target: float | None, count: int | None,
+                      module_peaks: Mapping[str, Mapping[str, float]] | None = None) -> list[dict]:
     shards = cut(module_seconds, target=target, count=count, together=INSEPARABLE[name])
     width = max(2, len(str(len(shards))))
-    return [{
-        "id": f"{name}-{i:0{width}d}",
-        "recorded_seconds": round(sum(t for _, t in shard), 1),
-        "modules": [m for m, _ in shard],
-    } for i, shard in enumerate(shards, 1)]
+    out = []
+    for i, shard in enumerate(shards, 1):
+        peaks = shard_peaks(module_peaks or {}, (m for m, _ in shard))
+        out.append({
+            "id": f"{name}-{i:0{width}d}",
+            "class": class_of(SELECTIONS[name]["class"], peaks),
+            "recorded_seconds": round(sum(t for _, t in shard), 1),
+            **peaks,
+            "modules": [m for m, _ in shard],
+        })
+    return out
 
 
 def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[str, float], *,
-               target: float | None, count: int | None) -> dict:
+               target: float | None, count: int | None,
+               module_peaks: Mapping[str, Mapping[str, float]] | None = None) -> dict:
     selections: dict[str, dict] = {}
     for name, spec in SELECTIONS.items():
         nodes = nodes_by_selection[name]
@@ -239,14 +325,20 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[s
         for node in nodes:
             module_seconds[module_of(node)] = (module_seconds.get(module_of(node), 0.0)
                                                + durations.get(node, DEFAULT_NODE_SECONDS))
+        peaks = {m: dict(module_peaks[m]) for m in sorted(module_seconds)
+                 if module_peaks and m in module_peaks}
         selections[name] = {
             "marker": spec["marker"],
+            "class": spec["class"],
             "label_parameter": spec["label_parameter"],
             "needs_docker_label": spec["needs_docker_label"],
             "inseparable": INSEPARABLE[name],
             # What a re-cut at another target or count starts from (`resolve_plan`).
             "module_seconds": {m: round(t, 2) for m, t in sorted(module_seconds.items())},
-            "shards": _selection_shards(name, module_seconds, target=target, count=count),
+            # The recorded peak memory (MB) and CPUs of a module, when one was recorded.
+            "module_peaks": peaks,
+            "shards": _selection_shards(name, module_seconds, target=target, count=count,
+                                        module_peaks=peaks),
         }
     return {
         "schema": SCHEMA,
@@ -257,6 +349,8 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[s
             "default_node_seconds": DEFAULT_NODE_SECONDS,
         },
         "e2e_gate_inseparable": INSEPARABLE_NOTE,
+        "light_budget": dict(LIGHT_BUDGET),
+        "lanes": {lane: {"class": cls} for lane, cls in LANES.items()},
         "selections": selections,
     }
 
@@ -280,7 +374,8 @@ def resolve_plan(plan: Mapping, env: Mapping[str, str]) -> dict:
         if not seconds:
             raise PlanError(f"{name}: the plan holds no module_seconds to re-cut: regenerate it")
         out["selections"][name] = {
-            **sel, "shards": _selection_shards(name, seconds, target=target, count=count)}
+            **sel, "shards": _selection_shards(name, seconds, target=target, count=count,
+                                               module_peaks=sel.get("module_peaks", {}))}
     return out
 
 
@@ -314,17 +409,33 @@ def dump_plan(plan: Mapping) -> str:
 
 # --- the shard guard -------------------------------------------------------------------------
 
+def budget_and_lane_problems(plan: Mapping, lanes: Mapping[str, str] | None = LANES) -> list[str]:
+    """The plan's recorded light budget and, for the gate plan, its lanes' classes."""
+    problems: list[str] = []
+    if plan.get("light_budget") != LIGHT_BUDGET:
+        problems.append(f"light_budget is {plan.get('light_budget')!r}, want {LIGHT_BUDGET!r}")
+    if lanes is not None:
+        got = {k: v.get("class") for k, v in plan.get("lanes", {}).items()}
+        if got != dict(lanes):
+            problems.append(f"lanes have classes {got}, want {dict(lanes)}")
+    return problems
+
+
 def plan_problems(plan: Mapping, nodes_by_selection: Mapping[str, Iterable[str]]) -> list[str]:
     """What is wrong with `plan` against the collected node set of each selection: a
     collected node whose module is in no shard, a module in two shards (its nodes are in two
     shards), a planned module that collects nothing in the selection, and a group that names
-    modules apart."""
+    modules apart; a class that is missing, unknown or not what the shard's recorded peaks
+    give (`class_problems`), and a light budget or lane class the plan records wrongly."""
     problems: list[str] = []
     selections = plan.get("selections", {})
+    problems.extend(budget_and_lane_problems(plan))
     for name in SELECTIONS:
         if name not in selections:
             problems.append(f"{name}: the plan has no such selection")
             continue
+        problems.extend(class_problems(name, selections[name], SELECTIONS[name]["class"],
+                                       selections[name].get("module_peaks", {})))
         homes: dict[str, list[str]] = {}
         for shard in selections[name]["shards"]:
             for module in shard["modules"]:
@@ -412,6 +523,37 @@ def resolve_limits(target_arg: float | None, count_arg: int | None,
     return (DEFAULT_TARGET_SECONDS if target is None else target), None
 
 
+def read_peaks(path: Path) -> dict[str, dict[str, float]]:
+    """A recorded-peaks file: module -> {"memory_mb": N, "cpus": N} (either figure may be left
+    out). A figure that is not a non-negative number is refused."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise PlanError(f"{path}: expected an object of module -> peaks")
+    out: dict[str, dict[str, float]] = {}
+    for module, figures in raw.items():
+        if not isinstance(figures, dict) or not set(figures) <= set(PEAK_KEYS) or not figures:
+            raise PlanError(f"{path}: {module}: peaks are {', '.join(PEAK_KEYS)} only")
+        for key, value in figures.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise PlanError(f"{path}: {module}: {key} must be a non-negative number")
+        out[module] = {k: float(v) for k, v in figures.items()}
+    return out
+
+
+def recorded_peaks(plan_file: Path, extra: Path | None) -> dict[str, dict[str, float]]:
+    """The peaks a regenerated plan carries: those the plan at `plan_file` holds, then `extra`."""
+    out: dict[str, dict[str, float]] = {}
+    if plan_file.exists():
+        old = json.loads(plan_file.read_text(encoding="utf-8"))
+        for sel in old.get("selections", {}).values():
+            for module, figures in sel.get("module_peaks", {}).items():
+                out[module] = dict(figures)
+    if extra is not None:
+        for module, figures in read_peaks(extra).items():
+            out[module] = {**out.get(module, {}), **figures}
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build-url", help="a Jenkins build URL whose archived junit XML gives the durations")
@@ -421,6 +563,9 @@ def main(argv: list[str] | None = None) -> int:
                          f"or ${TARGET_ENV})")
     ap.add_argument("--shards", type=int,
                     help=f"an explicit shard count per selection; beats the target (or ${COUNT_ENV})")
+    ap.add_argument("--peaks", type=Path,
+                    help="a JSON file {module: {\"memory_mb\": N, \"cpus\": N}} of recorded peaks, "
+                         "merged over the ones the plan already holds (they decide `heavy`)")
     ap.add_argument("--out", type=Path, default=PLAN_FILE)
     ap.add_argument("--emit", action="store_true",
                     help="print one line per shard of the plan this environment resolves to")
@@ -454,7 +599,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 raise PlanError("give --build-url or --junit (durations come from a build's junit)")
             durations, unmatched = read_junit(paths, modules)
-        plan = build_plan(nodes, durations, target=target, count=count)
+        plan = build_plan(nodes, durations, target=target, count=count,
+                          module_peaks=recorded_peaks(args.out, args.peaks))
         problems = plan_problems(plan, nodes)
         if problems:
             raise PlanError("the plan just built fails its own guard:\n" + "\n".join(problems[:20]))

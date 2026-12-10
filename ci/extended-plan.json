@@ -55,11 +55,17 @@
   "tests/e2e/test_run_secrets_key_store_docker.py": "gate",
   "tests/e2e/test_steer_docker.py": "gate"
  },
+ "module_peaks": {},
+ "light_budget": {
+  "memory_mb": 4096.0,
+  "cpus": 4.0
+ },
  "selections": {
   "e2e-ext": {
    "marker": "e2e and not gate and not browser",
    "label_parameter": "EXTENDED_AGENT_LABEL",
    "docker": true,
+   "class": "docker",
    "image": "docker-tier",
    "io": "heavy-io",
    "resources": {
@@ -72,6 +78,7 @@
    "shards": [
     {
      "id": "e2e-ext-01",
+     "class": "docker",
      "l2": true,
      "recorded_seconds": 600.0,
      "modules": [
@@ -81,6 +88,7 @@
     },
     {
      "id": "e2e-ext-02",
+     "class": "docker",
      "l2": true,
      "recorded_seconds": 600.0,
      "modules": [
@@ -90,6 +98,7 @@
     },
     {
      "id": "e2e-ext-03",
+     "class": "docker",
      "l2": false,
      "recorded_seconds": 900.0,
      "modules": [
@@ -100,6 +109,7 @@
     },
     {
      "id": "e2e-ext-04",
+     "class": "docker",
      "l2": false,
      "placement": "gate",
      "recorded_seconds": 900.0,
@@ -111,6 +121,7 @@
     },
     {
      "id": "e2e-ext-05",
+     "class": "docker",
      "l2": false,
      "placement": "gate",
      "recorded_seconds": 900.0,
@@ -122,6 +133,7 @@
     },
     {
      "id": "e2e-ext-06",
+     "class": "docker",
      "l2": false,
      "recorded_seconds": 900.0,
      "modules": [
@@ -132,6 +144,7 @@
     },
     {
      "id": "e2e-ext-07",
+     "class": "docker",
      "l2": false,
      "recorded_seconds": 560.0,
      "modules": [
@@ -140,6 +153,7 @@
     },
     {
      "id": "e2e-ext-08",
+     "class": "docker",
      "l2": false,
      "recorded_seconds": 690.0,
      "modules": [
@@ -156,6 +170,7 @@
    "marker": "browser and not gate",
    "label_parameter": "EXTENDED_AGENT_LABEL",
    "docker": false,
+   "class": "light",
    "image": "browser",
    "io": "latency-sensitive",
    "resources": {
@@ -169,6 +184,7 @@
    "shards": [
     {
      "id": "browser-ext-01",
+     "class": "light",
      "l2": false,
      "recorded_seconds": 475.4,
      "modules": [
@@ -177,6 +193,7 @@
     },
     {
      "id": "browser-ext-02",
+     "class": "light",
      "l2": false,
      "recorded_seconds": 443.2,
      "modules": [
@@ -185,6 +202,7 @@
     },
     {
      "id": "browser-ext-03",
+     "class": "light",
      "l2": false,
      "recorded_seconds": 414.8,
      "modules": [
@@ -193,6 +211,7 @@
     },
     {
      "id": "browser-ext-04",
+     "class": "light",
      "l2": false,
      "recorded_seconds": 357.7,
      "modules": [
@@ -206,6 +225,7 @@
     },
     {
      "id": "browser-ext-05",
+     "class": "light",
      "l2": false,
      "recorded_seconds": 346.5,
      "modules": [

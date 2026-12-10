@@ -7,9 +7,22 @@
   "default_node_seconds": 0.1
  },
  "e2e_gate_inseparable": "no e2e-gate module needs another: each runs in its own pytest session on its own stack (content-hashed images, per-attempt labels, a session-start reap that spares live creators and other hosts' objects)",
+ "light_budget": {
+  "memory_mb": 4096.0,
+  "cpus": 4.0
+ },
+ "lanes": {
+  "lint": {
+   "class": "light"
+  },
+  "browser-gate": {
+   "class": "light"
+  }
+ },
  "selections": {
   "unit": {
    "marker": "unit",
+   "class": "light",
    "label_parameter": "AGENT_LABEL",
    "needs_docker_label": false,
    "inseparable": [],
@@ -99,9 +112,11 @@
     "tests/unit/test_worker_reflection_additions.py": 0.12,
     "tests/unit/test_writing_a_prd_skill.py": 0.61
    },
+   "module_peaks": {},
    "shards": [
     {
      "id": "unit-01",
+     "class": "light",
      "recorded_seconds": 190.4,
      "modules": [
       "tests/unit/test_ambient_home_allowlist_guard.py",
@@ -137,6 +152,7 @@
     },
     {
      "id": "unit-02",
+     "class": "light",
      "recorded_seconds": 190.4,
      "modules": [
       "tests/unit/test_ambient_task_record_dir.py",
@@ -169,6 +185,7 @@
     },
     {
      "id": "unit-03",
+     "class": "light",
      "recorded_seconds": 190.4,
      "modules": [
       "tests/unit/test_child_engine_spawn_guard.py",
@@ -206,6 +223,7 @@
   },
   "component": {
    "marker": "component",
+   "class": "light",
    "label_parameter": "AGENT_LABEL",
    "needs_docker_label": false,
    "inseparable": [],
@@ -787,9 +805,11 @@
     "tests/component/spend/test_tier_cost_breakdown.py": 1.77,
     "tests/component/spend/test_usage_accounting.py": 41.8
    },
+   "module_peaks": {},
    "shards": [
     {
      "id": "component-01",
+     "class": "light",
      "recorded_seconds": 308.4,
      "modules": [
       "tests/component/hub/test_live_logs_prefix_read_bound.py"
@@ -797,6 +817,7 @@
     },
     {
      "id": "component-02",
+     "class": "light",
      "recorded_seconds": 281.6,
      "modules": [
       "tests/component/docs/test_jenkinsfile_gate_guard.py"
@@ -804,6 +825,7 @@
     },
     {
      "id": "component-03",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_logs_tail_syntax.py",
@@ -831,6 +853,7 @@
     },
     {
      "id": "component-04",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_auto_resume_operator_terminated.py",
@@ -858,6 +881,7 @@
     },
     {
      "id": "component-05",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_logs_dead_run.py",
@@ -876,6 +900,7 @@
     },
     {
      "id": "component-06",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_features.py",
@@ -903,6 +928,7 @@
     },
     {
      "id": "component-07",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_llm_profiles.py",
@@ -930,6 +956,7 @@
     },
     {
      "id": "component-08",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_doctor_notifier_config.py",
@@ -957,6 +984,7 @@
     },
     {
      "id": "component-09",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_model_per_tier.py",
@@ -979,6 +1007,7 @@
     },
     {
      "id": "component-10",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_start_dead_container_report.py",
@@ -1001,6 +1030,7 @@
     },
     {
      "id": "component-11",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_resume_llm_wiring.py",
@@ -1028,6 +1058,7 @@
     },
     {
      "id": "component-12",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_budget.py",
@@ -1055,6 +1086,7 @@
     },
     {
      "id": "component-13",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_auto_resume_guard.py",
@@ -1082,6 +1114,7 @@
     },
     {
      "id": "component-14",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_doctor_operator_skill.py",
@@ -1109,6 +1142,7 @@
     },
     {
      "id": "component-15",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_logs.py",
@@ -1135,6 +1169,7 @@
     },
     {
      "id": "component-16",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_resume.py",
@@ -1161,6 +1196,7 @@
     },
     {
      "id": "component-17",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_approach_denominator.py",
@@ -1188,6 +1224,7 @@
     },
     {
      "id": "component-18",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_dead_end.py",
@@ -1215,6 +1252,7 @@
     },
     {
      "id": "component-19",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_config.py",
@@ -1242,6 +1280,7 @@
     },
     {
      "id": "component-20",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_creds_crud.py",
@@ -1268,6 +1307,7 @@
     },
     {
      "id": "component-21",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/docs/test_host_dependencies.py",
@@ -1295,6 +1335,7 @@
     },
     {
      "id": "component-22",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/docs/test_covers_guard.py",
@@ -1322,6 +1363,7 @@
     },
     {
      "id": "component-23",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/container/test_engine_uid_boundary.py",
@@ -1345,6 +1387,7 @@
     },
     {
      "id": "component-24",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_artifacts.py",
@@ -1372,6 +1415,7 @@
     },
     {
      "id": "component-25",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_spend_caps.py",
@@ -1399,6 +1443,7 @@
     },
     {
      "id": "component-26",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_model_per_hat.py",
@@ -1425,6 +1470,7 @@
     },
     {
      "id": "component-27",
+     "class": "light",
      "recorded_seconds": 239.3,
      "modules": [
       "tests/component/cli/test_cli_docker.py",
@@ -1449,6 +1495,7 @@
     },
     {
      "id": "component-28",
+     "class": "light",
      "recorded_seconds": 239.2,
      "modules": [
       "tests/component/cli/test_cli_prompts_crud.py",
@@ -1474,6 +1521,7 @@
     },
     {
      "id": "component-29",
+     "class": "light",
      "recorded_seconds": 239.2,
      "modules": [
       "tests/component/cli/test_cli_doctor_enriched.py",
@@ -1501,6 +1549,7 @@
     },
     {
      "id": "component-30",
+     "class": "light",
      "recorded_seconds": 239.2,
      "modules": [
       "tests/component/cli/test_cli_auto_resume.py",
@@ -1526,6 +1575,7 @@
     },
     {
      "id": "component-31",
+     "class": "light",
      "recorded_seconds": 239.2,
      "modules": [
       "tests/component/cli/test_cli_creds.py",
@@ -1554,6 +1604,7 @@
   },
   "e2e-gate": {
    "marker": "e2e and gate",
+   "class": "docker",
    "label_parameter": "DOCKER_AGENT_LABEL",
    "needs_docker_label": true,
    "inseparable": [],
@@ -1561,9 +1612,11 @@
     "tests/e2e/test_l2_install_variants_docker.py": 29.73,
     "tests/e2e/test_l2_scenarios_docker.py": 58.95
    },
+   "module_peaks": {},
    "shards": [
     {
      "id": "e2e-gate-01",
+     "class": "docker",
      "recorded_seconds": 88.7,
      "modules": [
       "tests/e2e/test_l2_install_variants_docker.py",

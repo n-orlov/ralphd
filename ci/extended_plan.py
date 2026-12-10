@@ -55,6 +55,7 @@ SELECTIONS: dict[str, dict] = {
         "marker": "e2e and not gate and not browser",
         "label_parameter": "EXTENDED_AGENT_LABEL",
         "docker": True,
+        "class": "docker",
         "image": "docker-tier",
         "io": "heavy-io",
         "resources": {"cpus": 3, "memory": "6g", "shm": "", "pids": 4096, "minutes": 55},
@@ -63,6 +64,7 @@ SELECTIONS: dict[str, dict] = {
         "marker": "browser and not gate",
         "label_parameter": "EXTENDED_AGENT_LABEL",
         "docker": False,
+        "class": "light",
         "image": "browser",
         "io": "latency-sensitive",
         "resources": {"cpus": 3, "memory": "6g", "shm": "1g", "pids": 4096, "minutes": 55},
@@ -129,8 +131,10 @@ def placement_of(plan: Mapping, module: str) -> str:
 
 def build_plan(nodes_by_selection: Mapping[str, list[str]], seconds: Mapping[str, float], *,
                target: float = DEFAULT_TARGET_SECONDS, source: str, root: Path = REPO_ROOT,
-               placement: Mapping[str, str] | None = None) -> dict:
+               placement: Mapping[str, str] | None = None,
+               module_peaks: Mapping[str, Mapping[str, float]] | None = None) -> dict:
     placement = dict(placement or {})
+    module_peaks = dict(module_peaks or {})
     selections: dict = {}
     for name, spec in SELECTIONS.items():
         modules = sorted({sp.module_of(n) for n in nodes_by_selection[name]})
@@ -148,13 +152,20 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], seconds: Mapping[str
         for i, shard in enumerate(shards, 1):
             shard["id"] = f"{name}-{i:0{width}d}"
         selections[name] = {**spec, "shards": [
-            {"id": s["id"], "l2": s["l2"],
+            {"id": s["id"], "class": sp.class_of(spec["class"], peaks),
+             "l2": s["l2"],
              **({"placement": s["placement"]} if s["placement"] != DEFAULT_PLACEMENT else {}),
-             "recorded_seconds": s["recorded_seconds"], "modules": s["modules"]} for s in shards]}
+             "recorded_seconds": s["recorded_seconds"], **peaks, "modules": s["modules"]}
+            for s in shards
+            for peaks in [sp.shard_peaks(module_peaks, s["modules"])]]}
     plan = {"schema": SCHEMA, "target_seconds": target, "seconds_source": source,
             "module_seconds": {m: round(t, 1) for m, t in sorted(seconds.items())}}
     if placement:
         plan["placement"] = dict(sorted(placement.items()))
+    # The recorded peak memory (MB) and CPUs of a module, when one was recorded: they decide
+    # which shards are `heavy`.
+    plan["module_peaks"] = {m: dict(p) for m, p in sorted(module_peaks.items())}
+    plan["light_budget"] = dict(sp.LIGHT_BUDGET)
     plan["selections"] = selections
     return plan
 
@@ -194,8 +205,11 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
       * a placement that is not a known worker class, a shard whose placement disagrees with the
         plan's `placement` map for one of its modules, or a mapped module that is in no shard;
       * an IO class that is not known or disagrees with the selection's (a docker selection is
-        heavy-io, a browser one latency-sensitive)."""
-    problems: list[str] = []
+        heavy-io, a browser one latency-sensitive);
+      * a class that is missing, unknown or not what a shard's recorded peaks give (`docker` for
+        a selection that drives a docker host, `light` for the rest, `heavy` over the light
+        budget), and a light budget the plan records wrongly."""
+    problems: list[str] = sp.budget_and_lane_problems(plan, None)
     selections = plan.get("selections", {})
     homes: dict[str, dict[str, list[str]]] = {}
     for name in SELECTIONS:
@@ -220,6 +234,8 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
                 if placement_of(plan, module) != where:
                     problems.append(f"{name}: shard {s['id']} has placement {where!r} but the "
                                     f"plan places module {module} on {placement_of(plan, module)!r}")
+        problems.extend(sp.class_problems(name, selections[name], SELECTIONS[name]["class"],
+                                          plan.get("module_peaks", {})))
         io = selections[name].get("io")
         if io not in IO_CLASSES:
             problems.append(f"{name}: io class {io!r} is not one of {', '.join(IO_CLASSES)}")
@@ -278,6 +294,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--build-url")
     ap.add_argument("--junit", nargs="+", type=Path)
     ap.add_argument("--target-seconds", type=float, default=None)
+    ap.add_argument("--peaks", type=Path,
+                    help="a JSON file {module: {\"memory_mb\": N, \"cpus\": N}} of recorded peaks, "
+                         "merged over the ones the plan already holds (they decide `heavy`)")
     ap.add_argument("--out", type=Path, default=PLAN_FILE)
     ap.add_argument("--plan", type=Path, default=PLAN_FILE)
     ap.add_argument("--emit", action="store_true")
@@ -320,8 +339,12 @@ def main(argv: list[str] | None = None) -> int:
                 per_module[sp.module_of(node)] = per_module.get(sp.module_of(node), 0.0) + secs
             seconds.update(per_module)
             source = args.build_url or "local junit"
+        peaks = {m: dict(f) for m, f in old.get("module_peaks", {}).items()}
+        if args.peaks:
+            for module, figures in sp.read_peaks(args.peaks).items():
+                peaks[module] = {**peaks.get(module, {}), **figures}
         plan = build_plan(nodes, seconds, target=args.target_seconds or DEFAULT_TARGET_SECONDS,
-                          source=source, placement=old.get("placement", {}))
+                          source=source, placement=old.get("placement", {}), module_peaks=peaks)
         args.out.write_text(dump_plan(plan), encoding="utf-8")
         print(f"wrote {args.out}: " + ", ".join(
             f"{n} {len(s['shards'])} shards" for n, s in plan["selections"].items()))

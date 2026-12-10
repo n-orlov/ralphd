@@ -965,6 +965,30 @@ test module is added, moved or removed, because the guard fails on a collected n
 `junit/junit-merged.xml`). Writing the plan runs one `pytest --collect-only` session, so it needs the dev venv;
 `--emit` and `--shard` need only the standard library.
 
+**Shard classes.** Every shard and lane of both plan files has a `class`, the kind of worker it asks
+for. A selection carries its base class and each shard carries its own:
+
+| class | what it is |
+|---|---|
+| `light` | the unit and component shards, the Lint and Browser gate lanes, and the extended browser shards |
+| `docker` | the e2e-gate shards and every extended shard that drives a docker host |
+| `heavy` | a shard whose recorded peak memory or CPU is above the light budget, whatever its selection |
+| `mutation` | every shard of the mutation job (see "The mutation job"); it never appears in these plan files |
+
+The light budget is `LIGHT_BUDGET` in `ci/shard_plan.py`, recorded in each plan as `light_budget`:
+a peak memory in megabytes (`memory_mb`) and a count of busy CPUs (`cpus`). A peak above either is
+heavy; a peak equal to the budget is light. The recorded source is the plan's `module_peaks` (per
+selection in `ci/shard-plan.json`, once at the top of `ci/extended-plan.json`): module to
+`{"memory_mb": N, "cpus": N}`, either figure optional. A shard records the largest figure of its modules
+as `peak_memory_mb` and `peak_cpus`, and a re-cut keeps them, so a shard's class follows its modules.
+The plans hold no peaks until a measurement is merged in with
+`ci/shard_plan.py --peaks <file>` or `ci/extended_plan.py --peaks <file>` (a JSON file of the same
+shape, merged over what the plan holds, written with the plan); a plan with no peaks has no `heavy`
+shard. Each planner's `--check` fails on a shard with no class or an unknown one, on a `heavy` shard whose
+recorded peaks are within the budget, on a shard over the budget that is not `heavy`, on peaks that
+are not the largest of the shard's modules, and on a selection, lane or budget whose recorded value is not
+the planner's own.
+
 **The guard.** `tests/component/docs/test_shard_plan.py` compares the plan with the node set of
 that collection for the three selections. It fails on a collected node whose module is in no
 shard, on a module in two shards, and on a planned module that collects nothing any more. The
