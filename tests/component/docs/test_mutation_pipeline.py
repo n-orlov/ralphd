@@ -292,3 +292,17 @@ def test_both_steps_run_with_the_lane_venv_first_on_path():
     export = text.find('export PATH="$PWD/.venv/bin:$PATH"')
     assert export != -1
     assert export < text.find('case "$step" in'), "the PATH is set before either step runs"
+
+
+def test_the_prepare_lane_gets_its_extra_time_from_the_wait_scale_not_from_a_longer_test_bound():
+    # The traced coverage run is slower than the gate's shards, and a test that overran 120 s there would
+    # lose its pytest worker and the map with it. The wait scale is the sanctioned way to give a slow agent
+    # more time (docs/testing.md); the per-test bound the run is given stays the gate's.
+    code = _code_of(JENKINSFILE.read_text())
+    scale = re.search(r"def PREPARE_WAIT_SCALE = '([0-9.]+)'", code)
+    assert scale and float(scale.group(1)) > 1
+    prepare = code[code.index("def prepareAreas()"):]
+    assert "'RALPHD_TEST_WAIT_SCALE=' + PREPARE_WAIT_SCALE" in prepare.split("mutationLane(lane, PREPARE_MINUTES", 1)[0]
+    assert "-e RALPHD_TEST_WAIT_SCALE" in (REPO / "ci" / "jenkins-lane.sh").read_text(), "the lane passes it on"
+    argv = " ".join(mutation.coverage_command(REPO, Path("j.xml")))
+    assert "--timeout=120" in argv

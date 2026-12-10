@@ -33,6 +33,12 @@ import groovy.transform.Field
 
 // Prepare's bound, in minutes: the venv, every area's generation, the one coverage run of the test map.
 @Field def PREPARE_MINUTES = 180
+// The wait scale (RALPHD_TEST_WAIT_SCALE, which multiplies every test's 120 s bound, docs/testing.md) of
+// the Prepare lane. Its coverage run traces the unit and component layers with a context per test, eight
+// workers to a node, and a repository-scanning test then takes over 116 s where the gate's shard takes
+// a few seconds; pytest-timeout ends a test that overruns by killing its worker, and with it the run.
+// The scale is the sanctioned way to give a slow agent more time: no test states a longer bound.
+@Field def PREPARE_WAIT_SCALE = '4'
 // How long the second try of a node block waits for a node other than the one that failed, on top of its bound.
 @Field def RETRY_AGENT_MINUTES = 20
 // Validate and Merge are short: a node of the light class, bounded.
@@ -346,7 +352,8 @@ def prepareAreas() {
                     'git rev-parse --verify -q "origin/$MUTATION_BASE_REF^{commit}"').trim()
         }
       }
-      withEnv(['WHEELHOUSE=' + wheelhouse(), 'MUTATION_BASE_SHA=' + base, 'MUTATION_INPUT=']) {
+      withEnv(['WHEELHOUSE=' + wheelhouse(), 'MUTATION_BASE_SHA=' + base, 'MUTATION_INPUT=',
+               'RALPHD_TEST_WAIT_SCALE=' + PREPARE_WAIT_SCALE]) {
         mutationLane(lane, PREPARE_MINUTES, '', 'prepare')
       }
       def made = '.lanes/' + lane + '/src/mutation'

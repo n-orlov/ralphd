@@ -729,7 +729,11 @@ The stage list is the same for every build, whatever the parameters: Validate, P
 - **Prepare** (one node of the mutation class, twoTries) makes the mutants of every area in one lane
   container (`ci/jenkins-mutation.sh prepare`): `generate` for each area, one coverage run of the unit and
   component layers whose per-test contexts are every area's test map (`map`), and the shard plan
-  (`plan`). The prepared trees are stashed, one per area that has a mutant.
+  (`plan`). That coverage run is traced with branch coverage and a context per test on a node that runs
+  eight workers, which takes the repository-scanning tests past the gate's 120 s per-test bound, so
+  the Prepare lane runs at a wait scale of 4 (`RALPHD_TEST_WAIT_SCALE`, the one way a slow agent gets
+  more time) and every test keeps the bound it states; the mutants' own bound is computed from the clean
+  durations. The prepared trees are stashed, one per area that has a mutant.
 - **Shards** is one stage holding one parallel branch per shard, named by the shard id (`spend-01`,
   `distributed-02`). The shards are branches, not stages, because their number depends on the parameters.
   Each branch is a node of the mutation class, run with twoTries, that checks out the commit, unstashes its
