@@ -1,0 +1,10 @@
+{
+  "args": {
+    "status": 3,
+    "kind": "shard"
+  },
+  "expect": {
+    "class": "infrastructure",
+    "case": "no-junit"
+  }
+}

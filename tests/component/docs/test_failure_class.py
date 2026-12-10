@@ -15,7 +15,9 @@ a conftest SIGKILLs each worker as it finishes collecting, standing in for the k
 no test; in `test-timeouts-in-four-workers-at-once` four tests block on an event nobody sets and run past
 `--timeout=1` in four workers at once; in `four-workers-killed-under-tests` four tests SIGKILL their own
 worker, which is what four independent kernel kills under four tests leave, and the junit labels all four
-tests as crashes just as it does for the timeouts.
+tests as crashes just as it does for the timeouts. The `no-junit-*` runs are real pytest runs with the gate
+shard's flags that end before pytest writes a junit (a conftest that does not import, an unknown option, an
+invalid option value, an internal error); `collection-error-writes-junit` is the run that started and did write one.
 """
 
 from __future__ import annotations
@@ -128,6 +130,42 @@ def test_an_abrupt_failed_run_with_no_junit_is_infrastructure(capsys):
     assert not list((CASES / "no-junit").glob("junit-*.xml"))
     fc.main(argv)
     assert capsys.readouterr().out.startswith("infrastructure\tno-junit: ")
+
+
+NO_JUNIT_RUNS = ("no-junit-conftest-import-error", "no-junit-unrecognized-option", "no-junit-invalid-option-value",
+                 "no-junit-internal-error")
+
+
+@pytest.mark.parametrize("name", NO_JUNIT_RUNS)
+def test_a_pytest_run_that_never_started_wrote_no_junit_and_is_infrastructure(name, capsys):
+    # Real runs with the gate shard's flags: a conftest that does not import and two refused options exit 4, a
+    # hook that raises exits 3, and none writes a junit, so the try is a missing junit whatever pytest printed.
+    argv, expect = _argv(name)
+    assert not list((CASES / name).glob("junit-*.xml"))
+    assert expect == {"class": "infrastructure", "case": "no-junit"}
+    fc.main(argv)
+    cls, _, reason = capsys.readouterr().out.rstrip("\n").partition("\t")
+    assert (cls, reason.split(":")[0]) == ("infrastructure", "no-junit"), reason
+
+
+def test_every_shard_try_with_no_readable_junit_is_infrastructure_whatever_its_log_says():
+    unreadable = fc.Junit(files=1, unreadable=1, cases=0, failed=0, messages=())
+    for junit in (fc.read_junit([]), unreadable):
+        for status, log in ((4, "ImportError while loading conftest '/src/conftest.py'."),
+                            (4, "python -m pytest: error: unrecognized arguments: --x"),
+                            (3, "INTERNALERROR> RuntimeError: broken hook"), (1, "SyntaxError: invalid syntax"),
+                            (137, ""), (None, "")):
+            cls, reason = fc.classify(status=status, junit=junit, log=log, error="")
+            assert (cls, reason.split(":")[0]) == ("infrastructure", "no-junit"), (junit, log, reason)
+
+
+def test_a_collection_error_writes_junit_and_is_a_test_failure(capsys):
+    # The boundary of no-junit: pytest that started and failed to import a test module writes the error as a case.
+    argv, _ = _argv("collection-error-writes-junit")
+    junit = fc.read_junit(sorted((CASES / "collection-error-writes-junit").glob("junit-*.xml")))
+    assert junit.files == 1 and junit.failed == 1
+    fc.main(argv)
+    assert capsys.readouterr().out.startswith("test\ttest-failure: ")
 
 
 def test_a_failure_with_no_evidence_at_all_is_a_missing_junit(tmp_path):

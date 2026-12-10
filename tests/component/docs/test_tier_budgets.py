@@ -1577,7 +1577,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_jenkinsfile_guard.py (a shard without the plugin is rejected) -> fast 12893.
     # Task 039: +1 node in test_mutation_runtime.py (a shard sizes its children by its own measured child) -> fast 12894.
     # Task 038: +8 nodes in test_failure_class.py (xdist evidence read from the junit, four-workers-killed fixture) -> fast 12902.
-    "fast": {"tests": 12902, "modules": 665},
+    # Task 038 retry: +10 nodes in test_failure_class.py (pytest runs that wrote no junit are no-junit) -> fast 12912.
+    "fast": {"tests": 12912, "modules": 665},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1682,7 +1683,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 037: +11 nodes / +2 modules (the component and the e2e module) and +1 unit node -> smoke 10778.
     # Task 039: +1 node in test_mutation_runtime.py -> smoke 10779.
     # Task 038: +7 nodes in test_failure_class.py (xdist evidence read from the junit, four-workers-killed fixture) -> smoke 10786.
-    "smoke": {"tests": 10786, "modules": 534},
+    # Task 038 retry: +10 nodes in test_failure_class.py (pytest runs that wrote no junit are no-junit) -> smoke 10796.
+    "smoke": {"tests": 10796, "modules": 534},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2018,7 +2020,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 037: +1 module (test_xdist_evidence.py, 8 nodes) -> component 11216.
     # Task 039: +1 node in test_mutation_runtime.py -> component 11217.
     # Task 038: +8 nodes in test_failure_class.py (xdist evidence read from the junit, four-workers-killed fixture) -> component 11225.
-    "component": {"tests": 11225, "modules": 579},
+    # Task 038 retry: +10 nodes in test_failure_class.py (pytest runs that wrote no junit are no-junit) -> component 11235.
+    "component": {"tests": 11235, "modules": 579},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

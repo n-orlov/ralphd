@@ -18,12 +18,15 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
     xdist-worker-crash    more xdist workers were lost than `--max-worker-restart` allows and no test ran past
                           `--timeout`: workers that held no test, or workers lost under more different tests than
                           the limit with no `test-timeout` record (ci/xdist_evidence.py)
-    no-junit              the try ended with no junit at all (none written, or none readable)
+    no-junit              the try ended with no junit at all (none written, or none readable), whatever the log
+                          says: pytest that refused to start (a conftest that does not import, an unknown option,
+                          an internal error) writes none either, so it is run once more and fails again there
     bound-before-tests    the stage bound fired before any test ran
 
 Everything else is `test`: `test-timeout` (pytest-timeout ended a test and said so), `test-crash` (an xdist
-worker died while running a test and nothing says the node lost it), `test-failure` (any other failure, including a test failure whose output
-happens to mention a pull, a wheelhouse or a crashed worker). The order below is the rule: a
+worker died while running a test and nothing says the node lost it), `test-failure` (any other failure, including a
+test failure whose output happens to mention a pull, a wheelhouse or a crashed worker, a collection error, which
+pytest writes to the junit as a failed case, and a failing lint lane, which writes no junit by design). The order below is the rule: a
 test that ran and failed is never disguised as infrastructure, so the markers that only make sense before
 the tests start are looked for only when no test case ran.
 
@@ -111,11 +114,6 @@ EVIDENCE = "ralphd.evidence"
 EVIDENCE_SESSION = "ralphd.evidence.session"
 # pytest-timeout's own words: a test that ran past `--timeout` is a test failure, even when it took its worker down.
 TEST_TIMEOUT = ("from pytest-timeout", "+ Timeout +")
-# pytest refused to start or broke while collecting: the tree is at fault, not the node.
-PYTEST_REFUSED = (
-    "ImportError while loading conftest", "INTERNALERROR>", "error: unrecognized arguments", "ERROR: usage:",
-    "SyntaxError:",
-)
 
 
 @dataclass(frozen=True)
@@ -261,8 +259,6 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     if not ran:
         if status == HEALTH_STATUS or _hit(seen, HEALTH):
             return infra("health-check-failed", f"ci/node-health failed this node (exit status {status})")
-        if _hit(log, PYTEST_REFUSED):
-            return test("test-failure", f"pytest did not run the tests ({_hit(log, PYTEST_REFUSED).strip()!r})")
         hit = _hit(seen, IMAGE_PULL)
         if hit:
             return infra("image-pull-failed", f"an image could not be pulled ({hit.strip()!r})")
@@ -274,6 +270,9 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
                         + (f", exit status {status}" if status is not None else ""))
         if bound:
             return infra("bound-before-tests", "the stage bound fired before any test ran")
+        # A pytest lane that failed and wrote no junit, whatever its log says: a conftest that does not import, an
+        # option pytest refuses or an internal error end pytest before its junit plugin writes anything, exactly as
+        # a killed process or a full disk does, so the try is run once more (and fails again if the tree is at fault).
         what = ("no junit file" if not junit.files else
                 "no readable junit file" if junit.unreadable == junit.files else "a junit file with no test case")
         return infra("no-junit", f"the try left {what}"

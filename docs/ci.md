@@ -354,11 +354,11 @@ tool steps do. The cases:
 | `infrastructure` | `image-pull-failed` | an image could not be pulled (that block of Prepare, or the pull's own error before any test ran) |
 | `infrastructure` | `wheelhouse-failed` | the wheelhouse could not be built, found or installed from (that block of Prepare, or its error before any test ran) |
 | `infrastructure` | `xdist-worker-crash` | more xdist workers were lost than `--max-worker-restart` allows (2 in every lane) and no test ran past `--timeout`: workers that held no test (no test case failed), or workers lost under more different tests than the limit, none of which left a `test-timeout` record. Read from the plugin's `summary` record in the junit (see below) |
-| `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case |
+| `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case, whatever its log says: pytest that never started (a conftest that does not import, an option it refuses, an internal error) writes no junit either, so that try runs once more on another node and fails there again |
 | `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
 | `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or pytest-timeout's own words in the junit or the log, as in a lane without xdist |
 | `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
-| `test` | `test-failure` | everything else: a failed assertion, a failing lint lane, pytest refusing to start, a step that failed after the tests ran |
+| `test` | `test-failure` | everything else: a failed assertion, a collection error (pytest writes it to the junit as a failed case), a failing lint lane, a step that failed after the tests ran |
 
 **What a lost xdist worker leaves.** Under pytest-timeout's `thread` method a test past `--timeout` writes its
 stack dump to the worker's stdout, which xdist discards, and ends its worker with `os._exit(1)`; the junit then
@@ -418,7 +418,8 @@ reads what `ci/xdist_evidence.py` put in the junit, and only the records whose `
 
 A lane that did not load the plugin leaves no `summary`, and a crash record there is a `test-crash`. Text a test
 prints (`maximum crashed workers reached` in an assertion, say, or a forged evidence line) is no record and never
-makes a failed test retry; an abrupt end with no junit at all is `no-junit`.
+makes a failed test retry; an abrupt end with no junit at all is `no-junit`, and so is a pytest that stopped
+before its junit plugin wrote anything, because a missing junit cannot tell the node's fault from the tree's.
 
 **Every failed try is recorded.** `twoTries` puts each failed try, with its class and reason, in `failedTries`;
 the controller writes them to `retried.tsv`, one tab-separated line per failed try: the stage, the node it failed
