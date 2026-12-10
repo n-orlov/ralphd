@@ -501,11 +501,14 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
   `string_literal` and `suspicious` are the counts left out of it. A mutant run that failed only by
   an environment error says nothing about its mutant: it is `suspicious`, never killed or survived, and
   its shard prints a `mutation.py: infrastructure:` line for it. That is a run that exits with any
-  status but 0 and names `[Errno 28]` (no space), `[Errno 122]` (a quota), `[Errno 5]` (an I/O error),
-  `[Errno 30]` (a read-only file system) or `[Errno 23]` (the system's file table) in its output, or
-  that leaves less than 256 MiB free on its scratch's file system, whose log may not have been written
-  at all. A test whose assertion only quotes the words, or a mutant's own `OSError` such as a missing
-  file, is still a kill.
+  status but 0 and reports, in the C library's own words, no space (`No space left on device`), a quota
+  (`Disk quota exceeded`), an I/O error (`Input/output error`), a read-only file system or a full system
+  file table: either as Python prints it (`OSError: [Errno 28] No space left on device`) or as a program
+  ends its diagnostic, with no number (`dd: error writing '...': No space left on device`, shown in
+  pytest's captured output). A run that leaves less than 256 MiB free on its scratch's file system,
+  whose log may not have been written at all, is one too. A test whose assertion only quotes the words
+  (its message, its diff, its source line, a fake `OSError` with words of its own), or a mutant's own
+  `OSError` such as a missing file, is still a kill.
 - `threshold_pp` is the drop between two runs that is more than noise: `1.96 * sqrt(2 p (1 - p) / n)`
   percentage points for this run's own kill ratio `p` and `n`, never under 1 pp. A paired comparison of
   an area at two commits (`ci/mutation.py compare BEFORE AFTER`) fails only when the score of the

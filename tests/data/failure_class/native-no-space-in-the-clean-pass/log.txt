@@ -1,0 +1,20 @@
+mutation.py: progress: distributed 0/527 mutants killed=0 survived=0 timeout=0 uncovered=0 elapsed=0:01:00 phase=setup
+.............................................................................................. [ 50%]
+....F
+=================================== FAILURES ===================================
+_____________________________ test_build_context ______________________________
+
+    def test_build_context(tmp_path):
+>       subprocess.run(["dd", "if=/dev/zero", f"of={tmp_path}/ctx.tar", "bs=1M", "count=640"], check=True)
+
+t/test_l2.py:12:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+E   subprocess.CalledProcessError: Command '['dd', 'if=/dev/zero', 'of=/tmp/pytest-of-agent/pytest-0/test_build_context0/ctx.tar', 'bs=1M', 'count=640']' returned non-zero exit status 1.
+----------------------------- Captured stderr call -----------------------------
+dd: error writing '/tmp/pytest-of-agent/pytest-0/test_build_context0/ctx.tar': No space left on device
+93+0 records in
+92+0 records out
+=========================== short test summary info ============================
+FAILED t/test_l2.py::test_build_context - subprocess.CalledProcessError: Command '['dd', 'if=/dev/zero', '...
+mutation.py: progress: distributed 0/527 mutants killed=0 survived=0 timeout=0 uncovered=0 elapsed=0:03:10 phase=stopped
+mutation.py: infrastructure failure: no space left on device: [Errno 28] the clean pass over the shard's covering tests exited 1 by an environment error (No space left on device, [Errno 28])

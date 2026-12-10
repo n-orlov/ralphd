@@ -134,7 +134,8 @@ below already runs during that pass. Then:
   budget, and exits 75: the infrastructure status of the memory stall (a test failure is 1, a refused
   request 2). A full disk found anywhere else (`ENOSPC` while the result is written, or in the clean
   pass) is the same exit with `mutation.py: infrastructure failure: no space left on device`. A mutant
-  run that fails by running out of room (`[Errno 28]` in a failing run's output) says nothing about
+  run that fails by running out of room (`No space left on device` in a failing run's output, after
+  `[Errno 28]` or ending a program's own diagnostic, not quoted by an assertion) says nothing about
   its mutant: it is `suspicious`, never a kill or a survivor, listed under `infrastructure` in the
   result, and the shard prints a line for it. The result's `measured.peak_disk_gb` is the larger of
   the most the shard held at any look and its worst case (the prepared tree and every child on a run as
@@ -207,6 +208,7 @@ import ast
 import contextlib
 import errno
 import functools
+import html
 import itertools
 import json
 import math
@@ -1196,15 +1198,32 @@ class MutantRun(NamedTuple):
 # A test run that failed because the machine failed it, not because the mutant changed what the test
 # checks: the disk ran out of room (ENOSPC, or a quota, EDQUOT), the storage failed (EIO), the filesystem
 # went read-only under it (EROFS, what the kernel does to a filesystem after an I/O error) or the system ran
-# out of file handles (ENFILE). Python prints such an error as `[Errno N]` (`OSError: [Errno 5] Input/output
-# error`). Such a run says nothing about the mutant, so it is `infrastructure`, never a kill. A test whose
-# own assertion only quotes the words (`No space left on device`, without the errno) is not one of them.
+# out of file handles (ENFILE). Such a run says nothing about the mutant, so it is `infrastructure`, never a
+# kill. The machine says so in the words of the errno (os.strerror), in one of two forms: Python's
+# `OSError: [Errno 28] No space left on device`, or a program's native diagnostic, which has no number
+# (`dd: error writing '/dev/full': No space left on device`, `tar: x: Cannot write: No space left on device`).
+# A test whose own assertion only quotes the words is not one of them (`native_environment_error`).
 ENVIRONMENT_ERRNOS = {
     errno.ENOSPC: "no space left on device", errno.EDQUOT: "no space left on device (disk quota exceeded)",
     errno.EIO: "input/output error", errno.EROFS: "read-only file system",
     errno.ENFILE: "too many open files in the system",
 }
-_ENVIRONMENT_ERROR = re.compile(r"\[Errno ({})\]".format("|".join(str(n) for n in ENVIRONMENT_ERRNOS)))
+_STRERROR = {number: os.strerror(number) for number in ENVIRONMENT_ERRNOS}
+_WORDS = "|".join(re.escape(words) for words in _STRERROR.values())
+# Python's form: the number, then the errno's own words (a test's fake `OSError(5, "input/output error")`
+# carries words of its own, not the C library's, and is not the machine's).
+_NUMBERED = re.compile(rf"\[Errno (\d+)\] ({_WORDS})")
+# A program's form: the errno's words end the line, after `: ` (how perror(3), err(3), Python's own `OSError:`
+# and the GNU tools end a diagnostic).
+_NATIVE = re.compile(rf":\s+({_WORDS})\s*$")
+# pytest's line naming the exception a test raised (`E   OSError: ...`, `E   subprocess.CalledProcessError: ...`).
+# Its other `E` lines explain an assertion (`E     assert ...`, `E         + ...`, `E      +  where ...`).
+_PYTEST_RAISED = re.compile(r"E\s+(?:[A-Za-z_][\w.]*\.)?[A-Za-z_]\w*(?:Error|Exception|Exit): ")
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# A line that is an assertion or its message: `AssertionError`, or the word `assert` (not part of a name or a
+# path, such as a test's tmp_path `test_assert_x0`).
+_ASSERTION = re.compile(r"AssertionError|(?<![\w/.-])assert(?![\w/.-])")
+_ERRNO_OF = {words: number for number, words in _STRERROR.items()}
 _NO_SPACE_ERRNOS = (errno.ENOSPC, errno.EDQUOT)
 # A failed run that leaves the scratch's filesystem with less than this free ran out of room, even when its
 # log (written to the same full disk) could not say so.
@@ -1212,10 +1231,35 @@ LOW_ROOM_BYTES = 256 * 2**20
 LOG_TAIL_BYTES = 4 << 20  # how much of a run's log is read back: its end, where pytest summarises
 
 
+def native_environment_error(line: str) -> int | None:
+    """The errno of the environment error (ENVIRONMENT_ERRNOS) one output line reports as the machine's own,
+    or None. The line names it in the errno's words: after `[Errno N]`, or ending the line after `: `.
+    A line of a test's assertion that only quotes the words is not the machine's: one that mentions an
+    assertion (`AssertionError: ...`, `assert ...`), pytest's source line (`>`), or pytest's explanation of an
+    assertion (an `E` line that is not the `E   SomeError: ...` line naming a raised exception: a diff
+    `E   + ...`, a `where`). A program's diagnostic printed by the test (pytest's captured output, a
+    traceback, INTERNALERROR) is the machine's."""
+    line = _ANSI.sub("", line).rstrip()
+    text = line.lstrip()
+    if not text or text.startswith(">") or _ASSERTION.search(text):
+        return None
+    if (text == "E" or text.startswith(("E ", "E\t"))) and not _PYTEST_RAISED.match(text):
+        return None
+    hit = _NUMBERED.search(text)
+    if hit and int(hit.group(1)) == _ERRNO_OF[hit.group(2)]:
+        return int(hit.group(1))
+    hit = _NATIVE.search(text)
+    return _ERRNO_OF[hit.group(1)] if hit else None
+
+
 def environment_error(text: str) -> int | None:
-    """The errno of the first environment error (ENVIRONMENT_ERRNOS) the output names, or None."""
-    hit = _ENVIRONMENT_ERROR.search(text)
-    return int(hit.group(1)) if hit else None
+    """The errno of the first environment error (ENVIRONMENT_ERRNOS) the output reports as the machine's own
+    (`native_environment_error`, line by line), or None."""
+    for line in text.splitlines():
+        found = native_environment_error(line)
+        if found is not None:
+            return found
+    return None
 
 
 def out_of_space(text: str) -> bool:
@@ -1374,9 +1418,9 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     pytest basetemp and its log all live in it, so what the run writes is that directory and no
     other. A run whose scratch grows past `scratch_limit` bytes (RUN_SCRATCH_LIMIT) is killed with its
     process group: it writes without end, which is a `timeout`, never a kill. A run that fails
-    (any exit status but 0) with an environment error in its output (`environment_error`: `[Errno 28]`,
-    `[Errno 5]`, ...), or that leaves the filesystem of its scratch (`room(path)`, the free bytes) with
-    less than LOW_ROOM_BYTES free, is `infrastructure`, never a kill and never a survivor: the machine
+    (any exit status but 0) with an environment error in its output (`environment_error`: `[Errno 28] No
+    space left on device`, a program's `...: No space left on device`, ...), or that leaves the
+    filesystem of its scratch (`room(path)`, the free bytes) with less than LOW_ROOM_BYTES free, is `infrastructure`, never a kill and never a survivor: the machine
     failed it, whatever pytest's exit status then says."""
     if not tests:
         return MutantRun("no tests", None, "")
@@ -1963,7 +2007,7 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
             recorded = Path(junit).read_text(encoding="utf-8", errors="replace")
         except OSError:  # no junit: the child died before it wrote one
             recorded = ""
-        found = environment_error(output) or environment_error(recorded)
+        found = environment_error(output) or environment_error(html.unescape(recorded))
         if found is None:
             left = room(scratch if scratch is not None else root)
             if left is not None and left < LOW_ROOM_BYTES:

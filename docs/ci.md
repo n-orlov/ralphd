@@ -929,9 +929,13 @@ what it holds:
   output reaches the console through a pipe whose tail the shard keeps in memory, so a clean pass that died of a
   full disk before it wrote its junit is still read as infrastructure, never as a suite that is not clean (that is
   exit status 2, which is not run again).
-- a mutant run that fails (any exit status but 0) with an environment error in its output (`[Errno 28]`, `[Errno
-  122]`, `[Errno 5]`, `[Errno 30]` or `[Errno 23]`), or that leaves less than 256 MiB free on its scratch's file
-  system, says nothing about its mutant. It is `suspicious` in the result, never killed or survived, listed under
+- a mutant run that fails (any exit status but 0) with an environment error in its output, or that leaves less
+  than 256 MiB free on its scratch's file system, says nothing about its mutant. The error is read in the C
+  library's own words (`No space left on device`, `Disk quota exceeded`, `Input/output error`, `Read-only file
+  system`, `Too many open files in system`), after Python's `[Errno N]` or ending a program's own diagnostic with
+  no number (`dd: error writing '...': No space left on device`); the clean pass reads its output the same way. A
+  line of a test's assertion that only quotes those words (its message, its diff, pytest's source line) is not
+  read as one. Such a run is `suspicious` in the result, never killed or survived, listed under
   `infrastructure`, and left out of the score.
 
 `ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded`, a log with `No space left

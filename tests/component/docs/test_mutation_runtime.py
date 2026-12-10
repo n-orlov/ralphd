@@ -668,6 +668,11 @@ with open(os.path.join(os.environ["TMPDIR"], "state.json"), "w") as f:
     f.write("x" * 4096)
 if how == "assert":
     print("E   AssertionError: the message says No space left on device"); sys.exit(1)
+if how == "native":  # a program the test ran (dd, tar, git) could not write: its own words, no number
+    print("----------------------------- Captured stderr call -----------------------------")
+    print("dd: error writing '/dev/full': " + os.strerror(errno.ENOSPC)); sys.exit(1)
+if how == "quote":  # the mutant changed a message the test compares: the diff quotes the errno, a kill
+    print("E         - all good"); print("E         + OSError: [Errno 28] " + os.strerror(errno.ENOSPC)); sys.exit(1)
 if how == "missing":  # the mutant broke a path: its own OSError is a kill
     print("E   FileNotFoundError: [Errno 2] No such file or directory: 'state.jsno'"); sys.exit(1)
 if how.startswith("errno"):
@@ -700,6 +705,34 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
         "a failed run with no words, on a disk with room": ("F\n", 1, plenty, "killed"),
         "a passed run on a disk left full": (".\n", 0, none_left, "survived"),
     }
+    # A program's own diagnostic carries the errno's words and no number: the machine's. A test's assertion that
+    # only quotes the words (its message, its diff, its source line, a fake OSError with words of its own) is not.
+    nospace, eio = os.strerror(errno.ENOSPC), os.strerror(errno.EIO)
+    native = {
+        "dd's diagnostic in pytest's captured stderr": f"----- Captured stderr call -----\ndd: error writing '/dev/full': {nospace}\n",
+        "tar's diagnostic": f"tar: state.tar: Cannot write: {nospace}\n",
+        "dd's diagnostic in the tmp_path of a test named for an assertion":
+            f"dd: error writing '/tmp/pytest-of-agent/pytest-0/test_assert_the_context0/ctx.tar': {nospace}\n",
+        "the shell's diagnostic of a quota": f"/bin/sh: 1: cannot create /tmp/x: {os.strerror(errno.EDQUOT)}\n",
+        "git's diagnostic of a failed disk": f"fatal: unable to write new index file: {eio}\n",
+        "an exception that carries a program's diagnostic": f"E   RuntimeError: git commit failed: error: x: {nospace}\n",
+        "a coloured OSError": f"\x1b[31mE   OSError: [Errno 28] {nospace}\x1b[0m\n",
+    }
+    quoted = {
+        "an assertion message quoting dd": f"E   AssertionError: dd: error writing 'x': {nospace}\n",
+        "an assertion diff quoting the errno": f"E         - all good\nE         + OSError: [Errno 28] {nospace}\n",
+        "pytest's source line": f'>       assert run() == "dd: x: {nospace}"\n',
+        "pytest's comparison": f"E     assert '{nospace}' in ''\n",
+        "pytest's where line": f"E      +  where 'dd: x: {nospace}' = f()\n",
+        "the summary of an assertion": f"FAILED t.py::test_x - AssertionError: x: {nospace}\n",
+        "a fake OSError with words of its own": "E   OSError: [Errno 5] input/output error\n",
+        "a source line that holds the words in a string": f'        msg = "x: {nospace}"\n',
+    }
+    for name, text in native.items():
+        checkpoints[name] = (text, 1, plenty, "infrastructure")
+        checkpoints[name + ", exit 2"] = (text, 2, plenty, "infrastructure")
+    for name, text in quoted.items():
+        checkpoints[name] = (text, 1, plenty, "killed")
     for number in (errno.EIO, errno.EDQUOT, errno.EROFS, errno.ENFILE):
         for code in (1, 2, 3, 4):
             checkpoints[f"[Errno {number}], exit {code}"] = (f"E   OSError: [Errno {number}] {os.strerror(number)}\n",
@@ -711,21 +744,22 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
 
     # in the shard, through real runs that write scratch: the environment failures are left out of the score
     # and reported, never a kill and never a survivor; a mutant's own OSError (a broken path) stays a kill
-    out = _area(tmp_path, 8)
+    out = _area(tmp_path, 10)
     how = {1: "assert", 2: f"errno:{errno.EIO}:1", 3: "pass", 5: f"errno:{errno.ENOSPC}:2",
-           6: f"errno:{errno.ENOSPC}:1", 7: "missing", 8: f"errno:{errno.EIO}:3"}
+           6: f"errno:{errno.ENOSPC}:1", 7: "missing", 8: f"errno:{errno.EIO}:3", 9: "native", 10: "quote"}
     def runner(*args, command, **kwargs):  # the shard's own pytest command is replaced by the fake run
         return mutation.run_mutant(*args, command=_fake_run(how), room=plenty, **kwargs)
 
-    result = _quiet_shard(tmp_path, out, 8, runner=runner)
+    result = _quiet_shard(tmp_path, out, 10, runner=runner)
     outcomes = {m["id"].rpartition("_")[2]: m["outcome"] for m in result["mutants"]}
     assert outcomes == {"1": "killed", "2": "suspicious", "3": "survived", "4": "string-literal",
-                        "5": "suspicious", "6": "suspicious", "7": "killed", "8": "suspicious"}
-    assert result["infrastructure"] == [f"ralphd.engine.pricing.x_cost__mutmut_{i}" for i in (2, 5, 6, 8)]
+                        "5": "suspicious", "6": "suspicious", "7": "killed", "8": "suspicious",
+                        "9": "suspicious", "10": "killed"}
+    assert result["infrastructure"] == [f"ralphd.engine.pricing.x_cost__mutmut_{i}" for i in (2, 5, 6, 8, 9)]
     merged = mutation.merge_results([result])
-    assert (merged["n"], merged["killed"], merged["survived"], merged["suspicious"]) == (3, 2, 1, 4)
+    assert (merged["n"], merged["killed"], merged["survived"], merged["suspicious"]) == (4, 3, 1, 5)
     printed = capsys.readouterr().out
-    assert printed.count("mutation.py: infrastructure:") == 4
+    assert printed.count("mutation.py: infrastructure:") == 5
     assert "(input/output error)" in printed and "(no space left on device)" in printed
     assert not (out / "scratch").exists() or not any((out / "scratch").rglob("state.json"))
 
@@ -754,7 +788,7 @@ def test_the_disk_filling_under_the_shard_is_infrastructure_not_a_traceback(tmp_
 
     # the same in the clean pass: a suite that failed by running out of room is not "not clean"
     junit = tmp_path / "junit.xml"
-    junit.write_text('<testsuite><testcase name="t"><failure message="OSError: [Errno 28] No space left">'
+    junit.write_text('<testsuite><testcase name="t"><failure message="OSError: [Errno 28] No space left on device">'
                      "</failure></testcase></testsuite>")
     monkeypatch.undo()
     with pytest.raises(OSError) as full:
@@ -769,6 +803,8 @@ def test_a_clean_pass_that_died_of_a_full_disk_before_its_junit_is_infrastructur
     import errno
 
     junit_error = ("INTERNALERROR> OSError: [Errno 28] No space left on device: '/w/junit.xml'\n")
+    words = os.strerror(errno.ENOSPC)
+    native = f"dd: error writing '/dev/full': {words}\n"  # what a program prints: the errno's words, no number
     plenty = lambda path: 100 * GIB
     junit = tmp_path / "none" / "junit.xml"  # never written
     cases = {  # what the child printed, its exit status, the room it left -> the errno raised (None: not clean)
@@ -777,6 +813,10 @@ def test_a_clean_pass_that_died_of_a_full_disk_before_its_junit_is_infrastructur
         "EIO, exit 1": ("E   OSError: [Errno 5] Input/output error\n", 1, plenty, errno.EIO),
         "no words, a disk left full": ("", 2, lambda path: 0, errno.ENOSPC),
         "a suite that is not clean": ("E   assert 1 == 2\n", 1, plenty, None),
+        "dd's own ENOSPC, no number, exit 1": (native, 1, plenty, errno.ENOSPC),
+        "dd's own ENOSPC, no number, exit 2": (native, 2, plenty, errno.ENOSPC),
+        "an assertion quoting dd's words": (f"E   AssertionError: {native}", 1, plenty, None),
+        "an assertion diff quoting the errno": (f"E         + OSError: [Errno 28] {words}\n", 1, plenty, None),
     }
     for name, (text, code, room, expected) in cases.items():
         with pytest.raises(OSError if expected else mutation.GenerateError) as raised:
@@ -788,8 +828,9 @@ def test_a_clean_pass_that_died_of_a_full_disk_before_its_junit_is_infrastructur
     # the shard command: the infrastructure status and line, no traceback, no result
     out = _area(tmp_path)
     monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
+    real_clean_pass = mutation.clean_pass
     monkeypatch.setattr(mutation, "clean_pass", functools.partial(
-        mutation.clean_pass, command=_print_and_exit(junit_error, 3), room=plenty))
+        real_clean_pass, command=_print_and_exit(junit_error, 3), room=plenty))
     result = tmp_path / "shards" / "result.json"
     args = ["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "5", "--result", str(result)]
     status = mutation.main(args)
@@ -797,3 +838,9 @@ def test_a_clean_pass_that_died_of_a_full_disk_before_its_junit_is_infrastructur
     assert status == mutation.INFRASTRUCTURE_EXIT != 2, err
     assert mutation.INFRASTRUCTURE_MARKER + ": no space left on device" in err and "No space left on device" in err
     assert "Traceback" not in err and not result.exists()
+    monkeypatch.setattr(mutation, "clean_pass", functools.partial(
+        real_clean_pass, command=_print_and_exit(native, 1), room=plenty))
+    status = mutation.main(args)
+    err = capsys.readouterr().err
+    assert status == mutation.INFRASTRUCTURE_EXIT != 2, err
+    assert mutation.INFRASTRUCTURE_MARKER + ": no space left on device" in err and "Traceback" not in err
