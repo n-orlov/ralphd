@@ -803,13 +803,14 @@ def shardCommand(Map shard) {
          ' -- ci/jenkins-tier.sh shard ' + shard.id
 }
 
-// The health check a shard stage runs on its node before the shard: the docker shards (and, once a plan
-// records one, a heavy shard) check the daemon too, a light shard does not ask it.
+// The health check a shard stage runs on its node before the shard, for the shard's class in its plan
+// (ci/shard-plan.json, ci/extended-plan.json): a docker or heavy shard checks the daemon too, a light
+// shard does not ask it. A class the check does not know fails the stage rather than run a weaker check.
 def nodeHealthCommand(Map shard) {
-  if (shard.docker) {
-    return 'ci/node-health docker'
+  if (!(shard.shardClass in ['light', 'docker', 'heavy'])) {
+    error('shard ' + shard.id + ' has no node-health class in its plan (got ' + shard.shardClass + ')')
   }
-  return 'ci/node-health light'
+  return 'ci/node-health ' + shard.shardClass
 }
 
 // What an extended shard stage runs: the same lane wrapper around ci/jenkins-tier.sh extended <id>,
@@ -987,11 +988,12 @@ def shardBranch(Map shard) {
                 try {
                   timeout(time: shardMinutes(shard), unit: 'MINUTES') {
                     checkout scm
+                    // The health of the node first (ci/node-health, docs/ci.md "Node health"), before the reap
+                    // that asks the daemon: a daemon that does not answer, a full disk or memory, a throttled
+                    // dockerd fails this try now, with status 75.
+                    sh nodeHealthCommand(shard)
                     sh 'ci/jenkins-reap.sh'
                     sh 'git clean -ffdxq'
-                    // The health of the node first (ci/node-health, docs/ci.md "Node health"): a daemon that does
-                    // not answer, a full disk or memory, a throttled dockerd fails this try now, with status 75.
-                    sh nodeHealthCommand(shard)
                     withEnv(['WHEELHOUSE=' + wheelhousePath()]) {
                       sh shardCommand(shard)
                     }
@@ -1212,13 +1214,13 @@ pipeline {
                 def lines = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE"').trim().split('\n')
                 for (int i = 0; i < lines.size(); i++) {
                   def f = lines[i].trim().split('\t')
-                  if (f.size() < 5 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  if (f.size() < 6 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
                     error('the shard plan printed a line that is not a shard: ' + lines[i])
                   }
                   // a docker gate shard drives a docker host: heavy-io; a unit or component shard is CPU-heavy:
                   // busy, a slot only on a gate worker (ioExclusion)
                   gate << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
-                           io: f[3] == 'true' ? 'heavy-io' : 'busy']
+                           io: f[3] == 'true' ? 'heavy-io' : 'busy', shardClass: f[5]]
                 }
                 // The full matrix's extended shards, from ci/extended-plan.json: the gate's complement. Read on
                 // every build, so Gate declares them all; they run only when the full matrix is on.
@@ -1226,12 +1228,12 @@ pipeline {
                 def ext = sh(returnStdout: true, script: 'ci/jenkins-plan.sh "$PY_IMAGE" extended').trim().split('\n')
                 for (int i = 0; i < ext.size(); i++) {
                   def f = ext[i].trim().split('\t')
-                  if (f.size() < 14 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
+                  if (f.size() < 15 || !(f[0] ==~ /[a-z0-9][a-z0-9-]*/)) {
                     error('the extended plan printed a line that is not a shard: ' + ext[i])
                   }
                   full << [id: f[0], selection: f[1], labelParameter: f[2], docker: f[3] == 'true', seconds: f[4],
                            l2: f[5] == 'true', image: f[6], cpus: f[7], memory: f[8], shm: f[9] == '-' ? '' : f[9],
-                           pids: f[10], minutes: f[11] as int, placement: f[12], io: f[13], ext: true]
+                           pids: f[10], minutes: f[11] as int, placement: f[12], io: f[13], shardClass: f[14], ext: true]
                 }
                 planShards = gate
                 allExtendedShards = full

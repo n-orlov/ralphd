@@ -172,7 +172,8 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], seconds: Mapping[str
 
 def emit_lines(plan: Mapping) -> list[str]:
     """id, selection, label parameter, docker, seconds, l2, image, cpus, memory, shm, pids, minutes,
-    placement (the worker class: `extended` or `gate`), io (the selection's IO class)."""
+    placement (the worker class: `extended` or `gate`), io (the selection's IO class), class (light,
+    docker or heavy: the node-health check's class)."""
     out = []
     for name, sel in plan["selections"].items():
         r = sel["resources"]
@@ -181,7 +182,7 @@ def emit_lines(plan: Mapping) -> list[str]:
                 s["id"], name, sel["label_parameter"], "true" if sel["docker"] else "false",
                 str(s["recorded_seconds"]), "true" if s["l2"] else "false", sel["image"],
                 str(r["cpus"]), str(r["memory"]), str(r.get("shm") or "-"), str(r["pids"]),
-                str(r["minutes"]), s.get("placement", DEFAULT_PLACEMENT), sel["io"]]))
+                str(r["minutes"]), s.get("placement", DEFAULT_PLACEMENT), sel["io"], s["class"]]))
     return out
 
 

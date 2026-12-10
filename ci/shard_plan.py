@@ -382,13 +382,14 @@ def resolve_plan(plan: Mapping, env: Mapping[str, str]) -> dict:
 
 def emit_lines(plan: Mapping) -> list[str]:
     """One tab-separated line per shard, for the Jenkinsfile to read: id, selection, label
-    parameter, needs a docker host (true/false), recorded seconds."""
+    parameter, needs a docker host (true/false), recorded seconds, class (the node-health check's
+    class: light, docker or heavy)."""
     lines = []
     for name, sel in plan["selections"].items():
         for shard in sel["shards"]:
             lines.append("\t".join([shard["id"], name, sel["label_parameter"],
                                     "true" if sel["needs_docker_label"] else "false",
-                                    f"{shard['recorded_seconds']:.1f}"]))
+                                    f"{shard['recorded_seconds']:.1f}", shard["class"]]))
     return lines
 
 

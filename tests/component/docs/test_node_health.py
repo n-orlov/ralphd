@@ -5,9 +5,12 @@ the free space, a meminfo file and a cgroup directory. The daemon's bound is inj
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -74,7 +77,7 @@ def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50
 
 def failures(result: subprocess.CompletedProcess) -> list[str]:
     """The checks the script names as failed, in the order of its `FAIL <check>:` lines."""
-    return re.findall(r"^node-health: FAIL (\w+):", result.stderr, re.M)
+    return re.findall(r"^node-health: FAIL (\w+):", result.stderr, re.MULTILINE)
 
 
 @pytest.mark.parametrize("shard_class", ["light", "docker", "heavy"])
@@ -142,6 +145,34 @@ def test_one_gb_of_free_memory_fails_naming_the_memory_check(tmp_path):
     assert "1.00 GB of memory available, need at least 2 GB" in result.stderr
 
 
+@pytest.mark.parametrize(("where", "gb", "healthy"), [
+    ("ws_gb", 9.999, False),
+    ("root_gb", 9.999, False),
+    ("ws_gb", 10, True),
+    ("root_gb", 10, True),
+])
+def test_disk_just_under_the_minimum_fails_and_the_minimum_itself_passes(tmp_path, where, gb, healthy):
+    """Compared as measured, never rounded first: 9.999 GB is below 10 GB, and the log never shows it as 10."""
+    result = run_health(tmp_path, "docker", **{where: gb})
+    if healthy:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == INFRASTRUCTURE_STATUS
+        assert failures(result) == ["disk"]
+        assert "has 9.99 GB free, need at least 10 GB" in result.stderr
+
+
+@pytest.mark.parametrize(("mem_gb", "healthy"), [(1.999, False), (2, True)])
+def test_memory_just_under_the_minimum_fails_and_the_minimum_itself_passes(tmp_path, mem_gb, healthy):
+    result = run_health(tmp_path, "docker", mem_gb=mem_gb)
+    if healthy:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == INFRASTRUCTURE_STATUS
+        assert failures(result) == ["memory"]
+        assert "1.99 GB of memory available, need at least 2 GB" in result.stderr
+
+
 def test_memory_falls_back_to_memfree_without_memavailable(tmp_path):
     meminfo = _write(tmp_path / "old-meminfo", f"MemTotal: 99999999 kB\nMemFree: {GIB_KB} kB\n")
     result = run_health(tmp_path, "docker", NODE_MEMINFO=str(meminfo))
@@ -191,6 +222,64 @@ def test_a_quota_on_a_parent_of_the_daemons_cgroup_throttles_it_too(tmp_path):
     assert run_health(tmp_path, "docker", **found).returncode == 0
 
 
+@pytest.mark.parametrize(("quota", "throttled"), [("9999999", True), ("10000000", False)])
+def test_a_quota_is_compared_with_its_period_unrounded(tmp_path, quota, throttled):
+    """quota < period, never a rounded ratio: 9999999 us per 10000000 us is below one CPU."""
+    result = run_health(tmp_path, "docker", cpu_max=f"{quota} 10000000")
+    assert (failures(result) == ["quota"]) is throttled, result.stderr
+    assert result.returncode == (INFRASTRUCTURE_STATUS if throttled else 0)
+
+
+def _found_through_the_pid(tmp_path: Path, proc_cgroup: str) -> dict[str, str]:
+    _write(tmp_path / "docker.pid", "321\n")
+    _write(tmp_path / "proc" / "321" / "cgroup", proc_cgroup)
+    return {"NODE_DOCKERD_CGROUP": "", "NODE_CGROUP_ROOT": str(tmp_path / "sys-cgroup"),
+            "NODE_DOCKERD_PIDFILE": str(tmp_path / "docker.pid"), "NODE_PROC": str(tmp_path / "proc")}
+
+
+@pytest.mark.parametrize("mount", ["cpu,cpuacct", "cpu"])
+def test_a_cgroup_v1_quota_found_through_the_daemons_pid_fails_naming_the_quota_check(tmp_path, mount):
+    """A v1 node: /proc/<pid>/cgroup names the cpu controller's hierarchy, mounted under its controller
+    list (or `cpu`); its cfs quota and period throttle the daemon below one CPU."""
+    cg = tmp_path / "sys-cgroup" / mount / "system.slice" / "docker.service"
+    _write(cg / "cpu.cfs_quota_us", "50000\n")
+    _write(cg / "cpu.cfs_period_us", "100000\n")
+    found = _found_through_the_pid(tmp_path, "12:memory:/system.slice/docker.service\n"
+                                             "4:cpu,cpuacct:/system.slice/docker.service\n"
+                                             "1:name=systemd:/system.slice/docker.service\n")
+    result = run_health(tmp_path, "docker", **found)
+    assert result.returncode == INFRASTRUCTURE_STATUS
+    assert failures(result) == ["quota"]
+    assert "a quota of 50000 us per 100000 us" in result.stderr and "docker.service" in result.stderr
+    _write(cg / "cpu.cfs_quota_us", "-1\n")
+    healthy = run_health(tmp_path, "docker", **found)
+    assert healthy.returncode == 0, healthy.stderr
+    assert "node-health: quota ok" in healthy.stdout
+
+
+def test_a_cgroup_v1_quota_on_a_parent_throttles_the_daemon_too(tmp_path):
+    root = tmp_path / "sys-cgroup" / "cpu,cpuacct"
+    _write(root / "system.slice" / "cpu.cfs_quota_us", "50000\n")
+    _write(root / "system.slice" / "cpu.cfs_period_us", "100000\n")
+    _write(root / "system.slice" / "docker.service" / "cpu.cfs_quota_us", "-1\n")
+    _write(root / "system.slice" / "docker.service" / "cpu.cfs_period_us", "100000\n")
+    found = _found_through_the_pid(tmp_path, "4:cpu,cpuacct:/system.slice/docker.service\n")
+    result = run_health(tmp_path, "docker", **found)
+    assert failures(result) == ["quota"]
+    assert f"in {root / 'system.slice'}, below one CPU" in result.stderr
+
+
+def test_a_hybrid_node_checks_the_v1_cpu_hierarchy_and_the_v2_one(tmp_path):
+    """Both hierarchies listed: a v1 quota throttles even when the unified hierarchy has none."""
+    root = tmp_path / "sys-cgroup"
+    _write(root / "unified" / "system.slice" / "docker.service" / "cgroup.procs", "321\n")
+    _write(root / "cpu,cpuacct" / "system.slice" / "docker.service" / "cpu.cfs_quota_us", "50000\n")
+    _write(root / "cpu,cpuacct" / "system.slice" / "docker.service" / "cpu.cfs_period_us", "100000\n")
+    found = _found_through_the_pid(tmp_path, "4:cpu,cpuacct:/system.slice/docker.service\n"
+                                             "0::/system.slice/docker.service\n")
+    assert failures(run_health(tmp_path, "docker", **found)) == ["quota"]
+
+
 def test_a_daemon_whose_cgroup_cannot_be_found_is_reported_and_left_out(tmp_path):
     result = run_health(tmp_path, "docker", NODE_DOCKERD_CGROUP="", NODE_DOCKERD_PIDFILE=str(tmp_path / "no-such.pid"))
     assert result.returncode == 0, result.stderr
@@ -237,15 +326,94 @@ def _shard_branch() -> str:
     return text[start:text.index("\n}\n", start)]
 
 
+def _method(name: str) -> str:
+    text = (REPO / "Jenkinsfile").read_text()
+    start = text.index(f"def {name}(")
+    return text[start:text.index("\n}\n", start)]
+
+
 def test_the_jenkinsfile_runs_the_check_inside_each_shard_stage_before_the_shard():
-    """One call in shardBranch's stage, after the clean checkout and before the lane: no stage of its own."""
+    """One call in shardBranch's stage, after the checkout and before the reap (which asks the daemon),
+    the clean and the lane: no stage of its own."""
     body = _shard_branch()
     assert body.count("nodeHealthCommand(shard)") == 1
     assert body.count("stage(") == 1
-    assert body.index("git clean -ffdxq") < body.index("nodeHealthCommand(shard)") < body.index("sh shardCommand(shard)")
+    order = ["checkout scm", "sh nodeHealthCommand(shard)", "sh 'ci/jenkins-reap.sh'", "sh 'git clean -ffdxq'",
+             "sh shardCommand(shard)"]
+    at = [body.index(step) for step in order]
+    assert at == sorted(at), dict(zip(order, at))
+
+
+def test_the_shard_steps_replayed_with_a_dead_daemon_stop_at_the_health_check(tmp_path):
+    """The shard closure's own `sh` steps, in its order, up to the lane, over a fake docker that is down:
+    the first step to fail is the health check, with the infrastructure status naming the docker check,
+    never the reap's own docker error. Only the ci/ scripts are run (git steps are left out)."""
+    body = _shard_branch()
+    steps = re.findall(r"^\s*sh (nodeHealthCommand\(shard\)|'[^']*')$", body, re.MULTILINE)
+    steps = steps[:steps.index("nodeHealthCommand(shard)") + 2]  # the check, and the step after it
+    bin_dir = tmp_path / "bin"
+    _write(bin_dir / "docker", FAKE_DOCKER, 0o755)
+    _write(bin_dir / "df", FAKE_DF, 0o755)
+    meminfo = _write(tmp_path / "meminfo", f"MemAvailable: {8 * GIB_KB} kB\n")
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "TMPDIR": str(tmp_path), "HOME": str(tmp_path),
+           "WORKSPACE": str(tmp_path), "NODE_MEMINFO": str(meminfo), "NODE_DOCKERD_CGROUP": "",
+           "NODE_DOCKERD_PIDFILE": str(tmp_path / "no.pid"), "NODE_DOCKER_TIMEOUT": "1", "FAKE_DOCKER": "down",
+           "FAKE_DOCKER_ROOT": DOCKER_ROOT, "FAKE_WS_KB": str(50 * GIB_KB), "FAKE_ROOT_KB": str(50 * GIB_KB),
+           "PY_IMAGE": "example.invalid/python", "BUILD_TAG": "replay", "RALPHD_RUN_ID": "replay"}
+    for step in steps:
+        argv = ["sh", str(SCRIPT), "docker"] if step == "nodeHealthCommand(shard)" else step.strip("'").split()
+        if not argv[0].startswith(("sh", "ci/")):
+            continue
+        if argv[0].startswith("ci/"):
+            argv = ["sh", str(REPO / argv[0]), *argv[1:]]
+        result = subprocess.run(argv, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            assert argv[1] == str(SCRIPT), f"{step} failed first: {result.returncode} {result.stderr}"
+            assert result.returncode == INFRASTRUCTURE_STATUS and failures(result) == ["docker"]
+            return
+    pytest.fail(f"no step failed over a dead daemon: {steps}")
+
+
+def test_the_check_runs_for_the_shards_class_in_its_plan():
+    """nodeHealthCommand passes the plan's class through (a heavy shard without docker still checks the
+    daemon), never a class derived from the docker flag; an unknown class fails the stage."""
+    command = _method("nodeHealthCommand")
+    assert "'ci/node-health ' + shard.shardClass" in command
+    assert "shard.docker" not in command
+    assert "['light', 'docker', 'heavy']" in command and "error(" in command
     text = (REPO / "Jenkinsfile").read_text()
-    assert text.count("'ci/node-health ") == 2  # the two commands nodeHealthCommand returns
-    assert "'ci/node-health docker'" in text and "'ci/node-health light'" in text
+    # the gate's plan line carries the class as its sixth field, the extended plan's as its fifteenth
+    assert "io: f[3] == 'true' ? 'heavy-io' : 'busy', shardClass: f[5]]" in text
+    assert "io: f[13], shardClass: f[14], ext: true]" in text
+    assert "f.size() < 6 ||" in text and "f.size() < 15 ||" in text
+
+
+def _plan_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, REPO / "ci" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_plans_emit_each_shards_class_where_the_jenkinsfile_reads_it():
+    sp = _plan_module("shard_plan")
+    ep = _plan_module("extended_plan")
+    gate = json.loads((REPO / "ci" / "shard-plan.json").read_text())
+    shards = {sh["id"]: sh for sel in gate["selections"].values() for sh in sel["shards"]}
+    for line in sp.emit_lines(gate):
+        f = line.split("\t")
+        assert f[5] == shards[f[0]]["class"] and f[5] in ("light", "docker", "heavy"), f
+    ext = json.loads((REPO / "ci" / "extended-plan.json").read_text())
+    shards = {sh["id"]: sh for sel in ext["selections"].values() for sh in sel["shards"]}
+    for line in ep.emit_lines(ext):
+        f = line.split("\t")
+        assert f[14] == shards[f[0]]["class"] and f[14] in ("light", "docker", "heavy"), f
+    # a heavy shard that needs no docker host keeps its class on the line the Jenkinsfile reads
+    unit = next(iter(gate["selections"]["unit"]["shards"]))
+    unit["class"] = "heavy"
+    line = next(line for line in sp.emit_lines(gate) if line.startswith(unit["id"] + "\t")).split("\t")
+    assert line[3] == "false" and line[5] == "heavy"
 
 
 def test_the_docs_describe_the_checks_and_their_settings():

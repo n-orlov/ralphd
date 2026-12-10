@@ -374,7 +374,9 @@ def test_emit_names_one_line_per_shard_with_its_label_parameter_and_docker_flag(
     assert {l[3] for l in lines if l[1] == "e2e-gate"} == {"true"}
     assert {l[2] for l in lines if l[1] in ("unit", "component")} == {"AGENT_LABEL"}
     assert {l[3] for l in lines if l[1] != "e2e-gate"} == {"false"}
-    assert all(len(l) == 5 for l in lines)
+    assert all(len(l) == 6 for l in lines)
+    classes = {shard["id"]: shard["class"] for sel in plan["selections"].values() for shard in sel["shards"]}
+    assert all(l[5] == classes[l[0]] for l in lines)
 
 
 def test_a_shard_spec_is_the_marker_the_docker_flag_and_its_modules():

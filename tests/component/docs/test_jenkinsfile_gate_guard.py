@@ -437,7 +437,7 @@ def check_io_exclusion(jenkinsfile: Path) -> list[str]:
         problems.append("IO_SLOTS is missing or fewer than 8 (heavy-io shards past it would share a slot)")
     if IO_WIRING not in _method(code, "shardBranch"):
         problems.append("the shard stage does not run through ioExclusion inside the L2 lock")
-    if "io: f[13]" not in code or "f.size() < 14" not in code:
+    if "io: f[13]" not in code or "f.size() < 15" not in code:
         problems.append("the extended plan's io class (field 14) does not reach the shard map")
     if IO_LANE_WIRING not in _method(code, "laneBranch"):
         problems.append("a lane stage does not run through ioExclusion inside the L2 lock")
@@ -793,18 +793,20 @@ def check_fallback_label(jenkinsfile: Path) -> list[str]:
 
 
 def check_shard_closure(jenkinsfile: Path) -> list[str]:
-    """A shard closure checks out, cleans, runs its one shard under the bound, and stashes its
-    results in `finally`."""
+    """A shard closure checks out, checks the node's health (ci/node-health, before the reap that asks the
+    daemon), hands back, cleans, runs its one shard under the bound, and stashes its results in `finally`."""
     code = _code(jenkinsfile.read_text())
     body = _method(code, "shardBranch")
     problems = []
-    steps = ["checkout scm", "sh 'ci/jenkins-reap.sh'", "sh 'git clean -ffdxq'", "sh shardCommand(shard)"]
+    steps = ["checkout scm", "sh nodeHealthCommand(shard)", "sh 'ci/jenkins-reap.sh'", "sh 'git clean -ffdxq'",
+             "sh shardCommand(shard)"]
     at = [body.find(s) for s in steps]
     for step, i in zip(steps, at):
         if i < 0:
             problems.append(f"a shard closure lacks {step!r}")
     if all(i >= 0 for i in at) and at != sorted(at):
-        problems.append("a shard closure does not check out, hand back, clean and then run, in that order")
+        problems.append("a shard closure does not check out, check the node's health, hand back, clean and then run,"
+                        " in that order")
     if "finally {" not in body or "stashLane(shard.id)" not in _braces(body, body.index("finally {")):
         problems.append("a shard closure does not stash its results in finally")
     if body.find("timeout(") > body.find("checkout scm") or body.find("timeout(") < 0:
@@ -1609,8 +1611,9 @@ def test_a_shard_sized_by_a_hard_coded_value_fails(tmp_path, name, source, old, 
 
 # The node-health step of the shard closure, between its clean checkout and the lane (docs/ci.md "Node health").
 HEALTH_STEP = (
-    "                    // The health of the node first (ci/node-health, docs/ci.md \"Node health\"): a daemon that does\n"
-    "                    // not answer, a full disk or memory, a throttled dockerd fails this try now, with status 75.\n"
+    "                    // The health of the node first (ci/node-health, docs/ci.md \"Node health\"), before the reap\n"
+    "                    // that asks the daemon: a daemon that does not answer, a full disk or memory, a throttled\n"
+    "                    // dockerd fails this try now, with status 75.\n"
     "                    sh nodeHealthCommand(shard)\n"
 )
 
@@ -1619,8 +1622,11 @@ HEALTH_STEP = (
     ("no-checkout", "                    checkout scm\n", ""),
     ("no-clean", "                    sh 'git clean -ffdxq'\n", ""),
     ("no-handback", "                    sh 'ci/jenkins-reap.sh'\n                    sh 'git clean", "                    sh 'git clean"),
-    ("clean-after-the-run", "                    sh 'git clean -ffdxq'\n" + HEALTH_STEP + "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n",
-     HEALTH_STEP + "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n                    sh 'git clean -ffdxq'\n"),
+    ("clean-after-the-run", "                    sh 'git clean -ffdxq'\n                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n",
+     "                    withEnv(['WHEELHOUSE=' + wheelhousePath()]) {\n                      sh shardCommand(shard)\n                    }\n                    sh 'git clean -ffdxq'\n"),
+    ("no-health-check", HEALTH_STEP, ""),
+    ("reap-before-the-health-check", HEALTH_STEP + "                    sh 'ci/jenkins-reap.sh'\n",
+     "                    sh 'ci/jenkins-reap.sh'\n" + HEALTH_STEP),
     ("stash-not-in-finally", "                } finally {\n                  stashLane(shard.id)\n                }",
      "                } finally {\n                  echo 'done'\n                }\n                stashLane(shard.id)"),
     ("bound-after-checkout", "                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n                    checkout scm\n",

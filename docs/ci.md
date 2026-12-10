@@ -93,7 +93,7 @@ which fails when they differ):
 
 **POSIX utilities:** `awk`, `basename`, `cat`, `chmod`, `cp`, `df`, `dirname`, `grep`, `head`, `id`, `ls`, `mkdir`, `mv`, `rm`, `sed`, `sleep`, `tr`, `uname`
 
-**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `kill`, `printf`, `pwd`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
+**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `kill`, `printf`, `pwd`, `read`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
 
 Utilities that are common but not POSIX are not on it: `stat -c`, `mktemp`, `cp -a`, `date +%s`, bash
 arrays, `[[ ]]`, `pipefail`. The lane's start time is stamped by its entry script inside the container,
@@ -158,7 +158,8 @@ same node or workspace.
 Jenkinsfile's `shardBranch` makes a closure for each line `ci/jenkins-plan.sh` printed.
 The three selections are `unit`, `component` and `e2e and gate`. The closure's first step opens a stage named by the shard id (`unit-01`,
 `component-07`, `e2e-gate-01`) and, inside it and its `catchError`, takes its own `node(<label>)` (through `twoTries`), so
-the stage order is the map's and a stage's duration includes its wait for a node. In that node it checks out the build's commit, hands the workspace back to the
+the stage order is the map's and a stage's duration includes its wait for a node. In that node it checks out the build's commit, checks the node's health for the shard's class
+(`ci/node-health <class>`, "Node health" below), hands the workspace back to the
 agent (`ci/jenkins-reap.sh`), cleans it (`git clean -ffdx`), and runs
 `ci/jenkins-lane.sh <id> 30 <image> <limits> -- ci/jenkins-tier.sh shard <id>`: a fresh clone
 under `.lanes/<id>/src`, a container as uid 1000, a venv of its own, and that one shard's
@@ -546,10 +547,13 @@ silently.
 
 ### Node health
 
-Each shard stage, gate and extended, runs `ci/node-health <class>` on its node after the clean checkout
-and before the shard's tests, as one more step of the stage: there is no stage of its own, so the stage
-list does not change. A docker shard is checked as `docker` and every other shard as `light`; the script
-also takes `heavy`, which checks what `docker` does. A node that cannot run the shard
+Each shard stage, gate and extended, runs `ci/node-health <class>` on its node right after the checkout,
+before the reap that hands the workspace back (which asks the daemon itself), the `git clean` and the
+shard's tests, as one more step of the stage: there is no stage of its own, so the stage list does not
+change. The class is the shard's `class` in its plan file (`ci/shard-plan.json`, `ci/extended-plan.json`,
+see "Shard classes" below), which each planner's `--emit` line carries to the Jenkinsfile: `light`, `docker` or
+`heavy`, and a `heavy` shard checks what a `docker` one does whether or not it drives a docker host. A
+shard whose line names no known class fails its stage rather than run a weaker check. A node that cannot run the shard
 fails the stage in seconds, with exit status 75 (the infrastructure status the mutation shards use), instead of timing
 out an hour in. Every check runs and each failure prints `node-health: FAIL <check>: <reason>`, so the
 log names what is wrong. A healthy node prints one `node-health: <check> ok` line per check it ran, and
@@ -560,14 +564,21 @@ log names what is wrong. A healthy node prints one `node-health: <check> ok` lin
 | `docker` | `docker info` does not exit 0 within `NODE_DOCKER_TIMEOUT` seconds (default 20) | yes | skipped: a light shard never asks the daemon |
 | `disk` | the workspace has under `NODE_MIN_DISK_GB` free (default 10 GB); for a docker or heavy shard the docker root directory `docker info` names has too | workspace and docker root | the workspace |
 | `memory` | `MemAvailable` in `/proc/meminfo` is under `NODE_MIN_MEM_GB` (default 2 GB) | yes | yes |
-| `quota` | dockerd's cgroup, or a parent of it, caps it below one CPU (`cpu.max` of cgroup v2, the cfs quota and period of v1) | yes | yes |
+| `quota` | dockerd's cgroup, or a parent of it, caps it below one CPU: a quota under its period, in `cpu.max` of cgroup v2 or in `cpu.cfs_quota_us` and `cpu.cfs_period_us` of the v1 hierarchy holding the `cpu` controller | yes | yes |
+
+Disk and memory are compared as measured, never rounded first, so 9.999 GB free fails a 10 GB minimum;
+the log shows them rounded down to two decimals. The quota is compared as quota against period, never as
+a rounded ratio. dockerd's cgroup is found through its pid file (`/var/run/docker.pid`) and
+`/proc/<pid>/cgroup`, in the v2 hierarchy (`0::<path>`) and in the v1 hierarchy whose controller list
+holds `cpu` (mounted under `/sys/fs/cgroup/<controllers>` or `/sys/fs/cgroup/cpu`); a hybrid node has
+both and both are checked.
 
 The settings are the site's: global environment variables of the Jenkins controller, read by the script
 on the agent (`NODE_MIN_DISK_GB`, `NODE_MIN_MEM_GB`, `NODE_DOCKER_TIMEOUT`); a repository default is
 never a site value. A docker root the node cannot read (a remote daemon), a dockerd cgroup it cannot
 find (a remote or rootless daemon) and a meminfo it cannot read are reported as `skipped`, never as
 healthy and never as a failure. The script is a POSIX sh script of the agent contract (`docker`, `df`, `awk`,
-`kill`, `sleep`), driven over fakes by `tests/component/docs/test_node_health.py` with the 20 s bound injected small.
+`kill`, `read`, `sleep`), driven over fakes by `tests/component/docs/test_node_health.py` with the 20 s bound injected small.
 
 ## Images and the wheelhouse
 

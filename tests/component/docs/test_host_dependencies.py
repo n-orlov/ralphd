@@ -32,7 +32,7 @@ HOST_TOOLS = ("docker", "git")
 POSIX_UTILITIES = ("awk", "basename", "cat", "chmod", "cp", "df", "dirname", "grep", "head", "id", "ls",
                    "mkdir", "mv", "rm", "sed", "sleep", "tr", "uname")
 SH_BUILTINS = (":", "[", "break", "cd", "command", "continue", "echo", "exit", "export", "kill", "printf",
-               "pwd", "return", "set", "sh", "shift", "trap", "true", "wait")
+               "pwd", "read", "return", "set", "sh", "shift", "trap", "true", "wait")
 HOST_ALLOWED = frozenset((*HOST_TOOLS, *POSIX_UTILITIES, *SH_BUILTINS))
 # The wrappers that run a command inside a container: the text after their `--` is the container's.
 WRAPPERS = ("ci/jenkins-lane.sh", "ci/jenkins-step.sh")

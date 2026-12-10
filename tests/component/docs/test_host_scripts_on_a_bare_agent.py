@@ -175,7 +175,7 @@ def test_the_plan_runs_in_the_pinned_image_as_the_lane_uid(agent):
     done = agent.run("jenkins-plan.sh", PY_IMAGE, SHARD_TARGET_SECONDS="240")
     assert done.returncode == 0, done.stderr
     lines = [line.split("\t") for line in done.stdout.splitlines()]
-    assert lines and all(len(f) == 5 for f in lines), done.stdout[:300]
+    assert lines and all(len(f) == 6 for f in lines), done.stdout[:300]
     [call] = agent.runs()
     assert PY_IMAGE in call and _user_of(call) == LANE_USER
     agent.assert_no_trap_was_hit()
