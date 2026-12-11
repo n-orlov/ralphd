@@ -1992,7 +1992,10 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
     """The shard plan of the pipeline: per area its timing and sources, and every shard. An area in `trees`
     (its manifest's mutants and its test map, `mutants/mutmut-stats.json`) is packed by `pack_own_shards`:
     each shard's setup is its own covering tests' seconds. Any other area is packed by `pack_shards` with
-    the area's setup (its plan entry, else the fallback) on every shard."""
+    the area's setup (its plan entry, else the fallback) on every shard. So is an area whose plan entry states
+    both its measured `setup_seconds` and `seconds_per_mutant` (`plan --from`), tree or not: the test map's
+    seconds are those of one coverage-traced run under eight workers, 2-3x a shard's own serial clean pass and
+    different on every node Prepare lands on, so they size an area only when no measured figures exist."""
     if shard_minutes <= 0:
         raise GenerateError(f"SHARD_MINUTES must be positive, not {shard_minutes:g}")
     trees = trees or {}
@@ -2000,7 +2003,8 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
     for area in sorted(counts):
         timing = area_timing(root, area, plan, shard_plan, trees.get(area))
         setup, setup_source = timing.setup_seconds, timing.setup_source
-        if area in trees:
+        entry = plan.get("areas", {}).get(area) or {}
+        if area in trees and not ("setup_seconds" in entry and "seconds_per_mutant" in entry):
             mutants, stats = trees[area]
             shards = pack_own_shards(mutants, stats, timing.seconds_per_mutant, shard_minutes * 60)
             durations = stats.get("duration_by_test", {})

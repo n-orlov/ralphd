@@ -393,6 +393,34 @@ def test_a_plan_entrys_measured_seconds_per_mutant_overrides_the_test_maps_figur
     assert [(s["count"], s["mutant_seconds"]) for s in _shards(result, "spend")] == [(122, 300.0)]
 
 
+def test_an_area_with_measured_setup_and_rate_is_planned_from_them_whatever_its_test_map_measured(
+        tmp_path, capsys):
+    # Prepare's map is one coverage-traced run on whichever node it landed on: its seconds were 2-3x a shard's
+    # own clean pass, so the same area planned or was refused by node. An entry that states the area's measured
+    # setup (1,000 s) and seconds per mutant (60 s) sizes it alone: its 122 mutants do not fit one 7,200 s
+    # shard (1,000 + 122 x 60), so they are two of 61, whether the map's tests ran 1x, 10x or 100x as long.
+    root = _root(tmp_path)
+    manifests, _ = _long_tested_area(root, tmp_path)
+    plan = _plan_file(tmp_path / "plan.json", spend={"setup_seconds": 1000, "seconds_per_mutant": 60,
+                                                     "peak_rss_gb": 1})
+    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "absent.json"),
+              "--manifests", str(manifests), "--areas", "spend", "--shard-minutes", "120")
+    stats_file = manifests / "spend" / "mutants" / "mutmut-stats.json"
+    stats = json.loads(stats_file.read_text())
+    seen = []
+    for scale in (1, 10, 100):
+        scaled = dict(stats, duration_by_test={t: s * scale for t, s in stats["duration_by_test"].items()})
+        stats_file.write_text(json.dumps(scaled))
+        result = _run(root, tmp_path, capsys, *common)
+        area = result["areas"]["spend"]
+        assert (area["setup_seconds"], area["setup_source"]) == (1000.0, "plan")
+        assert (area["seconds_per_mutant"], area["seconds_per_mutant_source"]) == (60.0, "plan")
+        seen.append([(s["start"], s["count"], s["expected_seconds"]) for s in _shards(result, "spend")])
+    assert seen[0] == seen[1] == seen[2]
+    assert [(start, count) for start, count, _ in seen[0]] == [(0, 61), (61, 61)]
+    assert all(expected == 1000 + 61 * 60 for _, _, expected in seen[0])
+
+
 def _brute_fewest(mutants: list[dict], stats: dict, per: float, limit: float) -> float:
     """The fewest contiguous shards of `mutants` that hold at `limit`, by trying every cut: each shard is charged
     its own covering tests (`shard_tests`) plus its runnable mutants times `per`, fits `limit`, and, when there

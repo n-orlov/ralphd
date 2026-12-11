@@ -500,7 +500,10 @@ changes the manifest: the same sampled ids, in the same order and area, however 
 
 A shard's mutant phase is its runnable mutants times the area's seconds per mutant. An area whose entry
 in `ci/mutation-plan.json` has a measured `seconds_per_mutant` (written by `plan --from` from a build) is
-charged that. An area without one is charged the figure its test map gives: a mutant runs its function's
+charged that, and when the entry also has the measured `setup_seconds` the area is planned from those two
+figures alone, each shard paying the entry's setup: the test map's seconds come from one coverage-traced run
+under eight workers on whichever node Prepare landed on, two to three times a shard's own serial clean
+pass and different on every node, so they never override a measurement. An area without one is charged the figure its test map gives: a mutant runs its function's
 covering tests in one pytest process that stops at the first failure, so a survivor runs all of them and a
 killed mutant fewer, but which mutants will be killed is not known before the run, so every mutant is
 charged a survivor's run, the recorded seconds of all its covering tests plus 30 s for the process itself
