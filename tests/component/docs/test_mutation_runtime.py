@@ -625,7 +625,8 @@ def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_end
         "only its output, exited between two looks, its tests passed": (to_output, 65536, "sys.exit(0)", 3600.0, ("timeout", 0)),
         "only its output, killed by the look while it runs": (to_output, 65536, hang, 0.01, ("timeout", None)),
         "over the cap, then failed by a full disk": (to_tmpdir, 65536, nospace + "sys.exit(1)", 3600.0, ("infrastructure", 1)),
-        "over the cap, a full disk, killed by the look": (to_tmpdir, 65536, nospace + "sys.stdout.flush(); " + hang, 0.01,
+        # the full disk is in its log before it goes over the cap: a look every 10 ms may kill it the moment it does
+        "over the cap, a full disk, killed by the look": (nospace + "sys.stdout.flush(); " + to_tmpdir, 65536, hang, 0.01,
                                                           ("infrastructure", None)),
         "under the cap, a test failed": (to_tmpdir, 1024, "sys.exit(1)", 3600.0, ("killed", 1)),
         "under the cap, failed by a full disk": (to_tmpdir, 1024, nospace + "sys.exit(1)", 3600.0, ("infrastructure", 1)),
