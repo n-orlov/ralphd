@@ -316,6 +316,83 @@ def test_a_mapped_area_charges_each_shard_the_setup_of_its_own_covering_tests_an
     assert slices(held) == ids
 
 
+HEAVY, LIGHT = "ralphd.engine.pricing.x_heavy", "ralphd.engine.pricing_ledger.x_light"
+HEAVY_TESTS = ["tests/unit/test_caps.py::test_slow_a", "tests/unit/test_caps.py::test_slow_b"]
+LIGHT_TESTS = ["tests/component/spend/test_ledger.py::test_quick"]
+
+
+def _long_tested_area(root: Path, tmp_path: Path) -> tuple[Path, list[str]]:
+    """A mapped `spend` whose mutants' covering tests are recorded as long: 60 mutants of a function whose two
+    tests take 300 s each and 60 of one whose test takes 60 s, plus a string-literal-only mutant and one no test
+    covers (neither is run, so neither is in the estimate). The test-map figure is a survivor's run per mutant,
+    its tests plus RUN_OVERHEAD_SECONDS, over six children: (60 x (600 + 30) + 60 x (60 + 30)) / 120 / 6 = 60 s."""
+    (root / "src" / "ralphd" / "engine" / "pricing_ledger.py").write_text("def light():\n    return 1\n")
+    mutants = [{"id": f"{HEAVY}__mutmut_{i}", "string_literal": False} for i in range(1, 61)]
+    mutants.append({"id": f"{HEAVY}__mutmut_61", "string_literal": True})
+    mutants += [{"id": f"{LIGHT}__mutmut_{i}", "string_literal": False} for i in range(1, 61)]
+    mutants.append({"id": "ralphd.engine.pricing.x_never__mutmut_1", "string_literal": False})
+    manifests = tmp_path / "mutation"
+    (manifests / "spend" / "mutants").mkdir(parents=True)
+    (manifests / "spend" / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
+    (manifests / "spend" / "mutants" / "mutmut-stats.json").write_text(json.dumps({
+        "tests_by_mangled_function_name": {HEAVY: HEAVY_TESTS, LIGHT: LIGHT_TESTS},
+        "duration_by_test": {HEAVY_TESTS[0]: 300.0, HEAVY_TESTS[1]: 300.0, LIGHT_TESTS[0]: 60.0}}))
+    return manifests, [m["id"] for m in mutants]
+
+
+def test_a_mapped_area_without_a_measured_rate_is_charged_its_covering_tests_durations_and_splits(
+        tmp_path, capsys):
+    # PRD A.3: an area with no entry uses the covering tests' durations. One shard of this area would be its
+    # 660 s of tests plus 120 runnable mutants x 60 s = 7,860 s, over 120 min, so it splits in two; at the flat
+    # 2 s a mutant it would be 660 + 240 s, one shard.
+    root = _root(tmp_path)
+    manifests, ids = _long_tested_area(root, tmp_path)
+    manifest_bytes = (manifests / "spend" / "manifest.json").read_bytes()
+    plan = _plan_file(tmp_path / "plan.json", spend={"peak_rss_gb": 1})  # an entry with no seconds_per_mutant
+    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "absent.json"),
+              "--manifests", str(manifests), "--areas", "spend")
+
+    result = _run(root, tmp_path, capsys, *common, "--shard-minutes", "120")
+    area = result["areas"]["spend"]
+    expected = (60 * (600 + mutation.RUN_OVERHEAD_SECONDS) + 60 * (60 + mutation.RUN_OVERHEAD_SECONDS)) / 120 / 6
+    assert (area["seconds_per_mutant"], area["seconds_per_mutant_source"]) == (expected, "covering tests")
+    assert expected == 60.0 and area["seconds_per_mutant"] != mutation.FALLBACK_SECONDS_PER_MUTANT
+    shards = _shards(result, "spend")
+    assert len(shards) == 2, shards
+    for shard in shards:
+        assert shard["mutant_seconds"] == shard["runnable"] * 60.0
+        assert shard["expected_seconds"] <= 120 * 60
+        assert shard["mutant_seconds"] >= 3 * shard["setup_seconds"]
+    assert sum(s["runnable"] for s in shards) == 120
+
+    # The split plan runs the manifest's own ids in its own order, and planning leaves the manifest as it was.
+    assert [i for s in shards for i in ids[s["start"]:s["start"] + s["count"]]] == ids
+    assert (manifests / "spend" / "manifest.json").read_bytes() == manifest_bytes
+
+    # Longer covering tests make a dearer mutant: with the heavy function's tests at 450 s each the figure rises
+    # by 60 x 300 / 120 / 6 = 25 s, and each shard is charged it.
+    stats_file = manifests / "spend" / "mutants" / "mutmut-stats.json"
+    stats = json.loads(stats_file.read_text())
+    stats["duration_by_test"].update({HEAVY_TESTS[0]: 450.0, HEAVY_TESTS[1]: 450.0})
+    stats_file.write_text(json.dumps(stats))
+    longer = _run(root, tmp_path, capsys, *common, "--shard-minutes", "120")
+    assert longer["areas"]["spend"]["seconds_per_mutant"] == 85.0
+    assert [s["mutant_seconds"] for s in _shards(longer, "spend")] == [
+        s["runnable"] * 85.0 for s in _shards(longer, "spend")]
+
+
+def test_a_plan_entrys_measured_seconds_per_mutant_overrides_the_test_maps_figure(tmp_path, capsys):
+    root = _root(tmp_path)
+    manifests, _ = _long_tested_area(root, tmp_path)
+    plan = _plan_file(tmp_path / "plan.json", spend={"seconds_per_mutant": 2.5, "peak_rss_gb": 1})
+    result = _run(root, tmp_path, capsys, "--plan", str(plan), "--shard-plan", str(tmp_path / "absent.json"),
+                  "--manifests", str(manifests), "--areas", "spend", "--shard-minutes", "120")
+    area = result["areas"]["spend"]
+    assert (area["seconds_per_mutant"], area["seconds_per_mutant_source"]) == (2.5, "plan")
+    # 660 s of tests plus 120 runnable mutants x 2.5 s: one shard
+    assert [(s["count"], s["mutant_seconds"]) for s in _shards(result, "spend")] == [(122, 300.0)]
+
+
 def _brute_fewest(mutants: list[dict], stats: dict, per: float, limit: float) -> float:
     """The fewest contiguous shards of `mutants` that hold at `limit`, by trying every cut: each shard is charged
     its own covering tests (`shard_tests`) plus its runnable mutants times `per`, fits `limit`, and, when there

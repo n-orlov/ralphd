@@ -498,6 +498,17 @@ that file's tests. The planner searches every cut of the manifest for the fewest
 only when no split holds, and the refusal names the least target at which one does. The plan never
 changes the manifest: the same sampled ids, in the same order and area, however the area is split.
 
+A shard's mutant phase is its runnable mutants times the area's seconds per mutant. An area whose entry
+in `ci/mutation-plan.json` has a measured `seconds_per_mutant` (written by `plan --from` from a build) is
+charged that. An area without one is charged the figure its test map gives: a mutant runs its function's
+covering tests in one pytest process that stops at the first failure, so a survivor runs all of them and a
+killed mutant fewer, but which mutants will be killed is not known before the run, so every mutant is
+charged a survivor's run, the recorded seconds of all its covering tests plus 30 s for the process itself
+(`RUN_OVERHEAD_SECONDS`: starting, importing the mutated tree, collecting). A shard runs six children at
+most, so a mutant's share of the shard's wall time is that serial time over six, and the area's figure is
+the mean over its runnable mutants (`seconds_per_mutant_source` `covering tests` in the plan). An area
+that heavy functions dominate is therefore split into more shards than a light one of the same size.
+
 ### The paired check with `BEFORE`
 
 A change to tests or to an area's source is judged by what it does to the kill rate, so a build can be

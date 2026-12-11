@@ -103,9 +103,15 @@ is charged the area's setup, from the plan entry, else the fallback below.
 Expected times come from `ci/mutation-plan.json`, per area `setup_seconds`, `seconds_per_mutant`
 and `peak_rss_gb` (the peak resident size of one mutmut child). An area with no entry falls back:
 setup is the recorded seconds of its covering tests (the area's `tests/component/<area>/` modules
-and the unit modules that import its source) in `ci/shard-plan.json`, seconds per mutant is 2,
-and a child is 2.5 GB. Where each value came from (`plan`, `fallback`, or for a setup set up per
-shard `covering tests`) is part of the output, a
+and the unit modules that import its source) in `ci/shard-plan.json`, and a child is 2.5 GB. A
+mapped area with no measured `seconds_per_mutant` is charged the figure its test map gives
+(`derived_seconds_per_mutant`): every runnable mutant is charged a survivor's run, the recorded
+seconds of all its function's covering tests (a killed mutant stops at its first failing test, but
+which mutants are killed is not known before the run) plus `RUN_OVERHEAD_SECONDS` (30) for the
+pytest process, over the six children a shard runs at most; the area's figure is the mean of that
+over its runnable mutants. Only an area planned without its test map takes the stated 2 s per
+mutant. Where each value came from (`plan`, `fallback`, or `covering tests` for a setup set up
+per shard and for a seconds per mutant from the test map) is part of the output, a
 JSON document on stdout (or `--out`) with the areas and the flat list of shards (`id`, `area`,
 `start`, `count`, expected seconds). A budget that cannot hold both rules -- a setup that leaves
 no room for one mutant, or shards that fit only with a mutant phase under three times the
@@ -308,8 +314,13 @@ SHARD_PLAN_FILE = "ci/shard-plan.json"
 SHARD_MINUTES_ENV = "SHARD_MINUTES"
 DEFAULT_SHARD_MINUTES = 120
 PLAN_SCHEMA = 1
-# The stated fallbacks of an area with no entry in ci/mutation-plan.json.
+# The stated fallbacks of an area with no entry in ci/mutation-plan.json. FALLBACK_SECONDS_PER_MUTANT serves
+# only an area planned without its test map; a mapped area's seconds per mutant comes from its covering tests
+# (`derived_seconds_per_mutant`).
 FALLBACK_SECONDS_PER_MUTANT = 2.0
+# One mutant run's own serial cost besides its tests' recorded seconds: a pytest process starting, importing the
+# mutated tree and collecting its tests' modules, on a slow mutation node (what the nodes measure is 20-30 s).
+RUN_OVERHEAD_SECONDS = 30.0
 FALLBACK_PEAK_RSS_GB = 2.5
 FALLBACK_PEAK_DISK_GB = 6.0  # the disk one shard is expected to hold at its peak: a prepared tree and six runs of the heaviest test, with headroom
 DISK_HEADROOM = 1.5  # `plan --from` states a measured disk peak this many times over
@@ -1685,8 +1696,32 @@ def read_plan(path: Path) -> dict:
     return plan
 
 
-def area_timing(root: Path, area: str, plan: Mapping, shard_plan: Mapping) -> AreaTiming:
-    """The expected times of an area: its plan entry, else the stated fallbacks."""
+def derived_seconds_per_mutant(mutants: Sequence[Mapping], stats: Mapping) -> float | None:
+    """The expected wall seconds per mutant of a mapped area that has no measured figure, from its test map.
+
+    The model: a mutant's run is a pytest process over its function's covering tests (`run_mutant`, `-x`).
+    A survivor runs every one of them; a killed mutant stops at its first failing test, but which mutants
+    will be killed is not known before the run, so every mutant is charged a survivor's run: the recorded
+    seconds of all its covering tests (the test map's `duration_by_test`), plus RUN_OVERHEAD_SECONDS for
+    the process itself. A shard runs its mutants in `max_children` children at once, at most CHILD_RANGE's
+    top, so a mutant's share of the shard's wall time is its serial seconds over that many children. The
+    figure is the mean of that over the area's runnable mutants (not string-literal-only, some test runs
+    their function): the sampled manifest's own mix of light and heavy functions. None when no mutant of
+    the area is runnable."""
+    by_function, durations = stats.get("tests_by_mangled_function_name", {}), stats.get("duration_by_test", {})
+    runnable, _ = shard_tests(mutants, by_function)
+    if not runnable:
+        return None
+    serial = sum(RUN_OVERHEAD_SECONDS + sum(durations.get(t, 0.0) for t in by_function[function_of(m["id"])])
+                 for m in runnable)
+    return round(serial / len(runnable) / CHILD_RANGE[1], 3)
+
+
+def area_timing(root: Path, area: str, plan: Mapping, shard_plan: Mapping,
+                tree: tuple[Sequence[Mapping], Mapping] | None = None) -> AreaTiming:
+    """The expected times of an area: its plan entry, else, for seconds per mutant, the figure its test map
+    gives (`tree`: its manifest's mutants and its test map; `derived_seconds_per_mutant`), else the stated
+    fallbacks."""
     entry = plan.get("areas", {}).get(area) or {}
     if "setup_seconds" in entry:
         setup, setup_source = float(entry["setup_seconds"]), "plan"
@@ -1694,8 +1729,11 @@ def area_timing(root: Path, area: str, plan: Mapping, shard_plan: Mapping) -> Ar
         seconds = recorded_module_seconds(shard_plan)
         modules = covering_modules(root, area, sorted(seconds))
         setup, setup_source = round(sum(seconds[m] for m in modules), 3), "fallback"
+    derived = None if tree is None or "seconds_per_mutant" in entry else derived_seconds_per_mutant(*tree)
     if "seconds_per_mutant" in entry:
         per, per_source = float(entry["seconds_per_mutant"]), "plan"
+    elif derived is not None:
+        per, per_source = derived, "covering tests"
     else:
         per, per_source = FALLBACK_SECONDS_PER_MUTANT, "fallback"
     if "peak_rss_gb" in entry:
@@ -1960,7 +1998,7 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
     trees = trees or {}
     areas, flat = {}, []
     for area in sorted(counts):
-        timing = area_timing(root, area, plan, shard_plan)
+        timing = area_timing(root, area, plan, shard_plan, trees.get(area))
         setup, setup_source = timing.setup_seconds, timing.setup_source
         if area in trees:
             mutants, stats = trees[area]

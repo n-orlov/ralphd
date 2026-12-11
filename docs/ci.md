@@ -951,7 +951,10 @@ is smaller (then it is one shard). Prepare has mapped every area, so each shard 
 its area's manifest and its setup is the seconds of its own runnable mutants' covering tests, the set its
 clean pass runs, never the whole area's: splitting an area does not repeat the area's whole clean pass in
 every shard. The planner tries every cut of the manifest, not only the most even one, so it takes the
-fewest slices that hold both rules whenever any split does. The manifest and its sampled ids are the
+fewest slices that hold both rules whenever any split does. A mutant costs the area's measured seconds per
+mutant when `ci/mutation-plan.json` has one, else the figure from its test map: the seconds of its
+function's covering tests plus a run's own overhead, over the six children a shard runs at most (every
+mutant charged as a survivor; [Testing](testing.md#triggering-a-build) states the model). The manifest and its sampled ids are the
 same however the area is split. A target at which no split holds is refused with the least target
 that would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
 its own limits and never takes them by hand: mutmut's children are the node's memory (the cgroup limit, else
