@@ -77,9 +77,13 @@ as the pipeline's Prepare leaves it, and no `--count` is given for it) is set up
 is a contiguous slice of the manifest, and its setup is the seconds (the test map's
 `duration_by_test`) of the covering tests of its own runnable mutants, which is exactly the set its
 clean pass runs, not the area's whole covering set. Its mutant phase is its runnable mutants (a
-string-literal-only or uncovered mutant is never run) times seconds per mutant. The slices are the
-fewest that fit, as even as contiguous slices allow, so that a slice of one file's functions pays for
-that file's tests only; the manifest, its ids, its order and the sample are never changed. Each shard
+string-literal-only or uncovered mutant is never run) times seconds per mutant. The planner tries
+every cut of the manifest, not only the most even one: the slices are the fewest whose shards all
+hold both rules (each fits the target, and each mutant phase is at least three times its own setup),
+with the longest as short as such slices allow, so that a slice of one file's functions pays for
+that file's tests only. A target is refused only when no split of the manifest holds, and the least
+target it names is the least, to a tenth of a minute, at which one does. The manifest, its ids, its
+order and the sample are never changed. Each shard
 in the output then also has `runnable` and `covering_tests`, and the area's `setup_seconds` is its
 whole covering set (`setup_source` `covering tests`). Any other area is split evenly and every shard
 is charged the area's setup, from the plan entry, else the fallback below.
@@ -1638,49 +1642,114 @@ def shard_tests(mutants: Sequence[Mapping], by_function: Mapping[str, Sequence[s
     return runnable, covering
 
 
-def _own_starts(tests: Sequence, durations: Mapping[str, float], per: float, limit: float) -> list[int] | None:
-    """The starts of the fewest contiguous shards, in manifest order, whose own setup (the seconds of the
-    covering tests of their runnable mutants) plus their runnable mutants times `per` fit `limit`: a shard
-    takes mutants until the next runnable one would not fit. `tests[i]` is mutant i's covering tests, None
-    for a mutant that never runs (it costs nothing and stays with the shard before it). None when one
-    runnable mutant alone does not fit."""
-    starts, seen, setup, runnable, last = [0], set(), 0.0, 0, None
+def _own_blocks(tests: Sequence, durations: Mapping[str, float]) -> tuple[list[int], list[int], list[int], list[list[float]]]:
+    """The runnable mutants of an area, in manifest order, grouped into blocks: runs of consecutive runnable
+    mutants of one function (they share their covering tests). Returns each runnable mutant's manifest index,
+    each runnable mutant's block, each block's first runnable index, and `setups`: setups[b][a] (a <= b) is
+    the seconds of the union of the covering tests of blocks a..b, exactly (in microseconds, then seconds).
+    The union is taken by the last-occurrence rule: a test's seconds sit at the last block so far that it
+    covers, so the suffix sum from block a counts each test of blocks a..b once."""
+    positions, block_of, firsts, block_tests, last = [], [], [], [], None
     for index, mine in enumerate(tests):
         if mine is None:
             continue
-        new = () if mine is last else [t for t in set(mine) if t not in seen]
-        added = sum(durations.get(t, 0.0) for t in new)
-        if setup + added + per * (runnable + 1) > limit + 1e-9:
-            if runnable == 0:
-                return None
-            starts.append(index)
-            seen, setup, runnable = set(), 0.0, 0
-            new = set(mine)
-            added = sum(durations.get(t, 0.0) for t in new)
-            if added + per > limit + 1e-9:
-                return None
-        seen.update(new)
-        setup += added
-        runnable += 1
-        last = mine
-    return starts
+        if mine is not last:
+            firsts.append(len(positions))
+            block_tests.append(sorted(set(mine)))
+            last = mine
+        positions.append(index)
+        block_of.append(len(firsts) - 1)
+    weight, seen, setups = [0] * len(block_tests), {}, []
+    for block, mine in enumerate(block_tests):
+        for test in mine:
+            micro = round(durations.get(test, 0.0) * 1_000_000)
+            if test in seen:
+                weight[seen[test]] -= micro
+            weight[block] += micro
+            seen[test] = block
+        row, total = [0.0] * (block + 1), 0
+        for start in range(block, -1, -1):
+            total += weight[start]
+            row[start] = total / 1_000_000
+        setups.append(row)
+    return positions, block_of, firsts, setups
 
 
-def _own_balanced(tests: Sequence, durations: Mapping[str, float], per: float, limit: float) -> list[int] | None:
-    """`_own_starts` at `limit`, then at the least limit (to the second) that still needs no more shards, so
-    the shards are as even as contiguous slices of the manifest allow and the last is not a remainder."""
-    starts = _own_starts(tests, durations, per, limit)
-    if starts is None or len(starts) == 1:
-        return starts
-    low, high = 0.0, limit
-    while high - low > 1.0:
-        middle = (low + high) / 2
-        trial = _own_starts(tests, durations, per, middle)
-        if trial is not None and len(trial) <= len(starts):
-            high = middle
-        else:
-            low = middle
-    return _own_starts(tests, durations, per, high)
+def _own_cuts(blocks: tuple, per: float, limit: float) -> list[int] | None:
+    """The runnable starts of the fewest contiguous shards of an area's runnable mutants that hold at `limit`:
+    each shard's own setup (its blocks' covering tests) plus its runnable mutants times `per` fits `limit`, and,
+    when there are several shards, each runs a mutant phase of at least SETUP_MULTIPLE times its own setup.
+    An exact search over every cut, not a greedy fill: a breadth-first walk whose layer j is the runnable
+    positions that j shards can end at and no fewer can, kept as intervals (from the starts of one block, the
+    ends inside a later block form one interval). None when no split holds."""
+    positions, block_of, firsts, setups = blocks
+    count, eps = len(positions), 1e-6
+    if count == 0 or setups[-1][0] + count * per <= limit + eps:
+        return [0]
+    ends = firsts[1:] + [count]  # one past each block's last runnable index
+
+    def span(setup: float) -> tuple[int, int]:
+        """The fewest and most runnable mutants a shard set up in `setup` seconds may hold."""
+        return max(1, math.ceil(SETUP_MULTIPLE * setup / per - eps)), math.floor((limit - setup) / per + eps)
+
+    def contains(intervals: list[tuple[int, int]], value: int) -> bool:
+        return any(low <= value <= high for low, high in intervals)
+
+    layers, visited = [[(0, 0)]], [(0, 0)]
+    while not contains(layers[-1], count):
+        reached = []
+        for low, high in layers[-1]:
+            start = low
+            while start <= high:
+                first = block_of[start]
+                top = min(high, ends[first] - 1)  # the starts [start, top] all lie in block `first`
+                for last in range(first, len(firsts)):
+                    setup = setups[last][first]
+                    fewest, most = span(setup)
+                    if fewest > most or firsts[last] + 1 > top + most:
+                        break  # a later block only adds setup and distance
+                    end_low, end_high = max(firsts[last] + 1, start + fewest), min(ends[last], top + most)
+                    if end_low <= end_high:
+                        reached.append((end_low, end_high))
+                start = top + 1
+        merged = []
+        for low, high in sorted(reached):
+            if merged and low <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+            else:
+                merged.append((low, high))
+        fresh = []
+        for low, high in merged:  # a position fewer shards reach is never reached again
+            for seen_low, seen_high in visited:
+                if seen_high < low or seen_low > high:
+                    continue
+                if seen_low > low:
+                    fresh.append((low, seen_low - 1))
+                low = max(low, seen_high + 1)
+                if low > high:
+                    break
+            if low <= high:
+                fresh.append((low, high))
+        if not fresh:
+            return None
+        layers.append(fresh)
+        visited = sorted(visited + fresh)
+    cuts, end = [], count
+    for layer in reversed(layers[:-1]):  # walk back: each end has a start in the layer before
+        start = end - 1
+        while start >= 0:
+            setup, phase = setups[block_of[end - 1]][block_of[start]], (end - start) * per
+            if phase + setup > limit + eps:
+                start = -1
+                break
+            if contains(layer, start) and phase >= SETUP_MULTIPLE * setup - eps:
+                break
+            start -= 1
+        if start < 0:  # pragma: no cover - every position of a layer was reached from the layer before
+            raise AssertionError("shard search lost its way back")
+        cuts.append(start)
+        end = start
+    return cuts[::-1]
 
 
 def _own_shards(mutants: Sequence[Mapping], by_function: Mapping, durations: Mapping[str, float], per: float,
@@ -1701,40 +1770,49 @@ def _own_shards(mutants: Sequence[Mapping], by_function: Mapping, durations: Map
 def pack_own_shards(mutants: Sequence[Mapping], stats: Mapping, per: float, shard_seconds: float) -> list[dict]:
     """The shards of an area whose tree is mapped: contiguous slices of its manifest, each charged the setup of
     its OWN runnable mutants' covering tests (their seconds in the test map's `duration_by_test`, the set the
-    shard's clean pass runs) and its runnable mutants times `per`. The fewest shards that fit `shard_seconds`,
-    as even as the slices allow; the manifest, its ids and its order are never changed. A plan that would break
-    either rule -- a shard over the target, or one of several shards whose mutant phase is under 3x its own
-    setup -- is refused with the least target that holds, never emitted."""
+    shard's clean pass runs) and its runnable mutants times `per`. The fewest shards that hold, found by an
+    exact search over every cut of the manifest (`_own_cuts`), then at the least target (to the second) that
+    still needs no more shards, so the longest shard is as short as the slices allow; the manifest, its ids
+    and its order are never changed. A target at which no split holds -- every split has a shard over the
+    target, or one of several shards whose mutant phase is under 3x its own setup -- is refused with the
+    least target that holds, never emitted."""
     if not mutants:
         return []
+    if per <= 0:
+        raise GenerateError(f"{per:g} s per mutant: a shard plan needs a positive time per mutant")
     by_function, durations = stats.get("tests_by_mangled_function_name", {}), stats.get("duration_by_test", {})
     tests = [None if m.get("string_literal") else (by_function.get(function_of(m["id"])) or None)
              for m in mutants]
+    blocks = _own_blocks(tests, durations)
+    positions = blocks[0]
 
-    def holds(limit: float) -> list[dict] | None:
-        starts = _own_balanced(tests, durations, per, limit)
-        if starts is None:
-            return None
-        shards = _own_shards(mutants, by_function, durations, per, starts)
-        if len(shards) > 1 and any(s["mutant_seconds"] < SETUP_MULTIPLE * s["setup_seconds"] - 1e-9
-                                   for s in shards):
-            return None
-        return shards
+    def starts(cuts: list[int]) -> list[int]:
+        return [0] + [positions[cut] for cut in cuts[1:]]
 
-    shards = holds(shard_seconds)
-    if shards is not None:
-        return shards
+    cuts = _own_cuts(blocks, per, shard_seconds)
+    if cuts is not None:
+        if len(cuts) > 1:
+            low, high = 0.0, shard_seconds
+            while high - low > 1.0:
+                middle = (low + high) / 2
+                trial = _own_cuts(blocks, per, middle)
+                low, high = (low, middle) if trial is not None and len(trial) <= len(cuts) else (middle, high)
+            cuts = _own_cuts(blocks, per, high)
+        return _own_shards(mutants, by_function, durations, per, starts(cuts))
     whole = _own_shards(mutants, by_function, durations, per, [0])[0]
-    low, high = 0.0, max(whole["expected_seconds"], per) + 1.0  # one shard of the whole area always holds
+    low, high = 0.0, whole["expected_seconds"] + 1.0  # one shard of the whole area always holds
     while high - low > 1.0:
         middle = (low + high) / 2
-        low, high = (low, middle) if holds(middle) is not None else (middle, high)
-    least = math.ceil(high / 6) / 10
-    while holds(least * 60) is None:
+        low, high = (low, middle) if _own_cuts(blocks, per, middle) is not None else (middle, high)
+    least = math.ceil(high / 6) / 10  # the bisection ends within a second above the least: step to the tenth
+    while least > 0.1 and _own_cuts(blocks, per, round(least - 0.1, 1) * 60) is not None:
+        least = round(least - 0.1, 1)
+    while _own_cuts(blocks, per, least * 60) is None:
         least = round(least + 0.1, 1)
-    alone = _own_starts(tests, durations, per, shard_seconds) is None
+    alone = any(row[block] + per > shard_seconds + 1e-6 for block, row in enumerate(blocks[3]))
     why = ("one mutant's own covering tests leave room for no mutant" if alone else
-           f"the shards that fit would run a mutant phase under {SETUP_MULTIPLE}x their own setup")
+           f"no split of its manifest into shards that fit runs each shard's mutant phase at {SETUP_MULTIPLE}x "
+           f"its own setup or more")
     raise GenerateError(
         f"{len(mutants)} mutants at {per:g} s per mutant, each shard set up with its own covering tests, cannot "
         f"be planned in shards of {shard_seconds / 60:g} min: {why}; the least target that holds is {least:g} min")

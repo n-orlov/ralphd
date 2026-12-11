@@ -314,3 +314,96 @@ def test_a_mapped_area_charges_each_shard_the_setup_of_its_own_covering_tests_an
     held = _shards(_run(root, tmp_path, capsys, *common, "--shard-minutes", str(least)), "spend")
     assert all(s["expected_seconds"] <= least * 60 for s in held)
     assert slices(held) == ids
+
+
+def _brute_fewest(mutants: list[dict], stats: dict, per: float, limit: float) -> float:
+    """The fewest contiguous shards of `mutants` that hold at `limit`, by trying every cut: each shard is charged
+    its own covering tests (`shard_tests`) plus its runnable mutants times `per`, fits `limit`, and, when there
+    are several, runs a mutant phase of at least 3x its setup. Infinity when no split holds."""
+    by_function, seconds = stats["tests_by_mangled_function_name"], stats["duration_by_test"]
+
+    def cost(start: int, end: int) -> tuple[float, float]:
+        runnable, covering = mutation.shard_tests(mutants[start:end], by_function)
+        return sum(seconds[t] for t in covering), len(runnable) * per
+
+    setup, phase = cost(0, len(mutants))
+    if setup + phase <= limit + 1e-6:
+        return 1
+    fewest = {len(mutants): 0}
+    for start in range(len(mutants) - 1, -1, -1):
+        options = [1 + fewest[end] for end in range(start + 1, len(mutants) + 1)
+                   for setup, phase in [cost(start, end)]
+                   if setup + phase <= limit + 1e-6 and phase >= 3 * setup - 1e-6]
+        fewest[start] = min(options, default=float("inf"))
+    return fewest[0]
+
+
+def test_a_mapped_area_takes_a_split_that_holds_even_when_the_most_even_split_breaks_the_3x_rule(
+        tmp_path, capsys):
+    # 12 mutants at 600 s: nine of caps.py (its one test, 1,800 s) and three of the ledger (600 s). One shard is
+    # 2,400 + 7,200 s, over 120 min. The most even two-way split, 6 or 7 caps mutants first, runs a mutant phase
+    # under 3x its 1,800 s setup; the split after the ninth holds both rules: 1,800 + 5,400 s and 600 + 1,800 s.
+    root = _root(tmp_path)
+    (root / "src" / "ralphd" / "engine" / "pricing_ledger.py").write_text("def post():\n    return 1\n")
+    mutants = [{"id": f"{CAPS}__mutmut_{i}", "string_literal": False} for i in range(1, 10)]
+    mutants += [{"id": f"{LEDGER}__mutmut_{i}", "string_literal": False} for i in range(1, 4)]
+    manifests = tmp_path / "mutation"
+    (manifests / "spend" / "mutants").mkdir(parents=True)
+    (manifests / "spend" / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
+    stats = {"tests_by_mangled_function_name": {CAPS: ["tests/unit/test_caps.py::test_a"],
+                                                LEDGER: ["tests/unit/test_ledger.py::test_c"]},
+             "duration_by_test": {"tests/unit/test_caps.py::test_a": 1800.0,
+                                  "tests/unit/test_ledger.py::test_c": 600.0}}
+    (manifests / "spend" / "mutants" / "mutmut-stats.json").write_text(json.dumps(stats))
+    plan = _plan_file(tmp_path / "plan.json", spend={"seconds_per_mutant": 600, "peak_rss_gb": 1})
+    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "absent.json"),
+              "--manifests", str(manifests), "--areas", "spend")
+
+    shards = _shards(_run(root, tmp_path, capsys, *common, "--shard-minutes", "120"), "spend")
+    assert [(s["start"], s["count"]) for s in shards] == [(0, 9), (9, 3)]
+    assert [(s["setup_seconds"], s["mutant_seconds"]) for s in shards] == [(1800.0, 5400.0), (600.0, 1800.0)]
+
+    # Under 120 min no split holds (any shard with a caps mutant needs all nine to reach 3x its setup), and the
+    # least target the refusal names is the one that does hold, not a higher one.
+    err = _refused(root, tmp_path, capsys, *common, "--shard-minutes", "100")
+    assert "the least target that holds is 120 min" in err, err
+
+
+def test_the_mapped_planner_finds_the_fewest_shards_any_split_allows_and_refuses_only_when_none_holds():
+    """A seeded sweep of small mapped areas (functions with overlapping covering tests, string-literal and
+    uncovered mutants, manifests in and out of function order), each planned against every contiguous split of
+    its manifest: the planner takes the fewest shards any split allows, each holds both rules, the slices are
+    the manifest in order, and a refusal comes only when no split holds, naming a least target that plans
+    while a tenth of a minute less does not."""
+    import random
+
+    rng, refused = random.Random(41), 0
+    for case in range(1500):
+        tests = [f"tests/unit/test_t.py::test_{k}" for k in range(rng.randint(1, 6))]
+        seconds = {t: float(rng.choice([10, 50, 100, 300, 600, 1200])) for t in tests}
+        by_function = {f"ralphd.x.x_f{k}": rng.sample(tests, rng.randint(1, len(tests)))
+                       for k in range(rng.randint(1, 5))}
+        mutants = [{"id": f"{rng.choice([*by_function, 'ralphd.x.x_never'])}__mutmut_{k}",
+                    "string_literal": rng.random() < 0.1} for k in range(rng.randint(1, 14))]
+        if rng.random() < 0.7:
+            mutants.sort(key=lambda m: mutation.function_of(m["id"]))
+        per, limit = float(rng.choice([50, 100, 300, 600])), float(rng.choice([600, 1200, 2400, 3600, 7200]))
+        stats = {"tests_by_mangled_function_name": by_function, "duration_by_test": seconds}
+        fewest = _brute_fewest(mutants, stats, per, limit)
+        try:
+            shards = mutation.pack_own_shards(mutants, stats, per, limit)
+        except mutation.GenerateError as error:
+            assert fewest == float("inf"), (case, fewest, str(error))
+            least = float(str(error).rsplit("the least target that holds is ", 1)[1].split()[0])
+            assert _brute_fewest(mutants, stats, per, least * 60) < float("inf"), (case, least)
+            assert _brute_fewest(mutants, stats, per, (least - 0.1) * 60) == float("inf"), (case, least)
+            mutation.pack_own_shards(mutants, stats, per, least * 60)
+            refused += 1
+            continue
+        assert len(shards) == fewest, (case, fewest, shards)
+        assert [s["start"] for s in shards] == [0] + [s["start"] + s["count"] for s in shards[:-1]]
+        assert sum(s["count"] for s in shards) == len(mutants)
+        for shard in shards:
+            assert shard["expected_seconds"] <= limit + 0.1, (case, shard)
+            assert len(shards) == 1 or shard["mutant_seconds"] >= 3 * shard["setup_seconds"] - 0.1, (case, shard)
+    assert 0 < refused < 1500, "the sweep reaches both outcomes"

@@ -892,8 +892,10 @@ under three times its setup (mutmut's clean pass of the shard's covering tests),
 is smaller (then it is one shard). Prepare has mapped every area, so each shard is a contiguous slice of
 its area's manifest and its setup is the seconds of its own runnable mutants' covering tests, the set its
 clean pass runs, never the whole area's: splitting an area does not repeat the area's whole clean pass in
-every shard. The manifest and its sampled ids are the same however the area is split. A target that cannot hold that is refused with the least target that
-would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
+every shard. The planner tries every cut of the manifest, not only the most even one, so it takes the
+fewest slices that hold both rules whenever any split does. The manifest and its sampled ids are the
+same however the area is split. A target at which no split holds is refused with the least target
+that would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
 its own limits and never takes them by hand: mutmut's children are the node's memory (the cgroup limit, else
 `MemAvailable`) times 0.8 over the area's peak child memory, clamped to 1-6 (the plan's recorded figure; an
 area with none is sized by the peak of the shard's own clean pass, and only without either by the stated

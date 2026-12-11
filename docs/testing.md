@@ -492,8 +492,10 @@ serially, once, unmutated. The planner (`ci/mutation.py plan`) charges each shar
 a shard is a contiguous slice of the area's manifest, and its setup is the seconds of those tests in
 the test map, not the area's whole covering set. So an area split into several shards pays, in each
 of them, only for the tests of the functions it holds, and a slice of one file's functions pays for
-that file's tests. The plan never changes the manifest: the same sampled ids, in the same order and
-area, however the area is split.
+that file's tests. The planner searches every cut of the manifest for the fewest shards that all fit
+`SHARD_MINUTES` with a mutant phase of at least three times their own setup, so a target is refused
+only when no split holds, and the refusal names the least target at which one does. The plan never
+changes the manifest: the same sampled ids, in the same order and area, however the area is split.
 
 ### Reading the result
 
