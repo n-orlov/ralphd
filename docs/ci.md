@@ -878,9 +878,11 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   eight workers, which takes the repository-scanning tests past the gate's 120 s per-test bound, so
   the Prepare lane runs at a wait scale of 4 (`RALPHD_TEST_WAIT_SCALE`, the one way a slow agent gets
   more time) and every test keeps the bound it states; the mutants' own bound is computed from the clean
-  durations. With `BEFORE`, `generate` also takes `--changed-since` the before build's commit (resolved in the
-  checkout; a commit it does not hold fails the build, status 2, not retried), so every area's mutants include,
-  in full, those of the functions changed since. The prepared trees are stashed, one per area that has a mutant.
+  durations. With `BEFORE`, Prepare copies the before build's files again, mounts them read-only into the
+  lane, and `generate` takes `--before` that area's file and `--changed-since` its commit (resolved in the
+  checkout; a commit it does not hold fails the build, status 2, not retried): every area's mutants are exactly
+  the before file's ids, never a sample drawn again, plus, in full, those of the functions changed since. The
+  prepared trees are stashed, one per area that has a mutant.
 - **Shards** is one stage holding one parallel branch per shard, named by the shard id (`spend-01`,
   `distributed-02`). The shards are branches, not stages, because their number depends on the parameters.
   Each branch is a node of the mutation class, run with twoTries, that checks out the commit, unstashes its

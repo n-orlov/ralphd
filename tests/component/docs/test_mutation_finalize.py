@@ -1,8 +1,10 @@
 """The mutation pipeline's BEFORE wiring (`ci/mutation.Jenkinsfile`, docs/testing.md "Mutation testing"):
-what Prepare asks of `generate --changed-since`, what `before` checks of the earlier build's files, and what
+what Prepare asks of `generate --before`, what `before` checks of the earlier build's files, and what
 the Merge step's `finalize` archives and exits with. Everything runs over a small fixture repository under
 tmp_path (a before commit with functions `f` and `g`, an after working tree that changes only `g`) and
-recorded shard results: no mutant is run, no Jenkins is asked.
+recorded shard results: no mutant is run, no Jenkins is asked. The area is taken whole (`full`) or, with the
+sampling cutoff lowered to one mutant, as a seeded sample (`sampled`): there g's change moves the file's
+mutant count, so a sample drawn again at the after commit would take other mutants of f.
 """
 
 from __future__ import annotations
@@ -50,6 +52,20 @@ def _git(root: Path, *args: str) -> None:
                    cwd=root, check=True, capture_output=True)
 
 
+@pytest.fixture(params=["full", "sampled"])
+def sampling(request, monkeypatch):
+    """`sampled` lowers the cutoff so the fixture's one file is sampled (half of its mutants, rounded up)."""
+    if request.param == "sampled":
+        _lower_the_cutoff(monkeypatch)
+    return request.param
+
+
+def _lower_the_cutoff(monkeypatch) -> None:
+    real = mutation.sample_ids
+    monkeypatch.setattr(mutation, "FULL_LIMIT", 1)
+    monkeypatch.setattr(mutation, "sample_ids", lambda per_file, seed: real(per_file, seed, limit=1, fraction=0.5))
+
+
 @pytest.fixture
 def repo(tmp_path):
     """The before commit; the working tree holds the after source."""
@@ -77,8 +93,14 @@ def _shard(manifest: dict, outcome_of) -> dict:
                         for m in manifest["mutants"]]}
 
 
-def _before_file(repo: Path, tmp_path: Path, *, sha: str = "b" * 40) -> Path:
-    """The before build's mutation/spend.json: the before source's mutants, all killed."""
+def _head(repo: Path) -> str:
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def _before_file(repo: Path, tmp_path: Path) -> Path:
+    """The before build's mutation/spend.json at the before commit: its mutants, all killed."""
+    sha = _head(repo)
     at_before = tmp_path / "before-tree"
     subprocess.run(["git", "worktree", "add", "-q", str(at_before), "HEAD"], cwd=repo, check=True,
                    capture_output=True)
@@ -90,12 +112,12 @@ def _before_file(repo: Path, tmp_path: Path, *, sha: str = "b" * 40) -> Path:
     return path
 
 
-def _after(repo: Path, tmp_path: Path, outcome_of, *, since: bool = True) -> tuple[Path, Path, dict]:
-    """The after tree's manifest (the changed functions since the before commit included) and its one
-    shard result."""
+def _after(repo: Path, tmp_path: Path, outcome_of, *, before: Path | None) -> tuple[Path, Path, dict]:
+    """The after tree's manifest and its one shard result. With the before file, as Prepare asks for it:
+    that file's ids plus the functions changed since its commit (its sha, the default of --changed-since)."""
     (repo / AREA_FILE).write_text(AFTER_SOURCE)
     out = tmp_path / "after-out"
-    extra = ["--changed-since", "HEAD"] if since else []
+    extra = ["--before", str(before)] if before is not None else []
     assert mutation.main(["generate", "--area", "spend", "--sample", "1", *extra,
                           "--root", str(repo), "--out", str(out)]) == 0
     manifest = json.loads((out / "manifest.json").read_text())
@@ -115,13 +137,21 @@ def _finalize(tmp_path: Path, manifest: Path, shard: Path, before: Path | None, 
 # --- Merge: the paired comparison and the changed functions' own section ---------------------------
 
 
-def test_finalize_pairs_only_the_unchanged_function_and_scores_the_changed_one_apart(repo, tmp_path, capsys):
+def test_finalize_pairs_only_the_unchanged_function_and_scores_the_changed_one_apart(
+        sampling, repo, tmp_path, capsys):
     before = _before_file(repo, tmp_path)
     before_ids = {m["id"] for m in json.loads(before.read_text())["mutants"]}
-    manifest, shard, after = _after(repo, tmp_path, lambda i: "killed" if _function(i) == F else "survived")
+    manifest, shard, after = _after(repo, tmp_path, lambda i: "killed" if _function(i) == F else "survived",
+                                    before=before)
     f_ids = {m["id"] for m in after["mutants"] if _function(m["id"]) == F}
     g_ids = {m["id"] for m in after["mutants"] if _function(m["id"]) == G}
-    assert f_ids and g_ids and f_ids < before_ids
+    assert f_ids and g_ids and f_ids == {i for i in before_ids if _function(i) == F}, \
+        "f's mutants are exactly the before build's"
+    assert after["mode"] == ("sample" if sampling == "sampled" else "full")
+    if sampling == "sampled":  # a new draw over the after source would take other mutants of the unchanged f
+        redrawn = mutation.generate(repo, "spend", tmp_path / "redrawn", sample=1)
+        assert redrawn["mode"] == "sample" and after["seed"] == 1
+        assert {m["id"] for m in redrawn["mutants"] if _function(m["id"]) == F} != f_ids
     assert {m["id"] for m in after["mutants"] if _function(m["id"]) == G} != \
         {i for i in before_ids if _function(i) == G}, "the fixture's diff must change g's own mutants"
     assert after["changed_functions"] == [G], "the diff changes only g"
@@ -145,10 +175,10 @@ def test_finalize_pairs_only_the_unchanged_function_and_scores_the_changed_one_a
 
 
 def test_finalize_exits_nonzero_and_archives_the_comparison_when_the_unchanged_function_loses_kills(
-        repo, tmp_path, capsys):
+        sampling, repo, tmp_path, capsys):
     before = _before_file(repo, tmp_path)
     threshold = json.loads(before.read_text())["threshold_pp"]
-    manifest, shard, after = _after(repo, tmp_path, lambda i: "survived")
+    manifest, shard, after = _after(repo, tmp_path, lambda i: "survived", before=before)
     f_ids = sorted(m["id"] for m in after["mutants"] if _function(m["id"]) == F)
     assert 100.0 > threshold, "every f mutant lost is a drop of 100 pp: far beyond the before's threshold"
 
@@ -171,7 +201,7 @@ def test_finalize_passes_a_drop_that_the_before_threshold_covers_and_fails_one_t
     data = json.loads(before.read_text())
     f_scored = [m for m in data["mutants"] if _function(m["id"]) == F]
     assert len(f_scored) >= 2
-    manifest, shard, _ = _after(repo, tmp_path, lambda i: "killed")
+    manifest, shard, _ = _after(repo, tmp_path, lambda i: "killed", before=before)
     result = json.loads(shard.read_text())
     lost = min(m["id"] for m in result["mutants"] if _function(m["id"]) == F)
     for m in result["mutants"]:
@@ -195,65 +225,75 @@ def test_finalize_passes_a_drop_that_the_before_threshold_covers_and_fails_one_t
     assert json.loads(out.read_text())["comparison"]["verdict"] == "fail"
 
 
-def test_finalize_without_a_before_is_a_merge_and_writes_no_comparison(repo, tmp_path):
-    manifest, shard, _ = _after(repo, tmp_path, lambda i: "killed", since=False)
+def test_finalize_without_a_before_is_a_merge_and_refuses_a_before_whose_ids_differ(repo, tmp_path, capsys):
+    before = _before_file(repo, tmp_path)
+    # no --before for generate: a plain sample, g's ids differ between the two sources and nothing says g changed
+    manifest, shard, _ = _after(repo, tmp_path, lambda i: "killed", before=None)
     code, out = _finalize(tmp_path, manifest, shard, None)
     written = json.loads(out.read_text())
     assert code == 0 and "comparison" not in written and "changed_functions" not in written
     assert written["sha"] == "a" * 40
 
-
-def test_finalize_refuses_a_pair_whose_ids_differ_and_still_archives_the_result(repo, tmp_path, capsys):
-    before = _before_file(repo, tmp_path)
-    # no --changed-since: g's ids differ between the two sources and nothing says g changed
-    manifest, shard, _ = _after(repo, tmp_path, lambda i: "killed", since=False)
     code, out = _finalize(tmp_path, manifest, shard, before)
     assert code == 2
     assert "the mutant ids differ" in capsys.readouterr().err
     assert "comparison" not in json.loads(out.read_text()), "the area's own result is archived, without a verdict"
 
 
-# --- Prepare: the changed functions are generated in full ------------------------------------------
+# --- Prepare: the before build's ids, and the changed functions in full -----------------------------
 
 
-def test_every_mutant_of_a_function_changed_since_before_is_in_the_sample_whatever_the_sample_took(
-        repo, tmp_path, monkeypatch):
+def test_generate_refuses_a_pair_it_cannot_make_from_the_before_file(repo, tmp_path, capsys):
+    before = _before_file(repo, tmp_path)
     (repo / AREA_FILE).write_text(AFTER_SOURCE)
-    real = mutation.sample_ids
-    monkeypatch.setattr(mutation, "sample_ids", lambda per_file, seed: real(per_file, seed, limit=1))
-    plain = mutation.generate(repo, "spend", tmp_path / "plain", sample=1)
-    since = mutation.generate(repo, "spend", tmp_path / "since", sample=1, changed_since="HEAD")
-    everything = mutation.generate(repo, "spend", tmp_path / "all")
-    g_all = {m["id"] for m in everything["mutants"] if _function(m["id"]) == G}
+    # changed functions without the before file's ids: the sample would be drawn again
+    assert mutation.main(["generate", "--area", "spend", "--sample", "1", "--changed-since", "HEAD",
+                          "--root", str(repo), "--out", str(tmp_path / "o")]) == 2
+    assert "--changed-since needs --before" in capsys.readouterr().err
+    # a before id of the unchanged f that this commit does not make
+    data = json.loads(before.read_text())
+    f_one = next(m for m in data["mutants"] if _function(m["id"]) == F)
+    data["mutants"].append({**f_one, "id": F + "__mutmut_99"})
+    before.write_text(json.dumps(data))
+    assert mutation.main(["generate", "--area", "spend", "--before", str(before),
+                          "--root", str(repo), "--out", str(tmp_path / "o")]) == 2
+    err = capsys.readouterr().err
+    assert F + "__mutmut_99" in err and "cannot be paired" in err
 
-    assert {m["id"] for m in plain["mutants"]} < {m["id"] for m in everything["mutants"]}, "the sample is partial"
-    assert g_all - {m["id"] for m in plain["mutants"]}, "the sample alone leaves some of g's mutants out"
-    assert {m["id"] for m in since["mutants"] if _function(m["id"]) == G} == g_all
-    assert {m["id"] for m in plain["mutants"]} <= {m["id"] for m in since["mutants"]}
-    assert since["changed_functions"] == [G] and since["changed_since"] == "HEAD"
-    assert "changed_functions" not in plain
 
-
-def test_a_changed_since_text_is_read_as_a_diff_and_names_only_the_functions_it_changes(repo, tmp_path):
+def test_the_changed_functions_are_those_of_the_diff_and_those_of_a_before_file_that_left_the_area(
+        repo, tmp_path):
+    before = json.loads(_before_file(repo, tmp_path).read_text())
     (repo / AREA_FILE).write_text(AFTER_SOURCE)
     text = subprocess.run(["git", "diff", "-U0", "HEAD"], cwd=repo, check=True, capture_output=True,
                           text=True).stdout
-    manifest = mutation.generate(repo, "spend", tmp_path / "o", sample=1, changed_since_text=text)
+    manifest = mutation.generate(repo, "spend", tmp_path / "o", sample=1, changed_since_text=text, before=before)
     assert manifest["changed_functions"] == [G]
 
+    gone = "ralphd.engine.gone.x_h"
+    before["mutants"].append({"id": gone + "__mutmut_1", "file": "src/ralphd/engine/gone.py", "line": 1,
+                              "outcome": "killed"})
+    manifest = mutation.generate(repo, "spend", tmp_path / "o", before=before)
+    assert manifest["changed_functions"] == [gone, G], "the before id's function left the area with its file"
+    assert all(_function(m["id"]) != gone for m in manifest["mutants"])
 
-def test_a_changed_since_in_diff_mode_adds_the_functions_changed_since_it_to_those_changed_since_the_base(
+
+def test_a_before_in_diff_mode_keeps_its_ids_and_adds_the_functions_changed_since_its_commit(
         repo, tmp_path):
     (repo / AREA_FILE).write_text(AFTER_SOURCE.replace("return a - b", "return a - b - 1"))
-    only_f = "".join(subprocess.run(["git", "diff", "-U0", "HEAD"], cwd=repo, check=True, capture_output=True,
-                                    text=True).stdout)
-    assert only_f
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "second")
+    at_before = tmp_path / "before-tree"
+    subprocess.run(["git", "worktree", "add", "-q", str(at_before), "HEAD"], cwd=repo, check=True,
+                   capture_output=True)
+    first = mutation.generate(at_before, "spend", tmp_path / "before-out", diff="HEAD~1")
+    assert {_function(m["id"]) for m in first["mutants"]} == {F, G}
+    before = mutation.merge_results([_shard(first, lambda _id: "killed")], first, _head(repo))
     (repo / AREA_FILE).write_text(AFTER_SOURCE.replace("return a - b", "return a - b - 1").replace("b - 3", "b - 4"))
-    manifest = mutation.generate(repo, "spend", tmp_path / "o", diff="HEAD", changed_since="HEAD~1")
-    assert {_function(m["id"]) for m in manifest["mutants"]} == {F, G}
-    assert manifest["changed_functions"] == [G, F] or manifest["changed_functions"] == [F, G]
+    manifest = mutation.generate(repo, "spend", tmp_path / "o", diff="HEAD~1", before=before)
+    f_before = {m["id"] for m in first["mutants"] if _function(m["id"]) == F}
+    assert {m["id"] for m in manifest["mutants"] if _function(m["id"]) == F} == f_before
+    assert manifest["changed_functions"] == [G]
     assert manifest["mode"] == "diff"
 
 
@@ -309,7 +349,7 @@ def _code(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("//", "#")))
 
 
-def test_the_pipeline_fetches_the_before_files_in_validate_and_in_merge_and_hands_the_commit_to_prepare():
+def test_the_pipeline_fetches_the_before_files_hands_them_to_prepare_and_fails_only_after_archiving():
     code = _code(JENKINSFILE)
     assert re.search(r"copyArtifacts projectName: env\.JOB_NAME, selector: specific\(\(params\.BEFORE", code)
     assert "mutation/*.json" in code
@@ -317,13 +357,15 @@ def test_the_pipeline_fetches_the_before_files_in_validate_and_in_merge_and_hand
     assert "recordedBeforeSha()" in validate and "MUTATION_BEFORE_RECORDED" in validate
     prepare = code[code.index("def prepareAreas()"):code.index("def shardBound()")]
     assert "beforeShaInCheckout()" in prepare
+    assert "fetchBefore()" in prepare and "MUTATION_BEFORE_DIR=' + beforeDir" in prepare
+    assert "mutationLane(lane, PREPARE_MINUTES, beforeMount, 'prepare')" in prepare, \
+        "the lane reads the before files from a read-only mount"
     lane = code[code.index("def mutationLane("):code.index("def readPlanLines(")]
-    assert "MUTATION_BEFORE_SHA" in lane and "-e MUTATION_BEFORE_SHA" in lane
-    assert "--changed-since" in _code(PREPARE_SCRIPT) and "MUTATION_BEFORE_SHA" in _code(PREPARE_SCRIPT)
+    assert "MUTATION_BEFORE_SHA" in lane and "-e MUTATION_BEFORE_SHA" in lane and "-e MUTATION_BEFORE_DIR" in lane
+    script = _code(PREPARE_SCRIPT)
+    assert '--before "${MUTATION_BEFORE_DIR:?BEFORE has no fetched files}/$area.json"' in script
+    assert '--changed-since "$MUTATION_BEFORE_SHA"' in script
 
-
-def test_the_merge_step_finalizes_each_area_archives_and_only_then_fails_the_build():
-    code = _code(JENKINSFILE)
     merge = code[code.index("def mergeAreas()"):code.index("def reportRetries()")]
     assert "ci/mutation.py finalize" in merge and "--before mutation-before/mutation/" in merge
     assert "--sha ' + env.MUTATION_SHA" in merge

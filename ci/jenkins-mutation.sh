@@ -8,13 +8,15 @@
 #   MUTATION_AREAS, MUTATION_MODE (sample|diff), MUTATION_SEED, MUTATION_BASE (a commit, already
 #   resolved by the Jenkinsfile), MUTATION_SHARD_MINUTES            prepare
 #   MUTATION_BEFORE_SHA  (optional) the commit of the BEFORE build  prepare
+#   MUTATION_BEFORE_DIR  (with it) that build's archived mutation/  prepare
 #   MUTATION_INPUT   the directory holding the prepared area trees  shard
 #
 #   prepare  Generates every area's mutants (`ci/mutation.py generate`, a sample or the changed
 #            functions), makes each area's tree runnable with one test map (one coverage run over the
 #            unit and component layers, shared by every area: `ci/mutation.py map`; with
-#            MUTATION_BEFORE_SHA set, every area's manifest also holds, in full, the mutants of the
-#            functions changed since that commit: `generate --changed-since`) and packs the
+#            MUTATION_BEFORE_SHA set, every area's manifest holds exactly the before build's mutant ids
+#            and, in full, the mutants of the functions changed since that commit: `generate --before
+#            <area file> --changed-since`) and packs the
 #            mutants into shards (`ci/mutation.py plan`). Leaves mutation/<area>/ (the tree and its
 #            manifest) and mutation/plan.json and mutation/plan.lines (one tab-separated line per shard: id, area,
 #            start, count, expected seconds, peak disk in GB, which the Jenkinsfile reads and the log shows).
@@ -53,12 +55,14 @@ case "$step" in
     else
       selection=(--sample "${MUTATION_SEED:?MODE=sample has no SEED}")
     fi
-    if [ -n "${MUTATION_BEFORE_SHA:-}" ]; then
-      selection+=(--changed-since "$MUTATION_BEFORE_SHA")
-    fi
     first=""
     for area in "${areas[@]}"; do
-      "$py" ci/mutation.py generate --area "$area" "${selection[@]}" --out "mutation/$area" >&2
+      paired=()
+      if [ -n "${MUTATION_BEFORE_SHA:-}" ]; then
+        paired=(--before "${MUTATION_BEFORE_DIR:?BEFORE has no fetched files}/$area.json" \
+                --changed-since "$MUTATION_BEFORE_SHA")
+      fi
+      "$py" ci/mutation.py generate --area "$area" "${selection[@]}" "${paired[@]}" --out "mutation/$area" >&2
       count=$("$py" -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["mutants"]))' \
         "mutation/$area/manifest.json")
       if [ "$count" -eq 0 ]; then

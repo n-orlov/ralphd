@@ -11,8 +11,8 @@
 //   Prepare   one node of the mutation class: every area's mutants (a sample, or the functions changed since
 //             BASE), one test map for all of them, and the shards (ci/mutation.py plan); the prepared trees
 //             are stashed. With BEFORE, the before build's mutation/<area>.json files are fetched first
-//             (ci/mutation.py before names their commit), and every area's mutants also include, in full,
-//             those of the functions changed since that commit
+//             (ci/mutation.py before names their commit), and every area's mutants are exactly the before
+//             file's ids plus, in full, those of the functions changed since that commit
 
 //   Shards    PARALLEL: one branch per shard, each on a node of the mutation class, run with twoTries
 //   Merge     one scored mutation/<area>.json per area (ci/mutation.py finalize), archived. With BEFORE each
@@ -401,7 +401,7 @@ def mutationLane(String lane, int minutes, String extraOptions, String step) {
            'BUILD_TAG=' + env.BUILD_TAG + '-' + lane, 'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-' + lane,
            'GIT_COMMIT=' + env.MUTATION_SHA]) {
     sh 'ci/jenkins-lane.sh ' + lane + ' ' + minutes + ' "$PY_IMAGE" --pids-limit=4096 ' + extraOptions +
-       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_BEFORE_SHA -e MUTATION_SHARD_MINUTES -e MUTATION_INPUT' +
+       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_BEFORE_SHA -e MUTATION_BEFORE_DIR -e MUTATION_SHARD_MINUTES -e MUTATION_INPUT' +
        ' -- ci/jenkins-mutation.sh ' + step
   }
 }
@@ -463,12 +463,19 @@ def prepareAreas() {
                     'git rev-parse --verify -q "origin/$MUTATION_BASE_REF^{commit}"').trim()
         }
       }
+      // With BEFORE, the lane reads the before build's files from this node's copy, mounted read-only:
+      // generate takes exactly their mutant ids (never a sample drawn again) plus the changed functions.
+      def beforeDir = ''
+      def beforeMount = ''
       if (env.MUTATION_BEFORE_RECORDED) {
         env.MUTATION_BEFORE_SHA = beforeShaInCheckout()
+        fetchBefore()
+        beforeDir = pwd() + '/mutation-before/mutation'
+        beforeMount = '-v ' + beforeDir + ':' + beforeDir + ':ro'
       }
       withEnv(['WHEELHOUSE=' + wheelhouse(), 'MUTATION_BASE_SHA=' + base, 'MUTATION_INPUT=',
-               'RALPHD_TEST_WAIT_SCALE=' + PREPARE_WAIT_SCALE]) {
-        mutationLane(lane, PREPARE_MINUTES, '', 'prepare')
+               'MUTATION_BEFORE_DIR=' + beforeDir, 'RALPHD_TEST_WAIT_SCALE=' + PREPARE_WAIT_SCALE]) {
+        mutationLane(lane, PREPARE_MINUTES, beforeMount, 'prepare')
       }
       def made = '.lanes/' + lane + '/src/mutation'
       def shards = readPlanLines(readFile(made + '/plan.lines'))

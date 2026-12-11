@@ -455,8 +455,9 @@ What is mutated and what counts:
 
 `MODE=sample` (the default) takes every mutant of an area of at most 3,000 mutants, and otherwise a
 file-stratified 20 % (every file with a mutant is represented, chosen by a generator seeded with
-`SEED` and the file's path). The same seed over the same source gives the same ids, so two builds can
-be paired. `MODE=diff` takes no seed and no sample: it generates and scores only the mutants inside
+`SEED` and the file's path). The same seed over the same source gives the same ids. Over changed
+source it is another draw (a file whose mutant count changed is sampled anew), so a paired build never
+draws again: it takes the before build's own ids ("The paired check with `BEFORE`", below). `MODE=diff` takes no seed and no sample: it generates and scores only the mutants inside
 the functions that `git diff BASE` changed in the area's files, which is the scoped check for a small
 change (a function changed when a line added to it lies in its new span, or a line removed from it lay
 in its span in the base).
@@ -508,11 +509,14 @@ stage, naming the file and the seed). The build then does four things beyond an 
   `ci/mutation.py before` reads the commit those files record (`sha`). A `BEFORE` build that lacks one of the
   areas, records no commit (a build of before the pipeline wrote it), has files of two commits or took another
   sample fails the build here, in seconds, not after the hours of mutants.
-- **Prepare** generates, in diff mode (`generate --changed-since <that commit>`), the mutants of every
-  function that changed between that commit and `SHA`, in full, and adds them to each area's mutants (a
-  sampled area's other mutants are the same ids as before). They run in the same shards as the rest and are
-  named in the manifest's `changed_functions`, so the same build scores them. The commit must be in the
-  checkout: `BEFORE` names a build of an earlier commit of the branch.
+- **Prepare** takes, for each area, exactly the mutant ids of the `BEFORE` build's file, never a sample
+  drawn again (`generate --before <the file> --changed-since <that commit>`): a seeded sample of a file
+  whose mutant count changed would take other mutants of the functions that did not change, and they could
+  not be paired. To them it adds, generated in diff mode, the mutants of every function that changed between
+  that commit and `SHA`, in full. They run in the same shards as the rest and are named in the manifest's
+  `changed_functions` (with the functions of a before file that left the area), so the same build scores
+  them. A before id outside those functions that `SHA` does not generate is refused there. The commit must be
+  in the checkout: `BEFORE` names a build of an earlier commit of the branch.
 - **Merge** runs `ci/mutation.py finalize` for each area: it merges the shard results into
   `mutation/<area>.json` and compares them with the `BEFORE` build's file of that area, then archives the file
   with the comparison under its key `comparison`. The pair is the mutants scored (killed or survived) on both
