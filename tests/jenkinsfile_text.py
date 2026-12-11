@@ -29,7 +29,8 @@ def _close_of(text: str, open_at: int) -> int:
 def _without_docker_auth(code: str) -> str:
     """The pipeline as the structure checks read it: the Docker Hub login (withDockerAuth, authNode)
     is a transparent wrapper, checked on its own (test_docker_hub_login_*), so the helpers' definitions
-    go, `script { withDockerAuth { body } }` is `body` and `authNode(` is `node(`."""
+    go, `script { withDockerAuth { body } }` is `body`, `authNode(<label>, {})` is `node(<label>)` and any
+    other `authNode(` is `node(`, its placed hook kept as the call's second argument."""
     for name in AUTH_HELPERS:
         m = re.search(r"\ndef " + name + r"\([^)]*\) \{", code)
         if m:
@@ -42,6 +43,9 @@ def _without_docker_auth(code: str) -> str:
         outer_close = _close_of(code, m.start() + code[m.start():].index("{"))
         body = "\n".join(l[4:] if l.startswith("    ") else l for l in code[m.end():inner_close].rstrip(" \t").split("\n"))
         code = code[:m.start()] + body + code[outer_close + 1:].removeprefix("\n")
+    # A node block with no placed hook (`authNode(<label>, {}) {`) reads as `node(<label>) {`; onAgent's hook,
+    # which notes the node before the login, stays in the call (`node(asks[i], { ... }) {`), so the order is read.
+    code = re.sub(r"\bauthNode\(([^\n]*?), \{\}\) \{", r"node(\1) {", code)
     return code.replace("authNode(", "node(")
 
 

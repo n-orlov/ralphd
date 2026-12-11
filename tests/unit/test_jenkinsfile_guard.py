@@ -878,7 +878,7 @@ def check_notify_last(jenkinsfile: Path) -> list[str]:
     # Besides the message: its node (whose workspace authNode removes after it, last of all) and the checkout
     # its commit subject is read from, which never stops the message.
     elif any(not (c.startswith("def ") or c.startswith("extra:") or c.startswith("node(agentLabel())")
-                  or c.startswith("authNode(agentLabel())") or c in ("try {", "checkout scm", "} catch (err) {")
+                  or c.startswith("authNode(agentLabel(), {})") or c in ("try {", "checkout scm", "} catch (err) {")
                   or c.startswith("echo 'no checkout for the Telegram message"))
              for c in calls[:first] + calls[first + 1:]):
         problems.append(f"notifyTelegram is not the last thing in post {{ cleanup }}: {calls}")
@@ -1594,14 +1594,14 @@ def test_docker_hub_login_is_a_pull_only_wrapper_every_node_goes_through():
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("login-outside-the-helper", "def authNode(String label, Closure body) {",
-     "def stray() { sh 'docker login' }\ndef authNode(String label, Closure body) {"),
+    ("login-outside-the-helper", "def authNode(String label, Closure placed, Closure body) {",
+     "def stray() { sh 'docker login' }\ndef authNode(String label, Closure placed, Closure body) {"),
     ("config-never-removed", "rm -rf \"$DOCKER_AUTH_CFG\" || true", "true"),
     ("login-script-dropped", "script: 'ci/jenkins-docker-login.sh'", "script: 'true'"),
     ("abort-swallowed", "FlowInterruptedException", "SomethingElse"),
-    ("bare-node", "        authNode(asks[i]) {", "        node(asks[i]) {"),
-    ("push-added", "def authNode(String label, Closure body) {",
-     "def push() { sh 'docker push x' }\ndef authNode(String label, Closure body) {"),
+    ("bare-node", "        authNode(asks[i], {", "        node(asks[i], {"),
+    ("push-added", "def authNode(String label, Closure placed, Closure body) {",
+     "def push() { sh 'docker push x' }\ndef authNode(String label, Closure placed, Closure body) {"),
 ])
 def test_the_docker_hub_login_check_rejects_a_broken_jenkinsfile(name, old, new):
     jf = JENKINSFILE.read_text()

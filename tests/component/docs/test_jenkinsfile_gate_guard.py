@@ -661,8 +661,8 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
         problems.append("timeoutMinutes does not bound its body")
     if " ".join(_method(code, "firstTryBound").split()) != "return o.boundFirst ? o.minutes : 0":
         problems.append("firstTryBound does not bound a boundFirst try by its own minutes, and only that try")
-    if not re.search(r"timeoutMinutes\(bound\) \{\s*placedWithin\(place, placing\) \{\s*node\(asks\[i\]\) \{\s*"
-                     r"placedOn = placedNode\(placing\)\s*held\.node = placedOn\s*body\(label\)", other):
+    if not re.search(r"timeoutMinutes\(bound\) \{\s*placedWithin\(place, placing\) \{\s*node\(asks\[i\], \{\s*"
+                     r"placedOn = placedNode\(placing\)\s*held\.node = placedOn\s*\}\) \{\s*body\(label\)", other):
         problems.append("the second try's wait for another agent is not bounded, or its body is not given the "
                         "try's label class")
     if not re.search(r"if \(bound <= 0 \|\| placedOn \|\| System\.currentTimeMillis\(\) - started < bound \* 60000L[^)]*\) \{\s*throw err", other):
@@ -827,6 +827,27 @@ def check_a_request_is_placed_within_the_retry_minutes(code: str) -> list[str]:
     return problems
 
 
+def check_a_try_notes_its_node_before_the_login(jenkinsfile: Path) -> list[str]:
+    """A try notes the node it was placed on (the placement watch's placing.node and the try's held.node) before
+    anything else runs on that node: authNode runs its placed hook first, then the Docker Hub login around the
+    body, and onAgent notes the node in that hook, not in the body. Read on the pipeline as it is (the login
+    wrapper kept), since a note made inside the login is exactly what the normalised reading hides: a login that
+    ran past the placement bound would withdraw a node already placed, and an agent lost during the login would
+    leave the failed try with no node to exclude."""
+    text = "\n".join(l for l in jenkinsfile.read_text().splitlines() if not l.strip().startswith("//"))
+    problems = []
+    if "\ndef authNode(" not in text:
+        return ["the pipeline has no authNode, which notes a try's node before its Docker Hub login"]
+    auth = " ".join(_method(text, "authNode").split())
+    if auth != "node(label) { try { placed() withDockerAuth(body) } finally { cleanJobWorkspace() } }":
+        problems.append(f"authNode does not run its placed hook on the node before the Docker Hub login: {auth!r}")
+    other = " ".join(_method(text, "onAgent").split())
+    if "authNode(asks[i], { placedOn = placedNode(placing) held.node = placedOn }) { body(label) }" not in other:
+        problems.append("onAgent does not note the node it was placed on in authNode's placed hook, before the "
+                        "Docker Hub login (a long login withdraws a placed node; a lost agent there names none)")
+    return problems
+
+
 def check_excluded_nodes_stay_out_of_the_build(jenkinsfile: Path, report_sh: Path) -> list[str]:
     """A node that fails ci/node-health or loses its agent joins the build's exclusion list (excludeNode, from
     recordFailedTry, on the reasons ci/failure_class.py gives those two failures), and every node request of a
@@ -888,6 +909,7 @@ def check_excluded_nodes_stay_out_of_the_build(jenkinsfile: Path, report_sh: Pat
             problems.append(f"placementBound with {asks} asks and {failed!r} failed gives {got!r} minutes, not {want!r} "
                             "(RETRY_AGENT_MINUTES for each ask before the plain label and each of a second try's)")
     problems += check_a_request_is_placed_within_the_retry_minutes(code)
+    problems += check_a_try_notes_its_node_before_the_login(jenkinsfile)
     if "recordFailedTry(o, 2, held.node, failure," not in two:
         problems.append("a second try that fails on its node does not name it, so a lost agent there is not excluded")
     post = _braces(code, code.index("\n  post {"))
@@ -911,7 +933,7 @@ def check_node_blocks_clean_their_workspace(jenkinsfile: Path) -> list[str]:
     text = "\n".join(l for l in jenkinsfile.read_text().splitlines() if not l.strip().startswith("//"))
     problems = []
     auth = " ".join(_method(text, "authNode").split())
-    if auth != "node(label) { try { withDockerAuth(body) } finally { cleanJobWorkspace() } }":
+    if auth != "node(label) { try { placed() withDockerAuth(body) } finally { cleanJobWorkspace() } }":
         problems.append(f"authNode does not clean the workspace in finally after its body: {auth!r}")
     clean = _method(text, "cleanJobWorkspace")
     for want in ("withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID='])", "ci/jenkins-reap.sh", "deleteDir()",
@@ -932,7 +954,7 @@ def check_node_blocks_clean_their_workspace(jenkinsfile: Path) -> list[str]:
             problems.append(f"the {stage} stage agent keeps its workspace (no cleanJobWorkspace in its post cleanup)")
     post = _braces(text, text.index("\n  post {"))
     cleanup = _braces(post, post.index("cleanup {"))
-    if not re.search(r"authNode\(agentLabel\(\)\) \{", cleanup) or "notifyTelegram(" not in cleanup \
+    if not re.search(r"authNode\(agentLabel\(\), \{\}\) \{", cleanup) or "notifyTelegram(" not in cleanup \
             or "deleteDir" in cleanup or "cleanJobWorkspace" in cleanup:
         problems.append("the build's post cleanup does not send Telegram on a node whose workspace authNode "
                         "removes after it")
@@ -1450,6 +1472,8 @@ def test_a_node_that_failed_health_or_lost_its_agent_stays_out_of_the_rest_of_th
     assert placement_bounds(JENKINSFILE, 2, failed="n2") == [retry, retry]
     assert placement_bounds(JENKINSFILE, 1) == [0]
     assert check_a_request_is_placed_within_the_retry_minutes(code) == []
+    # The try's node is noted before the Docker Hub login, so a lost agent during the login is excluded too.
+    assert check_a_try_notes_its_node_before_the_login(JENKINSFILE) == []
     assert " ".join(_method(code, "firstTryBound").split()) == "return o.boundFirst ? o.minutes : 0"
     assert check_excluded_nodes_stay_out_of_the_build(JENKINSFILE, REPORT_SH) == []
     assert check_retried_stages_are_reported(JENKINSFILE, REPORT_SH) == []
@@ -1485,13 +1509,20 @@ EXCLUSION_PLANTS = [
     ("build-page-without-the-excluded-nodes", "J", "if (excludedNodes) {\n              def kept = []", "if (false) {\n              def kept = []"),
     ("summary-without-the-excluded-column", "R", "<th>Excluded</th>", "<th>Other</th>"),
     ("summary-without-the-excluded-nodes", "R", 'Excluded from the rest of the build (it failed', 'Other (it failed'),
+    # The node noted only after the Docker Hub login: inside the login, or in the body as before.
+    ("login-before-the-node-is-noted", "J", "      placed()\n      withDockerAuth(body)\n",
+     "      withDockerAuth {\n        placed()\n        body()\n      }\n"),
+    ("node-noted-inside-the-login", "J",
+     "          authNode(asks[i], {\n            placedOn = placedNode(placing)\n            held.node = placedOn\n          }) {\n",
+     "          authNode(asks[i], {}) {\n            placedOn = placedNode(placing)\n            held.node = placedOn\n"),
 ]
 
 
 def test_a_jenkinsfile_that_does_not_exclude_a_faulty_node_fails_the_guard(tmp_path):
     unseen = []
     for name, source, old, new in EXCLUSION_PLANTS:
-        planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name)
+        # On the pipeline as it is, its Docker Hub login kept: the order of the login and the node's note is checked.
+        planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name, raw=True)
         jenkinsfile = planted if source == "J" else JENKINSFILE
         report = planted if source == "R" else REPORT_SH
         if not (check_excluded_nodes_stay_out_of_the_build(jenkinsfile, report)
@@ -1544,7 +1575,7 @@ def test_a_retried_stage_that_is_not_reported_fails(tmp_path):
     ("telegram-after-the-cleanup", "          def watched = env.BRANCH_NAME == 'main'",
      "          deleteDir()\n          def watched = env.BRANCH_NAME == 'main'"),
     ("allure-cache-in-the-workspace", "withEnv(['ALLURE_TOOL_CACHE=' + agentCacheDir('.ralphd-allure-tool-cache')])", "withEnv([])"),
-    ("bare-node-keeps-its-workspace", "        authNode(agentLabel()) {\n          checkout scm\n          catchError(",
+    ("bare-node-keeps-its-workspace", "        authNode(agentLabel(), {}) {\n          checkout scm\n          catchError(",
      "        node(agentLabel()) {\n          checkout scm\n          catchError("),
 ])
 def test_a_node_block_that_keeps_its_workspace_fails(tmp_path, name, old, new):
@@ -1658,7 +1689,7 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
     ("literal-shard-label", "label: { int attempt -> shardAttemptLabel(shard, attempt) }", "label: { int attempt -> 'ralphd-dedicated' }"),
     ("literal-lane-label", "label: { int attempt -> laneLabel(lane) }", 'label: { int attempt -> "ralphd-dedicated" }'),
     ("literal-prepare-label", "label: { int attempt -> agentLabel() }", "label: { int attempt -> 'ralphd-dedicated' }"),
-    ("first-try-on-a-literal-label", "        node(asks[i]) {\n", "        node('ralphd-dedicated') {\n"),
+    ("first-try-on-a-literal-label", "        node(asks[i], {\n", "        node('ralphd-dedicated', {\n"),
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
     ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
@@ -1811,8 +1842,8 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("no-fallback-to-the-plain-label", "    asks << label\n", ""),
     ("no-node-found-passes-silently", "error(o.name + ': no node of ' + asks.join", "echo(o.name + ': no node of ' + asks.join"),
     ("failure-on-the-retry-node-tried-again", "if (bound <= 0 || placedOn || System.currentTimeMillis()", "if (bound <= 0 || System.currentTimeMillis()"),
-    ("retry-scale-from-the-exclusion", "            held.node = placedOn\n            body(label)",
-     "            held.node = placedOn\n            body(asks[i])"),
+    ("retry-scale-from-the-exclusion", "            held.node = placedOn\n          }) {\n            body(label)",
+     "            held.node = placedOn\n          }) {\n            body(asks[i])"),
     ("unscheduled-first-try-retried", "      if (!failedNode) {\n        error(", "      if (false) {\n        error("),
     ("pass-on-the-retry-not-recorded",
      "      retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]\n", ""),

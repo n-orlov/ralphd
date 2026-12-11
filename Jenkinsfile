@@ -122,9 +122,13 @@ def withDockerAuth(Closure body) {
 
 // node(), with Docker Hub login around the block (withDockerAuth), and the job workspace cleaned when the
 // block ends, passed or failed (cleanJobWorkspace). What a block keeps it has stashed or archived by then.
-def authNode(String label, Closure body) {
+// placed() runs first on the node, before the login: what the caller notes of the node it holds (onAgent's
+// placement watch and the try's node) is noted as soon as the node is placed, so neither a login that runs
+// long nor an agent lost during it leaves the try without its node.
+def authNode(String label, Closure placed, Closure body) {
   node(label) {
     try {
+      placed()
       withDockerAuth(body)
     } finally {
       cleanJobWorkspace()
@@ -431,7 +435,9 @@ def recordFailedTry(Map o, int attempt, String node, Map failure, String error) 
 // A try's node request: body(label) on a node of the first label of nodeAsks, else of the plain label. Each ask
 // waits at most placementBound minutes to be placed (placedWithin: the placement alone, 0 for as long as the
 // queue does), and the whole try, the run included, at most `bound` minutes (0: none). held.node names the node
-// the try was placed on, as soon as it is placed. Returns that node. Only an ask that no node was placed for
+// the try was placed on, as soon as it is placed: authNode's placed hook notes it before the Docker Hub login,
+// so a login that runs long is never taken for a placement that ran out, and a try that loses its agent during
+// the login still names its node (recordFailedTry, excludeNode). Returns that node. Only an ask that no node was placed for
 // (within its placement bound, or before `bound` ran out) moves on to the next; a try that ran on a node and
 // failed there, and an abort, are the block's.
 def onAgent(Map o, String label, String failedNode, def bound, Map held, Closure body) {
@@ -449,9 +455,10 @@ def onAgent(Map o, String label, String failedNode, def bound, Map held, Closure
       }
       timeoutMinutes(bound) {
         placedWithin(place, placing) {
-          authNode(asks[i]) {
+          authNode(asks[i], {
             placedOn = placedNode(placing)
             held.node = placedOn
+          }) {
             body(label)
           }
         }
@@ -1710,7 +1717,7 @@ pipeline {
       // The controller: a node of its own (no stage relies on another's workspace). It checks
       // out, unstashes every shard's and lane's results, and builds the reports from them.
       script {
-        authNode(agentLabel()) {
+        authNode(agentLabel(), {}) {
           checkout scm
           catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
             sh 'ci/jenkins-reap.sh'
@@ -1837,7 +1844,7 @@ pipeline {
     // makes a sound; everything else arrives silently. It needs a node (curl).
     cleanup {
       script {
-        authNode(agentLabel()) {
+        authNode(agentLabel(), {}) {
           // The commit subject notifyTelegram reads comes from a checkout; the controller's went with its node
           // block. This node block's own workspace is removed after the message, last of all (authNode).
           try {

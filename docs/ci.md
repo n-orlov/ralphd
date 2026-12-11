@@ -317,8 +317,10 @@ abort through). The node blocks are:
 How the second try picks another agent and never waits forever:
 
 1. **The first try** asks for the block's own label (without the nodes the build has excluded, see "A node
-   the build keeps out" below). `twoTries` notes the node it ran on (`NODE_NAME`) and the first line of its
-   error.
+   the build keeps out" below). `twoTries` notes the node it was placed on (`NODE_NAME`) as soon as it holds
+   it, before the Docker Hub login and anything else runs there (`authNode`'s placed hook), and the first
+   line of its error. So a login that runs long never withdraws a node already placed, and an agent lost
+   during the login still names its node.
 2. **The second try** asks for `<label> && !"<that node>"`, and `&& !"<node>"` for each node the build has
    excluded. A label that is not one plain name is parenthesised first, so `a || b` becomes
    `(a || b) && !"<that node>"`. The node name is quoted as a label expression
@@ -364,7 +366,8 @@ placed within `RETRY_AGENT_MINUTES` (`placementBound`, `placedWithin`, as a seco
 exclusions leave nothing placed in that time it is withdrawn and the try asks for the plain label once,
 waiting for it as a first try waits, so the exclusion never makes a label unschedulable for the build. A
 second try's request that fails on a node it was placed on names that node, so a lost agent there is
-excluded too. Other infrastructure failures (an image pull, a
+excluded too. Either try names its node from the moment it is placed, before the Docker Hub login, so an agent
+lost during the login is excluded as well. Other infrastructure failures (an image pull, a
 full disk, lost xdist workers) keep out only the node of their own retry. The controller's reports node and the
 Risky paths agent are not `twoTries` blocks and carry no exclusions. `retried.tsv` marks each try whose node
 was excluded (`excluded`, its last field), the CI summary lists each excluded node with its reason, and the
