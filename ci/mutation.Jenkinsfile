@@ -433,7 +433,9 @@ def readPlanLines(String text) {
 // With BEFORE: the before build's archived mutation/<area>.json files, copied from that build of this job into
 // mutation-before/. The directory is this node's: a node that needs them fetches them itself.
 def fetchBefore() {
-  copyArtifacts projectName: env.JOB_NAME, selector: specific((params.BEFORE ?: '').trim()),
+  // The leading '/' makes the name absolute: Copy Artifact reads a bare name relative to the job's own folder, so
+  // JOB_NAME ('<folder>/mutation') alone looks for '<folder>/<folder>/mutation' and finds no project.
+  copyArtifacts projectName: '/' + env.JOB_NAME, selector: specific((params.BEFORE ?: '').trim()),
                 filter: 'mutation/*.json', target: 'mutation-before', fingerprintArtifacts: false
 }
 
