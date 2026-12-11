@@ -22,7 +22,7 @@
 #            start, count, expected seconds, peak disk in GB, which the Jenkinsfile reads and the log shows).
 #   shard    Copies the prepared tree of <area> from $MUTATION_INPUT and runs mutants start .. start +
 #            count of it (`ci/mutation.py shard`), leaving the result at mutation/shards/<id>.json.
-#            Everything the shard writes is under mutation/<area>/scratch, which the shard bounds and
+#            Everything the shard writes is under its scratch (ms-<hash> in the system's temp dir), which the shard bounds and
 #            removes (ci/mutation.py, docs/ci.md "The mutation job"). It exits 75 when the node stalled
 #            on memory or its disk ran out (`disk budget exceeded`, or `no space left on device`: an
 #            infrastructure failure the pipeline retries on another node) and 2 when the request is

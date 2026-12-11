@@ -604,7 +604,7 @@ not a mutant finished in between, so a count that does not move is a slow stretc
 prints nothing for more than two intervals is hung, not slow: look at the shard's processes and the
 node, not at its estimate. `seconds_per_mutant` in `measured` is the shard's wall time over its mutants.
 
-A shard keeps what it writes in one directory, `mutation/<area>/scratch`, and bounds it: each mutant run has
+A shard keeps what it writes in one directory, its scratch (`ms-<hash>` in the system's temporary directory, outside the checkout so the tests run where the gate runs them), and bounds it: each mutant run has
 its own directory for its temporary files and log, removed the moment the run's outcome is recorded, and
 runs pytest with `tmp_path_retention_policy=failed`, which removes a passing test's `tmp_path` when the test
 ends (pytest's default keeps every one for the session and the last three sessions' besides, which for the tests that copy a
@@ -612,7 +612,7 @@ container build context into `tmp_path` was gigabytes per run). So a shard holds
 one test's files per child, however many mutants it runs; nothing is kept per mutant but its id and outcome.
 The plan states the peak disk of a shard (`peak_disk_gb`): the node must have it, and the shard stops itself
 with `disk budget exceeded` (exit 75, an infrastructure failure the pipeline runs again on another node,
-never a verdict on the code) when the free space of the workspace's file system falls under 5 GiB or the shard
+never a verdict on the code) when the free space of the workspace's or the scratch's file system falls under 5 GiB or the shard
 holds more than the plan says ([CI](ci.md#the-mutation-job)). It looks every 15 s and as each run ends, so a
 run that filled the disk between two looks is never scored. A run whose own scratch passes 2 GiB is a
 `timeout`, whether it was killed for it or exited first; its log is in its scratch until its outcome is

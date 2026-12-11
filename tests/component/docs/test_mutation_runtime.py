@@ -539,9 +539,52 @@ def _quiet_shard(root: Path, out: Path, count: int, **given):
     return mutation.run_shard(root, out, 0, count, **{**shard, **given})
 
 
-def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_ends(tmp_path):
+def _check_the_scratch_is_outside_the_checkout_and_short_enough_for_a_socket(tmp_path, monkeypatch):
+    # build 15's clean pass ran the spend area's covering tests with TMPDIR under `<checkout>/mutation/spend/scratch`:
+    # tests that ask whether a workspace is a git work tree found the checkout's repository, and
+    # tests that bind a unix socket in their tmp_path got "AF_UNIX path too long". The scratch is a short directory of
+    # the system's temporary directory, never under the area directory.
+    lane = Path("/data/jenkins-agent/workspace/ralphd/mutation/.lanes/mutation-spend-01/src/mutation/spend")
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    monkeypatch.setattr(mutation.tempfile, "tempdir", None)
+    scratch = mutation.default_scratch(lane)
+    assert scratch.parent == Path("/tmp") and lane not in scratch.parents and scratch != lane
+    for kind in ("clean", "r-000001"):  # the clean pass's TMPDIR, and a mutant run's
+        longest_socket = scratch / kind / "tmp" / "pytest-of-ci" / "pytest-0" / ("test_" + "x" * 31) / "docker.sock"
+        assert len(str(longest_socket)) < 108, f"{kind}: a unix socket in a test's tmp_path fits sun_path"
+    assert mutation.default_scratch(lane) == scratch and mutation.default_scratch(lane.parent) != scratch
+
+    tmp_path.mkdir()
+    out = _area(tmp_path, 6)
+    seen = []
+
+    def runner(root_, tree, mutant_id, tests, *, scratch, **kwargs):
+        seen.append(scratch)
+        return mutation.MutantRun("killed", 1, "", mutation.tree_bytes(scratch))
+
+    _quiet_shard(tmp_path, out, 6, runner=runner)
+    assert seen and all(out not in run.parents and mutation.default_scratch(out) in run.parents for run in seen)
+    assert not list(out.rglob("scratch")), "the area directory holds no scratch"
+
+
+def _check_the_disk_watch_looks_at_the_scratchs_file_system_too(tmp_path, monkeypatch):
+    looked = []
+    (tmp_path / "other").mkdir(parents=True)
+
+    def usage(path):
+        looked.append(Path(path))
+        return type("U", (), {"free": 100 * GIB if Path(path) == tmp_path else 2 * GIB})()
+
+    monkeypatch.setattr(mutation.shutil, "disk_usage", usage)
+    disk = mutation.DiskWatchdog(tmp_path, budget=GIB, floor=5 * GIB, used=lambda: 0, also=tmp_path / "other")
+    reason = disk.sample()
+    assert tmp_path in looked and any(p != tmp_path for p in looked), "both file systems were measured"
+    assert "the free space fell under the floor" in reason, "the scratch's file system, nearly full, stops the shard"
+
+
+def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_ends(tmp_path, monkeypatch):
     out = _area(tmp_path, 41)  # 40 runnable mutants (one is a string literal) over three children
-    root = out / "scratch"
+    root = mutation.default_scratch(out)
     blob, seen, lock = 10_000, [], threading.Lock()
 
     def runner(root_, tree, mutant_id, tests, *, scratch, **kwargs):
@@ -557,6 +600,8 @@ def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_end
     assert max(seen) <= 3 * per_run, "a finished run's scratch was left behind"
     assert not root.exists(), "the shard's scratch is gone when it ends"
     assert result["disk"]["peak_run_scratch_bytes"] == per_run
+    _check_the_scratch_is_outside_the_checkout_and_short_enough_for_a_socket(tmp_path / "placed", monkeypatch)
+    _check_the_disk_watch_looks_at_the_scratchs_file_system_too(tmp_path / "watched", monkeypatch)
     # the plan states the worst case: the prepared tree and every child on a run as big as the biggest seen
     fixed = result["disk"]["fixed_gb"] * GIB
     assert result["disk"]["bound_gb"] == pytest.approx((fixed + 3 * per_run) / GIB, abs=0.0005)
@@ -639,7 +684,7 @@ def test_the_disk_watch_stops_the_shard_when_the_room_runs_out_and_says_so(tmp_p
         line = str(stopped.value)
         assert mutation.DISK_BUDGET_MARKER in line and why in line, name
         assert "floor 5.00 GiB" in line and "budget 4.00 GiB" in line and "free " in line, line
-        assert not (out / "scratch").exists(), f"{name}: the stopped shard's scratch is gone"
+        assert not (mutation.default_scratch(out)).exists(), f"{name}: the stopped shard's scratch is gone"
         assert started, f"{name}: the mutants were running when the watch stopped them"
         assert 0 < mutation.DISK_INTERVAL <= mutation.PROGRESS_INTERVAL
         gaps = {round(b - a, 6) for a, b in zip(clock.looks, clock.looks[1:])}
@@ -661,7 +706,7 @@ def test_the_disk_watch_stops_the_shard_when_the_room_runs_out_and_says_so(tmp_p
     looks = []
     disk = mutation.DiskWatchdog(out, budget=8192, floor=0, interval=3600.0,
                                  free=lambda: looks.append(1) or 40 * GIB,
-                                 used=lambda: mutation.tree_bytes(out / "scratch"))
+                                 used=lambda: mutation.tree_bytes(mutation.default_scratch(out)))
 
     def writes_past_the_budget(root, tree, mutant_id, tests, *, scratch, **kwargs):
         (scratch / "tmp" / "blob").write_bytes(b"x" * 196608)
@@ -673,7 +718,7 @@ def test_the_disk_watch_stops_the_shard_when_the_room_runs_out_and_says_so(tmp_p
     assert "the shard holds more than its plan's peak" in str(stopped.value) and "budget 0.00 GiB" in str(stopped.value)
     last = _fields(lines[-1])
     assert (last["phase"], last["done"], last["killed"]) == ("stopped", "0", "0"), "a run that broke the budget was scored"
-    assert not (out / "scratch").exists()
+    assert not (mutation.default_scratch(out)).exists()
     assert len(looks) >= 3, "the start, the watch thread's first look and a look at a run's end"
 
     # the same through the command: one line with the marker, the infrastructure status, no result file. The
@@ -700,7 +745,7 @@ def test_the_disk_watch_stops_the_shard_when_the_room_runs_out_and_says_so(tmp_p
         stop_lines = [line for line in captured.err.splitlines() if mutation.DISK_BUDGET_MARKER in line]
         assert len(stop_lines) == 1 and "the shard holds more than its plan's peak" in stop_lines[0], (name, captured.err)
         assert "killed=0" in [line for line in captured.out.splitlines() if "phase=stopped" in line][-1], name
-        assert not result.exists() and not (out / "scratch").exists(), name
+        assert not result.exists() and not (mutation.default_scratch(out)).exists(), name
     monkeypatch.setattr(mutation, "run_mutant", real_run)
 
     # the command: one stderr line with the marker, no result file, the infrastructure status (not 2, not a test's)
@@ -841,7 +886,7 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
     printed = capsys.readouterr().out
     assert printed.count("mutation.py: infrastructure:") == 5
     assert "(input/output error)" in printed and "(no space left on device)" in printed
-    assert not (out / "scratch").exists() or not any((out / "scratch").rglob("state.json"))
+    assert not (mutation.default_scratch(out)).exists() or not any((mutation.default_scratch(out)).rglob("state.json"))
 
 
 def test_the_disk_filling_under_the_shard_is_infrastructure_not_a_traceback(tmp_path, monkeypatch, capsys):
@@ -864,7 +909,7 @@ def test_the_disk_filling_under_the_shard_is_infrastructure_not_a_traceback(tmp_
     assert mutation.main(args) == mutation.INFRASTRUCTURE_EXIT
     err = capsys.readouterr().err
     assert mutation.INFRASTRUCTURE_MARKER + ": no space left on device" in err and "Traceback" not in err
-    assert not (out / "scratch").exists()
+    assert not (mutation.default_scratch(out)).exists()
 
     # the same in the clean pass: a suite that failed by running out of room is not "not clean"
     junit = tmp_path / "junit.xml"

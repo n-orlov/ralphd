@@ -947,7 +947,7 @@ last three sessions' besides), so a run that maps a hundred tests held gigabytes
 released only when the container is removed. Six children at once filled a shared node. The shard now bounds
 what it holds:
 
-- every mutant run has its own directory under `mutation/<area>/scratch` (its `TMPDIR`, and its log), and runs
+- every mutant run has its own directory under the shard's scratch (its `TMPDIR`, and its log), and runs
   pytest with `tmp_path_retention_policy=failed`, which removes a passing test's directory when the test ends. A
   run holds the test it is running, and under `-x` the one that failed. The directory is removed the moment
   the run's outcome is recorded, and the clean pass's the moment it ends. What stays per mutant is its id and
@@ -966,11 +966,17 @@ what it holds:
   with the sampled peak and the biggest run in `disk`). The fallback is that figure for the biggest run measured
   so far, one test of 0.64 GiB (a container build context copied into `tmp_path`), with the headroom. Before anything runs, the shard's branch
   runs `ci/node-health heavy` with that figure as `NODE_EXTRA_DISK_GB` (a step of the branch, not a stage), and
-  the shard itself looks again before its clean pass: the workspace's file system must have the peak and 5 GiB
-  free.
+  the shard itself looks again before its clean pass: the workspace's file system and the scratch's must have
+  the peak and 5 GiB free.
+- the scratch is `ms-<hash of the area directory>` in the system's temporary directory (`default_scratch` in
+  `ci/mutation.py`), never inside the checkout. A `TMPDIR` inside the checkout made the covering tests that ask
+  whether a workspace is a git work tree see the checkout's repository, and a lane's checkout path plus pytest's
+  own directories is longer than a unix socket path can be (108 bytes), so those tests failed in the clean pass
+  though they pass in the gate. Under `/tmp` they run where the gate runs them; the disk watch measures the free
+  space of that file system as well as the workspace's.
 - while it runs, the shard looks at its disk every 15 s (the progress line's interval is 60 s), and again as
   each mutant run ends, with that run's scratch still in place. It stops when the free space of the
-  workspace's file system falls under 5 GiB, or when what it holds passes the plan's peak. When the look at a
+  workspace's or the scratch's file system falls under 5 GiB, or when what it holds passes the plan's peak. When the look at a
   run's end finds this, that run is not scored either. On a stop it ends its children, removes their scratch, writes no result, prints one line
   `mutation.py: infrastructure failure: disk budget exceeded: ...` with the free space, the floor, what it holds
   and the budget, and exits 75, the status of the memory stall: a test failure is 1 and a refused request 2.

@@ -153,7 +153,10 @@ below already runs during that pass. Then:
   time (4x its tests' clean durations plus the bound). pytest-timeout's thread method marks the
   bound with its `+++ Timeout +++` separator and stack dump; the signal method with a failure
   reading `Timeout (>Ns) from pytest-timeout.`
-* the shard's disk is bounded. Everything it writes is under `OUT/scratch`: the clean pass's temporary
+* the shard's disk is bounded. Everything it writes is under its scratch (`default_scratch(OUT)`, a short
+  directory of the system's temporary directory and never inside the checkout: a TMPDIR in the checkout makes
+  tests that read "is this a git work tree" see its repository and pushes a test's socket path past the 108
+  bytes of AF_UNIX): the clean pass's temporary
   files, and for each mutant run its own directory (its TMPDIR, so pytest's basetemp, and its log),
   which is removed the moment the run's outcome is recorded; the whole directory goes when the shard
   ends, however it ends. So what a shard holds is its prepared tree plus at most `max_children` runs'
@@ -258,6 +261,7 @@ import ast
 import contextlib
 import errno
 import functools
+import hashlib
 import html
 import itertools
 import json
@@ -1428,7 +1432,7 @@ class Scratch:
         self._numbers = itertools.count(1)
 
     @contextlib.contextmanager
-    def run(self, prefix: str = "run"):
+    def run(self, prefix: str = "r"):
         directory = self.root / f"{prefix}-{next(self._numbers):06d}"
         (directory / "tmp").mkdir(parents=True)
         try:
@@ -1438,6 +1442,17 @@ class Scratch:
 
     def clear(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+def default_scratch(out: Path) -> Path:
+    """Where a shard's scratch is when it is not given: a short directory of the system's temporary
+    directory, named by the area directory it serves, never inside `out`. `out` is a git checkout's
+    subtree, so a TMPDIR under it makes tests that read "is this a git work tree" see the checkout's
+    repository, and its path (a lane's checkout path, plus the area, plus pytest's own directories) is
+    longer than an AF_UNIX socket path can be (108 bytes). Under `/tmp` the tests run where the gate's
+    run them."""
+    digest = hashlib.sha256(str(Path(out).resolve()).encode("utf-8")).hexdigest()[:8]
+    return Path(tempfile.gettempdir()) / f"ms-{digest}"
 
 
 def mutant_env(tree: Path, mutant_id: str, env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -2109,7 +2124,7 @@ INFRASTRUCTURE_EXIT = 75  # EX_TEMPFAIL: the shard did not fail on its tests, th
 INFRASTRUCTURE_MARKER = "mutation.py: infrastructure failure"
 DISK_BUDGET_MARKER = "disk budget exceeded"  # the words of the shard's disk stop (docs/ci.md "The mutation job")
 DISK_INTERVAL = 15.0  # seconds: the shard looks at its disk this often (at most PROGRESS_INTERVAL)
-DISK_FLOOR_GB = 5.0  # the shard stops when the workspace's file system has less free than this
+DISK_FLOOR_GB = 5.0  # the shard stops when the workspace's or its scratch's file system has less free than this
 RUN_SCRATCH_LIMIT = 2 * 2**30  # bytes: one mutant run's scratch may hold this much before the run is ended
 SHARD_SCHEMA = 1
 _UNLIMITED = 2**60  # cgroup v1 reports "no limit" as a number near 2**63
@@ -2227,9 +2242,16 @@ class StallWatchdog:
         return False
 
 
+def _existing(path: Path) -> Path:
+    """`path`, or its nearest ancestor that exists (a scratch directory is made when the shard starts)."""
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
 class DiskWatchdog:
     """The shard's disk watch: it has run out of room when the free space of the workspace's file
-    system is under `floor` bytes, or when what the shard itself holds (`used()`: the prepared tree
+    system (and the scratch's, when it is another) is under `floor` bytes, or when what the shard itself holds (`used()`: the prepared tree
     it started with plus its scratch) is over `budget` bytes, the peak its plan states.
 
     `check_start()` is the look before the clean pass: the node must have the budget and the floor
@@ -2240,18 +2262,21 @@ class DiskWatchdog:
     `used()` has been at any look. `free()` and `used()` are probes a test replaces."""
 
     def __init__(self, path: str | Path, *, budget: int, floor: int, used, free=None,
-                 interval: float | None = None) -> None:
+                 interval: float | None = None, also: str | Path | None = None) -> None:
         self.path = Path(path)
         self.budget, self.floor = budget, floor
         self.used = used
-        self.free = free or (lambda: shutil.disk_usage(self.path).free)
+        # the free space of the area directory's file system and, when the scratch is on another, of that one:
+        # whichever has less is what the shard can run out of
+        self.paths = [self.path] + ([Path(also)] if also is not None else [])
+        self.free = free or (lambda: min(shutil.disk_usage(_existing(p)).free for p in self.paths))
         self.interval = DISK_INTERVAL if interval is None else interval
         self.peak = 0
         self.reason = ""
         self._lock = threading.Lock()  # the watch thread and the shard's children look at once
 
     def _say(self, why: str, free: int, used: int) -> str:
-        self.reason = self.reason or (f"{DISK_BUDGET_MARKER}: {why} (free {free / GIB:.2f} GiB of the workspace's file system, "
+        self.reason = self.reason or (f"{DISK_BUDGET_MARKER}: {why} (free {free / GIB:.2f} GiB of the shard's file systems, "
                        f"floor {self.floor / GIB:.2f} GiB; the shard holds {used / GIB:.2f} GiB, "
                        f"budget {self.budget / GIB:.2f} GiB)")
         return self.reason
@@ -2462,11 +2487,11 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     that ends early for any reason (the watchdog, an error in the clean pass or a mutant run) ends
     with `phase=stopped`."""
     root, out = Path(root), Path(out)
-    scratch = scratch or Scratch(out / "scratch")
+    scratch = scratch or Scratch(default_scratch(out))
     scratch.clear()
     fixed = tree_bytes(out)  # the prepared tree: the part of the shard's disk that does not depend on its mutants
     disk = disk or DiskWatchdog(out, budget=int(timing.peak_disk_gb * GIB), floor=int(DISK_FLOOR_GB * GIB),
-                                used=lambda: fixed + tree_bytes(scratch.root))
+                                used=lambda: fixed + tree_bytes(scratch.root), also=scratch.root.parent)
     clean = clean or functools.partial(clean_pass, scratch=scratch.root / "clean")
     runner, peak_gb = runner or run_mutant, peak_gb or _peak_child_gb
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -2655,7 +2680,7 @@ def _shard_command(args) -> int:
         # the disk filled (or failed) under the shard, in the clean pass, in a file of its own, or while the
         # small result was written: the node's fault, whatever the shard was doing
         print(f"{INFRASTRUCTURE_MARKER}: {ENVIRONMENT_ERRNOS[exc.errno]}: {exc}", file=sys.stderr)
-        shutil.rmtree(args.out / "scratch", ignore_errors=True)
+        shutil.rmtree(default_scratch(args.out), ignore_errors=True)
         return INFRASTRUCTURE_EXIT
     print(f"{area}: shard {args.start}+{result['count']} with {result['max_children']} children, "
           f"per-test bound {result['per_test_bound']:g} s -> {args.result}")
