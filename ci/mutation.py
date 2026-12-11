@@ -80,7 +80,9 @@ file.
 clean-test pass, serial in one process) and then runs its mutants, so an area takes the fewest shards
 whose expected time, setup plus mutants times seconds per mutant, fits `--shard-minutes` (else
 $SHARD_MINUTES, else 120). No shard's expected mutant phase is under three times its setup, so no
-shard is mostly setup; an area whose mutants fit one shard is one shard, however short. The counts
+shard is mostly setup; an area whose mutants fit one shard is one shard, however short. Every second is
+charged `--slowest-node-factor` times over (else $SLOWEST_NODE_FACTOR, else 1): the figures are those of the
+node they were measured on, and a shard must fit the target on the slowest node of the class it may land on. The counts
 come from `--count AREA=N` or from `--manifests DIR/AREA/manifest.json` (default `mutation`); an area
 with no mutants has no shard.
 
@@ -250,11 +252,12 @@ after score, threshold and verdict, lists the lost kills, writes the comparison 
     ci/mutation.py validate [--root DIR]
 
 `validate` is the pipeline's first step (ci/mutation.Jenkinsfile, stage Validate): it reads the
-build parameters from the environment (AREAS, MODE, SEED, BASE, BEFORE, SHA, SHARD_MINUTES), exits 2
-with a line naming the first parameter that cannot be served, and otherwise prints `areas=A,B`
-(`all` resolved to every area of the area table), `mode=` and `shard_minutes=`. AREAS names areas of
-the table or `all`; MODE is `sample` (with a SEED) or `diff` (with a BASE); BEFORE is empty or a
-build number; SHA is empty (the branch tip) or 7 to 40 hex digits; SHARD_MINUTES is positive.
+build parameters from the environment (AREAS, MODE, SEED, BASE, BEFORE, SHA, SHARD_MINUTES,
+SLOWEST_NODE_FACTOR), exits 2 with a line naming the first parameter that cannot be served, and otherwise
+prints `areas=A,B` (`all` resolved to every area of the area table), `mode=`, `shard_minutes=` and
+`slowest_node_factor=`. AREAS names areas of the table or `all`; MODE is `sample` (with a SEED) or `diff`
+(with a BASE); BEFORE is empty or a build number; SHA is empty (the branch tip) or 7 to 40 hex digits;
+SHARD_MINUTES is positive; SLOWEST_NODE_FACTOR is empty (1) or a number of at least 1.
 
 The sampling, the manifest and the diff parsing need only the standard library. Generating mutants
 needs mutmut (the wheelhouse installs it, ci/wheelhouse.py CI_EXTRAS); the test map reads coverage
@@ -313,6 +316,11 @@ PLAN_FILE = "ci/mutation-plan.json"
 SHARD_PLAN_FILE = "ci/shard-plan.json"
 SHARD_MINUTES_ENV = "SHARD_MINUTES"
 DEFAULT_SHARD_MINUTES = 120
+# How many times slower than the node its figures were measured on the slowest node of the mutation class runs a
+# shard: a site setting (the pipeline's SLOWEST_NODE_FACTOR, else RALPHD_CI_MUTATION_SLOWEST_FACTOR), never a node
+# name. Every shard is charged at that rate, so it fits the target on whichever node of the class it lands.
+SLOWEST_FACTOR_ENV = "SLOWEST_NODE_FACTOR"
+DEFAULT_SLOWEST_FACTOR = 1.0
 PLAN_SCHEMA = 1
 # The stated fallbacks of an area with no entry in ci/mutation-plan.json. FALLBACK_SECONDS_PER_MUTANT serves
 # only an area planned without its test map; a mapped area's seconds per mutant comes from its covering tests
@@ -1987,25 +1995,58 @@ def pack_own_shards(mutants: Sequence[Mapping], stats: Mapping, per: float, shar
         f"be planned in shards of {shard_seconds / 60:g} min: {why}; the least target that holds is {least:g} min")
 
 
+def slowest_factor(text: str | float | None) -> float:
+    """The slowest-node factor a setting gives: empty is DEFAULT_SLOWEST_FACTOR; anything else is a finite number
+    of at least 1 (a factor under 1 would pack shards bigger than the measured figures allow)."""
+    if text is None or (isinstance(text, str) and not text.strip()):
+        return DEFAULT_SLOWEST_FACTOR
+    try:
+        factor = float(text)
+    except ValueError:
+        raise GenerateError(f"{SLOWEST_FACTOR_ENV} {text!r} is not a number") from None
+    if not math.isfinite(factor) or factor < 1:
+        raise GenerateError(f"{SLOWEST_FACTOR_ENV} must be a number of at least 1, not {text}")
+    return factor
+
+
+def _at_slowest(timing: AreaTiming, factor: float) -> AreaTiming:
+    return timing._replace(setup_seconds=round(timing.setup_seconds * factor, 3),
+                           seconds_per_mutant=round(timing.seconds_per_mutant * factor, 3))
+
+
+def _stats_at_slowest(stats: Mapping, factor: float) -> Mapping:
+    if factor == 1:
+        return stats
+    scaled = dict(stats)
+    scaled["duration_by_test"] = {t: d * factor for t, d in stats.get("duration_by_test", {}).items()}
+    return scaled
+
+
 def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, plan: Mapping,
-                shard_plan: Mapping, trees: Mapping[str, tuple[Sequence[Mapping], Mapping]] | None = None) -> dict:
+                shard_plan: Mapping, trees: Mapping[str, tuple[Sequence[Mapping], Mapping]] | None = None,
+                slowest: float = DEFAULT_SLOWEST_FACTOR) -> dict:
     """The shard plan of the pipeline: per area its timing and sources, and every shard. An area in `trees`
     (its manifest's mutants and its test map, `mutants/mutmut-stats.json`) is packed by `pack_own_shards`:
     each shard's setup is its own covering tests' seconds. Any other area is packed by `pack_shards` with
     the area's setup (its plan entry, else the fallback) on every shard. So is an area whose plan entry states
     both its measured `setup_seconds` and `seconds_per_mutant` (`plan --from`), tree or not: the test map's
     seconds are those of one coverage-traced run under eight workers, 2-3x a shard's own serial clean pass and
-    different on every node Prepare lands on, so they size an area only when no measured figures exist."""
+    different on every node Prepare lands on, so they size an area only when no measured figures exist.
+
+    `slowest` is the slowest-node factor (`slowest_factor`): every setup, test and mutant second is charged that
+    many times over before packing, so each shard fits the target at the slowest node's rate, and the plan's
+    seconds are that node's. The factor is a setting, never a measurement of the node Prepare runs on."""
     if shard_minutes <= 0:
         raise GenerateError(f"SHARD_MINUTES must be positive, not {shard_minutes:g}")
+    slowest = slowest_factor(slowest)
     trees = trees or {}
     areas, flat = {}, []
     for area in sorted(counts):
-        timing = area_timing(root, area, plan, shard_plan, trees.get(area))
+        timing = _at_slowest(area_timing(root, area, plan, shard_plan, trees.get(area)), slowest)
         setup, setup_source = timing.setup_seconds, timing.setup_source
         entry = plan.get("areas", {}).get(area) or {}
         if area in trees and not ("setup_seconds" in entry and "seconds_per_mutant" in entry):
-            mutants, stats = trees[area]
+            mutants, stats = trees[area][0], _stats_at_slowest(trees[area][1], slowest)
             shards = pack_own_shards(mutants, stats, timing.seconds_per_mutant, shard_minutes * 60)
             durations = stats.get("duration_by_test", {})
             _, covering = shard_tests(mutants, stats.get("tests_by_mangled_function_name", {}))
@@ -2024,7 +2065,8 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
             "shards": [s["id"] for s in shards],
         }
         flat.extend(shards)
-    return {"schema": PLAN_SCHEMA, "shard_minutes": shard_minutes, "areas": areas, "shards": flat}
+    return {"schema": PLAN_SCHEMA, "shard_minutes": shard_minutes, "slowest_node_factor": slowest,
+            "areas": areas, "shards": flat}
 
 
 MEASURED_KEYS = {"setup_seconds": "setup_seconds", "seconds_per_mutant": "seconds_per_mutant",
@@ -2130,12 +2172,14 @@ def _plan_command(args) -> int:
             minutes = float(text) if text else DEFAULT_SHARD_MINUTES
         except ValueError:
             raise GenerateError(f"{SHARD_MINUTES_ENV}={text!r} is not a number of minutes")
+    factor = args.slowest_node_factor
+    slowest = slowest_factor(os.environ.get(SLOWEST_FACTOR_ENV, "") if factor is None else factor)
     shard_path = args.shard_plan or root / SHARD_PLAN_FILE
     shard_plan = json.loads(shard_path.read_text(encoding="utf-8")) if shard_path.is_file() else {}
     given = dict(args.count or [])
     counts = area_counts(root, args.areas, args.manifests, given)
     result = plan_shards(root, counts, minutes, read_plan(plan_path), shard_plan,
-                         mapped_trees(args.manifests, [a for a in counts if a not in given]))
+                         mapped_trees(args.manifests, [a for a in counts if a not in given]), slowest)
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")
@@ -3062,8 +3106,9 @@ def validate_parameters(root: Path, env: Mapping[str, str]) -> dict:
         raise GenerateError(f"SHARD_MINUTES {minutes_text!r} is not a number of minutes") from None
     if not math.isfinite(minutes) or minutes <= 0:
         raise GenerateError(f"SHARD_MINUTES must be a positive number of minutes, not {minutes_text}")
+    slowest = slowest_factor(env.get(SLOWEST_FACTOR_ENV) or "")
     return {"areas": names, "mode": mode, "seed": seed if mode == "sample" else "", "base": base,
-            "sha": sha, "before": before, "shard_minutes": minutes}
+            "sha": sha, "before": before, "shard_minutes": minutes, "slowest_node_factor": slowest}
 
 
 def _validate_command(args) -> int:
@@ -3071,6 +3116,7 @@ def _validate_command(args) -> int:
     print(f"areas={','.join(resolved['areas'])}")
     print(f"mode={resolved['mode']}")
     print(f"shard_minutes={resolved['shard_minutes']:g}")
+    print(f"slowest_node_factor={resolved['slowest_node_factor']:g}")
     return 0
 
 
@@ -3159,6 +3205,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                          help="the mutant count of an area, instead of its manifest")
     planner.add_argument("--shard-minutes", type=float, default=None, metavar="M",
                          help=f"default: ${SHARD_MINUTES_ENV}, else {DEFAULT_SHARD_MINUTES}")
+    planner.add_argument("--slowest-node-factor", default=None, metavar="F",
+                         help="charge every shard F times its measured seconds, the slowest node's rate "
+                              f"(default: ${SLOWEST_FACTOR_ENV}, else {DEFAULT_SLOWEST_FACTOR:g})")
     planner.add_argument("--plan", type=Path, default=None, metavar="FILE",
                          help=f"default: {PLAN_FILE} in the root")
     planner.add_argument("--shard-plan", type=Path, default=None, metavar="FILE",
@@ -3171,7 +3220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                               "expected seconds, peak disk GB) instead of the JSON document on stdout")
     planner.add_argument("--root", type=Path, default=REPO_ROOT)
     check = sub.add_parser("validate", help="check the pipeline's parameters (AREAS, MODE, SEED, BASE, "
-                           "BEFORE, SHA, SHARD_MINUTES, read from the environment)")
+                           "BEFORE, SHA, SHARD_MINUTES, SLOWEST_NODE_FACTOR, read from the environment)")
     check.add_argument("--root", type=Path, default=REPO_ROOT)
     args = parser.parse_args(argv)
 

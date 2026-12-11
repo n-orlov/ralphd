@@ -512,3 +512,58 @@ def test_the_mapped_planner_finds_the_fewest_shards_any_split_allows_and_refuses
             assert shard["expected_seconds"] <= limit + 0.1, (case, shard)
             assert len(shards) == 1 or shard["mutant_seconds"] >= 3 * shard["setup_seconds"] - 0.1, (case, shard)
     assert 0 < refused < 1500, "the sweep reaches both outcomes"
+
+
+def test_every_shard_fits_the_target_at_the_slowest_nodes_rate_not_only_the_fastest(tmp_path, capsys, monkeypatch):
+    # The plan entry's figures are those of the node they were measured on. A class whose slowest node runs a
+    # shard 2.4x as long (SLOWEST_NODE_FACTOR) is planned at that rate: 3,000 mutants at 300 s setup and 2 s
+    # each are one 6,300 s shard at the measured rate, 15,120 s on the slowest node, past the 7,200 s target;
+    # charged 2.4x they are three shards of 720 + 1,000 x 4.8 = 5,520 s, each within the target there.
+    root = _root(tmp_path)
+    plan = _plan_file(tmp_path / "plan.json", spend={"setup_seconds": 300, "seconds_per_mutant": 2,
+                                                     "peak_rss_gb": 1})
+    common = ("--plan", str(plan), "--count", "spend=3000", "--shard-minutes", "120")
+    monkeypatch.delenv("SLOWEST_NODE_FACTOR", raising=False)
+    measured = _shards(_run(root, tmp_path, capsys, *common), "spend")
+    assert [(s["count"], s["expected_seconds"]) for s in measured] == [(3000, 6300.0)]
+    assert 2.4 * measured[0]["expected_seconds"] > 7200, "the measured-rate plan overruns on the slowest node"
+
+    result = _run(root, tmp_path, capsys, *common, "--slowest-node-factor", "2.4")
+    slowest = _shards(result, "spend")
+    assert result["slowest_node_factor"] == 2.4
+    assert [(s["start"], s["count"]) for s in slowest] == [(0, 1000), (1000, 1000), (2000, 1000)]
+    assert all(s["expected_seconds"] == pytest.approx(2.4 * (300 + 1000 * 2)) for s in slowest)
+    assert all(s["expected_seconds"] <= 7200 for s in slowest)
+    assert all(s["mutant_seconds"] >= 3 * 2.4 * 300 for s in slowest), "the 3x setup rule holds at that rate"
+    area = result["areas"]["spend"]
+    assert (area["setup_seconds"], area["seconds_per_mutant"]) == (720.0, 4.8)
+
+    # the setting reaches the planner from the environment the pipeline passes, and is never under 1
+    monkeypatch.setenv("SLOWEST_NODE_FACTOR", "2.4")
+    assert [s["count"] for s in _shards(_run(root, tmp_path, capsys, *common), "spend")] == [1000] * 3
+    for bad in ("0.5", "fast", "nan"):
+        with pytest.raises(mutation.GenerateError, match="SLOWEST_NODE_FACTOR"):
+            mutation.slowest_factor(bad)
+    assert mutation.slowest_factor("") == mutation.DEFAULT_SLOWEST_FACTOR == 1.0
+
+
+def test_a_mapped_area_planned_for_the_slowest_node_keeps_its_ids_sample_and_area(tmp_path, capsys):
+    root = _root(tmp_path)
+    manifests, ids = _mapped_area(root, tmp_path)
+    manifest_bytes = (manifests / "spend" / "manifest.json").read_bytes()
+    plan = _plan_file(tmp_path / "plan.json", spend={"seconds_per_mutant": 250, "peak_rss_gb": 1})
+    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "shard-plan.json"),
+              "--manifests", str(manifests), "--areas", "spend", "--shard-minutes", "45")
+    # at the measured rate one 2,600 s shard fits 45 min; at 2x each file's shard is (300 + 4 x 250) x 2 = 2,600 s
+    whole = _shards(_run(root, tmp_path, capsys, *common), "spend")
+    split = _shards(_run(root, tmp_path, capsys, *common, "--slowest-node-factor", "2"), "spend")
+    assert [(s["start"], s["count"]) for s in whole] == [(0, 9)]
+    assert [(s["start"], s["count"], s["setup_seconds"]) for s in split] == [(0, 5, 600.0), (5, 4, 600.0)]
+    assert all(s["expected_seconds"] <= 45 * 60 for s in split)
+    assert {s["area"] for s in split} == {"spend"}
+
+    def slices(planned):
+        return [i for s in planned for i in ids[s["start"]:s["start"] + s["count"]]]
+
+    assert slices(split) == slices(whole) == ids
+    assert (manifests / "spend" / "manifest.json").read_bytes() == manifest_bytes

@@ -14,7 +14,9 @@
 //             (ci/mutation.py before names their commit), and every area's mutants are exactly the before
 //             file's ids plus, in full, those of the functions changed since that commit
 
-//   Shards    PARALLEL: one branch per shard, each on a node of the mutation class, run with twoTries
+//   Shards    PARALLEL: one branch per shard, each on a node of the mutation class, run with twoTries; a
+//             node runs at most one shard of the build at a time, whatever its executor count (shardNode),
+//             and the plan sizes every shard for the class's slowest node (SLOWEST_NODE_FACTOR)
 //   Merge     one scored mutation/<area>.json per area (ci/mutation.py finalize), archived. With BEFORE each
 //             also holds the paired comparison with the before build's file and its section of changed
 //             functions, and the build fails when any area fails
@@ -78,6 +80,12 @@ def shardMinutesSetting() {
   return (params.SHARD_MINUTES ?: env.RALPHD_CI_MUTATION_SHARD_MINUTES ?: '').trim() ?: '120'
 }
 
+// How many times slower than the node the plan's figures were measured on the slowest node of the class runs a
+// shard (ci/mutation.py plan --slowest-node-factor): the planner charges every shard at that rate.
+def slowestFactorSetting() {
+  return (params.SLOWEST_NODE_FACTOR ?: env.RALPHD_CI_MUTATION_SLOWEST_FACTOR ?: '').trim() ?: '1'
+}
+
 // --- nodes -----------------------------------------------------------------------------------------
 
 // The Docker Hub pull login (the pull-only credential, a throwaway DOCKER_CONFIG), as the gate does.
@@ -120,14 +128,115 @@ def withDockerAuth(Closure body) {
 // removed when it ends. Validate runs before the commit is fixed and takes the tip of BRANCH (MUTATION_TIP).
 def authNode(String label, Closure placed, Closure body) {
   node(label) {
+    onNode(placed, body)
+  }
+}
+
+def onNode(Closure placed, Closure body) {
+  try {
+    placed()
+    reclaimWorkspace()
+    checkoutNode()
+    withDockerAuth(body)
+  } finally {
+    cleanJobWorkspace()
+  }
+}
+
+// --- one shard per node -----------------------------------------------------------------------------
+
+// The nodes that run a shard of this build right now, and how many times that list has changed. Each shard
+// sizes its children for a whole node (ci/mutation.py shard), so two shards on one node would run twice the
+// load the plan sized: a node holds at most one shard of the build at a time, whatever its executor count.
+// The branches of a parallel step share one program thread, so a check of the list and the claim that follows
+// it, with no step between them, cannot interleave with another branch.
+@Field def shardNodes = []
+@Field def shardNodeChanges = 0
+
+// The label a shard asks for: the class's label minus every node already running a shard of this build.
+def freeShardLabel(String label) {
+  def ask = label
+  for (int i = 0; i < shardNodes.size(); i++) {
+    ask = '(' + ask + ') && !' + quotedLabelAtom(shardNodes[i])
+  }
+  return ask
+}
+
+// authNode for a shard: on a node of `label` that runs no other shard of this build, its name returned. The
+// request names no node of the class, only those busy with this build's shards, so it can land on any free one.
+// It waits in the queue, holding no executor, while every node of the label runs one: each time a shard of
+// the build releases its node, the queued request is withdrawn and asked again without that node (a watcher
+// branch beside it, with failFast). A request placed on a node that another shard claimed meanwhile leaves it
+// at once, before the checkout, and asks again. limitMinutes (0: none) bounds how long the request may wait
+// without being placed, counting only the time it excluded no node of this build: a wait for the build's own
+// shards is not a missing node. On that bound it returns '' and runs nothing.
+def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
+  def waited = 0L
+  while (true) {
+    def seen = shardNodeChanges
+    def ask = freeShardLabel(label)
+    def counts = shardNodes.isEmpty()
+    def started = System.currentTimeMillis()
+    def claim = [node: '', left: false, replan: false, expired: false]
     try {
-      placed()
-      reclaimWorkspace()
-      checkoutNode()
-      withDockerAuth(body)
-    } finally {
-      cleanJobWorkspace()
+      parallel(failFast: true, closures: [
+        place: {
+          node(ask) {
+            if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME)) {
+              claim.left = true
+              return
+            }
+            claim.node = env.NODE_NAME
+            shardNodes = shardNodes + [claim.node]
+            shardNodeChanges++
+            try {
+              onNode(placed, body)
+            } finally {
+              shardNodes = shardNodes - [claim.node]
+              shardNodeChanges++
+            }
+          }
+        },
+        watch: {
+          waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
+            claim.node || claim.left || shardNodeChanges != seen ||
+              (limitMinutes > 0 && counts && waited + System.currentTimeMillis() - started > limitMinutes * 60000L)
+          }
+          if (!claim.node && !claim.left) {
+            if (shardNodeChanges != seen) {
+              claim.replan = true
+            } else {
+              claim.expired = true
+            }
+            error('ralphd placement: the request for ' + ask + ' is withdrawn')
+          }
+        }
+      ])
+    } catch (err) {
+      if (claim.node || !(claim.replan || claim.expired)) {
+        throw err
+      }
     }
+    if (claim.node) {
+      return claim.node
+    }
+    if (counts) {
+      waited += System.currentTimeMillis() - started
+    }
+    if (claim.expired) {
+      return ''
+    }
+    echo 'ralphd placement: ' + (claim.left ? 'the node it was given runs another shard of this build' :
+                                 'a node of this build was released') + '; asking again'
+  }
+}
+
+// The node a block runs on: a shard's (o.exclusive) holds no other shard of the build; any other block, authNode.
+def placeNode(Map o, String label, Closure placed, Closure body) {
+  if (o.exclusive) {
+    shardNode(label, placed, body, 0)
+  } else {
+    authNode(label, placed, body)
   }
 }
 
@@ -191,13 +300,14 @@ def runsAgain(err) {
 // RETRY_AGENT_MINUTES for one on top of the block's bound, then the plain label, then fails. A block that
 // passes only on its second try is listed (retriedStages), with the failed node and the reason.
 // o.name: the name the record and messages use. o.label: { int attempt -> label }. o.minutes: the body's bound.
+// o.exclusive: a shard, placed by shardNode on a node that runs no other shard of the build (both tries).
 def twoTries(Map o, Closure body) {
   def failedNode = ''
   def firstError = ''
   def failure = [:]
   def label = o.label.call(1)
   try {
-    authNode(label, { failedNode = env.NODE_NAME }) {
+    placeNode(o, label, { failedNode = env.NODE_NAME }) {
       classifiedTry(o, label, body, failure)
     }
     return
@@ -291,6 +401,16 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
   for (int i = 0; i < asks.size(); i++) {
     def placedOn = ''
     def started = System.currentTimeMillis()
+    if (o.exclusive) {
+      // A shard: its body has its own bound, and the placement bound counts no wait for the build's own shards.
+      echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (placement bound ' + bound + ' minutes)'
+      placedOn = shardNode(asks[i], {}, { body(label) }, bound)
+      if (placedOn) {
+        return placedOn
+      }
+      echo 'ralphd retry: no node of ' + asks[i] + ' was placed within ' + bound + ' minutes'
+      continue
+    }
     try {
       echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
       timeout(time: bound, unit: 'MINUTES') {
@@ -370,7 +490,7 @@ def parameterEnv() {
   return ['AREAS=' + (params.AREAS ?: '').trim(), 'MODE=' + (params.MODE ?: '').trim(),
           'SEED=' + (params.SEED ?: '').trim(), 'BASE=' + (params.BASE ?: '').trim(),
           'BEFORE=' + (params.BEFORE ?: '').trim(), 'SHA=' + (params.SHA ?: '').trim(),
-          'SHARD_MINUTES=' + shardMinutesSetting()]
+          'SHARD_MINUTES=' + shardMinutesSetting(), 'SLOWEST_NODE_FACTOR=' + slowestFactorSetting()]
 }
 
 // Validate: the parameters, resolved. Fails the build, naming the parameter, before any heavy node is asked for.
@@ -380,7 +500,7 @@ def validateParameters() {
       def resolved = [:]
       withEnv(parameterEnv()) {
         def lines = sh(returnStdout: true, script: 'ci/jenkins-step.sh mutation-validate "$PY_IMAGE" ' +
-                       '-e AREAS -e MODE -e SEED -e BASE -e BEFORE -e SHA -e SHARD_MINUTES -- ' +
+                       '-e AREAS -e MODE -e SEED -e BASE -e BEFORE -e SHA -e SHARD_MINUTES -e SLOWEST_NODE_FACTOR -- ' +
                        'python3 ci/mutation.py validate').trim().split('\n')
         for (int i = 0; i < lines.size(); i++) {
           def at = lines[i].indexOf('=')
@@ -392,6 +512,7 @@ def validateParameters() {
       env.MUTATION_AREAS = resolved.areas ?: ''
       env.MUTATION_MODE = resolved.mode ?: ''
       env.MUTATION_SHARD_MINUTES = resolved.shard_minutes ?: ''
+      env.MUTATION_SLOWEST_NODE_FACTOR = resolved.slowest_node_factor ?: ''
       env.MUTATION_SHA = (params.SHA ?: '').trim() ?: env.MUTATION_TIP
       if ((params.BEFORE ?: '').trim()) {
         env.MUTATION_BEFORE_RECORDED = recordedBeforeSha()
@@ -410,7 +531,7 @@ def mutationLane(String lane, int minutes, String extraOptions, String step) {
            'BUILD_TAG=' + env.BUILD_TAG + '-' + lane, 'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-' + lane,
            'GIT_COMMIT=' + env.MUTATION_SHA]) {
     sh 'ci/jenkins-lane.sh ' + lane + ' ' + minutes + ' "$PY_IMAGE" --pids-limit=4096 ' + extraOptions +
-       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_BEFORE_SHA -e MUTATION_BEFORE_DIR -e MUTATION_SHARD_MINUTES -e MUTATION_INPUT' +
+       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_BEFORE_SHA -e MUTATION_BEFORE_DIR -e MUTATION_SHARD_MINUTES -e MUTATION_SLOWEST_NODE_FACTOR -e MUTATION_INPUT' +
        ' -- ci/jenkins-mutation.sh ' + step
   }
 }
@@ -519,7 +640,7 @@ def shardBound() {
 // One branch of Shards: the shard's own node, checkout, clean workspace, venv and mutants, its result stashed.
 def shardBranch(Map shard) {
   return {
-    twoTries(name: shard.id, minutes: shardBound(), label: { int attempt -> mutationLabel() }) { String nodeLabel ->
+    twoTries(name: shard.id, minutes: shardBound(), exclusive: true, label: { int attempt -> mutationLabel() }) { String nodeLabel ->
       timeout(time: shardBound(), unit: 'MINUTES') {
         // The node first (ci/node-health, docs/ci.md "Node health"): its docker daemon answers, and the
         // workspace's file system and the docker root hold the plan's peak disk for this shard (NODE_EXTRA_DISK_GB)
@@ -644,6 +765,8 @@ pipeline {
            description: 'The build number of an earlier build of this job, whose results are the before side of the paired check. Empty: none')
     string(name: 'SHARD_MINUTES', defaultValue: '',
            description: 'The shard target in minutes: the planner packs each area into the fewest shards that fit it. Empty: the site default (RALPHD_CI_MUTATION_SHARD_MINUTES), else 120')
+    string(name: 'SLOWEST_NODE_FACTOR', defaultValue: '',
+           description: 'How many times slower than the node the plan figures were measured on the slowest node of the mutation class runs a shard (at least 1); every shard is sized to fit SHARD_MINUTES at that rate. Empty: the site default (RALPHD_CI_MUTATION_SLOWEST_FACTOR), else 1')
     string(name: 'MUTATION_LABEL', defaultValue: '',
            description: 'Agent label of the mutation class. Empty: the site default (RALPHD_CI_MUTATION_LABEL), else the heavy label')
     string(name: 'HEAVY_LABEL', defaultValue: '',

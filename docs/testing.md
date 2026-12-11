@@ -482,9 +482,10 @@ The job is `ralphd/mutation` on the site's Jenkins. It reads `ci/mutation.Jenkin
 | `BASE` | the commit or branch the changed functions are measured from (`diff`; required there) |
 | `BEFORE` | the build number of an earlier build of the job, for a paired check ("The paired check with `BEFORE`", below); empty means none |
 | `SHARD_MINUTES` | the shard target; empty means the site's `RALPHD_CI_MUTATION_SHARD_MINUTES`, else 120 |
+| `SLOWEST_NODE_FACTOR` | how many times as long as the plan's measured figures the slowest node of the mutation class runs a shard (at least 1); empty means the site's `RALPHD_CI_MUTATION_SLOWEST_FACTOR`, else 1 |
 
 The first stage validates the parameters in seconds and fails the build naming the parameter (an unknown
-area, `MODE=diff` with no `BASE`, a `SHARD_MINUTES` that is not positive). The stage list is the same
+area, `MODE=diff` with no `BASE`, a `SHARD_MINUTES` that is not positive, a `SLOWEST_NODE_FACTOR` under 1). The stage list is the same
 for every build, whatever the parameters ([CI](ci.md#the-mutation-job)). A sample of an area takes
 hours; an all-area build takes most of a day. Run one only through the job, never locally.
 
@@ -511,6 +512,17 @@ charged a survivor's run, the recorded seconds of all its covering tests plus 30
 most, so a mutant's share of the shard's wall time is that serial time over six, and the area's figure is
 the mean over its runnable mutants (`seconds_per_mutant_source` `covering tests` in the plan). An area
 that heavy functions dominate is therefore split into more shards than a light one of the same size.
+
+Every one of those seconds is the rate of the node it was measured on, and a shard may land on any node of
+the mutation class. So the planner charges every setup, test and mutant second `SLOWEST_NODE_FACTOR` times
+over (`plan --slowest-node-factor`; the plan records it as `slowest_node_factor`) and packs at that rate:
+every shard fits `SHARD_MINUTES` on the slowest node, and a class with a slow node gets more, smaller
+shards, never a plan that fits only on the fastest node. The factor is a setting, not a measurement of
+the node Prepare runs on, so the same parameters give the same plan whichever node prepared it. A factor
+at which an area cannot be split under both rules is refused like any other target, with the least target
+that would hold. The shards run one to a node at a time: a node runs at most one shard of the build, and a
+shard waits in the queue, without failing and without its bound running, until a node of the class runs
+none ([CI](ci.md#the-mutation-job)).
 
 ### The paired check with `BEFORE`
 

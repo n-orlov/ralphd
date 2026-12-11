@@ -908,14 +908,15 @@ by hand, with `buildWithParameters`; no gate, extended or nightly build starts i
 
 Parameters: `BRANCH`, `SHA` (empty: the tip of `BRANCH`), `AREAS` (areas, or `all`; required), `MODE`
 (`sample` or `diff`), `SEED`, `BASE` (`diff`), `BEFORE` (the build number of an earlier build, shown in
-the build description) and `SHARD_MINUTES`. A job created with only `BRANCH` learns the others from the
+the build description), `SHARD_MINUTES` and `SLOWEST_NODE_FACTOR` (below). A job created with only `BRANCH` learns the others from the
 Jenkinsfile's first build, which stops in Validate for want of `AREAS`; trigger it again.
 
 The stage list is the same for every build, whatever the parameters: Validate, Prepare, Shards, Merge.
 
 - **Validate** (a node of the light class) runs `ci/mutation.py validate` on the parameters and fails the
   build naming the first one it cannot serve: an area outside the area table, `MODE=diff` without a
-  `BASE`, a `SHARD_MINUTES` that is not a positive number, a malformed `SHA`, `SEED` or `BEFORE`. It also
+  `BASE`, a `SHARD_MINUTES` that is not a positive number, a `SLOWEST_NODE_FACTOR` under 1, a malformed `SHA`,
+  `SEED` or `BEFORE`. It also
   fixes the commit every later node checks out. With `BEFORE`, it copies that build's archived
   `mutation/*.json` (Copy Artifact, from this job, which grants itself that permission in its `options`) and runs `ci/mutation.py before` on them: the commit they
   record, or a refusal naming the area, the missing commit or the sample that does not match.
@@ -937,6 +938,15 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   area's tree and runs its mutants in a lane container (`ci/jenkins-mutation.sh shard`, then
   `ci/mutation.py shard`): the container is the same pinned python image and offline wheelhouse venv as the
   gate's unit and component shards. A shard's bound is twice `SHARD_MINUTES` and half an hour.
+  A node runs at most one shard of the build at a time, whatever its executor count: each shard sizes its
+  children for the whole node, so a second one would double the load the plan sized. The branches ask for
+  the mutation class's label alone, minus the nodes already running a shard of this build, and name no other
+  node, so a shard lands on any free node of the class. A shard placed on a node that another shard claimed
+  meanwhile leaves it before the checkout; while every node of the class runs one, the shard waits in the
+  queue holding no executor, and its request is asked again each time a shard of the build releases its
+  node. The wait is not a failure and counts against neither the shard's bound (which starts on its node)
+  nor the second try's placement bound (which counts only time the request excluded no node of the build).
+  The second try on another node (twoTries, `(<label>) && !"<failed node>"`) keeps both rules.
 - **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`
   (`ci/mutation.py finalize`, which records the commit) and archives them with the plan. With `BEFORE` it
   fetches the before build's files again and `finalize` also compares each area with its before file (the
@@ -945,7 +955,7 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   does not stop the other areas: every file is archived, then the build fails naming the areas.
 
 Shard sizing is the planner's (`ci/mutation.py plan`, `ci/mutation-plan.json`): each area is packed into
-the fewest shards whose expected time fits `SHARD_MINUTES`, and never into a shard whose mutant phase is
+the fewest shards whose expected time fits `SHARD_MINUTES` on the slowest node of the class, and never into a shard whose mutant phase is
 under three times its setup (mutmut's clean pass of the shard's covering tests), unless the whole area
 is smaller (then it is one shard). Prepare has mapped every area, so each shard is a contiguous slice of
 its area's manifest and its setup is the seconds of its own runnable mutants' covering tests, the set its
@@ -956,7 +966,13 @@ mutant when `ci/mutation-plan.json` has one (an entry with the measured setup to
 with that setup on every shard, whatever the test map measured on Prepare's node), else the figure from its test map: the seconds of its
 function's covering tests plus a run's own overhead, over the six children a shard runs at most (every
 mutant charged as a survivor; [Testing](testing.md#triggering-a-build) states the model). The manifest and its sampled ids are the
-same however the area is split. A target at which no split holds is refused with the least target
+same however the area is split. The plan's figures are those of the node they were measured on; the
+slowest node of the class may run a shard several times as long. `SLOWEST_NODE_FACTOR` (a build parameter,
+else the site's `RALPHD_CI_MUTATION_SLOWEST_FACTOR`, else 1; at least 1) is that ratio, a site setting, never
+a node name and never measured on the node Prepare runs on: the planner charges every setup, test and mutant
+second that many times over (`plan --slowest-node-factor`), so every shard fits `SHARD_MINUTES` on whichever
+node of the class it lands, and an area that a fast node runs as one shard becomes several smaller ones. The
+plan records the factor it used (`slowest_node_factor`). A target at which no split holds is refused with the least target
 that would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
 its own limits and never takes them by hand: mutmut's children are the node's memory (the cgroup limit, else
 `MemAvailable`) times 0.8 over the area's peak child memory, clamped to 1-6 (the plan's recorded figure; an

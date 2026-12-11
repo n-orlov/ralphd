@@ -7,6 +7,8 @@
 #
 #   MUTATION_AREAS, MUTATION_MODE (sample|diff), MUTATION_SEED, MUTATION_BASE (a commit, already
 #   resolved by the Jenkinsfile), MUTATION_SHARD_MINUTES            prepare
+#   MUTATION_SLOWEST_NODE_FACTOR  (optional, default 1) the slowest prepare
+#   node's factor the planner charges every shard at
 #   MUTATION_BEFORE_SHA  (optional) the commit of the BEFORE build  prepare
 #   MUTATION_BEFORE_DIR  (with it) that build's archived mutation/  prepare
 #   MUTATION_INPUT   the directory holding the prepared area trees  shard
@@ -81,7 +83,8 @@ case "$step" in
     done
     rm -f mutation/coverage.data
     "$py" ci/mutation.py plan --areas "$MUTATION_AREAS" --manifests mutation \
-      --shard-minutes "$MUTATION_SHARD_MINUTES" --out mutation/plan.json --lines >mutation/plan.lines
+      --shard-minutes "$MUTATION_SHARD_MINUTES" --slowest-node-factor "${MUTATION_SLOWEST_NODE_FACTOR:-1}" \
+      --out mutation/plan.json --lines >mutation/plan.lines
     echo "shards:"
     cat mutation/plan.lines
     ;;
