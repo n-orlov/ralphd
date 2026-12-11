@@ -347,6 +347,7 @@
     "tests/component/docs/test_risky_paths.py": 10.73,
     "tests/component/docs/test_rm_force_finishing_docs.py": 3.04,
     "tests/component/docs/test_scaled_timeouts.py": 19.1,
+    "tests/component/docs/test_shard_class_labels.py": 2.0,
     "tests/component/docs/test_shard_plan.py": 83.29,
     "tests/component/docs/test_skills_discoverability_survives_suite.py": 46.46,
     "tests/component/docs/test_spec_cli_surface.py": 6.69,
@@ -1417,10 +1418,11 @@
     {
      "id": "component-25",
      "class": "light",
-     "recorded_seconds": 239.4,
+     "recorded_seconds": 241.4,
      "modules": [
       "tests/component/cli/test_cli_doctor_enriched.py",
       "tests/component/docs/test_reap_scope.py",
+      "tests/component/docs/test_shard_class_labels.py",
       "tests/component/engine/test_commit_scan_escalation_digest.py",
       "tests/component/engine/test_exhausted_state.py",
       "tests/component/engine/test_last_approach.py",

@@ -236,6 +236,10 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `GATE_WORKER_LABEL` | empty (`RALPHD_CI_GATE_WORKER_LABEL`) | extra workers, of any architecture, the gate's unit and component shards and Lint may also run on: each asks for `(<its own label>) \|\| (<workers>)`, so it takes whichever is free first. The e2e-gate shards keep `DOCKER_AGENT_LABEL` (their L2 scenarios ran six times slower on an arm64 worker and timed out) and Browser gate its own label (seven times slower), and Prepare, the controller, the image node and the extended shards placed on `gate` keep theirs. Prepare prepares a wheelhouse on the workers (and on `(<workers>) && <arch>` for each of `GATE_WORKER_ARCHES`), and with a registry the images are published for every architecture that wheelhouse names, so every architecture a gate label spans has both; empty means none |
 | `GATE_WORKER_ARCHES` | empty (`RALPHD_CI_GATE_WORKER_ARCHES`) | the architecture agent labels `GATE_WORKER_LABEL` spans when it names agents of several, as `EXTENDED_ARCHES` is for the extended label; empty means the workers are one architecture |
 | `EXTENDED_ARCHES` | empty (`RALPHD_CI_EXTENDED_ARCHES`) | the architecture agent labels `EXTENDED_AGENT_LABEL` spans, when it names agents of several (`amd64 arm64`): Prepare prepares a wheelhouse on `(<label>) && <arch>` for each, so a shard on either finds its own; empty means the label names one architecture |
+| `LIGHT_LABEL` | empty (`RALPHD_CI_LIGHT_LABEL`) | the agents the `light` shards run on (see "Shard classes"); empty keeps the label a light shard had without classes (`AGENT_LABEL`, `GATE_WORKER_LABEL` added to a unit or component shard) |
+| `DOCKER_LABEL` | empty (`RALPHD_CI_DOCKER_LABEL`) | the agents the `docker` shards run on; empty keeps `DOCKER_AGENT_LABEL` for a gate shard and `EXTENDED_AGENT_LABEL` for an extended one |
+| `HEAVY_LABEL` | empty (`RALPHD_CI_HEAVY_LABEL`) | the agents the `heavy` shards run on; empty keeps the label the shard had before (its selection's) |
+| `MUTATION_LABEL` | empty (`RALPHD_CI_MUTATION_LABEL`) | the agents the `mutation` shards run on; empty means the heavy class's label: `HEAVY_LABEL`, else the label the extended shards ask for. The gate has no mutation shard: `ralphd/mutation` reads the same setting |
 | `EXTENDED_L2_LOCK` | on | whether an extended shard whose modules build an L2 stack takes the per-node `ralphd-l2-<node>` lock; off lets such shards share a node, which only a node with the memory for it should do |
 | `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. With `ARM64_AGENT_LABEL` set, `arm64-image` runs only the arm64 image build, `arm64-worker` only the arm64 worker, and the `arm64` group or an empty selection on a full-matrix build runs both; with the label empty neither runs. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
@@ -250,6 +254,17 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `DEPS_PIP_INDEX_URL` | empty (`RALPHD_CI_PIP_INDEX_URL`) | the pip index of the site's dependency cache that the wheelhouse build and the job image builds use while the cache is healthy (see "The dependency cache"); empty means the site's `RALPHD_CI_PIP_INDEX_URL`, else the public index |
 | `DEPS_NPM_REGISTRY` | empty (`RALPHD_CI_NPM_REGISTRY`) | the npm registry of that cache, used by the image builds; empty means the site's `RALPHD_CI_NPM_REGISTRY`, else the public registry |
 | `DEPS_HEALTH_URL` | empty (`RALPHD_CI_DEPS_HEALTH_URL`) | the URL Prepare asks once to learn whether the cache is up (2xx: yes); empty means the site's `RALPHD_CI_DEPS_HEALTH_URL`, else a configured cache is used unchecked |
+
+**Class labels.** A shard's `class` (see "Shard classes") picks its label: the class's setting (`LIGHT_LABEL`,
+`DOCKER_LABEL`, `HEAVY_LABEL`, `MUTATION_LABEL`), a build parameter first and the site's `RALPHD_CI_<name>`
+variable second. A class whose setting is empty keeps the label its shards had before the classes existed
+(`AGENT_LABEL`, `DOCKER_AGENT_LABEL`, `EXTENDED_AGENT_LABEL`, `GATE_WORKER_LABEL`), so a site that sets none of
+the four sees no change in placement. A set class label replaces the base label of the shards of that class only;
+`GATE_WORKER_LABEL` still joins a light unit or component shard (`(<label>) || (<workers>)`), and Prepare prepares
+a wheelhouse on each label that is set. A class label does not move the Prepare image node: without
+`IMAGE_REGISTRY` the images live in the daemon of the `DOCKER_AGENT_LABEL` node, so a `docker` class that names
+other agents needs `IMAGE_REGISTRY` too. The event-wait scale follows the label, so a class label that is not
+`AGENT_LABEL`'s takes `AGENT_WAIT_SCALE` unless the scale parameters name it.
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
 selection: `AGENT_LABEL`, `DOCKER_AGENT_LABEL` for `e2e-gate`, and `EXTENDED_AGENT_LABEL` for the extended plan); nothing about a site is in the

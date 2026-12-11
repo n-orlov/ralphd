@@ -525,16 +525,56 @@ def stageWaitScale(String label) {
   return waitScaleFor(label)
 }
 
+// The shard classes (ci/shard_plan.py, ci/extended_plan.py: `light`, `docker`, `heavy`, and `mutation` for
+// the mutation job's shards) each have a site setting naming the agents they run on: a build parameter, else
+// the site's RALPHD_CI_<name> variable. An empty setting is no setting: the class keeps the label it had before
+// the classes existed (AGENT_LABEL, DOCKER_AGENT_LABEL, EXTENDED_AGENT_LABEL, GATE_WORKER_LABEL).
+def lightClassLabel() {
+  return (params.LIGHT_LABEL ?: env.RALPHD_CI_LIGHT_LABEL ?: '').trim()
+}
+
+def dockerClassLabel() {
+  return (params.DOCKER_LABEL ?: env.RALPHD_CI_DOCKER_LABEL ?: '').trim()
+}
+
+def heavyClassLabel() {
+  return (params.HEAVY_LABEL ?: env.RALPHD_CI_HEAVY_LABEL ?: '').trim()
+}
+
+def mutationClassLabel() {
+  return (params.MUTATION_LABEL ?: env.RALPHD_CI_MUTATION_LABEL ?: '').trim()
+}
+
+// The label a class's own setting names, empty when it is not set (the caller then keeps today's label).
+// A mutation shard whose setting is empty takes the heavy class's label: its own setting, else the label
+// the extended shards ask for.
+def classLabel(String cls) {
+  if (cls == 'light') {
+    return lightClassLabel()
+  }
+  if (cls == 'docker') {
+    return dockerClassLabel()
+  }
+  if (cls == 'heavy') {
+    return heavyClassLabel()
+  }
+  if (cls == 'mutation') {
+    return mutationClassLabel() ?: (heavyClassLabel() ?: extendedLabel())
+  }
+  return ''
+}
+
 // The label a plan shard's node() takes: the plan names the parameter, and a gate shard that needs no
 // docker host of its own (unit, component) may also take the gate workers (gateLabel). A docker gate shard
 // keeps DOCKER_AGENT_LABEL: its L2 scenarios ran six times slower on an arm64 worker and timed out a route
 // (proof build 39). An extended shard whose plan placement is `gate` (a worker class, never a node) takes
 // the gate's own label of its kind, never the gate workers.
 def shardLabel(Map shard) {
+  def site = classLabel(shard.shardClass)
   if (shard.ext && shard.placement != 'gate') {
-    return extendedLabel()
+    return site ?: extendedLabel()
   }
-  def own = shard.docker ? dockerAgentLabel() : agentLabel()
+  def own = site ?: (shard.docker ? dockerAgentLabel() : agentLabel())
   return (shard.ext || shard.docker) ? own : gateLabel(own)
 }
 
@@ -818,6 +858,13 @@ def stageLabels() {
     def workerArches = gateWorkerArches()
     for (int i = 0; i < workerArches.size(); i++) {
       labels << '(' + gateWorkerLabel() + ') && ' + workerArches[i]
+    }
+  }
+  // The class settings (only the ones a gate or extended shard asks for), so Prepare prepares each wheelhouse.
+  def classes = ['light', 'docker', 'heavy']
+  for (int i = 0; i < classes.size(); i++) {
+    if (classLabel(classes[i])) {
+      labels << classLabel(classes[i])
     }
   }
   def lanes = GATE_LANES
@@ -1230,6 +1277,14 @@ pipeline {
            description: 'Run only these stages (Prepare always runs): comma or space separated shard ids (e2e-ext-03, unit-02), selections (unit, component, e2e-gate, e2e-ext, browser-ext), lane ids (lint, browser-gate), arm64-image, arm64-worker, or the groups gate, extended, arm64, risky. Naming an extended or arm64 stage turns the full matrix on. Empty: every stage the build runs anyway')
     string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
            description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
+    string(name: 'LIGHT_LABEL', defaultValue: '',
+           description: 'Agent label of the light shard class (unit, component and lint shards). Empty: the site default (RALPHD_CI_LIGHT_LABEL), else AGENT_LABEL')
+    string(name: 'DOCKER_LABEL', defaultValue: '',
+           description: 'Agent label of the docker shard class (the shards that drive a docker host). Empty: the site default (RALPHD_CI_DOCKER_LABEL), else DOCKER_AGENT_LABEL for a gate shard and EXTENDED_AGENT_LABEL for an extended one')
+    string(name: 'HEAVY_LABEL', defaultValue: '',
+           description: 'Agent label of the heavy shard class (a recorded peak memory or CPU above the light budget). Empty: the site default (RALPHD_CI_HEAVY_LABEL), else the label the shard had before classes')
+    string(name: 'MUTATION_LABEL', defaultValue: '',
+           description: 'Agent label of the mutation shard class (ralphd/mutation). Empty: the site default (RALPHD_CI_MUTATION_LABEL), else the heavy class label')
     string(name: 'GATE_WORKER_LABEL', defaultValue: '',
            description: 'Extra workers the gate unit and component shards and lint may also run on, a label or expression of any architecture; each asks for (its own label) || (this). The e2e-gate shards and Browser gate keep their own labels. Empty: the site default (RALPHD_CI_GATE_WORKER_LABEL), else none')
     string(name: 'GATE_WORKER_ARCHES', defaultValue: '',

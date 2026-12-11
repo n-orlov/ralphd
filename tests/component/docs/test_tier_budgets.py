@@ -1596,7 +1596,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 041 retry: +2 nodes (a split that holds where the most even one breaks the 3x rule, and a seeded
     # sweep against every contiguous split, both in test_mutation_plan.py) -> fast 12955.
     # Task 010: +1 module (test_mutation_finalize.py, 17 nodes) -> fast 12972/666.
-    "fast": {"tests": 12972, "modules": 666},
+    # Task 015: +1 module (test_shard_class_labels.py, 37 nodes) -> fast 13009/667.
+    "fast": {"tests": 13009, "modules": 667},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1713,7 +1714,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 041: +2 nodes (the same two) -> smoke 10837.
     # Task 041 retry: +2 nodes (the same two) -> smoke 10839.
     # Task 010: +1 module (test_mutation_finalize.py, 17 nodes) -> smoke 10856/535.
-    "smoke": {"tests": 10856, "modules": 535},
+    # Task 015: +1 module (test_shard_class_labels.py, 37 nodes) -> smoke 10893/536.
+    "smoke": {"tests": 10893, "modules": 536},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2060,7 +2062,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 041: +2 nodes (the same two) -> component 11265.
     # Task 041 retry: +2 nodes (the same two) -> component 11267.
     # Task 010: +1 module (test_mutation_finalize.py, 17 nodes) -> component 11284/580.
-    "component": {"tests": 11284, "modules": 580},
+    # Task 015: +1 module (test_shard_class_labels.py, 37 nodes) -> component 11321/581.
+    "component": {"tests": 11321, "modules": 581},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
