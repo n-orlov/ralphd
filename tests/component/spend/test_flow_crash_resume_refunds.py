@@ -80,6 +80,7 @@ import time
 
 from tests.flowlib import (assert_step_sequence, flow_steps, status,
                                  wait_engine_exit, wait_terminal_recorded)
+from tests.conftest import wait_hold_entered
 
 __all__ = ["engine_factory"]
 
@@ -196,6 +197,12 @@ def test_crash_mid_review_then_resume_preserves_the_infra_refund(engine_factory,
 
     review_meta = _wait_for(review_started_not_finished, timeout=30)
     review_number = review_meta["number"]
+    # The engine writes the review's meta.json a moment BEFORE it emits that
+    # iteration's `iteration.start`, so the meta alone is no proof the step
+    # this flow expects at [10] is on disk: gate 78 killed e1 in that gap
+    # on a slow node. The held stub child is spawned only after the event,
+    # so its hold marker is.
+    assert wait_hold_entered(hold_file) == "review"
 
     _kill(e1)
 
