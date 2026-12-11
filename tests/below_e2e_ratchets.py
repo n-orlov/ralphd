@@ -343,21 +343,37 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
     if parsed is None:
         return []
     tree, aliases = parsed
-    bindings = _Bindings(tree)
-    stored = {id(n) for n in ast.walk(tree)
-              if isinstance(n, (ast.Attribute, ast.Name)) and isinstance(n.ctx, (ast.Store, ast.Del))}
+    # One walk sorts the nodes the two passes below read; the scope tables are built only for a
+    # module that calls asyncio.sleep, the one place a delay has to be proved.
+    calls: list[ast.Call] = []
+    named: list[ast.AST] = []
+    stored: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            calls.append(node)
+            named.append(node)
+        elif isinstance(node, (ast.Attribute, ast.Name)):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                stored.add(id(node))
+            else:
+                named.append(node)
+    tables: list[_Bindings] = []
+
+    def bindings() -> _Bindings:
+        if not tables:
+            tables.append(_Bindings(tree))
+        return tables[0]
+
     found: list[tuple[int, str]] = []
     handled: set[int] = set()  # nodes that name the sleep and are accounted for already
     called_partials: set[int] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in calls:
         names = _dotted(node.func, aliases)
         if "time.sleep" in names:
             found.append((node.lineno, "time.sleep"))
         if names & _ASYNC_SLEEP:
             handled.add(id(node.func))
-            verdict = _call_delay(node.args, node.keywords, bindings, tree)
+            verdict = _call_delay(node.args, node.keywords, bindings(), tree)
         elif "time.sleep" in names:
             handled.add(id(node.func))
             continue
@@ -367,13 +383,13 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
             called_partials.add(id(inner))
             handled.add(id(inner.args[0]))
             verdict = _call_delay([*inner.args[1:], *node.args], [*inner.keywords, *node.keywords],
-                                  bindings, tree)
+                                  bindings(), tree)
         else:
             continue
         if verdict != _ZERO:
             found.append((node.lineno, _NONZERO_LABEL if verdict == _NONZERO else _UNPROVABLE_LABEL))
-    for node in ast.walk(tree):
-        if id(node) in stored or id(node) in handled:
+    for node in named:
+        if id(node) in handled:
             continue
         if isinstance(node, ast.Call) and _sleep_partial(node, aliases) \
                 and id(node) not in called_partials:
