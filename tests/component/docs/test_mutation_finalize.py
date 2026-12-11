@@ -374,9 +374,10 @@ def _code(text: str) -> str:
 
 def test_the_pipeline_fetches_the_before_files_hands_them_to_prepare_and_fails_only_after_archiving():
     code = _code(JENKINSFILE)
-    assert re.search(r"copyArtifacts projectName: '/' \+ env\.JOB_NAME, selector: specific\(\(params\.BEFORE", code), \
-        "the project name is absolute: a bare folder-qualified JOB_NAME is resolved inside the job's own folder"
+    assert re.search(r"copyArtifacts projectName: env\.JOB_NAME, selector: specific\(\(params\.BEFORE", code)
     assert "mutation/*.json" in code
+    assert "copyArtifactPermission('/ralphd/mutation')" in code[code.index("options {"):code.index("parameters {")], \
+        "without the permission property Copy Artifact finds no project and a BEFORE build stops in Validate"
     validate = code[code.index("def validateParameters()"):code.index("def mutationLane(")]
     assert "recordedBeforeSha()" in validate and "MUTATION_BEFORE_RECORDED" in validate
     prepare = code[code.index("def prepareAreas()"):code.index("def shardBound()")]

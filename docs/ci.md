@@ -917,7 +917,7 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   build naming the first one it cannot serve: an area outside the area table, `MODE=diff` without a
   `BASE`, a `SHARD_MINUTES` that is not a positive number, a malformed `SHA`, `SEED` or `BEFORE`. It also
   fixes the commit every later node checks out. With `BEFORE`, it copies that build's archived
-  `mutation/*.json` (Copy Artifact, from this job) and runs `ci/mutation.py before` on them: the commit they
+  `mutation/*.json` (Copy Artifact, from this job, which grants itself that permission in its `options`) and runs `ci/mutation.py before` on them: the commit they
   record, or a refusal naming the area, the missing commit or the sample that does not match.
 - **Prepare** (one node of the mutation class, twoTries) makes the mutants of every area in one lane
   container (`ci/jenkins-mutation.sh prepare`): `generate` for each area, one coverage run of the unit and
