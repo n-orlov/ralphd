@@ -631,8 +631,9 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
         if not 0 <= second.find(condition) < second.find(on_other) < second.find(record):
             problems.append("twoTries' second try does not check the class, run on another agent and then record "
                             "the pass as retried, in that order")
-        if "recordFailedTry(o, 2," not in second or "firstTry.retry = passedOn" not in second:
-            problems.append("twoTries does not record a failed second try, or the node a retried try passed on")
+        if "recordFailedTry(o, 2, held.node," not in second or "firstTry.retry = passedOn" not in second:
+            problems.append("twoTries does not record a failed second try with the node it was placed on, or the "
+                            "node a retried try passed on")
     classified = _method(code, "classifiedTry")
     if not re.search(r"try \{\s*body\(label\)\s*\} catch \(err\) \{.*classifyFailure\(o, err, bound\).*"
                      r"failure\.cls = found\.cls\s*failure\.reason = found\.reason\s*throw err", classified, re.S):
@@ -658,11 +659,10 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
             problems.append(f"nodeAsks lacks {want!r}")
     if "timeout(time: minutes, unit: 'MINUTES')" not in _method(code, "timeoutMinutes"):
         problems.append("timeoutMinutes does not bound its body")
-    first_bound = " ".join(_method(code, "firstTryBound").split())
-    if "return o.minutes" not in first_bound or "RETRY_AGENT_MINUTES + o.minutes" not in first_bound:
-        problems.append("firstTryBound bounds neither a boundFirst try nor a request that carries exclusions")
-    if not re.search(r"timeoutMinutes\(bound\) \{\s*node\(asks\[i\]\) \{\s*"
-                     r"placedOn = env\.NODE_NAME\s*held\.node = placedOn\s*body\(label\)", other):
+    if " ".join(_method(code, "firstTryBound").split()) != "return o.boundFirst ? o.minutes : 0":
+        problems.append("firstTryBound does not bound a boundFirst try by its own minutes, and only that try")
+    if not re.search(r"timeoutMinutes\(bound\) \{\s*placedWithin\(place, placing\) \{\s*node\(asks\[i\]\) \{\s*"
+                     r"placedOn = placedNode\(placing\)\s*held\.node = placedOn\s*body\(label\)", other):
         problems.append("the second try's wait for another agent is not bounded, or its body is not given the "
                         "try's label class")
     if not re.search(r"if \(bound <= 0 \|\| placedOn \|\| System\.currentTimeMillis\(\) - started < bound \* 60000L[^)]*\) \{\s*throw err", other):
@@ -779,12 +779,61 @@ def node_fault_reason(jenkinsfile: Path, reason: str) -> bool | None:
     return any(reason.startswith(prefix) for prefix in re.findall(r"startsWith\('([^']*)'\)", body))
 
 
+def retry_agent_minutes(jenkinsfile: Path) -> int | None:
+    """RETRY_AGENT_MINUTES as the Jenkinsfile sets it, None without the one `@Field` line."""
+    m = re.search(r"@Field def RETRY_AGENT_MINUTES = (\d+)\n", _code(jenkinsfile.read_text()))
+    return int(m.group(1)) if m else None
+
+
+def placement_bounds(jenkinsfile: Path, asks: int, failed: str = "") -> list[int] | None:
+    """The minutes each of a request's `asks` labels (nodeAsks) waits to be placed before onAgent moves on to
+    the next, 0 for as long as the queue does: `placementBound(failedNode, i, asks)` evaluated from the
+    Jenkinsfile's own text, its one return read exactly. None for a shape this reader does not know."""
+    body = " ".join(_method(_code(jenkinsfile.read_text()), "placementBound").split())
+    m = re.fullmatch(r"return (failedNode \|\| )?i < asks\.size\(\) - 1 \? RETRY_AGENT_MINUTES : 0", body)
+    minutes = retry_agent_minutes(jenkinsfile)
+    if not m or minutes is None:
+        return None
+    return [minutes if (m.group(1) and failed) or i < asks - 1 else 0 for i in range(asks)]
+
+
+def check_a_request_is_placed_within_the_retry_minutes(code: str) -> list[str]:
+    """Each ask of a try's node request is placed within its placement bound (placementBound) or withdrawn, and
+    only then does onAgent ask for the next label: placedWithin bounds the placement alone (a watch beside the
+    request, failFast, ending once a node is placed), never the body's run, and a node placed after the watch
+    gave up is left at once (placedNode)."""
+    problems = []
+    other = _method(code, "onAgent")
+    if "def place = placementBound(failedNode, i, asks)" not in other or "def placing = [node: '', late: false]" not in other:
+        problems.append("onAgent does not bound each ask's placement by placementBound")
+    if not re.search(r"catch \(err\) \{\s*if \(placing\.late\) \{\s*echo [^\n]*\n\s*\} else if \(bound <= 0", other):
+        problems.append("onAgent does not move on to the next label when an ask was not placed within its bound")
+    within = _method(code, "placedWithin")
+    flat = " ".join(within.split())
+    for want, why in (
+            ("if (minutes <= 0) { ask() return }", "an unbounded ask is not the request as it is"),
+            ("def deadline = System.currentTimeMillis() + minutes * 60000L", "the watch has no deadline of `minutes`"),
+            ("parallel(failFast: true, request: { ask() }, placement: {", "the watch does not withdraw the request"),
+            ("waitUntil(initialRecurrencePeriod: 15000, quiet: true) { placing.node || System.currentTimeMillis() >= deadline }",
+             "the watch does not end once a node is placed or the deadline passed"),
+            ("if (!placing.node) { placing.late = true error(", "the watch does not fail an ask no node was placed for")):
+        if want not in flat:
+            problems.append(f"placedWithin: {why} (lacks {want!r})")
+    if "timeout(" in within or "timeoutMinutes(" in within:
+        problems.append("placedWithin bounds the body's run, not the placement alone")
+    placed = " ".join(_method(code, "placedNode").split())
+    if not re.fullmatch(r"if \(placing\.late\) \{ error\([^)]*\) \} placing\.node = env\.NODE_NAME return placing\.node", placed):
+        problems.append("placedNode does not leave a node placed after its placement bound ran out")
+    return problems
+
+
 def check_excluded_nodes_stay_out_of_the_build(jenkinsfile: Path, report_sh: Path) -> list[str]:
     """A node that fails ci/node-health or loses its agent joins the build's exclusion list (excludeNode, from
     recordFailedTry, on the reasons ci/failure_class.py gives those two failures), and every node request of a
     twoTries block (the first try's and the second's, onAgent) asks for the label without the excluded nodes
-    first, then for the plain label (nodeAsks). The retried.tsv line, the CI summary and the build page name each
-    excluded node and its reason."""
+    first, then for the plain label (nodeAsks), once no node was placed within RETRY_AGENT_MINUTES
+    (placementBound, placedWithin). A second try that fails on its node names that node too. The retried.tsv
+    line, the CI summary and the build page name each excluded node and its reason."""
     code = _code(jenkinsfile.read_text())
     problems = []
     if "@Field def excludedNodes = []" not in code:
@@ -832,6 +881,15 @@ def check_excluded_nodes_stay_out_of_the_build(jenkinsfile: Path, report_sh: Pat
                             f"not {want!r} (the labels without the excluded nodes, then the plain label)")
     if "def nodes = excludedNodeNames()" not in _method(code, "nodeAsks"):
         problems.append("nodeAsks does not take the build's excluded nodes")
+    minutes = retry_agent_minutes(jenkinsfile)
+    for asks, failed, want in ((2, "", [minutes, 0]), (2, "n2", [minutes, minutes]), (1, "", [0]), (1, "n2", [minutes])):
+        got = placement_bounds(jenkinsfile, asks, failed)
+        if got != want:
+            problems.append(f"placementBound with {asks} asks and {failed!r} failed gives {got!r} minutes, not {want!r} "
+                            "(RETRY_AGENT_MINUTES for each ask before the plain label and each of a second try's)")
+    problems += check_a_request_is_placed_within_the_retry_minutes(code)
+    if "recordFailedTry(o, 2, held.node, failure," not in two:
+        problems.append("a second try that fails on its node does not name it, so a lost agent there is not excluded")
     post = _braces(code, code.index("\n  post {"))
     always = _braces(post, post.index("always {"))
     if "if (excludedNodes) {" not in always or "Excluded from the rest of the build: " not in always \
@@ -1366,8 +1424,9 @@ def node_asks(jenkinsfile: Path, label: str, excluded: list[str], failed: str = 
 
 def test_a_node_that_failed_health_or_lost_its_agent_stays_out_of_the_rest_of_the_build():
     """Excluded nodes `n1` and `n2` give `L && !"n1" && !"n2"`; a health failure and a lost agent both add the
-    node to the list (the reasons ci/failure_class.py gives them); a label the exclusions leave nothing placeable
-    asks for plain `L` within RETRY_AGENT_MINUTES; the retried.tsv row and the summary name the node and why."""
+    node to the list (the reasons ci/failure_class.py gives them), a second try's lost agent too; a label the
+    exclusions leave nothing placed for within RETRY_AGENT_MINUTES (the placement alone, not the stage's bound)
+    asks for plain `L` then; the retried.tsv row and the summary name the node and why."""
     assert other_agent_label(JENKINSFILE, "L", ["n1", "n2"]) == 'L && !"n1" && !"n2"'
     assert other_agent_label(JENKINSFILE, "a || b", ["n1", "n2"]) == '(a || b) && !"n1" && !"n2"'
     assert other_agent_label(JENKINSFILE, "L", []) == "L"
@@ -1382,15 +1441,36 @@ def test_a_node_that_failed_health_or_lost_its_agent_stays_out_of_the_rest_of_th
     assert node_asks(JENKINSFILE, "L", ["n1", "n2"]) == ['L && !"n1" && !"n2"', "L"]
     assert node_asks(JENKINSFILE, "L", ["n1"], failed="n2") == ['L && !"n1" && !"n2"', "L"]
     assert node_asks(JENKINSFILE, "L", []) == ["L"]
-    assert "if (bound <= 0 || placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L)" in _method(code, "onAgent")
-    assert "RETRY_AGENT_MINUTES + o.minutes" in _method(code, "firstTryBound")
+    assert "recordFailedTry(o, 2, held.node, failure, firstErrorLine(err))" in _method(code, "twoTries")
+    retry = retry_agent_minutes(JENKINSFILE)
+    assert retry == 20
+    # First try: the excluded label waits RETRY_AGENT_MINUTES to be placed, then plain L waits as the queue does;
+    # a second try waits RETRY_AGENT_MINUTES for each.
+    assert placement_bounds(JENKINSFILE, 2) == [retry, 0]
+    assert placement_bounds(JENKINSFILE, 2, failed="n2") == [retry, retry]
+    assert placement_bounds(JENKINSFILE, 1) == [0]
+    assert check_a_request_is_placed_within_the_retry_minutes(code) == []
+    assert " ".join(_method(code, "firstTryBound").split()) == "return o.boundFirst ? o.minutes : 0"
     assert check_excluded_nodes_stay_out_of_the_build(JENKINSFILE, REPORT_SH) == []
     assert check_retried_stages_are_reported(JENKINSFILE, REPORT_SH) == []
 
 
 EXCLUSION_PLANTS = [
     ("unbounded-first-try-moves-on-after-an-abort", "J", "if (bound <= 0 || placedOn ||", "if (placedOn ||"),
-    ("first-try-with-exclusions-waits-unbounded", "J", "  return excludedNodes ? RETRY_AGENT_MINUTES + o.minutes : 0", "  return 0"),
+    ("first-try-with-exclusions-waits-unbounded", "J", "  return failedNode || i < asks.size() - 1 ? RETRY_AGENT_MINUTES : 0",
+     "  return failedNode ? RETRY_AGENT_MINUTES : 0"),
+    ("exclusions-wait-the-stage-bound-too", "J", "  return o.boundFirst ? o.minutes : 0",
+     "  return o.boundFirst ? o.minutes : (excludedNodes ? RETRY_AGENT_MINUTES + o.minutes : 0)"),
+    ("placement-bound-covers-the-run", "J",
+     "  parallel(failFast: true, request: {\n    ask()\n  }, placement: {\n",
+     "  timeout(time: minutes, unit: 'MINUTES') {\n    ask()\n  }\n  parallel(failFast: true, request: {\n  }, placement: {\n"),
+    ("watch-never-withdraws-the-request", "J", "parallel(failFast: true, request:", "parallel(request:"),
+    ("watch-without-a-deadline", "J", "      placing.node || System.currentTimeMillis() >= deadline\n", "      placing.node\n"),
+    ("unplaced-ask-does-not-fail", "J", "      placing.late = true\n      error(", "      placing.late = true\n      echo("),
+    ("unplaced-ask-not-moved-on", "J", "      if (placing.late) {\n        echo", "      if (false) {\n        echo"),
+    ("late-node-runs-the-body", "J", "  if (placing.late) {\n    error(", "  if (false) {\n    error("),
+    ("ask-bypasses-the-placement-watch", "J", "        placedWithin(place, placing) {\n", "        if (true) {\n"),
+    ("second-try-forgets-its-node", "J", "recordFailedTry(o, 2, held.node,", "recordFailedTry(o, 2, '',"),
     ("exclusion-append-removed", "J", "  entry.excluded = excludeNode(entry.node, o.name, failure.reason)\n", ""),
     ("exclusion-not-added", "J", "    excludedNodes << [node: node, stage: stage, reason: reason]\n", ""),
     ("every-failure-excludes", "J", "if (!node || !nodeFaultReason(reason)) {", "if (!node) {"),
@@ -1726,13 +1806,13 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("excluded-node-unquoted", "' + quotedLabelAtom(nodes[i])", "' + nodes[i]"),
     ("exclusion-binds-to-the-last-atom", "label ==~ /[A-Za-z0-9_.-]+/ ? label : '(' + label + ')'", "label"),
     ("quote-in-a-node-name-unescaped", ".replace('\"', '\\\\\"')", ""),
-    ("second-try-waits-unbounded", "      timeoutMinutes(bound) {\n        node(asks[i]) {",
-     "      if (true) {\n        node(asks[i]) {"),
+    ("second-try-waits-unbounded", "      timeoutMinutes(bound) {\n        placedWithin(place, placing) {",
+     "      if (true) {\n        placedWithin(place, placing) {"),
     ("no-fallback-to-the-plain-label", "    asks << label\n", ""),
     ("no-node-found-passes-silently", "error(o.name + ': no node of ' + asks.join", "echo(o.name + ': no node of ' + asks.join"),
     ("failure-on-the-retry-node-tried-again", "if (bound <= 0 || placedOn || System.currentTimeMillis()", "if (bound <= 0 || System.currentTimeMillis()"),
-    ("retry-scale-from-the-exclusion", "          held.node = placedOn\n          body(label)",
-     "          held.node = placedOn\n          body(asks[i])"),
+    ("retry-scale-from-the-exclusion", "            held.node = placedOn\n            body(label)",
+     "            held.node = placedOn\n            body(asks[i])"),
     ("unscheduled-first-try-retried", "      if (!failedNode) {\n        error(", "      if (false) {\n        error("),
     ("pass-on-the-retry-not-recorded",
      "      retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]\n", ""),
@@ -1742,7 +1822,7 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("failed-try-not-recorded", "  failedTries << entry\n", ""),
     ("class-not-in-the-record", "cls: failure.cls, reason: failure.reason]", "cls: '', reason: '']"),
     ("classifier-not-run", "python ci/failure_class.py", "python ci/other.py"),
-    ("failed-second-try-not-recorded", "        recordFailedTry(o, 2, '', failure, firstErrorLine(err))\n", ""),
+    ("failed-second-try-not-recorded", "        recordFailedTry(o, 2, held.node, failure, firstErrorLine(err))\n", ""),
     ("retry-wait-above-30-minutes", "@Field def RETRY_AGENT_MINUTES = 20\n", "@Field def RETRY_AGENT_MINUTES = 600\n"),
     ("lane-node-outside-twotries",
      "twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->",

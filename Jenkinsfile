@@ -168,17 +168,19 @@ def cleanJobWorkspace() {
 // (retry() lets an abort through).
 // The second try asks for `(<label>) && !"<node of the first try>"`, the node name quoted for the label
 // expression, so it lands on another agent of the same label (FALLBACK_AGENT_LABEL's, for a shard, when that
-// is set). It never waits forever: it waits for such a node, and for the locks the block takes on it, at most
-// RETRY_AGENT_MINUTES on top of the block's own bound. When no node was placed by then (the failed node was
-// the only one of its label), it asks for the plain label once, under the same bound, and when that is not
-// placed either it fails, naming the stage and both labels. A first try that never got a node at all is not
-// retried: a label nothing can schedule does not change by waiting again.
+// is set). It never waits forever: it waits for such a node to be placed at most RETRY_AGENT_MINUTES
+// (placedWithin, which bounds the placement alone, never the body's run), and the whole try, the locks the
+// block takes on its node included, at most RETRY_AGENT_MINUTES on top of the block's own bound. When no node
+// was placed within RETRY_AGENT_MINUTES (the failed node was the only one of its label), it asks for the plain
+// label once, with the same placement bound, and when that is not placed either it fails, naming the stage and
+// both labels. A first try that never got a node at all is not retried: a label nothing can schedule does not
+// change by waiting again.
 //
 // A node that fails its health check (ci/node-health) or whose agent is lost joins the build's exclusion list
 // (excludedNodes) and stays out of every later node request of the build, not only of its own retry: each
 // request of a stage's node block asks for `<label> && !"<node>"` per excluded node (nodeAsks, otherAgentLabel).
-// When the exclusions leave nothing placeable within the bound (RETRY_AGENT_MINUTES on top of the block's own),
-// the request asks for the plain label once, so a build never waits on a label its own exclusions emptied. The
+// When the exclusions leave nothing placed within RETRY_AGENT_MINUTES, the request withdraws and asks for the
+// plain label once, so a build never waits on a label its own exclusions emptied. The
 // controller's report node and the Risky-paths agent are not twoTries blocks and never carry the exclusions.
 //
 // Every failed try stays visible: failedTries records the stage, which try, the node, the class and the
@@ -252,14 +254,18 @@ def nodeAsks(String label, String failedNode) {
   return asks
 }
 
-// How long a first try's request waits for a node, in minutes, 0 for never: a block that bounds its first try
-// (boundFirst) waits its own minutes; a request that carries exclusions waits RETRY_AGENT_MINUTES on top of the
-// block's bound, as a second try does; any other first try waits as long as the queue does.
+// The bound of a whole first try (its wait for a node and its run), in minutes, 0 for none: a block that bounds
+// its first try (boundFirst) its own minutes, any other none. A first try's request that carries exclusions is
+// still placed within RETRY_AGENT_MINUTES or moves on to the plain label (onAgent, placementBound).
 def firstTryBound(Map o) {
-  if (o.boundFirst) {
-    return o.minutes
-  }
-  return excludedNodes ? RETRY_AGENT_MINUTES + o.minutes : 0
+  return o.boundFirst ? o.minutes : 0
+}
+
+// How long ask `i` of a try's node request (nodeAsks) may wait to be placed, in minutes, 0 for as long as the
+// queue does: RETRY_AGENT_MINUTES for every ask of a second try and for every ask with another after it (the
+// label without the excluded nodes, before the plain label); a first try's last ask waits as long as the queue.
+def placementBound(String failedNode, int i, List asks) {
+  return failedNode || i < asks.size() - 1 ? RETRY_AGENT_MINUTES : 0
 }
 
 // An error's first line, at most 200 characters: what the flake record says of the first try.
@@ -331,7 +337,7 @@ def twoTries(Map o, Closure body) {
       try {
         passedOn = onAgent(o, label, failedNode, RETRY_AGENT_MINUTES + o.minutes, held, tried)
       } catch (err) {
-        recordFailedTry(o, 2, '', failure, firstErrorLine(err))
+        recordFailedTry(o, 2, held.node, failure, firstErrorLine(err))
         throw err
       }
       firstTry.retry = passedOn
@@ -422,36 +428,80 @@ def recordFailedTry(Map o, int attempt, String node, Map failure, String error) 
   return entry
 }
 
-// A try's node request: body(label) on a node of the first label of nodeAsks, else of the plain label, each
-// wait bounded by `bound` minutes (0: never, the first try's). held.node names the node the try was placed on,
-// as soon as it is placed. Returns that node. Only the bound running out while no node was placed moves on to
-// the plain label; a try that ran on a node and failed there, and an abort, are the block's.
+// A try's node request: body(label) on a node of the first label of nodeAsks, else of the plain label. Each ask
+// waits at most placementBound minutes to be placed (placedWithin: the placement alone, 0 for as long as the
+// queue does), and the whole try, the run included, at most `bound` minutes (0: none). held.node names the node
+// the try was placed on, as soon as it is placed. Returns that node. Only an ask that no node was placed for
+// (within its placement bound, or before `bound` ran out) moves on to the next; a try that ran on a node and
+// failed there, and an abort, are the block's.
 def onAgent(Map o, String label, String failedNode, def bound, Map held, Closure body) {
   def asks = nodeAsks(label, failedNode)
   held.node = ''
   for (int i = 0; i < asks.size(); i++) {
     def placedOn = ''
+    def place = placementBound(failedNode, i, asks)
+    def placing = [node: '', late: false]
     def started = System.currentTimeMillis()
     try {
       if (failedNode || asks[i] != label) {
-        echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + (bound > 0 ? ' (bound ' + bound + ' minutes)' : '')
+        echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + (place > 0 ? ' (placed within ' + place + ' minutes)' : '') +
+             (bound > 0 ? ' (bound ' + bound + ' minutes)' : '')
       }
       timeoutMinutes(bound) {
-        authNode(asks[i]) {
-          placedOn = env.NODE_NAME
-          held.node = placedOn
-          body(label)
+        placedWithin(place, placing) {
+          authNode(asks[i]) {
+            placedOn = placedNode(placing)
+            held.node = placedOn
+            body(label)
+          }
         }
       }
       return placedOn
     } catch (err) {
-      if (bound <= 0 || placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L) {
+      if (placing.late) {
+        echo 'ralphd retry: no node of ' + asks[i] + ' was placed within ' + place + ' minutes'
+      } else if (bound <= 0 || placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L) {
         throw err
+      } else {
+        echo 'ralphd retry: no node of ' + asks[i] + ' was placed within ' + bound + ' minutes'
       }
-      echo 'ralphd retry: no node of ' + asks[i] + ' was placed within ' + bound + ' minutes'
     }
   }
-  error(o.name + ': no node of ' + asks.join(' nor ') + ' was placed within ' + bound + ' minutes each')
+  error(o.name + ': no node of ' + asks.join(' nor ') + ' was placed in time (within ' + RETRY_AGENT_MINUTES +
+        ' minutes each' + (bound > 0 ? ', the try bounded at ' + bound + ' minutes' : '') + ')')
+}
+
+// ask() -- a node request whose body begins with placedNode(placing) -- with its wait for a node bounded at
+// `minutes` (0: as long as the queue does). Only the placement is bounded: a watch beside the request ends as soon as a
+// node is placed, and the body then runs under its own bounds. When no node was placed in time, the watch sets
+// placing.late and fails, which withdraws the request (failFast) and fails this step.
+def placedWithin(def minutes, Map placing, Closure ask) {
+  if (minutes <= 0) {
+    ask()
+    return
+  }
+  def deadline = System.currentTimeMillis() + minutes * 60000L
+  parallel(failFast: true, request: {
+    ask()
+  }, placement: {
+    waitUntil(initialRecurrencePeriod: 15000, quiet: true) {
+      placing.node || System.currentTimeMillis() >= deadline
+    }
+    if (!placing.node) {
+      placing.late = true
+      error('no node was placed within ' + minutes + ' minutes')
+    }
+  })
+}
+
+// The node a request of placedWithin was placed on, noted for its watch. A node placed after the watch gave up
+// (placing.late) is left at once: the request was already withdrawn.
+def placedNode(Map placing) {
+  if (placing.late) {
+    error('a node was placed only after its placement bound ran out')
+  }
+  placing.node = env.NODE_NAME
+  return placing.node
 }
 
 // body() under a timeout of `minutes`; without a bound (0) it runs as it is.

@@ -327,12 +327,15 @@ How the second try picks another agent and never waits forever:
    label has to name agents that carry what the shard needs (a docker host for the e2e-gate shards) and
    agents of an architecture Prepare builds a wheelhouse for: it is one of the stage labels Prepare visits.
 3. **The wait is bounded.** Jenkins queues a node request with no matching agent forever, so the second
-   try's request sits inside `timeout(RETRY_AGENT_MINUTES + <the block's own bound>)` (20 minutes on top of
-   the shard's, the lane's, `PREPARE_MINUTES`' 60, `IMAGE_MINUTES`' 120 or `OTHER_WHEELHOUSE_MINUTES`' 30).
-   The bound also covers the locks the block takes on that node.
-4. **The fallback.** When that bound runs out with no node placed (the failed agent, and the nodes the build
-   excluded, were the only ones of the label), the second try asks for the plain label once more, under the
-   same bound. That may land on the
+   try's request is placed within `RETRY_AGENT_MINUTES` (20 minutes) or withdrawn. `placedWithin` bounds the
+   placement alone: a watch beside the request (a `parallel` with `failFast`) gives up when no node was
+   placed in time, and once a node is placed the block runs under its own bound. The whole try, the locks the
+   block takes on that node included, also sits inside `timeout(RETRY_AGENT_MINUTES + <the block's own
+   bound>)` (20 minutes on top of the shard's, the lane's, `PREPARE_MINUTES`' 60, `IMAGE_MINUTES`' 120 or
+   `OTHER_WHEELHOUSE_MINUTES`' 30).
+4. **The fallback.** When no node was placed within `RETRY_AGENT_MINUTES` (the failed agent, and the nodes
+   the build excluded, were the only ones of the label), the second try asks for the plain label once more,
+   with the same placement bound. That may land on the
    agent that failed, which is better than failing a build an agent that has since recovered could pass.
    When that is not placed either, the build fails with an error naming the stage and both labels.
    A failure on a node the retry did get is that failure: there is no third try.
@@ -356,10 +359,12 @@ try that passed.
 agent during a stage (reason `agent-lost`, or a node that cannot even run the classifier afterwards) joins the
 build's exclusion list (`excludedNodes`), once, with the stage and the reason of the first failure. The list
 holds for the rest of the build, not only for that block's retry: every later node request of a `twoTries` block,
-a first try as much as a second, asks for `<label> && !"<node>"` for each excluded node. A first try's request
-that carries exclusions is bounded like a second try's (`RETRY_AGENT_MINUTES` on top of the block's own
-bound), and when the exclusions leave nothing placeable in that time it asks for the plain label once, so the
-exclusion never makes a label unschedulable for the build. Other infrastructure failures (an image pull, a
+a first try as much as a second, asks for `<label> && !"<node>"` for each excluded node. That request is
+placed within `RETRY_AGENT_MINUTES` (`placementBound`, `placedWithin`, as a second try's is), and when the
+exclusions leave nothing placed in that time it is withdrawn and the try asks for the plain label once,
+waiting for it as a first try waits, so the exclusion never makes a label unschedulable for the build. A
+second try's request that fails on a node it was placed on names that node, so a lost agent there is
+excluded too. Other infrastructure failures (an image pull, a
 full disk, lost xdist workers) keep out only the node of their own retry. The controller's reports node and the
 Risky paths agent are not `twoTries` blocks and carry no exclusions. `retried.tsv` marks each try whose node
 was excluded (`excluded`, its last field), the CI summary lists each excluded node with its reason, and the
