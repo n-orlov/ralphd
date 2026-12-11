@@ -234,3 +234,83 @@ def test_the_checked_in_plan_file_is_a_schema_1_plan_the_planner_reads():
     for entry in plan["areas"].values():
         # every figure of an entry is optional (an area with no entry takes the stated fallbacks)
         assert set(entry) <= {"setup_seconds", "seconds_per_mutant", "peak_rss_gb", "peak_disk_gb"}
+
+
+# Two files of one area, each function covered by its own tests (disjoint sets); one string-literal mutant.
+CAPS, LEDGER = "ralphd.engine.pricing.x_cap", "ralphd.engine.pricing_ledger.x_post"
+OWN_TESTS = {CAPS: ["tests/unit/test_caps.py::test_a", "tests/unit/test_caps.py::test_b"],
+             LEDGER: ["tests/component/spend/test_ledger.py::test_c"]}
+OWN_SECONDS = {"tests/unit/test_caps.py::test_a": 100.0, "tests/unit/test_caps.py::test_b": 200.0,
+               "tests/component/spend/test_ledger.py::test_c": 300.0}
+
+
+def _mapped_area(root: Path, tmp_path: Path) -> tuple[Path, list[str]]:
+    """A generated and mapped `spend` (the manifest and the test map the Prepare stage leaves), written by
+    hand: 5 mutants of caps.py (one string-literal-only) and 4 of the ledger, their tests disjoint."""
+    (root / "src" / "ralphd" / "engine" / "pricing_ledger.py").write_text("def post():\n    return 1\n")
+    table = dict(TABLE, **{"src/ralphd/engine/pricing_ledger.py": "spend"})
+    (root / "tests" / "data" / "layers" / "area-table.json").write_text(json.dumps(table))
+    mutants = [{"id": f"{CAPS}__mutmut_{i}", "file": "src/ralphd/engine/pricing.py", "function": "x_cap",
+                "line": 2, "string_literal": i == 3} for i in range(1, 6)]
+    mutants += [{"id": f"{LEDGER}__mutmut_{i}", "file": "src/ralphd/engine/pricing_ledger.py",
+                 "function": "x_post", "line": 2, "string_literal": False} for i in range(1, 5)]
+    manifests = tmp_path / "mutation"
+    (manifests / "spend" / "mutants").mkdir(parents=True)
+    (manifests / "spend" / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
+    (manifests / "spend" / "mutants" / "mutmut-stats.json").write_text(json.dumps({
+        "tests_by_mangled_function_name": OWN_TESTS, "duration_by_test": OWN_SECONDS,
+        "stats_time": sum(OWN_SECONDS.values())}))
+    # what the area-wide setup would charge every shard: the covering modules' recorded seconds, 600 s in all
+    for rel, text in {"tests/unit/test_caps.py": UNIT_IMPORTS_PRICING, "tests/component/spend/test_ledger.py": ""}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    shard_plan = tmp_path / "shard-plan.json"
+    shard_plan.write_text(json.dumps({"selections": {
+        "unit": {"module_seconds": {"tests/unit/test_caps.py": 300.0}},
+        "component": {"module_seconds": {"tests/component/spend/test_ledger.py": 300.0}}}}))
+    return manifests, [m["id"] for m in mutants]
+
+
+def test_a_mapped_area_charges_each_shard_the_setup_of_its_own_covering_tests_and_keeps_the_sample(
+        tmp_path, capsys):
+    root = _root(tmp_path)
+    manifests, ids = _mapped_area(root, tmp_path)
+    manifest_bytes = (manifests / "spend" / "manifest.json").read_bytes()
+    plan = _plan_file(tmp_path / "plan.json", spend={"seconds_per_mutant": 250, "peak_rss_gb": 1})
+    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "shard-plan.json"),
+              "--manifests", str(manifests), "--areas", "spend")
+
+    # 30 min: each file's shard is its own 300 s of tests plus 4 runnable mutants x 250 s = 1,300 s; one shard
+    # of the whole area would be 600 + 8 x 250 = 2,600 s, over the target.
+    split = _run(root, tmp_path, capsys, *common, "--shard-minutes", "30")
+    shards = _shards(split, "spend")
+    assert [(s["start"], s["count"], s["runnable"]) for s in shards] == [(0, 5, 4), (5, 4, 4)]
+    # each shard's setup is the seconds of ITS OWN covering tests (caps: 100 + 200; ledger: 300), never the
+    # area's 600 that an area-wide setup would charge each of them
+    assert [s["setup_seconds"] for s in shards] == [300.0, 300.0]
+    assert [s["covering_tests"] for s in shards] == [2, 1]
+    assert [s["expected_seconds"] for s in shards] == [1300.0, 1300.0]
+    assert all(s["mutant_seconds"] >= 3 * s["setup_seconds"] for s in shards)
+    area = split["areas"]["spend"]
+    assert (area["setup_seconds"], area["setup_source"]) == (600.0, "covering tests")
+
+    # The unsplit plan (60 min: one shard) and the split one run the same sampled ids in the manifest's own
+    # order, and planning leaves the manifest as it was: no id, no area and no order changes.
+    whole = _shards(_run(root, tmp_path, capsys, *common, "--shard-minutes", "60"), "spend")
+    assert [(s["start"], s["count"], s["setup_seconds"]) for s in whole] == [(0, 9, 600.0)]
+
+    def slices(planned):
+        return [i for s in planned for i in ids[s["start"]:s["start"] + s["count"]]]
+
+    assert slices(shards) == slices(whole) == ids
+    assert (manifests / "spend" / "manifest.json").read_bytes() == manifest_bytes
+
+    # A target no shard fits (one mutant alone is its 300 s of tests plus 250 s) is refused with the least
+    # target that holds, and that target plans.
+    err = _refused(root, tmp_path, capsys, *common, "--shard-minutes", "5")
+    assert "its own covering tests" in err
+    least = float(err.rsplit("the least target that holds is ", 1)[1].split()[0])
+    assert least > 5
+    held = _shards(_run(root, tmp_path, capsys, *common, "--shard-minutes", str(least)), "spend")
+    assert all(s["expected_seconds"] <= least * 60 for s in held)
+    assert slices(held) == ids

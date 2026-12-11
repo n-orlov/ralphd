@@ -487,6 +487,14 @@ area, `MODE=diff` with no `BASE`, a `SHARD_MINUTES` that is not positive). The s
 for every build, whatever the parameters ([CI](ci.md#the-mutation-job)). A sample of an area takes
 hours; an all-area build takes most of a day. Run one only through the job, never locally.
 
+A shard first runs its setup, mutmut's clean pass: the covering tests of its own runnable mutants,
+serially, once, unmutated. The planner (`ci/mutation.py plan`) charges each shard exactly that setup:
+a shard is a contiguous slice of the area's manifest, and its setup is the seconds of those tests in
+the test map, not the area's whole covering set. So an area split into several shards pays, in each
+of them, only for the tests of the functions it holds, and a slice of one file's functions pays for
+that file's tests. The plan never changes the manifest: the same sampled ids, in the same order and
+area, however the area is split.
+
 ### Reading the result
 
 Each build archives `mutation/<area>.json` per area that had a mutant (an area with none, such as

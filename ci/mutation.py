@@ -67,15 +67,29 @@ file.
 `plan` packs each area's mutants into shards for the pipeline. Every shard pays a setup (mutmut's
 clean-test pass, serial in one process) and then runs its mutants, so an area takes the fewest shards
 whose expected time, setup plus mutants times seconds per mutant, fits `--shard-minutes` (else
-$SHARD_MINUTES, else 120), and the mutants are split evenly between them. No shard's expected
-mutant phase is under three times its setup, so no shard is mostly setup; an area whose mutants
-fit one shard is one shard, however short. The counts come from `--count AREA=N` or from
-`--manifests DIR/AREA/manifest.json` (default `mutation`); an area with no mutants has no shard.
+$SHARD_MINUTES, else 120). No shard's expected mutant phase is under three times its setup, so no
+shard is mostly setup; an area whose mutants fit one shard is one shard, however short. The counts
+come from `--count AREA=N` or from `--manifests DIR/AREA/manifest.json` (default `mutation`); an area
+with no mutants has no shard.
+
+An area whose tree `map` has made (its `DIR/AREA/mutants/mutmut-stats.json` is beside the manifest,
+as the pipeline's Prepare leaves it, and no `--count` is given for it) is set up per shard: a shard
+is a contiguous slice of the manifest, and its setup is the seconds (the test map's
+`duration_by_test`) of the covering tests of its own runnable mutants, which is exactly the set its
+clean pass runs, not the area's whole covering set. Its mutant phase is its runnable mutants (a
+string-literal-only or uncovered mutant is never run) times seconds per mutant. The slices are the
+fewest that fit, as even as contiguous slices allow, so that a slice of one file's functions pays for
+that file's tests only; the manifest, its ids, its order and the sample are never changed. Each shard
+in the output then also has `runnable` and `covering_tests`, and the area's `setup_seconds` is its
+whole covering set (`setup_source` `covering tests`). Any other area is split evenly and every shard
+is charged the area's setup, from the plan entry, else the fallback below.
+
 Expected times come from `ci/mutation-plan.json`, per area `setup_seconds`, `seconds_per_mutant`
 and `peak_rss_gb` (the peak resident size of one mutmut child). An area with no entry falls back:
 setup is the recorded seconds of its covering tests (the area's `tests/component/<area>/` modules
 and the unit modules that import its source) in `ci/shard-plan.json`, seconds per mutant is 2,
-and a child is 2.5 GB. Where each value came from (`plan` or `fallback`) is part of the output, a
+and a child is 2.5 GB. Where each value came from (`plan`, `fallback`, or for a setup set up per
+shard `covering tests`) is part of the output, a
 JSON document on stdout (or `--out`) with the areas and the flat list of shards (`id`, `area`,
 `start`, `count`, expected seconds). A budget that cannot hold both rules -- a setup that leaves
 no room for one mutant, or shards that fit only with a mutant phase under three times the
@@ -1615,20 +1629,143 @@ def pack_shards(mutants: int, timing: AreaTiming, shard_seconds: float) -> list[
     return shards
 
 
+def shard_tests(mutants: Sequence[Mapping], by_function: Mapping[str, Sequence[str]]) -> tuple[list, list[str]]:
+    """The runnable mutants of a slice of an area's manifest and their covering tests: the mutants that are
+    not string-literal-only and whose function some test executes, and every test any of them runs. The
+    shard's clean pass runs exactly these tests (`run_shard`), and the planner charges a shard their seconds."""
+    runnable = [m for m in mutants if not m.get("string_literal") and by_function.get(function_of(m["id"]))]
+    covering = sorted({t for m in runnable for t in by_function[function_of(m["id"])]})
+    return runnable, covering
+
+
+def _own_starts(tests: Sequence, durations: Mapping[str, float], per: float, limit: float) -> list[int] | None:
+    """The starts of the fewest contiguous shards, in manifest order, whose own setup (the seconds of the
+    covering tests of their runnable mutants) plus their runnable mutants times `per` fit `limit`: a shard
+    takes mutants until the next runnable one would not fit. `tests[i]` is mutant i's covering tests, None
+    for a mutant that never runs (it costs nothing and stays with the shard before it). None when one
+    runnable mutant alone does not fit."""
+    starts, seen, setup, runnable, last = [0], set(), 0.0, 0, None
+    for index, mine in enumerate(tests):
+        if mine is None:
+            continue
+        new = () if mine is last else [t for t in set(mine) if t not in seen]
+        added = sum(durations.get(t, 0.0) for t in new)
+        if setup + added + per * (runnable + 1) > limit + 1e-9:
+            if runnable == 0:
+                return None
+            starts.append(index)
+            seen, setup, runnable = set(), 0.0, 0
+            new = set(mine)
+            added = sum(durations.get(t, 0.0) for t in new)
+            if added + per > limit + 1e-9:
+                return None
+        seen.update(new)
+        setup += added
+        runnable += 1
+        last = mine
+    return starts
+
+
+def _own_balanced(tests: Sequence, durations: Mapping[str, float], per: float, limit: float) -> list[int] | None:
+    """`_own_starts` at `limit`, then at the least limit (to the second) that still needs no more shards, so
+    the shards are as even as contiguous slices of the manifest allow and the last is not a remainder."""
+    starts = _own_starts(tests, durations, per, limit)
+    if starts is None or len(starts) == 1:
+        return starts
+    low, high = 0.0, limit
+    while high - low > 1.0:
+        middle = (low + high) / 2
+        trial = _own_starts(tests, durations, per, middle)
+        if trial is not None and len(trial) <= len(starts):
+            high = middle
+        else:
+            low = middle
+    return _own_starts(tests, durations, per, high)
+
+
+def _own_shards(mutants: Sequence[Mapping], by_function: Mapping, durations: Mapping[str, float], per: float,
+                starts: Sequence[int]) -> list[dict]:
+    shards = []
+    for number, start in enumerate(starts):
+        end = starts[number + 1] if number + 1 < len(starts) else len(mutants)
+        runnable, covering = shard_tests(mutants[start:end], by_function)
+        setup, phase = sum(durations.get(t, 0.0) for t in covering), len(runnable) * per
+        shards.append({
+            "start": start, "count": end - start, "runnable": len(runnable), "covering_tests": len(covering),
+            "setup_seconds": round(setup, 1), "mutant_seconds": round(phase, 1),
+            "expected_seconds": round(setup + phase, 1),
+        })
+    return shards
+
+
+def pack_own_shards(mutants: Sequence[Mapping], stats: Mapping, per: float, shard_seconds: float) -> list[dict]:
+    """The shards of an area whose tree is mapped: contiguous slices of its manifest, each charged the setup of
+    its OWN runnable mutants' covering tests (their seconds in the test map's `duration_by_test`, the set the
+    shard's clean pass runs) and its runnable mutants times `per`. The fewest shards that fit `shard_seconds`,
+    as even as the slices allow; the manifest, its ids and its order are never changed. A plan that would break
+    either rule -- a shard over the target, or one of several shards whose mutant phase is under 3x its own
+    setup -- is refused with the least target that holds, never emitted."""
+    if not mutants:
+        return []
+    by_function, durations = stats.get("tests_by_mangled_function_name", {}), stats.get("duration_by_test", {})
+    tests = [None if m.get("string_literal") else (by_function.get(function_of(m["id"])) or None)
+             for m in mutants]
+
+    def holds(limit: float) -> list[dict] | None:
+        starts = _own_balanced(tests, durations, per, limit)
+        if starts is None:
+            return None
+        shards = _own_shards(mutants, by_function, durations, per, starts)
+        if len(shards) > 1 and any(s["mutant_seconds"] < SETUP_MULTIPLE * s["setup_seconds"] - 1e-9
+                                   for s in shards):
+            return None
+        return shards
+
+    shards = holds(shard_seconds)
+    if shards is not None:
+        return shards
+    whole = _own_shards(mutants, by_function, durations, per, [0])[0]
+    low, high = 0.0, max(whole["expected_seconds"], per) + 1.0  # one shard of the whole area always holds
+    while high - low > 1.0:
+        middle = (low + high) / 2
+        low, high = (low, middle) if holds(middle) is not None else (middle, high)
+    least = math.ceil(high / 6) / 10
+    while holds(least * 60) is None:
+        least = round(least + 0.1, 1)
+    alone = _own_starts(tests, durations, per, shard_seconds) is None
+    why = ("one mutant's own covering tests leave room for no mutant" if alone else
+           f"the shards that fit would run a mutant phase under {SETUP_MULTIPLE}x their own setup")
+    raise GenerateError(
+        f"{len(mutants)} mutants at {per:g} s per mutant, each shard set up with its own covering tests, cannot "
+        f"be planned in shards of {shard_seconds / 60:g} min: {why}; the least target that holds is {least:g} min")
+
+
 def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, plan: Mapping,
-                shard_plan: Mapping) -> dict:
-    """The shard plan of the pipeline: per area its timing and sources, and every shard."""
+                shard_plan: Mapping, trees: Mapping[str, tuple[Sequence[Mapping], Mapping]] | None = None) -> dict:
+    """The shard plan of the pipeline: per area its timing and sources, and every shard. An area in `trees`
+    (its manifest's mutants and its test map, `mutants/mutmut-stats.json`) is packed by `pack_own_shards`:
+    each shard's setup is its own covering tests' seconds. Any other area is packed by `pack_shards` with
+    the area's setup (its plan entry, else the fallback) on every shard."""
     if shard_minutes <= 0:
         raise GenerateError(f"SHARD_MINUTES must be positive, not {shard_minutes:g}")
+    trees = trees or {}
     areas, flat = {}, []
     for area in sorted(counts):
         timing = area_timing(root, area, plan, shard_plan)
-        shards = pack_shards(counts[area], timing, shard_minutes * 60)
+        setup, setup_source = timing.setup_seconds, timing.setup_source
+        if area in trees:
+            mutants, stats = trees[area]
+            shards = pack_own_shards(mutants, stats, timing.seconds_per_mutant, shard_minutes * 60)
+            durations = stats.get("duration_by_test", {})
+            _, covering = shard_tests(mutants, stats.get("tests_by_mangled_function_name", {}))
+            setup, setup_source = round(sum(durations.get(t, 0.0) for t in covering), 3), "covering tests"
+        else:
+            shards = pack_shards(counts[area], timing, shard_minutes * 60)
         for number, shard in enumerate(shards, 1):
             shard.update(id=f"{area}-{number:02d}", area=area, peak_disk_gb=timing.peak_disk_gb)
         areas[area] = {
             "mutants": counts[area],
-            "setup_seconds": timing.setup_seconds, "setup_source": timing.setup_source,
+            "setup_seconds": setup, "setup_source": setup_source,
             "seconds_per_mutant": timing.seconds_per_mutant,
             "seconds_per_mutant_source": timing.per_mutant_source,
             "peak_rss_gb": timing.peak_rss_gb, "peak_rss_source": timing.rss_source,
@@ -1709,6 +1846,18 @@ def area_counts(root: Path, areas: str | None, manifests: Path, given: Mapping[s
     return counts
 
 
+def mapped_trees(manifests: Path, areas: Sequence[str]) -> dict[str, tuple[list, dict]]:
+    """area -> (its manifest's mutants, its test map) for each area whose tree `map` has made, that is whose
+    `DIR/AREA/mutants/mutmut-stats.json` is beside its manifest: the areas the planner sets up per shard."""
+    found = {}
+    for area in areas:
+        manifest, stats = manifests / area / "manifest.json", manifests / area / "mutants" / "mutmut-stats.json"
+        if manifest.is_file() and stats.is_file():
+            found[area] = (json.loads(manifest.read_text(encoding="utf-8"))["mutants"],
+                           json.loads(stats.read_text(encoding="utf-8")))
+    return found
+
+
 def _count_pair(text: str) -> tuple[str, int]:
     area, _, number = text.partition("=")
     if not area or not number.isdigit():
@@ -1732,8 +1881,10 @@ def _plan_command(args) -> int:
             raise GenerateError(f"{SHARD_MINUTES_ENV}={text!r} is not a number of minutes")
     shard_path = args.shard_plan or root / SHARD_PLAN_FILE
     shard_plan = json.loads(shard_path.read_text(encoding="utf-8")) if shard_path.is_file() else {}
-    counts = area_counts(root, args.areas, args.manifests, dict(args.count or []))
-    result = plan_shards(root, counts, minutes, read_plan(plan_path), shard_plan)
+    given = dict(args.count or [])
+    counts = area_counts(root, args.areas, args.manifests, given)
+    result = plan_shards(root, counts, minutes, read_plan(plan_path), shard_plan,
+                         mapped_trees(args.manifests, [a for a in counts if a not in given]))
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")
@@ -2125,9 +2276,8 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     chosen = manifest["mutants"][start:start + count]
     stats = json.loads((out / "mutants" / "mutmut-stats.json").read_text(encoding="utf-8"))
     by_function = stats["tests_by_mangled_function_name"]
-    function = lambda mutant: mutant["id"].rpartition("__mutmut_")[0]  # noqa: E731
-    runnable = [m for m in chosen if not m.get("string_literal") and by_function.get(function(m))]
-    covering = sorted({t for m in runnable for t in by_function[function(m)]})
+    function = lambda mutant: function_of(mutant["id"])  # noqa: E731
+    runnable, covering = shard_tests(chosen, by_function)  # the set the planner charged this shard's setup
     progress = Progress(manifest["area"], len(runnable), clock=clock, log=progress_log)
     ticker = ticker or Ticker()
     beat = threading.Thread(target=progress.heartbeat, args=(ticker,), daemon=True)

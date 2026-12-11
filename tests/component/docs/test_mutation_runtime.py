@@ -844,3 +844,48 @@ def test_a_clean_pass_that_died_of_a_full_disk_before_its_junit_is_infrastructur
     err = capsys.readouterr().err
     assert status == mutation.INFRASTRUCTURE_EXIT != 2, err
     assert mutation.INFRASTRUCTURE_MARKER + ": no space left on device" in err and "Traceback" not in err
+
+
+def test_a_planned_shards_clean_pass_runs_every_test_any_of_its_runnable_mutants_runs(tmp_path):
+    """The planner charges a shard the seconds of its own covering tests (`plan`, `pack_own_shards`); the
+    clean pass that shard then runs is that same set, and it holds every test a mutant of the shard runs."""
+    caps, ledger, odd = "ralphd.engine.pricing.x_cap", "ralphd.engine.ledger.x_post", "ralphd.engine.ledger.x_odd"
+    tests = {caps: ["tests/unit/test_caps.py::test_a", "tests/unit/test_shared.py::test_s"],
+             ledger: ["tests/unit/test_ledger.py::test_c", "tests/unit/test_shared.py::test_s"],
+             odd: ["tests/unit/test_ledger.py::test_d"]}
+    seconds = {"tests/unit/test_caps.py::test_a": 40.0, "tests/unit/test_shared.py::test_s": 10.0,
+               "tests/unit/test_ledger.py::test_c": 30.0, "tests/unit/test_ledger.py::test_d": 20.0}
+    mutants = [{"id": f"{caps}__mutmut_{i}", "file": "a.py", "line": i, "string_literal": i == 2} for i in range(1, 5)]
+    mutants += [{"id": f"{ledger}__mutmut_{i}", "file": "b.py", "line": i} for i in range(1, 4)]
+    mutants += [{"id": f"{odd}__mutmut_1", "file": "b.py", "line": 9},
+                {"id": "ralphd.engine.ledger.x_never__mutmut_1", "file": "b.py", "line": 12}]  # no test covers it
+    out = tmp_path / "area"
+    (out / "mutants").mkdir(parents=True)
+    (out / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
+    stats = {"tests_by_mangled_function_name": tests, "duration_by_test": seconds, "stats_time": 100.0}
+    (out / "mutants" / "mutmut-stats.json").write_text(json.dumps(stats))
+
+    planned = mutation.pack_own_shards(mutants, stats, 100.0, 10 * 60)
+    assert len(planned) >= 2, planned
+    for shard in planned:
+        cleaned, ran = [], set()
+
+        def clean(root, tree, covering, junit, *, stop, cleaned=cleaned):
+            cleaned.extend(covering)
+            return 1.0, {t: seconds[t] for t in covering}
+
+        def runner(root, tree, mutant_id, mutant_tests, ran=ran, **kwargs):
+            ran.update(mutant_tests)
+            return mutation.MutantRun("killed", 1, "")
+
+        result = mutation.run_shard(tmp_path, out, shard["start"], shard["count"], timing=TIMING,
+                                    memory=(8 * GIB, "MemAvailable"),
+                                    watchdog=mutation.StallWatchdog(tmp_path / "absent", log=lambda line: None),
+                                    clean=clean, runner=runner, peak_gb=lambda: 0.5, progress_log=lambda line: None)
+        assert ran and ran <= set(cleaned), (shard, ran, cleaned)
+        own = {t for m in mutants[shard["start"]:shard["start"] + shard["count"]]
+               if not m.get("string_literal") for t in tests.get(m["id"].rpartition("__mutmut_")[0], [])}
+        assert set(cleaned) == own == ran, "the clean pass is exactly the shard's own covering tests"
+        assert shard["setup_seconds"] == round(sum(seconds[t] for t in cleaned), 1), "what the planner charged"
+        assert shard["covering_tests"] == len(cleaned)
+        assert shard["runnable"] == sum(1 for m in result["mutants"] if m["outcome"] == "killed")
