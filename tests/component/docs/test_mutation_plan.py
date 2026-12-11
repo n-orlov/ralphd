@@ -45,6 +45,12 @@ def _plan_file(path: Path, **areas: dict) -> Path:
     return path
 
 
+def _shard_plan(path: Path, module_seconds: dict[str, float]) -> Path:
+    """A shard plan recording `module_seconds`, module path -> seconds, as ci/shard-plan.json does."""
+    path.write_text(json.dumps({"selections": {"unit": {"module_seconds": module_seconds}}}))
+    return path
+
+
 def _run(root, tmp_path, capsys, *args) -> dict:
     out = tmp_path / "plan-out.json"
     assert mutation.main(["plan", "--root", str(root), "--out", str(out), *args]) == 0
@@ -321,11 +327,16 @@ HEAVY_TESTS = ["tests/unit/test_caps.py::test_slow_a", "tests/unit/test_caps.py:
 LIGHT_TESTS = ["tests/component/spend/test_ledger.py::test_quick"]
 
 
+LONG_SECONDS = {"tests/unit/test_caps.py": 600.0, "tests/component/spend/test_ledger.py": 60.0}
+
+
 def _long_tested_area(root: Path, tmp_path: Path) -> tuple[Path, list[str]]:
     """A mapped `spend` whose mutants' covering tests are recorded as long: 60 mutants of a function whose two
     tests take 300 s each and 60 of one whose test takes 60 s, plus a string-literal-only mutant and one no test
-    covers (neither is run, so neither is in the estimate). The test-map figure is a survivor's run per mutant,
-    its tests plus RUN_OVERHEAD_SECONDS, over six children: (60 x (600 + 30) + 60 x (60 + 30)) / 120 / 6 = 60 s."""
+    covers (neither is run, so neither is in the estimate). The seconds are the tree's own: the modules' recorded
+    seconds in the shard plan (`LONG_SECONDS`, written to `tmp_path / "shard-plan.json"`) over their tests. The
+    test-map figure is a survivor's run per mutant, its tests plus RUN_OVERHEAD_SECONDS, over six children:
+    (60 x (600 + 30) + 60 x (60 + 30)) / 120 / 6 = 60 s."""
     (root / "src" / "ralphd" / "engine" / "pricing_ledger.py").write_text("def light():\n    return 1\n")
     mutants = [{"id": f"{HEAVY}__mutmut_{i}", "string_literal": False} for i in range(1, 61)]
     mutants.append({"id": f"{HEAVY}__mutmut_61", "string_literal": True})
@@ -334,22 +345,24 @@ def _long_tested_area(root: Path, tmp_path: Path) -> tuple[Path, list[str]]:
     manifests = tmp_path / "mutation"
     (manifests / "spend" / "mutants").mkdir(parents=True)
     (manifests / "spend" / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
+    # the seconds Prepare's coverage run timed on its node: the planner never reads them
     (manifests / "spend" / "mutants" / "mutmut-stats.json").write_text(json.dumps({
         "tests_by_mangled_function_name": {HEAVY: HEAVY_TESTS, LIGHT: LIGHT_TESTS},
-        "duration_by_test": {HEAVY_TESTS[0]: 300.0, HEAVY_TESTS[1]: 300.0, LIGHT_TESTS[0]: 60.0}}))
+        "duration_by_test": {HEAVY_TESTS[0]: 111.0, HEAVY_TESTS[1]: 222.0, LIGHT_TESTS[0]: 3.0}}))
+    _shard_plan(tmp_path / "shard-plan.json", LONG_SECONDS)
     return manifests, [m["id"] for m in mutants]
 
 
-def test_a_mapped_area_without_a_measured_rate_is_charged_its_covering_tests_durations_and_splits(
+def test_a_mapped_area_without_a_measured_rate_is_charged_its_covering_tests_recorded_seconds_and_splits(
         tmp_path, capsys):
-    # PRD A.3: an area with no entry uses the covering tests' durations. One shard of this area would be its
-    # 660 s of tests plus 120 runnable mutants x 60 s = 7,860 s, over 120 min, so it splits in two; at the flat
-    # 2 s a mutant it would be 660 + 240 s, one shard.
+    # PRD A.3: an area with no entry uses the covering tests' durations, the tree's recorded ones. One shard of
+    # this area would be its 660 s of tests plus 120 runnable mutants x 60 s = 7,860 s, over 120 min, so it
+    # splits in two; at the flat 2 s a mutant it would be 660 + 240 s, one shard.
     root = _root(tmp_path)
     manifests, ids = _long_tested_area(root, tmp_path)
     manifest_bytes = (manifests / "spend" / "manifest.json").read_bytes()
     plan = _plan_file(tmp_path / "plan.json", spend={"peak_rss_gb": 1})  # an entry with no seconds_per_mutant
-    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "absent.json"),
+    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "shard-plan.json"),
               "--manifests", str(manifests), "--areas", "spend")
 
     result = _run(root, tmp_path, capsys, *common, "--shard-minutes", "120")
@@ -357,6 +370,7 @@ def test_a_mapped_area_without_a_measured_rate_is_charged_its_covering_tests_dur
     expected = (60 * (600 + mutation.RUN_OVERHEAD_SECONDS) + 60 * (60 + mutation.RUN_OVERHEAD_SECONDS)) / 120 / 6
     assert (area["seconds_per_mutant"], area["seconds_per_mutant_source"]) == (expected, "covering tests")
     assert expected == 60.0 and area["seconds_per_mutant"] != mutation.FALLBACK_SECONDS_PER_MUTANT
+    assert (area["setup_seconds"], area["setup_source"]) == (660.0, "covering tests")
     shards = _shards(result, "spend")
     assert len(shards) == 2, shards
     for shard in shards:
@@ -369,16 +383,65 @@ def test_a_mapped_area_without_a_measured_rate_is_charged_its_covering_tests_dur
     assert [i for s in shards for i in ids[s["start"]:s["start"] + s["count"]]] == ids
     assert (manifests / "spend" / "manifest.json").read_bytes() == manifest_bytes
 
-    # Longer covering tests make a dearer mutant: with the heavy function's tests at 450 s each the figure rises
-    # by 60 x 300 / 120 / 6 = 25 s, and each shard is charged it.
-    stats_file = manifests / "spend" / "mutants" / "mutmut-stats.json"
-    stats = json.loads(stats_file.read_text())
-    stats["duration_by_test"].update({HEAVY_TESTS[0]: 450.0, HEAVY_TESTS[1]: 450.0})
-    stats_file.write_text(json.dumps(stats))
+    # Longer covering tests make a dearer mutant: with the heavy function's module recorded at 900 s (450 s a
+    # test) the figure rises by 60 x 300 / 120 / 6 = 25 s, and each shard is charged it.
+    _shard_plan(tmp_path / "shard-plan.json", dict(LONG_SECONDS, **{"tests/unit/test_caps.py": 900.0}))
     longer = _run(root, tmp_path, capsys, *common, "--shard-minutes", "120")
     assert longer["areas"]["spend"]["seconds_per_mutant"] == 85.0
     assert [s["mutant_seconds"] for s in _shards(longer, "spend")] == [
         s["runnable"] * 85.0 for s in _shards(longer, "spend")]
+
+
+def _junit(path: Path, nodes: list[str]) -> None:
+    """A junit file of the map's coverage run naming `nodes` (module path, then `::` and the test)."""
+    cases = "".join(
+        f'<testcase classname="{n.split("::")[0][:-3].replace("/", ".")}" name="{n.split("::")[1]}" time="9.5"/>'
+        for n in nodes)
+    path.write_text(f'<testsuites><testsuite name="pytest">{cases}</testsuite></testsuites>')
+
+
+def test_the_same_tree_and_parameters_plan_the_same_shards_whichever_node_ran_prepare(tmp_path, capsys):
+    # Prepare's coverage run times the tests on whichever node of the class it landed on: one node is 1.2x or
+    # 2.4x another, and a busy one is uneven. The plan is the tree's: each covering test is charged its module's
+    # recorded seconds (the shard plan) over the module's tests in that run's junit, a count, so the map's own
+    # seconds move no shard. On 1ea5db90d-f9ec2e64d they sized the area: 13 shards at 1x, 15 at 1.2x, refused at
+    # 2.4x for the same seed-1 judges manifest.
+    root = _root(tmp_path)
+    manifests, ids = _long_tested_area(root, tmp_path)
+    for rel in ("tests/unit/test_caps.py", "tests/component/spend/test_ledger.py"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("")
+    plan = _plan_file(tmp_path / "plan.json", spend={"peak_rss_gb": 1})
+    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "shard-plan.json"), "--manifests",
+              str(manifests), "--areas", "spend", "--shard-minutes", "120", "--slowest-node-factor", "2")
+    stats_file = manifests / "spend" / "mutants" / "mutmut-stats.json"
+    stats = json.loads(stats_file.read_text())
+    timed = stats["duration_by_test"]
+    seen = []
+    for node in ({t: s * 1.2 for t, s in timed.items()}, {t: s * 2.4 for t, s in timed.items()},
+                 {HEAVY_TESTS[0]: 1.0, HEAVY_TESTS[1]: 5000.0, LIGHT_TESTS[0]: 700.0}, {}):
+        stats_file.write_text(json.dumps(dict(stats, duration_by_test=node)))
+        result = _run(root, tmp_path, capsys, *common)
+        assert result["areas"]["spend"]["seconds_per_mutant"] == 120.0  # 60 s at the slowest node's 2x
+        seen.append(result)
+    assert all(result == seen[0] for result in seen), "the plan moved with the seconds Prepare's node timed"
+    # at 2x: 7,200 s holds 38 heavy mutants (1,200 s of setup + 38 x 120 s), then a mixed shard and the light rest
+    assert [(s["start"], s["count"]) for s in _shards(seen[0], "spend")] == [(0, 38), (38, 38), (76, 46)]
+    assert [i for s in _shards(seen[0], "spend") for i in ids[s["start"]:s["start"] + s["count"]]] == ids
+
+    # The module's tests are counted in the map run's junit: test_caps.py ran four tests there, two of them
+    # covering, so each is charged 600 / 4 = 150 s, not the 300 s an even share over the map's two would give.
+    # The junit's own seconds, like the map's, are not read.
+    _junit(manifests / "spend" / "junit.xml",
+           HEAVY_TESTS + ["tests/unit/test_caps.py::test_other_a", "tests/unit/test_caps.py::test_other_b"]
+           + LIGHT_TESTS)
+    counted = _run(root, tmp_path, capsys, *common)
+    expected = (60 * (300 + mutation.RUN_OVERHEAD_SECONDS) + 60 * (60 + mutation.RUN_OVERHEAD_SECONDS)) / 120 / 6
+    assert counted["areas"]["spend"]["seconds_per_mutant"] == round(2 * expected, 3)
+    assert counted["areas"]["spend"]["setup_seconds"] == 2 * (300 + 60)
+    assert mutation.recorded_test_seconds(
+        {"tests_by_mangled_function_name": {HEAVY: ["tests/unit/test_new.py::test_n"]}}, LONG_SECONDS, {}) == {
+        "tests/unit/test_new.py::test_n": mutation.UNRECORDED_TEST_SECONDS}
 
 
 def test_a_plan_entrys_measured_seconds_per_mutant_overrides_the_test_maps_figure(tmp_path, capsys):
@@ -461,7 +524,10 @@ def test_a_mapped_area_takes_a_split_that_holds_even_when_the_most_even_split_br
                                   "tests/unit/test_ledger.py::test_c": 600.0}}
     (manifests / "spend" / "mutants" / "mutmut-stats.json").write_text(json.dumps(stats))
     plan = _plan_file(tmp_path / "plan.json", spend={"seconds_per_mutant": 600, "peak_rss_gb": 1})
-    common = ("--plan", str(plan), "--shard-plan", str(tmp_path / "absent.json"),
+    # the tests are charged their modules' recorded seconds (one test each), the figures of the map above
+    shard_plan = _shard_plan(tmp_path / "shard-plan.json", {"tests/unit/test_caps.py": 1800.0,
+                                                            "tests/unit/test_ledger.py": 600.0})
+    common = ("--plan", str(plan), "--shard-plan", str(shard_plan),
               "--manifests", str(manifests), "--areas", "spend")
 
     shards = _shards(_run(root, tmp_path, capsys, *common, "--shard-minutes", "120"), "spend")

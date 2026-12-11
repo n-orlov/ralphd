@@ -491,8 +491,11 @@ hours; an all-area build takes most of a day. Run one only through the job, neve
 
 A shard first runs its setup, mutmut's clean pass: the covering tests of its own runnable mutants,
 serially, once, unmutated. The planner (`ci/mutation.py plan`) charges each shard exactly that setup:
-a shard is a contiguous slice of the area's manifest, and its setup is the seconds of those tests in
-the test map, not the area's whole covering set. So an area split into several shards pays, in each
+a shard is a contiguous slice of the area's manifest, and its setup is the seconds of those tests, not
+the area's whole covering set. A test's seconds are the tree's own: its module's recorded seconds in
+`ci/shard-plan.json` shared evenly over the module's tests in the junit of Prepare's coverage run (a count,
+the same on every node). The test map says only which tests cover which function; the seconds its run
+timed are those of whichever node Prepare landed on, and the planner never reads them. So an area split into several shards pays, in each
 of them, only for the tests of the functions it holds, and a slice of one file's functions pays for
 that file's tests. The planner searches every cut of the manifest for the fewest shards that all fit
 `SHARD_MINUTES` with a mutant phase of at least three times their own setup, so a target is refused
@@ -502,9 +505,9 @@ changes the manifest: the same sampled ids, in the same order and area, however 
 A shard's mutant phase is its runnable mutants times the area's seconds per mutant. An area whose entry
 in `ci/mutation-plan.json` has a measured `seconds_per_mutant` (written by `plan --from` from a build) is
 charged that, and when the entry also has the measured `setup_seconds` the area is planned from those two
-figures alone, each shard paying the entry's setup: the test map's seconds come from one coverage-traced run
-under eight workers on whichever node Prepare landed on, two to three times a shard's own serial clean
-pass and different on every node, so they never override a measurement. An area without one is charged the figure its test map gives: a mutant runs its function's
+figures alone, each shard paying the entry's setup: the recorded seconds are the gate's, under its
+workers and about twice a shard's own serial clean pass, so they never override a measurement. An area
+without one is charged the figure its covering tests give: a mutant runs its function's
 covering tests in one pytest process that stops at the first failure, so a survivor runs all of them and a
 killed mutant fewer, but which mutants will be killed is not known before the run, so every mutant is
 charged a survivor's run, the recorded seconds of all its covering tests plus 30 s for the process itself
@@ -513,12 +516,13 @@ most, so a mutant's share of the shard's wall time is that serial time over six,
 the mean over its runnable mutants (`seconds_per_mutant_source` `covering tests` in the plan). An area
 that heavy functions dominate is therefore split into more shards than a light one of the same size.
 
-Every one of those seconds is the rate of the node it was measured on, and a shard may land on any node of
-the mutation class. So the planner charges every setup, test and mutant second `SLOWEST_NODE_FACTOR` times
+Every one of those seconds is the rate of the node it was measured on (a measured entry's, the node of the
+shard that measured it; a recorded one, the gate's), and a shard may land on any node of the mutation class. So the planner charges every setup, test and mutant second `SLOWEST_NODE_FACTOR` times
 over (`plan --slowest-node-factor`; the plan records it as `slowest_node_factor`) and packs at that rate:
 every shard fits `SHARD_MINUTES` on the slowest node, and a class with a slow node gets more, smaller
 shards, never a plan that fits only on the fastest node. The factor is a setting, not a measurement of
-the node Prepare runs on, so the same parameters give the same plan whichever node prepared it. A factor
+the node Prepare runs on, and no second the planner reads was timed there, so the same tree and parameters
+give the same plan whichever node prepared it. A factor
 at which an area cannot be split under both rules is refused like any other target, with the least target
 that would hold. The shards run one to a node at a time: a node runs at most one shard of the build, and a
 shard waits in the queue, without failing and without its bound running, until a node of the class runs

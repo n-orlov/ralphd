@@ -88,9 +88,13 @@ with no mutants has no shard.
 
 An area whose tree `map` has made (its `DIR/AREA/mutants/mutmut-stats.json` is beside the manifest,
 as the pipeline's Prepare leaves it, and no `--count` is given for it) is set up per shard: a shard
-is a contiguous slice of the manifest, and its setup is the seconds (the test map's
-`duration_by_test`) of the covering tests of its own runnable mutants, which is exactly the set its
-clean pass runs, not the area's whole covering set. Its mutant phase is its runnable mutants (a
+is a contiguous slice of the manifest, and its setup is the seconds of the covering tests of its own
+runnable mutants, which is exactly the set its clean pass runs, not the area's whole covering set. A
+test's seconds are the tree's, never the map's: its module's recorded seconds in `ci/shard-plan.json`
+over the module's tests in the map run's junit (`DIR/AREA/junit.xml`, else the module's tests the map
+names; `recorded_test_seconds`). The map's own `duration_by_test` was timed on whichever node Prepare
+ran on, so the planner never reads it, and the same tree and parameters give the same plan on every
+node. Its mutant phase is its runnable mutants (a
 string-literal-only or uncovered mutant is never run) times seconds per mutant. The planner tries
 every cut of the manifest, not only the most even one: the slices are the fewest whose shards all
 hold both rules (each fits the target, and each mutant phase is at least three times its own setup),
@@ -329,6 +333,9 @@ FALLBACK_SECONDS_PER_MUTANT = 2.0
 # One mutant run's own serial cost besides its tests' recorded seconds: a pytest process starting, importing the
 # mutated tree and collecting its tests' modules, on a slow mutation node (what the nodes measure is 20-30 s).
 RUN_OVERHEAD_SECONDS = 30.0
+# The seconds a mapped area's covering test is charged when its module has no recorded seconds in
+# ci/shard-plan.json: the figure ci/shard_plan.py records for a collected node its durations never saw.
+UNRECORDED_TEST_SECONDS = 0.1
 FALLBACK_PEAK_RSS_GB = 2.5
 FALLBACK_PEAK_DISK_GB = 6.0  # the disk one shard is expected to hold at its peak: a prepared tree and six runs of the heaviest test, with headroom
 DISK_HEADROOM = 1.5  # `plan --from` states a measured disk peak this many times over
@@ -1710,7 +1717,8 @@ def derived_seconds_per_mutant(mutants: Sequence[Mapping], stats: Mapping) -> fl
     The model: a mutant's run is a pytest process over its function's covering tests (`run_mutant`, `-x`).
     A survivor runs every one of them; a killed mutant stops at its first failing test, but which mutants
     will be killed is not known before the run, so every mutant is charged a survivor's run: the recorded
-    seconds of all its covering tests (the test map's `duration_by_test`), plus RUN_OVERHEAD_SECONDS for
+    seconds of all its covering tests (`duration_by_test` as `mapped_trees` sets it: the tree's recorded
+    seconds, `recorded_test_seconds`), plus RUN_OVERHEAD_SECONDS for
     the process itself. A shard runs its mutants in `max_children` children at once, at most CHILD_RANGE's
     top, so a mutant's share of the shard's wall time is its serial seconds over that many children. The
     figure is the mean of that over the area's runnable mutants (not string-literal-only, some test runs
@@ -1946,7 +1954,7 @@ def _own_shards(mutants: Sequence[Mapping], by_function: Mapping, durations: Map
 
 def pack_own_shards(mutants: Sequence[Mapping], stats: Mapping, per: float, shard_seconds: float) -> list[dict]:
     """The shards of an area whose tree is mapped: contiguous slices of its manifest, each charged the setup of
-    its OWN runnable mutants' covering tests (their seconds in the test map's `duration_by_test`, the set the
+    its OWN runnable mutants' covering tests (their seconds in `stats`' `duration_by_test`, the set the
     shard's clean pass runs) and its runnable mutants times `per`. The fewest shards that hold, found by an
     exact search over every cut of the manifest (`_own_cuts`), then at the least target (to the second) that
     still needs no more shards, so the longest shard is as short as the slices allow; the manifest, its ids
@@ -2029,9 +2037,9 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
     (its manifest's mutants and its test map, `mutants/mutmut-stats.json`) is packed by `pack_own_shards`:
     each shard's setup is its own covering tests' seconds. Any other area is packed by `pack_shards` with
     the area's setup (its plan entry, else the fallback) on every shard. So is an area whose plan entry states
-    both its measured `setup_seconds` and `seconds_per_mutant` (`plan --from`), tree or not: the test map's
-    seconds are those of one coverage-traced run under eight workers, 2-3x a shard's own serial clean pass and
-    different on every node Prepare lands on, so they size an area only when no measured figures exist.
+    both its measured `setup_seconds` and `seconds_per_mutant` (`plan --from`), tree or not: a tree's
+    seconds are the shard plan's recorded ones (`mapped_trees`), an estimate that sizes an area only when no
+    measured figures exist.
 
     `slowest` is the slowest-node factor (`slowest_factor`): every setup, test and mutant second is charged that
     many times over before packing, so each shard fits the target at the slowest node's rate, and the plan's
@@ -2139,15 +2147,58 @@ def area_counts(root: Path, areas: str | None, manifests: Path, given: Mapping[s
     return counts
 
 
-def mapped_trees(manifests: Path, areas: Sequence[str]) -> dict[str, tuple[list, dict]]:
+def recorded_test_seconds(stats: Mapping, module_seconds: Mapping[str, float],
+                          module_tests: Mapping[str, int]) -> dict[str, float]:
+    """test -> the seconds the planner charges it: its module's recorded seconds (ci/shard-plan.json, the
+    tree's own figures) shared evenly over the module's tests, never the seconds Prepare's coverage run
+    timed. `module_tests` counts each module's tests in the run (its junit); a module it lacks is counted
+    by the tests of it the test map names, which charges each of them at least its share. A module the
+    shard plan has no seconds for is charged UNRECORDED_TEST_SECONDS a test. The result depends on the
+    tree and on which tests cover which function, not on the speed of the node that ran the map."""
+    tests = set(stats.get("duration_by_test", {})).union(*stats.get("tests_by_mangled_function_name", {}).values())
+    named: dict[str, int] = {}
+    for test in tests:
+        named[test.split("::", 1)[0]] = named.get(test.split("::", 1)[0], 0) + 1
+    charged = {}
+    for test in sorted(tests):
+        module = test.split("::", 1)[0]
+        if module in module_seconds:
+            charged[test] = float(module_seconds[module]) / (module_tests.get(module) or named[module])
+        else:
+            charged[test] = UNRECORDED_TEST_SECONDS
+    return charged
+
+
+def junit_module_tests(junit: Path, root: Path) -> dict[str, int]:
+    """module -> the number of its tests in a junit file (`junit_durations`' node ids); a count, the same on
+    every node that ran the same tests."""
+    counts: dict[str, int] = {}
+    for node in junit_durations(junit, root):
+        module = node.split("::", 1)[0]
+        counts[module] = counts.get(module, 0) + 1
+    return counts
+
+
+def mapped_trees(manifests: Path, areas: Sequence[str], root: Path | None = None,
+                 shard_plan: Mapping | None = None) -> dict[str, tuple[list, dict]]:
     """area -> (its manifest's mutants, its test map) for each area whose tree `map` has made, that is whose
-    `DIR/AREA/mutants/mutmut-stats.json` is beside its manifest: the areas the planner sets up per shard."""
+    `DIR/AREA/mutants/mutmut-stats.json` is beside its manifest: the areas the planner sets up per shard.
+
+    The test map says which tests cover which function. Its `duration_by_test` is what one coverage-traced
+    run measured on whichever node Prepare landed on, so the planner never reads it: each test is charged
+    `recorded_test_seconds` instead, its module's seconds in `shard_plan` over the module's tests in the
+    area's `junit.xml` (the map's run), so the same tree and parameters give the same plan on every node."""
+    root = Path(root) if root is not None else Path.cwd()
+    module_seconds = recorded_module_seconds(shard_plan or {})
     found = {}
     for area in areas:
         manifest, stats = manifests / area / "manifest.json", manifests / area / "mutants" / "mutmut-stats.json"
         if manifest.is_file() and stats.is_file():
-            found[area] = (json.loads(manifest.read_text(encoding="utf-8"))["mutants"],
-                           json.loads(stats.read_text(encoding="utf-8")))
+            test_map = json.loads(stats.read_text(encoding="utf-8"))
+            junit = manifests / area / "junit.xml"
+            counts = junit_module_tests(junit, root) if junit.is_file() else {}
+            test_map["duration_by_test"] = recorded_test_seconds(test_map, module_seconds, counts)
+            found[area] = (json.loads(manifest.read_text(encoding="utf-8"))["mutants"], test_map)
     return found
 
 
@@ -2179,7 +2230,8 @@ def _plan_command(args) -> int:
     given = dict(args.count or [])
     counts = area_counts(root, args.areas, args.manifests, given)
     result = plan_shards(root, counts, minutes, read_plan(plan_path), shard_plan,
-                         mapped_trees(args.manifests, [a for a in counts if a not in given]), slowest)
+                         mapped_trees(args.manifests, [a for a in counts if a not in given], root, shard_plan),
+                         slowest)
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")

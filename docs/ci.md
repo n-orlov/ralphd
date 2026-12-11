@@ -964,10 +964,13 @@ clean pass runs, never the whole area's: splitting an area does not repeat the a
 every shard. The planner tries every cut of the manifest, not only the most even one, so it takes the
 fewest slices that hold both rules whenever any split does. A mutant costs the area's measured seconds per
 mutant when `ci/mutation-plan.json` has one (an entry with the measured setup too sizes the area alone,
-with that setup on every shard, whatever the test map measured on Prepare's node), else the figure from its test map: the seconds of its
-function's covering tests plus a run's own overhead, over the six children a shard runs at most (every
+with that setup on every shard), else the figure from its covering tests: their seconds plus a run's own overhead, over the six children a shard runs at most (every
 mutant charged as a survivor; [Testing](testing.md#triggering-a-build) states the model). The manifest and its sampled ids are the
-same however the area is split. The plan's figures are those of the node they were measured on; the
+same however the area is split. A test's seconds are the tree's: its module's recorded seconds in
+`ci/shard-plan.json` over the module's tests in Prepare's coverage run (a count). The test map supplies
+only which tests cover which function, never the seconds it timed on Prepare's node, so the same tree and
+parameters plan the same shards whichever node ran Prepare. The plan's figures are those of the node they
+were measured on (a measured entry's shard node, the gate for recorded seconds); the
 slowest node of the class may run a shard several times as long. `SLOWEST_NODE_FACTOR` (a build parameter,
 else the site's `RALPHD_CI_MUTATION_SLOWEST_FACTOR`, else 1; at least 1) is that ratio, a site setting, never
 a node name and never measured on the node Prepare runs on: the planner charges every setup, test and mutant
