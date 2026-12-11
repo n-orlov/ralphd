@@ -513,8 +513,10 @@ stage, naming the file and the seed). The build then does four things beyond an 
   drawn again (`generate --before <the file> --changed-since <that commit>`): a seeded sample of a file
   whose mutant count changed would take other mutants of the functions that did not change, and they could
   not be paired. To them it adds, generated in diff mode, the mutants of every function that changed between
-  that commit and `SHA`, in full. They run in the same shards as the rest and are named in the manifest's
-  `changed_functions` (with the functions of a before file that left the area), so the same build scores
+  that commit and `SHA`, in full. They run in the same shards as the rest. The manifest's
+  `changed_functions` names every function the diff touches, read from the diff and not from the mutants
+  generated at `SHA`, so a function deleted, renamed or left with no mutant still takes its before mutants
+  out of the pair. It also names the functions of a before file that left the area. The same build scores
   them. A before id outside those functions that `SHA` does not generate is refused there. The commit must be
   in the checkout: `BEFORE` names a build of an earlier commit of the branch.
 - **Merge** runs `ci/mutation.py finalize` for each area: it merges the shard results into

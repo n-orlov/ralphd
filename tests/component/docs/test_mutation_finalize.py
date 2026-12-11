@@ -277,6 +277,29 @@ def test_the_changed_functions_are_those_of_the_diff_and_those_of_a_before_file_
     assert manifest["changed_functions"] == [gone, G], "the before id's function left the area with its file"
     assert all(_function(m["id"]) != gone for m in manifest["mutants"])
 
+    # The list is the diff's, not the after mutants': a commit that leaves g without a mutant (its body
+    # becomes `pass`) or deletes it still names g, so its before mutants stay out of the pair.
+    before_path = _before_file(repo, tmp_path / "second")
+    f_before = sorted(m["id"] for m in json.loads(before_path.read_text())["mutants"] if _function(m["id"]) == F)
+    for n, after_source in enumerate([BEFORE_SOURCE.replace("    return a * b\n", "    pass\n"),
+                                      BEFORE_SOURCE.split("\n\n\ndef g")[0] + "\n"]):
+        (repo / AREA_FILE).write_text(after_source)
+        _git(repo, "commit", "-q", "-am", f"g changes {n}")  # the after build's own commit; nothing uncommitted
+        out = tmp_path / f"after-{n}"
+        assert mutation.main(["generate", "--area", "spend", "--before", str(before_path),
+                              "--root", str(repo), "--out", str(out)]) == 0
+        manifest = json.loads((out / "manifest.json").read_text())
+        assert manifest["changed_functions"] == [G] and manifest["changed_since"] == json.loads(
+            before_path.read_text())["sha"]
+        assert sorted(m["id"] for m in manifest["mutants"]) == f_before, "g has no mutant left; f keeps its ids"
+        shard = tmp_path / f"shard-{n}.json"
+        shard.write_text(json.dumps(_shard(manifest, lambda _id: "killed")))
+        code, archived = _finalize(tmp_path, out / "manifest.json", shard, before_path)
+        comparison = json.loads(archived.read_text())["comparison"]
+        assert code == 0 and (comparison["verdict"], comparison["n"]) == ("pass", len(f_before))
+        assert (comparison["changed"]["functions"], comparison["changed"]["n"]) == ([G], 0)
+        _git(repo, "reset", "-q", "--hard", "HEAD~1")
+
 
 def test_a_before_in_diff_mode_keeps_its_ids_and_adds_the_functions_changed_since_its_commit(
         repo, tmp_path):
