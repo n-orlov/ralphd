@@ -87,8 +87,13 @@ def _aliases(tree: ast.AST) -> dict[str, set[str]]:
     """local name -> every dotted name an import anywhere in the module binds it to. A name two
     imports bind (say `import asyncio` at the top and `import json as asyncio` in some
     function) stands for both, so neither import hides the other."""
+    return _aliases_of(ast.walk(tree))
+
+
+def _aliases_of(nodes: Iterable[ast.AST]) -> dict[str, set[str]]:
+    """`_aliases` over the given nodes (the imports among them count)."""
     found: dict[str, set[str]] = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 found.setdefault(alias.asname or alias.name.split(".")[0], set()).add(
@@ -339,17 +344,21 @@ def _parse(source: str) -> tuple[ast.AST, dict[str, str]] | None:
 
 def fake_clock_offences(source: str) -> list[tuple[int, str]]:
     """(line, what) for each real sleep or real-clock use in a module's source."""
-    parsed = _parse(source)
-    if parsed is None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
         return []
-    tree, aliases = parsed
-    # One walk sorts the nodes the two passes below read; the scope tables are built only for a
-    # module that calls asyncio.sleep, the one place a delay has to be proved.
+    # One walk sorts the nodes the two passes below read (and the imports, for the aliases); the
+    # scope tables are built only for a module that calls asyncio.sleep, the one place a delay
+    # has to be proved.
     calls: list[ast.Call] = []
     named: list[ast.AST] = []
+    imports: list[ast.AST] = []
     stored: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+        elif isinstance(node, ast.Call):
             calls.append(node)
             named.append(node)
         elif isinstance(node, (ast.Attribute, ast.Name)):
@@ -357,6 +366,7 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
                 stored.add(id(node))
             else:
                 named.append(node)
+    aliases = _aliases_of(imports)
     tables: list[_Bindings] = []
 
     def bindings() -> _Bindings:
