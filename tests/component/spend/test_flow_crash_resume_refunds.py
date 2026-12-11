@@ -81,6 +81,7 @@ import time
 from tests.flowlib import (assert_step_sequence, flow_steps, status,
                                  wait_engine_exit, wait_terminal_recorded)
 from tests.conftest import wait_hold_entered
+from tests.event_wait import scaled
 
 __all__ = ["engine_factory"]
 
@@ -262,8 +263,10 @@ def test_crash_mid_review_then_resume_preserves_the_infra_refund(engine_factory,
         f"got iterationsUsed={st.get('iterationsUsed')!r}")
 
     elapsed = time.monotonic() - start
-    assert elapsed < 20, (
-        f"flow crash/resume/refunds: serial wall clock should be under 20s, "
+    # The bound scales with the lane's wait scale like every other wait: a traced, loaded
+    # lane (CI sets RALPHD_TEST_WAIT_SCALE per agent class) takes longer than a quiet one.
+    assert elapsed < scaled(20), (
+        f"flow crash/resume/refunds: serial wall clock should be under {scaled(20):g}s, "
         f"took {elapsed:.2f}s")
 
 
