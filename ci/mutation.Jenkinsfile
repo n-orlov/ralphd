@@ -179,39 +179,36 @@ def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
     def started = System.currentTimeMillis()
     def claim = [node: '', left: false, replan: false, expired: false]
     try {
-      parallel(failFast: true, closures: [
-        place: {
-          node(ask) {
-            if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME)) {
-              claim.left = true
-              return
-            }
-            claim.node = env.NODE_NAME
-            shardNodes = shardNodes + [claim.node]
+      parallel(failFast: true, place: {
+        node(ask) {
+          if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME)) {
+            claim.left = true
+            return
+          }
+          claim.node = env.NODE_NAME
+          shardNodes = shardNodes + [claim.node]
+          shardNodeChanges++
+          try {
+            onNode(placed, body)
+          } finally {
+            shardNodes = shardNodes - [claim.node]
             shardNodeChanges++
-            try {
-              onNode(placed, body)
-            } finally {
-              shardNodes = shardNodes - [claim.node]
-              shardNodeChanges++
-            }
-          }
-        },
-        watch: {
-          waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
-            claim.node || claim.left || shardNodeChanges != seen ||
-              (limitMinutes > 0 && counts && waited + System.currentTimeMillis() - started > limitMinutes * 60000L)
-          }
-          if (!claim.node && !claim.left) {
-            if (shardNodeChanges != seen) {
-              claim.replan = true
-            } else {
-              claim.expired = true
-            }
-            error('ralphd placement: the request for ' + ask + ' is withdrawn')
           }
         }
-      ])
+      }, watch: {
+        waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
+          claim.node || claim.left || shardNodeChanges != seen ||
+            (limitMinutes > 0 && counts && waited + System.currentTimeMillis() - started > limitMinutes * 60000L)
+        }
+        if (!claim.node && !claim.left) {
+          if (shardNodeChanges != seen) {
+            claim.replan = true
+          } else {
+            claim.expired = true
+          }
+          error('ralphd placement: the request for ' + ask + ' is withdrawn')
+        }
+      })
     } catch (err) {
       if (claim.node || !(claim.replan || claim.expired)) {
         throw err

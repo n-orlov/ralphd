@@ -944,7 +944,8 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   node, so a shard lands on any free node of the class. A shard placed on a node that another shard claimed
   meanwhile leaves it before the checkout; while every node of the class runs one, the shard waits in the
   queue holding no executor, and its request is asked again each time a shard of the build releases its
-  node. The wait is not a failure and counts against neither the shard's bound (which starts on its node)
+  node: a watch beside the request (a `parallel` step with `failFast`, its two branches the request and the
+  watch) withdraws it, and the shard asks again without the nodes still busy. The wait is not a failure and counts against neither the shard's bound (which starts on its node)
   nor the second try's placement bound (which counts only time the request excluded no node of the build).
   The second try on another node (twoTries, `(<label>) && !"<failed node>"`) keeps both rules.
 - **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`

@@ -371,6 +371,93 @@ def _function(code: str, name: str) -> str:
     return body[:body.index("\n}\n")]
 
 
+# --- the parallel step's argument shape -------------------------------------------------------------
+# Jenkins builds the `parallel` step from its named arguments (workflow-cps ParallelStep.DescriptorImpl
+# .newInstance): every argument must be a closure, a branch named by its key, except `failFast`, which must be
+# a boolean. Anything else (`closures: [...]`, a map of branches under a key) throws IllegalArgumentException
+# when the step starts, before any branch runs: a node request inside it is never queued.
+
+
+def _past_string(code: str, at: int) -> int:
+    """The index just past the quoted string that starts at `at`."""
+    end = at + 1
+    while code[end] != code[at]:
+        end += 2 if code[end] == "\\" else 1
+    return end + 1
+
+
+def _closing(code: str, opened: int) -> int:
+    """The index of the bracket that closes the one at `opened`, skipping quoted strings."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack, i = [], opened
+    while i < len(code):
+        char = code[i]
+        if char in "'\"":
+            i = _past_string(code, i)
+            continue
+        if char in pairs:
+            stack.append(pairs[char])
+        elif char in ")]}":
+            assert stack and stack.pop() == char, f"unbalanced {char!r} at {i}"
+            if not stack:
+                return i
+        i += 1
+    raise AssertionError(f"the bracket at {opened} is never closed")
+
+
+def _top_level_arguments(inner: str) -> list[str]:
+    """`inner` split at its commas outside any bracket or string."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(inner):
+        char = inner[i]
+        if char in "'\"":
+            i = _past_string(inner, i)
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(inner[start:i].strip())
+            start = i + 1
+        i += 1
+    parts.append(inner[start:].strip())
+    return [part for part in parts if part]
+
+
+def parallel_step_problems(text: str) -> list[str]:
+    """Each `parallel` step call of a Jenkinsfile that Jenkins would refuse: an argument that is neither a
+    closure named by its key nor `failFast` with a boolean. `parallel <map variable>` and the declarative
+    `parallel { ... }` section are left alone."""
+    code = _code_of(text)
+    problems = []
+    for match in re.finditer(r"\bparallel\b\s*(\S)", code):
+        if match.group(1) == "{":
+            continue  # the declarative `parallel { stage(...) }` section, not the step
+        if match.group(1) != "(":
+            rest = code[match.start(1):].split("\n", 1)[0].strip()
+            if not re.fullmatch(r"[A-Za-z_]\w*", rest):
+                problems.append(f"parallel {rest}: not a single map of branches")
+            continue
+        opened = match.start(1)
+        arguments = _top_level_arguments(code[opened + 1:_closing(code, opened)])
+        if len(arguments) == 1 and re.fullmatch(r"[A-Za-z_]\w*", arguments[0]):
+            continue  # parallel(branches): one map of named closures
+        for argument in arguments:
+            named = re.match(r"(\w+|'[^']*')\s*:\s*(.*)\Z", argument, re.DOTALL)
+            if not named:
+                problems.append(f"parallel(... {argument[:40]!r} ...): an argument with no branch name")
+                continue
+            key, value = named.group(1).strip("'"), named.group(2).strip()
+            if key == "failFast":
+                if value not in ("true", "false"):
+                    problems.append(f"parallel(failFast: {value[:40]}): failFast must be a boolean")
+            elif not (value.startswith("{") and _closing(value, 0) == len(value) - 1):
+                problems.append(f"parallel({key}: {value[:40]} ...): {key} is not a closure, so Jenkins "
+                                "refuses the step (expected a closure or failFast)")
+    return problems
+
+
 def shard_placement_policy(text: str) -> dict:
     """What the Jenkinsfile makes a shard do about its node, as facts the fake queue runs."""
     code = _code_of(text)
@@ -378,7 +465,7 @@ def shard_placement_policy(text: str) -> dict:
     label = re.search(r"label: \{ int attempt -> ([^}]*)\}", shard).group(1).strip()
     exclusive = "exclusive: true" in shard and "def placeNode(" in code and \
         re.search(r"if \(o\.exclusive\) \{\s*shardNode\(", _function(code, "placeNode")) is not None
-    policy = {"label": label, "claims": False, "excludes_busy": False, "asks_again": False}
+    policy = {"label": label, "claims": False, "excludes_busy": False, "asks_again": False, "queued": True}
     if exclusive:
         place = _function(code, "shardNode")
         free = _function(code, "freeShardLabel")
@@ -391,6 +478,9 @@ def shard_placement_policy(text: str) -> dict:
             "shardNodes.size()" in free and "&& !' + quotedLabelAtom(shardNodes[i])" in free
         policy["asks_again"] = "failFast: true" in place and "shardNodeChanges != seen" in place and \
             "claim.replan = true" in place
+        if parallel_step_problems(place):
+            # Jenkins refuses the step that places the shard: its node request never reaches the queue
+            policy["queued"] = False
     return policy
 
 
@@ -401,6 +491,7 @@ def simulate_shards(policy: dict, nodes: dict[str, int], minutes: list[int]) -> 
     a shard of the build that it claims leaves it at once. A waiting request asks again only when the policy
     says so; otherwise it keeps the label it first asked for."""
     assert policy["label"] == "mutationLabel()", "the fake queue serves only the class label"
+    assert policy["queued"], "the step that places a shard fails before its node request is queued"
     busy: dict[str, int] = {n: 0 for n in nodes}  # executors in use
     shard_on: dict[str, str] = {}  # node -> the shard of the build running there
     waiting = [(f"s{i:02d}", m, set(shard_on)) for i, m in enumerate(minutes)]
@@ -467,7 +558,8 @@ def _without_exclusive(text: str) -> str:
 
 def test_no_node_runs_two_shards_of_a_build_at_once_and_build_22s_layout_is_rejected():
     policy = shard_placement_policy(JENKINSFILE.read_text())
-    assert policy == {"label": "mutationLabel()", "claims": True, "excludes_busy": True, "asks_again": True}
+    assert policy == {"label": "mutationLabel()", "claims": True, "excludes_busy": True, "asks_again": True,
+                      "queued": True}
     # build 22: three shards on two nodes of two executors each
     runs = simulate_shards(policy, BUILD_22_NODES, [67, 116, 210])
     assert placement_problems(runs, BUILD_22_NODES) == []
@@ -528,3 +620,24 @@ def test_the_slowest_node_factor_is_a_setting_passed_to_the_planner():
     assert "'SLOWEST_NODE_FACTOR=' + slowestFactorSetting()" in code
     assert "env.MUTATION_SLOWEST_NODE_FACTOR = resolved.slowest_node_factor" in code
     assert '--slowest-node-factor "${MUTATION_SLOWEST_NODE_FACTOR:-1}"' in LANE_SCRIPT.read_text()
+
+
+SHAPE_6FF4DAD82 = "parallel(failFast: true, closures: [\n  place: {\n    node(ask) { }\n  },\n  watch: {\n  }\n])"
+
+
+def test_every_parallel_step_call_passes_only_named_closures_and_a_boolean_fail_fast():
+    for path in (JENKINSFILE, REPO / "Jenkinsfile", REPO / "ci" / "images.Jenkinsfile"):
+        assert parallel_step_problems(path.read_text()) == [], path.name
+    place = _function(_code_of(JENKINSFILE.read_text()), "shardNode")
+    assert "parallel(failFast: true, place: {" in place and "}, watch: {" in place
+    # the shape Jenkins refused (the branches under a `closures:` key), as 6ff4dad82 wrote it, and other misses
+    for planted, named in [(SHAPE_6FF4DAD82, "closures is not a closure"),
+                           ("parallel(failFast: 'yes', a: { })", "failFast must be a boolean"),
+                           ("parallel(a: { }, b: branchMap)", "b is not a closure")]:
+        assert any(named in problem for problem in parallel_step_problems(planted)), planted
+    refused = JENKINSFILE.read_text().replace(
+        "parallel(failFast: true, place: {", "parallel(failFast: true, closures: [place: {", 1).replace(
+        "      })\n    } catch (err) {", "      }])\n    } catch (err) {", 1)
+    assert parallel_step_problems(refused) != []
+    with pytest.raises(AssertionError, match="before its node request is queued"):
+        simulate_shards(shard_placement_policy(refused), BUILD_22_NODES, [67, 116, 210])
