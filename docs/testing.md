@@ -564,8 +564,10 @@ with `disk budget exceeded` (exit 75, an infrastructure failure the pipeline run
 never a verdict on the code) when the free space of the workspace's file system falls under 5 GiB or the shard
 holds more than the plan says ([CI](ci.md#the-mutation-job)). It looks every 15 s and as each run ends, so a
 run that filled the disk between two looks is never scored. A run whose own scratch passes 2 GiB is a
-`timeout`, whether it was killed for it or exited first. A mutant run whose tests failed by running out of
-room says nothing about the mutant, so it is `suspicious`, never a kill.
+`timeout`, whether it was killed for it or exited first; its log is in its scratch until its outcome is
+recorded, so a run that writes only to its output is measured the same. A mutant run whose tests failed by
+running out of room says nothing about the mutant, so it is `suspicious`, never a kill, and never a
+`timeout` either, even when it also passed its 2 GiB.
 
 A surviving mutant is a statement: this change to the source passes every covering test. Read the
 survivors of a file before concluding a test is redundant.

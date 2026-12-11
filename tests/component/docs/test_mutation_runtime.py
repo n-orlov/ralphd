@@ -565,22 +565,36 @@ def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_end
     assert per_mutant < 300, f"{per_mutant:.0f} bytes stay per mutant"
 
     # one run's own cap (RUN_SCRATCH_LIMIT, here 4 KiB): a run that writes past it is a `timeout`, never a kill,
-    # whether a look while it runs killed it or it wrote and exited before the next look (an hour away)
-    write = ("import os, sys; open(os.path.join(os.environ['TMPDIR'], 'blob'), 'wb').write(b'x' * {size}); "
-             "{then}")
-    checkpoints = {  # bytes written, what the child does next, the look's interval -> (status, exit status)
-        "killed by the look while it runs": (65536, "import threading; threading.Event().wait()", 0.01, ("timeout", None)),
-        "exited between two looks, a test failed": (65536, "sys.exit(1)", 3600.0, ("timeout", 1)),
-        "exited between two looks, its tests passed": (65536, "sys.exit(0)", 3600.0, ("timeout", 0)),
-        "under the cap, a test failed": (1024, "sys.exit(1)", 3600.0, ("killed", 1)),
+    # whether a look while it runs killed it or it wrote and exited before the next look (an hour away), and
+    # whether it wrote to its TMPDIR or only to its output (the log is in its scratch, and counted at its exit).
+    # A run that also failed by a full disk is `infrastructure`: the machine's failure is read before the cap.
+    to_tmpdir = "open(os.path.join(os.environ['TMPDIR'], 'blob'), 'wb').write(b'x' * {size})"
+    to_output = "sys.stdout.write('x' * {size}); sys.stdout.flush()"
+    nospace = "print(); print('E   OSError: [Errno 28] No space left on device: ' + os.environ['TMPDIR']); "
+    hang = "import threading; threading.Event().wait()"
+    checkpoints = {  # how it writes, bytes, what the child does next, the look's interval -> (status, exit status)
+        "killed by the look while it runs": (to_tmpdir, 65536, hang, 0.01, ("timeout", None)),
+        "exited between two looks, a test failed": (to_tmpdir, 65536, "sys.exit(1)", 3600.0, ("timeout", 1)),
+        "exited between two looks, its tests passed": (to_tmpdir, 65536, "sys.exit(0)", 3600.0, ("timeout", 0)),
+        "only its output, exited between two looks, a test failed": (to_output, 65536, "sys.exit(1)", 3600.0, ("timeout", 1)),
+        "only its output, exited between two looks, its tests passed": (to_output, 65536, "sys.exit(0)", 3600.0, ("timeout", 0)),
+        "only its output, killed by the look while it runs": (to_output, 65536, hang, 0.01, ("timeout", None)),
+        "over the cap, then failed by a full disk": (to_tmpdir, 65536, nospace + "sys.exit(1)", 3600.0, ("infrastructure", 1)),
+        "over the cap, a full disk, killed by the look": (to_tmpdir, 65536, nospace + "sys.stdout.flush(); " + hang, 0.01,
+                                                          ("infrastructure", None)),
+        "under the cap, a test failed": (to_tmpdir, 1024, "sys.exit(1)", 3600.0, ("killed", 1)),
+        "under the cap, failed by a full disk": (to_tmpdir, 1024, nospace + "sys.exit(1)", 3600.0, ("infrastructure", 1)),
     }
-    for name, (size, then, poll, expected) in checkpoints.items():
+    for name, (how, size, then, poll, expected) in checkpoints.items():
         directory = tmp_path / "runs" / name.replace(" ", "-").replace(",", "")
+        code = "import os, sys; " + how.format(size=size) + "; " + then
         run = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], scratch=directory, scratch_limit=4096,
-                                  poll=poll, command=lambda tests, size=size, then=then: [
-                                      sys.executable, "-c", write.format(size=size, then=then)])
+                                  poll=poll, room=lambda path: 100 * GIB,
+                                  command=lambda tests, code=code: [sys.executable, "-c", code])
         assert (run.status, run.returncode) == expected, name
-        assert run.scratch_bytes >= size, name
+        assert run.scratch_bytes >= size, f"{name}: the run's scratch measured {run.scratch_bytes} bytes"
+        # the log is left in the run's scratch for the shard's own look as the run ends (the caller removes it)
+        assert (directory / "log").stat().st_size >= (size if how == to_output else 0), name
 
 
 class DiskClock:
@@ -662,21 +676,32 @@ def test_the_disk_watch_stops_the_shard_when_the_room_runs_out_and_says_so(tmp_p
     assert not (out / "scratch").exists()
     assert len(looks) >= 3, "the start, the watch thread's first look and a look at a run's end"
 
-    # the same through the command: one line with the marker, the infrastructure status, no result file
-    out = _area(tmp_path / "between-looks-command")
-    fixed = mutation.tree_bytes(out)
-    monkeypatch.setattr(mutation, "area_timing", lambda *a: TIMING._replace(peak_disk_gb=(fixed + 65536) / GIB))
-    monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
-    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop, **k: (1.0, {}))
-    monkeypatch.setattr(mutation, "run_mutant", writes_past_the_budget)
-    result = tmp_path / "between-looks-result.json"
-    code = mutation.main(["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "5",
-                          "--result", str(result)])
-    err = capsys.readouterr().err
-    assert code == mutation.INFRASTRUCTURE_EXIT
-    stop_lines = [line for line in err.splitlines() if mutation.DISK_BUDGET_MARKER in line]
-    assert len(stop_lines) == 1 and "the shard holds more than its plan's peak" in stop_lines[0], err
-    assert not result.exists() and not (out / "scratch").exists()
+    # the same through the command: one line with the marker, the infrastructure status, no result file. The
+    # second writer is a real mutant run whose child writes 192 KiB only to its output and exits before the run's
+    # own look (an hour away): its log, in its scratch, is what breaks the budget at the look at the run's end.
+    real_run = mutation.run_mutant
+
+    def writes_only_its_output(root, tree, mutant_id, tests, *, command, **kwargs):
+        return real_run(root, tree, mutant_id, tests, poll=3600.0, room=lambda path: 100 * GIB, **kwargs,
+                        command=lambda t: [sys.executable, "-c", "import sys; sys.stdout.write('x' * 196608); sys.exit(1)"])
+
+    for name, writer in {"tmpdir": writes_past_the_budget, "output": writes_only_its_output}.items():
+        out = _area(tmp_path / f"between-looks-command-{name}")
+        fixed = mutation.tree_bytes(out)
+        monkeypatch.setattr(mutation, "area_timing", lambda *a, fixed=fixed: TIMING._replace(peak_disk_gb=(fixed + 65536) / GIB))
+        monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
+        monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop, **k: (1.0, {}))
+        monkeypatch.setattr(mutation, "run_mutant", writer)
+        result = tmp_path / f"between-looks-result-{name}.json"
+        code = mutation.main(["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "5",
+                              "--result", str(result)])
+        captured = capsys.readouterr()
+        assert code == mutation.INFRASTRUCTURE_EXIT, name
+        stop_lines = [line for line in captured.err.splitlines() if mutation.DISK_BUDGET_MARKER in line]
+        assert len(stop_lines) == 1 and "the shard holds more than its plan's peak" in stop_lines[0], (name, captured.err)
+        assert "killed=0" in [line for line in captured.out.splitlines() if "phase=stopped" in line][-1], name
+        assert not result.exists() and not (out / "scratch").exists(), name
+    monkeypatch.setattr(mutation, "run_mutant", real_run)
 
     # the command: one stderr line with the marker, no result file, the infrastructure status (not 2, not a test's)
     out = _area(tmp_path / "command")

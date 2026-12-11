@@ -924,7 +924,9 @@ what it holds:
   outcome. So a shard holds its prepared tree plus at most `max_children` runs' scratch, and that does not grow
   with its mutants. A run whose scratch passes 2 GiB is writing without end: it is killed with its process
   group and is a `timeout`. The scratch is looked at while the run goes and once more when it exits, so a run
-  that wrote past 2 GiB and exited between two looks is a `timeout` too, whatever its exit status.
+  that wrote past 2 GiB and exited between two looks is a `timeout` too, whatever its exit status. The run's
+  log stays in its directory until the outcome is recorded, so what a run writes to its output counts exactly
+  as what it writes to its `TMPDIR`, at the look at its exit and at the shard's look as it ends.
 - the plan states the peak: each shard line and each area of the plan carries `peak_disk_gb`
   (`ci/mutation-plan.json`'s `peak_disk_gb`, which `plan --from` writes from a build's measured peak with 1.5
   times headroom, rounded up to 0.1 GB; an archive with no peak leaves the area's existing figure in the plan,
@@ -948,8 +950,9 @@ what it holds:
   output reaches the console through a pipe whose tail the shard keeps in memory, so a clean pass that died of a
   full disk before it wrote its junit is still read as infrastructure, never as a suite that is not clean (that is
   exit status 2, which is not run again).
-- a mutant run that fails (any exit status but 0) with an environment error in its output, or that leaves less
-  than 256 MiB free on its scratch's file system, says nothing about its mutant. The error is read in the C
+- a mutant run that fails (any exit status but 0, or killed) with an environment error in its output, or that
+  leaves less than 256 MiB free on its scratch's file system, says nothing about its mutant, whether or not it
+  also passed its 2 GiB or its time: this is read before the `timeout`. The error is read in the C
   library's own words (`No space left on device`, `Disk quota exceeded`, `Input/output error`, `Read-only file
   system`, `Too many open files in system`), after Python's `[Errno N]` or ending a program's own diagnostic with
   no number (`dd: error writing '...': No space left on device`); the clean pass reads its output the same way. A

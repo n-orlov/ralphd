@@ -148,7 +148,7 @@ below already runs during that pass. Then:
   scratch, never something that grows with its mutants, and what stays per mutant is its id and
   outcome. A run whose scratch passes 2 GiB is writing without end: it is killed with its process
   group and is a `timeout`, and so is a run that exits between two looks with more than that left
-  in its scratch. The disk watch looks before the clean pass (the workspace's file system must have
+  in its scratch; its log stays there until its outcome is recorded, so output counts like files. The disk watch looks before the clean pass (the workspace's file system must have
   the plan's peak and 5 GiB free), then every 15 s and as each mutant run ends: it stops the shard
   when the free space falls under 5 GiB or the shard holds more than the plan's peak, and the run
   whose end found that is not scored. On a stop it ends its
@@ -159,8 +159,8 @@ below already runs during that pass. Then:
   pass) is the same exit with `mutation.py: infrastructure failure: no space left on device`. A mutant
   run that fails by running out of room (`No space left on device` in a failing run's output, after
   `[Errno 28]` or ending a program's own diagnostic, not quoted by an assertion) says nothing about
-  its mutant: it is `suspicious`, never a kill or a survivor, listed under `infrastructure` in the
-  result, and the shard prints a line for it. The result's `measured.peak_disk_gb` is the larger of
+  its mutant: it is `suspicious`, never a kill, a survivor or a timeout (even past its 2 GiB), listed
+  under `infrastructure` in the result, and the shard prints a line for it. The result's `measured.peak_disk_gb` is the larger of
   the most the shard held at any look and its worst case (the prepared tree and every child on a run as
   big as the biggest seen); `disk` has both, the budget, the floor and the biggest run's scratch.
 * the memory-stall watchdog starts before the clean pass and samples `full avg10` of
@@ -1439,15 +1439,17 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     `aborted`.
 
     With `scratch` (a directory the caller owns and removes: `Scratch.run()`), the run's TMPDIR, its
-    pytest basetemp and its log all live in it, so what the run writes is that directory and no
-    other. A run whose scratch grows past `scratch_limit` bytes (RUN_SCRATCH_LIMIT) is killed with its
-    process group: it writes without end, which is a `timeout`, never a kill. The scratch is looked at
-    every `poll` seconds and once more when the run exits, so a run that wrote past the limit and exited
-    between two looks is a `timeout` as well, whatever its exit status. A run that fails
-    (any exit status but 0) with an environment error in its output (`environment_error`: `[Errno 28] No
-    space left on device`, a program's `...: No space left on device`, ...), or that leaves the
-    filesystem of its scratch (`room(path)`, the free bytes) with less than LOW_ROOM_BYTES free, is `infrastructure`, never a kill and never a survivor: the machine
-    failed it, whatever pytest's exit status then says."""
+    pytest basetemp and its log (`<scratch>/log`, left in place for the caller's own look) all live in
+    it, so what the run writes, to its files or to its output, is that directory and no other. A run
+    whose scratch grows past `scratch_limit` bytes (RUN_SCRATCH_LIMIT) is killed with its process
+    group: it writes without end, which is a `timeout`, never a kill. The scratch, log included, is
+    looked at every `poll` seconds and once more when the run exits, so a run that wrote past the limit
+    and exited between two looks is a `timeout` as well, whatever its exit status. A run that fails
+    (any exit status but 0, or killed) with an environment error in its output (`environment_error`:
+    `[Errno 28] No space left on device`, a program's `...: No space left on device`, ...), or that
+    leaves the filesystem of its scratch (`room(path)`, the free bytes) with less than LOW_ROOM_BYTES
+    free, is `infrastructure`, never a kill, a survivor or a timeout: the machine failed it, whatever
+    pytest's exit status then says and whether or not it also went over its scratch limit."""
     if not tests:
         return MutantRun("no tests", None, "")
     limit = RUN_SCRATCH_LIMIT if scratch_limit is None else scratch_limit
@@ -1461,18 +1463,28 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     if scratch is not None:
         (Path(scratch) / "tmp").mkdir(parents=True, exist_ok=True)
         environment["TMPDIR"] = str(Path(scratch) / "tmp")
-    with tempfile.NamedTemporaryFile("w+b", dir=scratch, prefix="log-") as log:  # in the scratch: it is counted
+    # With a scratch the log is a plain file in it, `log`: it stays there after the run, so the look at the
+    # run's exit here and the shard's look as the run ends (`run_shard`) both count it, and it goes when the
+    # caller removes the scratch. A run that writes only to its output fills the disk as surely as one that
+    # writes to its TMPDIR. Without a scratch the log is a temporary file, removed as it is closed.
+    with contextlib.ExitStack() as files:
+        if scratch is not None:
+            log = files.enter_context(open(Path(scratch) / "log", "w+b"))
+        else:
+            log = files.enter_context(tempfile.NamedTemporaryFile("w+b", prefix="log-"))
         code, aborted = _run_until(command(list(tests)), cwd=root, env=environment, log=log,
                                    timeout=timeout, stop=stop, poll=poll,
                                    over=over if scratch is not None else None)
+        log.flush()
         text = _read_tail(log)
     if scratch is not None:
-        peak[0] = max(peak[0], tree_bytes(scratch))
+        peak[0] = max(peak[0], tree_bytes(scratch))  # the run's TMPDIR and its log, both still in place
     tail = text[-4000:]
     if aborted:
         return MutantRun("aborted", None, tail, peak[0])
-    if code is None or peak[0] > limit:  # killed, or over its scratch limit by the look at its exit
-        return MutantRun("timeout", code, tail, peak[0])
+    # The machine's failure is read first: a run that failed by an environment error, or that left its disk
+    # without room, says nothing about its mutant whether it then went over its scratch limit, was killed for it
+    # or ran out of time, so it is `infrastructure`, never a `timeout` it would share with a mutant's own hang.
     if code != 0 and environment_error(text) is not None:
         return MutantRun("infrastructure", code, tail, peak[0])
     if code != 0:
@@ -1481,6 +1493,8 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
             return MutantRun("infrastructure", code,
                              (tail + f"\nmutation.py: {left} bytes left on the run's filesystem "
                               "([Errno 28] No space left on device)")[-4000:], peak[0])
+    if code is None or peak[0] > limit:  # killed, or over its scratch limit by the look at its exit
+        return MutantRun("timeout", code, tail, peak[0])
     if code in (1, 3) and failed_by_bound(text):
         return MutantRun("timeout", code, tail, peak[0])
     return MutantRun(_STATUS.get(code, "suspicious"), code, tail, peak[0])
