@@ -1,8 +1,9 @@
 #!/bin/sh
 # ci/jenkins-reap.sh -- hand the whole Jenkins workspace back to the agent's
 # account. The docker tier's sibling containers and the lane containers
-# write as root or as uid 1000 into it; without this, `git clean` and
-# Jenkins' own workspace cleanup cannot remove what they left. Root inside a
+# write as root or as uid 1000 into it (and tests make directories unreadable
+# on purpose); without this, `git clean` and Jenkins' own workspace cleanup
+# cannot remove what they left: it chowns the tree and makes it owner-accessible. Root inside a
 # throwaway container is the only identity that can, so this runs one, from
 # the same pinned image the fast lane uses. Also removes any container this
 # build (BUILD_TAG) or its docker tier (RALPHD_RUN_ID) left running.
@@ -23,4 +24,4 @@ for label in ${BUILD_TAG:+"ralphd.ci=$BUILD_TAG"} ${RALPHD_RUN_ID:+"ralphd.run=$
 done
 
 docker run --rm --user 0:0 -v "$ws:/reap" "$image" \
-  chown -R "$(id -u):$(id -g)" /reap
+  sh -c 'chown -R "$0:$1" /reap && chmod -R u+rwX /reap' "$(id -u)" "$(id -g)"

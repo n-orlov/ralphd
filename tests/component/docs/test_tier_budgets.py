@@ -2066,7 +2066,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 018: the gate guard folds its retried-stage and exclusion plants into two loop tests -> component 11316/581.
     # Task 044: +2 nodes in test_mutation_plan.py (the test-map seconds per mutant, a plan entry's figure wins)
     # -> component 11318/581.
-    "component": {"tests": 11318, "modules": 581},
+    # Task 011: +2 nodes (test_reap_scope.py: the reaper makes the tree owner-accessible; test_mutation_pipeline.py:
+    # a try names its node before the checkout and a stale workspace is reclaimed) -> component 11320/581.
+    "component": {"tests": 11320, "modules": 581},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

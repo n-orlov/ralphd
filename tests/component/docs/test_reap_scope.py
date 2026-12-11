@@ -80,6 +80,18 @@ def test_the_reaper_removes_only_this_builds_labelled_containers_and_chowns_only
     assert mounts == [f"{ws}:/reap"]
 
 
+def test_the_reaper_also_makes_the_workspace_owner_accessible_so_an_unreadable_test_directory_can_be_deleted(tmp_path):
+    """A test may leave a mode-000 directory (chown alone leaves Jenkins' own workspace clean unable to list
+    it, so the next clone on that node fails): the same root container makes the tree u+rwX."""
+    ws = tmp_path / "job"
+    ws.mkdir()
+    calls = _reap(tmp_path, WORKSPACE=str(ws))
+    (run,) = [c for c in calls if c[0] == "run"]
+    command = " ".join(run)
+    assert "chown -R" in command and "chmod -R u+rwX /reap" in command
+    assert command.index("chown -R") < command.index("chmod -R")
+
+
 def test_without_this_builds_labels_the_reaper_removes_nothing(tmp_path):
     """No label of its own means no selection at all: never a sweep of every container."""
     calls = _reap(tmp_path, WORKSPACE=str(tmp_path))

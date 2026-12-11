@@ -43,7 +43,7 @@ safe to share:
 
 - `ci/jenkins-reap.sh` removes only the containers labelled with this build's own `BUILD_TAG` or
   `RALPHD_RUN_ID` (both carry the build number and the shard), never by name, never node-wide and
-  never by prune, and chowns only `$WORKSPACE` (`tests/component/docs/test_reap_scope.py`).
+  never by prune, and chowns and makes owner-accessible only `$WORKSPACE` (`tests/component/docs/test_reap_scope.py`).
 - Lane containers are named `ralphd-ci-<BUILD_TAG>-<lane>`; a docker shard's images are tagged
   `ralphd:test-<RALPHD_RUN_ID>`; the L2 stacks label every container, network and volume with their
   own attempt id and remove by that label. The one published host port (an L2 stack's)
@@ -1039,6 +1039,12 @@ unless it is a test failure, except a node block that fails because the tools re
 2), which fails the same way on every node. An abort is never retried. The `ralphd retry:` line names the node
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
 block that passes only on its second try is listed in the build's log with them.
+
+A try names its node before anything else runs on it, so a checkout that fails there (a workspace an earlier
+build left that Jenkins' own clean cannot empty, such as a directory a test made unreadable) is retried on
+another node like any other infrastructure failure. Before the checkout, a node whose workspace is not empty
+has it handed back and made owner-accessible (`chown`, `chmod -R u+rwX`) in a root container of the pinned
+image, as `ci/jenkins-reap.sh` does after the checkout; a node new to the job pulls nothing for it.
 
 Site settings (Jenkins environment; each of the first two is also a build parameter, empty falling back to
 the setting):

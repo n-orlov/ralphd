@@ -115,17 +115,28 @@ def withDockerAuth(Closure body) {
 }
 
 // node(), on a clean checkout of the commit under test (first: the login script is part of it, and a node
-// new to this job has no workspace yet), with the Docker Hub login around the block, and the job workspace
+// new to this job has no workspace yet; placed() runs before even that, so a try whose checkout fails still
+// names its node and is run again on another one), with the Docker Hub login around the block, and the job workspace
 // removed when it ends. Validate runs before the commit is fixed and takes the tip of BRANCH (MUTATION_TIP).
-def authNode(String label, Closure body) {
+def authNode(String label, Closure placed, Closure body) {
   node(label) {
     try {
+      placed()
+      reclaimWorkspace()
       checkoutNode()
       withDockerAuth(body)
     } finally {
       cleanJobWorkspace()
     }
   }
+}
+
+// A workspace an earlier build left behind that Jenkins' own clean before a fresh clone cannot empty (a
+// directory a test made unreadable): handed back and made owner-accessible first, as ci/jenkins-reap.sh does
+// after the checkout, in a root container of the pinned image. An empty workspace (a node new to this job)
+// needs nothing and pulls nothing. Never fails the build.
+def reclaimWorkspace() {
+  sh 'if [ -n "$(ls -A)" ]; then docker run --rm --user 0:0 -v "$PWD:/reap" "$PY_IMAGE" sh -c \'chown -R "$0:$1" /reap && chmod -R u+rwX /reap\' "$(id -u)" "$(id -g)" || true; fi'
 }
 
 // Removes this node's job workspace and its @tmp sibling. Containers write into the workspace as root or the
@@ -186,8 +197,7 @@ def twoTries(Map o, Closure body) {
   def failure = [:]
   def label = o.label.call(1)
   try {
-    authNode(label) {
-      failedNode = env.NODE_NAME
+    authNode(label, { failedNode = env.NODE_NAME }) {
       classifiedTry(o, label, body, failure)
     }
     return
@@ -284,8 +294,7 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
     try {
       echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
       timeout(time: bound, unit: 'MINUTES') {
-        authNode(asks[i]) {
-          placedOn = env.NODE_NAME
+        authNode(asks[i], { placedOn = env.NODE_NAME }) {
           body(label)
         }
       }
@@ -366,7 +375,7 @@ def parameterEnv() {
 
 // Validate: the parameters, resolved. Fails the build, naming the parameter, before any heavy node is asked for.
 def validateParameters() {
-  authNode(agentLabel()) {
+  authNode(agentLabel(), {}) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       def resolved = [:]
       withEnv(parameterEnv()) {
@@ -558,7 +567,7 @@ def mergeAreas() {
     return
   }
   def failedAreas = []
-  authNode(agentLabel()) {
+  authNode(agentLabel(), {}) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       unstash 'mutation-plan'
       for (int i = 0; i < resultStashes.size(); i++) {

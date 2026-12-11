@@ -216,6 +216,28 @@ def test_every_node_block_of_the_shards_runs_through_two_tries_on_the_mutation_c
     assert code.count("node(") == 1, "every node block goes through authNode, whose retry twoTries owns"
 
 
+def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_reclaimed_first():
+    """A clone that fails on a node (a workspace an earlier build left unremovable) is an infrastructure
+    fault of that node: the try already names it (`placed`, before anything else on the node), so the second
+    try runs on another node instead of the build stopping with 'no node'."""
+    code = _code_of(JENKINSFILE.read_text())
+    auth = code[code.index("def authNode("):]
+    auth = auth[:auth.index("\n}\n")]
+    assert auth.startswith("def authNode(String label, Closure placed, Closure body) {")
+    assert auth.index("placed()") < auth.index("reclaimWorkspace()") < auth.index("checkoutNode()")
+    two_tries = code[code.index("def twoTries("):]
+    two_tries = two_tries[:two_tries.index("\n}\n")]
+    assert "authNode(label, { failedNode = env.NODE_NAME })" in two_tries
+    other = code[code.index("def onOtherAgent("):]
+    other = other[:other.index("\n}\n")]
+    assert "authNode(asks[i], { placedOn = env.NODE_NAME })" in other
+    reclaim = code[code.index("def reclaimWorkspace("):]
+    reclaim = reclaim[:reclaim.index("\n}\n")]
+    assert 'if [ -n "$(ls -A)" ]' in reclaim, "a node new to this job has nothing to reclaim and pulls nothing"
+    assert "chown -R" in reclaim and "chmod -R u+rwX /reap" in reclaim and "|| true" in reclaim
+    assert 'authNode(agentLabel(), {}) {' in code
+
+
 def test_a_refused_request_is_not_run_again_but_a_failed_node_block_is():
     code = _code_of(JENKINSFILE.read_text())
     assert "endsWith('exit code 2')" in code
