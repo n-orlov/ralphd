@@ -251,7 +251,7 @@ def test_the_pipeline_plans_merges_and_archives_with_the_tools():
     assert "ci/mutation.py validate" in code
     assert "ci/mutation.py plan" in lane and "--lines" in lane
     assert "ci/mutation.py shard" in lane
-    assert "ci/mutation.py merge --manifest" in code
+    assert "ci/mutation.py finalize --manifest" in code, "merge and, with BEFORE, compare"
     assert "--out mutation/' + area + '.json'" in code, "one mutation/<area>.json per area"
     assert "archiveArtifacts artifacts: 'mutation/*.json" in code
 

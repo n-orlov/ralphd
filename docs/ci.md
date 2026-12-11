@@ -868,7 +868,9 @@ The stage list is the same for every build, whatever the parameters: Validate, P
 - **Validate** (a node of the light class) runs `ci/mutation.py validate` on the parameters and fails the
   build naming the first one it cannot serve: an area outside the area table, `MODE=diff` without a
   `BASE`, a `SHARD_MINUTES` that is not a positive number, a malformed `SHA`, `SEED` or `BEFORE`. It also
-  fixes the commit every later node checks out.
+  fixes the commit every later node checks out. With `BEFORE`, it copies that build's archived
+  `mutation/*.json` (Copy Artifact, from this job) and runs `ci/mutation.py before` on them: the commit they
+  record, or a refusal naming the area, the missing commit or the sample that does not match.
 - **Prepare** (one node of the mutation class, twoTries) makes the mutants of every area in one lane
   container (`ci/jenkins-mutation.sh prepare`): `generate` for each area, one coverage run of the unit and
   component layers whose per-test contexts are every area's test map (`map`), and the shard plan
@@ -876,7 +878,9 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   eight workers, which takes the repository-scanning tests past the gate's 120 s per-test bound, so
   the Prepare lane runs at a wait scale of 4 (`RALPHD_TEST_WAIT_SCALE`, the one way a slow agent gets
   more time) and every test keeps the bound it states; the mutants' own bound is computed from the clean
-  durations. The prepared trees are stashed, one per area that has a mutant.
+  durations. With `BEFORE`, `generate` also takes `--changed-since` the before build's commit (resolved in the
+  checkout; a commit it does not hold fails the build, status 2, not retried), so every area's mutants include,
+  in full, those of the functions changed since. The prepared trees are stashed, one per area that has a mutant.
 - **Shards** is one stage holding one parallel branch per shard, named by the shard id (`spend-01`,
   `distributed-02`). The shards are branches, not stages, because their number depends on the parameters.
   Each branch is a node of the mutation class, run with twoTries, that checks out the commit, unstashes its
@@ -884,7 +888,11 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   `ci/mutation.py shard`): the container is the same pinned python image and offline wheelhouse venv as the
   gate's unit and component shards. A shard's bound is twice `SHARD_MINUTES` and half an hour.
 - **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`
-  (`ci/mutation.py merge`) and archives them with the plan.
+  (`ci/mutation.py finalize`, which records the commit) and archives them with the plan. With `BEFORE` it
+  fetches the before build's files again and `finalize` also compares each area with its before file (the
+  paired check: docs/testing.md "The paired check with `BEFORE`"), writing the comparison, with the separate
+  section of the changed functions, into the archived file. An area that fails (exit 1) or is refused (exit 2)
+  does not stop the other areas: every file is archived, then the build fails naming the areas.
 
 Shard sizing is the planner's (`ci/mutation.py plan`, `ci/mutation-plan.json`): each area is packed into
 the fewest shards whose expected time fits `SHARD_MINUTES`, and never into a shard whose mutant phase is

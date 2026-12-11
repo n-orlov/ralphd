@@ -479,7 +479,7 @@ The job is `ralphd/mutation` on the site's Jenkins. It reads `ci/mutation.Jenkin
 | `MODE` | `sample` or `diff` |
 | `SEED` | the sample seed (`sample`; default `1`) |
 | `BASE` | the commit or branch the changed functions are measured from (`diff`; required there) |
-| `BEFORE` | the build number of an earlier build of the job, for a paired check (below); empty means none |
+| `BEFORE` | the build number of an earlier build of the job, for a paired check ("The paired check with `BEFORE`", below); empty means none |
 | `SHARD_MINUTES` | the shard target; empty means the site's `RALPHD_CI_MUTATION_SHARD_MINUTES`, else 120 |
 
 The first stage validates the parameters in seconds and fails the build naming the parameter (an unknown
@@ -496,6 +496,51 @@ that file's tests. The planner searches every cut of the manifest for the fewest
 `SHARD_MINUTES` with a mutant phase of at least three times their own setup, so a target is refused
 only when no split holds, and the refusal names the least target at which one does. The plan never
 changes the manifest: the same sampled ids, in the same order and area, however the area is split.
+
+### The paired check with `BEFORE`
+
+A change to tests or to an area's source is judged by what it does to the kill rate, so a build can be
+compared with an earlier one. Name the earlier build in `BEFORE` and give this build the same `AREAS`,
+`MODE` and `SEED` (a different sample is a different set of mutants, and the build is refused in its first
+stage, naming the file and the seed). The build then does four things beyond an ordinary one:
+
+- **Validate** copies the `BEFORE` build's archived `mutation/<area>.json` of each area asked for, and
+  `ci/mutation.py before` reads the commit those files record (`sha`). A `BEFORE` build that lacks one of the
+  areas, records no commit (a build of before the pipeline wrote it), has files of two commits or took another
+  sample fails the build here, in seconds, not after the hours of mutants.
+- **Prepare** generates, in diff mode (`generate --changed-since <that commit>`), the mutants of every
+  function that changed between that commit and `SHA`, in full, and adds them to each area's mutants (a
+  sampled area's other mutants are the same ids as before). They run in the same shards as the rest and are
+  named in the manifest's `changed_functions`, so the same build scores them. The commit must be in the
+  checkout: `BEFORE` names a build of an earlier commit of the branch.
+- **Merge** runs `ci/mutation.py finalize` for each area: it merges the shard results into
+  `mutation/<area>.json` and compares them with the `BEFORE` build's file of that area, then archives the file
+  with the comparison under its key `comparison`. The pair is the mutants scored (killed or survived) on both
+  sides, with the changed functions' mutants and every timeout left out, so `n` of the comparison counts only
+  mutants whose function did not change.
+- The build **fails** when any area fails (after every area is merged and archived, so the files are there to
+  read), and a pair whose ids differ outside the changed functions is refused (exit 2) naming the first id on
+  one side only.
+
+The comparison holds, per area:
+
+- `before` and `after` (`score`, `n`, `killed`) over the pair, `drop_pp` and the `threshold_pp` of the
+  `BEFORE` file, and the `verdict`. The threshold is the before run's own `1.96 * sqrt(2 p (1 - p) / n)`
+  percentage points (never under 1 pp, read from the file, never recomputed): the area fails only when the
+  after score of the pair is lower by more than that. A drop equal to it passes.
+- `lost_kills`: every mutant killed before and surviving now, with its id, file and line, whether the area
+  passes or not. A pass with lost kills is a note for review, not a ground by itself; `lost_to_uncovered`
+  lists the mutants killed before that no test covers any more.
+- `changed`: the functions that changed (`functions`), and their mutants with their own `score`, `n`, `killed`,
+  `timeout` and `uncovered` and each mutant's id, file, line and outcome. They are not part of the pair and
+  never part of the verdict: a function that changed has other mutants, so a before score says nothing about
+  it. Read this section to see whether the tests that cover the changed code kill its mutants.
+
+    curl -g -s -u "$JENKINS_USER:$JENKINS_TOKEN" \
+      "$JENKINS_URL/job/ralphd/job/mutation/<n>/artifact/mutation/spend.json" \
+      | jq '.comparison | {verdict, drop_pp, threshold_pp, n, lost: (.lost_kills | length), changed: (.changed | {functions, score, n})}'
+
+`ci/mutation.py compare BEFORE AFTER` makes the same comparison of two area files by hand.
 
 ### Reading the result
 

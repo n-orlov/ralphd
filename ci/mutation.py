@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Standing mutation measurement (docs/testing.md "Mutation testing"): the mutants of one area.
 
-    ci/mutation.py generate --area AREA [--sample SEED | --diff BASE] [--root DIR] [--out DIR]
+    ci/mutation.py generate --area AREA [--sample SEED | --diff BASE] [--changed-since REV]
+                            [--root DIR] [--out DIR]
 
 `generate` writes, for the source files of one area only, a mutants tree and a manifest of mutant
 ids, with mutmut 3.8.1's own mutation code (`mutmut.mutation.file_mutation`). It never touches a
@@ -22,6 +23,12 @@ and an area's score is a statement about that area's source.
   A function changed when a line added to it lies in its new span or a line removed from it lay in
   its span in the base, so deleting a line next to a function leaves that function alone. A
   function's ids are the same as in a whole-area run. It takes no seed and has no sample.
+* `--changed-since REV` is the paired check's second base, the commit a `BEFORE` build ran at: every
+  mutant of every function that `git diff REV` changed in the area's files is in the manifest, in
+  full, whatever the sample or `--diff` chose (they are generated in diff mode, by the same visitor,
+  so their ids are those of a whole-area run), and the manifest's `changed_functions` lists those
+  functions by mangled name. `merge` carries the list into the area's result, where `compare` leaves
+  them out of the pair and scores them on their own.
 * A mutant that changes only a string literal carries `"string_literal": true` in the manifest, so
   the scorer can leave it out.
 
@@ -170,7 +177,7 @@ below already runs during that pass. Then:
   the pipeline retries the shard on another node. Without the pressure file the watchdog is off and
   a log line says so.
 
-    ci/mutation.py merge [--out FILE] [--manifest FILE] SHARD_RESULT ...
+    ci/mutation.py merge [--out FILE] [--manifest FILE] [--sha SHA] SHARD_RESULT ...
 
 `merge` combines the shard results of one area into `mutation/AREA.json` (or `--out`): the score,
 `n`, the counts of every outcome, the threshold and every mutant's id and outcome, once each.
@@ -186,6 +193,21 @@ below already runs during that pass. Then:
   shard ran is refused (exit 2): the merged file holds each id exactly once.
 * `measured` is the shard measurements as `plan --from` reads them: the slowest setup, the mean
   seconds per mutant weighted by each shard's mutants and the largest child RSS.
+* `sha` is the commit the mutants ran at (`--sha`): a later build that names this one as its
+  `BEFORE` reads it as the commit its changed functions are measured from.
+
+    ci/mutation.py finalize [--before BEFORE] [--out FILE] [--manifest FILE] [--sha SHA] SHARD_RESULT ...
+    ci/mutation.py before --dir DIR      (AREAS, MODE, SEED from the environment)
+
+`finalize` is the pipeline's Merge step for one area: `merge`, and with `--before` (the `BEFORE`
+build's `mutation/AREA.json`) `compare` of the merged result against it. `mutation/AREA.json` is
+written whatever the verdict, with the comparison under its key `comparison`, and the exit status
+is `compare`'s: 1 for an area that fails, 2 for a pair that is refused. `before` is the pipeline's
+check of the `BEFORE` build's archived `mutation/` directory DIR before any mutant is generated:
+it prints the one commit the build ran at, and exits 2 naming what is wrong when an area asked for
+has no file there, a file records no sha, the files are of different shas, or the build's sample
+(its seed, or diff mode) is not the one this build takes, since `compare` would refuse that pair
+after the mutants had run.
 
     ci/mutation.py compare [--diff DIFF_RESULT] BEFORE AFTER
 
@@ -599,11 +621,17 @@ def file_mutants(rel_path: str, source: str,
 
 
 def generate(root: Path, area: str, out: Path, *, sample: int | str | None = None,
-             diff: str | None = None, diff_text: str | None = None) -> dict:
+             diff: str | None = None, diff_text: str | None = None,
+             changed_since: str | None = None, changed_since_text: str | None = None) -> dict:
     """Write the area's mutants tree and manifest under `out`; return the manifest.
 
     `diff` is a git base to diff the working tree against; `diff_text` is that diff's text when the
-    caller already has it (the tests do)."""
+    caller already has it (the tests do).
+
+    `changed_since` (a git revision, or `changed_since_text`, its diff) is the paired check's other
+    base (the build that `BEFORE` names): every mutant of a function that changed since it is in the
+    manifest whatever the sample or the diff base chose, and the manifest's `changed_functions` names
+    those functions (mangled, as `compare` reads them), so the same build scores them in full."""
     if sample is not None and (diff is not None or diff_text is not None):
         raise GenerateError("--sample and --diff are exclusive: diff mode has no sample")
     root, out = Path(root), Path(out)
@@ -620,6 +648,14 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
             if hunks.get(rel):
                 changed[rel] = changed_functions((root / rel).read_text(encoding="utf-8"), hunks[rel])
 
+    since: dict[str, set[str]] = {}
+    if changed_since is not None or changed_since_text is not None:
+        text = changed_since_text if changed_since_text is not None else git_diff(root, changed_since, files)
+        since_hunks = parse_diff(text)
+        for rel in files:
+            if since_hunks.get(rel):
+                since[rel] = changed_functions((root / rel).read_text(encoding="utf-8"), since_hunks[rel])
+
     # A reused output directory is emptied of an earlier run's tree, so every file in the tree is
     # this run's. Only the generator's own two entries are removed, never the directory itself.
     tree = out / "mutants"
@@ -630,12 +666,13 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
     (out / "manifest.json").unlink(missing_ok=True)
     per_file: dict[str, list[dict]] = {}
     for rel in files:
-        if changed is not None and not changed.get(rel):
+        scope = None if changed is None else changed.get(rel, set()) | since.get(rel, set())
+        if scope is not None and not scope:
             per_file[rel] = []  # diff mode: a file with no changed function is not mutated
             continue
         source = (root / rel).read_text(encoding="utf-8")
         try:
-            code, mutants = file_mutants(rel, source, None if changed is None else changed[rel])
+            code, mutants = file_mutants(rel, source, scope)
         except Exception as exc:  # a file libcst cannot parse is never mutated (mutmut copies it)
             if exc.__class__.__name__ == "ParserSyntaxError":
                 per_file[rel] = []
@@ -652,7 +689,8 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
     total = sum(len(ms) for ms in per_file.values())
     if sample is not None:
         keep = set(sample_ids({rel: [m["id"] for m in ms] for rel, ms in per_file.items()}, sample))
-        selected = {rel: [m for m in ms if m["id"] in keep] for rel, ms in per_file.items()}
+        selected = {rel: [m for m in ms if m["id"] in keep or m["function"] in since.get(rel, ())]
+                    for rel, ms in per_file.items()}
         mode = "sample" if total > FULL_LIMIT else "full"
 
     manifest = {
@@ -665,6 +703,10 @@ def generate(root: Path, area: str, out: Path, *, sample: int | str | None = Non
         "generated": total,
         "mutants": [m for rel in sorted(selected) for m in selected[rel]],
     }
+    if changed_since is not None or changed_since_text is not None:
+        manifest["changed_since"] = changed_since
+        manifest["changed_functions"] = sorted({function_of(m["id"]) for rel in since for m in per_file[rel]
+                                                if m["function"] in since[rel]})
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n",
                                        encoding="utf-8")
@@ -2582,8 +2624,9 @@ def threshold_pp(killed: int, n: int) -> float:
     return max(THRESHOLD_FLOOR_PP, round(100.0 * THRESHOLD_Z * math.sqrt(2 * p * (1 - p) / n), 2))
 
 
-def merge_results(shards: Sequence[Mapping], manifest: Mapping | None = None) -> dict:
-    """One area result from its shard results: counts, score, threshold and every mutant once."""
+def merge_results(shards: Sequence[Mapping], manifest: Mapping | None = None, sha: str | None = None) -> dict:
+    """One area result from its shard results: counts, score, threshold and every mutant once.
+    `sha` is the commit the mutants were run at: a later build's `BEFORE` reads it as its base."""
     if not shards:
         raise GenerateError("merge: no shard result")
     areas = {s.get("area") for s in shards}
@@ -2623,10 +2666,13 @@ def merge_results(shards: Sequence[Mapping], manifest: Mapping | None = None) ->
         "mode": manifest.get("mode") if manifest else None,
         "seed": manifest.get("seed") if manifest else None,
         "base": manifest.get("base") if manifest else None,
+        "sha": sha,
         "shards": [{"start": s.get("start"), "count": s.get("count"), "max_children": s.get("max_children"),
                     "per_test_bound": s.get("per_test_bound")} for s in shards],
         "mutants": sorted(mutants, key=lambda m: m["id"]),
     }
+    if manifest and "changed_functions" in manifest:  # the functions that changed since the before build
+        result["changed_functions"] = sorted(manifest["changed_functions"])
     if all(isinstance(m, dict) for m in measured):
         total = sum(weights) or 1
         result["measured"] = {
@@ -2644,7 +2690,7 @@ def merge_results(shards: Sequence[Mapping], manifest: Mapping | None = None) ->
 def _merge_command(args) -> int:
     shards = [json.loads(path.read_text(encoding="utf-8")) for path in args.shards]
     manifest = json.loads(args.manifest.read_text(encoding="utf-8")) if args.manifest else None
-    result = merge_results(shards, manifest)
+    result = merge_results(shards, manifest, args.sha or None)
     out = args.out or Path("mutation") / f"{result['area']}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -2777,6 +2823,68 @@ def _compare_command(args) -> int:
     return 1 if comparison["verdict"] == "fail" else 0
 
 
+def _finalize_command(args) -> int:
+    """`merge`, then (with --before) `compare`: the area's file is written, with its comparison, whatever
+    the verdict, and the exit status is the verdict's (1), a refusal's (2) or 0."""
+    shards = [json.loads(path.read_text(encoding="utf-8")) for path in args.shards]
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8")) if args.manifest else None
+    result = merge_results(shards, manifest, args.sha or None)
+    out = args.out or Path("mutation") / f"{result['area']}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    comparison = None
+    if args.before is not None:
+        before = json.loads(args.before.read_text(encoding="utf-8"))
+        try:
+            comparison = compare_results(before, result)
+        finally:  # a refused pair still leaves the area's own result for the archive
+            if comparison is None:
+                out.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        result["comparison"] = comparison
+    out.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"{result['area']}: score {result['score']} over n={result['n']} "
+          f"(threshold {result['threshold_pp']} pp, {result['uncovered']} uncovered, "
+          f"{result['timeout']} timeout) -> {out}")
+    if comparison is None:
+        return 0
+    print("\n".join(format_comparison(comparison)))
+    return 1 if comparison["verdict"] == "fail" else 0
+
+
+def before_sha(directory: Path, areas: Sequence[str], mode: str, seed: str) -> str:
+    """The commit the `BEFORE` build ran its mutants at: every wanted area's file in `directory`
+    (the build's archived `mutation/`) must exist, record that one sha and have been made by the
+    same selection as this build (the same seed, or diff mode), or the build is refused
+    here, before an hour of mutants is run against a before that `compare` would refuse."""
+    shas = set()
+    for area in areas:
+        path = directory / f"{area}.json"
+        if not path.is_file():
+            raise GenerateError(f"BEFORE: the build archived no {path.name} for the area {area!r} "
+                                f"(it ran {', '.join(sorted(p.stem for p in directory.glob('*.json'))) or 'no area'})")
+        before = json.loads(path.read_text(encoding="utf-8"))
+        if not before.get("sha"):
+            raise GenerateError(f"BEFORE: {path.name} records no sha: the build ran before the pipeline "
+                                "recorded the commit, so its changed functions cannot be told")
+        if before.get("mode") == "sample" and (mode != "sample" or str(before.get("seed")) != seed):
+            raise GenerateError(f"BEFORE: {path.name} is a sample of seed {before.get('seed')!r}; this build "
+                                f"is MODE={mode} SEED={seed!r}, which picks other mutants")
+        if before.get("mode") == "diff" and mode != "diff":
+            raise GenerateError(f"BEFORE: {path.name} is a diff run; this build is MODE={mode}, "
+                                "which picks other mutants")
+        shas.add(before["sha"])
+    if len(shas) != 1:
+        raise GenerateError(f"BEFORE: the areas' files record {len(shas)} different shas: "
+                            f"{', '.join(sorted(shas)) or 'none'}")
+    return shas.pop()
+
+
+def _before_command(args) -> int:
+    areas = [a for a in _AREA_SEPARATORS.split(os.environ.get("AREAS", "")) if a]
+    print(before_sha(args.dir, areas, (os.environ.get("MODE") or "").strip(),
+                     (os.environ.get("SEED") or "").strip()))
+    return 0
+
+
 def _seed(text: str) -> int | str:
     return int(text) if text.lstrip("-").isdigit() else text
 
@@ -2853,6 +2961,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                           f"else {round(SAMPLE_FRACTION * 100)} percent per file)")
     gen.add_argument("--diff", default=None, metavar="BASE",
                      help="only the mutants inside the functions changed since BASE")
+    gen.add_argument("--changed-since", default=None, metavar="REV",
+                     help="also every mutant of the functions changed since REV (a BEFORE build's sha), "
+                          "in full, named in the manifest's changed_functions")
     gen.add_argument("--root", type=Path, default=REPO_ROOT)
     gen.add_argument("--out", type=Path, default=None, help="default: mutation/AREA")
 
@@ -2887,6 +2998,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     merge.add_argument("--out", type=Path, default=None, metavar="FILE", help="default: mutation/AREA.json")
     merge.add_argument("--manifest", type=Path, default=None, metavar="FILE",
                        help="the area's manifest: every mutant of it must be in a shard")
+
+    merge.add_argument("--sha", default=None, help="the commit the mutants ran at, recorded in the result")
+
+    final = sub.add_parser("finalize", help="merge an area's shard results and, with --before, compare them")
+    final.add_argument("shards", nargs="+", type=Path, metavar="SHARD_RESULT")
+    final.add_argument("--out", type=Path, default=None, metavar="FILE", help="default: mutation/AREA.json")
+    final.add_argument("--manifest", type=Path, default=None, metavar="FILE",
+                       help="the area's manifest: every mutant of it must be in a shard")
+    final.add_argument("--sha", default=None, help="the commit the mutants ran at, recorded in the result")
+    final.add_argument("--before", type=Path, default=None, metavar="BEFORE",
+                       help="the BEFORE build's mutation/AREA.json: the comparison is written into the result")
+
+    prior = sub.add_parser("before", help="the sha a BEFORE build ran at, its files checked (AREAS, MODE, SEED "
+                           "read from the environment)")
+    prior.add_argument("--dir", type=Path, required=True, help="the BEFORE build's archived mutation/ directory")
 
     compare = sub.add_parser("compare", help="the paired check of an area's result against its before")
     compare.add_argument("before", type=Path, metavar="BEFORE")
@@ -2929,7 +3055,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _validate_command(args)
         if args.command == "generate":
             out = args.out or Path("mutation") / args.area
-            manifest = generate(args.root, args.area, out, sample=args.sample, diff=args.diff)
+            manifest = generate(args.root, args.area, out, sample=args.sample, diff=args.diff,
+                                changed_since=args.changed_since)
             print(f"{args.area}: {len(manifest['mutants'])} of {manifest['generated']} mutants "
                   f"({manifest['mode']}) -> {out}")
             return 0
@@ -2943,6 +3070,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _merge_command(args)
         if args.command == "compare":
             return _compare_command(args)
+        if args.command == "finalize":
+            return _finalize_command(args)
+        if args.command == "before":
+            return _before_command(args)
         return _excludes_command(args)
     except GenerateError as exc:
         print(f"mutation.py: {exc}", file=sys.stderr)

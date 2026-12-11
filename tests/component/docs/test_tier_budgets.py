@@ -1595,7 +1595,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # test_mutation_runtime.py) -> fast 12953.
     # Task 041 retry: +2 nodes (a split that holds where the most even one breaks the 3x rule, and a seeded
     # sweep against every contiguous split, both in test_mutation_plan.py) -> fast 12955.
-    "fast": {"tests": 12955, "modules": 665},
+    # Task 010: +1 module (test_mutation_finalize.py, 17 nodes) -> fast 12972/666.
+    "fast": {"tests": 12972, "modules": 666},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1711,7 +1712,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-2 retry: +4 nodes (the same four) -> smoke 10835.
     # Task 041: +2 nodes (the same two) -> smoke 10837.
     # Task 041 retry: +2 nodes (the same two) -> smoke 10839.
-    "smoke": {"tests": 10839, "modules": 534},
+    # Task 010: +1 module (test_mutation_finalize.py, 17 nodes) -> smoke 10856/535.
+    "smoke": {"tests": 10856, "modules": 535},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2057,7 +2059,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # cure-01-01-2 retry: +4 nodes (the same four) -> component 11263.
     # Task 041: +2 nodes (the same two) -> component 11265.
     # Task 041 retry: +2 nodes (the same two) -> component 11267.
-    "component": {"tests": 11267, "modules": 579},
+    # Task 010: +1 module (test_mutation_finalize.py, 17 nodes) -> component 11284/580.
+    "component": {"tests": 11284, "modules": 580},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

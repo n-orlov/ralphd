@@ -330,6 +330,7 @@
     "tests/component/docs/test_llm_profile_examples.py": 0.53,
     "tests/component/docs/test_merge_junit.py": 0.18,
     "tests/component/docs/test_mutation_compare.py": 1.35,
+    "tests/component/docs/test_mutation_finalize.py": 1.0,
     "tests/component/docs/test_mutation_generate.py": 2.54,
     "tests/component/docs/test_mutation_merge.py": 1.18,
     "tests/component/docs/test_mutation_pipeline.py": 3.8,
@@ -1387,7 +1388,7 @@
     {
      "id": "component-24",
      "class": "light",
-     "recorded_seconds": 239.4,
+     "recorded_seconds": 240.4,
      "modules": [
       "tests/component/cli/test_cli_budget.py",
       "tests/component/cli/test_cli_spend_caps.py",
@@ -1396,6 +1397,7 @@
       "tests/component/container/test_privsep_record_write.py",
       "tests/component/docs/test_home_isolation_default.py",
       "tests/component/docs/test_mutation_compare.py",
+      "tests/component/docs/test_mutation_finalize.py",
       "tests/component/engine/test_cure_pass.py",
       "tests/component/engine/test_debt_ledger.py",
       "tests/component/engine/test_escalation_preview_real_edge.py",

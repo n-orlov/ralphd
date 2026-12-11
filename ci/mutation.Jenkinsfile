@@ -10,9 +10,14 @@
 //             BEFORE, SHA or SHARD_MINUTES fails the build here, naming the parameter
 //   Prepare   one node of the mutation class: every area's mutants (a sample, or the functions changed since
 //             BASE), one test map for all of them, and the shards (ci/mutation.py plan); the prepared trees
-//             are stashed
+//             are stashed. With BEFORE, the before build's mutation/<area>.json files are fetched first
+//             (ci/mutation.py before names their commit), and every area's mutants also include, in full,
+//             those of the functions changed since that commit
+
 //   Shards    PARALLEL: one branch per shard, each on a node of the mutation class, run with twoTries
-//   Merge     one scored mutation/<area>.json per area (ci/mutation.py merge), archived
+//   Merge     one scored mutation/<area>.json per area (ci/mutation.py finalize), archived. With BEFORE each
+//             also holds the paired comparison with the before build's file and its section of changed
+//             functions, and the build fails when any area fails
 //
 // The shards are not stages: how many there are depends on the parameters, so they are the branches of one
 // parallel step inside Shards, named by shard id. The node class: RALPHD_CI_MUTATION_LABEL, else the heavy
@@ -379,6 +384,9 @@ def validateParameters() {
       env.MUTATION_MODE = resolved.mode ?: ''
       env.MUTATION_SHARD_MINUTES = resolved.shard_minutes ?: ''
       env.MUTATION_SHA = (params.SHA ?: '').trim() ?: env.MUTATION_TIP
+      if ((params.BEFORE ?: '').trim()) {
+        env.MUTATION_BEFORE_RECORDED = recordedBeforeSha()
+      }
       currentBuild.description = env.MUTATION_AREAS + ' ' + env.MUTATION_MODE +
           (env.MUTATION_MODE == 'sample' ? ' seed ' + (params.SEED ?: '').trim() : ' since ' + (params.BASE ?: '').trim()) +
           ' @ ' + env.MUTATION_SHA.take(9) + ((params.BEFORE ?: '').trim() ? ' before #' + (params.BEFORE ?: '').trim() : '')
@@ -389,10 +397,11 @@ def validateParameters() {
 // One lane container (ci/jenkins-lane.sh) running ci/jenkins-mutation.sh <step> in the lane's own checkout.
 def mutationLane(String lane, int minutes, String extraOptions, String step) {
   withEnv(['MUTATION_SEED=' + (params.SEED ?: '').trim(), 'MUTATION_BASE=' + (env.MUTATION_BASE_SHA ?: ''),
+           'MUTATION_BEFORE_SHA=' + (env.MUTATION_BEFORE_SHA ?: ''),
            'BUILD_TAG=' + env.BUILD_TAG + '-' + lane, 'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-' + lane,
            'GIT_COMMIT=' + env.MUTATION_SHA]) {
     sh 'ci/jenkins-lane.sh ' + lane + ' ' + minutes + ' "$PY_IMAGE" --pids-limit=4096 ' + extraOptions +
-       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_SHARD_MINUTES -e MUTATION_INPUT' +
+       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_BEFORE_SHA -e MUTATION_SHARD_MINUTES -e MUTATION_INPUT' +
        ' -- ci/jenkins-mutation.sh ' + step
   }
 }
@@ -412,6 +421,36 @@ def readPlanLines(String text) {
   return shards
 }
 
+// With BEFORE: the before build's archived mutation/<area>.json files, copied from that build of this job into
+// mutation-before/. The directory is this node's: a node that needs them fetches them itself.
+def fetchBefore() {
+  copyArtifacts projectName: env.JOB_NAME, selector: specific((params.BEFORE ?: '').trim()),
+                filter: 'mutation/*.json', target: 'mutation-before', fingerprintArtifacts: false
+}
+
+// With BEFORE (Validate, in seconds): the commit the before build ran at, from its archived files
+// (ci/mutation.py before, which refuses a before that lacks an area, records no commit or took another sample).
+def recordedBeforeSha() {
+  fetchBefore()
+  def recorded = ''
+  withEnv(['AREAS=' + env.MUTATION_AREAS, 'MODE=' + env.MUTATION_MODE, 'SEED=' + (params.SEED ?: '').trim()]) {
+    recorded = sh(returnStdout: true, script: 'ci/jenkins-step.sh mutation-before "$PY_IMAGE" -e AREAS -e MODE -e SEED -- ' +
+                  'python3 ci/mutation.py before --dir mutation-before/mutation').trim()
+  }
+  return recorded
+}
+
+// With BEFORE (Prepare): that commit in this checkout, which must hold it to tell the changed functions. Exit
+// status 2 when it does not: the request fails the same way on every node and is not retried.
+def beforeShaInCheckout() {
+  def found = ''
+  withEnv(['MUTATION_BEFORE_REF=' + env.MUTATION_BEFORE_RECORDED]) {
+    found = sh(returnStdout: true, script: 'git rev-parse --verify -q "$MUTATION_BEFORE_REF^{commit}" || ' +
+               '{ echo "BEFORE ran at $MUTATION_BEFORE_REF, which this checkout does not hold: name a build of an earlier commit of this branch" >&2; exit 2; }').trim()
+  }
+  return found
+}
+
 def prepareAreas() {
   def lane = 'mutation-prepare'
   twoTries(name: 'Prepare', minutes: PREPARE_MINUTES, label: { int attempt -> mutationLabel() }) { String nodeLabel ->
@@ -423,6 +462,9 @@ def prepareAreas() {
           base = sh(returnStdout: true, script: 'git rev-parse --verify -q "$MUTATION_BASE_REF^{commit}" || ' +
                     'git rev-parse --verify -q "origin/$MUTATION_BASE_REF^{commit}"').trim()
         }
+      }
+      if (env.MUTATION_BEFORE_RECORDED) {
+        env.MUTATION_BEFORE_SHA = beforeShaInCheckout()
       }
       withEnv(['WHEELHOUSE=' + wheelhouse(), 'MUTATION_BASE_SHA=' + base, 'MUTATION_INPUT=',
                'RALPHD_TEST_WAIT_SCALE=' + PREPARE_WAIT_SCALE]) {
@@ -499,17 +541,25 @@ def runShards() {
   }
 }
 
-// Merge: each area's shard results into mutation/<area>.json, archived with the plan.
+// Merge: each area's shard results into mutation/<area>.json, archived with the plan. With BEFORE each area's
+// result is also compared with the before build's (ci/mutation.py finalize): the comparison is in the archived
+// file whatever the verdict, and the build fails once every area is done and archived, when any area failed
+// (exit 1: its score dropped by more than the before's threshold) or was refused (exit 2).
 def mergeAreas() {
   if (!planShards) {
     echo 'nothing to merge: no area had a mutant to run'
     return
   }
+  def failedAreas = []
   authNode(agentLabel()) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       unstash 'mutation-plan'
       for (int i = 0; i < resultStashes.size(); i++) {
         unstash resultStashes[i]
+      }
+      def before = (params.BEFORE ?: '').trim()
+      if (before) {
+        fetchBefore()
       }
       // The step container writes as uid 1000: the directory it writes into is open to it.
       sh 'mkdir -p mutation mutation-plan && chmod 777 mutation && cp mutation-prep/plan.json mutation-plan/'
@@ -521,11 +571,18 @@ def mergeAreas() {
             results += ' mutation-shards/' + planShards[i].id + '.json'
           }
         }
-        sh 'ci/jenkins-step.sh mutation-merge "$PY_IMAGE" -- python3 ci/mutation.py merge --manifest mutation-prep/' +
-           area + '/manifest.json --out mutation/' + area + '.json' + results
+        def compareWith = before ? ' --before mutation-before/mutation/' + area + '.json' : ''
+        def status = sh(returnStatus: true, script: 'ci/jenkins-step.sh mutation-merge "$PY_IMAGE" -- python3 ci/mutation.py finalize --manifest mutation-prep/' +
+                        area + '/manifest.json --sha ' + env.MUTATION_SHA + compareWith + ' --out mutation/' + area + '.json' + results)
+        if (status != 0) {
+          failedAreas << (area + ' (exit ' + status + (status == 1 ? ': its score dropped by more than the before threshold' : ': the pair or the results were refused') + ')')
+        }
       }
-      archiveArtifacts artifacts: 'mutation/*.json, mutation-plan/plan.json', allowEmptyArchive: false
+      archiveArtifacts artifacts: 'mutation/*.json, mutation-plan/plan.json', allowEmptyArchive: failedAreas.size() > 0
     }
+  }
+  if (failedAreas) {
+    error('the mutation comparison failed for: ' + failedAreas.join(', '))
   }
 }
 
@@ -608,8 +665,11 @@ pipeline {
     stage('Merge') {
       steps {
         script {
-          mergeAreas()
-          reportRetries()
+          try {
+            mergeAreas()
+          } finally {
+            reportRetries()
+          }
         }
       }
     }
