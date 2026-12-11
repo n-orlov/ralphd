@@ -923,7 +923,8 @@ what it holds:
   the run's outcome is recorded, and the clean pass's the moment it ends. What stays per mutant is its id and
   outcome. So a shard holds its prepared tree plus at most `max_children` runs' scratch, and that does not grow
   with its mutants. A run whose scratch passes 2 GiB is writing without end: it is killed with its process
-  group and is a `timeout`.
+  group and is a `timeout`. The scratch is looked at while the run goes and once more when it exits, so a run
+  that wrote past 2 GiB and exited between two looks is a `timeout` too, whatever its exit status.
 - the plan states the peak: each shard line and each area of the plan carries `peak_disk_gb`
   (`ci/mutation-plan.json`'s `peak_disk_gb`, which `plan --from` writes from a build's measured peak with 1.5
   times headroom, rounded up to 0.1 GB; an archive with no peak leaves the area's existing figure in the plan,
@@ -935,9 +936,10 @@ what it holds:
   runs `ci/node-health heavy` with that figure as `NODE_EXTRA_DISK_GB` (a step of the branch, not a stage), and
   the shard itself looks again before its clean pass: the workspace's file system must have the peak and 5 GiB
   free.
-- while it runs, the shard looks at its disk every 15 s (the progress line's interval is 60 s). It stops when the
-  free space of the workspace's file system falls under 5 GiB, or when what it holds passes the plan's
-  peak. On a stop it ends its children, removes their scratch, writes no result, prints one line
+- while it runs, the shard looks at its disk every 15 s (the progress line's interval is 60 s), and again as
+  each mutant run ends, with that run's scratch still in place. It stops when the free space of the
+  workspace's file system falls under 5 GiB, or when what it holds passes the plan's peak. When the look at a
+  run's end finds this, that run is not scored either. On a stop it ends its children, removes their scratch, writes no result, prints one line
   `mutation.py: infrastructure failure: disk budget exceeded: ...` with the free space, the floor, what it holds
   and the budget, and exits 75, the status of the memory stall: a test failure is 1 and a refused request 2.
   A full disk found anywhere else (the result, the clean pass) ends the same way with

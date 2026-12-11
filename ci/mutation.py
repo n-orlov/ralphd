@@ -147,9 +147,11 @@ below already runs during that pass. Then:
   ends, however it ends. So what a shard holds is its prepared tree plus at most `max_children` runs'
   scratch, never something that grows with its mutants, and what stays per mutant is its id and
   outcome. A run whose scratch passes 2 GiB is writing without end: it is killed with its process
-  group and is a `timeout`. The disk watch looks before the clean pass (the workspace's file system
-  must have the plan's peak and 5 GiB free) and then every 15 s: it stops the shard when the free
-  space falls under 5 GiB or the shard holds more than the plan's peak. On a stop it ends its
+  group and is a `timeout`, and so is a run that exits between two looks with more than that left
+  in its scratch. The disk watch looks before the clean pass (the workspace's file system must have
+  the plan's peak and 5 GiB free), then every 15 s and as each mutant run ends: it stops the shard
+  when the free space falls under 5 GiB or the shard holds more than the plan's peak, and the run
+  whose end found that is not scored. On a stop it ends its
   children, removes their scratch, writes no result, prints one line `mutation.py: infrastructure
   failure: disk budget exceeded: ...` with the free space, the floor, what the shard holds and the
   budget, and exits 75: the infrastructure status of the memory stall (a test failure is 1, a refused
@@ -1439,7 +1441,9 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     With `scratch` (a directory the caller owns and removes: `Scratch.run()`), the run's TMPDIR, its
     pytest basetemp and its log all live in it, so what the run writes is that directory and no
     other. A run whose scratch grows past `scratch_limit` bytes (RUN_SCRATCH_LIMIT) is killed with its
-    process group: it writes without end, which is a `timeout`, never a kill. A run that fails
+    process group: it writes without end, which is a `timeout`, never a kill. The scratch is looked at
+    every `poll` seconds and once more when the run exits, so a run that wrote past the limit and exited
+    between two looks is a `timeout` as well, whatever its exit status. A run that fails
     (any exit status but 0) with an environment error in its output (`environment_error`: `[Errno 28] No
     space left on device`, a program's `...: No space left on device`, ...), or that leaves the
     filesystem of its scratch (`room(path)`, the free bytes) with less than LOW_ROOM_BYTES free, is `infrastructure`, never a kill and never a survivor: the machine
@@ -1467,8 +1471,8 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     tail = text[-4000:]
     if aborted:
         return MutantRun("aborted", None, tail, peak[0])
-    if code is None:
-        return MutantRun("timeout", None, tail, peak[0])
+    if code is None or peak[0] > limit:  # killed, or over its scratch limit by the look at its exit
+        return MutantRun("timeout", code, tail, peak[0])
     if code != 0 and environment_error(text) is not None:
         return MutantRun("infrastructure", code, tail, peak[0])
     if code != 0:
@@ -2117,7 +2121,8 @@ class DiskWatchdog:
     it started with plus its scratch) is over `budget` bytes, the peak its plan states.
 
     `check_start()` is the look before the clean pass: the node must have the budget and the floor
-    free. `sample()` takes one look and returns the reason once the shard is out of room, else ''.
+    free. `sample()` takes one look and returns the reason once the shard is out of room, else ''; the
+    watch thread calls it every `interval` seconds and the shard once more as each mutant run ends.
     `watch(sleep, stop)` samples, then `sleep(interval)`s, until a look finds the shard out of room
     (True) or `stop` is set (False); `sleep` is injected, so a test never waits. `peak` is the most
     `used()` has been at any look. `free()` and `used()` are probes a test replaces."""
@@ -2131,9 +2136,10 @@ class DiskWatchdog:
         self.interval = DISK_INTERVAL if interval is None else interval
         self.peak = 0
         self.reason = ""
+        self._lock = threading.Lock()  # the watch thread and the shard's children look at once
 
     def _say(self, why: str, free: int, used: int) -> str:
-        self.reason = (f"{DISK_BUDGET_MARKER}: {why} (free {free / GIB:.2f} GiB of the workspace's file system, "
+        self.reason = self.reason or (f"{DISK_BUDGET_MARKER}: {why} (free {free / GIB:.2f} GiB of the workspace's file system, "
                        f"floor {self.floor / GIB:.2f} GiB; the shard holds {used / GIB:.2f} GiB, "
                        f"budget {self.budget / GIB:.2f} GiB)")
         return self.reason
@@ -2148,7 +2154,8 @@ class DiskWatchdog:
 
     def sample(self) -> str:
         used, free = self.used(), self.free()
-        self.peak = max(self.peak, used)
+        with self._lock:
+            self.peak = max(self.peak, used)
         if free < self.floor:
             return self._say("the free space fell under the floor", free, used)
         if used > self.budget:
@@ -2332,8 +2339,8 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     the mutants; `sleep(seconds)` is its wait between samples (default: a wait that the shard's
     end cuts short). Raises ShardStalled when the watchdog trips, during the clean pass or the
     mutants (no result is written for a stalled shard). The disk watch (`disk`, see DiskWatchdog)
-    looks before the clean pass and then every DISK_INTERVAL seconds (waited by `disk_sleep`, as the
-    memory watchdog's are by `sleep`), and raises DiskBudgetExceeded
+    looks before the clean pass, then every DISK_INTERVAL seconds (waited by `disk_sleep`, as the
+    memory watchdog's are by `sleep`) and as each mutant run ends, and raises DiskBudgetExceeded
     the same way, once the node's free space is under the floor or the shard holds more than its
     plan's peak. Everything the shard writes is in `scratch` (default `<out>/scratch`): a mutant
     run's own directory is removed when its outcome is recorded, and the whole of it when the shard
@@ -2447,8 +2454,14 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         with scratch.run() as directory:
             result = runner(root, out / "mutants", mutant["id"], tests, timeout=wall, stop=stop,
                             command=lambda t: pytest_command(t, per_test_timeout=bound), scratch=directory)
-            disk.peak = max(disk.peak, disk.used())  # a look the moment a run ends, with its scratch still there
+            # a look the moment a run ends, with its scratch still there: a breach found here stops the shard
+            # exactly as the watch thread's would, so a run that filled the disk between two looks is never scored
+            if disk.sample():
+                out_of_room.set()
+                stop.set()
         run_peak[0] = max(run_peak[0], result.scratch_bytes)
+        if out_of_room.is_set():
+            return  # the shard is over as an infrastructure failure: no outcome of this run is recorded
         if result.status != "aborted":
             outcomes[mutant["id"]] = result.status
             progress.record(result.status)

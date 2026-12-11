@@ -562,7 +562,9 @@ one test's files per child, however many mutants it runs; nothing is kept per mu
 The plan states the peak disk of a shard (`peak_disk_gb`): the node must have it, and the shard stops itself
 with `disk budget exceeded` (exit 75, an infrastructure failure the pipeline runs again on another node,
 never a verdict on the code) when the free space of the workspace's file system falls under 5 GiB or the shard
-holds more than the plan says ([CI](ci.md#the-mutation-job)). A mutant run whose tests failed by running out of
+holds more than the plan says ([CI](ci.md#the-mutation-job)). It looks every 15 s and as each run ends, so a
+run that filled the disk between two looks is never scored. A run whose own scratch passes 2 GiB is a
+`timeout`, whether it was killed for it or exited first. A mutant run whose tests failed by running out of
 room says nothing about the mutant, so it is `suspicious`, never a kill.
 
 A surviving mutant is a statement: this change to the source passes every covering test. Read the

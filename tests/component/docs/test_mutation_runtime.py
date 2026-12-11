@@ -564,6 +564,24 @@ def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_end
     per_mutant = len(json.dumps(result["mutants"])) / len(result["mutants"])
     assert per_mutant < 300, f"{per_mutant:.0f} bytes stay per mutant"
 
+    # one run's own cap (RUN_SCRATCH_LIMIT, here 4 KiB): a run that writes past it is a `timeout`, never a kill,
+    # whether a look while it runs killed it or it wrote and exited before the next look (an hour away)
+    write = ("import os, sys; open(os.path.join(os.environ['TMPDIR'], 'blob'), 'wb').write(b'x' * {size}); "
+             "{then}")
+    checkpoints = {  # bytes written, what the child does next, the look's interval -> (status, exit status)
+        "killed by the look while it runs": (65536, "import threading; threading.Event().wait()", 0.01, ("timeout", None)),
+        "exited between two looks, a test failed": (65536, "sys.exit(1)", 3600.0, ("timeout", 1)),
+        "exited between two looks, its tests passed": (65536, "sys.exit(0)", 3600.0, ("timeout", 0)),
+        "under the cap, a test failed": (1024, "sys.exit(1)", 3600.0, ("killed", 1)),
+    }
+    for name, (size, then, poll, expected) in checkpoints.items():
+        directory = tmp_path / "runs" / name.replace(" ", "-").replace(",", "")
+        run = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], scratch=directory, scratch_limit=4096,
+                                  poll=poll, command=lambda tests, size=size, then=then: [
+                                      sys.executable, "-c", write.format(size=size, then=then)])
+        assert (run.status, run.returncode) == expected, name
+        assert run.scratch_bytes >= size, name
+
 
 class DiskClock:
     """The disk watch's injected sleep and its fake file system: a sleep moves simulated time on and never
@@ -622,6 +640,43 @@ def test_the_disk_watch_stops_the_shard_when_the_room_runs_out_and_says_so(tmp_p
         _quiet_shard(tmp_path, out, 5, disk=disk, clean=lambda *a, **k: called.append("clean") or (1.0, {}),
                      runner=lambda *a, **k: called.append("run") or mutation.MutantRun("killed", 1, ""))
     assert not called and "before the shard starts" in str(stopped.value)
+
+    # a breach only the look at a run's end sees: each run writes 192 KiB against an 8 KiB budget and ends long
+    # before the watch thread's next look (an hour away). The shard stops there and scores none of those runs.
+    out = _area(tmp_path / "between-looks")
+    looks = []
+    disk = mutation.DiskWatchdog(out, budget=8192, floor=0, interval=3600.0,
+                                 free=lambda: looks.append(1) or 40 * GIB,
+                                 used=lambda: mutation.tree_bytes(out / "scratch"))
+
+    def writes_past_the_budget(root, tree, mutant_id, tests, *, scratch, **kwargs):
+        (scratch / "tmp" / "blob").write_bytes(b"x" * 196608)
+        return mutation.MutantRun("killed", 1, "", mutation.tree_bytes(scratch))
+
+    lines = []
+    with pytest.raises(mutation.DiskBudgetExceeded) as stopped:
+        _quiet_shard(tmp_path, out, 5, runner=writes_past_the_budget, disk=disk, progress_log=lines.append)
+    assert "the shard holds more than its plan's peak" in str(stopped.value) and "budget 0.00 GiB" in str(stopped.value)
+    last = _fields(lines[-1])
+    assert (last["phase"], last["done"], last["killed"]) == ("stopped", "0", "0"), "a run that broke the budget was scored"
+    assert not (out / "scratch").exists()
+    assert len(looks) >= 3, "the start, the watch thread's first look and a look at a run's end"
+
+    # the same through the command: one line with the marker, the infrastructure status, no result file
+    out = _area(tmp_path / "between-looks-command")
+    fixed = mutation.tree_bytes(out)
+    monkeypatch.setattr(mutation, "area_timing", lambda *a: TIMING._replace(peak_disk_gb=(fixed + 65536) / GIB))
+    monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * GIB, "MemAvailable"))
+    monkeypatch.setattr(mutation, "clean_pass", lambda root, tree, tests, junit, *, stop, **k: (1.0, {}))
+    monkeypatch.setattr(mutation, "run_mutant", writes_past_the_budget)
+    result = tmp_path / "between-looks-result.json"
+    code = mutation.main(["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "5",
+                          "--result", str(result)])
+    err = capsys.readouterr().err
+    assert code == mutation.INFRASTRUCTURE_EXIT
+    stop_lines = [line for line in err.splitlines() if mutation.DISK_BUDGET_MARKER in line]
+    assert len(stop_lines) == 1 and "the shard holds more than its plan's peak" in stop_lines[0], err
+    assert not result.exists() and not (out / "scratch").exists()
 
     # the command: one stderr line with the marker, no result file, the infrastructure status (not 2, not a test's)
     out = _area(tmp_path / "command")
