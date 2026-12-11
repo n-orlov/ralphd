@@ -1278,9 +1278,9 @@ pipeline {
     string(name: 'EXTENDED_AGENT_LABEL', defaultValue: '',
            description: 'Agent label, or label expression naming several workers, of the extended shards. Empty: the same as DOCKER_AGENT_LABEL. With more than one docker daemon set IMAGE_REGISTRY too, or a worker without the Prepare-built images fails its shard saying so')
     string(name: 'LIGHT_LABEL', defaultValue: '',
-           description: 'Agent label of the light shard class (unit, component and lint shards). Empty: the site default (RALPHD_CI_LIGHT_LABEL), else AGENT_LABEL')
+           description: 'Agent label of the light shard class (the unit and component shards and the light extended shards; the fixed lanes such as Lint keep their own labels). Empty: the site default (RALPHD_CI_LIGHT_LABEL), else the label the shard had before classes (AGENT_LABEL, plus GATE_WORKER_LABEL for a unit or component shard; EXTENDED_AGENT_LABEL for an extended shard placed on extended)')
     string(name: 'DOCKER_LABEL', defaultValue: '',
-           description: 'Agent label of the docker shard class (the shards that drive a docker host). Empty: the site default (RALPHD_CI_DOCKER_LABEL), else DOCKER_AGENT_LABEL for a gate shard and EXTENDED_AGENT_LABEL for an extended one')
+           description: 'Agent label of the docker shard class (the shards that drive a docker host). Empty: the site default (RALPHD_CI_DOCKER_LABEL), else DOCKER_AGENT_LABEL for a gate shard and for an extended shard the plan places on gate, EXTENDED_AGENT_LABEL for an extended shard placed on extended')
     string(name: 'HEAVY_LABEL', defaultValue: '',
            description: 'Agent label of the heavy shard class (a recorded peak memory or CPU above the light budget). Empty: the site default (RALPHD_CI_HEAVY_LABEL), else the label the shard had before classes')
     string(name: 'MUTATION_LABEL', defaultValue: '',

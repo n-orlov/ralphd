@@ -423,3 +423,16 @@ def test_docs_ci_describes_each_class_setting_in_placement():
     placement = placement[:placement.index("\n### ", 10)] if "\n### " in placement[10:] else placement
     for name in CLASS_SETTINGS:
         assert f"`{name}`" in placement and f"`RALPHD_CI_{name}`" in placement, name
+    # The DOCKER_LABEL row's fallback follows the plan placement, as the Jenkinsfile resolves it: an extended
+    # docker shard placed on `gate` keeps DOCKER_AGENT_LABEL, one placed on `extended` EXTENDED_AGENT_LABEL.
+    row = next(line for line in placement.splitlines() if line.startswith("| `DOCKER_LABEL`"))
+    before_gate, after_gate = row.split("on `gate`", 1)
+    assert "`DOCKER_AGENT_LABEL`" in before_gate and "`EXTENDED_AGENT_LABEL`" not in before_gate
+    assert "`EXTENDED_AGENT_LABEL`" in after_gate.split("placed on `extended`", 1)[0]
+    gate = _gate({"DOCKER_AGENT_LABEL": "docker", "EXTENDED_AGENT_LABEL": "extended"})
+    ext_docker = [shard for shard in SHARDS if shard.get("ext") and shard["shardClass"] == "docker"]
+    by_placement = {shard["placement"] for shard in ext_docker}
+    assert {"gate", "extended"} <= by_placement
+    for shard in ext_docker:
+        want = "docker" if shard["placement"] == "gate" else "extended"
+        assert gate.call("shardLabel", [shard]) == want, shard["id"]
