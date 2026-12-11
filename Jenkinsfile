@@ -174,10 +174,20 @@ def cleanJobWorkspace() {
 // placed either it fails, naming the stage and both labels. A first try that never got a node at all is not
 // retried: a label nothing can schedule does not change by waiting again.
 //
+// A node that fails its health check (ci/node-health) or whose agent is lost joins the build's exclusion list
+// (excludedNodes) and stays out of every later node request of the build, not only of its own retry: each
+// request of a stage's node block asks for `<label> && !"<node>"` per excluded node (nodeAsks, otherAgentLabel).
+// When the exclusions leave nothing placeable within the bound (RETRY_AGENT_MINUTES on top of the block's own),
+// the request asks for the plain label once, so a build never waits on a label its own exclusions emptied. The
+// controller's report node and the Risky-paths agent are not twoTries blocks and never carry the exclusions.
+//
 // Every failed try stays visible: failedTries records the stage, which try, the node, the class and the
-// reason, and the controller writes them to retried.tsv and the CI summary. A stage that passes only on its
-// second try is a flake and is listed apart (retriedStages) on the build page, without failing the build.
+// reason, and the controller writes them to retried.tsv and the CI summary, with the nodes the build excluded
+// and why. A stage that passes only on its second try is a flake and is listed apart (retriedStages) on the
+// build page, without failing the build.
 @Field def RETRY_AGENT_MINUTES = 20
+// [node:, stage:, reason:] per node the build keeps out of its later node requests.
+@Field def excludedNodes = []
 // [stage:, failed:, node:, error:] per stage that passed only on its second try.
 @Field def retriedStages = []
 // [stage:, attempt:, node:, retry:, error:, cls:, reason:] per failed try (retry: the node it passed on, else '').
@@ -188,9 +198,68 @@ def quotedLabelAtom(String name) {
   return '"' + name.replace('\\', '\\\\').replace('"', '\\"') + '"'
 }
 
-// The second try's label: the block's label without the node the first try failed on.
-def otherAgentLabel(String label, String failedNode) {
-  return failedNode ? '(' + label + ') && !' + quotedLabelAtom(failedNode) : label
+// A node request's label without the given nodes: the label (in parentheses unless it is one plain name, so
+// a label expression binds as a whole), then ` && !"<node>"` for each node, quoted as quotedLabelAtom does.
+def otherAgentLabel(String label, List nodes) {
+  def expr = label ==~ /[A-Za-z0-9_.-]+/ ? label : '(' + label + ')'
+  for (int i = 0; i < nodes.size(); i++) {
+    expr += ' && !' + quotedLabelAtom(nodes[i])
+  }
+  return nodes ? expr : label
+}
+
+// The names of the nodes the build keeps out of its node requests (a copy, built by index).
+def excludedNodeNames() {
+  def names = []
+  for (int i = 0; i < excludedNodes.size(); i++) {
+    names << excludedNodes[i].node
+  }
+  return names
+}
+
+// Whether a failed try's reason (ci/failure_class.py) says its node is the fault: the agent was lost, the node
+// failed ci/node-health, or the node could not even run the classifier afterwards.
+def nodeFaultReason(String reason) {
+  return reason.startsWith('agent-lost:') || reason.startsWith('health-check-failed:') ||
+         reason.startsWith('classifier-unavailable: the node could not run it')
+}
+
+// Puts the node of a failed try on the build's exclusion list when the reason names the node. True when the
+// node is on the list afterwards (once per node: the first reason stays).
+def excludeNode(String node, String stage, String reason) {
+  if (!node || !nodeFaultReason(reason)) {
+    return false
+  }
+  if (!excludedNodeNames().contains(node)) {
+    excludedNodes << [node: node, stage: stage, reason: reason]
+    echo 'ralphd: node ' + node + ' is excluded from the rest of the build (' + stage + ': ' + reason + ')'
+  }
+  return true
+}
+
+// The labels a node request asks for, in turn: the label without the excluded nodes (and, for a second try,
+// the node the first try failed on), then the plain label when that differs. A request without exclusions asks
+// for the label alone.
+def nodeAsks(String label, String failedNode) {
+  def nodes = excludedNodeNames()
+  if (failedNode && !nodes.contains(failedNode)) {
+    nodes << failedNode
+  }
+  def asks = [otherAgentLabel(label, nodes)]
+  if (asks[0] != label) {
+    asks << label
+  }
+  return asks
+}
+
+// How long a first try's request waits for a node, in minutes, 0 for never: a block that bounds its first try
+// (boundFirst) waits its own minutes; a request that carries exclusions waits RETRY_AGENT_MINUTES on top of the
+// block's bound, as a second try does; any other first try waits as long as the queue does.
+def firstTryBound(Map o) {
+  if (o.boundFirst) {
+    return o.minutes
+  }
+  return excludedNodes ? RETRY_AGENT_MINUTES + o.minutes : 0
 }
 
 // An error's first line, at most 200 characters: what the flake record says of the first try.
@@ -228,6 +297,7 @@ def twoTries(Map o, Closure body) {
   def firstError = ''
   def firstFailure = null
   def firstTry = null
+  def held = [node: '']
   def failure = [cls: '', reason: '', node: '']
   def tried = { String l -> classifiedTry(o, l, body, failure) }
   retry(count: 2) {
@@ -238,20 +308,9 @@ def twoTries(Map o, Closure body) {
     failure.node = ''
     if (attempt == 1) {
       try {
-        if (o.boundFirst) {
-          timeout(time: o.minutes, unit: 'MINUTES') {
-            authNode(label) {
-              failedNode = env.NODE_NAME
-              tried(label)
-            }
-          }
-        } else {
-          authNode(label) {
-            failedNode = env.NODE_NAME
-            tried(label)
-          }
-        }
+        onAgent(o, label, '', firstTryBound(o), held, tried)
       } catch (err) {
+        failedNode = held.node
         firstError = firstErrorLine(err)
         firstFailure = err
         firstTry = recordFailedTry(o, 1, failedNode, failure, firstError)
@@ -270,7 +329,7 @@ def twoTries(Map o, Closure body) {
       }
       def passedOn = ''
       try {
-        passedOn = onOtherAgent(o, label, failedNode, tried)
+        passedOn = onAgent(o, label, failedNode, RETRY_AGENT_MINUTES + o.minutes, held, tried)
       } catch (err) {
         recordFailedTry(o, 2, '', failure, firstErrorLine(err))
         throw err
@@ -357,40 +416,53 @@ def recordFailedTry(Map o, int attempt, String node, Map failure, String error) 
   }
   def entry = [stage: o.name, attempt: attempt, node: failure.node ?: node, retry: '', error: error,
                cls: failure.cls, reason: failure.reason]
+  // A node that failed its health check or lost its agent stays out of the build's later node requests.
+  entry.excluded = excludeNode(entry.node, o.name, failure.reason)
   failedTries << entry
   return entry
 }
 
-// The second try: body(label) on a node of otherAgentLabel, else of the plain label, each wait bounded
-// (RETRY_AGENT_MINUTES plus the body's own bound). Returns the node it passed on.
-def onOtherAgent(Map o, String label, String failedNode, Closure body) {
-  def bound = RETRY_AGENT_MINUTES + o.minutes
-  def asks = [otherAgentLabel(label, failedNode)]
-  if (asks[0] != label) {
-    asks << label
-  }
+// A try's node request: body(label) on a node of the first label of nodeAsks, else of the plain label, each
+// wait bounded by `bound` minutes (0: never, the first try's). held.node names the node the try was placed on,
+// as soon as it is placed. Returns that node. Only the bound running out while no node was placed moves on to
+// the plain label; a try that ran on a node and failed there, and an abort, are the block's.
+def onAgent(Map o, String label, String failedNode, def bound, Map held, Closure body) {
+  def asks = nodeAsks(label, failedNode)
+  held.node = ''
   for (int i = 0; i < asks.size(); i++) {
     def placedOn = ''
     def started = System.currentTimeMillis()
     try {
-      echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
-      timeout(time: bound, unit: 'MINUTES') {
+      if (failedNode || asks[i] != label) {
+        echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + (bound > 0 ? ' (bound ' + bound + ' minutes)' : '')
+      }
+      timeoutMinutes(bound) {
         authNode(asks[i]) {
           placedOn = env.NODE_NAME
+          held.node = placedOn
           body(label)
         }
       }
       return placedOn
     } catch (err) {
-      // A try that ran on a node failed there; an abort comes before the bound. Only the bound running out
-      // while no node was placed moves on to the next label.
-      if (placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L) {
+      if (bound <= 0 || placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L) {
         throw err
       }
       echo 'ralphd retry: no node of ' + asks[i] + ' was placed within ' + bound + ' minutes'
     }
   }
-  error(o.name + ': its second try found no node of ' + asks.join(' nor ') + ' within ' + bound + ' minutes each')
+  error(o.name + ': no node of ' + asks.join(' nor ') + ' was placed within ' + bound + ' minutes each')
+}
+
+// body() under a timeout of `minutes`; without a bound (0) it runs as it is.
+def timeoutMinutes(def minutes, Closure body) {
+  if (minutes > 0) {
+    timeout(time: minutes, unit: 'MINUTES') {
+      body()
+    }
+  } else {
+    body()
+  }
 }
 
 // What AGENT_LABEL means when neither it nor the site's RALPHD_CI_AGENT_LABEL is set: the dedicated agent.
@@ -1625,12 +1697,13 @@ pipeline {
                         target: 'previous', optional: true, fingerprintArtifacts: false
           // Every failed try (twoTries), one tab-separated line each: stage, the node it failed on, the node the
           // block then passed on ('' when it did not), the error, the class (infrastructure or test), the reason
-          // (ci/failure_class.py) and the try (1 or 2). ci/jenkins-report.sh lists them in the CI summary.
+          // (ci/failure_class.py), the try (1 or 2) and `excluded` when the node joined the build's exclusion list
+          // (it failed its health check or lost its agent). ci/jenkins-report.sh lists them in the CI summary.
           def retried = []
           for (int i = 0; i < failedTries.size(); i++) {
             def r = failedTries[i]
             retried << r.stage + '\t' + r.node + '\t' + r.retry + '\t' + r.error.replace('\t', ' ') + '\t' + r.cls +
-                       '\t' + r.reason.replace('\t', ' ') + '\t' + r.attempt
+                       '\t' + r.reason.replace('\t', ' ') + '\t' + r.attempt + '\t' + (r.excluded ? 'excluded' : '')
           }
           writeFile file: 'retried.tsv', text: retried ? retried.join('\n') + '\n' : ''
           echo retried ? 'failed tries (a stage with a node in its third column passed on a second try, on another agent):\n' + retried.join('\n') : 'no try failed'
@@ -1692,6 +1765,16 @@ pipeline {
                          text: 'Retried, passed only on a second try on another agent: ' + items.join('; '))
               currentBuild.description = (currentBuild.description ? currentBuild.description + '; ' : '') +
                                          'retried: ' + names.join(', ')
+            }
+            // A node the build kept out of its later node requests, with the reason, on the build page too.
+            if (excludedNodes) {
+              def kept = []
+              for (int i = 0; i < excludedNodes.size(); i++) {
+                def x = excludedNodes[i]
+                kept << htmlText(x.node + ' (' + x.stage + ': ' + x.reason + ')')
+              }
+              addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',
+                         text: 'Excluded from the rest of the build: ' + kept.join('; '))
             }
           }
           archiveArtifacts artifacts: 'ci-summary/**, allure-history/**, junit/**, coverage/report.txt, coverage/coverage.xml, coverage/areas.json, .lanes/*/evidence/**',

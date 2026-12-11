@@ -14,6 +14,7 @@ does; the union check evaluates each selection's `-m` expression over the node s
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
 import re
@@ -554,37 +555,46 @@ def _groovy_single_quoted(text: str) -> str:
     return re.sub(r"\\(.)", r"\1", text)
 
 
-def other_agent_label(jenkinsfile: Path, label: str, failed: str) -> str | None:
-    """What `otherAgentLabel(label, failedNode)` returns, evaluated from the Jenkinsfile's own text: its one
-    return (the label, parenthesised, and the failed node's quoted atom negated, or the plain label when no node
-    failed) and quotedLabelAtom's `"` + name with each `.replace(a, b)` applied in order + `"`. None for a
-    shape this reader does not know."""
+def other_agent_label(jenkinsfile: Path, label: str, excluded: str | list[str]) -> str | None:
+    """What `otherAgentLabel(label, nodes)` returns for the excluded node names (one name or a list), evaluated
+    from the Jenkinsfile's own text: its shape is read exactly (the label kept bare when it is one plain name,
+    parenthesised otherwise, then ` && !` and the node's quoted atom for each node; the plain label when no node
+    is excluded) and quotedLabelAtom's `"` + name with each `.replace(a, b)` applied in order + `"`. None for
+    a shape this reader does not know."""
     code = _code(jenkinsfile.read_text())
     other = " ".join(_method(code, "otherAgentLabel").split())
-    m = re.fullmatch(r"return failedNode \? '((?:[^'\\]|\\.)*)' \+ label \+ '((?:[^'\\]|\\.)*)' \+ "
-                     r"quotedLabelAtom\(failedNode\) : label", other)
+    m = re.fullmatch(r"def expr = label ==~ /\[A-Za-z0-9_\.-\]\+/ \? label : '\(' \+ label \+ '\)' "
+                     r"for \(int i = 0; i < nodes\.size\(\); i\+\+\) \{ "
+                     r"expr \+= '((?:[^'\\]|\\.)*)' \+ quotedLabelAtom\(nodes\[i\]\) \} "
+                     r"return nodes \? expr : label", other)
     atom = " ".join(_method(code, "quotedLabelAtom").split())
-    q = re.fullmatch(r"return '((?:[^'\\]|\\.)*)' \+ name((?:\.replace\('(?:[^'\\]|\\.)*', '(?:[^'\\]|\\.)*'\))*)"
+    q = re.fullmatch(r"return '((?:[^'\\]|\\.)*)' \+ name"
+                     r"((?:\.replace\('(?:[^'\\]|\\.)*', '(?:[^'\\]|\\.)*'\))*)"
                      r" \+ '((?:[^'\\]|\\.)*)'", atom)
     if not m or not q:
         return None
-    if not failed:
+    nodes = [excluded] if isinstance(excluded, str) else list(excluded)
+    nodes = [n for n in nodes if n]
+    if not nodes:
         return label
-    quoted = failed
-    for old, new in re.findall(r"\.replace\('((?:[^'\\]|\\.)*)', '((?:[^'\\]|\\.)*)'\)", q.group(2)):
-        quoted = quoted.replace(_groovy_single_quoted(old), _groovy_single_quoted(new))
-    quoted = _groovy_single_quoted(q.group(1)) + quoted + _groovy_single_quoted(q.group(3))
-    return _groovy_single_quoted(m.group(1)) + label + _groovy_single_quoted(m.group(2)) + quoted
+    expr = label if re.fullmatch(r"[A-Za-z0-9_.-]+", label) else "(" + label + ")"
+    for node in nodes:
+        quoted = node
+        for old, new in re.findall(r"\.replace\('((?:[^'\\]|\\.)*)', '((?:[^'\\]|\\.)*)'\)", q.group(2)):
+            quoted = quoted.replace(_groovy_single_quoted(old), _groovy_single_quoted(new))
+        quoted = _groovy_single_quoted(q.group(1)) + quoted + _groovy_single_quoted(q.group(3))
+        expr += _groovy_single_quoted(m.group(1)) + quoted
+    return expr
 
 
 def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
     """Every node block of the build (each shard, each lane, Prepare's own node, each image step's node, each
     visit to another label's wheelhouse) runs through twoTries, which wraps it in the build's one retry. A failed
     try is classified on its node (classifiedTry, ci/failure_class.py); only an infrastructure failure runs the
-    block once more, on `(<label>) && !"<failed node>"`, so on another agent, and a test failure is the block's
-    failure as it stands. Every failed try is recorded with its class and reason (failedTries). The second try's
+    block once more, on `<label> && !"<failed node>"` (and the nodes the build excluded), so on another agent,
+    and a test failure is the block's failure as it stands. Every failed try is recorded with its class and reason (failedTries). The second try's
     wait is bounded and falls back to the plain label once before it fails naming the stage; a first try that
-    never got a node is not retried. A pass on the second try is recorded (retriedStages) and the body is handed
+    never got a node is not retried. Both tries ask through onAgent, the one node request. A pass on the second try is recorded (retriedStages) and the body is handed
     the try's label class, never the exclusion. Nothing else retries."""
     code = _code(jenkinsfile.read_text())
     problems = []
@@ -605,14 +615,14 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
             problems.append("twoTries does not ask its label closure for each try's label, counted outside the retry")
         if "def tried = { String l -> classifiedTry(o, l, body, failure) }" not in two:
             problems.append("twoTries does not run its body through classifiedTry, which classes a failed try on its node")
-        if not re.search(r"\bnode\(label\) \{\s*failedNode = env\.NODE_NAME\s*tried\(label\)", first):
-            problems.append("twoTries' first try does not run the body on a node of its label, noting that node")
-        if not re.search(r"catch \(err\) \{[^}]*recordFailedTry\(o, 1, failedNode, failure, firstError\)[^}]*throw err\s*\}", first):
+        if "onAgent(o, label, '', firstTryBound(o), held, tried)" not in first:
+            problems.append("twoTries' first try does not run the body on a node of its label (onAgent), noting that node")
+        if not re.search(r"catch \(err\) \{\s*failedNode = held\.node[^}]*recordFailedTry\(o, 1, failedNode, failure, firstError\)[^}]*throw err\s*\}", first):
             problems.append("twoTries' first try does not record its class and hand its failure on to the retry")
         if not re.search(r"if \(!failedNode\) \{\s*error\(", second):
             problems.append("twoTries retries a first try that never got a node (a label nothing schedules)")
         condition = "if (firstTry.cls != 'infrastructure') {"
-        on_other = "passedOn = onOtherAgent(o, label, failedNode, tried)"
+        on_other = "passedOn = onAgent(o, label, failedNode, RETRY_AGENT_MINUTES + o.minutes, held, tried)"
         record = "retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]"
         if condition not in second or not re.search(
                 re.escape(condition) + r"[^}]*throw firstFailure\s*\}", second):
@@ -639,16 +649,23 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
         problems.append("recordFailedTry does not put a failed try's class and reason on the record")
     if "@Field def failedTries = []" not in code:
         problems.append("the build keeps no list of failed tries")
-    other = _method(code, "onOtherAgent")
-    for want in ("def bound = RETRY_AGENT_MINUTES + o.minutes", "def asks = [otherAgentLabel(label, failedNode)]",
-                 "asks << label"):
-        if want not in other:
-            problems.append(f"onOtherAgent lacks {want!r}")
-    if not re.search(r"timeout\(time: bound, unit: 'MINUTES'\) \{\s*node\(asks\[i\]\) \{\s*"
-                     r"placedOn = env\.NODE_NAME\s*body\(label\)", other):
+    other = _method(code, "onAgent")
+    if "def asks = nodeAsks(label, failedNode)" not in other:
+        problems.append("onAgent does not ask for the labels of nodeAsks")
+    asks = _method(code, "nodeAsks")
+    for want in ("def nodes = excludedNodeNames()", "def asks = [otherAgentLabel(label, nodes)]", "asks << label"):
+        if want not in asks:
+            problems.append(f"nodeAsks lacks {want!r}")
+    if "timeout(time: minutes, unit: 'MINUTES')" not in _method(code, "timeoutMinutes"):
+        problems.append("timeoutMinutes does not bound its body")
+    first_bound = " ".join(_method(code, "firstTryBound").split())
+    if "return o.minutes" not in first_bound or "RETRY_AGENT_MINUTES + o.minutes" not in first_bound:
+        problems.append("firstTryBound bounds neither a boundFirst try nor a request that carries exclusions")
+    if not re.search(r"timeoutMinutes\(bound\) \{\s*node\(asks\[i\]\) \{\s*"
+                     r"placedOn = env\.NODE_NAME\s*held\.node = placedOn\s*body\(label\)", other):
         problems.append("the second try's wait for another agent is not bounded, or its body is not given the "
                         "try's label class")
-    if not re.search(r"if \(placedOn \|\| System\.currentTimeMillis\(\) - started < bound \* 60000L[^)]*\) \{\s*throw err", other):
+    if not re.search(r"if \(bound <= 0 \|\| placedOn \|\| System\.currentTimeMillis\(\) - started < bound \* 60000L[^)]*\) \{\s*throw err", other):
         problems.append("the second try moves on to the plain label after a failure on a node (or an abort), "
                         "not only when no node was placed in time")
     if not re.search(r"\n\s*error\(o\.name \+", other) or other.rstrip().endswith("return placedOn"):
@@ -658,10 +675,12 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
         problems.append("RETRY_AGENT_MINUTES is not a bound of 30 minutes or less")
     if "@Field def retriedStages = []" not in code:
         problems.append("the build keeps no list of retried stages")
-    cases = [("ralphd-dedicated", "agent-1", '(ralphd-dedicated) && !"agent-1"'),
+    cases = [("ralphd-dedicated", "agent-1", 'ralphd-dedicated && !"agent-1"'),
+             ("L", ["n1", "n2"], 'L && !"n1" && !"n2"'),
              ("a || b", "agent 2", '(a || b) && !"agent 2"'),
-             ("x", 'odd"name\\', '(x) && !"odd\\"name\\\\"'),
-             ("x", "", "x")]
+             ("a || b", ["n1", "n2"], '(a || b) && !"n1" && !"n2"'),
+             ("x", 'odd"name\\', 'x && !"odd\\"name\\\\"'),
+             ("x", "", "x"), ("a || b", [], "a || b")]
     for label, failed, want in cases:
         got = other_agent_label(jenkinsfile, label, failed)
         if got != want:
@@ -712,7 +731,7 @@ def check_one_retry_on_another_agent(jenkinsfile: Path) -> list[str]:
 
 def check_retried_stages_are_reported(jenkinsfile: Path, report_sh: Path) -> list[str]:
     """Every failed try stays visible without failing the build for it: the controller writes failedTries to
-    retried.tsv (stage, failed node, retry node, error, class, reason, try), adds the stages that passed only on
+    retried.tsv (stage, failed node, retry node, error, class, reason, try, `excluded`), adds the stages that passed only on
     their second try to the build page and the build description, and ci/jenkins-report.sh puts the lines in the CI
     summary as a count of the retried and a table with each try's class and reason."""
     code = _code(jenkinsfile.read_text())
@@ -724,8 +743,10 @@ def check_retried_stages_are_reported(jenkinsfile: Path, report_sh: Path) -> lis
     elif always.find("writeFile file: 'retried.tsv'") > always.find("ci/jenkins-report.sh"):
         problems.append("retried.tsv is written after the CI summary is built")
     if ("retried << r.stage + '\\t' + r.node + '\\t' + r.retry + '\\t' + r.error.replace('\\t', ' ') + '\\t' + r.cls +"
-            not in always or "'\\t' + r.reason.replace('\\t', ' ') + '\\t' + r.attempt" not in always):
-        problems.append("a retried.tsv line is not stage, failed node, retry node, error, class, reason, try")
+            not in always or "'\\t' + r.reason.replace('\\t', ' ') + '\\t' + r.attempt + '\\t' + (r.excluded ? 'excluded' : '')"
+            not in always):
+        problems.append("a retried.tsv line is not stage, failed node, retry node, error, class, reason, try, "
+                        "excluded")
     if "for (int i = 0; i < failedTries.size(); i++)" not in always:
         problems.append("retried.tsv does not list every failed try")
     if "if (retriedStages) {" not in always or "addSummary(" not in _braces(always, always.index("if (retriedStages) {")):
@@ -736,6 +757,88 @@ def check_retried_stages_are_reported(jenkinsfile: Path, report_sh: Path) -> lis
         problems.append("a retried stage changes the build result")
     script = report_sh.read_text()
     for want in ("ci-summary/retried.tsv", 'tile retried "$retried"', "<h2>Retried stages</h2>"):
+        if want not in script:
+            problems.append(f"ci/jenkins-report.sh lacks {want!r}")
+    return problems
+
+
+def _failure_class():
+    spec = importlib.util.spec_from_file_location("failure_class_for_exclusion", REPO / "ci" / "failure_class.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def node_fault_reason(jenkinsfile: Path, reason: str) -> bool | None:
+    """What `nodeFaultReason(reason)` returns, evaluated from the Jenkinsfile's own text: its one return, a
+    chain of `reason.startsWith('<prefix>')` joined by `||`. None for a shape this reader does not know."""
+    body = " ".join(_method(_code(jenkinsfile.read_text()), "nodeFaultReason").split())
+    if not re.fullmatch(r"return reason\.startsWith\('[^']*'\)(?: \|\| reason\.startsWith\('[^']*'\))*", body):
+        return None
+    return any(reason.startswith(prefix) for prefix in re.findall(r"startsWith\('([^']*)'\)", body))
+
+
+def check_excluded_nodes_stay_out_of_the_build(jenkinsfile: Path, report_sh: Path) -> list[str]:
+    """A node that fails ci/node-health or loses its agent joins the build's exclusion list (excludeNode, from
+    recordFailedTry, on the reasons ci/failure_class.py gives those two failures), and every node request of a
+    twoTries block (the first try's and the second's, onAgent) asks for the label without the excluded nodes
+    first, then for the plain label (nodeAsks). The retried.tsv line, the CI summary and the build page name each
+    excluded node and its reason."""
+    code = _code(jenkinsfile.read_text())
+    problems = []
+    if "@Field def excludedNodes = []" not in code:
+        problems.append("the build keeps no list of excluded nodes")
+    exclude = " ".join(_method(code, "excludeNode").split())
+    if not re.search(r"if \(!node \|\| !nodeFaultReason\(reason\)\) \{ return false \}", exclude) \
+            or "excludedNodes << [node: node, stage: stage, reason: reason]" not in exclude \
+            or "if (!excludedNodeNames().contains(node))" not in exclude:
+        problems.append("excludeNode does not add a node that failed once, and only a node named by the reason")
+    recorded = _method(code, "recordFailedTry")
+    call = "entry.excluded = excludeNode(entry.node, o.name, failure.reason)"
+    if call not in recorded or not recorded.index(call) < recorded.index("failedTries << entry"):
+        problems.append("recordFailedTry does not put the node of a failed try on the exclusion list")
+    names = " ".join(_method(code, "excludedNodeNames").split())
+    if "names << excludedNodes[i].node" not in names:
+        problems.append("excludedNodeNames does not list the excluded nodes")
+    # What the Jenkinsfile treats as a node's fault, against what the classifier says for the two failures.
+    fc = _failure_class()
+    none = fc.read_junit([])
+    health = fc.classify(status=75, junit=none, log="node-health: FAIL disk: full", error="script returned exit code 75")[1]
+    lost = fc.classify(status=None, junit=none, log="", error="hudson.remoting.ChannelClosedException: Channel was closed")[1]
+    outside = "agent-lost: the try failed outside its body, on its node or asking for one"
+    unrunnable = "classifier-unavailable: the node could not run it (boom)"
+    for what, reason, want in (("a failed health check", health, True), ("a lost agent", lost, True),
+                               ("a try that failed outside its body", outside, True),
+                               ("a node that could not run the classifier", unrunnable, True),
+                               ("a classifier that printed no class", "classifier-unavailable: it printed no class ()", False),
+                               ("a test failure", "test-failure: 1 test failed", False)):
+        got = node_fault_reason(jenkinsfile, reason)
+        if got is not want:
+            problems.append(f"nodeFaultReason({what}: {reason!r}) is {got!r}, not {want!r}")
+    if "'classifier-unavailable: the node could not run it (" not in _method(code, "classifyFailure"):
+        problems.append("classifyFailure no longer words a node that cannot run the classifier as nodeFaultReason reads it")
+    if not health.startswith("health-check-failed:") or not lost.startswith("agent-lost:"):
+        problems.append(f"ci/failure_class.py words the two node faults as {health!r} and {lost!r}")
+    # The first try's request carries the exclusions as the second's does: both go through onAgent.
+    two = _method(code, "twoTries")
+    if two.count("onAgent(") != 2:
+        problems.append("a try of twoTries asks for its node outside onAgent, which carries the exclusions")
+    for label, excluded, failed, want in (("L", ["n1", "n2"], "", ['L && !"n1" && !"n2"', "L"]),
+                                          ("L", ["n1"], "n2", ['L && !"n1" && !"n2"', "L"]), ("L", [], "", ["L"])):
+        got = node_asks(jenkinsfile, label, excluded, failed)
+        if got != want:
+            problems.append(f"nodeAsks({label!r}) with {excluded} excluded and {failed!r} failed asks for {got!r}, "
+                            f"not {want!r} (the labels without the excluded nodes, then the plain label)")
+    if "def nodes = excludedNodeNames()" not in _method(code, "nodeAsks"):
+        problems.append("nodeAsks does not take the build's excluded nodes")
+    post = _braces(code, code.index("\n  post {"))
+    always = _braces(post, post.index("always {"))
+    if "if (excludedNodes) {" not in always or "Excluded from the rest of the build: " not in always \
+            or "addSummary(" not in _braces(always, always.index("if (excludedNodes) {")):
+        problems.append("the build page does not name the excluded nodes and why")
+    script = report_sh.read_text()
+    for want in ("<th>Excluded</th>", "$8 == \"excluded\"", "Excluded from the rest of the build"):
         if want not in script:
             problems.append(f"ci/jenkins-report.sh lacks {want!r}")
     return problems
@@ -1248,11 +1351,81 @@ def test_a_stage_that_passed_only_on_its_retry_is_reported_as_retried():
     assert check_retried_stages_are_reported(JENKINSFILE, REPORT_SH) == []
 
 
+def node_asks(jenkinsfile: Path, label: str, excluded: list[str], failed: str = "") -> list[str] | None:
+    """The labels `nodeAsks(label, failedNode)` returns while the build has excluded the given nodes, evaluated
+    from the Jenkinsfile's own text (its exact shape): the label without the excluded nodes and the failed node,
+    then the plain label when the two differ. None for a shape this reader does not know."""
+    body = " ".join(_method(_code(jenkinsfile.read_text()), "nodeAsks").split())
+    if body != ("def nodes = excludedNodeNames() if (failedNode && !nodes.contains(failedNode)) { nodes << failedNode } "
+                "def asks = [otherAgentLabel(label, nodes)] if (asks[0] != label) { asks << label } return asks"):
+        return None
+    nodes = list(excluded) + ([failed] if failed and failed not in excluded else [])
+    first = other_agent_label(jenkinsfile, label, nodes)
+    return None if first is None else ([first] + ([label] if first != label else []))
+
+
+def test_a_node_that_failed_health_or_lost_its_agent_stays_out_of_the_rest_of_the_build():
+    """Excluded nodes `n1` and `n2` give `L && !"n1" && !"n2"`; a health failure and a lost agent both add the
+    node to the list (the reasons ci/failure_class.py gives them); a label the exclusions leave nothing placeable
+    asks for plain `L` within RETRY_AGENT_MINUTES; the retried.tsv row and the summary name the node and why."""
+    assert other_agent_label(JENKINSFILE, "L", ["n1", "n2"]) == 'L && !"n1" && !"n2"'
+    assert other_agent_label(JENKINSFILE, "a || b", ["n1", "n2"]) == '(a || b) && !"n1" && !"n2"'
+    assert other_agent_label(JENKINSFILE, "L", []) == "L"
+    classes = _failure_class()
+    none = classes.read_junit([])
+    health = classes.classify(status=75, junit=none, log="node-health: FAIL memory: 1 GB", error="exit code 75")
+    lost = classes.classify(status=None, junit=none, log="", error="hudson.remoting.ChannelClosedException: closed")
+    test = classes.classify(status=1, junit=none, log="", error="exit code 1")
+    assert [node_fault_reason(JENKINSFILE, r[1]) for r in (health, lost, test)] == [True, True, False]
+    code = _code(JENKINSFILE.read_text())
+    assert "entry.excluded = excludeNode(entry.node, o.name, failure.reason)" in _method(code, "recordFailedTry")
+    assert node_asks(JENKINSFILE, "L", ["n1", "n2"]) == ['L && !"n1" && !"n2"', "L"]
+    assert node_asks(JENKINSFILE, "L", ["n1"], failed="n2") == ['L && !"n1" && !"n2"', "L"]
+    assert node_asks(JENKINSFILE, "L", []) == ["L"]
+    assert "if (bound <= 0 || placedOn || System.currentTimeMillis() - started < bound * 60000L - 5000L)" in _method(code, "onAgent")
+    assert "RETRY_AGENT_MINUTES + o.minutes" in _method(code, "firstTryBound")
+    assert check_excluded_nodes_stay_out_of_the_build(JENKINSFILE, REPORT_SH) == []
+    assert check_retried_stages_are_reported(JENKINSFILE, REPORT_SH) == []
+
+
+EXCLUSION_PLANTS = [
+    ("unbounded-first-try-moves-on-after-an-abort", "J", "if (bound <= 0 || placedOn ||", "if (placedOn ||"),
+    ("first-try-with-exclusions-waits-unbounded", "J", "  return excludedNodes ? RETRY_AGENT_MINUTES + o.minutes : 0", "  return 0"),
+    ("exclusion-append-removed", "J", "  entry.excluded = excludeNode(entry.node, o.name, failure.reason)\n", ""),
+    ("exclusion-not-added", "J", "    excludedNodes << [node: node, stage: stage, reason: reason]\n", ""),
+    ("every-failure-excludes", "J", "if (!node || !nodeFaultReason(reason)) {", "if (!node) {"),
+    ("health-failure-not-a-node-fault", "J", "reason.startsWith('health-check-failed:') ||", ""),
+    ("lost-agent-not-a-node-fault", "J", "reason.startsWith('agent-lost:') ||", ""),
+    ("requests-ignore-the-exclusions", "J", "  def nodes = excludedNodeNames()\n", "  def nodes = []\n"),
+    ("first-try-bypasses-the-exclusions", "J", "        onAgent(o, label, '', firstTryBound(o), held, tried)",
+     "        node(label) {\n          held.node = env.NODE_NAME\n          tried(label)\n        }"),
+    ("no-plain-label-when-nothing-is-placeable", "J", "    asks << label\n", ""),
+    ("failed-node-not-excluded-from-its-retry", "J", "  if (failedNode && !nodes.contains(failedNode)) {\n    nodes << failedNode\n  }\n", ""),
+    ("row-without-the-excluded-column", "J", " + '\\t' + (r.excluded ? 'excluded' : '')", ""),
+    ("build-page-without-the-excluded-nodes", "J", "if (excludedNodes) {\n              def kept = []", "if (false) {\n              def kept = []"),
+    ("summary-without-the-excluded-column", "R", "<th>Excluded</th>", "<th>Other</th>"),
+    ("summary-without-the-excluded-nodes", "R", 'Excluded from the rest of the build (it failed', 'Other (it failed'),
+]
+
+
+def test_a_jenkinsfile_that_does_not_exclude_a_faulty_node_fails_the_guard(tmp_path):
+    unseen = []
+    for name, source, old, new in EXCLUSION_PLANTS:
+        planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name)
+        jenkinsfile = planted if source == "J" else JENKINSFILE
+        report = planted if source == "R" else REPORT_SH
+        if not (check_excluded_nodes_stay_out_of_the_build(jenkinsfile, report)
+                or check_retried_stages_are_reported(jenkinsfile, report)
+                or check_one_retry_on_another_agent(jenkinsfile)):
+            unseen.append(name)
+    assert unseen == []
+
+
 def test_every_node_block_removes_its_job_workspace_and_keeps_the_agent_caches():
     assert check_node_blocks_clean_their_workspace(JENKINSFILE) == []
 
 
-@pytest.mark.parametrize("name,source,old,new", [
+RETRIED_PLANTS = [
     ("retried-not-written", "J", "writeFile file: 'retried.tsv'", "echo 'retried.tsv'"),
     ("retried-line-without-the-error", "J", " + '\\t' + r.error.replace('\\t', ' ')", ""),
     ("retried-line-without-the-class", "J", " + '\\t' + r.cls +\n", " +\n"),
@@ -1263,12 +1436,18 @@ def test_every_node_block_removes_its_job_workspace_and_keeps_the_agent_caches()
      "            if (retriedStages) {\n              currentBuild.result = 'UNSTABLE'\n              def items = []\n"),
     ("retried-not-in-the-summary", "R", '<h2>Retried stages</h2>', '<h2>Other</h2>'),
     ("retried-not-counted", "R", 'tile retried "$retried"', 'tile other "$retried"'),
-])
-def test_a_retried_stage_that_is_not_reported_fails(tmp_path, name, source, old, new):
-    planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name)
-    jenkinsfile = planted if source == "J" else JENKINSFILE
-    report = planted if source == "R" else REPORT_SH
-    assert check_retried_stages_are_reported(jenkinsfile, report), name
+]
+
+
+def test_a_retried_stage_that_is_not_reported_fails(tmp_path):
+    unseen = []
+    for name, source, old, new in RETRIED_PLANTS:
+        planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name)
+        jenkinsfile = planted if source == "J" else JENKINSFILE
+        report = planted if source == "R" else REPORT_SH
+        if not check_retried_stages_are_reported(jenkinsfile, report):
+            unseen.append(name)
+    assert unseen == []
 
 
 @pytest.mark.parametrize("name,old,new", [
@@ -1399,7 +1578,7 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
     ("literal-shard-label", "label: { int attempt -> shardAttemptLabel(shard, attempt) }", "label: { int attempt -> 'ralphd-dedicated' }"),
     ("literal-lane-label", "label: { int attempt -> laneLabel(lane) }", 'label: { int attempt -> "ralphd-dedicated" }'),
     ("literal-prepare-label", "label: { int attempt -> agentLabel() }", "label: { int attempt -> 'ralphd-dedicated' }"),
-    ("first-try-on-a-literal-label", "          node(label) {\n", "          node('ralphd-dedicated') {\n"),
+    ("first-try-on-a-literal-label", "        node(asks[i]) {\n", "        node('ralphd-dedicated') {\n"),
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
     ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
@@ -1543,17 +1722,17 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("no-retry", "  retry(count: 2) {\n    attempt++", "  if (true) {\n    attempt++"),
     ("retry-only-on-a-lost-agent", RETRY, "retry(count: 2, conditions: [agent(), nonresumable()])"),
     ("retry-more-than-once", RETRY, "retry(count: 3)"),
-    ("retry-on-the-same-node-allowed", "def asks = [otherAgentLabel(label, failedNode)]", "def asks = [label]"),
-    ("excluded-node-unquoted", "' + quotedLabelAtom(failedNode)", "' + failedNode"),
-    ("exclusion-binds-to-the-last-atom", "return failedNode ? '(' + label + ') && !'", "return failedNode ? '' + label + ' && !'"),
+    ("retry-on-the-same-node-allowed", "  def asks = [otherAgentLabel(label, nodes)]", "  def asks = [label]"),
+    ("excluded-node-unquoted", "' + quotedLabelAtom(nodes[i])", "' + nodes[i]"),
+    ("exclusion-binds-to-the-last-atom", "label ==~ /[A-Za-z0-9_.-]+/ ? label : '(' + label + ')'", "label"),
     ("quote-in-a-node-name-unescaped", ".replace('\"', '\\\\\"')", ""),
-    ("second-try-waits-unbounded", "      timeout(time: bound, unit: 'MINUTES') {\n        node(asks[i]) {",
+    ("second-try-waits-unbounded", "      timeoutMinutes(bound) {\n        node(asks[i]) {",
      "      if (true) {\n        node(asks[i]) {"),
     ("no-fallback-to-the-plain-label", "    asks << label\n", ""),
-    ("no-node-found-passes-silently", "error(o.name + ': its second try found no node", "echo(o.name + ': its second try found no node"),
-    ("failure-on-the-retry-node-tried-again", "if (placedOn || System.currentTimeMillis()", "if (System.currentTimeMillis()"),
-    ("retry-scale-from-the-exclusion", "          placedOn = env.NODE_NAME\n          body(label)",
-     "          placedOn = env.NODE_NAME\n          body(asks[i])"),
+    ("no-node-found-passes-silently", "error(o.name + ': no node of ' + asks.join", "echo(o.name + ': no node of ' + asks.join"),
+    ("failure-on-the-retry-node-tried-again", "if (bound <= 0 || placedOn || System.currentTimeMillis()", "if (bound <= 0 || System.currentTimeMillis()"),
+    ("retry-scale-from-the-exclusion", "          held.node = placedOn\n          body(label)",
+     "          held.node = placedOn\n          body(asks[i])"),
     ("unscheduled-first-try-retried", "      if (!failedNode) {\n        error(", "      if (false) {\n        error("),
     ("pass-on-the-retry-not-recorded",
      "      retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]\n", ""),

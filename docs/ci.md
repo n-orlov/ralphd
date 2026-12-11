@@ -316,9 +316,12 @@ abort through). The node blocks are:
 
 How the second try picks another agent and never waits forever:
 
-1. **The first try** asks for the block's own label. `twoTries` notes the node it ran on (`NODE_NAME`) and
-   the first line of its error.
-2. **The second try** asks for `(<label>) && !"<that node>"`. The node name is quoted as a label expression
+1. **The first try** asks for the block's own label (without the nodes the build has excluded, see "A node
+   the build keeps out" below). `twoTries` notes the node it ran on (`NODE_NAME`) and the first line of its
+   error.
+2. **The second try** asks for `<label> && !"<that node>"`, and `&& !"<node>"` for each node the build has
+   excluded. A label that is not one plain name is parenthesised first, so `a || b` becomes
+   `(a || b) && !"<that node>"`. The node name is quoted as a label expression
    atom, with `\` and `"` escaped. `<label>` is the block's own label, or `FALLBACK_AGENT_LABEL` for a
    shard when that parameter is set, so the exclusion is combined with the fallback label. A fallback
    label has to name agents that carry what the shard needs (a docker host for the e2e-gate shards) and
@@ -327,8 +330,9 @@ How the second try picks another agent and never waits forever:
    try's request sits inside `timeout(RETRY_AGENT_MINUTES + <the block's own bound>)` (20 minutes on top of
    the shard's, the lane's, `PREPARE_MINUTES`' 60, `IMAGE_MINUTES`' 120 or `OTHER_WHEELHOUSE_MINUTES`' 30).
    The bound also covers the locks the block takes on that node.
-4. **The fallback.** When that bound runs out with no node placed (the failed agent was the only one of its
-   label), the second try asks for the plain label once more, under the same bound. That may land on the
+4. **The fallback.** When that bound runs out with no node placed (the failed agent, and the nodes the build
+   excluded, were the only ones of the label), the second try asks for the plain label once more, under the
+   same bound. That may land on the
    agent that failed, which is better than failing a build an agent that has since recovered could pass.
    When that is not placed either, the build fails with an error naming the stage and both labels.
    A failure on a node the retry did get is that failure: there is no third try.
@@ -347,6 +351,19 @@ shard retried on `FALLBACK_AGENT_LABEL` takes the fallback class's scale. A stas
 name on both tries, so the second try's replaces the first's and the stage is listed once
 (`stashLane`): the controller reads the second try's results, and a shard records `passed` only from the
 try that passed.
+
+**A node the build keeps out.** A node that fails `ci/node-health` (reason `health-check-failed`) or loses its
+agent during a stage (reason `agent-lost`, or a node that cannot even run the classifier afterwards) joins the
+build's exclusion list (`excludedNodes`), once, with the stage and the reason of the first failure. The list
+holds for the rest of the build, not only for that block's retry: every later node request of a `twoTries` block,
+a first try as much as a second, asks for `<label> && !"<node>"` for each excluded node. A first try's request
+that carries exclusions is bounded like a second try's (`RETRY_AGENT_MINUTES` on top of the block's own
+bound), and when the exclusions leave nothing placeable in that time it asks for the plain label once, so the
+exclusion never makes a label unschedulable for the build. Other infrastructure failures (an image pull, a
+full disk, lost xdist workers) keep out only the node of their own retry. The controller's reports node and the
+Risky paths agent are not `twoTries` blocks and carry no exclusions. `retried.tsv` marks each try whose node
+was excluded (`excluded`, its last field), the CI summary lists each excluded node with its reason, and the
+build page carries one line naming them.
 
 **A flake stays visible.** A stage that passes only on its second try does not fail the build, but it is
 not hidden either. `twoTries` records the stage, the node that failed, the node that passed and the first
@@ -457,8 +474,9 @@ before its junit plugin wrote anything, because a missing junit cannot tell the 
 **Every failed try is recorded.** `twoTries` puts each failed try, with its class and reason, in `failedTries`;
 the controller writes them to `retried.tsv`, one tab-separated line per failed try: the stage, the node it failed
 on, the node the block then passed on (empty when it was not run again, or failed again), the error, the class,
-the reason and the try (1 or 2). The CI summary's **Retried stages** table lists every line, and its `retried`
-count is the tries that passed on another node.
+the reason, the try (1 or 2) and `excluded` when that node joined the build's exclusion list. The CI summary's
+**Retried stages** table lists every line, with an **Excluded** column and, under it, each excluded node and its
+reason once; its `retried` count is the tries that passed on another node.
 
 There is no retry around the Gate stage or a whole lane group. Two node blocks are not retried: the
 Arm64 image and Risky paths stages, which keep their declarative `agent { label }`, and the
@@ -681,6 +699,8 @@ fails the stage in seconds, with exit status 75 (the infrastructure status the m
 out an hour in. Every check runs and each failure prints `node-health: FAIL <check>: <reason>`, so the
 log names what is wrong. A healthy node prints one `node-health: <check> ok` line per check it ran, and
 `node-health: <check> skipped` for one it could not or need not run.
+A node that fails it is a node fault: it joins the build's exclusion list and no later node request of the
+build asks for it ("A node the build keeps out" under Retry).
 
 | Check | Fails when | Docker and heavy shards | Light shards |
 |---|---|---|---|

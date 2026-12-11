@@ -20,9 +20,10 @@
 #   ci-summary/retried.tsv every failed try of a node block (the Jenkinsfile's twoTries), with
 #                          the class ci/failure_class.py gave it, copied from
 #                          $RETRIED_FILE (default retried.tsv, tab-separated: stage, failed
-#                          node, node it then passed on or empty, error, class, reason, try)
-#                          and listed on the summary page; the retried tile counts the
-#                          tries that passed on another node
+#                          node, node it then passed on or empty, error, class, reason, try,
+#                          `excluded` when the node joined the build's exclusion list)
+#                          and listed on the summary page, with the excluded nodes and their
+#                          reasons; the retried tile counts the tries that passed on another node
 #
 # Needs nothing of the agent but docker and a POSIX sh with the few file tools it uses (cp, mv,
 # mkdir, rm, chmod, ls, sed, awk, grep, cat, dirname): no bash, no python3, no java. Every tool
@@ -224,9 +225,15 @@ EOF
   echo '<h2>Retried stages</h2>'
   if [ -s ci-summary/retried.tsv ]; then
     echo '<p>Every failed try, with its class (ci/failure_class.py). An infrastructure failure ran once more on another agent (Passed on names it); a test failure did not run again.</p>'
-    echo '<table><thead><tr><th>Stage</th><th>Failed on</th><th>Passed on</th><th>Class</th><th>Reason</th><th>Try</th><th>Error</th></tr></thead><tbody>'
-    html_escape < ci-summary/retried.tsv | awk -F '\t' '{ printf "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><code>%s</code></td><td>%s</td><td><code>%s</code></td></tr>\n", $1, $2, $3, $5, $6, $7, $4 }'
+    echo '<table><thead><tr><th>Stage</th><th>Failed on</th><th>Passed on</th><th>Class</th><th>Reason</th><th>Try</th><th>Excluded</th><th>Error</th></tr></thead><tbody>'
+    html_escape < ci-summary/retried.tsv | awk -F '\t' '{ printf "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><code>%s</code></td><td>%s</td><td>%s</td><td><code>%s</code></td></tr>\n", $1, $2, $3, $5, $6, $7, $8, $4 }'
     echo '</tbody></table>'
+    # The nodes the build kept out of its later node requests (a failed health check or a lost agent), once each.
+    if awk -F '\t' '$8 == "excluded"' ci-summary/retried.tsv | grep -q .; then
+      echo '<p>Excluded from the rest of the build (it failed ci/node-health or lost its agent):</p><ul>'
+      html_escape < ci-summary/retried.tsv | awk -F '\t' '$8 == "excluded" && !seen[$2]++ { printf "<li><code>%s</code>: %s</li>\n", $2, $6 }'
+      echo '</ul>'
+    fi
   else
     echo '<p class="muted">None: no try failed.</p>'
   fi
