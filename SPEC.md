@@ -150,8 +150,8 @@ interface, no Claude Code / Codex / opencode backend) · provider or model failo
 outage (retrying the same endpoint is this version's answer; failover needs a policy
 design of its own) · an npm/node build step for the hub (the bundle is static files
 served by the CLI) · a separate hub server process to manage · a cloud service, a
-hosted control plane, or any multi-tenant story · CI, published images, or PyPI
-releases (nothing in this repo builds or publishes anything) · a `"degraded"` value
+hosted control plane, or any multi-tenant story · published images, or PyPI
+releases (nothing in this repo publishes anything; its CI, `docs/ci.md`, only tests) · a `"degraded"` value
 in `state` (that case is `health` + `infraWait`, so terminal-state consumers keep
 working) · PID-namespace isolation of an *iteration* (v0.7 made the engine
 unsignalable from inside the container by uid instead, §13.4; what a namespace
@@ -202,17 +202,17 @@ rather than rejected, but no part of the current design may assume it arrives.
   `@playwright/cli` (`PLAYWRIGHT_CLI_VERSION=0.1.14`) with headless Google Chrome —
   the `chrome` channel specifically, because that is playwright-cli's default and
   chromium would add ~500 MB for no default-path gain. `PI_OFFLINE=1`.
-- **Tests:** `pytest>=8` with `pytest-asyncio` in `asyncio_mode = "auto"`, and two
-  opt-in tiers marked in `pyproject.toml` — `docker` (real docker-sibling e2e, skips
-  cleanly with no socket) and `browser` (real playwright-cli e2e for the hub, skips
-  cleanly when absent). Everything is black-box: tests drive the real `ralphctl` and
-  a real `ralphd-engine` process. The harness is three stub binaries put on `PATH`
-  (`tests/stub-pi/pi`, `tests/stub-docker/docker`,
-  `tests/docker-hostpath-wrapper/docker`) plus a `conftest.py` "live test engine"
-  fixture that launches `ralphd-engine` directly against a temporary registry so
-  `ralphctl` talks to it as if a container had started normally. Lint is `ruff`
-  (`line-length = 100`, `target-version = "py311"`). There is no CI: the suite is run
-  locally.
+- **Tests:** `pytest>=8` with `pytest-asyncio` in `asyncio_mode = "auto"`. A test's layer is
+  its directory (`tests/unit/`, `tests/component/<area>/`, `tests/e2e/`); `pyproject.toml`
+  declares the lane markers `docker` (real docker-sibling e2e, skips cleanly with no socket),
+  `browser` (real playwright-cli e2e for the hub, skips cleanly when absent) and `nightly` (an
+  individual inherently slow node). Below e2e, behaviour is driven with a fake clock, a scripted
+  agent and a fake docker client; e2e drives the real `ralphctl` and a real `ralphd-engine`
+  process. The harness is the stub binaries put on `PATH` (`tests/stub-pi/pi`,
+  `tests/stub-docker/docker`, `tests/docker-hostpath-wrapper/docker`) plus a `conftest.py`
+  "live test engine" fixture that launches `ralphd-engine` directly against a temporary registry
+  so `ralphctl` talks to it as if a container had started normally. Lint is `ruff`
+  (`line-length = 100`, `target-version = "py311"`). CI is Jenkins (`docs/ci.md`).
 
 ---
 
@@ -9394,25 +9394,26 @@ iteration" from "the container is being torn down".
 
 ## 14. Testing
 
-The suite is black-box: it drives the real `ralphctl` and `ralphd-engine`
-executables, asserts through the HTTP API, the run dir's own files and `docker`
-CLI introspection, and does not import engine internals to reach into a running
-job. `tests/` holds **103 `test_*.py` modules with 721 test functions** (more
-collected items than that once parametrisation expands), one `conftest.py`, and
-three stub programs that are the whole reason the suite is affordable.
+The suite has three layers, by directory (`docs/testing.md`): `tests/unit/` (pure, no process),
+`tests/component/<area>/` (one area's behaviour, in process or with the process boundary stubbed)
+and `tests/e2e/` (real processes, real docker, a real browser). The e2e layer drives the real
+`ralphctl` and `ralphd-engine` executables and asserts through the HTTP API, the run dir's own
+files and `docker` CLI introspection. One `conftest.py` holds the shared fixtures, and stub
+programs are the reason the suite is affordable. No count of modules or tests is stated here: a
+count is measured by collecting the suite (`TIER_CEILINGS`).
 
 ### 14.1 Tiers
 
-Two markers are declared in `pyproject.toml` (`docker`, `browser`); the rest of
-the tiering is a matter of which stub a module reaches for.
+`pyproject.toml` declares the lane markers `docker`, `browser` and `nightly` beside the layer
+markers; below the lanes, the tiering is a matter of which stub a module reaches for.
 
 | tier | how it runs | modules | what it proves | cost |
 | --- | --- | --- | --- | --- |
 | **Pure unit** | no subprocess at all | `test_fault_classifier.py`, `test_pricing_map.py`, `test_pricing_aws.py`, `test_log_merge.py`, `test_durations.py`, `test_fault_class_meta.py` | pure functions: the infra signature table, pricing arithmetic and the shipped rate table, transcript merging, duration formatting | milliseconds |
-| **Live engine + stub `pi`** | a real `ralphd-engine` process launched directly, no docker, with `tests/stub-pi/pi` first on `PATH` | ~50 modules | the whole loop, the API, retry/refund, reflection, steering, budgets, crash-and-resume — everything the engine does | seconds per module |
-| **CLI + recording stub `docker`** | `RALPHD_DOCKER` points at `tests/stub-docker/docker`, which appends every argv to a log and fakes just enough daemon behaviour | ~20 modules | that `ralphctl` builds the right `docker run` — labels, mounts, `-e` wiring, ports, network mode — and that `resume` reproduces it | seconds |
+| **Live engine + stub `pi`** | a real `ralphd-engine` process launched directly, no docker, with `tests/stub-pi/pi` first on `PATH` | the engine, hub and judges modules that launch one | the whole loop, the API, retry/refund, reflection, steering, budgets, crash-and-resume — everything the engine does | seconds per module |
+| **CLI + recording stub `docker`** | `RALPHD_DOCKER` points at `tests/stub-docker/docker`, which appends every argv to a log and fakes just enough daemon behaviour | the CLI and container modules that read its log | that `ralphctl` builds the right `docker run` — labels, mounts, `-e` wiring, ports, network mode — and that `resume` reproduces it | seconds |
 | **Real docker siblings** (`-m docker`) | builds `container/Dockerfile` as a real image and drives the real daemon | `test_docker_sibling_e2e.py`, `test_sibling_cleanup_job_safe.py`, `test_cli_docker_integration.py`, `test_image_real_build.py` | the image actually works: creds land at `~/.creds`, skills are symlinked, the API is reachable, `stop` reaps, `resume` continues, `--no-detach` exits on the right verdict, the documented cleanup command spares the job container, and (`test_image_real_build.py`) the *generated* derived recipe really builds on a minimal base and really runs `ralphd-engine` | minutes; needs a socket |
-| **Real browser** (`-m browser`) | shells out to `playwright-cli` (never imports it) driving real Chromium against a real `ralphctl ui` | `test_browser_hub.py`, 18 tests | the hub renders from real fixture and live run dirs, and its interactions have real effects — a submitted steering form creates a file under `steering/` | minutes; needs `playwright-cli` |
+| **Real browser** (`-m browser`) | shells out to `playwright-cli` (never imports it) driving real Chromium against a real `ralphctl ui` | `tests/e2e/test_browser_hub.py` and its siblings | the hub renders from real fixture and live run dirs, and its interactions have real effects — a submitted steering form creates a file under `steering/` | minutes; needs `playwright-cli` |
 | **Doc and guidance consistency** | greps the tree, walks the real argparse tree (`cli.main.build_parser`) and renders real prompts | `tests/component/docs/conformance/` (`test_command_surface.py`, `test_name_claims.py`, `test_stop_states.py`), `test_prompt_lint.py`, `test_sibling_cleanup_guidance.py`, `test_toolchain_sibling_guidance.py` | the docs, prompts and example skills say what the code does — including that every documented flag, subcommand, route and response field exists | milliseconds |
 
 The two heavyweight tiers **skip cleanly** rather than erroring when their
@@ -9505,11 +9506,10 @@ need no decorator. There are no `addopts` and no deselection by default:
 **a plain `pytest` runs every tier it can**, which is the right default for a
 suite whose heavyweight tiers skip themselves when unavailable.
 
-Cost, measured: the committed full-suite log records `802 passed … 864.50s` —
-a little over 800 items in about fourteen and a half minutes. A run outside the lanes is a
-few minutes; the pure-unit and consistency modules are effectively free and are
-the right thing to run on every edit. There is no CI: the suite runs locally,
-and inside the loop itself on a self-hosted job.
+Cost is measured, not quoted here: the budget table of `docs/testing.md` records each lane's
+wall clock. The pure-unit and consistency modules are effectively free and are the right thing to
+run on every edit. CI is Jenkins (`docs/ci.md`): the gate runs the sharded unit, component and
+e2e-gate layers, and the full matrix adds the extended shards.
 
 ---
 

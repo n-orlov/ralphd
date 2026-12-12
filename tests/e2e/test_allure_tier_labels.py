@@ -14,9 +14,12 @@ import json
 import tomllib
 from pathlib import Path
 
-pytest_plugins = ["pytester"]
+import pytest
 
-REPO = Path(__file__).resolve().parent.parent.parent.parent
+pytest_plugins = ["pytester"]
+pytestmark = pytest.mark.gate  # the gate runs these nodes, as it ran them below e2e
+
+REPO = Path(__file__).resolve().parent.parent.parent
 
 _BODY = "def test_node():\n    assert True\n"
 

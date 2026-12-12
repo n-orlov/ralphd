@@ -69,24 +69,20 @@ def test_a_tagged_allowlist_entry_is_still_an_entry_of_its_ratchet(tmp_path):
 
 # --- the covers guard ----------------------------------------------------------
 
-def test_a_covers_entry_without_a_tag_fails_naming_its_line(tmp_path):
-    _tree(tmp_path, {guard.COVERS_FILE: "SPEC §1  # area: docs\nSPEC §2\nSPEC §3  # area: engine\n"})
-    problems = guard.covers_area_problems(tmp_path, set())
-    assert len(problems) == 1
-    assert problems[0].startswith("tests/data/ratchets/covers-baseline.txt:2: SPEC §2 has no")
-
-
-def test_a_covers_entry_tagged_with_an_unknown_area_fails(tmp_path):
-    _tree(tmp_path, {guard.COVERS_FILE: "SPEC §1  # area: kitchen\n"})
-    problems = guard.covers_area_problems(tmp_path, set())
-    assert len(problems) == 1 and ":1:" in problems[0] and "'kitchen'" in problems[0]
-
-
-def test_a_covers_entry_tagged_with_a_drained_area_fails_naming_its_line(tmp_path):
-    _tree(tmp_path, {guard.COVERS_FILE: "SPEC §1  # area: docs\nSPEC §2  # area: hub\nSPEC §3  # area: engine\n"})
-    problems = guard.covers_area_problems(tmp_path, {"hub"})
-    assert len(problems) == 1
-    assert problems[0].startswith("tests/data/ratchets/covers-baseline.txt:2: SPEC §2 is tagged '# area: hub'")
+@pytest.mark.parametrize(("covers", "drained", "line", "expected"), [
+    pytest.param("SPEC §1  # area: docs\nSPEC §2\nSPEC §3  # area: engine\n", set(), 2,
+                 "tests/data/ratchets/covers-baseline.txt:2: SPEC §2 has no",
+                 id="an entry without a tag"),
+    pytest.param("SPEC §1  # area: kitchen\n", set(), 1, "'kitchen'",
+                 id="an entry tagged with an unknown area"),
+    pytest.param("SPEC §1  # area: docs\nSPEC §2  # area: hub\nSPEC §3  # area: engine\n", {"hub"}, 2,
+                 "tests/data/ratchets/covers-baseline.txt:2: SPEC §2 is tagged '# area: hub'",
+                 id="an entry tagged with a drained area"),
+])
+def test_a_covers_entry_the_guard_refuses_fails_naming_its_line(tmp_path, covers, drained, line, expected):
+    _tree(tmp_path, {guard.COVERS_FILE: covers})
+    problems = guard.covers_area_problems(tmp_path, drained)
+    assert len(problems) == 1 and f":{line}:" in problems[0] and expected in problems[0]
 
 
 def test_the_drained_set_is_read_from_the_tree_when_not_given(tmp_path):

@@ -1,6 +1,6 @@
 """With no rerun policy, no node is flaky in the Allure results or the step summary.
 
-Every node drives a child pytest (pytester) whose conftest reuses the REAL collection hook from
+The node drives a child pytest (pytester) whose conftest reuses the REAL collection hook from
 `tests/conftest.py`, with allure-pytest loaded and the rerun plugin off. A failing node, even
 one that carried the retired `flaky_infra` marker, produces exactly one result, so nothing is
 called flaky. What the child writes is read two ways:
@@ -21,8 +21,9 @@ from pathlib import Path
 import pytest
 
 pytest_plugins = ["pytester"]
+pytestmark = pytest.mark.gate  # the gate runs these nodes, as it ran them below e2e
 
-REPO = Path(__file__).resolve().parent.parent.parent.parent
+REPO = Path(__file__).resolve().parent.parent.parent
 SUMMARY = REPO / "scripts" / "allure_summary.py"
 REPORT = REPO / "scripts" / "allure_report.sh"
 
@@ -90,35 +91,36 @@ def _flag(result: dict) -> bool:
     return bool((result.get("statusDetails") or {}).get("flaky"))
 
 
-def test_no_attempt_is_flagged_flaky_in_the_allure_results(pytester):
-    attempts = _attempts(_run_child(pytester))
+def test_no_node_is_flaky_in_the_allure_results_or_the_step_summary(pytester):
+    """One child session, read at named checkpoints (a failure names the checkpoint)."""
+    results = _run_child(pytester)
+    attempts = _attempts(results)
+
+    # checkpoint: a failing node, even a retired-marker one, is one failed attempt, never flagged
     once = attempts["test_infra_fails_once"]
-    assert [a["status"] for a in once] == ["failed"]
-    assert [_flag(a) for a in once] == [False]
+    assert [a["status"] for a in once] == ["failed"], "infra_fails_once: one failed attempt"
+    assert [_flag(a) for a in once] == [False], "infra_fails_once: not flagged flaky"
     twice = attempts["test_infra_fails_twice"]
-    assert [a["status"] for a in twice] == ["failed"]
-    assert not any(_flag(a) for a in twice)
+    assert [a["status"] for a in twice] == ["failed"], "infra_fails_twice: one failed attempt"
+    assert not any(_flag(a) for a in twice), "infra_fails_twice: not flagged flaky"
 
-
-def test_ordinary_passes_and_final_failures_are_never_flagged_flaky(pytester):
-    attempts = _attempts(_run_child(pytester))
+    # checkpoint: ordinary passes and final failures are one unflagged attempt each
     for name in ("test_ordinary_pass", "test_ordinary_failure", "test_infra_passes_first_time"):
-        assert len(attempts[name]) == 1, name
-        assert not _flag(attempts[name][0]), name
+        assert len(attempts[name]) == 1, f"ordinary nodes: {name} ran once"
+        assert not _flag(attempts[name][0]), f"ordinary nodes: {name} not flagged flaky"
     assert sorted(attempts) == [
         "test_infra_fails_once", "test_infra_fails_twice", "test_infra_passes_first_time",
-        "test_ordinary_failure", "test_ordinary_pass"]
+        "test_ordinary_failure", "test_ordinary_pass"], "results: exactly the five planted nodes"
 
-
-def test_the_step_summary_and_the_results_agree_that_no_node_is_flaky(pytester):
-    results = _run_child(pytester)
+    # checkpoint: the step summary agrees with the results
     summary = subprocess.run([sys.executable, str(SUMMARY), str(results)],
                              capture_output=True, text=True, check=True).stdout
     # a module outside the layer directories reports as `other`: 5 tests; passed = ordinary,
-    # first_time; failed = infra_once, infra_twice, ordinary_failure; flaky = 0, and no node is listed with more than one attempt
-    assert "| other | 2 | 3 | 0 | 0 |" in summary, summary
-    assert "flaky" not in summary.replace("| flaky |", ""), summary
-    assert "attempts" not in summary, summary
-    flaky_in_results = sorted(name for name, group in _attempts(results).items()
+    # first_time; failed = infra_once, infra_twice, ordinary_failure; flaky = 0, and no node is
+    # listed with more than one attempt
+    assert "| other | 2 | 3 | 0 | 0 |" in summary, f"summary row: {summary}"
+    assert "flaky" not in summary.replace("| flaky |", ""), f"summary flaky: {summary}"
+    assert "attempts" not in summary, f"summary attempts: {summary}"
+    flaky_in_results = sorted(name for name, group in attempts.items()
                               if any(_flag(a) for a in group))
-    assert flaky_in_results == []
+    assert flaky_in_results == [], "results: no node flagged flaky"

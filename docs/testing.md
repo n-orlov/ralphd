@@ -285,8 +285,9 @@ reference is never an owner.
 The baseline is the shrink-only list of clauses nothing owns yet: the frozen seed
 `covers-launch.txt` (digest pinned) holds the clauses unowned at the launch tree, and the
 baseline starts equal to it. So a SPEC clause added later is refused until a test owns it, and
-owning an old one means deleting its baseline line in the same change. Draining the baseline is
-later work. The guard is shown on planted trees: a new unowned clause, a clause owned at two
+owning an old one means deleting its baseline line in the same change. A T2a area's clauses are
+drained by owning tests at the lowest layer that observes them; the entries left are the engine's
+and the CLI's. The guard is shown on planted trees: a new unowned clause, a clause owned at two
 layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
 
 Every baseline line carries a trailing tag, `SPEC §4.4  # area: judges`, naming the one of the nine
@@ -369,8 +370,11 @@ tree (the frozen `*-launch.txt`, digests pinned). The guards,
 module. Entries are keyed by current module path: a `git mv` of a listed
 offender into `tests/component/<area>/` renames its line in the allowlist and the seed in the same
 commit, and a new module with the same offence still fails. A move to `tests/e2e/` deletes the entries in the same commit, and a
-move never adds one. Draining the lists, onto a fake clock and out of nested collection, is later
-work. Real-clock reads that a test needs on purpose go through the clock adapter
+move never adds one. A T2a area's entries are drained by moving the test onto the injected clock,
+into an in-process call or onto the hermetic fixture, and a test that needs a real process, a real
+sleep or ambient state moves to `tests/e2e/` (a `STUB_*` entry that moves there is renamed in the
+allowlist and the seed, since that ratchet scans every layer). The engine's and the CLI's entries are
+left. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned.
 
 ### The document conformance family
@@ -442,6 +446,12 @@ broke. The tree is never edited.
 * `test_stop_states.py`: the four stop states and the three status fields in the
   sections and user docs that describe stopping, and the retired pause reasons
   appearing only in SPEC 5.2's compatibility text.
+* `test_spec_sections.py`: the SPEC sections that describe the stack (2), the module map (3.5),
+  the test suite (14 and 14.1 to 14.4) and the decision records (1, 15, 16 and 17) against the
+  tree: the names a section cites exist in the code, the project file, the container recipe or the
+  test tree, every module the map lists exists and every module of the package is listed, the
+  invariant table's guards exist, and the retired duration bound of section 17 is gone. Each clause
+  is the owner (`covers`) of its section, so those sections have no entry in the covers baseline.
 
 Each module also holds the table of planted texts that pin its checkers (a fake
 flag is reported, another program's flag is not read as ralphctl's, a denied flag
@@ -809,10 +819,11 @@ only there is listed as retried in the CI summary and on the build page
 ([Retry](ci.md#placement-labels-lock-and-retry)). A test that fails on both agents fails the build. The two nodes that once needed a host (a real pty and a real signal) live in
 `tests/e2e/`: `test_cli_logs_pty_termios.py::test_sigint_restores_termios_mode` and
 `test_cli_logs_signal.py::test_sigint_during_follow_exits_clean_no_traceback`.
-`tests/component/docs/test_no_rerun_policy.py` pins that through pytester: a planted failing node
-runs once and carries no `flaky` marker, whatever other markers it has, and the config and the
-shared conftest hold no rerun setting. In Allure a node therefore has one result and none is
-flaky (`tests/component/docs/test_no_rerun_allure_results.py`, and its `docker` sibling
+`tests/e2e/test_no_rerun_policy_child_pytest.py` pins that through pytester: a planted failing node
+runs once and carries no `flaky` marker, whatever other markers it has, and
+`tests/component/docs/test_no_rerun_policy.py` reads the config and the shared conftest for any
+rerun setting. In Allure a node therefore has one result and none is
+flaky (`tests/e2e/test_no_rerun_allure_results.py`, and its `docker` sibling
 `tests/e2e/test_no_rerun_allure_report_docker.py` over the pinned report generator).
 
 ## Allure results: `--alluredir`, one directory per tier
@@ -828,7 +839,7 @@ plugin. It writes nothing until you pass `--alluredir`:
 suite and its test module is the suite. The tier is `docker`, `browser` or `nightly` for a node
 of one of those lanes, else the layer its directory names (`unit`, `component` or `e2e`), else
 `other`. The labels only attach while the plugin is loaded, so a run without `allure-pytest` is
-unchanged. `tests/component/docs/test_allure_tier_labels.py` reads the labels back out of a child
+unchanged. `tests/e2e/test_allure_tier_labels.py` reads the labels back out of a child
 run's result files, one node per tier.
 
 Every shard stage and gate lane of the Jenkinsfile passes
@@ -1464,7 +1475,7 @@ real `claude_agent_sdk.query()` drives over the stream-json control protocol
 (`cli_path` or `RALPHD_CLAUDE_CLI_PATH`). It is a shim over mockagent (see "The stub shims and the `STUB_*`
 ratchet"). Its scenarios and every `STUB_CLAUDE_*` knob are documented in the docstring of
 `src/ralphd/testing/mockagent/legacy/claude.py`, and
-`tests/component/docs/test_stub_claude.py` covers each scenario.
+`tests/e2e/test_stub_claude.py` covers each scenario.
 
 ### The stub Codex CLI (`tests/stub-codex/codex`)
 
@@ -1484,5 +1495,5 @@ event stream of the scenario `$STUB_CODEX_SCENARIO` selects: `text` (default),
 (`STUB_CODEX_TEXT`, `STUB_CODEX_USAGE`, `STUB_CODEX_SILENT`,
 `STUB_CODEX_SLEEP_BEFORE`, `STUB_CODEX_CHILD_PIDFILE`, `STUB_CODEX_WRITE_FILE`,
 `STUB_CODEX_HANG_CLAIM`, `STUB_RUN_DIR`) are documented in the script's module docstring, and
-`tests/component/docs/test_stub_codex.py` covers each scenario and the observation file. The
+`tests/e2e/test_stub_codex.py` covers each scenario and the observation file. The
 stub touches no network and needs no credential.

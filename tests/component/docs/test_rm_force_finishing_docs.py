@@ -14,11 +14,10 @@ things about the reflect unwind's `finishing` state (task 012's
 Both claims are paired here with a mutation case (the doc text is checked
 against the exact phrases the task 014 commit introduced, so reverting the
 doc edit -- independent of the code edit -- is caught) and a code-derived
-behaviour check tying the doc claim to `cmd_rm`'s actual refusal/allow
-decisions (the black-box coverage lives in tests/test_cli_rm_force.py; this
-file pins the same two decisions at the source-inspection level so a revert
-of the code without touching the tests below is still caught by SOMETHING in
-this file even if test_cli_rm_force.py were, hypothetically, not run).
+source-inspection check tying the doc claim to `cmd_rm`'s actual
+refusal/allow decisions. The black-box behaviour of both decisions (a plain
+`rm` refuses a finishing run, `--force` deletes it) is owned by
+tests/component/cli/test_cli_rm_force.py.
 """
 
 from __future__ import annotations
@@ -77,46 +76,3 @@ def test_mutation_force_widening_is_really_in_the_guard():
     guard = guard[:guard.index("die(5")]
     assert '"finishing"' in guard and "EXHAUSTED_STATE" in guard
     assert 'state == "finishing" and not args.force' in source
-
-
-# --------------------------------------------------------------------------
-# Behaviour side: exercise the two decisions `cmd_rm` makes directly.
-# --------------------------------------------------------------------------
-import json
-import os
-import subprocess
-
-from tests.conftest import RALPHCTL
-
-STUB_DOCKER = REPO_ROOT / "tests" / "stub-docker" / "docker"
-
-
-def _run_rm(tmp_path, run_id, *extra_argv, container_exists=False):
-    registry = tmp_path / "registry"
-    rdir = registry / "runs" / run_id
-    rdir.mkdir(parents=True)
-    (rdir / "iterations").mkdir()
-    (rdir / "status.json").write_text(json.dumps({"state": "finishing"}))
-    cdir = registry / "configs" / run_id
-    cdir.mkdir(parents=True)
-    (cdir / "job.yaml").write_text("iterations: 3\n")
-    env = {**os.environ, "RALPHD_DOCKER": str(STUB_DOCKER),
-           "RALPHD_REGISTRY": str(registry)}
-    if container_exists:
-        env["STUB_DOCKER_INSPECT_OK"] = "1"
-    return subprocess.run(
-        [str(RALPHCTL), "rm", run_id, "--yes", *extra_argv],
-        env=env, capture_output=True, text=True, timeout=60), rdir
-
-
-def test_plain_rm_refuses_a_finishing_run_regardless_of_container(tmp_path):
-    res, rdir = _run_rm(tmp_path, "doc-fin-1", container_exists=True)
-    assert res.returncode == 5
-    assert "finishing" in res.stderr
-    assert rdir.exists()
-
-
-def test_force_deletes_a_finishing_run(tmp_path):
-    res, rdir = _run_rm(tmp_path, "doc-fin-2", "--force", container_exists=True)
-    assert res.returncode == 0, res.stderr
-    assert not rdir.exists()

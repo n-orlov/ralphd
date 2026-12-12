@@ -36,10 +36,6 @@ tests/component/cli/test_doctor_codex_runtime.py
 tests/component/cli/test_durations.py
 tests/component/cli/test_tasks_stale_cli.py
 tests/component/docs/test_rm_force_finishing_docs.py
-tests/component/docs/test_stub_claude.py
-tests/component/docs/test_stub_codex.py
-tests/component/docs/test_stub_env_marker_atomic.py
-tests/component/docs/test_stub_pi_harness.py
 tests/component/engine/test_claude_code_hat_tools.py
 tests/component/engine/test_claude_code_runner.py
 tests/component/engine/test_claude_transcript_parity.py
@@ -138,4 +134,8 @@ tests/e2e/test_hub_rule_browser.py
 tests/e2e/test_llm_header_visibility_browser.py
 tests/e2e/test_root_owned_record_operability_docker.py
 tests/e2e/test_steer_docker.py
+tests/e2e/test_stub_claude.py
+tests/e2e/test_stub_codex.py
+tests/e2e/test_stub_env_marker_process.py
+tests/e2e/test_stub_pi_hold_primitive.py
 tests/e2e/test_tasks_record_docker.py

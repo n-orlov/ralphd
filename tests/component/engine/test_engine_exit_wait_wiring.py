@@ -79,12 +79,12 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "bare `proc` is the PTY-driven `ralphctl logs` CLI subprocess "
          "under test, never the engine"),
     ],
-    "component/docs/test_stub_claude.py": [
+    "e2e/test_stub_claude.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the stub Claude Code CLI under a SIGINT test, "
          "never the engine"),
     ],
-    "component/docs/test_stub_codex.py": [
+    "e2e/test_stub_codex.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the stub codex CLI under a SIGINT test, never "
          "the engine"),

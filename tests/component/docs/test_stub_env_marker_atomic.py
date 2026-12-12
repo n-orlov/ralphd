@@ -18,10 +18,7 @@ strict.
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
-import sys
 import threading
 from pathlib import Path
 
@@ -29,7 +26,6 @@ import pytest
 from tests.component.engine.test_llm_api import wait_for_env_marker
 
 REPO = Path(__file__).parent.parent.parent.parent
-STUB_PI = REPO / "tests" / "stub-pi" / "pi"
 MARKER = ".stub-env.json"
 
 
@@ -41,19 +37,7 @@ def _source() -> str:
     return STUB_PI_BODY.read_text()
 
 
-def _run_stub(run_dir: Path, extra_env: dict | None = None) -> None:
-    env = {
-        "PATH": f"{STUB_PI.parent}:{Path(sys.executable).parent}:{os.environ['PATH']}",
-        "HOME": os.environ.get("HOME", "/tmp"),
-        "STUB_RUN_DIR": str(run_dir),
-        **(extra_env or {}),
-    }
-    res = subprocess.run([str(STUB_PI)], input="unrecognized phase prompt\n",
-                         env=env, capture_output=True, text=True, timeout=60)
-    assert res.returncode == 0, res.stderr
-
-
-# --- the writer -------------------------------------------------------------
+# --- the writer (the real stub process is run by tests/e2e/test_stub_env_marker_atomic.py)
 
 def test_the_env_marker_is_written_with_os_replace() -> None:
     """A whole document lands in one filesystem operation."""
@@ -79,61 +63,6 @@ def test_the_env_markers_temp_file_is_removed_if_the_dump_fails() -> None:
     tail = src.split('_env_final = marker("env.json")', 1)[1][:600]
     assert "os.unlink(_env_tmp)" in tail
     assert "raise" in tail, "a failed env dump must still fail the invocation"
-
-
-def test_a_real_invocation_leaves_one_parsable_marker_and_no_temp(tmp_path) -> None:
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    _run_stub(run_dir, {"PROBE_MARKER_KEY": "probe-value"})
-
-    marker = run_dir / MARKER
-    assert json.loads(marker.read_text())["PROBE_MARKER_KEY"] == "probe-value"
-    leftovers = [p.name for p in run_dir.iterdir()
-                 if p.name.startswith(MARKER) and p.name != MARKER]
-    assert leftovers == [], f"temp env dumps left behind: {leftovers}"
-
-
-def test_a_concurrent_reader_never_sees_a_partial_env_marker(tmp_path) -> None:
-    """The failure mode itself: a reader polling the marker while invocations
-    keep re-dumping it. The dumped environment is padded so that a
-    non-atomic write would take many write() calls (json.dump streams), which
-    is what made the zero-byte/partial read observable on a loaded host in
-    the first place.
-    """
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    # One env var is capped at 128KiB (MAX_ARG_STRLEN), so pad across several.
-    pad_len = 100_000
-    pad_env = {f"PROBE_PAD_{i}": "p" * pad_len for i in range(4)}
-    marker = run_dir / MARKER
-
-    errors: list[str] = []
-    reads = {"parsed": 0}
-
-    def dump_repeatedly() -> None:
-        for i in range(6):
-            _run_stub(run_dir, {**pad_env, "PROBE_ROUND": str(i)})
-
-    writer = threading.Thread(target=dump_repeatedly)
-    writer.start()
-    try:
-        while writer.is_alive():
-            try:
-                doc = json.loads(marker.read_text())
-            except FileNotFoundError:
-                continue
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                errors.append(f"partial read: {exc}")
-                continue
-            reads["parsed"] += 1
-            assert all(len(doc.get(k, "")) == pad_len for k in pad_env), \
-                "a reader saw a document whose values were not fully written"
-    finally:
-        writer.join(timeout=120)
-
-    assert errors == [], errors[:3]
-    assert reads["parsed"] > 0, "the reader never observed the marker at all"
-    assert json.loads(marker.read_text())["PROBE_ROUND"] == "5"
 
 
 # --- the readers ------------------------------------------------------------
@@ -218,12 +147,3 @@ def test_the_hold_entered_markers_are_never_written_in_place() -> None:
     assert 'tmp = f"{path}.tmp.{os.getpid()}"' in body
 
 
-def test_a_real_hold_leaves_the_phase_name_in_the_marker_and_no_temp(
-        tmp_path) -> None:
-    hold = tmp_path / "hold"
-    hold.write_text("")  # released already: the stub returns at once
-    _run_stub(tmp_path, {"STUB_HOLD_FILE": str(hold),
-                         "STUB_HOLD_TIMEOUT_S": "5"})
-    marker = tmp_path / "hold.stub-hold-entered"
-    assert marker.read_text() == "*"  # no STUB_HOLD_PHASE: every phase
-    assert not list(tmp_path.glob("hold.stub-hold-entered.tmp.*"))

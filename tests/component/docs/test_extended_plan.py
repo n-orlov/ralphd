@@ -245,19 +245,18 @@ def test_a_plan_without_a_selection_fails_the_guard(plan, membership, gate_plan)
     assert any("no such selection" in p for p in ep.plan_problems(planted, membership, gate_plan))
 
 
-def test_an_unknown_io_class_fails_the_guard(plan, membership, gate_plan):
+@pytest.mark.parametrize(("selection", "io", "expected"), [
+    pytest.param("e2e-ext", "some-node", "io class 'some-node' is not one of heavy-io, latency-sensitive",
+                 id="an unknown io class"),
+    # a browser selection outside the exclusion would run beside a docker host again
+    pytest.param("browser-ext", "heavy-io", "browser-ext: io class is 'heavy-io', want 'latency-sensitive'",
+                 id="a browser selection marked heavy-io"),
+])
+def test_a_wrong_io_class_fails_the_guard(plan, membership, gate_plan, selection, io, expected):
     planted = copy.deepcopy(plan)
-    planted["selections"]["e2e-ext"]["io"] = "some-node"
+    planted["selections"][selection]["io"] = io
     problems = ep.plan_problems(planted, membership, gate_plan)
-    assert any("io class 'some-node' is not one of heavy-io, latency-sensitive" in p for p in problems), problems[:3]
-
-
-def test_a_browser_selection_marked_heavy_io_fails_the_guard(plan, membership, gate_plan):
-    """A browser selection outside the exclusion would run beside a docker host again."""
-    planted = copy.deepcopy(plan)
-    planted["selections"]["browser-ext"]["io"] = "heavy-io"
-    problems = ep.plan_problems(planted, membership, gate_plan)
-    assert any("browser-ext: io class is 'heavy-io', want 'latency-sensitive'" in p for p in problems), problems[:3]
+    assert any(expected in p for p in problems), problems[:3]
 
 
 def test_a_recut_keeps_the_io_class_of_each_selection(plan, membership):

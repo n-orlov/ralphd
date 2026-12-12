@@ -131,31 +131,25 @@ def test_a_light_shard_skips_the_docker_check(tmp_path):
     assert DOCKER_ROOT not in result.stdout
 
 
-def test_five_gb_of_free_workspace_disk_fails_naming_the_disk_check(tmp_path):
-    result = run_health(tmp_path, "docker", ws_gb=5)
-    assert result.returncode == INFRASTRUCTURE_STATUS
-    assert failures(result) == ["disk"]
-    assert "the workspace has 5.00 GB free, need at least 10 GB" in result.stderr
+# (checkpoint, shard class, the injected shortage, the check the script names, its message)
+FAILING_CHECKS = [
+    ("workspace disk", "docker", {"ws_gb": 5}, "disk",
+     "the workspace has 5.00 GB free, need at least 10 GB"),
+    ("docker root disk", "docker", {"root_gb": 5}, "disk", "the docker root has 5.00 GB free"),
+    ("a light shard measures the workspace disk", "light", {"ws_gb": 5}, "disk", None),
+    ("memory", "docker", {"mem_gb": 1}, "memory", "1.00 GB of memory available, need at least 2 GB"),
+]
 
 
-def test_five_gb_of_free_docker_root_disk_fails_naming_the_disk_check(tmp_path):
-    result = run_health(tmp_path, "docker", root_gb=5)
-    assert result.returncode == INFRASTRUCTURE_STATUS
-    assert failures(result) == ["disk"]
-    assert "the docker root has 5.00 GB free" in result.stderr
-
-
-def test_a_light_shard_measures_the_workspace_disk(tmp_path):
-    result = run_health(tmp_path, "light", ws_gb=5)
-    assert result.returncode == INFRASTRUCTURE_STATUS
-    assert failures(result) == ["disk"]
-
-
-def test_one_gb_of_free_memory_fails_naming_the_memory_check(tmp_path):
-    result = run_health(tmp_path, "docker", mem_gb=1)
-    assert result.returncode == INFRASTRUCTURE_STATUS
-    assert failures(result) == ["memory"]
-    assert "1.00 GB of memory available, need at least 2 GB" in result.stderr
+def test_each_failing_check_fails_the_node_naming_itself(tmp_path):
+    """One scenario, a node per shortage: each exits with the infrastructure status and names exactly
+    the check that failed (the checkpoint in the message names the shortage)."""
+    for n, (checkpoint, shard_class, shortage, check, message) in enumerate(FAILING_CHECKS):
+        result = run_health(tmp_path / str(n), shard_class, **shortage)
+        assert result.returncode == INFRASTRUCTURE_STATUS, f"{checkpoint}: exit status"
+        assert failures(result) == [check], f"{checkpoint}: the check it names"
+        if message:
+            assert message in result.stderr, f"{checkpoint}: its message"
 
 
 @pytest.mark.parametrize(("where", "gb", "healthy"), [

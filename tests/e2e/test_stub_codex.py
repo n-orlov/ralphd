@@ -15,7 +15,12 @@ from pathlib import Path
 
 import pytest
 
-STUB = Path(__file__).resolve().parent.parent.parent / "stub-codex" / "codex"
+from tests.event_wait import scaled
+
+# the gate runs these nodes, as it ran them below e2e
+pytestmark = pytest.mark.gate
+
+STUB = Path(__file__).resolve().parent.parent / "stub-codex" / "codex"
 FAKE_TOKEN = "fake-bearer-token-not-a-secret-0001"
 
 
@@ -36,7 +41,7 @@ def _run(tmp_path, scenario=None, env=None, prompt="hello", home=True):
     ws.mkdir(exist_ok=True)
     proc = subprocess.run(
         [sys.executable, str(STUB), "exec", "--json", "-C", str(ws), "-"],
-        input=prompt, capture_output=True, text=True, timeout=30, cwd=ws, env=full)
+        input=prompt, capture_output=True, text=True, timeout=scaled(30), cwd=ws, env=full)
     events = []
     for line in proc.stdout.splitlines():
         try:
@@ -56,11 +61,11 @@ def _items(events, kind):
 
 
 def test_version_probe():
-    out = subprocess.run([str(STUB), "--version"], capture_output=True, text=True, timeout=20)
+    out = subprocess.run([str(STUB), "--version"], capture_output=True, text=True, timeout=scaled(20))
     assert out.stdout.strip() == "codex-cli 0.156.1"
     assert out.returncode == 0
     env = {**os.environ, "STUB_CODEX_VERSION": "0.150.0"}
-    out = subprocess.run([str(STUB), "--version"], capture_output=True, text=True, timeout=20,
+    out = subprocess.run([str(STUB), "--version"], capture_output=True, text=True, timeout=scaled(20),
                          env=env)
     assert out.stdout.strip() == "codex-cli 0.150.0"
 
@@ -86,7 +91,7 @@ def test_observation_without_codex_home(tmp_path):
     observe = tmp_path / "o.json"
     env["STUB_CODEX_OBSERVE"] = str(observe)
     subprocess.run([sys.executable, str(STUB), "exec"], input="x", text=True,
-                   capture_output=True, timeout=30, env=env)
+                   capture_output=True, timeout=scaled(30), env=env)
     obs = json.loads(observe.read_text())
     assert obs["codex_home"] is None and obs["config_toml"] is None
     assert obs["codex_home_exists"] is False
@@ -96,7 +101,7 @@ def test_default_observation_path_follows_stub_run_dir(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("STUB_CODEX_")}
     env["STUB_RUN_DIR"] = str(tmp_path)
     subprocess.run([sys.executable, str(STUB), "exec"], input="x", text=True,
-                   capture_output=True, timeout=30, env=env)
+                   capture_output=True, timeout=scaled(30), env=env)
     assert json.loads((tmp_path / ".stub-codex-observed.json").read_text())["stdin"] == "x"
 
 
@@ -236,8 +241,8 @@ def test_hang_exits_1_on_sigint_and_leaves_no_child(tmp_path):
         child = int(pidfile.read_text())
         assert _alive(child)
         proc.send_signal(signal.SIGINT)
-        assert proc.wait(timeout=20) == 1
-        deadline = time.monotonic() + 10
+        assert proc.wait(timeout=scaled(20)) == 1
+        deadline = time.monotonic() + scaled(10)
         while _alive(child) and time.monotonic() < deadline:
             try:
                 os.waitpid(child, os.WNOHANG)
@@ -254,7 +259,7 @@ def test_hang_writes_marker_file_and_can_be_silent(tmp_path):
     proc = _spawn_hang(tmp_path, "hang", {"STUB_CODEX_SILENT": "1",
                                           "STUB_CODEX_WRITE_FILE": "edit.txt"})
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + scaled(10)
         # The file is created and then written: wait for its content, not just for
         # its existence, or a read in between sees it empty.
         while time.monotonic() < deadline:
@@ -293,9 +298,9 @@ def test_ignore_sigint_survives_sigint_until_killed(tmp_path):
         assert json.loads(proc.stdout.readline())["type"] == "thread.started"
         proc.send_signal(signal.SIGINT)
         with pytest.raises(subprocess.TimeoutExpired):
-            proc.wait(timeout=1.0)
+            proc.wait(timeout=scaled(1.0))
         proc.kill()
-        assert proc.wait(timeout=20) == -signal.SIGKILL
+        assert proc.wait(timeout=scaled(20)) == -signal.SIGKILL
     finally:
         if proc.poll() is None:
             proc.kill()

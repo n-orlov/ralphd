@@ -67,7 +67,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent.parent.parent
+import pytest
+
+from tests.event_wait import scaled
+
+# the gate runs these nodes, as it ran them below e2e
+pytestmark = pytest.mark.gate
+
+REPO = Path(__file__).resolve().parent.parent.parent
 
 
 def _make_decoy(tmp_path: Path, *, regular_package: bool = False, name: str = "decoy") -> Path:
@@ -117,12 +124,12 @@ def _run_pytest(env: dict[str, str], args: list[str]) -> subprocess.CompletedPro
         capture_output=True,
         text=True,
         env=env,
-        timeout=300,
+        timeout=scaled(300),
     )
 
 
 def _run_fixture_test(env: dict[str, str], extra_args: list[str]) -> subprocess.CompletedProcess:
-    target = "tests/component/docs/test_tests_conftest_resolution.py::test_fixture_uses_this_repos_conftest"
+    target = "tests/e2e/test_tests_conftest_resolution.py::test_fixture_uses_this_repos_conftest"
     return _run_pytest(env, [*extra_args, target])
 
 

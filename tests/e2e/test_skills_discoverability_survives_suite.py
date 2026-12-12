@@ -54,16 +54,18 @@ from pathlib import Path
 
 import pytest
 
+from tests.event_wait import scaled
+
 # xdist_group (task 003, G.3): the nested-pytest module -- it shells out to a
 # real pytest subprocess over module subsets also collected by the outer
 # xdist run, and shares the AMBIENT_HOME family's group so it never runs
 # concurrently with another AMBIENT_HOME module on a different worker under
 # a loaded parallel (`-n 8`) run.
-pytestmark = pytest.mark.xdist_group(name="ambient_home")
+pytestmark = [pytest.mark.xdist_group(name="ambient_home"), pytest.mark.gate]
 
 from tests.conftest import LiveRun, with_ralphd_importable
 
-REPO = Path(__file__).parent.parent.parent.parent
+REPO = Path(__file__).resolve().parent.parent.parent
 
 # The concrete subset task 001's rootcause report named as the modules that
 # were part of the container's own live-recurrence trigger set *and* that
@@ -118,7 +120,7 @@ def _run_pytest_subset(home: Path, modules: list[str]) -> subprocess.CompletedPr
     env = with_ralphd_importable({**os.environ, "HOME": str(home)})
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", *modules],
-        cwd=str(REPO), capture_output=True, text=True, env=env, timeout=180,
+        cwd=str(REPO), capture_output=True, text=True, env=env, timeout=scaled(180),
     )
 
 

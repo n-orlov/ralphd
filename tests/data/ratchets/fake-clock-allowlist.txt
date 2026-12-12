@@ -11,10 +11,6 @@ tests/component/cli/test_cli_watch_resumed_run.py
 tests/component/cli/test_cli_workspace.py
 tests/component/cli/test_durations.py
 tests/component/cli/test_tasks_stale_cli.py
-tests/component/docs/test_home_isolation_default.py
-tests/component/docs/test_stub_claude.py
-tests/component/docs/test_stub_codex.py
-tests/component/docs/test_stub_pi_harness.py
 tests/component/engine/test_absolute_timestamps.py
 tests/component/engine/test_claude_code_runner.py
 tests/component/engine/test_cli_fault_explanation.py

@@ -800,7 +800,7 @@ def test_script_loads_the_tests_package_pin_as_a_plugin():
     repo-root conftest.py, and with it the `tests` pin, may never load at all.
     `-p tests_package_pin` is what makes the guarantee hold for this
     invocation; without it the regular-package decoy the script itself plants
-    wins. `tests/component/docs/test_tests_conftest_resolution.py` proves that by mutation."""
+    wins. `tests/e2e/test_tests_conftest_resolution.py` proves that by mutation."""
     text = SCRIPT.read_text()
     assert "-p tests_package_pin" in text, (
         "out-of-tree targets never load the repo-root conftest, so the pin has"

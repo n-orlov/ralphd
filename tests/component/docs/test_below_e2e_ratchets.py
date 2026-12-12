@@ -28,8 +28,8 @@ REPO = Path(__file__).resolve().parents[3]
 # The frozen seeds: the modules each ratchet flags at the launch tree, keyed by the module paths
 # of the tree now. A `git mv` of a listed module re-keys its line here and in the allowlist.
 LAUNCH = {
-    "fake-clock": (93, "ae61c1c21a90ca2c927b10d1d6e193e5d3f248bca500006bc110580af4778a0d"),
-    "nested-pytest": (12, "7d8ff4ab34629ee16220c8574529d217e2a31b66b719413dd1382cdf50cc56fb"),
+    "fake-clock": (93, "9ac648d73374c412a66b9aa3260027bb45a0d82be3a7c540e953b473deb2254c"),
+    "nested-pytest": (12, "3c2c5ae49e78a6f0af54232eaa7717717104fe5f0cb65d5a9332f7a2cdf9317c"),
 }
 
 OFFENCE = {

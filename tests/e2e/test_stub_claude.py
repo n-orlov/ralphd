@@ -12,6 +12,8 @@ from pathlib import Path
 
 import anyio
 import pytest
+
+from tests.event_wait import scaled
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -22,7 +24,10 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._errors import ResultError
 
-STUB = Path(__file__).resolve().parent.parent.parent / "stub-claude" / "claude"
+# the gate runs these nodes, as it ran them below e2e
+pytestmark = pytest.mark.gate
+
+STUB = Path(__file__).resolve().parent.parent / "stub-claude" / "claude"
 BUILTIN_TOOLS = ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]
 
 
@@ -67,9 +72,9 @@ def _result(msgs):
 
 
 def test_version_probe():
-    out = subprocess.run([str(STUB), "-v"], capture_output=True, text=True, timeout=20)
+    out = subprocess.run([str(STUB), "-v"], capture_output=True, text=True, timeout=scaled(20))
     assert out.stdout.strip() == "2.1.330 (Claude Code)"
-    out = subprocess.run([str(STUB), "--version"], capture_output=True, text=True, timeout=20,
+    out = subprocess.run([str(STUB), "--version"], capture_output=True, text=True, timeout=scaled(20),
                          env={**os.environ, "STUB_CLAUDE_VERSION": "2.1.75"})
     assert out.stdout.strip() == "2.1.75 (Claude Code)"
 
@@ -220,7 +225,7 @@ def test_hang_exits_130_on_sigint(tmp_path):
         assert json.loads(line)["subtype"] == "init"
         time.sleep(0.2)
         proc.send_signal(signal.SIGINT)
-        assert proc.wait(timeout=20) == 130
+        assert proc.wait(timeout=scaled(20)) == 130
     finally:
         if proc.poll() is None:
             proc.kill()

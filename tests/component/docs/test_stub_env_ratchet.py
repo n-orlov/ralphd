@@ -13,6 +13,8 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from tests import stub_env_ratchet as ratchet
 
 REPO = Path(__file__).resolve().parents[3]
@@ -20,7 +22,7 @@ REPO = Path(__file__).resolve().parents[3]
 # The frozen seed: the test modules that set a STUB_* variable at the launch sha, keyed by the
 # module paths of the tree now (a `git mv` of a listed module renames its line in both files).
 LAUNCH_SIZE = 141
-LAUNCH_DIGEST = "30e67ee5b0c8c2a585811111425801cc5f6d6a45dc19c0b82a5d3834bfd66f4d"
+LAUNCH_DIGEST = "93bb868372b8cb2c70b8cf886b331618fda4703a2d410fcce2c23cc494d93f48"
 
 VAR = "STUB" + "_PLANTED"
 SETS_IT = f'import os\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setenv("{VAR}", "1")\n'
@@ -131,15 +133,6 @@ def test_a_moved_module_passes_once_both_lists_carry_its_new_path(tmp_path):
     assert ratchet.stub_env_problems(root) == []
 
 
-def test_a_moved_module_under_its_old_entry_is_a_stale_entry_and_a_new_offender(tmp_path):
-    root = _tree(tmp_path, {"tests/component/engine/test_moved.py": SETS_IT},
-                 allowed=["tests/test_old.py"])
-    problems = ratchet.stub_env_problems(root)
-    assert any("tests/component/engine/test_moved.py" in p and "not on the STUB_*" in p
-               for p in problems)
-    assert any("tests/test_old.py" in p and "sets no STUB_* variable" in p for p in problems)
-
-
 def test_a_module_split_across_layers_lists_each_half_that_sets_a_variable(tmp_path):
     halves = ["tests/component/engine/test_split.py", "tests/e2e/test_split_docker.py"]
     root = _tree(tmp_path, dict.fromkeys(halves, SETS_IT), allowed=halves)
@@ -161,14 +154,17 @@ def test_a_third_module_beside_a_split_pair_still_fails(tmp_path):
     assert len(problems) == 1 and "tests/e2e/test_third.py" in problems[0]
 
 
-def test_the_same_content_under_a_new_name_no_list_carries_fails(tmp_path):
-    root = _tree(tmp_path, {"tests/component/engine/test_other_name.py": SETS_IT},
-                 allowed=["tests/component/engine/test_moved.py"])
+@pytest.mark.parametrize(("module", "entry"), [
+    pytest.param("tests/component/engine/test_moved.py", "tests/test_old.py",
+                 id="a moved module under its old entry"),
+    pytest.param("tests/component/engine/test_other_name.py", "tests/component/engine/test_moved.py",
+                 id="the same content under a name no list carries"),
+])
+def test_a_module_the_lists_do_not_name_is_a_new_offender_and_its_entry_is_stale(tmp_path, module, entry):
+    root = _tree(tmp_path, {module: SETS_IT}, allowed=[entry])
     problems = ratchet.stub_env_problems(root)
-    assert any("tests/component/engine/test_other_name.py" in p and "not on the STUB_*" in p
-               for p in problems)
-    assert any("tests/component/engine/test_moved.py" in p and "sets no STUB_* variable" in p
-               for p in problems)
+    assert any(module in p and "not on the STUB_*" in p for p in problems)
+    assert any(entry in p and "sets no STUB_* variable" in p for p in problems)
 
 
 def test_an_entry_that_was_never_a_launch_module_fails(tmp_path):

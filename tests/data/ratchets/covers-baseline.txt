@@ -1,11 +1,8 @@
-SPEC §1  # area: docs
-SPEC §2  # area: docs
 SPEC §3  # area: engine
 SPEC §3.1  # area: engine
 SPEC §3.2  # area: container
 SPEC §3.3  # area: container
 SPEC §3.4  # area: container
-SPEC §3.5  # area: docs
 SPEC §4  # area: engine
 SPEC §4.1  # area: engine
 SPEC §4.2  # area: engine
@@ -76,11 +73,3 @@ SPEC §13.1  # area: container
 SPEC §13.2  # area: container
 SPEC §13.3  # area: engine
 SPEC §13.4  # area: container
-SPEC §14  # area: docs
-SPEC §14.1  # area: docs
-SPEC §14.2  # area: docs
-SPEC §14.3  # area: docs
-SPEC §14.4  # area: docs
-SPEC §15  # area: docs
-SPEC §16  # area: docs
-SPEC §17  # area: docs

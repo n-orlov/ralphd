@@ -114,7 +114,6 @@ TREE_WIDE_ALLOWLIST = CLI_SCOPE_ALLOWLIST | frozenset({
     "test_no_transcript_message.py",
     "test_operator_ruling.py",
     "test_reflect_tombstone_cleared.py",
-    "test_rm_force_finishing_docs.py",
     "test_sibling_cleanup_job_safe.py",
     "test_command_surface.py",
     "test_status_health_infra_wait.py",
