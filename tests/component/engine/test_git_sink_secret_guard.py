@@ -1,9 +1,7 @@
 """Task 033 (PRD requirement I.6, filed in `tasks.json` under the label
 "I.5"): the regression-coverage guard for the git-sink bound (#210),
-landed in the `tests/*_guard.py` idiom that `scripts/final_sha_guards.sh`
-discovers by grepping `tests/test_*.py` for a mention of `docs`,
-`artifacts` or `README` as a word -- see that script's own header for the
-discovery rule, and `docs/prds/` for this requirement's own text.
+landed in the `tests/*_guard.py` idiom -- see `docs/prds/` for this requirement's
+own text.
 
 `tests/test_commit_hooks.py` and `tests/test_commit_scan_engine_boundary.py`
 already exercise every layer of this bound in depth (tasks 029-031); this

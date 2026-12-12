@@ -15,8 +15,6 @@ import pytest
 from ralphd.cli.main import RUN_SORT_KEYS, sort_run_rows
 from ralphd.cli.ui_server import run_detail, run_list
 
-pytestmark = pytest.mark.fast
-
 APP_JS = (Path(__file__).resolve().parents[3]
           / "src" / "ralphd" / "cli" / "web" / "app.js")
 

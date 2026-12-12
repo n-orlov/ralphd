@@ -25,8 +25,6 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.state import RunDir
 from tests.conftest import make_supervisor, scripted_supervisor
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 PRICED = "prov/priced-model"
 PRICING = "pricing:\n  models:\n    \"prov/*\": {input: 1.0, output: 2.0}\n"
 

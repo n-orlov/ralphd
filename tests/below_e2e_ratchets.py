@@ -53,11 +53,10 @@ Per ratchet, two files carry the facts, as for the STUB_* ratchet:
 * `tests/data/ratchets/<name>-launch.txt` is the frozen seed: the modules the scan flags at
   the launch tree (the tree before any module moved). Its digest is pinned by the guard.
 * `tests/data/ratchets/<name>-allowlist.txt` is what is exempt now. It starts equal to the
-  seed and only shrinks: every entry is a seed module, or the module the rename map
-  (tests/data/layers/rename-map.json) carries a seed module to.
+  seed and only shrinks: every entry is a seed module.
 
-The rename map moves an entry with its module, so a moved module needs no edit here, and the
-same offence in a module the map does not carry is a new offender.
+Both files are keyed by current module paths. A `git mv` of a listed module renames its line
+in both files in the same commit; the same offence in a module no list names is a new offender.
 """
 
 from __future__ import annotations
@@ -507,24 +506,20 @@ def launch_modules(root: Path, ratchet: Ratchet) -> list[str]:
 
 def ratchet_problems(root: Path, ratchet: Ratchet, entries: Iterable[str] | None = None) -> list[str]:
     """Every way the tree at `root` departs from `ratchet`: an offending module that is not
-    allowed (under its own name or through the rename map), an entry whose module left the
-    scan or no longer offends, and an entry that is neither a launch module nor the
-    rename-map image of one."""
+    allowed, an entry whose module left the scan or no longer offends, and an entry that is
+    not a launch module."""
     root = Path(root)
     entries = list(allowlist(root, ratchet) if entries is None else entries)
-    rename_map = tier_layers.load_rename_map(root)
-    launch = launch_modules(root, ratchet)
-    launch_images = set(launch) | {tier_layers.map_id(m, rename_map) for m in launch}
+    launch = set(launch_modules(root, ratchet))
     scanned = set(scanned_modules(root))
     seen = offenders(root, ratchet)
     problems: list[str] = []
-    allowed: dict[str, str] = {}
     for entry in entries:
-        allowed[tier_layers.map_id(entry, rename_map)] = entry
-        if entry not in launch_images:
+        if entry not in launch:
             problems.append(
                 f"{entry}: on the {ratchet.name} allowlist but not a launch module (the list "
                 "only shrinks: an entry is never added)")
+    allowed = set(entries)
     for module, hits in sorted(seen.items()):
         if module in allowed:
             continue
@@ -533,16 +528,15 @@ def ratchet_problems(root: Path, ratchet: Ratchet, entries: Iterable[str] | None
         problems.append(
             f"{module}:{line}: {what}, and the module is not on the {ratchet.name} allowlist "
             f"({ratchet.remedy})")
-    for module, entry in sorted(allowed.items()):
+    for module in sorted(allowed):
         if module in seen:
             continue
-        where = entry if entry == module else f"{entry} (now {module})"
         if module not in scanned:
             problems.append(
-                f"{where}: on the {ratchet.name} allowlist but the module left the scan (moved "
+                f"{module}: on the {ratchet.name} allowlist but the module left the scan (moved "
                 "to tests/e2e/ or deleted): remove the entry")
         else:
             problems.append(
-                f"{where}: on the {ratchet.name} allowlist but the module no longer offends: "
+                f"{module}: on the {ratchet.name} allowlist but the module no longer offends: "
                 "remove the entry")
     return problems

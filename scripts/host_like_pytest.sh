@@ -75,8 +75,8 @@
 # Exit code and stdout/stderr are pytest's own -- pipe to a log and inspect
 # pass/fail/skip counts the normal way.
 #
-# Fast-tier recipe (G.3, task 003): pytest-xdist is a dev dependency
-# (pyproject.toml); the fast tier's own recipe for a loaded parallel run is
+# Parallel recipe (G.3, task 003): pytest-xdist is a dev dependency
+# (pyproject.toml); the recipe for a loaded parallel run is
 # `-n 8 --dist loadfile` -- appended by the caller as extra args to this
 # script, e.g. `scripts/host_like_pytest.sh -m "not docker and not browser"
 # -n 8 --dist loadfile`. `--dist loadfile` keeps every test of one module on

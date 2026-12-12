@@ -10,16 +10,15 @@ literal is only read: the key of `.get(...)`/`.pop(...)`/`getenv(...)`, a subscr
 left side of an `in` test. A dictionary key, a `setenv` or `environ[...] =` target, a
 `-e NAME=value` string and a list of names to scrub all count.
 
-Three files carry the facts:
+Two files carry the facts:
 
 * `tests/data/ratchets/stub-env-launch.txt` is the frozen seed: the test modules that set a
   STUB_* variable at the launch sha. Its digest is pinned by the guard module.
 * `tests/data/ratchets/stub-env-allowlist.txt` is what is exempt now. It starts equal to the
-  seed and may only shrink: every entry must be a seed module, or the module the rename map
-  (tests/data/layers/rename-map.json) carries a seed module to.
-* the rename map moves an entry with its module, so a moved module needs no edit here, and the
-  same content under a name the map does not carry is a new offender. A module split across
-  layers (a `module::name` key) keeps its one entry for every half the map carries it to.
+  seed and may only shrink: every entry must be a seed module.
+* both files are keyed by current module paths: a `git mv` of a listed module renames its line
+  in both files in the same commit, and the same content under a name no list carries is a new
+  offender.
 """
 
 from __future__ import annotations
@@ -110,40 +109,27 @@ def launch_modules(root: Path) -> list[str]:
 
 def stub_env_problems(root: Path, entries: Iterable[str] | None = None) -> list[str]:
     """Every way the tree at `root` departs from the ratchet: a module that sets a STUB_*
-    variable and is not allowed (under its own name or through the rename map), an entry
-    whose module no longer sets one (or no longer exists), and an entry that is neither a
-    launch module nor the rename-map image of one."""
+    variable and is not allowed, an entry whose module no longer sets one (or no longer
+    exists), and an entry that is not a launch module."""
     root = Path(root)
     entries = list(allowlist(root) if entries is None else entries)
-    rename_map = tier_layers.load_rename_map(root)
-    launch = launch_modules(root)
-    launch_images = set(launch) | {tier_layers.map_id(m, rename_map) for m in launch}
+    launch = set(launch_modules(root))
     seen = setters(root)
     problems: list[str] = []
-    allowed: dict[str, str] = {}
-    images: dict[str, set[str]] = {}
     for entry in entries:
-        # A module split across layers is carried to every half the map names: the allowlist
-        # holds the one entry, the offence is the same nodes, and no module is added.
-        images[entry] = {tier_layers.map_id(entry, rename_map),
-                         *tier_layers.split_images(entry, rename_map)}
-        for image in images[entry]:
-            allowed[image] = entry
-        if entry not in launch_images:
+        if entry not in launch:
             problems.append(
                 f"{entry}: on the STUB_* allowlist but not a launch module (the list only "
                 "shrinks: an entry is never added)")
+    allowed = set(entries)
     for module, names in sorted(seen.items()):
         if module in allowed or module in SHIM_PROOF_MODULES:
             continue
         problems.append(
             f"{module}: sets {', '.join(sorted(names))}, and is not on the STUB_* allowlist "
             "(drive mockagent with a scenario instead)")
-    for entry in sorted(images):
-        module = tier_layers.map_id(entry, rename_map)
-        if not images[entry] & set(seen):
-            where = entry if entry == module else f"{entry} (now {module})"
-            problems.append(
-                f"{where}: on the STUB_* allowlist but the module sets no STUB_* variable "
-                "any more (remove the entry)")
+    for entry in sorted(allowed - set(seen)):
+        problems.append(
+            f"{entry}: on the STUB_* allowlist but the module sets no STUB_* variable "
+            "any more (remove the entry)")
     return problems

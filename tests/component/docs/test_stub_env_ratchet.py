@@ -2,8 +2,8 @@
 shrink-only allowlist names it (tests/data/ratchets/stub-env-allowlist.txt).
 
 The real tree is held to it, the allowlist is held to its frozen launch seed, and the guard is
-proven on planted trees: a module that is not on the list, a stale entry, a rename carried by
-the rename map against the same content under a name the map does not carry, and an entry
+proven on planted trees: a module that is not on the list, a stale entry, a moved module whose
+line is renamed in both files, the same content under a name no list carries, and an entry
 that was never a launch module. The names the planted modules set are assembled from two
 halves, so this module itself sets none.
 """
@@ -11,17 +11,16 @@ halves, so this module itself sets none.
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 
 from tests import stub_env_ratchet as ratchet
-from tests import tier_layers
 
 REPO = Path(__file__).resolve().parents[3]
 
-# The frozen seed: the test modules that set a STUB_* variable at the launch sha.
-LAUNCH_SIZE = 136
-LAUNCH_DIGEST = "df2f31dd901e303130bda0aff55c797b5eca820e004b3c78d057a430470ec8c2"
+# The frozen seed: the test modules that set a STUB_* variable at the launch sha, keyed by the
+# module paths of the tree now (a `git mv` of a listed module renames its line in both files).
+LAUNCH_SIZE = 141
+LAUNCH_DIGEST = "30e67ee5b0c8c2a585811111425801cc5f6d6a45dc19c0b82a5d3834bfd66f4d"
 
 VAR = "STUB" + "_PLANTED"
 SETS_IT = f'import os\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setenv("{VAR}", "1")\n'
@@ -37,14 +36,13 @@ def _plant(root: Path, files: dict[str, str]) -> Path:
 
 
 def _tree(root: Path, modules: dict[str, str], allowed: list[str],
-          launch: list[str] | None = None, rename_map: dict[str, str] | None = None) -> Path:
-    """A planted tree: its test modules, its allowlist, a launch seed (default: the allowlist
-    as planted) and a rename map."""
+          launch: list[str] | None = None) -> Path:
+    """A planted tree: its test modules, its allowlist and a launch seed (default: the
+    allowlist as planted)."""
     seed = allowed if launch is None else launch
     files = dict(modules)
     files[f"{ratchet.DATA_DIR}/{ratchet.ALLOWLIST_FILE}"] = "".join(f"{m}\n" for m in allowed)
     files[f"{ratchet.DATA_DIR}/{ratchet.LAUNCH_FILE}"] = "".join(f"{m}\n" for m in seed)
-    files[f"{tier_layers.DATA_DIR}/{tier_layers.RENAME_MAP_FILE}"] = json.dumps(rename_map or {})
     return _plant(root, files)
 
 
@@ -60,13 +58,13 @@ def test_the_launch_seed_is_frozen():
     assert hashlib.sha256(seed.read_bytes()).hexdigest() == LAUNCH_DIGEST
 
 
-def test_the_allowlist_is_a_subset_of_the_seed_through_the_rename_map():
-    rename_map = tier_layers.load_rename_map(REPO)
+def test_the_allowlist_is_a_subset_of_the_seed():
     seed = ratchet.launch_modules(REPO)
-    images = set(seed) | {tier_layers.map_id(m, rename_map) for m in seed}
-    stray = [e for e in ratchet.allowlist(REPO) if e not in images]
+    stray = [e for e in ratchet.allowlist(REPO) if e not in seed]
     assert stray == []
     assert len(ratchet.allowlist(REPO)) <= len(seed)
+    for entry in seed:
+        assert (REPO / entry).is_file(), f"{entry}: a seed line must name a module of the tree"
 
 
 def test_the_shim_proof_module_is_the_only_exemption():
@@ -127,56 +125,50 @@ def test_an_entry_whose_module_is_gone_fails_the_guard(tmp_path):
     assert any("tests/test_gone.py" in p for p in ratchet.stub_env_problems(root))
 
 
-def test_a_rename_carried_by_the_rename_map_passes(tmp_path):
-    root = _tree(tmp_path,
-                 {"tests/component/engine/test_moved.py": SETS_IT},
-                 allowed=["tests/test_old.py"],
-                 rename_map={"tests/test_old.py": "tests/component/engine/test_moved.py"})
+def test_a_moved_module_passes_once_both_lists_carry_its_new_path(tmp_path):
+    root = _tree(tmp_path, {"tests/component/engine/test_moved.py": SETS_IT},
+                 allowed=["tests/component/engine/test_moved.py"])
     assert ratchet.stub_env_problems(root) == []
 
 
-def test_a_module_split_across_layers_keeps_its_one_entry_for_both_halves(tmp_path):
-    root = _tree(tmp_path,
-                 {"tests/component/engine/test_split.py": SETS_IT,
-                  "tests/e2e/test_split_docker.py": SETS_IT},
-                 allowed=["tests/test_split.py"],
-                 rename_map={"tests/test_split.py": "tests/component/engine/test_split.py",
-                             "tests/test_split.py::test_x": "tests/e2e/test_split_docker.py::test_x"})
-    assert ratchet.stub_env_problems(root) == []
-
-
-def test_a_split_entry_is_stale_once_neither_half_sets_a_variable(tmp_path):
-    root = _tree(tmp_path,
-                 {"tests/component/engine/test_split.py": CLEAN,
-                  "tests/e2e/test_split_docker.py": CLEAN},
-                 allowed=["tests/test_split.py"],
-                 rename_map={"tests/test_split.py": "tests/component/engine/test_split.py",
-                             "tests/test_split.py::test_x": "tests/e2e/test_split_docker.py::test_x"})
+def test_a_moved_module_under_its_old_entry_is_a_stale_entry_and_a_new_offender(tmp_path):
+    root = _tree(tmp_path, {"tests/component/engine/test_moved.py": SETS_IT},
+                 allowed=["tests/test_old.py"])
     problems = ratchet.stub_env_problems(root)
-    assert len(problems) == 1 and "sets no STUB_* variable" in problems[0]
+    assert any("tests/component/engine/test_moved.py" in p and "not on the STUB_*" in p
+               for p in problems)
+    assert any("tests/test_old.py" in p and "sets no STUB_* variable" in p for p in problems)
+
+
+def test_a_module_split_across_layers_lists_each_half_that_sets_a_variable(tmp_path):
+    halves = ["tests/component/engine/test_split.py", "tests/e2e/test_split_docker.py"]
+    root = _tree(tmp_path, dict.fromkeys(halves, SETS_IT), allowed=halves)
+    assert ratchet.stub_env_problems(root) == []
+
+
+def test_a_split_half_is_stale_once_it_sets_no_variable(tmp_path):
+    halves = ["tests/component/engine/test_split.py", "tests/e2e/test_split_docker.py"]
+    root = _tree(tmp_path, {halves[0]: CLEAN, halves[1]: SETS_IT}, allowed=halves)
+    problems = ratchet.stub_env_problems(root)
+    assert len(problems) == 1 and halves[0] in problems[0] and "sets no STUB_* variable" in problems[0]
 
 
 def test_a_third_module_beside_a_split_pair_still_fails(tmp_path):
-    root = _tree(tmp_path,
-                 {"tests/component/engine/test_split.py": SETS_IT,
-                  "tests/e2e/test_split_docker.py": SETS_IT,
-                  "tests/e2e/test_third.py": SETS_IT},
-                 allowed=["tests/test_split.py"],
-                 rename_map={"tests/test_split.py": "tests/component/engine/test_split.py",
-                             "tests/test_split.py::test_x": "tests/e2e/test_split_docker.py::test_x"})
+    halves = ["tests/component/engine/test_split.py", "tests/e2e/test_split_docker.py"]
+    root = _tree(tmp_path, {**dict.fromkeys(halves, SETS_IT), "tests/e2e/test_third.py": SETS_IT},
+                 allowed=halves)
     problems = ratchet.stub_env_problems(root)
     assert len(problems) == 1 and "tests/e2e/test_third.py" in problems[0]
 
 
-def test_the_same_content_under_a_new_unmapped_name_fails(tmp_path):
-    root = _tree(tmp_path,
-                 {"tests/component/engine/test_other_name.py": SETS_IT},
-                 allowed=["tests/test_old.py"],
-                 rename_map={"tests/test_old.py": "tests/component/engine/test_moved.py"})
+def test_the_same_content_under_a_new_name_no_list_carries_fails(tmp_path):
+    root = _tree(tmp_path, {"tests/component/engine/test_other_name.py": SETS_IT},
+                 allowed=["tests/component/engine/test_moved.py"])
     problems = ratchet.stub_env_problems(root)
     assert any("tests/component/engine/test_other_name.py" in p and "not on the STUB_*" in p
                for p in problems)
-    assert any("tests/test_old.py" in p and "sets no STUB_* variable" in p for p in problems)
+    assert any("tests/component/engine/test_moved.py" in p and "sets no STUB_* variable" in p
+               for p in problems)
 
 
 def test_an_entry_that_was_never_a_launch_module_fails(tmp_path):

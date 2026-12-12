@@ -12,8 +12,6 @@ import pytest
 
 import ralphd
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 ROOT = Path(__file__).resolve().parent.parent.parent
 RELEASE = "0.41.0"
 

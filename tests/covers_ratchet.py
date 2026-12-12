@@ -9,8 +9,7 @@ its guard").
   is `SPEC §4.2`.
 * An owner is a test module that applies `covers("<clause>")` (tests/covers.py) without
   `reference=True`, found on the syntax tree (a decorator, `pytestmark`, `marks=`). The
-  layer of an owner is its module's layer after the rename map (`flat` while the module has
-  not moved).
+  layer of an owner is its module's layer, from its directory.
 * A clause with owners at two different layers fails. A `reference=True` use is not an owner,
   at any layer, so a higher layer can point at a clause a lower layer owns.
 * A `SPEC §` clause no heading carries fails (a typo or a removed section). Any other clause
@@ -96,8 +95,8 @@ def all_uses(root: Path) -> list[Use]:
     return uses
 
 
-def layer_after_move(module: str, rename_map: dict[str, str]) -> str:
-    return tier_layers.layer_of(tier_layers.map_id(module, rename_map)) or "flat"
+def layer_of_module(module: str) -> str:
+    return tier_layers.layer_of(module) or "flat"
 
 
 def _lines(root: Path, name: str) -> list[str]:
@@ -114,11 +113,10 @@ def launch_clauses(root: Path) -> list[str]:
 
 def owners(root: Path) -> dict[str, dict[str, set[str]]]:
     """clause -> layer -> the modules owning it there."""
-    rename_map = tier_layers.load_rename_map(Path(root))
     found: dict[str, dict[str, set[str]]] = {}
     for use in all_uses(root):
         if not use.reference:
-            layer = layer_after_move(use.module, rename_map)
+            layer = layer_of_module(use.module)
             found.setdefault(use.clause, {}).setdefault(layer, set()).add(use.module)
     return found
 

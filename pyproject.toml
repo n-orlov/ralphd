@@ -99,8 +99,6 @@ timeout_method = "thread"
 markers = [
     "browser: playwright-cli browser e2e tests for the hub (skip cleanly if playwright-cli is absent)",
     "docker: docker-sibling container-level e2e tests (skip cleanly if the docker socket is absent)",
-    "smoke: the per-task tier (task 004, G.8) -- in-process engine flows, in-process CLI, in-process hub, docs-against-code checks; no real engine/ralphctl process. Applied by derivation in tests/conftest.py, budget in docs/testing.md",
-    "fast: the final-sha tier (task 004, G.8) -- smoke plus the stub-pi flows and the process-boundary CLI tests; everything outside the nightly docker/browser/dev-layout lanes. Applied by derivation in tests/conftest.py, budget in docs/testing.md",
     "unit: layer marker, applied at collection from tests/unit/ alone (tests/conftest.py); a module there passes the unit boundary. Never set by hand: the layout guard fails a marker that contradicts the directory. docs/testing.md",
     "component: layer marker, applied at collection from tests/component/<area>/ alone (tests/conftest.py); the in-process and stubbed-boundary tests of one area. Never set by hand. docs/testing.md",
     "e2e: layer marker, applied at collection from tests/e2e/ alone (tests/conftest.py); real processes, real docker, a real browser (browser tests also carry `browser`). Never set by hand. docs/testing.md",
@@ -108,5 +106,5 @@ markers = [
     "real_backoff: opt-out from tests/conftest.py's autouse class-level LoopSupervisor._wait_out_backoff stub (task 047, B.4 cure) -- used only by the three PRD-named modules that test the backoff/retry schedule itself.",
     "ambient: opts an e2e test out of the hermetic environment fixture in tests/conftest.py (its real $HOME, the lane's RALPHD_* variables and the notifier URL stay visible). Only tests under tests/e2e/ may carry it: below e2e the fixture ignores it and the guard in tests/component/docs/test_hermetic_environment.py fails the module. docs/testing.md",
     "gate: an e2e node that runs in the pull-request gate (the `e2e and gate` lane) rather than only in the full matrix. Set by hand on the node or module, only together with the e2e layer; docs/testing.md",
-    "nightly: this individual node belongs in the nightly lane, not fast/smoke -- applied directly to a node (task 048, B.5 follow-on), never derived, unlike docker/browser/dev-layout",
+    "nightly: this individual node belongs in the nightly lane, not the default selection -- applied directly to a node, never derived, unlike the layer markers",
 ]

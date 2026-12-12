@@ -326,7 +326,7 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
     # applies each `-m` expression to those names here.
     #
     # The suite's one shared collection now: tests/tier_layers.collect_membership is the cached
-    # `--collect-only` session (tests/tier_dump.py) the shim guard, the tier budgets, the shard
+    # `--collect-only` session (tests/tier_dump.py) the tier budgets, the shard
     # plan and the gate guard already read. This node used to start a second whole-tree
     # collection of its own under a private 60 s cap, which a loaded single-agent default build
     # crossed (branch build 19, component-05). The markers it reports are the tier and layer

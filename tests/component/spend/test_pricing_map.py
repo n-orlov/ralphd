@@ -45,7 +45,7 @@ __all__ = ["ctl", "engine_factory", "unix_sock"]
 # named once. The black-box node below drives a six-iteration `STUB_SLEEP`-less
 # stub run and needs 0.67 s of `call` time when it runs alone (measured at this
 # tree, `--durations`, both parametrizations 0.67 s) -- but its wait used to be
-# a bare `timeout=60`, and under `-m fast -n 8 --dist loadfile` that expired:
+# a bare `timeout=60`, and under `-n 8 --dist loadfile` that expired:
 # one red in the fast lane at code sha `f6781b15`, `--durations` recording
 # `60.00s call` plus the fixture's `10.00s teardown` to kill the child. Same
 # shape as the two engine-exit waits cured in `f6781b15` itself. 180 s is ~270x

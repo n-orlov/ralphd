@@ -1,9 +1,9 @@
-"""A collect-only plugin: write every collected node's tier and layer markers to
+"""A collect-only plugin: write every collected node's lane and layer markers to
 the JSON file named by RALPHD_TIER_DUMP, and/or the node ids that carry the
 `ambient` marker to the JSON file named by RALPHD_AMBIENT_DUMP, and/or every collected node's layer
 markers to the JSON file named by RALPHD_LAYER_DUMP (both written at session finish, from the
 markers as they stand after every collection hook has run). Loaded with
-`-p tier_dump` by tests/tier_layers.py, so the shim guard, the layer ceilings and
+`-p tier_dump` by tests/tier_layers.py, so the shard plan, the layer ceilings and
 the ambient marker guard and the layout guard read markers from a real collection instead of
 re-deriving them."""
 
@@ -14,7 +14,7 @@ import os
 
 import pytest
 
-_NAMES = {"smoke", "fast", "docker", "browser", "nightly", "unit", "component", "e2e", "gate"}
+_NAMES = {"docker", "browser", "nightly", "unit", "component", "e2e", "gate"}
 _LAYERS = {"unit", "component", "e2e"}
 
 

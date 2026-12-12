@@ -63,7 +63,7 @@ def test_infra_passes_first_time():
 
 
 def _run_child(pytester, module: str = _MODULE) -> Path:
-    pytester.makeini("[pytest]\nmarkers =\n    fast: tier\n    smoke: tier\n")
+    pytester.makeini("[pytest]\nmarkers =\n    docker: lane\n    browser: lane\n    nightly: lane\n")
     pytester.makeconftest(
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"
@@ -114,9 +114,9 @@ def test_the_step_summary_and_the_results_agree_that_no_node_is_flaky(pytester):
     results = _run_child(pytester)
     summary = subprocess.run([sys.executable, str(SUMMARY), str(results)],
                              capture_output=True, text=True, check=True).stdout
-    # smoke tier: 5 tests; passed = ordinary, first_time; failed = infra_once, infra_twice,
-    # ordinary_failure; flaky = 0, and no node is listed with more than one attempt
-    assert "| smoke | 2 | 3 | 0 | 0 |" in summary, summary
+    # a module outside the layer directories reports as `other`: 5 tests; passed = ordinary,
+    # first_time; failed = infra_once, infra_twice, ordinary_failure; flaky = 0, and no node is listed with more than one attempt
+    assert "| other | 2 | 3 | 0 | 0 |" in summary, summary
     assert "flaky" not in summary.replace("| flaky |", ""), summary
     assert "attempts" not in summary, summary
     flaky_in_results = sorted(name for name, group in _attempts(results).items()

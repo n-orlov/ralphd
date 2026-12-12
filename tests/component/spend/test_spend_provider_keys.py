@@ -13,8 +13,6 @@ from tests.component.spend.test_spend_provider_enforcement import _direct, _even
 
 from ralphd.engine.spend_caps import CAP_KEYS, SpendCapError, check_key
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 OPENAI = "aigw-openai"
 MODEL = f"{OPENAI}/model-a"
 PRICING = f"pricing:\n  models:\n    \"{OPENAI}/*\": {{input: 1.0, output: 2.0}}\n"

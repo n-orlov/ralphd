@@ -221,7 +221,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 TESTS_DIR = REPO_ROOT / "tests"
-FLOWS_DIR = TESTS_DIR / "flows"
 
 # The PRD's own three exempt modules (B.4): these test the backoff/retry
 # schedule itself and are allowed to leave `_wait_out_backoff` real (via the
@@ -242,23 +241,12 @@ _LIVERUN_BYPASS_RE = re.compile(r"LiveRun\.__new__\(")
 _JOB_YAML_LITERAL_RE = re.compile(r"[\"']job\.yaml[\"']")
 
 
-def _moved_modules() -> list[Path]:
-    """The modules this scan covered while they were flat, at the path the
-    rename map moved them to (tests/data/layers/rename-map.json): moving a
-    module never takes it out of this scan, and a module added under a layer
-    directory since the launch is not put into it."""
-    from tests import tier_layers
-    rename_map = tier_layers.load_rename_map(TESTS_DIR.parent)
-    return sorted(TESTS_DIR.parent / new for new in rename_map.values()
-                  if "::" not in new and new.endswith(".py"))
-
-
 def _all_files() -> list[Path]:
-    """Every `tests/test_*.py` and `tests/flows/test_*.py` module, this
-    checker's own module excluded (its synthetic snippets below are literal
-    violation SHAPES on purpose and would otherwise flag themselves)."""
-    files = sorted(TESTS_DIR.glob("test_*.py")) + sorted(FLOWS_DIR.glob("test_*.py"))
-    files += _moved_modules()
+    """Every test module of the tree, this checker's own module excluded (its synthetic
+    snippets below are literal violation SHAPES on purpose and would otherwise flag
+    themselves)."""
+    from tests import tier_layers
+    files = [REPO_ROOT / rel for rel in tier_layers.list_test_modules(REPO_ROOT)]
     return [f for f in files if f.name != Path(__file__).name]
 
 
@@ -302,7 +290,7 @@ _REAL_BACKOFF_MARK_RE = re.compile(r"pytest\.mark\.real_backoff")
 
 
 def test_exempt_modules_are_the_prds_named_three_and_carry_the_marker():
-    names = {p.name for p in TESTS_DIR.glob("test_*.py")} | {p.name for p in _moved_modules()}
+    names = {p.name for p in _all_files()}
     for exempt in EXEMPT_MODULES:
         assert exempt in names, f"exempt module {exempt} no longer exists on disk"
     assert EXEMPT_MODULES == {
@@ -420,7 +408,7 @@ NONZERO_BACKOFF_ALLOWLIST = {
         "stub cannot reach a spawned process, so proving the number booked "
         "matches the schedule configured needs a real, small wait; every "
         "schedule that would run longer is already `@pytest.mark.nightly`, "
-        "out of this fast-tier scan's own -m fast selection",
+        "out of the default selection",
     "test_flow_crash_resume_refunds.py":
         "the same infra-retry-ladder subject as test_flow_infra_ladder.py "
         "(task 016, requirement C.5), here combined with the crash/resume "

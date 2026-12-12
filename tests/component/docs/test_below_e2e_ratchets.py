@@ -6,15 +6,14 @@ The real tree is held to both, each allowlist is held to its frozen launch seed,
 shown to cover tests/unit/ and tests/component/ and leave tests/e2e/ out, and both ratchets are proven on
 planted trees: a new offender module, a stale entry (module deleted, moved to tests/e2e/ or
 cleaned), an entry that was never a launch module, and a `git mv` of an allowlisted offender
-into tests/component/<area>/ carried by the rename map against a new module with the same
-offence. The planted sources are strings, so this module itself offends in neither way.
+into tests/component/<area>/ that re-keys the allowlist and the seed in the same commit,
+against a new module with the same offence. The planted sources are strings, so this module itself offends in neither way.
 """
 
 from __future__ import annotations
 
 import ast
 import hashlib
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -26,10 +25,11 @@ from tests import tier_layers
 
 REPO = Path(__file__).resolve().parents[3]
 
-# The frozen seeds: the modules each ratchet flags at the launch tree.
+# The frozen seeds: the modules each ratchet flags at the launch tree, keyed by the module paths
+# of the tree now. A `git mv` of a listed module re-keys its line here and in the allowlist.
 LAUNCH = {
-    "fake-clock": (106, "4c6504fdd26b19d12431c58d3466dc7131d52420b3d2335ee0bfec6146b65d23"),
-    "nested-pytest": (13, "6901abfbe29d1458872bd3c15a85979e0b178846a0ba2036963f9ca234267d98"),
+    "fake-clock": (93, "ae61c1c21a90ca2c927b10d1d6e193e5d3f248bca500006bc110580af4778a0d"),
+    "nested-pytest": (12, "7d8ff4ab34629ee16220c8574529d217e2a31b66b719413dd1382cdf50cc56fb"),
 }
 
 OFFENCE = {
@@ -44,13 +44,11 @@ NAMES = sorted(BY_NAME)
 
 
 def _tree(root: Path, modules: dict[str, str], allowed: list[str], ratchet: str, *,
-          launch: list[str] | None = None,
-          rename_map: dict[str, str] | None = None) -> Path:
-    """A planted tree: its test modules, one ratchet's
-    allowlist and launch seed (default: the allowlist as planted) and a rename map."""
+          launch: list[str] | None = None) -> Path:
+    """A planted tree: its test modules, one ratchet's allowlist and launch seed (default: the
+    allowlist as planted)."""
     spec = BY_NAME[ratchet]
     files = dict(modules)
-    files[f"{tier_layers.DATA_DIR}/{tier_layers.RENAME_MAP_FILE}"] = json.dumps(rename_map or {})
     files[f"{ratchets.DATA_DIR}/{spec.allowlist_file}"] = "".join(f"{m}\n" for m in allowed)
     files[f"{ratchets.DATA_DIR}/{spec.launch_file}"] = "".join(f"{m}\n" for m in (allowed if launch is None else launch))
     for rel, text in files.items():
@@ -80,33 +78,23 @@ def test_the_launch_seed_is_frozen(ratchet):
 
 
 @pytest.mark.parametrize("ratchet", NAMES)
-def test_the_allowlist_is_a_subset_of_the_seed_through_the_rename_map(ratchet):
+def test_the_allowlist_is_a_subset_of_the_seed(ratchet):
     spec = BY_NAME[ratchet]
-    rename_map = tier_layers.load_rename_map(REPO)
     seed = ratchets.launch_modules(REPO, spec)
-    images = set(seed) | {tier_layers.map_id(m, rename_map) for m in seed}
     entries = ratchets.allowlist(REPO, spec)
-    assert [e for e in entries if e not in images] == []
+    assert [e for e in entries if e not in seed] == []
     assert len(entries) <= len(seed)
+    for entry in seed:
+        assert (REPO / entry).is_file(), f"{entry}: a seed line must name a module of the tree"
 
 
 def test_the_scan_covers_the_layers_below_e2e_and_leaves_e2e_out():
-    """The modules holding a `docker` or `browser` reference node are tests/e2e/ modules now
-    (or have been split so their other nodes sit below), and a module under tests/e2e/ is
-    outside the scan together with its entry."""
-    rename_map = tier_layers.load_rename_map(REPO)
-    reference = {
-        tier_layers.map_id(node, rename_map).split("::", 1)[0]
-        for marker in ("docker", "browser")
-        for node in tier_layers.reference_ids(REPO)[marker]}
-    # 37: the hub's browser tests are three modules since the extended shard split
-    assert len(reference) == 37
-    assert {tier_layers.layer_of(m) for m in reference} == {"e2e"}
+    """A module under tests/e2e/ is outside the scan together with its entry."""
     scanned = set(ratchets.scanned_modules(REPO))
     assert not {m for m in scanned if tier_layers.layer_of(m) == "e2e"}
     assert scanned == {m for m in tier_layers.list_test_modules(REPO)
                        if tier_layers.layer_of(m) in ("unit", "component")}
-    assert reference <= set(tier_layers.list_test_modules(REPO))
+    assert any(tier_layers.layer_of(m) == "e2e" for m in tier_layers.list_test_modules(REPO))
 
 
 # --- what counts ------------------------------------------------------------
@@ -611,8 +599,7 @@ def test_a_stale_entry_whose_module_was_deleted_fails(tmp_path, ratchet):
 
 @pytest.mark.parametrize("ratchet", NAMES)
 def test_a_stale_entry_whose_module_moved_to_e2e_fails(tmp_path, ratchet):
-    _tree(tmp_path, {"tests/e2e/test_old.py": OFFENCE[ratchet]}, ["tests/component/engine/test_old.py"], ratchet,
-          rename_map={"tests/component/engine/test_old.py": "tests/e2e/test_old.py"})
+    _tree(tmp_path, {"tests/e2e/test_old.py": OFFENCE[ratchet]}, ["tests/component/engine/test_old.py"], ratchet)
     problems = _problems(tmp_path, ratchet)
     assert len(problems) == 1, problems
     assert "left the scan" in problems[0] and "moved to tests/e2e/" in problems[0]
@@ -634,11 +621,12 @@ def test_an_entry_that_was_never_a_launch_module_fails(tmp_path, ratchet):
 
 
 @pytest.mark.parametrize("ratchet", NAMES)
-def test_a_git_mv_of_an_allowlisted_offender_into_a_component_area_passes_through_the_rename_map(
-        tmp_path, ratchet):
-    """The entry is keyed by the launch path: the module moves with `git mv`, the rename map
-    carries the entry, and a new module with the same offence is still refused."""
+def test_a_git_mv_of_an_allowlisted_offender_re_keys_both_lists_in_the_same_commit(tmp_path, ratchet):
+    """The module moves with `git mv`: until its line is renamed in the allowlist and the seed
+    the move reads as a stale entry plus a new offender, and a new module with the same offence
+    is refused after it."""
     old, new = "tests/unit/test_old.py", "tests/component/engine/test_old.py"
+    spec = BY_NAME[ratchet]
     _tree(tmp_path, {old: OFFENCE[ratchet]}, [old], ratchet)
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
     subprocess.run([*git, "init", "-q"], cwd=tmp_path, check=True)
@@ -646,12 +634,11 @@ def test_a_git_mv_of_an_allowlisted_offender_into_a_component_area_passes_throug
     (tmp_path / new).parent.mkdir(parents=True)
     subprocess.run([*git, "mv", old, new], cwd=tmp_path, check=True)
 
-    # The module moved and nothing else was edited: the allowlist still
-    # names the launch path. Unmapped, the move reads as a stale entry plus a new offender.
-    unmapped = _problems(tmp_path, ratchet)
-    assert len(unmapped) == 2, unmapped
+    moved_only = _problems(tmp_path, ratchet)
+    assert len(moved_only) == 2, moved_only
 
-    (tmp_path / tier_layers.DATA_DIR / tier_layers.RENAME_MAP_FILE).write_text(json.dumps({old: new}))
+    for name in (spec.allowlist_file, spec.launch_file):
+        (tmp_path / ratchets.DATA_DIR / name).write_text(f"{new}\n")
     assert _problems(tmp_path, ratchet) == []
 
     (tmp_path / "tests/component/engine/test_new.py").write_text(OFFENCE[ratchet])

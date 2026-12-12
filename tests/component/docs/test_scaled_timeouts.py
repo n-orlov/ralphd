@@ -142,7 +142,7 @@ def test_the_pytest_timeout_bound_follows_the_scale():
 
 
 # --- the runtime backstop: the deadline pytest-timeout resolves, however the mark was spelt ---------
-# The source guard in test_tier_shim_guard.py reads `pytest.mark.timeout(...)` spellings; an alias
+# The source guard in test_collection_timeout_guard.py reads `pytest.mark.timeout(...)` spellings; an alias
 # (`from pytest import mark as m`), a computed attribute or a `pytest.param(marks=...)` reaches the
 # same marker without that spelling. tests/conftest.py's setup report hook asks pytest-timeout itself
 # for the item's settings, so below e2e a node whose effective bound exceeds its lane's (pyproject's
@@ -365,7 +365,7 @@ def test_the_runtime_backstop_judges_an_interval_timer_re_armed_wider_after_the_
 
 @pytest.mark.parametrize("name", sorted(WIDENING_SPELLINGS))
 def test_the_runtime_backstop_fails_a_widened_deadline_below_e2e_however_it_is_spelt(pytester, monkeypatch, name):
-    from tests.component.docs.test_tier_shim_guard import collection_timeout_problems
+    from tests.component.docs.test_collection_timeout_guard import collection_timeout_problems
     _at_scale_one(monkeypatch)
     where = "tests/component/engine/test_planted_widening.py"
     _plant(pytester, where, WIDENING_SPELLINGS[name])

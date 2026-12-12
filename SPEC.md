@@ -9492,7 +9492,7 @@ expensive to rediscover.
 ```
 pip install -e '.[dev]'
 pytest                                    # everything available
-pytest -m 'not docker and not browser'    # the fast tier
+pytest -m 'not docker and not browser'    # everything outside the lanes
 pytest -m docker                          # needs a reachable docker socket
 pytest -m browser                         # needs playwright-cli on PATH
 ruff check .                              # line-length 100, target py311
@@ -9505,7 +9505,7 @@ need no decorator. There are no `addopts` and no deselection by default:
 suite whose heavyweight tiers skip themselves when unavailable.
 
 Cost, measured: the committed full-suite log records `802 passed … 864.50s` —
-a little over 800 items in about fourteen and a half minutes. The fast tier is a
+a little over 800 items in about fourteen and a half minutes. A run outside the lanes is a
 few minutes; the pure-unit and consistency modules are effectively free and are
 the right thing to run on every edit. There is no CI: the suite runs locally,
 and inside the loop itself on a self-hosted job.

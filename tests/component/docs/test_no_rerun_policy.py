@@ -49,7 +49,7 @@ def _child(pytester, *, module_marks: str = "", class_marks: str = "",
     else:
         node = f"{func_marks}def test_node():\n{body}"
     src = f"import pytest\nfrom pathlib import Path\n{module_marks}\n{node}"
-    pytester.makeini("[pytest]\nmarkers =\n    fast: tier\n    smoke: tier\n")
+    pytester.makeini("[pytest]\nmarkers =\n    docker: lane\n    browser: lane\n    nightly: lane\n")
     pytester.makeconftest(
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"

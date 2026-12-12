@@ -403,20 +403,11 @@ def _doc_section(text: str, heading: str) -> str:
 # the check -- not the reader -- catches it.
 DOC_CLAIMS = ("show", "apply", "--yes", "--target", "**All-or-nothing",
               "content hash", "@@", "Exit codes", "`0`", "`1`", "`2`", "`3`",
-              "nothing written", "tests/test_cli_suggestions_verb.py")
-
-
-def _cited(claim: str) -> str:
-    """What the docs must say for `claim`: a `tests/...` claim is a launch path (it names the
-    node id, which the shim keeps), and the docs cite the module where it lives now."""
-    if not claim.startswith("tests/"):
-        return claim
-    from tests import tier_layers
-    return tier_layers.map_id(claim, tier_layers.load_rename_map(REPO))
+              "nothing written", "tests/unit/test_cli_suggestions_verb.py")
 
 
 def _doc_problems(section: str) -> list[str]:
-    return [claim for claim in DOC_CLAIMS if _cited(claim) not in section]
+    return [claim for claim in DOC_CLAIMS if claim not in section]
 
 
 def test_docs_cli_documents_the_verb_its_act_and_its_exit_codes():
@@ -431,7 +422,7 @@ def test_the_doc_section_check_catches_every_dropped_claim(claim):
     """The mutation case, one row per promise: a section that stops saying it
     fails this module, so the docs cannot quietly fall behind the verb."""
     section = _doc_section(CLI_DOC.read_text(), DOC_SECTION)
-    mutated = section.replace(_cited(claim), "")
+    mutated = section.replace(claim, "")
     assert _doc_problems(mutated) == [claim], mutated
 
 

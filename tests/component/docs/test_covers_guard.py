@@ -12,14 +12,12 @@ reference that is not an owner, a typo'd clause and a stale baseline entry.
 from __future__ import annotations
 
 import hashlib
-import json
 import tomllib
 from pathlib import Path
 
 import pytest
 
 from tests import covers_ratchet as guard
-from tests import tier_layers
 
 pytest_plugins = ["pytester"]
 
@@ -37,10 +35,9 @@ CLAUSES = ["SPEC §1", "SPEC §4", "SPEC §4.1", "SPEC §4.2", "SPEC §4.2.1"]
 
 
 def _tree(root: Path, modules: dict[str, str], baseline: list[str], *, launch: list[str] | None = None,
-          rename_map: dict[str, str] | None = None, spec: str = SPEC) -> Path:
+          spec: str = SPEC) -> Path:
     files = dict(modules)
     files[guard.SPEC_FILE] = spec
-    files[f"{tier_layers.DATA_DIR}/{tier_layers.RENAME_MAP_FILE}"] = json.dumps(rename_map or {})
     files[f"{guard.DATA_DIR}/{guard.BASELINE_FILE}"] = "".join(f"{c}\n" for c in baseline)
     files[f"{guard.DATA_DIR}/{guard.LAUNCH_FILE}"] = "".join(f"{c}\n" for c in (baseline if launch is None else launch))
     for rel, text in files.items():
@@ -180,14 +177,6 @@ def test_a_reference_alone_leaves_the_clause_unowned(tmp_path):
           launch=CLAUSES)
     problems = guard.covers_problems(tmp_path)
     assert len(problems) == 1 and problems[0].startswith("SPEC §4.1 (Phases): no test owns it")
-
-
-def test_a_flat_module_and_the_layer_it_moves_to_are_one_owner_through_the_rename_map(tmp_path):
-    _tree(tmp_path, {
-        "tests/component/engine/test_a.py": _owner("SPEC §4.1"),
-        "tests/test_b.py": _owner("SPEC §4.1"),
-    }, _all_but("SPEC §4.1"), launch=CLAUSES, rename_map={"tests/test_b.py": "tests/component/hub/test_b.py"})
-    assert guard.covers_problems(tmp_path) == []
 
 
 def test_a_flat_owner_and_a_component_owner_are_two_layers(tmp_path):

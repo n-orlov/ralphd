@@ -16,8 +16,6 @@ from tests.component.cli.test_cli_docker import Ctl
 
 from tests.component.spend import test_spend_provider_enforcement as enf
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 WORDS = ["0", "none", "NONE"]
 
 

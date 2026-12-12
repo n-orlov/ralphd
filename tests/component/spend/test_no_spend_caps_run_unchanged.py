@@ -57,8 +57,6 @@ from ralphd.engine.spend_caps import run_entries
 from ralphd.engine.state import RunDir
 from tests.conftest import make_supervisor
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 __all__ = ["ctl", "unix_sock"]
 
 # the events 0.38 added on top of 0.37's, none of them spend related

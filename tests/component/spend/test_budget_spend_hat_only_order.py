@@ -11,8 +11,6 @@ from ralphd.engine import spend_caps
 from tests.component.spend import test_spend_provider_enforcement as enf
 from tests.component.spend.test_budget_spend_provider import AIGW, PRICED, UNPRICED, _budget_events, _patch
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 LEVELS = ["overall", "per_approach"]
 BASE = enf._CFG["iterations"]
 

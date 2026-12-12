@@ -57,7 +57,7 @@ def test_infra_passes_first_time():
 '''
 
 def _run_child(pytester, module: str = _MODULE) -> Path:
-    pytester.makeini("[pytest]\nmarkers =\n    fast: tier\n    smoke: tier\n")
+    pytester.makeini("[pytest]\nmarkers =\n    docker: lane\n    browser: lane\n    nightly: lane\n")
     pytester.makeconftest(
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"

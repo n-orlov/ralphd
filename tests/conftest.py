@@ -7,10 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import json
 import os
-import re
 import shutil
 import signal
 import site
@@ -348,68 +346,27 @@ def pytest_configure(config):
     problem = _startup_error(_INTERPRETER_DIR, os.environ)
     if problem:
         raise pytest.UsageError(problem)
-    # Task 048 (B.5 follow-on): moves an individual node (never a whole
-    # module -- `real_backoff` already marks those three modules, and this
-    # is deliberately narrower) out of `fast`/`smoke` into the nightly lane,
-    # for a node that is inherently slow rather than merely unoptimised.
-    # `pytest_collection_modifyitems` below honours it exactly like
-    # `docker`/`browser`.
+    # The nightly lane's own marker: an individual node (never a whole
+    # module) that is inherently slow belongs in the nightly lane, and
+    # `pytest_collection_modifyitems` below gives it the lane's bound exactly
+    # like `docker`/`browser`.
     config.addinivalue_line(
         "markers",
-        "nightly: this individual node belongs in the nightly lane, not "
-        "fast/smoke -- applied directly to a node (task 048), never "
-        "derived, unlike docker/browser/dev-layout",
+        "nightly: this individual node belongs in the nightly lane, not the "
+        "default selection -- applied directly to a node, never derived, unlike "
+        "the layer markers",
     )
     register_timer_guard(config)
 
 
-# --- the smoke and fast tiers (task 004, requirement G.8) ------------------
-# docs/test-suite-audit.md § 5(d) "Tiers" names three lanes by CONTENTS, not
-# by module list:
-#
-#   smoke   in-process engine flows (LoopSupervisor + scripted attempts,
-#           backoffs stubbed), CLI in-process, hub in-process, docs checks
-#   fast    smoke + the stub-pi flows + process-boundary CLI tests
-#   nightly the docker tier, the browser tier, the two dev-layout modes
-#
-# So membership is DERIVED here, exactly as `scripts/final_sha_guards.sh`
-# derives its guard subset -- never enumerated. A hand-typed module list is
-# the v0.13 failure mode this repo already paid for once (see that script's
-# header): the list omits a module, the omission is invisible, and a new
-# module added tomorrow silently belongs to no tier. With a derivation, a
-# module written after this comment lands in the right tier the first time
-# it is collected.
-#
-# The rules, in order:
-#   - an item carrying `docker` or `browser` is nightly: neither `smoke` nor
-#     `fast` (the two markers this suite already had, unchanged);
-#   - everything else is `fast`;
-#   - a `fast` item is ALSO `smoke` unless its module spawns a real engine
-#     or a real `ralphctl`/console-script process, i.e. unless its own
-#     source names one of the process-boundary helpers below (the `live`
-#     fixture is named by its CALL, `live(`, because a fixture arrives as a
-#     bare parameter name that a docstring could also mention). Those spawns
-#     are the whole difference between the two tiers in the audit's table
-#     ("smoke + the stub-pi flows + process-boundary CLI tests"), and they
-#     are what the 981 s serial fast tier spends ~75 % of its wall clock on
-#     (audit § 2). A nested `pytest --collect-only` is deliberately NOT in
-#     this list: it spawns no engine, so it stays in `smoke`.
-_PROCESS_BOUNDARY_RE = re.compile(
-    r"""
-      \bLiveRun\b          # the shared real-engine harness (task 021 folded EngineProc in)
-    | \bEngineProc\b       # its pre-task-021 spelling, so an old module still sorts right
-    | \bengine_factory\b   # the registry-less LiveRun factory fixture
-    | \blive\(            # the registry LiveRun factory fixture, called
-    | \bRALPHCTL\b         # a real `ralphctl` subprocess
-    | \bRALPHD_ENGINE\b    # a real `ralphd-engine` subprocess
-    | host_like_           # the bash `scripts/host_like_*.sh` runs
-    """,
-    re.VERBOSE,
-)
+# --- the lanes: layer, area and lane markers ----------------------------------
+# A node's layer comes from its directory (`tests.tier_layers.layer_of`) and is stamped
+# at collection; `docker`, `browser` and `nightly` are applied by hand to the nodes that
+# need them. There is no derived tier: a selection names a layer, an area or a lane.
 
 # The nightly-lane per-node bound, in seconds (#203 follow-up).
 #
-# `pyproject.toml` sets a GLOBAL `timeout = 120`, sized for the fast tier whose
+# `pyproject.toml` sets a GLOBAL `timeout = 120`, sized for the default selection whose
 # slowest real node measured 11.19 s. That bound is wrong for this lane by an
 # order of magnitude and it broke it: `heavy`'s docker tier builds real images
 # and its browser tier drives a real Chrome, so a 120 s node bound fired inside
@@ -425,7 +382,7 @@ _NIGHTLY_LANE_TIMEOUT_S = 1200
 
 
 def _apply_nightly_lane_timeout(item) -> None:
-    """Give a nightly-lane node the lane's bound instead of the fast tier's.
+    """Give a nightly-lane node the lane's bound instead of the default selection's.
 
     An explicit `@pytest.mark.timeout(N)` on the node or its module always
     wins: a test that has already stated its own bound has said something more
@@ -442,32 +399,15 @@ def _apply_nightly_lane_timeout(item) -> None:
 _LANE_BOUND_KEY = pytest.StashKey[float]()
 
 
-@functools.lru_cache(maxsize=None)
-def _module_is_in_process(path: str) -> bool:
-    """True when this test module never spawns a real engine/CLI process, so
-    its tests belong to the `smoke` tier as well as to `fast`."""
-    try:
-        source = Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    return _PROCESS_BOUNDARY_RE.search(source) is None
-
-
 def _tier_of(item) -> str:
-    """The tier a collected item reports under: `smoke`, `fast`, `docker` or
-    `browser` (the CI jobs' own names). A node in the nightly lane that is
-    neither docker nor browser (a `nightly` marker, a nightly module) reports
-    as `nightly`."""
+    """The Allure parent suite of a collected item: `docker`, `browser` or
+    `nightly` for a node of one of those lanes, else its layer (`unit`,
+    `component` or `e2e`, from its directory), else `other`."""
     keywords = item.keywords
-    if "docker" in keywords:
-        return "docker"
-    if "browser" in keywords:
-        return "browser"
-    if item.get_closest_marker("smoke") is not None:
-        return "smoke"
-    if item.get_closest_marker("fast") is not None:
-        return "fast"
-    return "nightly"
+    for lane in ("docker", "browser", "nightly"):
+        if lane in keywords:
+            return lane
+    return _tier_layers.layer_of(item.nodeid) or "other"
 
 
 def _label_for_allure(item) -> None:
@@ -487,87 +427,18 @@ def _label_for_allure(item) -> None:
         item.add_marker(pytest.mark.allure_label(module, label_type="suite"))
 
 
-_TIER_MARKS = ("smoke", "fast")
-
-
-def _push_tier_marks_down_to_items(items) -> None:
-    """Move every `smoke`/`fast` marker a module, class or package carries
-    onto the items under it, so the shim can drop one item's source tier
-    marker without touching its siblings (a parent node's markers are shared
-    by every item below it, and `-m` reads them through `iter_markers`)."""
-    parents = {}
-    inherited = []
-    for item in items:
-        marks = []
-        for node in item.listchain()[:-1]:
-            if any(m.name in _TIER_MARKS for m in node.own_markers):
-                parents[id(node)] = node
-                marks.extend(m for m in node.own_markers if m.name in _TIER_MARKS)
-        inherited.append(marks)
-    for node in parents.values():
-        node.own_markers[:] = [m for m in node.own_markers if m.name not in _TIER_MARKS]
-    for item, marks in zip(items, inherited, strict=True):
-        item.own_markers.extend(marks)
-
-
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    """Stamp every collected item with its tier (`smoke`/`fast`), before the
-    mark plugin's own `-m` deselection runs (hence `tryfirst`).
-
-    An item carrying `nightly` directly (task 048, B.5 follow-on) opts out
-    of `fast`/`smoke` the same way `docker`/`browser` do -- for a handful
-    of individual nodes, not a whole module, that are inherently slow (a
-    real backoff/outage schedule under test, or a real nested-pytest-
-    subset black-box run) rather than merely unoptimised: moving just the
-    node, not its whole module, keeps every genuinely fast sibling test in
-    the same file inside the fast tier.
-
-    A node the pre-move reference lists name is the exception to both: its
-    `smoke`/`fast` membership is read from the lists (through the rename map)
-    before any lane marker is looked at, so for it a `nightly`, `docker` or
-    `browser` marker added later changes nothing about its tier, and a
-    `smoke`/`fast` marker its source sets is dropped (only the lists grant
-    one). The shim guard names a reference node that gains a
-    `docker`/`browser` marker. A pre-move node in none of the four lists (the
-    nightly-only list, `reference-nightly.txt`) is known to the shim too: it gets
-    no tier, whatever its module became.
-    """
-    membership = _tier_layers.tier_membership(str(config.rootpath))
-    _push_tier_marks_down_to_items(items)
+    """Stamp every collected item with its layer, before the mark plugin's
+    own `-m` deselection runs (hence `tryfirst`), and give a node of the
+    nightly lane (`docker`, `browser` or `nightly`) the lane's bound."""
     for item in items:
         layer = _tier_layers.layer_of(item.nodeid)
         if layer is not None:
             item.add_marker(getattr(pytest.mark, layer))
         keywords = item.keywords
-        path = str(getattr(item, "fspath", "") or "")
-        in_nightly_lane = (
-            "docker" in keywords or "browser" in keywords or "nightly" in keywords
-        )
-        if membership.knows(item.nodeid):
-            # The shim: a node that existed before the move keeps the tier the
-            # checked-in reference lists gave it, whatever its module became and
-            # whatever lane marker (`nightly`, `docker`, `browser`) its source
-            # carries now. The lists are consulted before the lane exclusion, so
-            # a source edit cannot move a reference node out of `smoke`/`fast`.
-            # A `smoke`/`fast` marker its source sets (decorator, `pytestmark`,
-            # parametrize `marks=`) is dropped first, so a source edit cannot
-            # move it into a tier either: the lists are the only source.
-            item.own_markers[:] = [m for m in item.own_markers if m.name not in _TIER_MARKS]
-            tiered = False
-            for tier in ("fast", "smoke"):
-                if membership.has(tier, item.nodeid):
-                    item.add_marker(getattr(pytest.mark, tier))
-                    tiered = True
-            if in_nightly_lane and not tiered:
-                _apply_nightly_lane_timeout(item)
-            continue
-        if in_nightly_lane:
+        if "docker" in keywords or "browser" in keywords or "nightly" in keywords:
             _apply_nightly_lane_timeout(item)
-            continue
-        item.add_marker(pytest.mark.fast)
-        if _module_is_in_process(path):
-            item.add_marker(pytest.mark.smoke)
     for item in items:
         _label_for_allure(item)
         _scale_test_timeout(config, item)
@@ -1941,7 +1812,7 @@ def stub_contract_reask(sup, reply: str = "") -> list[list[str]]:
     (`tests/test_refunds_survive_resume.py::test_a_grace_review_refund_is_
     recorded_in_status` and `tests/test_worker_hat.py::test_3_mutation_stops_
     discriminating_generic_hat_reads_interrupt_as_contract_violation`) each
-    sat at 120.05 s / 114.00 s in the `-m fast -n 8 --dist loadfile` lane.
+    sat at 120.05 s / 114.00 s in the `-n 8 --dist loadfile` lane.
 
     `reply=""` is the FAITHFUL default, not a convenience: an empty answer is
     what a failed/timed-out `pi` re-ask actually hands back, so

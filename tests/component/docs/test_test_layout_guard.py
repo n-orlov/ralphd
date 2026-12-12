@@ -11,7 +11,6 @@ collection hook from tests/conftest.py.
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import tomllib
@@ -358,7 +357,7 @@ def test_a_layer_marker_that_agrees_with_its_directory_passes(tmp_path):
 def test_collection_applies_the_layer_marker_from_the_directory_alone(pytester):
     pytester.makeini(
         "[pytest]\nmarkers =\n    unit: layer\n    component: layer\n    e2e: layer\n"
-        "    smoke: tier\n    fast: tier\n    docker: tier\n    browser: tier\n")
+        "    docker: lane\n    browser: lane\n    nightly: lane\n")
     pytester.makeconftest(
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"
@@ -379,3 +378,135 @@ def test_collection_applies_the_layer_marker_from_the_directory_alone(pytester):
     assert run("e2e") == 1
     assert run("not unit and not component and not e2e") == 1
     assert run("unit or component or e2e") == 4
+
+
+def test_the_lane_markers_select_the_hand_marked_nodes_and_give_them_the_lane_bound(pytester):
+    """`docker`, `browser` and `nightly` are applied by hand and still select what they mark; the
+    layer markers come from the directory, and a node of a lane carries the lane's own bound."""
+    pytester.makeini(
+        "[pytest]\nmarkers =\n    unit: layer\n    component: layer\n    e2e: layer\n"
+        "    docker: lane\n    browser: lane\n    nightly: lane\n")
+    pytester.makeconftest(
+        "import sys\n"
+        f"sys.path.insert(0, {str(REPO)!r})\n"
+        "from tests.conftest import pytest_collection_modifyitems  # noqa: F401\n")
+    for lane in ("docker", "browser", "nightly"):
+        _plant(pytester.path, {f"tests/e2e/test_{lane}.py": (
+            f"import pytest\n\n@pytest.mark.{lane}\ndef test_node(request):\n"
+            "    assert request.node.get_closest_marker('timeout').args == (1200,)\n")})
+    _plant(pytester.path, {"tests/component/engine/test_plain.py": "def test_node():\n    pass\n"})
+    base = ["-p", "no:cacheprovider", "-p", "no:xdist"]
+
+    def run(expr: str) -> int:
+        return pytester.runpytest_inprocess(*base, "-m", expr, "tests").parseoutcomes().get("passed", 0)
+
+    assert run("docker") == 1
+    assert run("browser") == 1
+    assert run("nightly") == 1
+    assert run("not docker and not browser and not nightly") == 1
+    assert run("docker or browser or nightly") == 3
+
+
+# --- the retired tiers ---------------------------------------------------------
+# No tracked file outside docs/prds/ selects by the `smoke` or `fast` tier through `-m`, or declares
+# either as a marker; `tier_layers.retired_tier_problems` reads every first-party text file and
+# `layout_problems` (run by the lint lane too) includes it. Planted files in a temp git repository
+# show it name each shape; the real tree is held to it, and the lane markers stay applicable. The
+# retired names are assembled from halves, so this module neither selects by them nor declares them.
+
+SMOKE = "smo" + "ke"
+FAST = "fa" + "st"
+
+
+def _git_repo(root: Path, files: dict[str, str], *, track: bool = True) -> Path:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], cwd=root, check=True)
+    if track:
+        subprocess.run([*git, "add", "-A"], cwd=root, check=True)
+    return root
+
+
+def test_the_repository_selects_and_declares_no_retired_tier():
+    assert tier_layers.retired_tier_problems(REPO) == []
+
+
+def test_the_retired_names_are_not_registered_and_the_lane_markers_still_are():
+    cfg = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    registered = {m.split(":", 1)[0].strip() for m in cfg["tool"]["pytest"]["ini_options"]["markers"]}
+    assert set(tier_layers.RETIRED_TIERS) == {SMOKE, FAST}
+    assert not registered & {SMOKE, FAST}
+    assert {"docker", "browser", "nightly"} <= registered
+
+
+@pytest.mark.parametrize("rel, text", [
+    ("scripts/run.sh", f"python -m pytest -q -m {SMOKE} -n 8\n"),
+    ("scripts/run.sh", f"python -m pytest -q -m '{FAST}'\n"),
+    ("ci/recipe.md", f'pytest -m "not docker and {FAST}"\n'),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m", "{SMOKE}"])\n'),
+    ("ci/run.py", f"args = ['pytest', '-m={FAST}']\n"),
+    ("docs/recipe.md", f"    .venv/bin/python -m pytest -q -m {FAST} -n 8 --dist loadfile\n"),
+])
+def test_a_tracked_file_selecting_a_retired_tier_is_named(tmp_path, rel, text):
+    root = _git_repo(tmp_path, {rel: text, "README.md": "nothing to see\n"})
+    problems = tier_layers.retired_tier_problems(root)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(f"{rel}:1:") and "selects by the retired" in problems[0]
+
+
+@pytest.mark.parametrize("rel, text", [
+    ("tests/unit/test_x.py", f"import pytest\n\npytestmark = pytest.mark.{SMOKE}\n"),
+    ("tests/unit/test_x.py", f"import pytest\n\n@pytest.mark.{FAST}\ndef test_x():\n    pass\n"),
+    ("tests/unit/test_x.py", f"from pytest import mark\n\npytestmark = [mark.{FAST}]\n"),
+    ("pyproject.toml", f'markers = [\n    "{SMOKE}: the per-task tier",\n]\n'),
+    ("pytest.ini", f"[pytest]\nmarkers =\n    {FAST}: the final-sha tier\n"),
+    ("tests/conftest.py", f'config.addinivalue_line("markers", "{SMOKE}: a tier")\n'),
+    ("tests/unit/test_x.py", f'ini = "[pytest]\\nmarkers =\\n    {FAST}: tier\\n"\n'),
+])
+def test_a_tracked_file_declaring_a_retired_marker_is_named(tmp_path, rel, text):
+    root = _git_repo(tmp_path, {rel: text})
+    problems = tier_layers.retired_tier_problems(root)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(f"{rel}:") and "declares the retired" in problems[0]
+
+
+def test_a_file_under_docs_prds_keeps_its_history(tmp_path):
+    root = _git_repo(tmp_path, {"docs/prds/v0.1-old.md": f"run `-m {SMOKE}` and `-m {FAST}`\n"})
+    assert tier_layers.retired_tier_problems(root) == []
+
+
+def test_an_untracked_file_is_scanned_too(tmp_path):
+    root = _git_repo(tmp_path, {"run.sh": f"pytest -m {SMOKE}\n"}, track=False)
+    assert len(tier_layers.retired_tier_problems(root)) == 1
+
+
+@pytest.mark.parametrize("text", [
+    'pytest -m "not docker and not browser and not nightly"\n',
+    "pytest -m docker\npytest -m browser\npytest -m nightly\n",
+    "pytest -m 'e2e and gate'\n",
+    "pytest -m unit -n 8 --dist loadfile\n",
+    f"pip install {FAST}api\n",
+    "git commit -m 'msg'\n",
+    f"the {FAST} lane and a {SMOKE} check are prose\n",
+    "python -m pip install -e .\n",
+    f"def test_{SMOKE}_check():\n    pass\n",
+])
+def test_docker_browser_nightly_and_layer_selections_and_plain_prose_pass(tmp_path, text):
+    root = _git_repo(tmp_path, {"scripts/run.sh": text})
+    assert tier_layers.retired_tier_problems(root) == []
+
+
+def test_the_lane_and_layer_selections_are_not_flagged_by_the_layout_guard(tmp_path):
+    root = _git_repo(tmp_path, {
+        "tests/e2e/test_x.py": "import pytest\n\n@pytest.mark.docker\ndef test_x():\n    pass\n",
+        "scripts/run.sh": "pytest -m 'docker or browser or nightly'\n"})
+    assert tier_layers.layout_problems(root) == []
+
+
+def test_the_layout_guard_names_a_retired_tier_selection(tmp_path):
+    root = _git_repo(tmp_path, {"scripts/run.sh": f"pytest -q -m {SMOKE}\n"})
+    problems = layout_problems(root)
+    assert len(problems) == 1 and problems[0].startswith("scripts/run.sh:1:") and SMOKE in problems[0]

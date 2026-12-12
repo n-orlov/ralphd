@@ -35,8 +35,6 @@ from tests import tier_layers
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TESTING_DOC = REPO_ROOT / "docs" / "testing.md"
-PYPROJECT = REPO_ROOT / "pyproject.toml"
-GUARD_SCRIPT = REPO_ROOT / "scripts" / "final_sha_guards.sh"
 VERIFY_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "task-verify.md"
 
 # The PRD's own G.8 targets (docs/prds/v0.19-a-note-is-not-a-rejection.md,
@@ -46,7 +44,6 @@ VERIFY_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "task-verify.md"
 # `test_the_tier_wide_count_targets_are_met_or_disclosed`, which v0.21 task
 # 043 retired -- see that retirement's note below.
 
-TIER_MARKERS = ("smoke", "fast")
 # The new layers (PRD A.7): marker applied from the directory at collection.
 LAYER_MARKERS = ("unit", "component", "e2e")
 
@@ -58,20 +55,17 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 # in the commit message that moves it.
 TIER_CEILINGS: dict[str, dict[str, int]] = {
     "unit": {"tests": 1700, "modules": 84},
-    "component": {"tests": 11376, "modules": 583},
+    "component": {"tests": 11359, "modules": 582},
     "e2e": {"tests": 183, "modules": 46},
-    "engine": {"tests": 4009, "modules": 251},
+    "engine": {"tests": 4004, "modules": 250},
     "judges": {"tests": 1420, "modules": 91},
     "spend": {"tests": 904, "modules": 38},
     "cli": {"tests": 963, "modules": 65},
     "hub": {"tests": 827, "modules": 47},
     "container": {"tests": 70, "modules": 5},
     "distributed": {"tests": 107, "modules": 4},
-    "docs": {"tests": 2777, "modules": 66},
+    "docs": {"tests": 2765, "modules": 66},
     "install": {"tests": 299, "modules": 16},
-    # The two tier markers the shim still stamps (retired with it).
-    "fast": {"tests": 13064, "modules": 670},
-    "smoke": {"tests": 10940, "modules": 539},
 }
 
 # The budget table: one row per *lane* (a tier plus the recipe that runs it).
@@ -150,23 +144,6 @@ def budget_violations(text: str) -> list[str]:
     return problems
 
 
-def _collect(marker: str) -> list[str]:
-    """The node ids `-m <marker>` selects right now, from one real
-    `--collect-only` child session shared by every marker (the nodes carrying
-    the marker, which is exactly what `-m <marker>` selects)."""
-    membership = tier_layers.collect_membership(REPO_ROOT)
-    return sorted(node for node, markers in membership.items() if marker in markers)
-
-
-_COLLECTED: dict[str, list[str]] = {}
-
-
-def collected(marker: str) -> list[str]:
-    if marker not in _COLLECTED:
-        _COLLECTED[marker] = _collect(marker)
-    return _COLLECTED[marker]
-
-
 def _modules(node_ids: list[str]) -> set[str]:
     return {node.split("::", 1)[0] for node in node_ids}
 
@@ -175,25 +152,7 @@ def _modules(node_ids: list[str]) -> set[str]:
 # the tiers exist and are wired where the requirement says
 # --------------------------------------------------------------------------
 
-def test_both_tier_markers_are_registered_in_pyproject() -> None:
-    text = PYPROJECT.read_text()
-    for marker in TIER_MARKERS:
-        assert re.search(rf'^\s*"{marker}: ', text, re.MULTILINE), (
-            f"pyproject.toml does not register the `{marker}` marker; an "
-            "unregistered marker is a warning pytest can be configured to "
-            "ignore, not a declared tier")
-
-
-def test_the_recorded_tier_doc_exists_and_names_both_recipes() -> None:
-    text = TESTING_DOC.read_text()
-    for marker in TIER_MARKERS:
-        assert f"-m {marker}" in text, (
-            f"docs/testing.md never shows a recipe selecting `-m {marker}`")
-
-
-def test_the_per_task_run_selects_the_smoke_tier() -> None:
-    assert re.search(r"-m\s+'?smoke'?", GUARD_SCRIPT.read_text()), (
-        "scripts/final_sha_guards.sh does not select the smoke tier")
+def test_the_verify_prompt_selects_the_projects_per_task_tier() -> None:
     # The verify prompt is generic across projects, so it names no marker of
     # this repository's own: it selects the project's per-task tier from the
     # measured test commands the Standing rules block records.
@@ -208,13 +167,10 @@ def test_the_per_task_run_selects_the_smoke_tier() -> None:
 # the budget guard
 # --------------------------------------------------------------------------
 
-def test_the_budget_table_covers_both_tiers() -> None:
+def test_the_budget_table_exists() -> None:
     rows = parse_budget_table(TESTING_DOC.read_text())
     assert rows, ("docs/testing.md has no budget table with the columns "
                   f"{BUDGET_COLUMNS}")
-    markers = {r["marker"].strip("`") for r in rows}
-    assert set(TIER_MARKERS) <= markers, (
-        f"the budget table covers {sorted(markers)}, not both tiers")
 
 
 def test_no_lane_exceeds_its_declared_budget() -> None:
@@ -275,22 +231,6 @@ def test_a_missed_prd_target_is_disclosed_with_its_measured_number() -> None:
 # the live half: what the tiers actually collect
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("marker", TIER_MARKERS)
-def test_the_collected_tier_is_inside_its_declared_budget(marker: str) -> None:
-    node_ids = collected(marker)
-    assert node_ids, f"-m {marker} selects nothing at all"
-    ceiling = TIER_CEILINGS[marker]
-    test_budget = ceiling["tests"]
-    module_budget = ceiling["modules"]
-    assert len(node_ids) <= test_budget, (
-        f"the {marker} tier collects {len(node_ids)} tests, over the "
-        f"{test_budget} ceiling in TIER_CEILINGS")
-    modules = _modules(node_ids)
-    assert len(modules) <= module_budget, (
-        f"the {marker} tier collects {len(modules)} modules, over the "
-        f"{module_budget} ceiling in TIER_CEILINGS")
-
-
 def ceiling_problems(node_ids: list[str], ceilings: dict[str, dict[str, int]]) -> list[str]:
     """Every layer or area whose collected tests or modules exceed its ceiling.
 
@@ -315,7 +255,7 @@ def ceiling_problems(node_ids: list[str], ceilings: dict[str, dict[str, int]]) -
 
 
 def test_every_layer_and_area_is_inside_its_declared_ceiling() -> None:
-    assert set(TIER_CEILINGS) == set(LAYER_MARKERS) | set(tier_layers.AREAS) | set(TIER_MARKERS)
+    assert set(TIER_CEILINGS) == set(LAYER_MARKERS) | set(tier_layers.AREAS)
     node_ids = sorted(tier_layers.collect_membership(REPO_ROOT))
     assert node_ids, "the collection holds no test at all"
     problems = ceiling_problems(node_ids, TIER_CEILINGS)
@@ -339,27 +279,3 @@ def test_a_planted_module_pushes_its_layer_or_area_past_the_ceiling() -> None:
             assert any("tests, over" in p for p in mine) and any("modules, over" in p for p in mine), (
                 name, held, problems)
         assert {p.split(" collects ")[0] for p in problems} == held_by, (name, problems)
-
-
-def test_the_smoke_tier_is_a_subset_of_the_fast_tier() -> None:
-    """The tier table's own definition: fast is "smoke + ...", so a smoke test
-    the fast tier does not run would make the final-sha lane weaker than the
-    per-task one."""
-    extra = sorted(set(collected("smoke")) - set(collected("fast")))
-    assert not extra, (
-        f"{len(extra)} smoke tests are outside the fast tier, e.g. {extra[:5]}")
-
-
-def test_the_smoke_tier_leaves_out_the_process_boundary_modules() -> None:
-    """What makes smoke cheaper than fast: no module that spawns a real
-    engine or `ralphctl` process is in it (a real engine, real sleep or
-    subprocess spawn attributes ~75 % of the serial wall clock)."""
-    smoke_modules = _modules(collected("smoke"))
-    assert smoke_modules, "the smoke tier collects no modules"
-    offenders = []
-    for module in sorted(smoke_modules):
-        source = (REPO_ROOT / module).read_text(errors="replace")
-        if re.search(r"\bLiveRun\b|\bengine_factory\b|\blive\(|\bRALPHCTL\b", source):
-            offenders.append(module)
-    assert not offenders, (
-        f"smoke-tier modules spawn real engine/CLI processes: {offenders}")

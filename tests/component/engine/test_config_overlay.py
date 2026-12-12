@@ -183,7 +183,7 @@ def test_prompt_override_rejects_empty_body(overlay_engine, tmp_path):
     # `STUB_SLEEP=0` stub with `on_complete: exit`, i.e. a run that can be
     # finished and the API socket closed within milliseconds. Whenever the
     # test process was descheduled between `wait_api()` and the PUT (routine
-    # under `-m fast -n 8`), the PUT hit a dead port and the node failed with
+    # under `-n 8`), the PUT hit a dead port and the node failed with
     # `URLError: [Errno 111] Connection refused` instead of the 422 it is
     # about -- one red in the fast lane at `6e3053e`, green solo.
     #

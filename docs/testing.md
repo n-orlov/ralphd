@@ -1,15 +1,17 @@
-# Testing ralphd: the tiers, their recipes, and their budgets
+# Testing ralphd: the layers, their recipes, and their budgets
 
-This suite is tiered by pytest marker. A tier is a promise about *cost*: what it
-covers, what it deliberately leaves out, and how long it may take before it stops
-being usable at the point in the loop that runs it. The tiers and their measured
-budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads this file.
+A test is selected by its layer, its area or its lane. The layer (`unit`, `component`, `e2e`) is
+the directory the module lives in; the area is the directory under `tests/component/`; a lane
+marker (`docker`, `browser`, `nightly`) is applied by hand to the nodes that only the full matrix
+runs. No tier is derived from a module's source, and no list of node ids stands behind a selection.
+The budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads this file.
 
-| tier | marker | who runs it | what it covers |
+| selection | marker or path | who runs it | what it covers |
 |---|---|---|---|
-| smoke | `smoke` | a developer who wants every in-process test in one run, and `scripts/final_sha_guards.sh` over the docs-reading modules it discovers. A task is not verified on it: the per-task check is [`ci/verify-task`](#verifying-a-task-civerify-task) | in-process engine flows (a supervisor plus scripted attempts, backoffs stubbed), in-process CLI, in-process hub, and the in-process checks of the docs and SPEC.md against the code |
-| fast | `fast` | a developer, locally. CI does not select it by marker: the plain build's gate runs the unit, component and e2e-gate shards of [the shard plan](ci.md#the-shard-plan) | smoke plus the stub-pi flow modules and the process-boundary CLI tests -- everything outside the nightly lanes |
-| nightly | `docker`, `browser` | the full matrix only (an `EXTENDED=true` build, and the sweep): its extended shards (`ci/extended-plan.json`: `e2e and not gate and not browser`, `browser and not gate`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it) and the browser tier. The dev-layout cells are gone: what they checked is covered by the install variants and by the L1 module `tests/component/docs/test_host_like_dev_layout_mechanics.py`, listed below |
+| unit | `unit`, `tests/unit/` | `ci/verify-task` on every task, and the gate's unit shards | modules that pass the [unit boundary](#the-unit-boundary): one function or class, no process, socket, real clock or docker |
+| component | `component`, `tests/component/<area>/` | `ci/verify-task` for the areas a diff touches, and the gate's component shards | the in-process and stubbed-boundary tests of one area: a supervisor plus scripted attempts, in-process CLI, in-process hub, the docs and SPEC.md checks against the code |
+| e2e | `e2e`, `tests/e2e/` | the gate runs the `gate` nodes of the e2e shards; the full matrix runs the rest | real processes, real docker, a real browser |
+| lanes | `docker`, `browser`, `nightly` | the full matrix only (an `EXTENDED=true` build, and the sweep): its extended shards (`ci/extended-plan.json`: `e2e and not gate and not browser`, `browser and not gate`) in `ci/jenkins-tier.sh`, never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it), the browser tier, and the individual nodes marked `nightly` for being inherently slow |
 
 ## Recipes
 
@@ -20,53 +22,37 @@ budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads 
     # a single module or node id, while working on it -- seconds
     .venv/bin/python -m pytest -q tests/component/docs/test_tier_budgets.py
 
-    # the smoke tier, in parallel (every in-process test; not a per-task check)
-    .venv/bin/python -m pytest -q -m smoke -n 8 --dist loadfile
+    # one layer, in parallel
+    .venv/bin/python -m pytest -q -m unit -n 8 --dist loadfile
 
-    # the same tier, serial (what the PRD's smoke target is stated against)
-    .venv/bin/python -m pytest -q -m smoke
+    # one area, in parallel
+    .venv/bin/python -m pytest -q tests/component/spend -n 8 --dist loadfile
 
-    # the fast tier, in parallel (everything outside the nightly lanes)
-    .venv/bin/python -m pytest -q -m fast -n 8 --dist loadfile
-
-    # the subset a docs-only commit can break: the script discovers every
-    # test module that reads docs/, README or SPEC.md, then selects the
-    # smoke tier
-    scripts/final_sha_guards.sh
+    # everything outside the lanes, in parallel (what the dev-layout script selects by default)
+    .venv/bin/python -m pytest -q -m "not docker and not browser and not nightly" -n 8 --dist loadfile
 
 `-n 8 --dist loadfile` is the parallel recipe: `loadfile` keeps a module's tests
 on one worker, which is what the module-scoped fixtures in this suite assume.
-The nightly tiers are run by the full matrix's extended shards, which
+The lane tiers are run by the full matrix's extended shards, which
 `ci/jenkins-tier.sh` runs through pytest directly ([CI](ci.md#stages)). `scripts/host_like_pytest.sh` and
 `scripts/host_like_dev_layout.sh` are a developer's own host-layout runs: no lane runs either.
 
-## How a test lands in a tier
+## How a node is selected
 
-Membership is **derived, never enumerated** -- the same choice, for the same
-reason, as `scripts/final_sha_guards.sh`: a hand-typed module list silently
-omits modules, and a module written tomorrow would belong to no tier at all.
-`pytest_collection_modifyitems` in `tests/conftest.py` stamps every collected
-item:
+`pytest_collection_modifyitems` in `tests/conftest.py` stamps every collected item with its layer
+marker from the node id's directory. It does nothing else to the selection:
 
-1. an item marked `docker` or `browser` is nightly: it gets neither tier marker; so is an item marked
-   `nightly` directly -- applied to one node at a time (task 048, B.5
-   follow-on), for a node that is inherently slow (a real backoff/outage
-   schedule under test, or a real nested-pytest-subset run) rather than
-   merely unoptimised, without pulling its whole module out of `fast`;
-2. everything else is `fast`;
-3. a `fast` item is also `smoke` unless its own module spawns a real engine or a
-   real `ralphctl`/console-script process -- that is, unless the module's source
-   names one of the process-boundary helpers (the shared real-engine harness,
-   the two real-engine factory fixtures, the resolved `ralphctl` and
-   `ralphd-engine` paths, or the host-like shell scripts).
+1. a `docker`, `browser` or `nightly` marker is applied by hand, to a node or a module, and only
+   by hand. `nightly` is for a single node that is inherently slow (a real backoff or outage
+   schedule under test, or a real nested-pytest-subset run) rather than merely unoptimised, so
+   its module's other nodes stay in the default selection;
+2. a node of a lane gets the lane's bound (`_apply_nightly_lane_timeout`) unless it states its own
+   `pytest.mark.timeout`;
+3. every item's Allure parent suite is its lane or its layer ([Allure](#allure-results---alluredir-one-directory-per-tier)).
 
-Rule 3 is where the two tiers differ, and it is chosen from measurement rather
-than taste: a real engine, real sleep or subprocess spawn accounts for most of
-the serial wall clock, so excluding the spawning modules is what makes a
-whole in-process tier cheap enough to run in one sitting (a task itself is
-verified by `ci/verify-task`, not by this tier).
-Nested `pytest --collect-only` children are deliberately *not* in that list, so
-a module that only collects (never runs) a nested suite stays in smoke.
+A module that spawns a real engine, a real `ralphctl` or a real sleep is a component test when it
+drives one area's behaviour with the process boundary stubbed, and an e2e test when the claim is
+about the boundary itself ([where a new test goes](#where-a-new-test-goes-and-the-per-task-recipe)).
 
 ## The three layers
 
@@ -113,58 +99,9 @@ clock is a component test even when it drives a pure function.
 
 Every test module lives in a layer directory: there are no flat `tests/test_*.py`
 modules and no `tests/flows/` directory. A module holding both `docker` or `browser`
-reference nodes and others is split: those nodes live in `tests/e2e/` (in a module named
+nodes and others is split: those nodes live in `tests/e2e/` (in a module named
 `test_<module>_docker.py` or `test_<module>_browser.py`, marked `e2e` by the directory) and
-the rest stays below, and the rename map carries the nodes with `module::name` keys. New
-tests go straight into a layer directory.
-
-### The shim: `smoke` and `fast` keep their node sets
-
-The move changes where a module lives, never what `-m smoke`, `-m fast`,
-`-m docker` and `-m browser` select. A node that existed before the move reads
-its `smoke`/`fast` membership from four checked-in node-id lists (and a fifth for its non-membership, below),
-`tests/data/layers/reference-<marker>.txt`, generated with
-`pytest -q --collect-only -m <marker>` before any module moved, and not from its
-module's path or source: the shim drops a `smoke` or `fast` marker that a
-reference node's source sets (a decorator, a module or class `pytestmark`, a
-parametrize `marks=`), so a source edit can move such a node neither into nor out
-of a tier. A new node in the same module keeps the module's marker. The lists
-are read before any lane marker is looked at:
-a `nightly`, `docker` or `browser` marker added to a reference node later does not
-take it out of `smoke` or `fast` (and the guard below names the `docker` or
-`browser` one). A node the lists do not name is new and is stamped by the
-derivation described above, where `nightly`, `docker` and `browser` keep it out of
-both tiers.
-
-The four lists name only positives, so a fifth list, `tests/data/layers/reference-nightly.txt`,
-names the pre-move nodes that sat in none of them: the nodes only the nightly lane ran, either
-by a `nightly` marker or by the lane's module (the dev-layout cells' module, which now lives
-below e2e as an ordinary L1 module and is still collected and run by the `component` shards).
-Those nodes keep their non-membership in all four selections: the shim drops a `smoke` or
-`fast` marker their source sets and derives no tier for them, so `-m fast` does not pick up
-the 23 dev-layout mechanics nodes. A pre-move node the move retired (the dev-layout nodes now
-checked by the L2 install variants) is in no list at all, and a new node is free.
-
-A moved module's ids reach the lists through the **rename map**,
-`tests/data/layers/rename-map.json`: old node-id prefix to new node-id prefix.
-A key is a module path (`tests/<module>.py`), a `module::name` for a test or class
-split off its module (so one module may map to two layers), or a directory ending
-in `/`. The longest matching key wins and a parametrize suffix is carried over.
-The ratchet allowlists of the other guards are keyed by module path, and a move
-renames their entries through this same map (`tests.tier_layers.map_id`). Every
-target must sit under a layer directory.
-
-The **shim guard** (`tests/component/docs/test_tier_shim_guard.py`) collects the
-repository in a child session and fails on a reference node that is not collected
-(missing, or mapped to a path that does not exist), on a reference node collected
-without its marker (reclassified out of its set), and on a node that carries a
-marker the reference does not put it under (reclassified into another set). A
-node of the nightly-only list is held to the same rule against all four markers: it
-must be collected, and gaining `smoke`, `fast`, `docker` or `browser` (from its source, a
-later hook or a new marker) names it. It also pins the lists' sizes and SHA-256 digests,
-the nightly-only list's included, because the lists are frozen.
-Planted mismatches run the same guard body over temp trees through `pytester` and
-see it name the node.
+the rest stays below. New tests go straight into a layer directory.
 
 ### The layout guard
 
@@ -188,6 +125,12 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   `add_marker` alias, `operator.methodcaller`, a name looked up in a dict, or a conftest
   outside the layer directories is named by node id. A collect-only session that fails is a
   problem too, because its items cannot be judged.
+* a file outside `docs/prds/` that selects by the retired `smoke` or `fast` tier name through the
+  `-m` flag, or declares either name as a marker (a pyproject or ini entry, an `addinivalue_line`,
+  a `pytest.mark.<name>` use). `tests.tier_layers.retired_tier_problems` reads every first-party
+  text file by the listing described below and names the line; `docker`, `browser`, `nightly` and
+  the layer names are the selections that remain
+  (`tests/component/docs/test_test_layout_guard.py` plants each shape).
 
 The lint lane runs both checks, so a contradiction fails lint even when Ruff passes;
 
@@ -396,9 +339,9 @@ tree (the frozen `*-launch.txt`, digests pinned). The guards,
 `tests/component/docs/test_below_e2e_ratchets.py`, fail on an offending module that is not listed
 (a new module with the offence, in any layer below e2e), on a stale entry whose module left the scan
 (moved to `tests/e2e/`, or deleted) or no longer offends, and on an entry that was not a launch
-module. Entries are keyed by module path and read through the rename map: a `git mv` of a listed
-offender into `tests/component/<area>/` passes once the map carries it there, and a new module with
-the same offence still fails. A move to `tests/e2e/` deletes the entries in the same commit, and a
+module. Entries are keyed by current module path: a `git mv` of a listed
+offender into `tests/component/<area>/` renames its line in the allowlist and the seed in the same
+commit, and a new module with the same offence still fails. A move to `tests/e2e/` deletes the entries in the same commit, and a
 move never adds one. Draining the lists, onto a fake clock and out of nested collection, is later
 work. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned.
@@ -698,7 +641,21 @@ whole tier (a whole tier is the gate's job in CI):
 
 The recipe maps each changed path to an area and runs the unit modules and the touched areas'
 component modules in one `pytest -n 8 --dist loadfile` session with the gate's flags
-(`--max-worker-restart=2 --timeout=120`). The 120 s is per test, and it covers the test's fixture setup too. A test whose own work is slow on a contended agent (the tests that reach a whole-tree `--collect-only` session in `tests/tier_layers.py`, `collect_membership` or `_collect_dump`, both bounded by `COLLECT_TIMEOUT_S`, or a scan of large fixtures) keeps that 120 s at wait scale 1: no module below `tests/e2e/` states a `pytest.mark.timeout` above the global bound, because that would raise the default agent's deadline. A slower agent gets the extra time from `RALPHD_TEST_WAIT_SCALE`, which `tests/conftest.py` multiplies into every test's bound, so the bound is 120 s times the scale and exactly 120 s at scale 1. Two checks hold this. The authoritative one runs on every test and judges the deadline pytest-timeout actually enforces, not the item's marker as it reads later: `tests/conftest.py` registers an observer on the plugin's own `pytest_timeout_set_timer` hook, which records each timer the plugin arms for the item (the `SIGALRM` handler it installs, or the `threading.Timer` it starts) with the settings it was armed with. The plugin resolves those settings when it arms (the closest `timeout` marker, however it was spelt or applied, an alias such as `from pytest import mark as m`, a computed attribute or a `pytest.param(marks=...)`, else `--timeout`, else pyproject): once at the start of the item's protocol, a timer that covers setup, body and teardown, and again as the body starts when the settings it resolves then are `func_only=True`. Whether a timer still runs is read from the timer itself, never from the marker or the plugin's bookkeeping: a signal timer runs while its own handler is installed, `SIGALRM` is not blocked on the main thread, and the process interval timer is counting (an interval re-armed to fire later than the armed bound is the longer deadline, counted from the arming), a thread timer while its thread waits. A phase (setup, body, teardown) is bounded only by a timer that already ran when the phase began and still runs at its end: the guard notes which timers run as each phase begins (before any setup fixture runs, after the plugin armed a body timer, before any teardown finalizer runs), and the deadline enforced in the phase is the shortest of the timers that ran through all of it. So a marker a fixture or the body rewrites afterwards can neither hide a widened or missing bound nor condemn a bound within the limit, and a timer re-armed inside a phase (by hand, or through the plugin's own `pytest_timeout_set_timer` hook) after the item's timer was cancelled or displaced bounds nothing of the stretch before it: a `func_only` body timer a fixture adds runs beside a thread item timer, and is cancelled while the item's timer keeps running; a signal body timer replaces the item's signal timer (one `SIGALRM` slot per process), so teardown begins with nothing running and fails even if a finalizer re-arms the interval timer. The phase's ends are not the whole of it: the guard also observes, as they happen, the calls that can change the process's one interval timer and its `SIGALRM` slot (`signal.setitimer`, `signal.alarm`, `signal.signal`, `signal.pthread_sigmask`, and the `_signal` functions of the same names that `signal` wraps; pytest-timeout's own arming and cancelling through its hooks are not counted), and records each one on the phase it happens in. What it records is what the kernel enforces right after the call, never the arguments the call passed, which it does not read at all: the time the interval timer has left, read back with `getitimer`, the `SIGALRM` handler then installed, and whether the main thread now blocks `SIGALRM`. So `signal.alarm(-1)`, which asks for -1 and arms 4294967295 s, is a widening; a call that leaves the interval timer stopped is a cancellation whatever it asked for (`setitimer(ITIMER_REAL, -0.0000005)` rounds to zero and stops it); and a selector or signal number spelt as an `__index__` object or an int subclass with its own `__eq__` is judged by what it did to the `ITIMER_REAL` timer and the `SIGALRM` slot, while a call that leaves both as they were (`ITIMER_VIRTUAL`, another signal's mask) records nothing beyond the deadline still running. A phase in which a test or fixture cancels the item's signal timer, replaces its `SIGALRM` handler, blocks `SIGALRM` on the main thread (which holds the timer's expiry back), or re-arms the interval timer to a deadline beyond the limit (counted from when the bound running at the phase's start was armed, so pushing it out a little at a time still widens it) fails, even when the original handler and a legal deadline are restored before the phase ends, as long as the interference happens where the guard looks. That scope has two parts. The first is the phase boundaries: setup, body and teardown are each judged as they begin and as they end. The second is the wrappers where the observed calls are recorded as they happen. In setup and teardown that is the whole phase, because the guard's setup and teardown wrappers are the outermost ones and enclose every setup fixture and every finalizer (so a cancellation, a displaced handler, a blocked `SIGALRM` or a widening that a fixture or finalizer restores before the phase ends still fails). In the body it is only the innermost call wrapper, the one directly around the test function. Within that scope restoring the timer does not erase the interruption or the widening. The scope stops there. In the body phase, a timer change that a test makes and then restores itself outside that innermost call wrapper (for example in its own `pytest_runtest_call` hook wrapper, before or after that wrapper yields) is not detected, and neither is a nested pytest session, for example an inner `--timeout=0` run that widens and restores the still-active outer timer. These are deliberate self-sabotage that code review catches rather than a way to widen a bound by accident, and the residual work is tracked in https://github.com/n-orlov/ralphd/issues/345. A timer re-armed with what it had left, or narrowed, stays within the limit and passes, as does a later, wider marker on its own (nothing enforced changed) and, under the `thread` method, a call that touches an interval timer that is not the item's bound. The record is per phase, and a node in `tests/e2e/` is not judged. Only calls through the `signal` and `_signal` modules are seen: the observers (`tests/timer_observers.py`, one set per process, shared with any nested in-process session) are installed when pytest configures, so a module that bound `setitimer` before that, or a `ctypes` call, is outside what the guard can see. The limit is the lane's bound times the wait scale the session was started with, read once when pytest configures (`RALPHD_TEST_WAIT_SCALE`, as CI sets it per agent class): a test or fixture that later changes the variable, or `tests/event_wait.py`'s copy of it, neither widens nor narrows the limit. The setup report hook fails a node below e2e, before its body runs and naming its module, when the deadline that ran through setup is above the limit, or when none did (`timeout(0)`, or `func_only=True` from a marker or `timeout_func_only` in the ini, which leaves setup and teardown outside any bound). A `func_only` timer armed as the body starts fails the body before it runs when the shortest deadline then running is above the limit. A body that passed is judged as it ends (before the plugin cancels a `func_only` timer) and fails its call report when no timer within the limit ran through it. The teardown report hook fails a node with no timer within the limit running from the start of teardown to its end (a fixture cancelled it, or a body timer replaced it); a node whose body already failed is not judged again, because the plugin cancels its own timer then. The lane's bound is pyproject's `timeout`. A node `_apply_nightly_lane_timeout` puts in the nightly lane keeps that lane's 1200 s, as it did before the move. The lane is chosen by a `nightly`, `docker` or `browser` keyword. Below e2e that means the pre-move nightly-only nodes, plus the two `test_tier_shim_guard.py` cases whose parameter ids are `docker` and `browser`. A session run with no per-test bound (`--timeout=0`) is not checked. The early source check is `test_tier_shim_guard.py`. It reads `pyproject.toml`'s `timeout` and fails any module below e2e whose literal `pytest.mark.timeout(...)` marker (a module `pytestmark`, a decorator or an `add_marker` call) states a larger number or one it cannot read. It names the collection entry points (read from `tier_layers.py` itself) the module reaches. The spellings it cannot see are left to the runtime check, and `test_scaled_timeouts.py` plants them. A `src/ralphd/` path reaches its area through the
+(`--max-worker-restart=2 --timeout=120`). The 120 s is per test, and it covers the test's fixture setup too. The rules that hold it:
+
+* The bound is pyproject's `timeout` times the wait scale (`RALPHD_TEST_WAIT_SCALE`, which `tests/conftest.py` multiplies into every test's bound, as CI sets it per agent class), read once when pytest configures. At scale 1 it is exactly 120 s. A slower agent gets its extra time from the scale, never from a larger absolute number.
+* No module below `tests/e2e/` states a `pytest.mark.timeout` above the global bound, including a module that reaches a whole-tree `--collect-only` session in `tests/tier_layers.py` (`_collect_dump`, `collect_membership`, bounded by `COLLECT_TIMEOUT_S`) or scans large fixtures: a larger mark would raise the default agent's deadline.
+* The early source check is `tests/component/docs/test_collection_timeout_guard.py`. It fails a module below e2e whose literal `pytest.mark.timeout(...)` (a module `pytestmark`, a decorator or an `add_marker` call) states a larger number or one it cannot read, and names the collection entry points (read from `tier_layers.py` itself) the module reaches. `tests/component/docs/test_scaled_timeouts.py` plants the spellings it cannot see.
+* The authoritative check runs on every test and judges the deadline pytest-timeout enforces, not the marker as it reads later. `tests/conftest.py` observes the plugin's `pytest_timeout_set_timer` hook and records each timer armed for the item with the settings it was armed with: the closest `timeout` marker however it was spelt or applied, else `--timeout`, else pyproject. It arms once for setup, body and teardown, and again as the body starts when the settings then are `func_only=True`.
+* Whether a timer still runs is read from the timer itself: a signal timer while its handler is installed, `SIGALRM` is unblocked on the main thread and the interval timer is counting; a thread timer while its thread waits. An interval re-armed to fire later than the armed bound is the longer deadline, counted from the arming.
+* A phase (setup, body, teardown) is bounded only by a timer that ran when the phase began and still runs at its end. The deadline enforced in the phase is the shortest of the timers that ran through all of it, so a marker a fixture or the body rewrites afterwards neither hides a widened or missing bound nor condemns a bound within the limit.
+* The guard also observes, as they happen, the calls that change the process's interval timer and `SIGALRM` slot: `signal.setitimer`, `signal.alarm`, `signal.signal`, `signal.pthread_sigmask` and the `_signal` functions of the same names (pytest-timeout's own arming is not counted). It records what the kernel enforces right after the call, never the arguments: the time the interval timer has left, the `SIGALRM` handler installed and whether the main thread blocks `SIGALRM`. So `signal.alarm(-1)` is a widening, and a call that leaves the timer stopped is a cancellation whatever it asked for.
+* A phase in which a test or fixture cancels the item's signal timer, replaces its `SIGALRM` handler, blocks `SIGALRM` on the main thread or re-arms the interval timer beyond the limit fails, even when the original handler and a legal deadline are restored before the phase ends. A timer re-armed with what it had left, or narrowed, passes, as does a later, wider marker on its own (nothing enforced changed).
+* The observed scope is the phase boundaries plus the wrappers where calls are recorded: the whole phase in setup and teardown (their wrappers enclose every fixture and finalizer), and only the innermost call wrapper around the test function in the body. A change a test makes and restores outside that wrapper, a nested pytest session and a `ctypes` call are not seen; the observers (`tests/timer_observers.py`, one set per process) are installed when pytest configures, so a `setitimer` bound earlier is outside them too. The residual work is tracked in https://github.com/n-orlov/ralphd/issues/345.
+* The setup report hook fails a node below e2e, before its body runs and naming its module, when the deadline that ran through setup is above the limit, or when none did (`timeout(0)`, or `func_only=True` from a marker or `timeout_func_only`). A `func_only` timer armed as the body starts fails the body before it runs when the shortest deadline then running is above the limit. A body that passed is judged as it ends and fails its call report when no timer within the limit ran through it. The teardown hook fails a node with no such timer from the start of teardown to its end, unless the body already failed (the plugin cancels its own timer then).
+* A node in `tests/e2e/` is not judged, and neither is a session run with `--timeout=0`. A node in the nightly lane (a `nightly`, `docker` or `browser` keyword) keeps the lane's 1200 s from `_apply_nightly_lane_timeout`.
+
+The mapping itself: a `src/ralphd/` path reaches its area through the
 [area table](#the-area-table). A `tests/component/<area>/` path is that area. The files outside the
 package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `README.md`, `examples/`,
 `ci/`, `Jenkinsfile` and `scripts/` to `docs` (the guards over them live there), `container/` to
@@ -741,17 +698,15 @@ flaky (`tests/component/docs/test_no_rerun_allure_results.py`, and its `docker` 
 plugin. It writes nothing until you pass `--alluredir`:
 
 ```
-.venv/bin/python -m pytest -q -m fast -n 4 --dist loadfile --alluredir=allure-results-fast
+.venv/bin/python -m pytest -q -m unit -n 4 --dist loadfile --alluredir=allure-results-unit
 ```
 
-`tests/conftest.py` labels every result in the collection hook: its tier
-(`smoke`, `fast`, `docker` or `browser`; a node of the nightly lane that is
-neither docker nor browser reports as `nightly`) is the Allure parent suite and
-its test module is the suite. A `-m fast` run is a superset of `-m smoke`, and a
-node that is both reports under `smoke`. The labels only attach while the
-plugin is loaded, so a run without `allure-pytest` is unchanged.
-`tests/component/docs/test_allure_tier_labels.py` reads the labels back out of a child run's
-result files, one node per tier.
+`tests/conftest.py` labels every result in the collection hook: its tier is the Allure parent
+suite and its test module is the suite. The tier is `docker`, `browser` or `nightly` for a node
+of one of those lanes, else the layer its directory names (`unit`, `component` or `e2e`), else
+`other`. The labels only attach while the plugin is loaded, so a run without `allure-pytest` is
+unchanged. `tests/component/docs/test_allure_tier_labels.py` reads the labels back out of a child
+run's result files, one node per tier.
 
 Every shard stage and gate lane of the Jenkinsfile passes
 `--alluredir=allure-results-<id>`, and the build's `post { always }` merges
@@ -1020,10 +975,10 @@ variable (a string literal in its code that names one, except where it is only r
 on `tests/data/ratchets/stub-env-allowlist.txt`, and on an allowlist entry whose module no longer
 sets one. The allowlist is seeded from the modules that set a `STUB_*` variable at the launch
 sha, frozen as `tests/data/ratchets/stub-env-launch.txt` (its digest is pinned), and only
-shrinks: an entry must be a launch module or the module the rename map carries one to. A moved
-module needs no edit, because the guard reads each entry through
-`tests/data/layers/rename-map.json`, while the same content under a name the map does not
-carry is a new offender. The shim's own proof module is the one exemption besides the list.
+shrinks: an entry must be a launch module. Both files are keyed by current module paths, so a
+`git mv` of a listed module renames its line in the allowlist and the seed in the same commit
+(the seed's digest is pinned and moves with it), while the same content under a name no list
+carries is a new offender. The stub shims' own proof module is the one exemption besides the list.
 New tests drive mockagent with a scenario instead. Migrating the listed modules and then
 removing the shims is later work.
 
@@ -1297,27 +1252,22 @@ never a deleted assertion, to make the guard pass.
 
 Two different things are checked under this name, by `tests/component/docs/test_tier_budgets.py`:
 
-* **Wall clock (recorded).** Measuring a tier's wall clock means *running* it,
-  which no per-task check can afford (the fast tier is minutes), so the table
-  below is a recorded measurement, checked against the recorded budget beside
-  it and against the PRD's own target, with a miss stated with its measured
-  number rather than rounded quietly into compliance.
-* **Collected count (live, in code).** How many tests and modules `smoke`/
-  `fast` collect right now, and how many each of the three layers (`unit`,
-  `component`, `e2e`) collects, is asked of pytest itself at check time and
-  compared against a ratcheting ceiling, `TIER_CEILINGS` in
-  `tests/component/docs/test_tier_budgets.py` -- a code constant, not a cell in the table
-  below, so it cannot go stale silently when this file is edited. A ceiling
-  moves only with the measured count named in the commit message that moves
-  it; neither the count nor its history is written into this doc or into a
-  code comment.
+* **Wall clock (recorded).** Measuring a lane's wall clock means *running* it,
+  which no per-task check can afford, so the table below is a recorded
+  measurement, checked against the recorded budget beside it and against the
+  PRD's own target, with a miss stated with its measured number rather than
+  rounded quietly into compliance.
+* **Collected count (live, in code).** How many tests and modules each of the
+  three layers (`unit`, `component`, `e2e`) and each component area collects is
+  asked of pytest itself at check time and compared against a ratcheting
+  ceiling, `TIER_CEILINGS` in `tests/component/docs/test_tier_budgets.py` -- a
+  code constant, not a cell in the table below, so it cannot go stale silently
+  when this file is edited. A ceiling moves only with the measured count named
+  in the commit message that moves it; neither the count nor its history is
+  written into this doc or into a code comment.
 
 | lane | marker | recipe | wall clock | budget wall clock | PRD target | target met? |
 |---|---|---|---|---|---|---|
-| smoke, parallel | `smoke` | `-m smoke -n 8 --dist loadfile` | 24.41 s | 60 s | n/a | met -- 24.41 s inside the lane's own 60 s budget ceiling; no PRD target of this kind for this lane |
-| smoke, serial | `smoke` | `-m smoke` | 147.68 s | 200 s | < 120 s | MISSED -- 147.68 s measured against the 120 s target |
-| fast, parallel | `fast` | `-m fast -n 8 --dist loadfile` | 80.12 s | 150 s | < 120 s | met -- 80.12 s inside the 120 s target |
-| fast, serial | `fast` | `-m fast` | 540.44 s (stale wall clock, not retaken since -- the standing rule caps one full fast-tier run per iteration and it is spent on the parallel recipe above) | 1100 s | < 300 s | MISSED -- 540.44 s measured against the 300 s target |
 | dev-layout, `PYTHONUSERBASE` unset (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE=unset scripts/host_like_dev_layout.sh` | 2047.32 s | 3600 s | < 900 s (15 min) | MISSED -- 2047.32 s measured against the 900 s target |
 | dev-layout, `PYTHONUSERBASE` exported (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `scripts/host_like_dev_layout.sh` (default mode, no `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE` override) | 2146.54 s | 3600 s | < 900 s (15 min) | MISSED -- 2146.54 s measured against the 900 s target |
 
@@ -1342,8 +1292,8 @@ answers, in order of preference:
 
 1. make the new tests cheaper (stub the backoff, drop the real sleep, keep the
    module in-process) so the tier stays inside its ceiling;
-2. move the expensive coverage to the tier that can afford it -- a module that
-   spawns a real engine belongs in `fast`, a docker-dependent one in nightly;
+2. move the expensive coverage to the layer that can afford it -- a claim about a
+   real process boundary belongs in `tests/e2e/`, a docker-dependent one in a lane;
 3. raise the ceiling -- `TIER_CEILINGS` in `tests/component/docs/test_tier_budgets.py` for a
    collected-count ceiling, the `budget wall clock` column above for a
    wall-clock one -- and name the measurement that earned the raise in the
@@ -1358,7 +1308,7 @@ Deleting or loosening the assertion is not on that list.
 ### The stub-`pi` flow lane (the `test_flow_*.py` modules)
 
 The flow modules requirement G.5 asks for are `test_flow_*.py` modules, are
-`fast`-only by rule 3 above (each one spawns a real engine), and each has to
+component tests that spawn a real engine, and each has to
 stay under 20 s serial. The ones the area table places in `engine`, `judges` and
 `spend` live under `tests/component/<area>/` and ask for the stub-`pi` precondition
 (`require_stub_pi` in `tests/conftest.py`) through `pytestmark`, as does the hub flow (`tests/component/hub/test_flow_hub_live.py`); the
@@ -1386,7 +1336,7 @@ real `claude_agent_sdk.query()` drives over the stream-json control protocol
 (`cli_path` or `RALPHD_CLAUDE_CLI_PATH`). It is a shim over mockagent (see "The stub shims and the `STUB_*`
 ratchet"). Its scenarios and every `STUB_CLAUDE_*` knob are documented in the docstring of
 `src/ralphd/testing/mockagent/legacy/claude.py`, and
-`tests/component/docs/test_stub_claude.py` (smoke) covers each scenario.
+`tests/component/docs/test_stub_claude.py` covers each scenario.
 
 ### The stub Codex CLI (`tests/stub-codex/codex`)
 

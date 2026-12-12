@@ -6,7 +6,7 @@
 Every ``*-result.json`` under the given directories is read (a directory may
 hold one tier's results or several downloaded artifacts side by side). The
 tier is the result's ``parentSuite`` label, which ``tests/conftest.py`` sets
-to ``smoke``/``fast``/``docker``/``browser``.
+to ``docker``/``browser``/``nightly`` for a lane node and to its layer (``unit``/``component``/``e2e``) otherwise.
 
 A test is one ``historyId``. When pytest-rerunfailures reruns a node, each
 attempt writes its own result file with the same ``historyId``; the attempt

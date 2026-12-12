@@ -23,8 +23,6 @@ from ralphd.engine.config import JobConfig
 from tests.component.spend import test_spend_provider_enforcement as enf
 from tests.conftest import scripted_supervisor
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 AIGW = "aigw-openai"
 BEDROCK = "amazon-bedrock"
 MODEL = f"{AIGW}/gpt-5"

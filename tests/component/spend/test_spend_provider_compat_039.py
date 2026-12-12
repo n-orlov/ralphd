@@ -31,8 +31,6 @@ from ralphd.engine.state import RunDir
 from tests.component.spend import test_spend_enforcement as enf
 from tests.conftest import scripted_supervisor
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 AIGW = "aigw-openai"
 MODELS = {"planning": f"{AIGW}/gpt-5", "worker": f"{AIGW}/gpt-5",
           "review": f"{AIGW}/gpt-5"}

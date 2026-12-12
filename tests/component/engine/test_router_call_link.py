@@ -17,7 +17,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
 
 from ralphd.cli.ui_server import iteration_view, run_detail
 from ralphd.engine import state as state_mod
@@ -33,8 +32,6 @@ from tests.component.engine.test_router_task_selection import (
     _RoutingAgent,
     _ts_event,
 )
-
-pytestmark = pytest.mark.fast
 
 STATIC_APP_JS = (Path(__file__).resolve().parents[3] / "src" / "ralphd"
                  / "cli" / "web" / "app.js")

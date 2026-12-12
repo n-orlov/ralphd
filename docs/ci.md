@@ -1484,7 +1484,7 @@ file listed passes, a file the gate mostly covers passes, and the half boundary.
 
 ## Guards
 
-`tests/unit/test_jenkinsfile_guard.py` (fast tier) pins this page's rules, each
+`tests/unit/test_jenkinsfile_guard.py` (unit layer) pins this page's rules, each
 against a mutated fixture: the stages and the parallel Gate, each lane's
 map entry, command and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,

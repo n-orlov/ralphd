@@ -50,7 +50,7 @@ import pytest
 
 from ralphd.cli import image, main as cli_main, patch, ui_server
 from tests.conftest import call_ralphctl_in_process
-from tests.unit.test_cli_suggestions_verb import (_cited, CLEAN_DIFF, WORKER_MD, _checkout,
+from tests.unit.test_cli_suggestions_verb import (CLEAN_DIFF, WORKER_MD, _checkout,
                                              _doc_section)
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -443,11 +443,11 @@ DOC_CLAIMS = ("--only PATH", "subset is selected by file, up front",
               "only` and `skipped", "written, applied, only, skipped",
               "narrows the conflict check",
               "hub does not surface this verb at all",
-              "tests/test_cli_suggestions_subset.py")
+              "tests/component/cli/test_cli_suggestions_subset.py")
 
 
 def _doc_problems(section: str) -> list[str]:
-    return [claim for claim in DOC_CLAIMS if _cited(claim) not in section]
+    return [claim for claim in DOC_CLAIMS if claim not in section]
 
 
 def test_docs_cli_states_how_a_subset_is_taken():
@@ -460,7 +460,7 @@ def test_docs_cli_states_how_a_subset_is_taken():
 @pytest.mark.parametrize("claim", DOC_CLAIMS)
 def test_the_doc_check_catches_every_dropped_claim(claim):
     section = _doc_section(CLI_DOC.read_text(), DOC_SECTION)
-    assert _doc_problems(section.replace(_cited(claim), "")) == [claim]
+    assert _doc_problems(section.replace(claim, "")) == [claim]
 
 
 def test_the_docs_synopsis_names_the_selection_flag():
