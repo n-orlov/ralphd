@@ -59,6 +59,11 @@
 #
 # Usage: scripts/host_like_dev_layout.sh [pytest args...]
 #
+# Selection is by layer directory plus lane marker: every run collects from
+# the layer directories (tests/unit, tests/component/<area>, tests/e2e; see
+# HOST_LIKE_DEV_LAYOUT_LAYERS below) and filters them with the marker
+# expression described next.
+#
 # Task 076 (steer 008): this is the mechanism the nightly `dev-layout`
 # container matrix (task 077) runs per cell, six times over per push -- so
 # the ONE mechanism this script uses to decide what pytest selects, unless
@@ -99,7 +104,8 @@
 # HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE, or a HOST_LIKE_DEV_LAYOUT_TIER
 # that is not even marker-expression SHAPED -- blank, unbalanced
 # parentheses, or a character no marker expression uses; see that entry
-# below for what this script does and does not judge) or 3 (import did not
+# below for what this script does and does not judge; or a
+# HOST_LIKE_DEV_LAYOUT_LAYERS naming anything but layer directories) or 3 (import did not
 # actually move with $HOME -- the setup did not take). When the supplemental
 # default run described next also executes, the exit code is nonzero if
 # EITHER pytest invocation is nonzero (the primary's own code, unless the
@@ -193,6 +199,29 @@
 #                        here so each cell's results survive the cell
 #                        container and reach the build's Allure report.
 #                        Unset (the default) adds no argument.
+#
+#   HOST_LIKE_DEV_LAYOUT_LAYERS
+#                        Task 019: the layer directories every pytest
+#                        invocation of this script (the primary pass and the
+#                        supplemental pass) collects from. Defaults to
+#                        `tests/unit`, every area directory
+#                        `tests/component/<area>` and `tests/e2e`: the three
+#                        layers of docs/testing.md, the component layer by
+#                        area. A module outside every layer (directly under
+#                        tests/ or tests/component/, say) is therefore never
+#                        collected, the way pyproject's own
+#                        `testpaths = ["tests"]` would collect it. A narrower
+#                        value selects by layer or by area (`tests/unit`,
+#                        `tests/component/hub`).
+#                        The directories reach pytest as one
+#                        `-o testpaths=<dirs>` argument, so a path or node id
+#                        the caller passes still replaces them. Each word
+#                        must be `tests/unit`, `tests/component`,
+#                        `tests/component/<area>` or `tests/e2e` and an
+#                        existing directory; anything else (or a blank value)
+#                        is refused with exit 2 before the install. The
+#                        applied value is echoed on a line starting
+#                        `host_like_dev_layout.sh: pytest layer selection:`.
 #
 #   HOST_LIKE_DEV_LAYOUT_TIER
 #                        Task 076 (steer 008): which pytest marker selection
@@ -352,6 +381,53 @@ else
   echo "host_like_dev_layout.sh: pytest tier selection: -m $DEV_LAYOUT_TIER"
 fi
 
+# --- layer selection (task 019): collect from the layer directories only -----
+# pyproject's `testpaths = ["tests"]` would also collect a module that sits
+# outside every layer (directly under tests/, say); this script's runs collect
+# from the layer directories alone. The directories reach pytest as a
+# `testpaths` override, so a path or node id the caller names still replaces
+# them, exactly as it replaces pyproject's own testpaths.
+# The default names the unit layer, each component area's directory and the
+# e2e layer: a component module belongs to an area, so one placed directly
+# in tests/component/ is outside every layer and is not collected either.
+DEFAULT_LAYERS="tests/unit"
+for AREA_DIR in "$REPO_ROOT"/tests/component/*/; do
+  AREA_NAME="$(basename "$AREA_DIR")"
+  case "$AREA_NAME" in _*|.*) continue ;; esac
+  DEFAULT_LAYERS="$DEFAULT_LAYERS tests/component/$AREA_NAME"
+done
+DEFAULT_LAYERS="$DEFAULT_LAYERS tests/e2e"
+DEV_LAYOUT_LAYERS="${HOST_LIKE_DEV_LAYOUT_LAYERS:-$DEFAULT_LAYERS}"
+LAYERS_INVALID=""
+if [ -z "${DEV_LAYOUT_LAYERS//[[:space:]]/}" ]; then
+  LAYERS_INVALID="it is blank"
+else
+  read -r -a LAYER_DIRS <<< "$DEV_LAYOUT_LAYERS"
+  for LAYER_DIR in "${LAYER_DIRS[@]}"; do
+    case "$LAYER_DIR" in
+      tests/unit|tests/component|tests/e2e) ;;
+      tests/component/*[!/[:alnum:]_-]*) LAYERS_INVALID="'$LAYER_DIR' is not a layer directory"; break ;;
+      tests/component/?*) ;;
+      *)
+        LAYERS_INVALID="'$LAYER_DIR' is not a layer directory (tests/unit, tests/component, tests/component/<area> or tests/e2e)"
+        break
+        ;;
+    esac
+    if [ ! -d "$REPO_ROOT/$LAYER_DIR" ]; then
+      LAYERS_INVALID="'$LAYER_DIR' is not a directory of this checkout"
+      break
+    fi
+  done
+fi
+if [ -n "$LAYERS_INVALID" ]; then
+  echo "host_like_dev_layout.sh: HOST_LIKE_DEV_LAYOUT_LAYERS" \
+       "'$DEV_LAYOUT_LAYERS' does not name layer directories: $LAYERS_INVALID." >&2
+  exit 2
+fi
+DEV_LAYOUT_LAYERS="${LAYER_DIRS[*]}"
+PYTEST_LAYER_ARGS=(-o "testpaths=$DEV_LAYOUT_LAYERS")
+echo "host_like_dev_layout.sh: pytest layer selection: $DEV_LAYOUT_LAYERS"
+
 # --- supplemental default run (task cure-01-01-2, task 018 criterion 3) ----
 # Fires ONLY for the exact shape the nightly cells call this script with: no
 # HOST_LIKE_DEV_LAYOUT_TIER override at all AND no pytest args of its own
@@ -506,7 +582,7 @@ _run_pytest_tier() {
   if [ -n "${HOST_LIKE_DEV_LAYOUT_ALLURE_DIR:-}" ]; then
     allure_args=("--alluredir=$HOST_LIKE_DEV_LAYOUT_ALLURE_DIR")
   fi
-  set -- "$@" "${allure_args[@]}"
+  set -- "$@" "${PYTEST_LAYER_ARGS[@]}" "${allure_args[@]}"
   if [ "$PYTHONUSERBASE_MODE" = "unset" ]; then
     # `unset` mode is ONLY about which env var decides the pytest
     # subprocess's own IMPORT path ($HOME alone, via env -u PYTHONUSERBASE,

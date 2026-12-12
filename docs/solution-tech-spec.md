@@ -2140,7 +2140,7 @@ and `nightly` are the lane markers:
 | `tests/unit/` | Pure-function and boundary checks that start no engine or `ralphctl` process | Every task's `ci/verify-task`, and the gate |
 | `tests/component/<area>/` | One directory per area (engine, judges, spend, cli, hub, container, distributed, docs, install): in-process engine flows, stub-pi flows, the stub Claude Code CLI (`tests/stub-claude/claude`, v0.30), CLI, hub and docs/SPEC checks | `ci/verify-task` runs the areas a diff touches; the gate runs every area in the component shards (`docs/ci.md`) |
 | `tests/e2e/`, markers `docker`, `browser` | Real sibling-container tests (including the agent-UID boundary probes) and Chromium-driven hub tests | The gate's `gate` subset and the extended build's shards |
-| `scripts/host_like_dev_layout.sh` | A developer's host-layout run under a populated `$HOME`: everything outside `docker`, `browser` and `nightly`, then the `nightly` nodes | A developer; no CI lane runs it |
+| `scripts/host_like_dev_layout.sh` | A developer's host-layout run under a populated `$HOME`, collected from the layer directories (`tests/unit`, `tests/component/<area>`, `tests/e2e`): everything outside `docker`, `browser` and `nightly`, then the `nightly` nodes | A developer; no CI lane runs it |
 
 `tests/component/docs/test_tier_budgets.py` checks the recorded wall-clock budgets in
 [testing.md](testing.md). It also checks collected counts against ratcheting

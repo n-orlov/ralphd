@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import tier_layers
+
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 SCRIPT = REPO / "scripts" / "host_like_dev_layout.sh"
 
@@ -595,3 +597,155 @@ def test_the_explicit_no_filter_form_adds_no_marker_flag(tmp_path):
     ), result.stdout
     assert f"-m {DEFAULT_TIER}" not in result.stdout
     assert "-m unfiltered" not in result.stdout
+
+
+# --- (f) layer selection (task 019) -----------------------------------------
+# pyproject's `testpaths = ["tests"]` collects a module that sits outside every layer (directly
+# under tests/, say); the script's runs collect from the layer directories alone, handed to
+# pytest as a `testpaths` override so a caller's own path or node id still replaces them.
+
+# The unit layer, each component area's directory (alphabetical, the shell's glob order) and the
+# e2e layer.
+LAYER_DIRS = " ".join(
+    ["tests/unit", *(f"tests/component/{area}" for area in sorted(tier_layers.AREAS)), "tests/e2e"]
+)
+
+
+def _pytest_invocations(log):
+    """The argv string of every recorded `-m pytest` invocation, in call order."""
+    calls = []
+    for line in log.read_text().splitlines():
+        fields = dict(field.split("=", 1) for field in line.split("\t"))
+        if fields.get("ARGS", "").startswith("-m pytest"):
+            calls.append(fields["ARGS"])
+    return calls
+
+
+def _testpaths_override_of(argv):
+    """The value of the ``-o testpaths=...`` argument (None when there is none)."""
+    words = argv.split()
+    for index, word in enumerate(words[:-1]):
+        if word == "-o" and words[index + 1].startswith("testpaths="):
+            value = [words[index + 1][len("testpaths="):]]
+            for follower in words[index + 2:]:
+                if follower.startswith("-"):
+                    break
+                value.append(follower)
+            return " ".join(value)
+    return None
+
+
+def test_the_default_layer_directories_cover_every_layer_and_nothing_outside_one():
+    """Every directory the default names is inside a layer of tests/tier_layers.py, together they
+    name every layer and every component area, and the places a module would sit outside every
+    layer (directly under tests/ or tests/component/) are not among them."""
+    directories = LAYER_DIRS.split()
+    for directory in directories:
+        assert (REPO / directory).is_dir(), directory
+        assert tier_layers.layer_of(f"{directory}/test_probe.py") is not None, directory
+    assert {tier_layers.layer_of(f"{d}/test_probe.py") for d in directories} == set(
+        tier_layers.LAYER_MARKERS
+    )
+    assert {tier_layers.area_of(f"{d}/test_probe.py") for d in directories} - {None} == set(
+        tier_layers.AREAS
+    )
+    for outside in ("tests/test_probe.py", "tests/component/test_probe.py"):
+        assert tier_layers.layer_of(outside) is None, outside
+        assert not any(outside.startswith(f"{d}/") for d in directories), outside
+
+
+def test_the_default_invocation_collects_from_the_layer_directories_in_both_passes(tmp_path):
+    """The exact shape a developer (and the retired nightly cell) calls the script with: no
+    argument, no override. Both pytest passes carry the layer directories, not pyproject's
+    `tests` root, and the script echoes the selection it applied."""
+    result, log = _run_stubbed(tmp_path, [])
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = _pytest_invocations(log)
+    assert len(calls) == 2, calls
+    for argv in calls:
+        assert _testpaths_override_of(argv) == LAYER_DIRS, argv
+    assert f"host_like_dev_layout.sh: pytest layer selection: {LAYER_DIRS}" in result.stdout
+    # derived from the checkout's area directories, so a new area joins without an edit here
+    body = SCRIPT.read_text()[SCRIPT.read_text().index("set -euo pipefail"):]
+    assert 'DEV_LAYOUT_LAYERS="${HOST_LIKE_DEV_LAYOUT_LAYERS:-$DEFAULT_LAYERS}"' in body
+
+
+def test_the_override_pytest_receives_parses_to_the_layer_directories(tmp_path):
+    """What pytest itself makes of the recorded argument: its own ini-override parser (read
+    in-process, rooted at an empty directory, so no conftest of this repo loads) yields exactly
+    the three layer directories as `testpaths`, replacing pyproject's `tests`."""
+    result, log = _run_stubbed(tmp_path, ["--collect-only", "-q"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    value = _testpaths_override_of(_pytest_invocations(log)[0])
+    assert value == LAYER_DIRS
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+    config = pytest.Config.fromdictargs(
+        {"override_ini": [f"testpaths={value}"]}, [str(root), "-p", "no:cacheprovider"]
+    )
+    try:
+        assert config.getini("testpaths") == LAYER_DIRS.split()
+    finally:
+        config._ensure_unconfigure()
+
+
+def test_a_narrower_layer_or_area_selection_is_carried(tmp_path):
+    """HOST_LIKE_DEV_LAYOUT_LAYERS selects by layer or area: `tests/unit tests/component/hub`
+    reaches pytest as the override, whitespace normalised."""
+    result, log = _run_stubbed(
+        tmp_path,
+        ["--collect-only", "-q"],
+        extra_env={"HOST_LIKE_DEV_LAYOUT_LAYERS": "  tests/unit   tests/component/hub "},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    argv = _pytest_invocations(log)[0]
+    assert _testpaths_override_of(argv) == "tests/unit tests/component/hub", argv
+    assert "pytest layer selection: tests/unit tests/component/hub" in result.stdout
+
+
+def test_a_caller_path_comes_before_the_layer_override(tmp_path):
+    """A caller's own path is a positional argument, which pytest prefers to any testpaths: the
+    override is carried after it and does not widen the caller's request."""
+    result, log = _run_stubbed(tmp_path, ["tests/unit/test_artifact_kind.py"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = _pytest_invocations(log)
+    assert len(calls) == 1, calls
+    words = calls[0].split()
+    assert words.index("tests/unit/test_artifact_kind.py") < words.index("-o"), words
+
+
+@pytest.mark.parametrize(
+    "layers, reason",
+    [
+        ("tests", "is not a layer directory"),
+        ("tests/data", "is not a layer directory"),
+        ("tests/unit ../elsewhere", "is not a layer directory"),
+        ("tests/component/no_such_area", "is not a directory of this checkout"),
+        ("tests/component/*", "is not a layer directory"),
+        ("   ", "it is blank"),
+    ],
+    ids=["tests-root", "data-dir", "outside-tree", "missing-area", "glob", "blank"],
+)
+def test_a_layer_value_naming_anything_but_layer_directories_exits_2_before_the_install(
+    tmp_path, layers, reason
+):
+    result, log = _run_stubbed(
+        tmp_path, ["--collect-only", "-q"], extra_env={"HOST_LIKE_DEV_LAYOUT_LAYERS": layers}
+    )
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert "HOST_LIKE_DEV_LAYOUT_LAYERS" in result.stderr
+    assert reason in " ".join(result.stderr.split()), result.stderr
+    assert "pytest layer selection" not in result.stdout, result.stdout
+    assert "-m pip install" not in (log.read_text() if log.exists() else ""), log
+
+
+def test_the_header_documents_the_layer_selection():
+    text = SCRIPT.read_text()
+    header = text[: text.index("set -euo pipefail")]
+    prose = " ".join(" ".join(line.lstrip().lstrip("#").strip() for line in header.splitlines()).split())
+    assert "HOST_LIKE_DEV_LAYOUT_LAYERS" in prose
+    assert "`tests/unit`, every area directory `tests/component/<area>` and `tests/e2e`" in prose, prose
+    assert "`-o testpaths=<dirs>`" in prose, prose
+    assert "Selection is by layer directory plus lane marker" in prose, prose

@@ -4893,7 +4893,11 @@ installed ralphd (the import path follows `$HOME`, the console scripts resolve i
 ambient `models.json` is left alone) is checked by the L2 install-variant workers (`docs/testing.md`):
 the nightly dev-layout cells that once ran this script are removed.
 
-The script's own pytest invocation defaults to `-m "not docker and not browser and not nightly"` (task 076),
+Every pytest invocation of the script collects from the layer directories alone: `tests/unit`,
+each area directory `tests/component/<area>` and `tests/e2e`, handed to pytest as a
+`-o testpaths=...` override (`HOST_LIKE_DEV_LAYOUT_LAYERS` narrows it to a layer or an area), so a
+module outside every layer is never collected and a path the caller names still replaces the
+layers. The marker selection defaults to `-m "not docker and not browser and not nightly"` (task 076),
 since the `docker`/`browser` tiers it drops that way are already
 gate-blocking in the Jenkinsfile's Docker and Browser lanes. Task cure-01-01-2 (task 018
 criterion 3) closes the remaining gap that default left: the `nightly`-

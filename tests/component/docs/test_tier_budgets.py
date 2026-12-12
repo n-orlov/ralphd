@@ -58,7 +58,7 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 # in the commit message that moves it.
 TIER_CEILINGS: dict[str, dict[str, int]] = {
     "unit": {"tests": 1700, "modules": 84},
-    "component": {"tests": 11364, "modules": 583},
+    "component": {"tests": 11376, "modules": 583},
     "e2e": {"tests": 183, "modules": 46},
     "engine": {"tests": 4009, "modules": 251},
     "judges": {"tests": 1420, "modules": 91},
@@ -67,10 +67,10 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     "hub": {"tests": 827, "modules": 47},
     "container": {"tests": 70, "modules": 5},
     "distributed": {"tests": 107, "modules": 4},
-    "docs": {"tests": 2765, "modules": 66},
+    "docs": {"tests": 2777, "modules": 66},
     "install": {"tests": 299, "modules": 16},
     # The two tier markers the shim still stamps (retired with it).
-    "fast": {"tests": 13052, "modules": 669},
+    "fast": {"tests": 13064, "modules": 670},
     "smoke": {"tests": 10940, "modules": 539},
 }
 
