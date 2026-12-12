@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 
-from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.docker_boundary import InProcessCtl as Ctl
 from tests.component.cli.test_cli_resume import _seed_run
 from tests.component.hub.test_cli_ui import _write_dead_run
 
@@ -22,8 +22,6 @@ from tests.covers import covers
 from tests.unit.test_cost_zero_quote import _LIVE_ROLLUP_USAGE
 
 pytestmark = covers("SPEC §8.6", reference=True)
-
-__all__ = ["ctl", "unix_sock"]
 
 
 # --------------------------------------------------------------------------

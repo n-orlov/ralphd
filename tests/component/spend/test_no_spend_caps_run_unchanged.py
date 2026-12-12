@@ -36,7 +36,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.component.cli.test_cli_docker import ctl, pin_no_such_container, unix_sock
 from tests.component.cli.test_cli_spend_caps import _job_path, _start
 from tests.component.engine.test_engine_finishing_state import _review_ok, _supervisor
 from tests.component.judges.test_no_petition_run_unchanged import (
@@ -56,8 +55,6 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.spend_caps import run_entries
 from ralphd.engine.state import RunDir
 from tests.conftest import make_supervisor
-
-__all__ = ["ctl", "unix_sock"]
 
 # the events 0.38 added on top of 0.37's, none of them spend related
 EVENT_TYPES_0_38 = EVENT_TYPES_0_37 | {"siblings.reaped"}
@@ -456,9 +453,8 @@ def capture(name, tmp_path, monkeypatch, capsys) -> dict:
     """The normalised record of scripted run `name`, as its golden holds it."""
     from ralphd import __version__
     # The goldens were taken where a docker client answered "no such
-    # container" for the dead run; pin that answer so the capture does not
-    # depend on whether this host carries a docker binary at all.
-    pin_no_such_container(monkeypatch, tmp_path / "docker-argv.jsonl")
+    # container" for the dead run: the area's in-process docker (conftest.py)
+    # answers exactly that, whether or not this host carries a docker binary.
     caps, models = SCENARIOS[name]
     order, script = _scenario_script(name)
     sup, final = _scripted_run(tmp_path / name, monkeypatch, caps, models,

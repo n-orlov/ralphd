@@ -314,6 +314,15 @@ exits 1 when there is one:
   module is under `tests/component/<area>/` of a drained area and whose line does not end in
   `# needs: engine-clock`, the tag for an entry only an engine-side clock can drain.
 
+A drained area's tests reach docker and "today" through fixtures, not the host. The spend area's
+`tests/component/spend/conftest.py` installs, for every test there, `tests/docker_boundary.py`'s
+`FakeDocker` in place of the docker client (`ralphctl` calls docker through `cli.main.sh`; the fake
+answers that argv in process and records it, and `InProcessCtl` is the CLI runner over it): no docker
+process starts, no `STUB_*` variable is set, and any other road to the client (`subprocess.run` or
+`Popen` inside `cli.main` or `siblings`) raises `DockerLaunched`. The same conftest freezes the
+built-in AWS rate table's "today" (`PRICING_TODAY`), so a pricing date check reads injected dates,
+never the host clock or the checkout's file dates.
+
 ### The fake-clock and nested-pytest ratchets
 
 Below e2e, a test should neither wait on the real clock nor start a second collection.

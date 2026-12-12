@@ -254,13 +254,32 @@ def test_pricing_map_applies_the_documented_matching_rules():
 # --------------------------------------------------------------------------
 
 
-def test_the_table_carries_a_machine_readable_as_of_date():
-    """A rate table with no as-of date is a future lie."""
+def _as_of_date_checks(today: dt.date) -> None:
     assert aws.AS_OF, "pricing_aws.AS_OF must be set"
     assert aws.as_of_date() == dt.date.fromisoformat(aws.AS_OF)
-    # never after the day the table's own file was last written (no clock is read)
-    assert aws.as_of_date() <= dt.date.fromtimestamp(Path(aws.__file__).stat().st_mtime)
+    assert aws.as_of_date().isoformat() == aws.AS_OF, "the as-of date is written as ISO-8601"
+    # never after the injected "today" (the spend conftest's PRICING_TODAY), so the check reads
+    # neither the host clock nor the checkout's file dates
+    assert aws.as_of_date() <= today
+    assert aws.age_days() == (today - aws.as_of_date()).days >= 0
     assert aws.STALE_AFTER_DAYS > 0
+
+
+def test_the_table_carries_a_machine_readable_as_of_date(pricing_today, monkeypatch):
+    """A rate table with no as-of date is a future lie. The checks run on injected dates alone:
+    the age is the injected "today" minus the as-of date (a host-clock read gives another number),
+    and the same body passes with every file-metadata read forbidden, where a check that reads the
+    table file's mtime fails."""
+    _as_of_date_checks(pricing_today)
+
+    def forbidden(*_a, **_kw):
+        raise AssertionError("a pricing date check read checkout metadata")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", forbidden)
+        _as_of_date_checks(pricing_today)
+        with pytest.raises(AssertionError, match="checkout metadata"):
+            Path(aws.__file__).stat()
 
 
 @pytest.mark.parametrize("bad", ["", "   ", "not-a-date", "2026-13-40", "today"])

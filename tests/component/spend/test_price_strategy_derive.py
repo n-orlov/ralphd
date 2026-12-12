@@ -302,11 +302,13 @@ def test_price_tables_names_the_operator_map_alone():
     assert tables["tables"][0]["models"] == 1
 
 
-def test_price_tables_names_the_builtin_table_with_its_staleness():
+def test_price_tables_names_the_builtin_table_with_its_staleness(pricing_today):
     tables = price_tables({}, "aws")
     assert tables["names"] == [aws.TABLE_NAME]
     entry = tables["tables"][0]
     assert entry["asOf"] == aws.AS_OF and entry["asOfValid"] is True
+    # the age is read from the injected "today", never the host clock
+    assert entry["ageDays"] == (pricing_today - aws.as_of_date()).days
     assert entry["stale"] is False
     assert entry["models"] == len(aws.RATES)
 

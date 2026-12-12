@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 import yaml
-from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl as Ctl
 
 from tests.component.spend.test_spend_provider_enforcement import _direct, _events, _plan, _refused, _run, _work
 
@@ -20,10 +20,9 @@ LEVELS = [("overall", "--spend-cap"), ("per_approach", "--spend-cap-approach")]
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
-    c = Ctl(tmp_path, capsys)
-    (c.registry / "config.yaml").write_text(PRICING)
-    return c
+def ctl(ctl):
+    (ctl.registry / "config.yaml").write_text(PRICING)
+    return ctl
 
 
 def _job(ctl: Ctl, run_id: str) -> dict:

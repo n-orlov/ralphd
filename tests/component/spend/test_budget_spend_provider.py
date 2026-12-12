@@ -1,8 +1,8 @@
 """v0.40 (#325, D): `ralphctl budget <run> --spend / --spend-approach` with a
 provider key, and `resume` of a run `exhausted` by `spend:<provider>`.
 
-The CLI half drives the real `ralphctl` through tests/test_cli_docker.py's
-`Ctl` (stub docker, temp registry); the live half drives the real
+The CLI half drives the real `ralphctl` through tests/docker_boundary.py's
+`InProcessCtl` (in-process docker, temp registry); the live half drives the real
 `PATCH /config/budget` route and the engine's dispatch boundary with fake hats
 and injected costs, so no test spends a dollar or waits out a clock."""
 
@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 import pytest
 import yaml
-from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl as Ctl
 
 from ralphd.engine import spend_caps
 from ralphd.engine.api import create_app
@@ -39,10 +39,9 @@ def _line(level: str, was: str, now: str) -> str:
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
-    c = Ctl(tmp_path, capsys)
-    (c.registry / "config.yaml").write_text(PRICING)
-    return c
+def ctl(ctl):
+    (ctl.registry / "config.yaml").write_text(PRICING)
+    return ctl
 
 
 def _job_path(ctl: Ctl, run_id: str) -> Path:

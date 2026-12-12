@@ -44,13 +44,13 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.component.cli.test_cli_budget import _seed as _cli_seed
 from tests.component.cli.test_cli_budget import engine
-from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401 (fixtures)
+from tests.docker_boundary import InProcessCtl as Ctl
 from tests.event_wait import scaled
 from tests.covers import covers
 
 pytestmark = covers("SPEC §4.5")
 
-__all__ = ["ctl", "unix_sock", "engine"]
+__all__ = ["engine"]
 
 
 def _bounded(coro, timeout: float = 30.0):

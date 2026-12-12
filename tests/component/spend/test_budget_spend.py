@@ -1,8 +1,8 @@
 """v0.39 (#321 D): `ralphctl budget <run> --spend / --spend-approach` and the
 `resume` rule for a run `exhausted` by spend.
 
-The CLI half drives the real `ralphctl` through tests/test_cli_docker.py's
-`Ctl` (stub docker, temp registry); the live half drives the real
+The CLI half drives the real `ralphctl` through tests/docker_boundary.py's
+`InProcessCtl` (in-process docker, temp registry); the live half drives the real
 `PATCH /config/budget` route against a real supervisor, and the resume half
 runs the engine twice over one run dir with a scripted runner (fake hats,
 injected costs), so no test spends a dollar or waits out a clock."""
@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 
 import httpx
 import pytest
 import yaml
 from tests.component.cli.test_cli_budget import _StubEngine
-from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl as Ctl
 from tests.component.spend.test_spend_enforcement import _caps, _plan, _work
 
 from ralphd.engine import spend_caps
@@ -30,10 +32,9 @@ PRICING = "pricing:\n  models:\n    \"prov/*\": {input: 1.0, output: 2.0}\n"
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
-    c = Ctl(tmp_path, capsys)
-    (c.registry / "config.yaml").write_text(PRICING)
-    return c
+def ctl(ctl):
+    (ctl.registry / "config.yaml").write_text(PRICING)
+    return ctl
 
 
 def _job_path(ctl: Ctl, run_id: str):
@@ -86,12 +87,6 @@ def test_each_form_at_each_level_is_persisted_in_job_yaml_with_source_budget(
     assert "review" in res.stdout
 
 
-def test_removing_the_last_cap_leaves_no_spend_caps_key(ctl):
-    _start(ctl, "bud-last", "--spend-cap", "review=20")
-    assert ctl.run("budget", "bud-last", "--spend", "review=none").returncode == 0
-    assert "spend_caps" not in _job(ctl, "bud-last")
-
-
 def test_both_flags_are_repeatable_and_combine_in_one_call(ctl):
     _start(ctl, "bud-many")
     res = ctl.run("budget", "bud-many", "--spend", "review=20", "--spend", "total=90",
@@ -102,12 +97,42 @@ def test_both_flags_are_repeatable_and_combine_in_one_call(ctl):
         "per_approach": {"worker": _entry(5.0, "budget"), "review": _entry(4.0, "budget")}}
 
 
-def test_a_top_up_of_a_cap_that_is_not_there_is_refused(ctl):
+def test_a_run_with_no_cap_left_carries_no_spend_caps_key(ctl):
+    """Removing the last cap drops the key; a top-up of a cap that is not there is refused."""
+    _start(ctl, "bud-last", "--spend-cap", "review=20")
+    assert ctl.run("budget", "bud-last", "--spend", "review=none").returncode == 0
+    assert "spend_caps" not in _job(ctl, "bud-last")
+
     _start(ctl, "bud-nocap")
     res = ctl.run("budget", "bud-nocap", "--spend", "review=+5")
     assert res.returncode == 2
     assert "no overall cap to top up" in res.stderr
     assert "spend_caps" not in _job(ctl, "bud-nocap")
+
+
+def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_docker):
+    """Every docker call `ralphctl` makes is answered in this process and recorded; the client
+    itself cannot be started by any road, and no `STUB_*` knob is set to make that so."""
+    from ralphd import siblings
+    from ralphd.cli import main as cli_main
+    from tests.docker_boundary import DockerLaunched
+
+    assert not [k for k in os.environ if k.startswith("STUB_")]
+    for road in (cli_main.subprocess.run, cli_main.subprocess.Popen, siblings.subprocess.run,
+                 siblings.subprocess.Popen):
+        with pytest.raises(DockerLaunched):
+            road([cli_main.DOCKER, "ps"])
+
+    _start(ctl, "bud-boundary")
+    assert len(_docker_runs(ctl)) == 1 and ctl.recorded() == fake_docker.calls
+
+    def refuse(*_a, **_kw):          # no process of any kind may start while ralphctl answers
+        raise AssertionError("ralphctl started a process")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(subprocess, "Popen", refuse)
+        ctl.run("status", "bud-boundary")
+    assert any(a[:1] == ["inspect"] for a in fake_docker.calls[1:]), "status asks docker in process"
 
 
 @pytest.mark.parametrize("spec", ["review", "review=", "review=abc", "review=-3",

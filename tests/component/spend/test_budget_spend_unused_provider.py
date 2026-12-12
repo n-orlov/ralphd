@@ -12,7 +12,7 @@ from tests.component.spend.test_budget_spend_provider import (
     AIGW, BEDROCK, LEVELS, MODEL, PRICED, PRICING, _budget_events, _entry,
     _job, _job_path, _patch, _start,
 )
-from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl as Ctl
 
 from tests.component.spend import test_spend_provider_enforcement as enf
 
@@ -20,10 +20,9 @@ WORDS = ["0", "none", "NONE"]
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
-    c = Ctl(tmp_path, capsys)
-    (c.registry / "config.yaml").write_text(PRICING)
-    return c
+def ctl(ctl):
+    (ctl.registry / "config.yaml").write_text(PRICING)
+    return ctl
 
 
 def _inert_registry_cap(ctl: Ctl, level: str, provider: str = BEDROCK) -> None:
