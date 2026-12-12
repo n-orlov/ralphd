@@ -938,6 +938,12 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   area's tree and runs its mutants in a lane container (`ci/jenkins-mutation.sh shard`, then
   `ci/mutation.py shard`): the container is the same pinned python image and offline wheelhouse venv as the
   gate's unit and component shards. A shard's bound is twice `SHARD_MINUTES` and half an hour.
+  The shard lane runs at a wait scale of 4 (`SHARD_WAIT_SCALE`, set as `RALPHD_TEST_WAIT_SCALE` around the
+  lane, so its clean pass and every mutant run inherit it): a shard sizes its children for the whole node,
+  and the tests' fixed waits (the hub's 60 s for `ralphctl ui` and its `ralphctl` subprocesses) ran out
+  there at scale 1. The scale lengthens the waits and each test's pytest-timeout bound by the same factor,
+  so no test states a longer bound; the tree the lane imports is described in docs/testing.md "Mutation
+  testing".
   A node runs at most one shard of the build at a time, whatever its executor count: each shard sizes its
   children for the whole node, so a second one would double the load the plan sized. The branches ask for
   the mutation class's label alone, minus the nodes already running a shard of this build, and name no other

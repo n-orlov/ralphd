@@ -51,6 +51,11 @@ import groovy.transform.Field
 // a few seconds; pytest-timeout ends a test that overruns by killing its worker, and with it the run.
 // The scale is the sanctioned way to give a slow agent more time: no test states a longer bound.
 @Field def PREPARE_WAIT_SCALE = '4'
+// The wait scale of every shard lane, its clean pass and its mutants alike. A shard sizes its children for the
+// whole node, and a fixed wait in a test (the hub's 60 s for `ralphctl ui` to print its port, or for a `ralphctl`
+// subprocess to answer) ran out on such a node in build 30's clean passes, on every node of the class. The
+// clean pass and the mutants run at the same scale, so a mutant's run waits exactly as long as the clean one did.
+@Field def SHARD_WAIT_SCALE = '4'
 // How long the second try of a node block waits for a node other than the one that failed, on top of its bound.
 @Field def RETRY_AGENT_MINUTES = 20
 // Validate and Merge are short: a node of the light class, bounded.
@@ -648,7 +653,7 @@ def shardBranch(Map shard) {
           sh 'mkdir -p .tries; st=0; ci/node-health heavy >.tries/node-health.log 2>&1 || st=$?; cat .tries/node-health.log; exit $st'
         }
         unstash 'mutation-tree-' + shard.area
-        withEnv(['WHEELHOUSE=' + wheelhouse()]) {
+        withEnv(['WHEELHOUSE=' + wheelhouse(), 'RALPHD_TEST_WAIT_SCALE=' + SHARD_WAIT_SCALE]) {
           def input = pwd() + '/mutation-prep'
           withEnv(['MUTATION_INPUT=' + input]) {
             mutationLane('mutation-' + shard.id, shardBound(), '-v ' + input + ':' + input + ':ro',

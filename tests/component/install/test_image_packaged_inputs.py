@@ -43,6 +43,7 @@ import pytest
 
 from ralphd.cli import image
 from ralphd.cli import main as cli
+from tests.checkout import PRODUCT_CHECKOUT
 from tests.conftest import RALPHCTL
 
 REPO = Path(__file__).parent.parent.parent.parent
@@ -139,7 +140,7 @@ def test_a_checkout_wins_over_package_data(wheel_pkg):
     package data instead would tag the files as they were at install time."""
     supply = image.find_inputs(pkg=wheel_pkg)
     assert supply.kind == image.INPUTS_CHECKOUT
-    assert supply.root == REPO and supply.where == REPO
+    assert supply.root == PRODUCT_CHECKOUT and supply.where == PRODUCT_CHECKOUT
     assert supply.buildable and supply.packaged is None
 
 
@@ -487,7 +488,7 @@ def test_doctor_on_a_checkout_says_so(tmp_path):
         capture_output=True, text=True, timeout=120)
     v = json.loads(res.stdout)["imageStaleness"]
     assert v["inputs"] == image.INPUTS_CHECKOUT
-    assert v["sourceRoot"] == str(REPO)
+    assert v["sourceRoot"] == str(PRODUCT_CHECKOUT)
     # no path in the record names the packaged directory (as a path segment: a checkout under a
     # workspace such as ``..._proof_images2`` merely contains the letters)
     paths = [x for x in v.values() if isinstance(x, str) and os.sep in x]

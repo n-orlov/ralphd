@@ -33,6 +33,7 @@ import json
 from pathlib import Path
 
 import pytest
+from tests.checkout import PRODUCT_CHECKOUT
 from tests.component.install.test_image_build import build_lines, ctl, repo_tag, stub_daemon
 
 from ralphd.cli import image, main
@@ -191,9 +192,9 @@ def test_the_recipe_copies_the_version_pins_instead_of_restating_them(tmp_path):
 
 
 def test_the_real_repo_derives_a_recipe_pinning_the_real_pi_version():
-    text = image.derive(REPO, BASE).dockerfile
+    text = image.derive(PRODUCT_CHECKOUT, BASE).dockerfile
     assert f"ARG PI_VERSION={pinned_pi_version()}" in text
-    assert image.derive(REPO, BASE).root == REPO
+    assert image.derive(PRODUCT_CHECKOUT, BASE).root == PRODUCT_CHECKOUT
 
 
 # --- unusable input is refused, never guessed around ---------------------
@@ -407,7 +408,7 @@ def test_a_failed_derived_build_dies_naming_the_base(checkout, stub_daemon,
 
 
 def test_start_runs_the_derived_image_and_never_the_base(ctl):
-    tag = derived_tag_for(REPO, BASE)
+    tag = derived_tag_for(PRODUCT_CHECKOUT, BASE)
     recipe = ctl.tmp / "built.Dockerfile"
     res = ctl.start("derive-miss", "--base-image", BASE,
                     env={"STUB_DOCKER_BUILD_DOCKERFILE": str(recipe)})
@@ -428,11 +429,11 @@ def test_start_runs_the_derived_image_and_never_the_base(ctl):
     assert f"FROM {BASE}\n" in text
     assert f"ARG PI_VERSION={pinned_pi_version()}" in text
     assert "pip install --no-cache-dir /opt/ralphd" in text
-    assert text == image.derive(REPO, BASE).dockerfile
+    assert text == image.derive(PRODUCT_CHECKOUT, BASE).dockerfile
 
 
 def test_a_second_start_from_the_same_base_is_a_tag_lookup(ctl):
-    tag = derived_tag_for(REPO, BASE)
+    tag = derived_tag_for(PRODUCT_CHECKOUT, BASE)
     first = ctl.start("derive-one", "--base-image", BASE)
     second = ctl.start("derive-two", "--base-image", BASE)
     assert (first.returncode, second.returncode) == (0, 0), second.stderr
@@ -446,13 +447,13 @@ def test_another_base_is_another_image(ctl):
     assert ctl.start("derive-a", "--base-image", BASE).returncode == 0
     assert ctl.start("derive-b", "--base-image", OTHER_BASE).returncode == 0
     tags = [a[2] for a in ctl.of("build")]
-    assert tags == [derived_tag_for(REPO, BASE), derived_tag_for(REPO, OTHER_BASE)]
+    assert tags == [derived_tag_for(PRODUCT_CHECKOUT, BASE), derived_tag_for(PRODUCT_CHECKOUT, OTHER_BASE)]
     assert len(set(tags)) == 2
     assert ctl.host_json("derive-b")["image"] == tags[1]
 
 
 def test_a_seeded_derived_tag_is_never_built(ctl):
-    tag = derived_tag_for(REPO, BASE)
+    tag = derived_tag_for(PRODUCT_CHECKOUT, BASE)
     res = ctl.start("derive-hit", "--base-image", BASE,
                     env={"STUB_DOCKER_IMAGES": tag})
     assert res.returncode == 0, res.stderr
@@ -463,7 +464,7 @@ def test_a_seeded_derived_tag_is_never_built(ctl):
 
 def test_a_failed_derived_build_aborts_start_before_any_run_state(ctl):
     """H4, for the derived path too: no half-registered run."""
-    tag = derived_tag_for(REPO, BASE)
+    tag = derived_tag_for(PRODUCT_CHECKOUT, BASE)
     res = ctl.start("derive-fail", "--base-image", BASE,
                     env={"STUB_DOCKER_BUILD_FAIL": "1"})
     assert res.returncode == 1, res.stdout + res.stderr

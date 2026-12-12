@@ -33,6 +33,7 @@ import pytest
 
 from ralphd.cli import image
 from ralphd.cli import main as cli
+from tests.checkout import PRODUCT_CHECKOUT
 from tests.conftest import call_ralphctl_in_process
 
 REPO = Path(__file__).parent.parent.parent.parent
@@ -41,7 +42,7 @@ STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
 # The hash this checkout's image inputs produce -- computed by the same unit
 # ralphctl uses, never transcribed, so this file cannot rot when a source file
 # changes (which is the entire point of the tag).
-SOURCE_HASH = image.hash_image_inputs(REPO).hash
+SOURCE_HASH = image.hash_image_inputs(PRODUCT_CHECKOUT).hash
 SOURCE_TAG = image.image_tag(SOURCE_HASH)
 OLD_TAG = image.image_tag("aaaaaaaaaaaa")
 
@@ -62,7 +63,7 @@ def test_image_tag_kind_reads_the_three_namespaces_and_nothing_else():
 
 def test_current_source_hash_is_this_checkout_and_absent_without_one(tmp_path):
     root, h = cli.current_source_hash()
-    assert root == REPO and h == SOURCE_HASH
+    assert root == PRODUCT_CHECKOUT and h == SOURCE_HASH
     # a directory with no container/Dockerfile is the wheel/pipx case: absence,
     # never a guessed hash
     assert cli.current_source_hash(tmp_path) == (None, None)
@@ -247,7 +248,7 @@ def test_doctor_reports_the_current_source_tag_as_fresh(ctl):
     assert v["staleness"] == "fresh"
     assert v["image"] == SOURCE_TAG and v["sourceHash"] == SOURCE_HASH
     assert v["where"] == cli.IMAGE_IN_USE_SOURCE
-    assert v["sourceRoot"] == str(REPO)
+    assert v["sourceRoot"] == str(PRODUCT_CHECKOUT)
     assert doc["checks"]["image"] is True
 
 
