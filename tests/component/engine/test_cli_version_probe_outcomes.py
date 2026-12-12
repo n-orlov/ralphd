@@ -149,9 +149,13 @@ def test_output_with_no_parseable_version_is_too_old_and_refused(h, tmp_path):
 
 
 def test_the_two_failure_shapes_differ_in_type_and_message(h, tmp_path, monkeypatch):
+    full = h["mod"].PROBE_TIMEOUT_S
     monkeypatch.setattr(h["mod"], "PROBE_TIMEOUT_S", 0.3)
     slow = _gate(h, _script(tmp_path, "exec sleep 30"))
     (tmp_path / "fake-cli").unlink()
+    # the silent CLI answers at once: only the slow one is cut off at 0.3 s, so a
+    # loaded host that starts the silent script late cannot turn it into a timeout
+    monkeypatch.setattr(h["mod"], "PROBE_TIMEOUT_S", full)
     silent = _gate(h, _script(tmp_path, "echo no version here"))
     assert slow["type"] != silent["type"]
     assert slow["message"] != silent["message"]
