@@ -495,6 +495,23 @@ What is mutated and what counts:
   are left out through `ci/mutation-exclude.txt`, a list guarded like the ratchets
   (`ci/mutation.py excludes`; regenerate it with `excludes --write`, never add an entry to hide a
   survivor).
+- **The tree.** A shard runs its tests from the repository's checkout with `PYTHONPATH` at the area's
+  mutants tree's `src`, the clean pass and every mutant alike, so `import ralphd` finds the mutated copies
+  first. The tree is a whole checkout of the package (`complete_tree` in `ci/mutation.py`): the area's
+  mutated files, every other file of `src/` unmutated, and next to `src` the checkout data the package
+  reads from the checkout it finds itself in (`CHECKOUT_DATA`: `container/`, `skills/`, `pyproject.toml`,
+  `README.md`, `LICENSE`), copied as they are and never mutated. The package locates its source checkout
+  from its own file, so imported from the tree it hashes, derives and builds its job image and installs
+  its skills from the tree, as it does from the repository in the gate. A test that compares what the
+  package resolves with "this checkout" takes that checkout from `tests/checkout.py`
+  (`PRODUCT_CHECKOUT`, the directory that holds the imported package's `src`), never from its own file.
+- **The wait scale.** Every shard lane runs its tests at the shard wait scale, `RALPHD_TEST_WAIT_SCALE`
+  4 (`SHARD_WAIT_SCALE` in `ci/mutation.Jenkinsfile`; Prepare's coverage run has its own,
+  `PREPARE_WAIT_SCALE`, also 4). A shard sizes its children for the whole node, and on such a node a
+  test's fixed wait (the hub's 60 s for `ralphctl ui` to print its port, or for a `ralphctl` subprocess
+  to answer) runs out. The scale multiplies those waits ("Waiting for an event in a test", below) and
+  every test's pytest-timeout bound, the mutants' computed per-test bound included; the clean pass and
+  the mutants run at the same scale. At scale 1 every wait is the number it states.
 - **The score.** String-literal-only mutants, mutants no test covers (`uncovered`) and mutants that
   drove a test into the run's per-test bound (`timeout`) are left out of the score; their counts are
   reported beside it. A timeout depends on the node's load, not on the tests, so it never counts as a

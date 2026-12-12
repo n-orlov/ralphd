@@ -356,6 +356,18 @@ def test_the_prepare_lane_gets_its_extra_time_from_the_wait_scale_not_from_a_lon
     assert "-e RALPHD_TEST_WAIT_SCALE" in (REPO / "ci" / "jenkins-lane.sh").read_text(), "the lane passes it on"
     argv = " ".join(mutation.coverage_command(REPO, Path("j.xml")))
     assert "--timeout=120" in argv
+    # Every shard lane runs at its own wait scale too, its clean pass and its mutants alike: build 30's hub shards
+    # stopped at the clean pass on the hub tests' 60 s waits (`ralphctl ui never printed its port`), on every
+    # node of the class. The scale is set around the shard's lane, so the clean pass and each mutant run inherit it.
+    shard_scale = re.search(r"def SHARD_WAIT_SCALE = '([0-9.]+)'", code)
+    assert shard_scale and float(shard_scale.group(1)) > 1, "a shard stage runs without a wait scale"
+    shard = _function(code, "shardBranch")
+    lane = shard.index("mutationLane(")
+    scaled_env = [m.start() for m in re.finditer(r"withEnv\(\[[^\]]*'RALPHD_TEST_WAIT_SCALE=' \+ SHARD_WAIT_SCALE", shard)]
+    assert scaled_env and scaled_env[0] < lane, "a shard stage runs without a wait scale"
+    assert shard.count("mutationLane(") == 1, "every lane of the shard is inside the scaled environment"
+    run = mutation.pytest_command(["t"], per_test_timeout=30)
+    assert "--timeout=30" in run, "the mutants' own bound is the computed one; the scale multiplies it, never replaces it"
 
 
 # --- where the shards run: one shard per node, on the whole class ---------------------------------------

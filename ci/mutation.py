@@ -54,7 +54,8 @@ source (the run is skipped when `--coverage-data` names an existing data file): 
 are the ones whose context executed a line of the function's body, and mutmut's own
 `mutants/mutmut-stats.json` carries that map (`tests_by_mangled_function_name`, with each test's
 duration from the same run). A test named in `ci/mutation-exclude.txt` is left out of the map. The
-tree is completed with the rest of `src/` so that it is a whole package.
+tree is completed with the rest of `src/` so that it is a whole package, and with the checkout data
+next to `src/` (CHECKOUT_DATA), unmutated, so that the package finds its checkout in the tree.
 
 `run` runs one mutant against the tests mapped to its function: pytest with `PYTHONPATH` at the
 tree's `src` (so the package the tests import is the mutated copy) and `MUTANT_UNDER_TEST` set to
@@ -316,6 +317,11 @@ EXCLUDE_HEADER = """\
 # An entry is never added to hide a surviving mutant.
 """
 TEST_ROOTS = ("tests/unit", "tests/component")  # the layers whose tests are mapped to mutants
+# The checkout's data next to `src/` that the package reads from the checkout it finds itself in
+# (`complete_tree`): the image inputs and package data besides `src/ralphd` (`ralphd.cli.image`'s
+# IMAGE_INPUTS and PACKAGED_FILES) and the skills `ralphctl skills install` copies. No area's source
+# is among them, so none is ever mutated.
+CHECKOUT_DATA = ("container", "skills", "pyproject.toml", "README.md", "LICENSE")
 PLAN_FILE = "ci/mutation-plan.json"
 SHARD_PLAN_FILE = "ci/shard-plan.json"
 SHARD_MINUTES_ENV = "SHARD_MINUTES"
@@ -1316,15 +1322,30 @@ def write_stats(tree: Path, tests: Mapping[str, set[str]],
 
 
 def complete_tree(root: Path, tree: Path) -> None:
-    """Make `<tree>/src` a whole package: every file of the repository's `src/` that the tree has
-    no mutated copy of is copied in, so that PYTHONPATH at `<tree>/src` imports the mutants and
-    everything around them from one place."""
+    """Make `<tree>` a checkout the package can find itself in. Every file of the repository's
+    `src/` that the tree has no mutated copy of is copied in, so that PYTHONPATH at `<tree>/src`
+    imports the mutants and everything around them from one place. CHECKOUT_DATA is copied next to
+    `<tree>/src` as well, as it is (mode included) and never mutated: the package locates its source checkout from
+    its own file (`ralphd.cli.image.source_root`, three levels above `cli/image.py`), and imported
+    from `<tree>/src` that checkout is `<tree>`, so the image inputs, the skills and the project
+    metadata must be there, as they are next to the repository's `src`."""
     root, tree = Path(root), Path(tree)
     for path in sorted((root / "src").rglob("*")):
         if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
             continue
         target = tree / path.relative_to(root)
         if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+    for name in CHECKOUT_DATA:
+        source = root / name
+        paths = sorted(source.rglob("*")) if source.is_dir() else [source] if source.is_file() else []
+        for path in paths:
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+                continue
+            target = tree / path.relative_to(root)
+            if target.exists():
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
 

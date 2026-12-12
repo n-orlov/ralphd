@@ -55,6 +55,7 @@ from ralphd.engine.state import (
     run_document_text,
 )
 from tests.conftest import RALPHCTL
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.hub.test_cli_ui import (
@@ -86,7 +87,7 @@ JOB = {
 def _ctl(registry: Path, *argv: str, timeout: int = 60):
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
     return subprocess.run([str(RALPHCTL), *argv], env=env,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=scaled(timeout))
 
 
 def _job_yaml(job: dict) -> str:

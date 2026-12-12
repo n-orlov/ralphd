@@ -68,7 +68,7 @@ class UiServer:
         import re
         import select
         self._early_out = ""
-        deadline = time.time() + timeout
+        deadline = time.time() + scaled(timeout)
         while time.time() < deadline:
             ready, _, _ = select.select([self.proc.stdout], [], [], 0.5)
             if not ready:
@@ -89,7 +89,7 @@ class UiServer:
         while time.time() < deadline:
             if self.port is None:
                 try:
-                    self.proc.wait(timeout=10)
+                    self.proc.wait(timeout=scaled(10))
                 except subprocess.TimeoutExpired:
                     raise TimeoutError("ralphctl ui never printed its port")
             if self.proc.poll() is not None:
@@ -141,7 +141,7 @@ class UiServer:
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
-                self.proc.wait(timeout=10)
+                self.proc.wait(timeout=scaled(10))
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 
@@ -872,7 +872,7 @@ def test_wheel_packages_the_static_bundle():
     with tempfile.TemporaryDirectory() as td:
         res = subprocess.run(
             [sys.executable, "-m", "build", "--wheel", "-o", td],
-            cwd=repo_root, capture_output=True, text=True, timeout=180)
+            cwd=repo_root, capture_output=True, text=True, timeout=scaled(180))
         assert res.returncode == 0, res.stdout + res.stderr
         wheels = list(Path(td).glob("*.whl"))
         assert wheels, "no wheel produced"
@@ -929,7 +929,7 @@ def test_non_loopback_bind_without_flag_refuses_naming_address_and_flag(tmp_path
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
     res = subprocess.run(
         [str(RALPHCTL), "ui", "--bind", "0.0.0.0"],
-        env=env, capture_output=True, text=True, timeout=15)
+        env=env, capture_output=True, text=True, timeout=scaled(15))
     assert res.returncode != 0, (res.stdout, res.stderr)
     combined = res.stdout + res.stderr
     assert "0.0.0.0" in combined, combined

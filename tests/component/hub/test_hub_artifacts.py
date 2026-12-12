@@ -59,6 +59,7 @@ from ralphd.engine.state import (
     format_artifact_size,
 )
 from tests.conftest import RALPHCTL
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.hub.test_cli_ui import (
@@ -85,7 +86,7 @@ OTHER = "# Pricing anomaly\n\nThe gateway quoted 0 for 505,628 tokens.\n"
 def _ctl(registry: Path, *argv: str, timeout: int = 60):
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
     return subprocess.run([str(RALPHCTL), *argv], env=env,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=scaled(timeout))
 
 
 def _seed_artifacts(registry: Path, run_id: str = "hub-arts", *,

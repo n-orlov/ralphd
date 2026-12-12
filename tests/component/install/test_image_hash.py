@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import image
+from tests.checkout import PRODUCT_CHECKOUT
 
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -324,8 +325,8 @@ def test_the_short_hash_is_a_legal_docker_tag_component(tree):
 
 
 def test_source_root_finds_this_checkout(tree, tmp_path):
-    assert image.source_root() == REPO
-    assert (REPO / image.SOURCE_MARKER).is_file()
+    assert image.source_root() == PRODUCT_CHECKOUT
+    assert (PRODUCT_CHECKOUT / image.SOURCE_MARKER).is_file()
     assert image.source_root(tree) == tree
     assert image.source_root(tmp_path / "nothing-here") is None
     # a wheel/pipx install has no container/ -- absence is the answer (task 038)

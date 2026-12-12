@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import image, main
+from tests.checkout import PRODUCT_CHECKOUT
 from tests.conftest import RALPHCTL
 
 REPO = Path(__file__).parent.parent.parent.parent
@@ -92,7 +93,7 @@ def ctl(tmp_path):
 def repo_tag() -> str:
     """The tag `ralphctl` (an editable install of this checkout) must resolve."""
     root = image.source_root()
-    assert root == REPO, root
+    assert root == PRODUCT_CHECKOUT, root
     return image.image_tag(image.hash_image_inputs(root).hash)
 
 
@@ -113,7 +114,7 @@ def test_start_builds_the_content_hashed_tag_when_it_is_missing(ctl):
 
     assert ctl.of("image inspect") == [["image", "inspect", tag]]
     assert ctl.of("build") == [["build", "-t", tag, "-f",
-                                str(REPO / "container/Dockerfile"), str(REPO)]]
+                                str(PRODUCT_CHECKOUT / "container/Dockerfile"), str(PRODUCT_CHECKOUT)]]
     run = ctl.of("run")[0]
     assert run[-1] == tag
     assert ctl.host_json("img-miss")["image"] == tag
@@ -130,7 +131,7 @@ def test_the_tag_is_the_hash_of_the_inputs_and_nothing_else(ctl):
     ref = ctl.host_json("img-tag")["image"]
     repo, _, tag = ref.partition(":")
     assert repo == image.IMAGE_REPO == "ralphd"
-    assert tag == image.hash_image_inputs(REPO).hash
+    assert tag == image.hash_image_inputs(PRODUCT_CHECKOUT).hash
     assert image.HASH_RE.match(tag)
     assert image.tag_hash(ref) == tag
 

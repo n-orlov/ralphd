@@ -41,6 +41,7 @@ from ralphd.engine import loop as loop_module
 from ralphd.engine import state
 from ralphd.engine import tiers as T
 from tests.conftest import RALPHCTL
+from tests.event_wait import scaled
 
 
 def _make_sup(registry_root, run_id, tasks, **cfg_kw):
@@ -165,7 +166,7 @@ def test_ralphctl_status_json_exposes_the_tier_bucket(tmp_path):
 
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
     r = subprocess.run([str(RALPHCTL), "--json", "status", "tier-cost"],
-                       env=env, capture_output=True, text=True, timeout=60)
+                       env=env, capture_output=True, text=True, timeout=scaled(60))
     assert r.returncode == 0, r.stderr
     doc = json.loads(r.stdout)
     by_tier = doc["usage"]["byTier"]

@@ -35,6 +35,7 @@ import json
 from pathlib import Path
 
 import pytest
+from tests.checkout import PRODUCT_CHECKOUT
 from tests.component.install.test_image_build import build_lines, ctl, repo_tag, stub_daemon
 from tests.component.install.test_image_derived import BASE, checkout, derived_tag_for
 
@@ -301,7 +302,7 @@ def test_a_failed_base_build_stops_before_deriving(checkout, recipe,
 
 def test_start_builds_the_recipe_derives_and_runs_the_derived_image(ctl, recipe):
     base = base_tag_for(recipe)
-    tag = derived_tag_for(REPO, base)
+    tag = derived_tag_for(PRODUCT_CHECKOUT, base)
     res = ctl.start("df-miss", "--dockerfile", str(recipe))
     assert res.returncode == 0, res.stderr
 
@@ -335,7 +336,7 @@ def test_a_second_start_from_the_same_recipe_builds_nothing(ctl, recipe):
     assert len(ctl.of("build")) == 2, ctl.recorded()
     assert "building base image" not in second.stderr
     assert "deriving job image" not in second.stderr
-    tag = derived_from_recipe(REPO, recipe)
+    tag = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert [a[-1] for a in ctl.of("run")] == [tag, tag]
 
 
@@ -398,13 +399,13 @@ def test_the_registry_config_supplies_any_of_the_three(ctl, recipe):
     assert ctl.run("config", "set", "dockerfile", str(recipe)).returncode == 0
     res = ctl.start("sup-reg-df")
     assert res.returncode == 0, res.stderr
-    assert ctl.host_json("sup-reg-df")["image"] == derived_from_recipe(REPO, recipe)
+    assert ctl.host_json("sup-reg-df")["image"] == derived_from_recipe(PRODUCT_CHECKOUT, recipe)
 
     assert ctl.run("config", "set", "dockerfile", "").returncode == 0
     assert ctl.run("config", "set", "base_image", BASE).returncode == 0
     res = ctl.start("sup-reg-base")
     assert res.returncode == 0, res.stderr
-    assert ctl.host_json("sup-reg-base")["image"] == derived_tag_for(REPO, BASE)
+    assert ctl.host_json("sup-reg-base")["image"] == derived_tag_for(PRODUCT_CHECKOUT, BASE)
 
 
 def test_a_template_beats_the_registry_config_for_the_whole_question(ctl, recipe):
@@ -415,7 +416,7 @@ def test_a_template_beats_the_registry_config_for_the_whole_question(ctl, recipe
     res = ctl.run("start", "--template", "df-tpl", "--llm", "none",
                   "--run-id", "sup-tpl")
     assert res.returncode == 0, res.stderr
-    assert ctl.host_json("sup-tpl")["image"] == derived_from_recipe(REPO, recipe)
+    assert ctl.host_json("sup-tpl")["image"] == derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert "registry-pin:9" not in res.stderr
 
     # ... and the other way round: a template `image:` beats a registry base
@@ -436,7 +437,7 @@ def test_a_flag_beats_a_template_and_the_registry_config(ctl, recipe):
     res = ctl.run("start", "--template", "base-tpl", "--llm", "none",
                   "--run-id", "sup-flag", "--dockerfile", str(recipe))
     assert res.returncode == 0, res.stderr
-    assert ctl.host_json("sup-flag")["image"] == derived_from_recipe(REPO, recipe)
+    assert ctl.host_json("sup-flag")["image"] == derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     # neither lower-level answer was consulted
     assert BASE not in [a[2] for a in ctl.of("build")]
     assert "registry-pin:9" not in res.stderr
@@ -512,7 +513,7 @@ def test_the_supply_keys_are_settled_as_one_unit_in_process(ctl, monkeypatch):
 
 
 def test_resume_replays_the_recipe_and_rebuilds_nothing(ctl, recipe):
-    tag = derived_from_recipe(REPO, recipe)
+    tag = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert ctl.start("df-resume", "--dockerfile", str(recipe)).returncode == 0
     assert ctl.of("run")[0][-1] == tag
 
@@ -524,7 +525,7 @@ def test_resume_replays_the_recipe_and_rebuilds_nothing(ctl, recipe):
 
 
 def test_resume_replays_a_base_image_too(ctl):
-    tag = derived_tag_for(REPO, BASE)
+    tag = derived_tag_for(PRODUCT_CHECKOUT, BASE)
     assert ctl.start("base-resume", "--base-image", BASE).returncode == 0
     assert ctl.run("resume", "base-resume").returncode == 0
     assert ctl.of("run")[1][-1] == tag
@@ -556,11 +557,11 @@ def test_a_changed_recipe_is_replayed_only_once_the_recorded_image_is_gone(ctl, 
     swap the engine mid-run. The recipe replay is the *fallback*, and once that
     image is gone it is of the recipe (not of a tag), so the resume runs the
     image the edited recipe now means."""
-    started = derived_from_recipe(REPO, recipe)
+    started = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert ctl.start("df-resume-edit", "--dockerfile", str(recipe)).returncode == 0
     assert ctl.of("run")[0][-1] == started
     recipe.write_text(RECIPE + "RUN apt-get install -y maven\n")
-    edited = derived_from_recipe(REPO, recipe)
+    edited = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert edited != started
 
     assert ctl.run("resume", "df-resume-edit").returncode == 0

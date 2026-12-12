@@ -52,6 +52,7 @@ from ralphd.engine.state import (
 )
 from ralphd.log_merge import NO_TRANSCRIPT
 from tests.conftest import RALPHCTL
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.hub.test_cli_ui import (
@@ -71,7 +72,7 @@ STATIC_APP_JS = Path(__file__).resolve().parents[3] / "src" / "ralphd" / "cli" /
 def _ctl(registry: Path, *argv: str, timeout: int = 60):
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
     return subprocess.run([str(RALPHCTL), *argv], env=env,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=scaled(timeout))
 
 
 def _meta(n: int = 2, **over) -> dict:
