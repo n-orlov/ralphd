@@ -178,8 +178,15 @@ def _ralphctl_argv_lines(tree: ast.Module) -> list[int]:
 
 
 def _spawns(path: Path) -> list[str]:
-    """Reasons `path`'s OWN source spawns a real ralphctl process, or []."""
-    return _spawn_reasons(ast.parse(path.read_text(), str(path)))
+    """Reasons `path`'s OWN source spawns a real ralphctl process, or [].
+
+    Both signals need the module to name `ralphctl` (a `.ralphctl(...)` call) or `RALPHCTL` (the
+    resolved path) in its text, so a module that names neither is never parsed: the scan reads
+    every test module of the tree and the parse of the rest is what made it slow."""
+    text = path.read_text()
+    if "ralphctl" not in text and "RALPHCTL" not in text:
+        return []
+    return _spawn_reasons(ast.parse(text, str(path)))
 
 
 def _spawn_reasons(tree: ast.Module) -> list[str]:
