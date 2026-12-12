@@ -2132,20 +2132,19 @@ Other scope limits:
 
 ## 15. Validation and extension guidance
 
-The repository tests are tiered by pytest marker. Membership is derived in
-`tests/conftest.py`, not enumerated:
+The repository tests are selected by layer directory and component area; `docker`, `browser`
+and `nightly` are the lane markers:
 
-| Tier | Selection | Who runs it |
+| Selection | What it holds | Who runs it |
 |---|---|---|
-| `smoke` | `fast` items whose module spawns no real engine or `ralphctl` process: in-process engine, CLI, hub and docs/SPEC checks | The per-task verify pass of a run on this repository, and `scripts/final_sha_guards.sh` |
-| `fast` | Everything outside the nightly lanes, including the stub-pi flow modules (`test_flow_*.py`), the stub Claude Code CLI (`tests/stub-claude/claude`, v0.30) and process-boundary CLI tests | The Jenkinsfile's Fast lane on every pushed branch (`-m fast -n 4`, `docs/ci.md`) |
-| `docker`, `browser` | Real sibling-container tests (including the agent-UID boundary probes) and Chromium-driven hub tests | The Jenkinsfile's Docker and Browser lanes on every pushed branch, in parallel with Fast |
-| dev-layout and `nightly` nodes | A six-cell container matrix (`ubuntu:24.04`, `python:3.11-slim`, `python:3.14-slim` × `PYTHONUSERBASE` exported/unset) running `fast` plus every node the other lanes leave out | The Jenkinsfile's nightly lane: `main` at 02:23, or any build with `EXTENDED` |
+| `tests/unit/` | Pure-function and boundary checks that start no engine or `ralphctl` process | Every task's `ci/verify-task`, and the gate |
+| `tests/component/<area>/` | One directory per area (engine, judges, spend, cli, hub, container, distributed, docs, install): in-process engine flows, stub-pi flows, the stub Claude Code CLI (`tests/stub-claude/claude`, v0.30), CLI, hub and docs/SPEC checks | `ci/verify-task` runs the areas a diff touches; the gate runs every area in the component shards (`docs/ci.md`) |
+| `tests/e2e/`, markers `docker`, `browser` | Real sibling-container tests (including the agent-UID boundary probes) and Chromium-driven hub tests | The gate's `gate` subset and the extended build's shards |
+| `scripts/host_like_dev_layout.sh` | A developer's host-layout run under a populated `$HOME`: everything outside `docker`, `browser` and `nightly`, then the `nightly` nodes | A developer; no CI lane runs it |
 
 `tests/component/docs/test_tier_budgets.py` checks the recorded wall-clock budgets in
 [testing.md](testing.md). It also checks collected counts against ratcheting
-`TIER_CEILINGS`, which in the current tree are 7,468 tests in 499 modules for
-`fast` and 5,743 tests in 375 modules for `smoke`. Loop-driving tests must be
+`TIER_CEILINGS`, one test and module ceiling per layer and per component area. Loop-driving tests must be
 bounded. The records-lint lane and the sweep-sha practice are retired. See
 [testing.md](testing.md) and [ci.md](ci.md) for current commands, runner placement
 and CI policy.

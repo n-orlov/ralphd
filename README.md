@@ -153,7 +153,7 @@ a non-loopback bind needs `--allow-non-loopback-bind`.
 | [docs/cli.md](docs/cli.md) | `ralphctl` reference — written for humans and AI agents |
 | [docs/llm-profiles.md](docs/llm-profiles.md) | LLM auth: profile format, host forwarding, Bedrock and generic-gateway presets |
 | [docs/tutorial.md](docs/tutorial.md) | Start-to-finish walkthrough: install, doctor, profile, launch, steer, resume, hub |
-| [docs/testing.md](docs/testing.md) | Test tiers (smoke, fast, nightly), their recipes and time budgets |
+| [docs/testing.md](docs/testing.md) | Test layers and areas, the docker, browser and nightly lanes, their recipes and time budgets |
 | [docs/ci.md](docs/ci.md) | CI on the homelab Jenkins: the lanes, the nightly cells, reports and badges |
 | [docs/review-economics.md](docs/review-economics.md) | Reusable PRD fragment: materiality rubric, petition protocol, late-cure rule |
 | [docs/petition-format.md](docs/petition-format.md) | Format of an impossibility petition a run files with review |
@@ -179,12 +179,13 @@ not done: **publishing** — no Docker image is pushed to a registry and the
 ```bash
 pip install -e '.[dev]'
 ci/verify-task                                      # verify one change: unit plus the touched areas' component modules
-python -m pytest -q -m smoke -n 8 --dist loadfile   # every in-process test
-python -m pytest -q -m fast -n 8 --dist loadfile    # adds stub-pi flows and CLI subprocess tests
+python -m pytest -q tests/unit -n 8 --dist loadfile           # the unit layer: in-process, no engine or CLI process
+python -m pytest -q tests/component/hub -n 8 --dist loadfile  # one component area (engine, judges, spend, cli, hub, container, distributed, docs, install)
+python -m pytest -q tests/component -n 8 --dist loadfile      # every component area
 python -m pytest -q -m "docker or browser"          # docker-sibling and real-browser tiers (skip if unavailable)
 ```
 
-About 7,600 tests are collected. Tiers, budgets and the nightly matrix are in
+Over 13,000 tests are collected. Layers, areas, budgets and the nightly matrix are in
 [docs/testing.md](docs/testing.md).
 
 ## Provenance

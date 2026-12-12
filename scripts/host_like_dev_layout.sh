@@ -62,19 +62,19 @@
 # Task 076 (steer 008): this is the mechanism the nightly `dev-layout`
 # container matrix (task 077) runs per cell, six times over per push -- so
 # the ONE mechanism this script uses to decide what pytest selects, unless
-# a caller says otherwise, defaults to the `fast` tier rather than the
-# whole suite. The unfiltered whole-suite invocation this script ran through
+# a caller says otherwise, defaults to the lane-marker selection
+# `not docker and not browser and not nightly` rather than the whole suite. The unfiltered whole-suite invocation this script ran through
 # task 075 measured 2047.32 s / 2146.54 s per mode (docs/testing.md); six
 # cells of that would be ~5 h of agent time. The content a
-# `-m fast` selection drops relative to unfiltered -- the `docker` and
-# `browser` tiers -- is already run on every build by the
+# default selection drops relative to unfiltered -- the `docker` and
+# `browser` nodes -- is already run on every build by the
 # Jenkinsfile's own lanes and does not vary with the interpreter or
 # libc a dev-layout cell is exercising, so the matrix loses no coverage that
 # varies with the axis under test by dropping it here. That is REASON ONE the
-# default is `fast`.
+# default leaves them out.
 #
-# REASON TWO (steer 009): `-m fast` EXCLUDES `-m browser` (tests/conftest.py
-# never stamps a `browser`-marked node with `fast`), so no matrix cell ever
+# REASON TWO (steer 009): the default selection EXCLUDES `-m browser` (the
+# expression names it), so no matrix cell ever
 # drives a browser -- the Jenkinsfile's `Browser` lane stays the ONLY
 # browser-bearing lane of a build. Two concurrent browser runs collapse each
 # other's `playwright-cli` sessions against real Chrome on a 4-core
@@ -110,21 +110,19 @@
 # HOST_LIKE_DEV_LAYOUT_TIER override and no pytest args of its own -- the
 # exact shape task 018 found leaving the `nightly`-marked nodes and the 27
 # dev-layout nodes in `tests/component/docs/test_host_like_dev_layout_mechanics.py` (both
-# outside `fast`/`smoke`, and neither `docker` nor `browser`, so neither one
-# is covered by the Jenkinsfile's lanes either) uncovered by every CI
+# outside the then-default selection, and neither `docker` nor `browser`, so
+# neither one is covered by the Jenkinsfile's lanes either) uncovered by every CI
 # lane. THIS EXACT invocation shape -- no HOST_LIKE_DEV_LAYOUT_TIER override
 # AND no pytest args of its own ($# -eq 0) -- now also runs a SECOND pytest
 # invocation, in the same already-built $HOME/user base, selecting every
-# collected node the primary `-m fast` run left out AND that is not `docker`
-# or `browser` either: `-m "not fast and not smoke and not docker and not
-# browser"`. Since every collected node is stamped with exactly one of
-# fast/smoke(subset of fast)/docker/browser/nightly-lane-with-none-of-those
-# by `tests/conftest.py`'s `pytest_collection_modifyitems`, that expression's
-# complement of `fast`/`docker`/`browser` is precisely the `nightly`-marked
-# nodes and the dev-layout module's own nodes -- nothing more, nothing less
-# -- so this one supplemental pass is what makes nightly's own dev-layout
-# cells the sole remaining coverage for that set, alongside the
-# Jenkinsfile's `-m docker` and `-m browser` lanes for the other two tiers. A caller that
+# collected node the primary run left out AND that is not `docker`
+# or `browser` either: `-m "nightly and not docker and not browser"`. The
+# primary expression and this one, with `docker` and `browser`, partition the
+# collected nodes (tests/component/docs/test_host_like_dev_layout_supplemental_run.py
+# collects the tree and proves it), so this one supplemental pass is what makes
+# nightly's own dev-layout cells the sole remaining coverage for the
+# `nightly`-marked nodes, alongside the
+# Jenkinsfile's `-m docker` and `-m browser` lanes for the other two. A caller that
 # supplies EITHER an explicit HOST_LIKE_DEV_LAYOUT_TIER OR any pytest
 # argument of its own (a node id, a path, `--collect-only`, ...) gets its
 # requested selection alone, with no second pass added -- the addition is
@@ -201,10 +199,11 @@
 #                        this script's own `pytest` invocation carries, ADDED
 #                        to (never instead of) whatever selection the
 #                        caller's own pytest args already request. Defaults
-#                        to `fast` (see the rationale above the Usage line).
+#                        to `not docker and not browser and not nightly` (see
+#                        the rationale above the Usage line).
 #                        Any other marker expression pytest's own `-m`
-#                        accepts is honoured verbatim (e.g. `smoke`,
-#                        `docker`, `fast and not docker`).
+#                        accepts is honoured verbatim (e.g. `docker`,
+#                        `component and not docker`).
 #
 #                        This script judges only the value's SHAPE, and it
 #                        does so before the (slow) install step so a typo
@@ -235,24 +234,22 @@
 #
 #                        Task cure-01-01-2: when this variable is left
 #                        UNSET entirely (not even set to the literal value
-#                        `fast`) AND this invocation carries no pytest
+#                        default) AND this invocation carries no pytest
 #                        argument of its own -- the exact shape
 #                        the Jenkinsfile's nightly dev-layout cell
 #                        calls this script with -- a SECOND pytest
 #                        invocation runs afterwards, in the same already-
 #                        built $HOME/user base, selecting
-#                        `-m "not fast and not smoke and not docker and not
-#                        browser"`: every collected node the primary run
-#                        left out that the Jenkinsfile's
-#                        `docker`/`browser` lanes do not cover either (the
-#                        `nightly`-marked nodes and
-#                        `tests/component/docs/test_host_like_dev_layout_mechanics.py`'s own
-#                        nodes). It is echoed the same way, on a line
+#                        `-m "nightly and not docker and not browser"`: every
+#                        collected node the primary run left out that the
+#                        Jenkinsfile's `docker`/`browser` lanes do not cover
+#                        either (the `nightly`-marked nodes). It is echoed
+#                        the same way, on a line
 #                        starting `host_like_dev_layout.sh: default
 #                        invocation -- also running every collected node
-#                        outside fast/smoke/docker/browser (supplemental
-#                        pass):`. Naming an explicit tier -- including the
-#                        literal value `fast` -- or passing any pytest
+#                        outside the primary selection and docker/browser
+#                        (supplemental pass):`. Naming an explicit tier --
+#                        including the literal value of the default -- or passing any pytest
 #                        argument of this script's own (a node id, a path,
 #                        `--collect-only`, `unfiltered`) disables the
 #                        supplemental pass: the caller's own narrower
@@ -294,19 +291,19 @@ if ! "$PY" -c "import site,sys; sys.exit(0 if site.ENABLE_USER_SITE else 1)"; th
 fi
 
 # --- tier selection (task 076, steer 008): one documented mechanism --------
-# Defaults to `fast`; the literal value `unfiltered` is the explicit
+# Defaults to `not docker and not browser and not nightly`; the literal value `unfiltered` is the explicit
 # "no filter" form. See the header's Usage section and
 # HOST_LIKE_DEV_LAYOUT_TIER entry for the rationale.
 #
-# Task cure-01-01-2: recorded BEFORE the `:-fast` substitution below, since
+# Task cure-01-01-2: recorded BEFORE the default substitution below, since
 # that substitution is exactly what erases the difference between "caller
-# left this unset" and "caller explicitly asked for fast" -- only the former
+# left this unset" and "caller explicitly asked for the default" -- only the former
 # is the default shape the supplemental pass (see the header) is for.
 DEV_LAYOUT_TIER_WAS_UNSET=0
 if [ -z "${HOST_LIKE_DEV_LAYOUT_TIER+x}" ]; then
   DEV_LAYOUT_TIER_WAS_UNSET=1
 fi
-DEV_LAYOUT_TIER="${HOST_LIKE_DEV_LAYOUT_TIER:-fast}"
+DEV_LAYOUT_TIER="${HOST_LIKE_DEV_LAYOUT_TIER:-not docker and not browser and not nightly}"
 
 # Shape check only, and only what this shell can honestly judge (the header's
 # HOST_LIKE_DEV_LAYOUT_TIER entry says so in as many words): a blank value, a
@@ -340,8 +337,8 @@ if [ -n "$TIER_INVALID" ]; then
   echo "host_like_dev_layout.sh: HOST_LIKE_DEV_LAYOUT_TIER" \
        "'$DEV_LAYOUT_TIER' is not shaped like a pytest marker expression:" \
        "$TIER_INVALID. Pass an expression built from marker names, 'not'," \
-       "'and', 'or' and parentheses (e.g. 'fast', 'smoke'," \
-       "'fast and not docker'), or the literal 'unfiltered' to add no -m" \
+       "'and', 'or' and parentheses (e.g. 'docker'," \
+       "'component and not docker'), or the literal 'unfiltered' to add no -m" \
        "flag at all." >&2
   exit 2
 fi
@@ -360,9 +357,9 @@ fi
 # HOST_LIKE_DEV_LAYOUT_TIER override at all AND no pytest args of its own
 # ($# -eq 0 -- a targeted node id, a path, or a flag like --collect-only all
 # count as "args of its own" and disable it, per the header). An explicit
-# tier (even the literal value `fast`) also disables it: this is a default,
-# not a property of the word `fast`.
-SUPPLEMENTAL_TIER_MARKER="not fast and not smoke and not docker and not browser"
+# tier (even the literal value of the default) also disables it: this is a
+# default, not a property of the expression.
+SUPPLEMENTAL_TIER_MARKER="nightly and not docker and not browser"
 RUN_SUPPLEMENTAL_TIER=0
 if [ "$DEV_LAYOUT_TIER_WAS_UNSET" -eq 1 ] && [ "$#" -eq 0 ]; then
   RUN_SUPPLEMENTAL_TIER=1
@@ -488,7 +485,7 @@ case "$IMPORT_PATH" in
     ;;
 esac
 
-# --- run the pytest smoke subset under the hostile, populated $HOME ---------
+# --- run the pytest selection under the hostile, populated $HOME ---------
 # Mode decides whether the pytest *invocation itself* sees PYTHONUSERBASE.
 # The install above always needed it explicit; this is deliberately a
 # separate decision (see HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE above).
@@ -543,7 +540,7 @@ STATUS=$?
 # selection over the same already-built environment.
 if [ "$RUN_SUPPLEMENTAL_TIER" -eq 1 ]; then
   echo "host_like_dev_layout.sh: default invocation -- also running every" \
-       "collected node outside fast/smoke/docker/browser (supplemental" \
+       "collected node outside the primary selection and docker/browser (supplemental" \
        "pass): -m $SUPPLEMENTAL_TIER_MARKER"
   _run_pytest_tier -m "$SUPPLEMENTAL_TIER_MARKER"
   SUPPLEMENTAL_STATUS=$?

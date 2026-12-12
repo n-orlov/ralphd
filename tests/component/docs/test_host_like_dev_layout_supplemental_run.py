@@ -1,9 +1,9 @@
 """Task cure-01-01-2 (Task 018 criterion 3): the `browser`, `docker`,
 dev-layout and `nightly`-marked nodes were covered by NOTHING -- neither the
-fast/smoke sweep (task 018) nor the Jenkinsfile's `docker`/
+primary sweep (task 018) nor the Jenkinsfile's `docker`/
 `browser` lanes nor its nightly dev-layout cells, since every cell calls
 `scripts/host_like_dev_layout.sh` with no override at all, and that script's
-own default (`fast`) selection never touched them.
+own default selection never touched them.
 
 These checks are cheap: a stub interpreter intercepts every subprocess this script would
 otherwise spawn, so no real pytest run, pip install or network fetch ever happens here. (The
@@ -31,7 +31,8 @@ _PIP_CACHE_ENV = {
     "HOST_LIKE_DEV_LAYOUT_PIP_CACHE_DIR": "/tmp/host-like-dev-layout-pip-cache-supp-test",
 }
 
-_SUPPLEMENTAL_MARKER_EXPR = "not fast and not smoke and not docker and not browser"
+_PRIMARY_MARKER_EXPR = "not docker and not browser and not nightly"
+_SUPPLEMENTAL_MARKER_EXPR = "nightly and not docker and not browser"
 
 
 def _run(args, extra_env=None, timeout=60):
@@ -41,8 +42,8 @@ def _run(args, extra_env=None, timeout=60):
     # `scripts/host_like_dev_layout.sh` itself when the nightly cell's own
     # "unset"-mode dev-layout matrix cells set
     # HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE=unset for the WHOLE
-    # container before invoking that script's `-m fast` primary pass --
-    # this module is part of that same `-m fast` selection, so `os.environ`
+    # container before invoking that script's primary pass --
+    # this module is part of that same selection, so `os.environ`
     # above already carries that ambient value. Every nested invocation of
     # the script THIS module tests must default to a clean slate on that
     # var regardless of what the OUTER, already-running invocation was
@@ -69,7 +70,7 @@ def _run(args, extra_env=None, timeout=60):
 # Every real pytest run, `pip install` and interpreter probe this script
 # makes goes through "$PY" -- pointing PYTHON at this stub means NONE of them
 # ever really execute, so a whole invocation of this script costs
-# milliseconds, not the minutes a real fast-tier (let alone a real
+# milliseconds, not the minutes a real primary pass (let alone a real
 # supplemental) pass would cost.
 _STUB_INTERPRETER = r"""#!/usr/bin/env bash
 printf 'HOME=%s\tPYTHONUSERBASE=%s\tPATH=%s\tARGS=%s\n' \
@@ -136,7 +137,10 @@ def test_the_true_default_invocation_runs_a_primary_and_a_supplemental_pass(
 
     result = _run([], extra_env=extra_env, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "host_like_dev_layout.sh: pytest tier selection: -m fast" in result.stdout
+    assert (
+        f"host_like_dev_layout.sh: pytest tier selection: -m {_PRIMARY_MARKER_EXPR}"
+        in result.stdout
+    )
     assert (
         "host_like_dev_layout.sh: default invocation -- also running every"
         in result.stdout
@@ -145,7 +149,7 @@ def test_the_true_default_invocation_runs_a_primary_and_a_supplemental_pass(
 
     calls = _pytest_invocations(log)
     assert len(calls) == 2, calls
-    primary = [c for c in calls if "-q -m fast" in c["ARGS"]]
+    primary = [c for c in calls if f"-q -m {_PRIMARY_MARKER_EXPR}" in c["ARGS"]]
     supplemental = [c for c in calls if _SUPPLEMENTAL_MARKER_EXPR in c["ARGS"]]
     assert len(primary) == 1, calls
     assert len(supplemental) == 1, calls
@@ -173,7 +177,7 @@ def test_the_default_mode_case_ignores_an_ambient_pythonuserbase_mode_override(
     """Regression pin for the nightly `unset`-mode dev-layout matrix cells
     (`docker run -e HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE=unset`): that
     env var is set for the WHOLE container, so it is already present in
-    `os.environ` when this module's own `-m fast` run executes inside it --
+    `os.environ` when this module's own primary run executes inside it --
     including for this exact test process. Before `_run`'s fix (popping
     that var before applying any caller-supplied `extra_env`), a caller
     that supplied no override of its own (like the sibling parametrized
@@ -193,7 +197,7 @@ def test_the_default_mode_case_ignores_an_ambient_pythonuserbase_mode_override(
     assert result.returncode == 0, result.stdout + result.stderr
 
     calls = _pytest_invocations(log)
-    primary = [c for c in calls if "-q -m fast" in c["ARGS"]]
+    primary = [c for c in calls if f"-q -m {_PRIMARY_MARKER_EXPR}" in c["ARGS"]]
     assert len(primary) == 1, calls
     assert primary[0]["PYTHONUSERBASE"] not in ("", "<unset>"), primary[0]
 
@@ -201,7 +205,7 @@ def test_the_default_mode_case_ignores_an_ambient_pythonuserbase_mode_override(
 @pytest.mark.parametrize(
     "extra_args, extra_env",
     [
-        ([], {"HOST_LIKE_DEV_LAYOUT_TIER": "fast"}),
+        ([], {"HOST_LIKE_DEV_LAYOUT_TIER": _PRIMARY_MARKER_EXPR}),
         (["some/targeted/probe.py"], {}),
         (["--collect-only"], {}),
     ],
@@ -212,7 +216,7 @@ def test_explicit_tier_targeted_or_collect_only_invocations_skip_the_supplementa
 ):
     """Criterion (2): naming an explicit tier, or passing any pytest argument
     of the caller's own, retains exactly the requested selection -- one
-    pytest invocation, never a second whole-suite-outside-fast pass bolted
+    pytest invocation, never a second pass over the nodes the primary left out bolted
     on behind the caller's back."""
     stub, log = _stub_interpreter(tmp_path)
     env = {"PYTHON": str(stub)}
@@ -228,9 +232,9 @@ def test_explicit_tier_targeted_or_collect_only_invocations_skip_the_supplementa
 
 def test_a_failing_supplemental_pass_makes_the_script_exit_nonzero(tmp_path):
     """Criterion (1): "returning nonzero if either run fails" -- here the
-    primary (`-q -m fast`, no extra args) trivially succeeds under the stub,
+    primary (the default selection, no extra args) trivially succeeds under the stub,
     and only the supplemental pass is made to fail."""
-    stub, log = _stub_interpreter(tmp_path, fail_on="not fast and not smoke")
+    stub, log = _stub_interpreter(tmp_path, fail_on=_SUPPLEMENTAL_MARKER_EXPR)
 
     result = _run([], extra_env={"PYTHON": str(stub)}, timeout=60)
     assert result.returncode != 0, result.stdout + result.stderr
@@ -245,11 +249,11 @@ def test_a_failing_supplemental_pass_makes_the_script_exit_nonzero(tmp_path):
 def test_a_failing_primary_pass_still_runs_the_supplemental_pass_and_stays_nonzero(
     tmp_path,
 ):
-    """The other direction: the primary `-m fast` run fails; the
+    """The other direction: the primary run fails; the
     supplemental pass still runs (both are always attempted), and the
     overall exit stays nonzero even though the supplemental pass itself
     "succeeds" under the stub."""
-    stub, log = _stub_interpreter(tmp_path, fail_on="-q -m fast")
+    stub, log = _stub_interpreter(tmp_path, fail_on=f"-q -m {_PRIMARY_MARKER_EXPR}")
 
     result = _run([], extra_env={"PYTHON": str(stub)}, timeout=60)
     assert result.returncode != 0, result.stdout + result.stderr
@@ -293,11 +297,10 @@ def test_the_header_documents_the_supplemental_default_run():
 
 def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browser_leave_out(tmp_path):
     """Criterion (2)'s collection proof: every collected node belongs to
-    exactly one of fast/docker/browser/"the supplemental leftover" (`smoke`
-    is a subset of `fast`, so it adds nothing to the partition) -- so the
-    Jenkinsfile (`-m docker`, `-m browser`) plus this script's own
-    `-m fast` plus its new supplemental pass leaves nothing uncovered, with
-    no double-count either."""
+    exactly one of the primary selection, docker-or-browser, or "the
+    supplemental leftover" -- so the Jenkinsfile (`-m docker`, `-m browser`)
+    plus this script's own primary selection plus its supplemental pass
+    leaves nothing uncovered, with no double-count either."""
 
     # Task 019's CI sweep (nightly.yml run 36217143565, dev-layout cells,
     # sha 90925bcb): this module carries no docker/browser/nightly marker,
@@ -312,7 +315,7 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
     # running this test process is always the right one to recurse with.
     #
     # One collection, not five: five serial full-tree `--collect-only`
-    # children (total, fast, docker, browser, leftover) sat close to the
+    # children (total, primary, docker, browser, leftover) sat close to the
     # global per-test timeout on a loaded CI agent and crossed it there,
     # killing an xdist worker mid-test (the Fast lane then ran into its own
     # internal kill) and a whole dev-layout cell. The child now collects
@@ -327,11 +330,11 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
     # plan and the gate guard already read. This node used to start a second whole-tree
     # collection of its own under a private 60 s cap, which a loaded single-agent default build
     # crossed (branch build 19, component-05). The markers it reports are the tier and layer
-    # names, a superset of every name `_SUPPLEMENTAL_MARKER_EXPR`, `fast`, `docker` and
-    # `browser` mention, read after every collection hook, as before.
+    # names, a superset of every name the two expressions and `docker or browser`
+    # mention, read after every collection hook, as before.
     from _pytest.mark.expression import Expression
 
-    referenced = {"fast", "smoke", "docker", "browser"}
+    referenced = {"nightly", "docker", "browser"}
     assert referenced <= tier_dump._NAMES
     rows = [set(names) for names in tier_layers.collect_membership(REPO).values()]
 
@@ -340,16 +343,14 @@ def test_the_supplemental_expression_selects_exactly_what_fast_docker_and_browse
         return sum(1 for names in rows if expr.evaluate(lambda name, _n=names, **kw: name in _n))
 
     total = len(rows)
-    fast = _collected_count("fast")
-    docker = _collected_count("docker")
-    browser = _collected_count("browser")
+    primary = _collected_count(_PRIMARY_MARKER_EXPR)
+    docker_or_browser = _collected_count("docker or browser")
     leftover = _collected_count(_SUPPLEMENTAL_MARKER_EXPR)
 
     assert leftover > 0, "nothing left for the supplemental pass to cover"
-    assert fast + docker + browser + leftover == total, (
-        fast,
-        docker,
-        browser,
+    assert primary + docker_or_browser + leftover == total, (
+        primary,
+        docker_or_browser,
         leftover,
         total,
     )

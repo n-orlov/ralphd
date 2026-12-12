@@ -1325,8 +1325,8 @@ Two different things are checked under this name, by `tests/component/docs/test_
 `scripts/host_like_dev_layout.sh` running the whole suite unfiltered, from the nightly container
 matrix of dev-layout cells that once ran it. That matrix, its Jenkinsfile stage and its test module
 are removed ([above](#scenarios-concurrency-and-the-gate-nodes)), and no CI lane runs the script today: it is a
-developer's own host-layout run. Its default selection is now `-m fast` followed by a second pass
-over the nodes that are neither `fast` nor `docker` nor `browser`. `HOST_LIKE_DEV_LAYOUT_TIER`
+developer's own host-layout run. Its default selection is `-m "not docker and not browser and not nightly"` followed by a second pass
+over the `nightly` nodes that are neither `docker` nor `browser`. `HOST_LIKE_DEV_LAYOUT_TIER`
 names another selection, and its literal value `unfiltered` reproduces the recipe the two rows
 measured. What the script does is checked at L1 by
 `tests/component/docs/test_host_like_dev_layout_mechanics.py` and

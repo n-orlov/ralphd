@@ -14,7 +14,7 @@ import os
 
 import pytest
 
-_NAMES = {"smoke", "fast", "docker", "browser", "unit", "component", "e2e", "gate"}
+_NAMES = {"smoke", "fast", "docker", "browser", "nightly", "unit", "component", "e2e", "gate"}
 _LAYERS = {"unit", "component", "e2e"}
 
 

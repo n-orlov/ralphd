@@ -128,13 +128,10 @@ def test_script_exits_with_pytests_own_status_on_a_failing_subset(tmp_path):
     probe_dir = tmp_path / "probe"
     probe_dir.mkdir()
     probe = probe_dir / "test_deliberate_failure_probe.py"
-    # Marked `fast` for the same reason as the import-path probe above --
-    # this probe must survive the script's default `-m fast` selection.
     probe.write_text(
         "import pytest\n"
         "\n"
         "\n"
-        "@pytest.mark.fast\n"
         "def test_fails():\n"
         "    assert False\n"
     )
@@ -237,6 +234,10 @@ def _stub_interpreter(tmp_path, marker_path):
     )
     stub.chmod(0o755)
     return stub, log
+
+
+# The selection the script carries when no caller names one: lane markers only.
+DEFAULT_TIER = "not docker and not browser and not nightly"
 
 
 def _tier_of(argv):
@@ -417,10 +418,10 @@ def test_the_marker_probe_reads_the_selected_interpreters_own_stdlib():
 
 def test_the_header_states_both_reasons_the_fast_tier_is_the_default():
     """Task 076: the default is not self-evident, so the script's own header
-    must carry BOTH reasons for it -- (i) what `-m fast` drops relative to
-    unfiltered (the `docker` and `browser` tiers) is already run by the
+    must carry BOTH reasons for it -- (i) what the default selection drops
+    relative to unfiltered (the `docker` and `browser` nodes) is already run by the
     Jenkinsfile's own lanes and does not vary with the interpreter axis a
-    cell varies, and (ii) `-m fast` excludes `-m browser`, so no matrix cell
+    cell varies, and (ii) the default selection excludes `-m browser`, so no matrix cell
     ever drives a browser and the Jenkinsfile's Browser lane stays the only
     browser-bearing lane of a build (steer 009)."""
     header = SCRIPT.read_text()
@@ -437,16 +438,13 @@ def test_the_header_states_both_reasons_the_fast_tier_is_the_default():
     assert "Jenkinsfile" in prose
     assert "does not vary with the interpreter" in prose, prose[-2000:]
     # (ii)
-    assert "-m fast` EXCLUDES `-m browser" in prose, prose[-2000:]
+    assert "the default selection EXCLUDES `-m browser" in prose, prose[-2000:]
     assert "ONLY browser-bearing lane" in prose, prose[-2000:]
 
     # And the exclusion the second reason rests on is real, not just claimed:
-    # tests/conftest.py never stamps a `browser`-marked node with `fast`.
-    conftest = (REPO / "tests" / "conftest.py").read_text()
-    stamp = conftest[conftest.index("def pytest_collection_modifyitems"):]
-    stamp = stamp[: stamp.index("item.add_marker(pytest.mark.fast)")]
-    assert '"browser" in keywords' in stamp, stamp
-    assert "continue" in stamp, stamp
+    # the script's default expression itself names `browser` and `docker`.
+    body = SCRIPT.read_text()[SCRIPT.read_text().index("set -euo pipefail"):]
+    assert f'DEV_LAYOUT_TIER="${{HOST_LIKE_DEV_LAYOUT_TIER:-%s}}"' % DEFAULT_TIER in body, body
 
 
 def test_with_no_tier_named_the_invocation_carries_the_fast_selection(tmp_path):
@@ -454,28 +452,29 @@ def test_with_no_tier_named_the_invocation_carries_the_fast_selection(tmp_path):
     result, log = _run_stubbed(tmp_path, ["--collect-only", "-q"])
     assert result.returncode == 0, result.stdout + result.stderr
     argv = _recorded_pytest_invocation(log)
-    assert _tier_of(argv) == "fast", argv
+    assert _tier_of(argv) == DEFAULT_TIER, argv
     assert (
-        "host_like_dev_layout.sh: pytest tier selection: -m fast" in result.stdout
+        f"host_like_dev_layout.sh: pytest tier selection: -m {DEFAULT_TIER}"
+        in result.stdout
     ), result.stdout
     assert "unfiltered" not in result.stdout
 
 
 def test_an_explicit_tier_is_carried_instead_of_the_default(tmp_path):
-    """A caller-named tier (here `smoke`) replaces the `fast` default."""
+    """A caller-named tier (here `component`) replaces the default."""
     result, log = _run_stubbed(
         tmp_path,
         ["--collect-only", "-q"],
-        extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "smoke"},
+        extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "component"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
     argv = _recorded_pytest_invocation(log)
-    assert _tier_of(argv) == "smoke", argv
+    assert _tier_of(argv) == "component", argv
     assert (
-        "host_like_dev_layout.sh: pytest tier selection: -m smoke" in result.stdout
+        "host_like_dev_layout.sh: pytest tier selection: -m component" in result.stdout
     ), result.stdout
     assert (
-        "host_like_dev_layout.sh: pytest tier selection: -m fast" not in result.stdout
+        f"pytest tier selection: -m {DEFAULT_TIER}" not in result.stdout
     ), result.stdout
 
 
@@ -485,13 +484,13 @@ def test_a_compound_tier_expression_is_carried_verbatim(tmp_path):
     result, log = _run_stubbed(
         tmp_path,
         ["--collect-only", "-q"],
-        extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "fast and not docker"},
+        extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "component and not docker"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
     argv = _recorded_pytest_invocation(log)
-    assert _tier_of(argv) == "fast and not docker", argv
+    assert _tier_of(argv) == "component and not docker", argv
     assert (
-        "host_like_dev_layout.sh: pytest tier selection: -m fast and not docker"
+        "host_like_dev_layout.sh: pytest tier selection: -m component and not docker"
         in result.stdout
     ), result.stdout
 
@@ -500,9 +499,9 @@ def test_a_compound_tier_expression_is_carried_verbatim(tmp_path):
     "tier, reason",
     [
         ("(", "its parentheses are unbalanced"),
-        ("fast and (", "its parentheses are unbalanced"),
+        ("component and (", "its parentheses are unbalanced"),
         ("   ", "it is blank"),
-        ("fast;rm", "it contains a character no pytest marker expression uses"),
+        ("component;rm", "it contains a character no pytest marker expression uses"),
     ],
     ids=["open-paren", "trailing-open-paren", "blank", "stray-character"],
 )
@@ -546,12 +545,12 @@ def test_a_shape_valid_tier_pytest_rejects_is_pytests_own_usage_error(tmp_path):
     result, _ = _run_stubbed(
         tmp_path,
         ["--collect-only", "-q", "tests/unit/test_artifact_kind.py"],
-        extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "fast and"},
+        extra_env={"HOST_LIKE_DEV_LAYOUT_TIER": "component and"},
         real_pytest=True,
     )
     assert result.returncode == 4, (result.returncode, result.stdout, result.stderr)
     assert (
-        "host_like_dev_layout.sh: pytest tier selection: -m fast and"
+        "host_like_dev_layout.sh: pytest tier selection: -m component and"
         in result.stdout
     ), result.stdout
 
@@ -594,5 +593,5 @@ def test_the_explicit_no_filter_form_adds_no_marker_flag(tmp_path):
         "host_like_dev_layout.sh: pytest tier selection: no marker filter"
         " (unfiltered)" in result.stdout
     ), result.stdout
-    assert "-m fast" not in result.stdout
+    assert f"-m {DEFAULT_TIER}" not in result.stdout
     assert "-m unfiltered" not in result.stdout
