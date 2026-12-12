@@ -78,6 +78,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import supervisor_with_runner
+from tests.event_wait import scaled
 from tests.unit.test_criteria_bound_lint import (
     FIVE_CLAUSE_CRITERIA,
     SEVEN_CLAUSE_CRITERIA,
@@ -619,7 +620,7 @@ _supervisor = supervisor_with_runner(
 # deadlock shape. Bounding the await anyway is defense against a FUTURE
 # regression, not evidence one is live here today.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def test_the_suggested_rewrite_reaches_the_planners_next_prompt(tmp_path):

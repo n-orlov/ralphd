@@ -68,6 +68,7 @@ from tests.component.judges.test_peer_verdict_gate import (  # noqa: F401 (re-ex
     _verdict_gate_rejects,
     _worker_completes,
 )
+from tests.event_wait import scaled
 
 
 # Task 072 (steer 001 §2): every bare `asyncio.run(sup.<loop-driving call>)`
@@ -92,7 +93,7 @@ from tests.component.judges.test_peer_verdict_gate import (  # noqa: F401 (re-ex
 # terminal phase -- does not reproduce here: this module's scripted
 # handlers all reach a deterministic terminal verdict.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 # ===========================================================================

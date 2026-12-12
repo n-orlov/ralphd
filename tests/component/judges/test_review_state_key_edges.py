@@ -32,6 +32,7 @@ from ralphd.engine import findings, transitions
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 FAKE_NOW = 1_800_000_000.0
 HEAD = "a" * 40
@@ -61,7 +62,7 @@ def _reply(**payload):
 
 
 def _bounded(coro):
-    return asyncio.run(asyncio.wait_for(coro, 30.0))
+    return asyncio.run(asyncio.wait_for(coro, scaled(30.0)))
 
 
 def _task(tid, status, **extra):

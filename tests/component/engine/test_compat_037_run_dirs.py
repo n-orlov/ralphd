@@ -35,6 +35,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
 from tests.conftest import ScriptedRunner, attach_runner
+from tests.event_wait import scaled
 
 FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "compat_037"
 NOW = 1_795_000_000.0          # 2026-11-18 .. before the fixtures' expiry
@@ -75,7 +76,7 @@ def _tasks(sup) -> dict:
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _worker_hat(done: list):

@@ -53,6 +53,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import supervisor_with_runner
+from tests.event_wait import scaled
 
 
 class _ScriptedRunner:
@@ -146,7 +147,7 @@ def _bounded(coro, timeout: float = 30.0):
     """Every `run_job()` in this module is bounded -- `_step_paused`'s
     `await self._gate()` and a repeating scripted-runner step can both
     wait forever otherwise (tests/test_loop_driving_await_guard.py)."""
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _no_progress(sup: LoopSupervisor) -> IterationResult:

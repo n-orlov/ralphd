@@ -31,6 +31,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 _supervisor = supervisor_factory(
     run_id="task007-cure-progress-identity", cfg_defaults=False,
@@ -79,7 +80,7 @@ def _bounded(coro, timeout: float = 30.0):
     `tests/test_peer_verdict_gate.py`'s own `_bounded` helper (task 072)
     already exists to avoid.
     """
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _take_first_pass(root: Path) -> tuple:

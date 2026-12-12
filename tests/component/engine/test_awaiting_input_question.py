@@ -37,6 +37,7 @@ from ralphd.engine.state import (
     utc_from_epoch,
 )
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 # 2026-01-01T00:00:00Z: the fake park time.
 PARK_EPOCH = 1767225600.0
@@ -51,7 +52,7 @@ _QUESTION_KEYS = {
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _result(text: str) -> IterationResult:

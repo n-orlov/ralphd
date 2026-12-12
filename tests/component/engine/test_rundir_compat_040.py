@@ -32,6 +32,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
 from tests.conftest import (ScriptedRunner, _patch_sleep_for_this_test,
                             attach_runner)
+from tests.event_wait import scaled
 
 FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "compat_040"
 NOW = 1_795_000_000.0          # before the fixtures' expiry
@@ -73,7 +74,7 @@ def _tasks(sup) -> dict:
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _events(sup, prefix: str) -> list[dict]:

@@ -34,6 +34,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
 from tests.conftest import ScriptedRunner, attach_runner
+from tests.event_wait import scaled
 
 __all__ = ["ctl", "unix_sock"]
 
@@ -76,7 +77,7 @@ def _tasks(sup) -> dict:
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _events(sup, prefix: str) -> list[dict]:

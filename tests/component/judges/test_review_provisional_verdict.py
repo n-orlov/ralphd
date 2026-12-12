@@ -47,6 +47,7 @@ from tests.component.judges.test_review_interrupted_not_rejection import (
     _plan as _rir_plan,
     _supervisor as _rir_supervisor,
 )
+from tests.event_wait import scaled
 
 
 def _bounded(coro, timeout: float = 30.0):
@@ -55,7 +56,7 @@ def _bounded(coro, timeout: float = 30.0):
     forever on a repeating scripted-runner step (`test_loop_driving_await_
     guard.py`'s own rule). Same shape task 072 added to `tests/
     test_peer_verdict_gate.py`/`tests/test_peer_plan_review_gate.py`."""
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _fresh_verified_handlers():

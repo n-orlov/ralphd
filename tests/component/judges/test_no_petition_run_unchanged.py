@@ -29,6 +29,7 @@ from tests.component.engine.test_terminal_sibling_reap import FakeDocker, _c
 
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.event_wait import scaled
 
 RUN = "v08-finishing"        # the run id `_supervisor` configures
 
@@ -58,7 +59,7 @@ EVENT_TYPES_0_37 = {
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _plan_hat(sup) -> IterationResult:
