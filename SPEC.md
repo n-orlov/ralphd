@@ -59,8 +59,8 @@ supervisor plus the API, PID 1, one process).
 
 The loop itself is small: planning writes a task list, a worker executes one task per
 iteration, an independent review re-checks every PRD requirement, and only the
-reviewer's `VERIFIED` ends the job successfully (§4). Every iteration is a fresh `pi`
-process; continuity flows through files in the run directory, never through a live
+reviewer's `VERIFIED` ends the job successfully (§4). Every iteration is a fresh agent
+process (`pi`, or the wrapper of the `claude-code` or `codex` harness its hat names); continuity flows through files in the run directory, never through a live
 process's memory. That is what makes an iteration interruptible, a job resumable, and
 a container disposable.
 
@@ -145,8 +145,8 @@ deliberately sufficient for an external orchestrator**, human, script, or agent 
 daemon or supervisor process of any kind (self-recovery rides on `ralphctl doctor
 --fix` invoked from the operator's own cron/systemd) · remote/daemon mode as a
 *product* — the `--api-token` + `--api-bind` options already make it possible; TLS,
-discovery and making it *nice* are out · agent runtimes other than `pi` (no adapter
-interface, no Claude Code / Codex / opencode backend) · provider or model failover on
+discovery and making it *nice* are out · agent runtimes beyond the `pi`, `claude-code`
+and `codex` harnesses (no opencode backend) · provider or model failover on
 outage (retrying the same endpoint is this version's answer; failover needs a policy
 design of its own) · an npm/node build step for the hub (the bundle is static files
 served by the CLI) · a separate hub server process to manage · a cloud service, a
@@ -187,8 +187,11 @@ rather than rejected, but no part of the current design may assume it arrives.
   the whole integration. That buys `RALPHD_DOCKER=podman` for free, makes every
   container operation reproducible by hand from the recorded argv, and lets the test
   suite substitute a stub `docker` on `PATH` with no in-product test hooks.
-- **Agent runtime: `pi`** (`@earendil-works/pi-coding-agent`), spawned once per
-  iteration as a subprocess emitting NDJSON events on stdout. Both it and Node are
+- **Agent runtime: `pi`** (`@earendil-works/pi-coding-agent`), the default of the three
+  harnesses in `config.HARNESSES` (`pi`, `claude-code`, `codex`), spawned once per
+  iteration as a subprocess emitting NDJSON events on stdout; a hat on `claude-code` or
+  `codex` runs that harness's wrapper instead, and its iteration is recorded in the same
+  pi-shaped `output.jsonl`. Both it and Node are
   **pinned** in the image (`PI_VERSION=0.84.1`, Node 22 via NodeSource; the `codex` harness's CLI `@openai/codex` is pinned the same way, `CODEX_VERSION=0.171.0`, installed by the same npm step, and the derived-image recipe copies that pin) because npm
   silently resolves an ancient `pi` when the node engine requirement is unmet — pin
   both and the failure is loud instead of subtle. Single NDJSON lines routinely
@@ -9534,9 +9537,11 @@ nobody noticed.
   ralphd on a server and driving it over the network *possible*. Making it
   *nice* — TLS, discovery, a multi-run daemon — is deferred, because the missing
   pieces are the ones that must not be improvised.
-- **Alternative agent runtimes behind an interface** (Claude Code, Codex,
-  opencode). A second runtime while the `pi`-only loop is still settling would
-  freeze an interface around assumptions that are still in motion.
+- **Agent runtimes beyond the `pi`, `claude-code` and `codex` harnesses** (opencode,
+  for one). The three share the `AgentRunner` interface and each has its own runner
+  (`PiRunner`, `ClaudeCodeRunner`, `CodexRunner`). A further runtime costs a wrapper,
+  an event normaliser, a billing basis and a refusal family of its own (§8.3), so one
+  is added for a use case that needs it, not for coverage.
 - **Parallel-job orchestration and queueing.** Out of scope on purpose: every
   CLI verb has `--json`, `start` is asynchronous, and `watch` exits at the run's
   real terminus, which is deliberately sufficient for an external orchestrator —

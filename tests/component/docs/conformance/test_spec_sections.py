@@ -127,6 +127,30 @@ def _modules_named(section: str) -> frozenset[str]:
     return frozenset(re.findall(r"`(test_\w+\.py)`", section))
 
 
+_RUNTIMES_BUILT = re.compile(r"[Aa]gent runtimes beyond the (.*?)\s+harnesses", re.S)
+# a runtime called not built, however the section words it: the parenthesis after "agent
+# runtimes ...", or a "no X / Y backend"
+_RUNTIMES_NOT_BUILT = (re.compile(r"[Aa]gent runtimes[^(.·]{0,80}\(([^)]*)\)", re.S),
+                       re.compile(r"\bno ([^·.;()]*?) backends?\b", re.S))
+_NOT_A_RUNTIME = frozenset({"no", "backend", "backends", "for", "one", "and", "or", "the", "a"})
+
+
+def _runtime_claims(section: str) -> tuple[tuple[frozenset[str], ...], frozenset[str], bool]:
+    """What the section says about agent runtimes: the harness lists it calls built ("agent
+    runtimes beyond the `a`, `b` harnesses"), every runtime it calls not built ("Claude Code"
+    spelled as the harness name `claude-code`), and whether it says there is no adapter
+    interface."""
+    built = tuple(frozenset(re.findall(r"`([^`]+)`", m.group(1)))
+                  for m in _RUNTIMES_BUILT.finditer(section))
+    not_built: set[str] = set()
+    for pattern in _RUNTIMES_NOT_BUILT:
+        for named in pattern.findall(section):
+            named = re.sub(r"claude[\s-]+code", "claude-code", named.lower())
+            not_built |= set(re.findall(r"[a-z][\w-]*", named)) - _NOT_A_RUNTIME
+    no_interface = bool(re.search(r"\bno adapter\s+interface", section))
+    return built, frozenset(not_built), no_interface
+
+
 def _selected_markers(section: str) -> frozenset[str]:
     found = set()
     for expr in re.findall(r"-m\s+(?:'([^']*)'|(\w+))", section):
@@ -153,6 +177,40 @@ def _cites(corpus: Corpus, heading: str, names: tuple[str, ...], where) -> list[
     return problems
 
 
+@functools.cache
+def _runner_classes() -> dict[str, type]:
+    """harness -> the class of the runner an iteration on it is given (`build_runner`, the
+    function `ralphctl llm test` uses), each checked to be an `AgentRunner`."""
+    from ralphd.engine.llm_ping import build_runner
+    from ralphd.engine.runner import AgentRunner
+    runners = {name: build_runner(name, REPO_ROOT) for name in _harnesses()}
+    return {name: type(runner) for name, runner in runners.items()
+            if isinstance(runner, AgentRunner)}
+
+
+def _harnesses() -> tuple[str, ...]:
+    from ralphd.engine.config import HARNESSES
+    return HARNESSES
+
+
+def _runtimes(corpus: Corpus, heading: str) -> list[str]:
+    """The section's statement of which agent runtimes exist matches the harnesses the engine
+    dispatches on: every list it calls built is `config.HARNESSES`, no runtime it calls not built
+    has a harness, and it does not deny the `AgentRunner` interface the runners share."""
+    label = heading.strip("# ").split(" ")[0]
+    built, not_built, no_interface = corpus.parsed_section(SPEC, heading, _runtime_claims)
+    problems = [] if built else [f"SPEC {label} no longer states which agent runtimes are built"]
+    problems += [f"SPEC {label} calls {sorted(names)} the built harnesses, but config.HARNESSES "
+                 f"is {list(_harnesses())}" for names in built if names != set(_harnesses())]
+    problems += [f"SPEC {label} calls the runtime {name} not built, but the engine has a harness "
+                 "for it" for name in sorted(not_built)
+                 if name in _harnesses() or (CODE_ROOT / "harness" / f"{name}.py").is_file()]
+    if no_interface and "class AgentRunner(Protocol)" in _file("src/ralphd/engine/runner.py"):
+        problems.append(f"SPEC {label} says there is no adapter interface, but every runner is "
+                        "an AgentRunner")
+    return problems
+
+
 def _why(corpus: Corpus) -> list[str]:
     problems = _cites(corpus, "## 1. ", (
         "classify_fault", "INFRA_RETRY_PHASES", "operator-termination.json",
@@ -166,6 +224,7 @@ def _why(corpus: Corpus) -> list[str]:
     cited = corpus.parsed_section(SPEC, "## 1. ", _backticked)
     problems += [f"SPEC 1 names the executable `{name}`, which pyproject declares no script for"
                  for name in ("ralphctl", "ralphd-engine") if name in cited and name not in scripts]
+    problems += _runtimes(corpus, "## 1. ")
     return problems
 
 
@@ -184,6 +243,8 @@ def _stack(corpus: Corpus) -> list[str]:
         problems.append("pyproject's console scripts are not the two SPEC 2 names")
     problems += [f"SPEC 2 does not name the runtime dependency `{dep}`"
                  for dep in project["dependencies"] if dep not in cited]
+    problems += [f"SPEC 2 does not name the agent harness `{name}`"
+                 for name in _harnesses() if name not in cited]
     if len(project["dependencies"]) != 3:
         problems.append("SPEC 2 says three runtime dependencies; pyproject declares "
                         f"{len(project['dependencies'])}")
@@ -311,7 +372,34 @@ def _running(corpus: Corpus) -> list[str]:
 def _deferred(corpus: Corpus) -> list[str]:
     problems = _cites(corpus, "## 15. ", (
         "--api-bind", "--api-token", "llm-wiring.json", "env-wiring.json", "--forward-env",
-        "--llm-env"), _code)
+        "--llm-env", "AgentRunner"), _code)
+    # what is built stops at what the section says: one runner per harness, no more runtimes
+    problems += _runtimes(corpus, "## 15. ")
+    runners = _runner_classes()
+    if set(runners) != set(_harnesses()) or len(set(runners.values())) != len(runners):
+        problems.append(f"the harnesses {list(_harnesses())} do not each get an AgentRunner of "
+                        f"their own ({ {h: c.__name__ for h, c in runners.items()} })")
+    problems += _cites(corpus, "## 15. ", tuple(c.__name__ for c in runners.values()), _code)
+    dispatch = re.search(r"self\._runners: dict\[str, AgentRunner\] = \{(.*?)\n        \}",
+                         _file("src/ralphd/engine/loop.py"), re.S)
+    problems += [f"the engine's runner map has no entry for the harness {name}"
+                 for name in _harnesses()
+                 if not dispatch or f'"{name}":' not in dispatch.group(1)]
+    # nothing isolates an iteration in a PID namespace, and the API serves no TLS
+    problems += [f"SPEC 15 defers {what}, but the package uses `{token}`"
+                 for what, token in (("PID-namespace isolation", "CLONE_NEWPID"),
+                                     ("PID-namespace isolation", "unshare("),
+                                     ("TLS for the API", "load_cert_chain"))
+                 if token in _code()]
+    from ralphd.cli.main import build_parser
+    start = next(action for action in build_parser()._actions
+                 if getattr(action, "choices", None) and "start" in action.choices)
+    start_options = {opt for action in start.choices["start"]._actions
+                     for opt in action.option_strings}
+    problems += [f"SPEC 15 defers named env-wiring profiles, but `start` takes `{opt}`"
+                 for opt in sorted(start_options) if re.search(r"env-profile|wiring", opt)]
+    if "--forward-env" not in start_options:
+        problems.append("`start` has no --forward-env, the per-run wiring SPEC 15 describes")
     if not (CODE_ROOT / "engine" / "privsep.py").is_file():
         problems.append("SPEC 15 leans on the uid boundary, and engine/privsep.py is gone")
     publishers = ("docker push", "twine upload", "hatch publish", "flit publish", "uv publish")
@@ -371,7 +459,9 @@ INVARIANTS = Clause("spec-14.3.invariants-cite-guards-that-exist", (SPEC,), _inv
 RUNNING = Clause("spec-14.4.running-selects-declared-markers", (SPEC,), _running,
                  _drift("### 14.4 ", "pytest -m nightly", "pytest -m weekly"))
 DEFERRED = Clause("spec-15.deferred-cites-names-the-code-has", (SPEC,), _deferred,
-                  _drift("## 15. ", "--api-bind", "--api-bound"))
+                  _drift("## 15. ",
+                         "beyond the `pi`, `claude-code` and `codex` harnesses** (opencode,",
+                         "beyond the `pi` harnesses** (Claude Code, Codex, opencode,"))
 OPEN = Clause("spec-16.open-questions-cite-names-the-code-has", (SPEC,), _open_questions,
               _drift("## 16. ", "costDerivedUSD", "costDerivedGone"))
 ANSWERED = Clause("spec-17.answered-questions-cite-names-the-code-has", (SPEC,), _answered,

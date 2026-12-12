@@ -107,7 +107,7 @@ flowchart TB
         API["FastAPI control and observation API"]
         Supervisor["LoopSupervisor (real/saved uid root)"]
         Runners["PiRunner / ClaudeCodeRunner"]
-        Agent["Fresh agent process per iteration (agent uid): pi or Claude Code wrapper"]
+        Agent["Fresh agent process per iteration (agent uid): pi, the Claude Code wrapper or the Codex wrapper"]
         Protected[("Protected task record and petition keys")]
         API <--> Supervisor
         Supervisor --> Runners --> Agent
