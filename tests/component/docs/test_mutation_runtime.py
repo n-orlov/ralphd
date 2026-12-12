@@ -783,6 +783,79 @@ def test_the_clean_pass_keeps_no_finished_tests_tmp_dir_and_writes_its_own_under
     assert ["-o", "tmp_path_retention_policy=failed"] == seen["argv"][8:10]
     assert seen["tmpdir"] == str(tmp_path / "scratch" / "clean" / "tmp")
 
+    # The clean pass and every mutant run import the package from the shard's tree (PYTHONPATH at its `src`),
+    # and the package then finds its checkout in that tree, as it does next to the repository's `src`: build
+    # 30's install shards stopped at the clean pass because it did not (no skills source, no job image to
+    # derive, an unknowable staleness verdict, `ralphd:dev` as the run image). The real clean pass and the
+    # real mutant run start a probe (plain python, no pytest) that asks the product itself, with docker faked
+    # to hold every image; the tree is complete_tree's own, with a marked copy of an area file standing in for
+    # a mutant, and the tree adds only CHECKOUT_DATA, which holds no area's source.
+    monkeypatch.undo()
+    for name in list(os.environ):
+        if name.startswith(("COVERAGE", "COV_CORE", "PYTHONPATH", "MUTANT_UNDER_TEST", "PYTEST", "RALPHD_IMAGE")):
+            monkeypatch.delenv(name)
+    tree = tmp_path / "shard" / "mutants"
+    mutation.complete_tree(REPO, tree)
+    marked = tree / "src" / "ralphd" / "cli" / "image.py"
+    marked.write_text(marked.read_text() + "\n# a mutated copy\n")
+    mutation.complete_tree(REPO, tree)
+    assert marked.read_text().endswith("# a mutated copy\n"), "complete_tree never replaces a mutated copy"
+    seen_by = {}
+    for how in ("clean", "mutant"):
+        answer = tmp_path / f"{how}.json"
+
+        def probe(tests, answer=answer):
+            return [sys.executable, "-c", _CHECKOUT_PROBE, str(answer)]
+
+        if how == "clean":
+            junit.write_text("<testsuite><testcase classname='probe' name='probe' time='0.1'/></testsuite>")
+            mutation.clean_pass(REPO, tree, ["probe"], junit, command=probe, scratch=tmp_path / "scratch" / how)
+        else:
+            run = mutation.run_mutant(REPO, tree, "ralphd.cli.image.x_source_root__mutmut_1", ["probe"],
+                                      command=probe, scratch=tmp_path / "scratch" / how)
+            assert run.status == "survived", run.output  # the probe exited 0
+        seen_by[how] = json.loads(answer.read_text())
+    assert seen_by["clean"] == seen_by["mutant"]
+    seen = seen_by["clean"]
+    root = str(tree.resolve())
+    assert Path(seen["package"]).resolve().is_relative_to(tree.resolve())
+    assert seen["source_root"] == root
+    assert seen["skills"] == str(tree.resolve() / "skills" / "ralphd")
+    assert seen["inputs"] == "checkout" and seen["buildable"] is True
+    assert seen["derived_from"] == root
+    assert seen["hash"][0] == root and seen["hash"][1]
+    assert seen["staleness"] == "fresh"
+    # `llm test`'s own resolver: the content-hashed image of this checkout (cached, never built), not ralphd:dev
+    assert seen["run_image"]["source"] == "cached" and seen["run_image"]["hash"] == seen["hash"][1]
+    assert seen["llm_test_image"] == seen["run_image"]["image"] != "ralphd:dev"
+    sources = {f for area in ("judges", "spend", "hub", "install", "container", "distributed")
+               for f in mutation.area_files(REPO, area)}
+    for name in mutation.CHECKOUT_DATA:
+        assert (tree / name).exists() == (REPO / name).exists(), name
+        copied = [p.relative_to(tree).as_posix() for p in [tree / name, *(tree / name).rglob("*")] if p.is_file()]
+        assert not sources.intersection(copied), f"{name} holds an area's source"
+
+
+# The probe: what the package imported from the shard tree resolves, through the product's own functions.
+# `image_exists` (a `docker image inspect`) is faked to hold every image, so nothing is built or asked of docker.
+_CHECKOUT_PROBE = """
+import argparse, json, sys
+import ralphd
+from ralphd.cli import image, main
+main.image_exists = lambda ref: True
+root, source_hash = main.current_source_hash()
+supply = image.find_inputs()
+resolved = main.resolve_job_image(None)
+json.dump({"package": ralphd.__file__, "source_root": str(image.source_root()),
+           "skills": str(main._skills_install_source_dir()), "inputs": supply.kind,
+           "buildable": supply.buildable, "derived_from": str(image.derive(supply.root, "ubuntu:24.04").root),
+           "hash": [str(root), source_hash],
+           "staleness": main.image_staleness(resolved["image"], source_hash=source_hash, present=True)["staleness"],
+           "run_image": {"image": resolved["image"], "source": resolved["imageSource"], "hash": resolved["imageHash"]},
+           "llm_test_image": main._llm_test_image(argparse.Namespace(image=None), {}, {})},
+          open(sys.argv[1], "w"))
+"""
+
 
 # A fake mutant run: its tests write their scratch into TMPDIR, then, by the active mutant's number, fail by
 # an assertion (a kill), fail because the scratch write itself hit an environment error, or pass.

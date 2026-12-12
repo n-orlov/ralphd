@@ -351,8 +351,7 @@ def test_the_prepare_lane_gets_its_extra_time_from_the_wait_scale_not_from_a_lon
     code = _code_of(JENKINSFILE.read_text())
     scale = re.search(r"def PREPARE_WAIT_SCALE = '([0-9.]+)'", code)
     assert scale and float(scale.group(1)) > 1
-    prepare = code[code.index("def prepareAreas()"):]
-    assert "'RALPHD_TEST_WAIT_SCALE=' + PREPARE_WAIT_SCALE" in prepare.split("mutationLane(lane, PREPARE_MINUTES", 1)[0]
+    assert not lane_wait_scale_problems(JENKINSFILE.read_text(), "prepareAreas", "PREPARE_WAIT_SCALE")
     assert "-e RALPHD_TEST_WAIT_SCALE" in (REPO / "ci" / "jenkins-lane.sh").read_text(), "the lane passes it on"
     argv = " ".join(mutation.coverage_command(REPO, Path("j.xml")))
     assert "--timeout=120" in argv
@@ -361,11 +360,28 @@ def test_the_prepare_lane_gets_its_extra_time_from_the_wait_scale_not_from_a_lon
     # node of the class. The scale is set around the shard's lane, so the clean pass and each mutant run inherit it.
     shard_scale = re.search(r"def SHARD_WAIT_SCALE = '([0-9.]+)'", code)
     assert shard_scale and float(shard_scale.group(1)) > 1, "a shard stage runs without a wait scale"
-    shard = _function(code, "shardBranch")
-    lane = shard.index("mutationLane(")
-    scaled_env = [m.start() for m in re.finditer(r"withEnv\(\[[^\]]*'RALPHD_TEST_WAIT_SCALE=' \+ SHARD_WAIT_SCALE", shard)]
-    assert scaled_env and scaled_env[0] < lane, "a shard stage runs without a wait scale"
-    assert shard.count("mutationLane(") == 1, "every lane of the shard is inside the scaled environment"
+    text = JENKINSFILE.read_text()
+    assert not lane_wait_scale_problems(text, "shardBranch", "SHARD_WAIT_SCALE")
+    # The check reads the block structure, not the order of the text: a scaled block that closes before the
+    # lane starts, a lane outside every scaled block, a scale dropped from the stage and a lane step that
+    # sets the variable again each leave a lane unscaled, and each is rejected.
+    scaled = "withEnv(['WHEELHOUSE=' + wheelhouse(), 'RALPHD_TEST_WAIT_SCALE=' + SHARD_WAIT_SCALE]) {"
+    assert text.count(scaled) == 1
+    planted = {
+        "closed before the lane": text.replace(
+            scaled, scaled.replace(" {", " { echo 'scaled' }\n        withEnv(['WHEELHOUSE=' + wheelhouse()]) {")),
+        "dropped": text.replace(scaled, "withEnv(['WHEELHOUSE=' + wheelhouse()]) {"),
+        "a second lane outside it": text.replace(
+            "        sh 'mkdir -p mutation-shards && cp",
+            "        mutationLane('mutation-again', shardBound(), '', 'shard')\n        sh 'mkdir -p mutation-shards && cp"),
+        "reset by the lane step": text.replace(
+            "  withEnv(['MUTATION_SEED=' + (params.SEED ?: '').trim(),",
+            "  withEnv(['RALPHD_TEST_WAIT_SCALE=1', 'MUTATION_SEED=' + (params.SEED ?: '').trim(),"),
+    }
+    for how, variant in planted.items():
+        assert variant != text, how
+        assert lane_wait_scale_problems(variant, "shardBranch", "SHARD_WAIT_SCALE"), how
+    assert lane_wait_scale_problems(planted["reset by the lane step"], "prepareAreas", "PREPARE_WAIT_SCALE")
     run = mutation.pytest_command(["t"], per_test_timeout=30)
     assert "--timeout=30" in run, "the mutants' own bound is the computed one; the scale multiplies it, never replaces it"
 
@@ -388,6 +404,30 @@ def _function(code: str, name: str) -> str:
 # .newInstance): every argument must be a closure, a branch named by its key, except `failFast`, which must be
 # a boolean. Anything else (`closures: [...]`, a map of branches under a key) throws IllegalArgumentException
 # when the step starts, before any branch runs: a node request inside it is never queued.
+
+
+def lane_wait_scale_problems(text: str, function: str, scale: str) -> list[str]:
+    """Each lane (`mutationLane(...)`) that `function` starts, and that is not inside a `withEnv` block whose
+    list sets `'RALPHD_TEST_WAIT_SCALE=' + <scale>`: the block's closure must open before the call and close
+    after it. The lane step itself must not set the variable again, or every lane runs at that value."""
+    code = _code_of(text)
+    body = _function(code, function)
+    wanted = f"'RALPHD_TEST_WAIT_SCALE=' + {scale}"
+    blocks = []
+    for found in re.finditer(r"\bwithEnv\(", body):
+        opened = found.end() - 1
+        closed = _closing(body, opened)
+        if wanted in body[opened:closed]:
+            brace = body.index("{", closed)
+            assert not body[closed + 1:brace].strip(), f"withEnv(...) in {function} is not followed by its block"
+            blocks.append((brace, _closing(body, brace)))
+    lanes = [found.start() for found in re.finditer(r"\bmutationLane\(", body)]
+    problems = [] if lanes else [f"{function} starts no lane"]
+    problems += [f"{function}: the lane at {at} runs outside every block that sets {wanted}"
+                 for at in lanes if not any(start < at < end for start, end in blocks)]
+    if "RALPHD_TEST_WAIT_SCALE" in _function(code, "mutationLane"):
+        problems.append("mutationLane sets RALPHD_TEST_WAIT_SCALE itself, over the stage's scale")
+    return problems
 
 
 def _past_string(code: str, at: int) -> int:

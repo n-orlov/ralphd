@@ -203,50 +203,6 @@ def test_a_mutant_is_killed_through_the_mutants_tree_and_the_unmutated_package_p
     assert survived.status == "survived"
     assert mutation.run_mutant(fixture, tree, mutants[0]["id"], [], env=_clean_env()).status == "no tests"
 
-    # The real package, imported from a tree complete_tree built, finds its checkout data in the tree, as it
-    # does next to the repository's src: build 30's install shards stopped at the clean pass because it did
-    # not (no skills source, no job image to derive, an unknowable staleness verdict, `ralphd:dev` as the
-    # run image). The tree keeps its own (here: marked) copy of an area file and adds only CHECKOUT_DATA,
-    # which holds no area's source.
-    real = fixture.parent / "real" / "mutants"
-    mutation.complete_tree(REPO, real)
-    mutated = real / "src" / "ralphd" / "cli" / "image.py"
-    mutated.write_text(mutated.read_text() + "\n# a mutated copy\n")
-    mutation.complete_tree(REPO, real)
-    assert mutated.read_text().endswith("# a mutated copy\n"), "complete_tree never replaces a mutated copy"
-    sources = {f for area in ("judges", "spend", "hub", "install", "container", "distributed")
-               for f in mutation.area_files(REPO, area)}
-    for name in mutation.CHECKOUT_DATA:
-        assert (real / name).exists() == (REPO / name).exists(), name
-        copied = [p.relative_to(real).as_posix() for p in [real / name, *(real / name).rglob("*")] if p.is_file()]
-        assert not sources.intersection(copied), f"{name} holds an area's source"
-    probe = (
-        "import json, ralphd\n"
-        "from ralphd.cli import image, main\n"
-        "root, source_hash = main.current_source_hash()\n"
-        "supply = image.find_inputs()\n"
-        "print(json.dumps({'package': ralphd.__file__, 'source_root': str(image.source_root()),\n"
-        "    'skills': str(main._skills_install_source_dir()), 'inputs': supply.kind,\n"
-        "    'buildable': supply.buildable, 'derived_from': str(image.derive(supply.root, 'ubuntu:24.04').root),\n"
-        "    'hash': [str(root), source_hash],\n"
-        "    'staleness': main.image_staleness(image.image_tag(source_hash), source_hash=source_hash,\n"
-        "                                      present=True)['staleness'],\n"
-        "    'run_image': image.image_tag(source_hash) if source_hash else main.DEFAULT_IMAGE}))\n")
-    env = mutation.mutant_env(real, "ralphd.cli.image.x_source_root__mutmut_1", _clean_env())
-    done = subprocess.run([sys.executable, "-c", probe], cwd=REPO, env=env, capture_output=True, text=True,
-                          timeout=120)
-    assert done.returncode == 0, done.stderr
-    seen = json.loads(done.stdout)
-    assert Path(seen["package"]).resolve().is_relative_to(real.resolve())
-    assert seen["source_root"] == str(real.resolve())
-    assert seen["skills"] == str(real.resolve() / "skills" / "ralphd")
-    assert seen["inputs"] == "checkout" and seen["buildable"] is True
-    assert seen["derived_from"] == str(real.resolve())
-    from ralphd.cli import image
-    assert seen["hash"] == [str(real.resolve()), image.hash_image_inputs(real).hash]
-    assert seen["staleness"] == "fresh"
-    assert seen["run_image"] == image.image_tag(seen["hash"][1]) != "ralphd:dev"
-
 
 def test_a_run_past_its_timeout_is_a_timeout_and_a_crash_is_not_a_kill(fixture):
     manifest, out = _generate(fixture)
