@@ -318,10 +318,15 @@ A drained area's tests reach docker and "today" through fixtures, not the host. 
 `tests/component/spend/conftest.py` installs, for every test there, `tests/docker_boundary.py`'s
 `FakeDocker` in place of the docker client (`ralphctl` calls docker through `cli.main.sh`; the fake
 answers that argv in process and records it, and `InProcessCtl` is the CLI runner over it): no docker
-process starts, no `STUB_*` variable is set, and any other road to the client (`subprocess.run` or
-`Popen` inside `cli.main` or `siblings`) raises `DockerLaunched`. The same conftest freezes the
-built-in AWS rate table's "today" (`PRICING_TODAY`), so a pricing date check reads injected dates,
-never the host clock or the checkout's file dates.
+process starts and no `STUB_*` variable is set. Any other start of the client, from any module and
+by any road (`subprocess` with an argv or a shell command line, `os.system`, `os.exec*`,
+`os.posix_spawn`), is refused by a `sys.audit` hook with `DockerLaunched` and recorded. A child
+process that starts it runs a canary `docker` put first on PATH, which only records that it ran.
+Either fails the test, even when the code under test swallows the exception. The same conftest
+freezes the built-in AWS rate table's "today" (`PRICING_TODAY`), so a pricing date check reads
+injected dates, never the host clock or the checkout's file dates. The as-of test also checks the
+age at two more injected days, so a host-clock read gives a different number for at least one of
+them, and it fails if any spend test reads the host clock or a file's dates itself.
 
 ### The fake-clock and nested-pytest ratchets
 

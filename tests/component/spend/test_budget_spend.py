@@ -112,16 +112,33 @@ def test_a_run_with_no_cap_left_carries_no_spend_caps_key(ctl):
 
 def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_docker):
     """Every docker call `ralphctl` makes is answered in this process and recorded; the client
-    itself cannot be started by any road, and no `STUB_*` knob is set to make that so."""
-    from ralphd import siblings
-    from ralphd.cli import main as cli_main
+    itself cannot be started by any road, and no `STUB_*` knob is set to make that so. Each road
+    below is how a reintroduced launch would look: every one is refused in process and recorded,
+    or (a child process's start) seen by the PATH canary, so the test it happens in fails."""
     from tests.docker_boundary import DockerLaunched
 
     assert not [k for k in os.environ if k.startswith("STUB_")]
-    for road in (cli_main.subprocess.run, cli_main.subprocess.Popen, siblings.subprocess.run,
-                 siblings.subprocess.Popen):
+    roads = {
+        "argv": lambda: subprocess.run(["docker", "ps"]),
+        "shell command line": lambda: subprocess.run("docker version", shell=True),
+        "absolute path": lambda: subprocess.Popen(["/usr/bin/docker", "info"]),
+        "wrapper": lambda: subprocess.run(["env", "docker", "ps"]),
+        "shell -c": lambda: subprocess.run(["bash", "-lc", "true && docker ps"]),
+        "os.system": lambda: os.system("docker ps"),
+        "os.posix_spawn": lambda: os.posix_spawn("/usr/bin/docker", ["docker", "ps"], os.environ),
+    }
+    for name, road in roads.items():
         with pytest.raises(DockerLaunched):
-            road([cli_main.DOCKER, "ps"])
+            road()
+        assert len(fake_docker.launches) == 1, f"{name}: the refused start is recorded"
+        fake_docker.launches.clear()
+    # a child that spells the name at run time is past the in-process hook: the canary sees it
+    child = subprocess.run(["sh", "-c", "d=dock; ${d}er ps"], capture_output=True)
+    assert child.returncode == 127 and fake_docker.canary_runs() == [
+        f"{fake_docker.canary_log.parent}/docker-canary-bin/docker ps"]
+    with pytest.raises(AssertionError, match="child process started docker"):
+        fake_docker.assert_no_launch()
+    fake_docker.canary_log.unlink()
 
     _start(ctl, "bud-boundary")
     assert len(_docker_runs(ctl)) == 1 and ctl.recorded() == fake_docker.calls
@@ -133,6 +150,7 @@ def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_dock
         mp.setattr(subprocess, "Popen", refuse)
         ctl.run("status", "bud-boundary")
     assert any(a[:1] == ["inspect"] for a in fake_docker.calls[1:]), "status asks docker in process"
+    fake_docker.assert_no_launch()
 
 
 @pytest.mark.parametrize("spec", ["review", "review=", "review=abc", "review=-3",

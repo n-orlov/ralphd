@@ -26,6 +26,7 @@ or how a derived cost is published (task 011).
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import importlib.util
 import inspect
@@ -36,6 +37,7 @@ import pytest
 
 from ralphd.engine import pricing_aws as aws
 from ralphd.engine.pricing import PricingMap
+from tests.docker_boundary import frozen_datetime_module
 
 
 REPO = Path(__file__).resolve().parent.parent.parent.parent
@@ -265,12 +267,37 @@ def _as_of_date_checks(today: dt.date) -> None:
     assert aws.STALE_AFTER_DAYS > 0
 
 
+# A read of the host clock or of a file's dates, in the spend tests or in what they call.
+_AMBIENT_CALLS = {"now", "today", "utcnow", "time", "time_ns", "getmtime", "getctime", "getatime",
+                  "fromtimestamp", "localtime", "gmtime"}
+_AMBIENT_ATTRS = {"st_mtime", "st_ctime", "st_atime", "st_mtime_ns", "st_ctime_ns", "st_atime_ns"}
+
+
+def _ambient_date_reads(source: str) -> list[str]:
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _AMBIENT_CALLS):
+            found.append(f"{node.lineno}: {ast.unparse(node)}")
+        elif isinstance(node, ast.Attribute) and node.attr in _AMBIENT_ATTRS:
+            found.append(f"{node.lineno}: {ast.unparse(node)}")
+    return found
+
+
 def test_the_table_carries_a_machine_readable_as_of_date(pricing_today, monkeypatch):
     """A rate table with no as-of date is a future lie. The checks run on injected dates alone:
-    the age is the injected "today" minus the as-of date (a host-clock read gives another number),
-    and the same body passes with every file-metadata read forbidden, where a check that reads the
-    table file's mtime fails."""
+    the age is the injected "today" minus the as-of date, at two more injected days besides the
+    area's own (the host's date can equal at most one, so a host-clock read gives another number
+    for at least one), and the same body passes with every file-metadata read forbidden, where a
+    check that reads the table file's mtime fails. No spend test reads the host clock or a file's
+    dates itself: an assertion written against `now()` would pass on any host date."""
     _as_of_date_checks(pricing_today)
+    for other in (aws.as_of_date(), aws.as_of_date() + dt.timedelta(days=aws.STALE_AFTER_DAYS)):
+        with monkeypatch.context() as mp:
+            mp.setattr(aws, "dt", frozen_datetime_module(dt, other))
+            _as_of_date_checks(other)
+            assert aws.staleness()["stale"] is False and aws.staleness()["ageDays"] == (
+                other - aws.as_of_date()).days
 
     def forbidden(*_a, **_kw):
         raise AssertionError("a pricing date check read checkout metadata")
@@ -280,6 +307,15 @@ def test_the_table_carries_a_machine_readable_as_of_date(pricing_today, monkeypa
         _as_of_date_checks(pricing_today)
         with pytest.raises(AssertionError, match="checkout metadata"):
             Path(aws.__file__).stat()
+
+    spend = Path(__file__).parent
+    reads = {str(f.relative_to(spend)): r for f in sorted(spend.rglob("*.py"))
+             if (r := _ambient_date_reads(f.read_text()))}
+    assert reads == {}, f"spend tests read the host clock or file dates: {reads}"
+    assert _ambient_date_reads("assert d <= dt.datetime.now(dt.UTC).date()")
+    assert _ambient_date_reads("age = time.time() - os.path.getmtime(p)")
+    assert _ambient_date_reads("t = Path(p).stat().st_mtime")
+    assert _ambient_date_reads("x = dt.date.today()")
 
 
 @pytest.mark.parametrize("bad", ["", "   ", "not-a-date", "2026-13-40", "today"])

@@ -7,17 +7,24 @@ in-memory daemon -- which containers exist and run, every argv it was asked -- a
 `install_fake_docker` swaps it in for one test. A docker argv that is not answered here is a
 failed test, never a silent success.
 
-A launch of the docker binary by any other road (`subprocess.run`/`Popen` inside `cli.main`)
-raises `DockerLaunched`, so a change that goes around `sh` cannot start a real client unseen.
+A start of the docker client by any other road -- any module, `subprocess` with an argv or a
+shell command line, `os.system`, `os.exec*`, `os.posix_spawn` -- is refused by a `sys.audit` hook
+with `DockerLaunched` and recorded; a start by a child process runs a canary `docker` put first
+on PATH, which only writes down that it ran. Either fails the test, so a change that goes around
+`sh` cannot start a client unseen.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import shutil
 import subprocess
+import sys
 import types
 from contextlib import contextmanager
+from pathlib import Path
 
 # The binary name `ralphctl` is pointed at. It is never started: `sh` answers for it.
 DOCKER_NAME = "docker"
@@ -38,6 +45,18 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.live: set[str] = set()       # containers that exist and run
         self.exited: set[str] = set()     # containers that exist and have stopped
+        self.launches: list[tuple[str, object]] = []   # client starts the audit hook refused
+        self.canary_log: Path | None = None             # what the PATH canary saw run
+
+    def canary_runs(self) -> list[str]:
+        """Every start of the PATH canary `docker`, by any process."""
+        log = self.canary_log
+        return log.read_text().splitlines() if log is not None and log.exists() else []
+
+    def assert_no_launch(self) -> None:
+        """Fail unless the docker client was never started, in process or by a child."""
+        assert not self.launches, f"the docker client was started below e2e: {self.launches}"
+        assert not self.canary_runs(), f"a child process started docker: {self.canary_runs()}"
 
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess:
         self.calls.append(list(argv))
@@ -76,27 +95,60 @@ class FakeDocker:
         return [a for a in self.calls if a[:2] == ["run", "-d"]]
 
 
-class _GuardedSubprocess:
-    """`cli.main.subprocess` with the docker client made unstartable."""
+# Process launches Python reports through `sys.audit`, and where each event keeps its argv.
+_LAUNCH_EVENTS = {"subprocess.Popen": 1, "os.system": 0, "os.exec": 1, "os.posix_spawn": 1,
+                  "os.spawn": 2}
+_SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "ash"}
+_WORD = re.compile(r"[^\s;&|`()<>'\"$]+")
+# The fakes a test has installed; the audit hook is inert while this is empty.
+_ACTIVE: list["FakeDocker"] = []
 
-    def __init__(self, real, docker_name: str) -> None:
-        self._real, self._docker = real, docker_name
 
-    def _check(self, cmd) -> None:
-        first = cmd if isinstance(cmd, str) else (list(cmd)[:1] or [""])[0]
-        if first == self._docker or str(first).endswith("/docker"):
-            raise DockerLaunched(f"a test below e2e started `{first}`")
+def _text(part) -> str:
+    return os.fsdecode(part) if isinstance(part, (str, bytes, os.PathLike)) else ""
 
-    def run(self, cmd, *a, **kw):
-        self._check(cmd)
-        return self._real.run(cmd, *a, **kw)
 
-    def Popen(self, cmd, *a, **kw):  # noqa: N802 (the stdlib's name)
-        self._check(cmd)
-        return self._real.Popen(cmd, *a, **kw)
+def _names_docker(word: str) -> bool:
+    return os.path.basename(word) == DOCKER_NAME
 
-    def __getattr__(self, name):
-        return getattr(self._real, name)
+
+def launches_docker(argv) -> bool:
+    """Whether a process argv (a list, or a shell command line) starts the docker client: as the
+    program itself, as a word handed to a wrapper (`env docker ps`), or as a word of a shell
+    command line (`sh -c "docker version"`, `os.system("docker ps")`)."""
+    if isinstance(argv, (str, bytes)):
+        return any(_names_docker(w) for w in _WORD.findall(_text(argv)))
+    words = [_text(a) for a in (argv or ())]
+    if any(_names_docker(w) for w in words):
+        return True
+    if words and os.path.basename(words[0]) in _SHELLS:
+        flags = [i for i, w in enumerate(words[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w)]
+        return bool(flags) and any(launches_docker(w) for w in words[flags[0] + 1:][:1])
+    return False
+
+
+def _audit(event: str, args) -> None:
+    if not _ACTIVE or event not in _LAUNCH_EVENTS:
+        return
+    argv = args[_LAUNCH_EVENTS[event]]
+    if launches_docker(argv):
+        _ACTIVE[-1].launches.append((event, argv))
+        raise DockerLaunched(f"a test below e2e started the docker client: {event} {argv!r}")
+
+
+sys.addaudithook(_audit)
+
+
+def _canary_bin(fake: "FakeDocker", tmp: Path) -> Path:
+    """A directory holding a `docker` that only writes down that it ran: put first on PATH, it
+    catches a client started by a child process, where the in-process audit hook cannot see."""
+    bindir = tmp / "docker-canary-bin"
+    bindir.mkdir(exist_ok=True)
+    fake.canary_log = tmp / "docker-canary.log"
+    canary = bindir / DOCKER_NAME
+    canary.write_text(f'#!/bin/sh\necho "$0 $*" >> "{fake.canary_log}"\nexit 127\n')
+    canary.chmod(0o755)
+    return bindir
 
 
 class _WhichShutil:
@@ -112,9 +164,13 @@ class _WhichShutil:
         return getattr(self._real, name)
 
 
-def install_fake_docker(monkeypatch) -> FakeDocker:
-    """Answer every `sh([DOCKER, ...])` of `cli.main` from a `FakeDocker`, for this test."""
-    from ralphd import siblings
+@contextmanager
+def fake_docker_installed(monkeypatch, tmp: Path):
+    """Answer every `sh([DOCKER, ...])` of `cli.main` from a `FakeDocker` for the body, refuse
+    every other start of the docker client (any module, any road: `subprocess`, `os.system`,
+    `os.exec*`, `os.posix_spawn`, a shell command line), and put a canary `docker` first on PATH
+    for starts made by child processes. The body fails on leaving if the client was started,
+    even when the code under test swallowed the `DockerLaunched` it raised."""
     from ralphd.cli import main as cli_main
 
     fake = FakeDocker()
@@ -125,13 +181,17 @@ def install_fake_docker(monkeypatch) -> FakeDocker:
             return fake(list(cmd[1:]))
         return real_sh(cmd, **kw)
 
+    monkeypatch.setenv("PATH", f"{_canary_bin(fake, tmp)}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("RALPHD_DOCKER", DOCKER_NAME)
     monkeypatch.setattr(cli_main, "DOCKER", DOCKER_NAME)
     monkeypatch.setattr(cli_main, "sh", sh)
     monkeypatch.setattr(cli_main, "shutil", _WhichShutil(shutil))
-    monkeypatch.setattr(cli_main, "subprocess", _GuardedSubprocess(subprocess, DOCKER_NAME))
-    monkeypatch.setattr(siblings, "subprocess", _GuardedSubprocess(subprocess, DOCKER_NAME))
-    return fake
+    _ACTIVE.append(fake)
+    try:
+        yield fake
+    finally:
+        _ACTIVE.remove(fake)
+    fake.assert_no_launch()
 
 
 def frozen_datetime_module(module, today):
