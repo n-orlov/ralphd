@@ -13,7 +13,8 @@ Each statement is a `Clause` (tests/doc_corpus.py): one parametrised test checks
 every clause against the real documents, one plants each clause's drift in an
 edited copy of its document and requires the failure to name the clause. A
 document's command spans and flag claims are one parse (`_command_doc`), cached
-on the session corpus, so every clause reading `docs/cli.md` shares it. The
+on the session corpus and built from the document's one list of lines, so every
+clause reading `docs/cli.md` shares both. The
 checkers' own contract (a fake flag is reported, another program's flag is not
 read as ralphctl's, a denied flag is still checked where it is claimed) is the
 table at the bottom.
@@ -36,7 +37,7 @@ from ralphd.cli.main import RUN_SORT_KEYS, build_parser
 from tests.conftest import RALPHCTL
 from tests.doc_corpus import (
     REPO_ROOT, Clause, Corpus, append, assert_clause, drift_failures,
-    drop_lines, ids, repeated_work, replace,
+    drop_lines, ids, observing, repeated_work, replace,
 )
 
 CLI_DOC = "docs/cli.md"
@@ -146,8 +147,8 @@ def _is_foreign(command_text: str) -> bool:
     return any(w in FOREIGN_PROGRAMS for w in words)
 
 
-def _code_spans(text: str) -> list[tuple[str, int, str | None]]:
-    """Every code span in a doc, as (span text, line number, section verb).
+def _code_spans(lines: list[str]) -> list[tuple[str, int, str | None]]:
+    """Every code span in a doc (given as its lines), as (span text, line number, section verb).
 
     Only code spans count as commands: flags and invocations always appear in
     backticks or in a fenced block in these docs, and prose would otherwise be
@@ -156,7 +157,6 @@ def _code_spans(text: str) -> list[tuple[str, int, str | None]]:
     inherits the program of the line that started the command); an inline span
     is read whole, because the docs wrap long commands across source lines.
     """
-    lines = text.splitlines()
     spans: list[tuple[str, int, str | None]] = []
     verbs: dict[int, str | None] = {}
     verb: str | None = None
@@ -206,10 +206,9 @@ class CommandDoc:
     claims: list[tuple[str, str | None, bool, int]]
 
 
-def _command_doc(text: str) -> CommandDoc:
-    """The one parse of a document every command-surface clause reads."""
-    lines = text.splitlines()
-    spans = _code_spans(text)
+def _command_doc(lines: list[str]) -> CommandDoc:
+    """The one parse of a document (its lines) every command-surface clause reads."""
+    spans = _code_spans(lines)
     claims: list[tuple[str, str | None, bool, int]] = []
     for span, lineno, verb in spans:
         row = re.match(r"^\| *`(--[A-Za-z][A-Za-z0-9-]*)", lines[lineno - 1])
@@ -517,7 +516,7 @@ def _tutorial_verb_problems(corpus: Corpus) -> list[str]:
 # --------------------------------------------------------------------------
 
 def _substantive_problems(corpus: Corpus) -> list[str]:
-    claims = corpus.parsed(CLI_DOC, _command_doc).claims
+    claims = corpus.parsed_lines(CLI_DOC, _command_doc).claims
     flags = {flag for flag, *_ in claims}
     rows = {(flag, verb) for flag, verb, row, _l in claims if row}
     verbs = {verb for _f, verb, _r, _l in claims if verb}
@@ -563,7 +562,7 @@ def _on(rel: str, edit):
 
 
 def _negation_problems(corpus: Corpus) -> list[str]:
-    doc = corpus.parsed(CLI_DOC, _command_doc)
+    doc = corpus.parsed_lines(CLI_DOC, _command_doc)
     denied = {flag for flag, _v, _r, n in doc.claims if _denied(doc.lines, n)}
     return [f"{flag} is denied in prose but is not one of {sorted(DENIED_TODAY)}"
             for flag in sorted(denied - DENIED_TODAY)]
@@ -578,15 +577,15 @@ CLAUSES: list[Clause] = [
            _tutorial_verb_problems,
            _on("docs/tutorial.md", append("\n`ralphctl nosuchverb <run-id>`\n"))),
     *(Clause(f"cli.flags-exist[{rel}]", (rel,),
-             lambda c, rel=rel: _flag_problems(c.parsed(rel, _command_doc)),
+             lambda c, rel=rel: _flag_problems(c.parsed_lines(rel, _command_doc)),
              _on(rel, append(_FAKE_FLAG_ROW)))
       for rel in FLAG_DOCS),
     *(Clause(f"cli.invocations-exist[{rel}]", (rel,),
-             lambda c, rel=rel: _command_problems(c.parsed(rel, _command_doc)),
+             lambda c, rel=rel: _command_problems(c.parsed_lines(rel, _command_doc)),
              _on(rel, append(_FAKE_INVOCATION)))
       for rel in INVOCATION_DOCS),
     Clause("cli.option-rows-name-their-own-command", (CLI_DOC,),
-           lambda c: _flag_attribution_problems(c.parsed(CLI_DOC, _command_doc)),
+           lambda c: _flag_attribution_problems(c.parsed_lines(CLI_DOC, _command_doc)),
            _on(CLI_DOC, append(_WRONG_COMMAND_ROW))),
     Clause("cli.negation-hatch-stays-narrow", (CLI_DOC,), _negation_problems,
            _on(CLI_DOC, append("\nThere is no global `--no-such-flag`.\n"))),
@@ -649,18 +648,102 @@ _REPARSES = [
 ]
 
 
+def _split_again(text: str) -> list[str]:
+    return text.splitlines()
+
+
+def _heading_lines(lines: list[str]) -> list[str]:
+    return [line for line in lines if line.startswith("#")]
+
+
+def _fence_lines(lines: list[str]) -> list[str]:
+    return [line for line in lines if line.startswith("```")]
+
+
+def _table_twice(c: Corpus) -> None:
+    section = c.section(SPEC, "### 10.1")
+    _table_rows(section)
+    _table_rows(section)
+
+
+def _split_section_twice(c: Corpus) -> None:
+    section = c.section(SPEC, "### 10.1")
+    section.splitlines()
+    section.splitlines()
+
+
+def _find_in_text_twice(c: Corpus) -> None:
+    re.findall(r"start", c.text(SPEC))
+    re.findall(r"start", c.text(SPEC))
+
+
+def _split_document_twice(c: Corpus) -> None:
+    _split_again(c.text(SPEC))
+    _split_again(c.text(SPEC))
+
+
+# Repeats made BEFORE the guard is called, outside any clause, and what the
+# guard reports of each.
+_BEFORE_THE_GUARD = [
+    (_table_twice, "SPEC.md ### 10.1 handed to _table_rows 2 times"),
+    (_split_section_twice, "SPEC.md ### 10.1 handed to str.splitlines 2 times"),
+    (_find_in_text_twice, "SPEC.md handed to findall 2 times"),
+    (_split_document_twice, "SPEC.md handed to _split_again 2 times"),
+]
+_PLANTED_SPEC = "### 10.1 Commands\n\n| `start` | starts |\n"
+
+
 def test_each_document_is_read_and_parsed_once(corpus):
     """Every clause of this surface -- and the cleanup clauses below -- run
     twice on the session corpus: each document is read from disk once, and no
     document or section reaches a parse (its command spans, 10.1's and 10.2's
     table rows, the tutorial's headers) more than once, however many clauses
-    read it. The guard itself is held to the reparse it exists to catch."""
+    read it. The guard itself is held to the reparse it exists to catch, and
+    each whole document is split into lines once."""
     assert not repeated_work([*CLAUSES, *CLEANUP_CLAUSES], corpus)
-    planted_spec = Corpus(overrides={SPEC: "### 10.1 Commands\n\n| `start` | starts |\n"})
+    planted_spec = Corpus(overrides={SPEC: _PLANTED_SPEC})
     for planted in _REPARSES:
         found = repeated_work([planted], planted_spec)
         assert any(f.startswith("SPEC.md ### 10.1 handed to _table_rows")
                    for f in found), (planted.id, found)
+
+    # one line list for every extractor of a document: SPEC.md and
+    # docs/cli.md are each split once, whichever clauses read them
+    fresh = Corpus()
+    with observing():
+        for clause in [*CLAUSES, *CLEANUP_CLAUSES]:
+            clause.check(fresh)
+        fresh.section(SPEC, "### 10.1")
+        fresh.parsed_lines(SPEC, _fence_lines)
+        fresh.parsed_lines(CLI_DOC, _fence_lines)
+    assert fresh.line_splits[SPEC] == 1 and fresh.line_splits[CLI_DOC] == 1
+    assert not {rel: n for rel, n in fresh.line_splits.items() if n != 1}
+    shared = Corpus(overrides={SPEC: "# T\n\n## A\n\n```\nx\n```\n"})
+    with observing():
+        for extract in (_heading_lines, _fence_lines):
+            shared.parsed_lines(SPEC, extract)
+        shared.section(SPEC, "## A")
+    assert shared.line_splits == {SPEC: 1}
+    assert not [f for f in repeated_work([], shared) if "split into lines" in f]
+    # an extractor handed the text instead splits again, and the guard says so
+    split_twice = Corpus(overrides={SPEC: "# T\n\n## A\n"})
+    with observing():
+        split_twice.lines(SPEC)
+        split_twice.parsed(SPEC, _split_again)
+    assert "SPEC.md split into lines 2 times" in repeated_work([], split_twice)
+
+    # both calls happen before `repeated_work` is called, outside any clause:
+    # the corpus saw them because it was observed when they ran
+    for repeat, reported in _BEFORE_THE_GUARD:
+        planted = Corpus(overrides={SPEC: _PLANTED_SPEC})
+        with observing():
+            repeat(planted)
+        found = repeated_work([], planted)
+        assert any(f.startswith(reported) for f in found), (reported, found)
+    once = Corpus(overrides={SPEC: _PLANTED_SPEC})
+    with observing():
+        _table_rows(once.section(SPEC, "### 10.1"))
+    assert not [f for f in repeated_work([], once) if "handed" in f]
 
 
 # --------------------------------------------------------------------------
@@ -682,7 +765,7 @@ _FOREIGN = ("### `ralphctl llm`\n\n"
 def _parsing(checker):
     """A `CommandDoc` checker, run on planted text."""
     def run(text: str) -> list[str]:
-        return checker(_command_doc(text))
+        return checker(_command_doc(text.splitlines()))
     run.__name__ = checker.__name__
     return run
 
@@ -777,9 +860,9 @@ PROHIBITION_MARKERS = (
 )
 
 
-def _run_label_only_cleanups(text: str) -> list[str]:
-    """Lines that query containers by ralphd.run without the role filter."""
-    lines = text.splitlines()
+def _run_label_only_cleanups(lines: list[str]) -> list[str]:
+    """Lines (of a document, given as its lines) that query containers by
+    ralphd.run without the role filter."""
     bad = []
     for i, line in enumerate(lines):
         if "label=ralphd.run" not in line:
@@ -818,7 +901,7 @@ def _teaches_the_role_filter(corpus) -> list[str]:
 
 def _no_one_filter_command(corpus) -> list[str]:
     return [f"{rel}: {line}" for rel in TEACHING
-            for line in corpus.parsed(rel, _run_label_only_cleanups)]
+            for line in corpus.parsed_lines(rel, _run_label_only_cleanups)]
 
 
 def _wrapper_labels_siblings(corpus) -> list[str]:
@@ -864,7 +947,7 @@ def test_rendered_prompt_has_no_run_label_only_cleanup_command(monkeypatch):
         monkeypatch.setenv(k, v)
     note = LoopSupervisor._docker_siblings_note()
     assert SIBLING_FILTER in note
-    assert not _run_label_only_cleanups(note)
+    assert not _run_label_only_cleanups(note.splitlines())
 
 # --------------------------------------------------------------------------
 # 10.1 / 10.5 / 10.6, empirically: the four detail commands need no container

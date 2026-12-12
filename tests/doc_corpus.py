@@ -29,8 +29,10 @@ from __future__ import annotations
 import inspect
 import re
 import sys
+import weakref
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -59,18 +61,18 @@ def _lower(text: str) -> str:
     return text.lower()
 
 
-def _heading_index(text: str) -> list[tuple[int, int, str]]:
+def _heading_index(lines: list[str]) -> list[tuple[int, int, str]]:
     """Every line that opens with `#`s and a space: (line index, level, line)."""
     return [(i, _heading_level(line), line)
-            for i, line in enumerate(text.splitlines())
-            if re.match(r"#+ ", line)]
+            for i, line in enumerate(lines) if re.match(r"#+ ", line)]
 
 
 class Corpus:
     """Documents of one checkout, each read and each parse of it run at most once."""
 
     def __init__(self, root: Path = REPO_ROOT,
-                 overrides: dict[str, str] | None = None) -> None:
+                 overrides: dict[str, str] | None = None,
+                 watched: bool = True) -> None:
         self.root = root
         self._overrides = dict(overrides or {})
         self._text: dict[str, str] = {}
@@ -79,15 +81,23 @@ class Corpus:
         self._docs: tuple[str, ...] | None = None
         # every text this corpus has handed out, by id: (its label, the text)
         self._served: dict[int, tuple[str, str]] = {}
+        self._whole: set[str] = set()   # the labels that are whole documents
         self._parent: Corpus | None = None
         self.reads: Counter[str] = Counter()
         self.parses: Counter[tuple[str, str]] = Counter()
+        # what `observing()` saw: per served text and function, each handoff
+        # (see `_observe`), and per whole document, each split into lines
+        self.handed: Counter[tuple[str, str]] = Counter()
+        self.line_splits: Counter[str] = Counter()
+        if watched:
+            _LIVE.add(self)
 
     def _serve(self, label: str, text: str) -> str:
         self._served[id(text)] = (label, text)
         return text
 
     def text(self, rel: str) -> str:
+        self._whole.add(rel)
         if rel in self._overrides:
             return self._serve(rel, self._overrides[rel])
         if rel not in self._text:
@@ -106,7 +116,21 @@ class Corpus:
         return self._parsed[key]  # type: ignore[return-value]
 
     def lines(self, rel: str) -> list[str]:
+        """The document's lines: the one line representation every
+        line-based extractor of it is handed (`parsed_lines`)."""
         return self.parsed(rel, _split_lines)
+
+    def parsed_lines(self, rel: str, parse: Callable[[list[str]], T]) -> T:
+        """`parse(lines)` of `rel`, computed once per corpus. A line-based
+        extractor of a whole document takes the shared `lines(rel)` rather
+        than the text, so the document is split into lines once, whichever
+        and however many extractors read it."""
+        key = (rel, "lines", parse)
+        if key not in self._parsed:
+            lines = self.lines(rel)
+            self.parses[(rel, parse.__qualname__)] += 1
+            self._parsed[key] = parse(lines)
+        return self._parsed[key]  # type: ignore[return-value]
 
     def flat(self, rel: str) -> str:
         """The document with every run of whitespace collapsed to one space."""
@@ -139,7 +163,7 @@ class Corpus:
         key = (rel, heading)
         if key not in self._sections:
             assert heading.startswith("#"), f"not a heading: {heading!r}"
-            index = self.parsed(rel, _heading_index)
+            index = self.parsed_lines(rel, _heading_index)
             at = next(n for n, (_i, _lvl, line) in enumerate(index)
                       if line.startswith(heading))
             level = _heading_level(heading)
@@ -163,9 +187,10 @@ class Corpus:
         and so is every section parse of `rel` whose section the edit left as
         it was."""
         before = self.text(rel)
-        after = edit(before)
+        # the edit works on a copy: its own splitting is not the document's
+        after = edit(before.encode("utf-8").decode("utf-8"))
         assert after != before, f"the planted drift left {rel} unchanged"
-        child = Corpus(self.root, {**self._overrides, rel: after})
+        child = Corpus(self.root, {**self._overrides, rel: after}, watched=False)
         child._text = {k: v for k, v in self._text.items() if k != rel}
         child._parsed = {k: v for k, v in self._parsed.items() if k[0] != rel}
         child._sections = {k: v for k, v in self._sections.items() if k[0] != rel}
@@ -179,11 +204,19 @@ _CORPUS_CODE = frozenset(f.__code__ for f in vars(Corpus).values()
 _TEST_TREE = str(REPO_ROOT / "tests")
 
 
+_ARGNAMES: dict[object, tuple[str, ...]] = {}
+
+
 def _handed(frame, served: dict[int, tuple[str, str]]) -> tuple[str, str] | None:
     """The served text a frame was called with as an argument, if any."""
     code = frame.f_code
-    names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount
-                             + bool(code.co_flags & inspect.CO_VARARGS)]
+    names = _ARGNAMES.get(code)
+    if names is None:
+        names = _ARGNAMES[code] = code.co_varnames[
+            :code.co_argcount + code.co_kwonlyargcount
+            + bool(code.co_flags & inspect.CO_VARARGS)]
+    if not names:
+        return None
     local = frame.f_locals
     for name in names:
         values = local.get(name)
@@ -205,45 +238,74 @@ def _inside_a_function_handed(frame, text: str, served) -> bool:
     return False
 
 
-def _handoffs(corpus: Corpus, run: Callable[[], None]) -> Counter[tuple[str, str]]:
-    """Run `run()` and count, per served text and function, each time a
-    function of the test tree is handed that text as an argument, and each
-    time a library function or a `str` method is called on it by code that was
-    not itself handed it (a check that reads the text instead of a parse of
-    it). The corpus's own methods are not counted: `Corpus.parsed` handing a
-    text to its parse is the one sanctioned handoff, and that parse, being a
-    test-tree function, is counted like any other."""
-    served = corpus._served
-    found: Counter[tuple[str, str]] = Counter()
+_LIVE: weakref.WeakSet[Corpus] = weakref.WeakSet()
+_observing = 0
 
-    def hook(frame, event, arg):
-        if event == "call":
-            code = frame.f_code
-            if code in _CORPUS_CODE:
-                return
-            got = _handed(frame, served)
-            if got is None:
-                return
-            if code.co_filename.startswith(_TEST_TREE) or \
-                    not _inside_a_function_handed(frame.f_back, got[1], served):
-                found[(got[0], code.co_qualname)] += 1
-        elif event == "c_call":
-            owner = getattr(arg, "__self__", None)
-            if not isinstance(owner, str) or id(owner) not in served \
-                    or served[id(owner)][1] is not owner:
-                return
-            if frame.f_code in _CORPUS_CODE or \
-                    _inside_a_function_handed(frame, owner, served):
-                return
-            found[(served[id(owner)][0], f"str.{arg.__name__}")] += 1
 
+def _on_call(frame) -> None:
+    code = frame.f_code
+    if code in _CORPUS_CODE:
+        return
+    for corpus in tuple(_LIVE):
+        served = corpus._served
+        got = _handed(frame, served)
+        if got is None:
+            continue
+        if code.co_filename.startswith(_TEST_TREE) or \
+                not _inside_a_function_handed(frame.f_back, got[1], served):
+            corpus.handed[(got[0], code.co_qualname)] += 1
+
+
+def _on_c_call(frame, name: str, owner: object) -> None:
+    if not isinstance(owner, str):
+        return
+    for corpus in tuple(_LIVE):
+        served = corpus._served
+        if id(owner) not in served or served[id(owner)][1] is not owner:
+            continue
+        label = served[id(owner)][0]
+        if name == "splitlines" and label in corpus._whole:
+            corpus.line_splits[label] += 1
+        if frame.f_code in _CORPUS_CODE or \
+                _inside_a_function_handed(frame, owner, served):
+            continue
+        corpus.handed[(label, f"str.{name}")] += 1
+
+
+def _hook(frame, event, arg):
+    if event == "call":
+        _on_call(frame)
+    elif event == "c_call":
+        _on_c_call(frame, arg.__name__, getattr(arg, "__self__", None))
+
+
+@contextmanager
+def observing() -> Iterator[None]:
+    """Watch every corpus alive, for as long as the block runs: on each
+    served text (a document or a section) it counts, in `Corpus.handed`, each
+    time a function of the test tree is handed it as an argument and each time
+    a library function or a `str` method is called on it by code that was not
+    itself handed it (a check that reads the text instead of a parse of it);
+    on each whole document it counts, in `Corpus.line_splits`, every
+    `splitlines`. The corpus's own methods are not counted: `Corpus.parsed`
+    handing a text to its parse is the one sanctioned handoff, and that parse,
+    being a test-tree function, is counted like any other.
+
+    The counts accumulate on the corpus, so a call made before a guard reads
+    them is still in them: the conformance family observes every one of its
+    tests (conformance/conftest.py), not only the guard's own run."""
+    global _observing
+    outer = _observing
     previous = sys.getprofile()
-    sys.setprofile(hook)
+    if outer == 0:
+        sys.setprofile(_hook)
+    _observing += 1
     try:
-        run()
+        yield
     finally:
-        sys.setprofile(previous)
-    return found
+        _observing -= 1
+        if outer == 0:
+            sys.setprofile(previous)
 
 
 def repeated_work(clauses: Iterable[Clause], corpus: Corpus | None = None,
@@ -255,6 +317,7 @@ def repeated_work(clauses: Iterable[Clause], corpus: Corpus | None = None,
     cached parse. An empty result with nothing parsed at all is reported too:
     the clauses must go through `Corpus.parsed` for the count to mean anything."""
     corpus = corpus if corpus is not None else Corpus(root)
+    _LIVE.add(corpus)
     clauses = list(clauses)
 
     def run() -> None:
@@ -262,12 +325,15 @@ def repeated_work(clauses: Iterable[Clause], corpus: Corpus | None = None,
             for clause in clauses:
                 clause.check(corpus)
 
-    handed = _handoffs(corpus, run)
+    with observing():
+        run()
     found = [f"{rel} read from disk {n} times" for rel, n in corpus.reads.items() if n > 1]
+    found += [f"{rel} split into lines {n} times"
+              for rel, n in sorted(corpus.line_splits.items()) if n > 1]
     found += [f"{rel} parsed by {parse} {n} times"
               for (rel, parse), n in corpus.parses.items() if n > 1]
     found += [f"{label} handed to {name} {n} times outside one cached parse"
-              for (label, name), n in sorted(handed.items()) if n > 1]
+              for (label, name), n in sorted(corpus.handed.items()) if n > 1]
     if not corpus.parses:
         found.append("no clause parsed a document through Corpus.parsed")
     return found

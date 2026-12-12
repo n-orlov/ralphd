@@ -384,8 +384,12 @@ parse function. Its lines, its flattened and lower-cased text and its heading in
 `_command_doc` (a document's code spans and flag claims) and `_tutorial` in
 `test_command_surface.py`, `_name_doc` (its routes, fields, cited tests, dotted
 paths and identifiers) in `test_name_claims.py` and the retired-name scan
-`test_stop_states.py::retired_wording`. What a clause reads out of one section is a parse of that
-section, cached the same way through `Corpus.parsed_section(rel, heading, parse)`:
+`test_stop_states.py::retired_wording`. A document is split into lines once, by `Corpus.lines`, and
+every extractor that reads a whole document line by line (the heading index,
+`_command_doc` and its code spans, the sibling-cleanup scan) is a parse of that
+one list, `Corpus.parsed_lines(rel, parse)`, never of the text, so a new
+line-based extractor adds no split. What a clause reads out of one section is a
+parse of that section, cached the same way through `Corpus.parsed_section(rel, heading, parse)`:
 SPEC.md 10.1's, 10.2's and 6.2's table rows are one `_table_rows` parse each,
 however many clauses read them. Checkers take the parsed record, never the raw
 text. The session-scoped `corpus` fixture of `conformance/conftest.py` hands that
@@ -395,13 +399,20 @@ section its drift left unchanged. Each module's parse-once test
 (`test_command_surface.py::test_each_document_is_read_and_parsed_once` and its
 namesakes) runs its clauses twice on the session `Corpus` and fails, through
 `repeated_work`, when any document is read or parsed by the same parse more than
-once (`Corpus.reads`, `Corpus.parses`), or when a document or section text the
-corpus served reaches the same function more than once: `repeated_work` watches
-each served text and counts every time a function of the test tree is handed one,
-and every time a library function or a `str` method runs on one in code that was
-not itself handed it, so a parse that bypasses the cache, or one helper that two
-cached parses both run on the same section, is reported. The command-surface test
-also holds the guard to both of those planted reparses. A statement a
+once (`Corpus.reads`, `Corpus.parses`), when a whole document is split into lines
+more than once (`Corpus.line_splits`), or when a document or section text the
+corpus served reaches the same function more than once. The watch is
+`doc_corpus.observing()`: while it runs, every served text is counted each time a
+function of the test tree is handed one, and each time a library function or a
+`str` method runs on one in code that was not itself handed it. The family's
+autouse fixture (`conformance/conftest.py`) holds every test under it except the
+drift tests, whose drifted corpus no guard reads, and the counts accumulate on
+the corpus, so the guard reports a repeat that two earlier calls made before it
+ran, not only one made inside its own run. A parse that bypasses the cache, one
+helper that two cached parses both run on the same section, and a second line
+split of a document are all reported. The command-surface tests hold the guard to
+each of them on planted corpora, and to the one split of SPEC.md and
+`docs/cli.md` across every clause of the surface. A statement a
 document makes is a `Clause`: an id, the documents it reads, a check that returns
 the ways the statement is false, and (where an edit can break it) the edit that
 breaks it. Each module holds one parametrised test that runs every clause of one
