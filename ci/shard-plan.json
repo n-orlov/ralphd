@@ -365,6 +365,7 @@
     "tests/component/docs/test_unit_boundary.py": 107.77,
     "tests/component/docs/test_verify_task.py": 4.64,
     "tests/component/docs/test_wheelhouse.py": 63.72,
+    "tests/component/docs/test_workspace_reclaim.py": 2.0,
     "tests/component/docs/test_xdist_evidence.py": 1.0,
     "tests/component/engine/test_aborted_stream_fault_class.py": 0.98,
     "tests/component/engine/test_absolute_timestamps.py": 3.35,
@@ -1418,11 +1419,12 @@
     {
      "id": "component-25",
      "class": "light",
-     "recorded_seconds": 241.4,
+     "recorded_seconds": 243.4,
      "modules": [
       "tests/component/cli/test_cli_doctor_enriched.py",
       "tests/component/docs/test_reap_scope.py",
       "tests/component/docs/test_shard_class_labels.py",
+      "tests/component/docs/test_workspace_reclaim.py",
       "tests/component/engine/test_commit_scan_escalation_digest.py",
       "tests/component/engine/test_exhausted_state.py",
       "tests/component/engine/test_last_approach.py",

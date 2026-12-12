@@ -1602,7 +1602,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 046 retry 2: +1 node (the same one) -> fast 13019.
     # Task 012: +8 nodes (the launch ids of the Jenkinsfile guards pinned again, the retried-stage
     # test parametrized again, the fourteen-field emit test kept) -> fast 13027.
-    "fast": {"tests": 13027, "modules": 667},
+    # Task 045: +1 module (test_workspace_reclaim.py, 9 nodes) -> fast 13036/668.
+    "fast": {"tests": 13036, "modules": 668},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1724,7 +1725,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 046 retry: +1 node (the same one) -> smoke 10902.
     # Task 046 retry 2: +1 node (the same one) -> smoke 10903.
     # Task 012: the same +8 nodes -> smoke 10911.
-    "smoke": {"tests": 10911, "modules": 536},
+    # Task 045: the same module and nodes -> smoke 10920/537.
+    "smoke": {"tests": 10920, "modules": 537},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2087,7 +2089,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 046 retry 2: +1 node (test_mutation_plan.py: the same tree and parameters plan the same shards whichever
     # node ran Prepare) -> component 11331/581.
     # Task 012: +8 nodes (the launch ids of the Jenkinsfile guards, as above) -> component 11339/581.
-    "component": {"tests": 11339, "modules": 581},
+    # Task 045: +1 module (test_workspace_reclaim.py, 9 nodes: a workspace remnant is removable once the reclaim
+    # command and the reaper's command have run) -> component 11348/582.
+    "component": {"tests": 11348, "modules": 582},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.
