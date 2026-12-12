@@ -404,7 +404,10 @@ def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[in
 # checkout (the layout guard's own file listing) outside docs/prds/, where earlier versions'
 # requirement documents keep their history, and names a line that selects by either name through
 # the `-m` flag, or declares either as a marker (an ini or pyproject entry, an
-# `addinivalue_line`, a `pytest.mark.<name>` use).
+# `addinivalue_line`, a `pytest.mark.<name>` use). It also holds their replacement to its word: a
+# `-m` selection annotated "outside the lanes" (on its own line or the line above) excludes every
+# lane marker, so a recipe that calls `not docker and not browser` everything outside the lanes,
+# while it still collects the `nightly` nodes, is named.
 
 RETIRED_TIERS = ("smoke", "fast")
 _TIER_NAMES = "|".join(RETIRED_TIERS)
@@ -420,13 +423,15 @@ _TIER_DECLARATIONS = (
     re.compile(rf"[\"']markers[\"']\s*,\s*[\"']({_TIER_NAMES})\b"),
     re.compile(rf"markers\s*=\s*\[?\s*[\"']({_TIER_NAMES})\b"),
 )
+_OUTSIDE_THE_LANES = re.compile(r"\boutside\s+the\s+lanes\b", re.IGNORECASE)
 _TIER_SCAN_LIMIT = 2_000_000
 RETIRED_TIER_EXEMPT_PREFIXES = ("docs/prds/",)
 
 
 def retired_tier_problems(root: Path) -> list[str]:
     """One line per place in a first-party text file outside docs/prds/ that selects by a retired
-    tier name through `-m` (alone or inside an expression) or declares either as a marker."""
+    tier name through `-m` (alone or inside an expression), declares either as a marker, or
+    annotates a `-m` selection as "outside the lanes" while it keeps a lane (`LANE_MARKERS`)."""
     root = Path(root)
     listing = _git_listing(root)
     if listing is not None:
@@ -453,12 +458,24 @@ def retired_tier_problems(root: Path) -> list[str]:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        carried = False  # an annotation on a line of its own covers the next line's selection
         for number, line in enumerate(text.splitlines(), 1):
+            outside = carried or bool(_OUTSIDE_THE_LANES.search(line))
+            lane_selection = False
             for match in _TIER_SELECTOR.finditer(line):
-                names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", match.group("expr"))))
+                expr = match.group("expr")
+                names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", expr)))
                 if names:
                     problems.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
                                     "(-m): select by layer, area or lane marker")
+                if not re.search(rf"\b({'|'.join(LANE_MARKERS)})\b", expr):
+                    continue  # `python -m pytest`, a layer or an area: not a lane selection
+                lane_selection = True
+                kept = [lane for lane in LANE_MARKERS if not re.search(rf"\bnot\s+{lane}\b", expr)]
+                if outside and kept:
+                    problems.append(f"{rel}:{number}: an 'outside the lanes' selection (-m) keeps the "
+                                    f"{'/'.join(kept)} lane: exclude {' and '.join(LANE_MARKERS)}")
+            carried = bool(_OUTSIDE_THE_LANES.search(line)) and not lane_selection
             for declaration in _TIER_DECLARATIONS:
                 found = declaration.search(line)
                 if found:

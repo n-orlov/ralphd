@@ -9492,9 +9492,10 @@ expensive to rediscover.
 ```
 pip install -e '.[dev]'
 pytest                                    # everything available
-pytest -m 'not docker and not browser'    # everything outside the lanes
+pytest -m 'not docker and not browser and not nightly'    # everything outside the lanes
 pytest -m docker                          # needs a reachable docker socket
 pytest -m browser                         # needs playwright-cli on PATH
+pytest -m nightly                         # the nightly lane's own nodes
 ruff check .                              # line-length 100, target py311
 ```
 

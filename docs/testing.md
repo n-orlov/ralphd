@@ -131,6 +131,9 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   text file by the listing described below and names the line; `docker`, `browser`, `nightly` and
   the layer names are the selections that remain
   (`tests/component/docs/test_test_layout_guard.py` plants each shape).
+* a `-m` selection annotated "everything outside the lanes", on its own line or in a comment on
+  the line above, that does not exclude all three lanes (`not docker and not browser and not
+  nightly`). The same function names the line and the lane it keeps.
 
 The lint lane runs both checks, so a contradiction fails lint even when Ruff passes;
 

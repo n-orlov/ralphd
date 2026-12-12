@@ -418,6 +418,7 @@ def test_the_lane_markers_select_the_hand_marked_nodes_and_give_them_the_lane_bo
 
 SMOKE = "smo" + "ke"
 FAST = "fa" + "st"
+OUTSIDE = "outside the " + "lanes"
 
 
 def _git_repo(root: Path, files: dict[str, str], *, track: bool = True) -> Path:
@@ -486,7 +487,7 @@ def test_an_untracked_file_is_scanned_too(tmp_path):
 
 
 @pytest.mark.parametrize("text", [
-    'pytest -m "not docker and not browser and not nightly"\n',
+    f'pytest -m "not docker and not browser and not nightly"    # everything {OUTSIDE}\n',
     "pytest -m docker\npytest -m browser\npytest -m nightly\n",
     "pytest -m 'e2e and gate'\n",
     "pytest -m unit -n 8 --dist loadfile\n",
@@ -508,7 +509,16 @@ def test_the_lane_and_layer_selections_are_not_flagged_by_the_layout_guard(tmp_p
     assert tier_layers.layout_problems(root) == []
 
 
-def test_the_layout_guard_names_a_retired_tier_selection(tmp_path):
-    root = _git_repo(tmp_path, {"scripts/run.sh": f"pytest -q -m {SMOKE}\n"})
+def test_the_layout_guard_names_a_retired_tier_selection_and_a_lane_kept_outside_the_lanes(tmp_path):
+    root = _git_repo(tmp_path / "tier", {"scripts/run.sh": f"pytest -q -m {SMOKE}\n"})
     problems = layout_problems(root)
     assert len(problems) == 1 and problems[0].startswith("scripts/run.sh:1:") and SMOKE in problems[0]
+    # The replacement recipe excludes every lane: a selection annotated as everything outside the
+    # lanes, on its own line or in a comment the line above, that still collects nightly is named.
+    root = _git_repo(tmp_path / "lanes", {
+        "SPEC.md": f"pytest -m 'not docker and not browser'    # everything {OUTSIDE}\n",
+        "docs/testing.md": (f"    # everything {OUTSIDE}, in parallel\n"
+                            "    pytest -q -m \"not docker and not nightly\" -n 8\n")})
+    problems = layout_problems(root)
+    assert sorted(p.split(" ", 1)[0] for p in problems) == ["SPEC.md:1:", "docs/testing.md:2:"], problems
+    assert "keeps the nightly lane" in problems[0] and "keeps the browser lane" in problems[1]
