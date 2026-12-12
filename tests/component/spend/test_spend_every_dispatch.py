@@ -7,13 +7,15 @@ and total spend at both cap levels before a runner starts, run under the live
 cap watch, and count what they cost. A spent cap means no further dispatch.
 
 Hats are scripted (injected costs), and the router calls go through a REAL
-`PiRunner` against a fake wrapper that streams priced messages.
+`PiRunner`, in process, against the fake child of `test_spend_interrupt`
+(`fake_spawn`), which streams priced messages. No OS process is started.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import signal
 from pathlib import Path
 
 import pytest
@@ -28,8 +30,8 @@ from tests.component.spend.test_spend_enforcement import _work as _work_forever
 from tests.component.spend.test_spend_interrupt import (
     PRICING,
     _caps,
-    _fake_wrapper,
     _message,
+    install_fake_spawn,
 )
 
 INFRA_ERROR = "502 Bad Gateway: upstream connect error"
@@ -233,12 +235,17 @@ def test_a_paid_instant_failure_handed_to_the_phase_retry_spends_no_further_disp
 
 # -- router and contract calls on a real runner -------------------------------------
 
-def _router_sup(tmp_path, wrapper_messages, *, linger, **cfg):
-    wrapper = _fake_wrapper(tmp_path, wrapper_messages, linger=linger)
+@pytest.fixture
+def fake_spawn(tmp_path, monkeypatch):
+    return install_fake_spawn(tmp_path, monkeypatch)
+
+
+def _router_sup(fake_spawn, tmp_path, wrapper_messages, *, linger, **cfg):
+    wrapper = fake_spawn.wrapper(wrapper_messages, linger=linger)
     ws = tmp_path / "ws"
     ws.mkdir(exist_ok=True)
     sup = make_supervisor(tmp_path / "run", prd=True, job_timeout_s=3600, **cfg)
-    sup.runner = PiRunner(ws, pi_bin=str(wrapper), pricing=PRICING)
+    sup.runner = PiRunner(ws, pi_bin=wrapper, pricing=PRICING)
     sup.notifier = None
     return sup
 
@@ -248,8 +255,8 @@ def _stream(count: int) -> list[dict]:
         _message(f"last answer\n{COMPLETE}", quoted=True)]
 
 
-def test_a_router_call_on_a_spent_total_cap_is_refused_before_a_runner_starts(tmp_path):
-    sup = _router_sup(tmp_path, _stream(1), linger=False,
+def test_a_router_call_on_a_spent_total_cap_is_refused_before_a_runner_starts(fake_spawn, tmp_path):
+    sup = _router_sup(fake_spawn, tmp_path, _stream(1), linger=False,
                       spend_caps=_caps(overall={"total": 1.0}))
     sup.run.record_spend(1, "worker", {"costUSD": 1.0}, amount=None)
     with pytest.raises(_SpendCapSpent):
@@ -261,9 +268,9 @@ def test_a_router_call_on_a_spent_total_cap_is_refused_before_a_runner_starts(tm
         "total", "router", "exhausted")
 
 
-def test_the_third_message_of_a_router_call_crossing_the_total_cap_interrupts_it(tmp_path):
+def test_the_third_message_of_a_router_call_crossing_the_total_cap_interrupts_it(fake_spawn, tmp_path):
     # $0.40 a message; $0.30 already spent, so the third message reaches $1.50
-    sup = _router_sup(tmp_path, _stream(4), linger=True,
+    sup = _router_sup(fake_spawn, tmp_path, _stream(4), linger=True,
                       spend_caps=_caps(overall={"total": 1.4}))
     sup.run.record_spend(1, "worker", {"costUSD": 0.3}, amount=None)
     used = sup.iterations_used
@@ -280,10 +287,12 @@ def test_the_third_message_of_a_router_call_crossing_the_total_cap_interrupts_it
     assert spend["total"] == pytest.approx(1.5)
     assert sup.iterations_used == used
     assert sup.iterations_used_charged == 0
+    # the child never exits by itself: the spend kill's SIGINT ended it
+    assert [c.signals for c in fake_spawn.children] == [[signal.SIGINT]]
 
 
-def test_a_router_call_is_held_to_the_routers_own_per_approach_cap(tmp_path):
-    sup = _router_sup(tmp_path, _stream(4), linger=True,
+def test_a_router_call_is_held_to_the_routers_own_per_approach_cap(fake_spawn, tmp_path):
+    sup = _router_sup(fake_spawn, tmp_path, _stream(4), linger=True,
                       spend_caps=_caps(per_approach={"router": 1.0}))
     with pytest.raises(_SpendCapSpent):
         _run(sup, sup._ask_router("pick an edge"))
@@ -292,8 +301,8 @@ def test_a_router_call_is_held_to_the_routers_own_per_approach_cap(tmp_path):
     assert _spend(sup)["byApproach"]["1"]["router"] == pytest.approx(1.2)
 
 
-def test_a_contract_re_ask_is_held_to_its_own_hats_cap_and_counted_to_it(tmp_path):
-    sup = _router_sup(tmp_path, _stream(4), linger=True,
+def test_a_contract_re_ask_is_held_to_its_own_hats_cap_and_counted_to_it(fake_spawn, tmp_path):
+    sup = _router_sup(fake_spawn, tmp_path, _stream(4), linger=True,
                       spend_caps=_caps(overall={"verify": 1.0}))
     with pytest.raises(_SpendCapSpent):
         _run(sup, sup._ask_contract_fix("verify", ["verdict missing"], None))
@@ -304,8 +313,8 @@ def test_a_contract_re_ask_is_held_to_its_own_hats_cap_and_counted_to_it(tmp_pat
 
 
 def test_router_spend_is_counted_even_with_no_cap_on_it_and_a_call_under_caps_answers(
-        tmp_path):
-    sup = _router_sup(tmp_path, _stream(2), linger=False,
+        fake_spawn, tmp_path):
+    sup = _router_sup(fake_spawn, tmp_path, _stream(2), linger=False,
                       spend_caps=_caps(overall={"worker": 50.0}))
     text, usage = _run(sup, sup._ask_router("pick an edge"))
     assert text.endswith(COMPLETE) and usage

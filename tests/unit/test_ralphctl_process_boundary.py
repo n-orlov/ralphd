@@ -120,7 +120,6 @@ TREE_WIDE_ALLOWLIST = CLI_SCOPE_ALLOWLIST | frozenset({
     "test_status_max_approaches.py",
     "test_steering_consumed_on_success.py",
     "test_tasks_stale_cli.py",
-    "test_tier_cost_breakdown.py",
 })
 
 

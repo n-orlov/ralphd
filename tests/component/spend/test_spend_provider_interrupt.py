@@ -1,16 +1,18 @@
 """v0.40 (#325, C): a live iteration whose running cost reaches the cap of its
 model's provider is interrupted, in the claude-code and codex runners.
 
-The runners are driven through their real spawn path against a fake wrapper
-that streams `message_end` events with injected usage and writes a file in the
-workspace; the engine is driven with a scripted hat that behaves the same way
-under the watch the engine itself builds. No real model, no real dollar.
+The runners are driven through their real `run` path, in process, against the
+fake child of `test_spend_interrupt` (`fake_spawn`), which streams `message_end`
+events with injected usage and writes a file in the workspace; the engine is
+driven with a scripted hat that behaves the same way under the watch the engine
+itself builds. No OS process, no real model, no real dollar.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import signal
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,11 @@ HARNESSES = ("claude-code", "codex")
 PRICING = PricingMap.from_config({"models": {
     _MODEL: {"input": 1.0, "output": 4.0},
     "anthropic/claude-opus-5": {"input": 1.0, "output": 4.0}}})
+
+
+@pytest.fixture
+def fake_spawn(tmp_path, monkeypatch):
+    return base.install_fake_spawn(tmp_path, monkeypatch)
 
 
 def _caps(**levels) -> dict:
@@ -63,33 +70,37 @@ def _watch(events: list, caps: dict, *, hat: str = "worker",
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_stream_crossing_the_provider_cap_on_its_third_message_is_interrupted_after_it(
-        tmp_path, harness):
+        fake_spawn, tmp_path, harness):
     stream = base._stream(harness, 4, claim_last=False)
     stream[2] = base._message(f"all done\n{COMPLETE}", quoted=False)
     runner = _runner(harness, tmp_path,
-                     base._fake_wrapper(tmp_path, stream, linger=True))
+                     fake_spawn.wrapper(stream, linger=True))
     events: list[dict] = []
     # $0.40 a message: $0.80 after two (under $1.00), $1.20 after three. The
     # cap sits on the provider alone: no hat cap and no total cap.
     result = _run(runner, tmp_path,
                   _watch(events, _caps(overall={_AIGW: 1.0})))
-    # the wrapper never exits by itself and the iteration timeout cannot fire
+    # the child never exits by itself and the iteration timeout cannot fire
     # in time (base.ITERATION_TIMEOUT_S): returning at all means the spend
-    # kill stopped the child
+    # kill stopped the child, and that kill is the one SIGINT it received
+    (child,) = fake_spawn.children
+    assert child.signals == [signal.SIGINT]
     assert result.usage["output"] == 300_000          # the fourth was never folded
     assert result.spend_interrupted is True
     assert result.timed_out is True and result.interrupted is True
     assert not result.saw_complete and result.final_text == ""
     assert (tmp_path / "ws" / "worker-file.txt").read_text() == "edited before the cap\n"
     assert runner.running is False
+    # the wrapper's group is then SIGKILLed for whatever it left behind
+    assert fake_spawn.group_kills == [(child.pid, signal.SIGKILL)]
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_the_interrupt_event_carries_the_provider_key_level_cap_spend_and_overshoot(
-        tmp_path, harness):
+        fake_spawn, tmp_path, harness):
     stream = base._stream(harness, 4, claim_last=False)
     runner = _runner(harness, tmp_path,
-                     base._fake_wrapper(tmp_path, stream, linger=True))
+                     fake_spawn.wrapper(stream, linger=True))
     events: list[dict] = []
     # $0.10 of the provider's cap is already spent: $0.10 + 3 x $0.40 = $1.30
     _run(runner, tmp_path,
@@ -105,10 +116,10 @@ def test_the_interrupt_event_carries_the_provider_key_level_cap_spend_and_oversh
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_per_approach_provider_cap_interrupts_with_its_own_level(
-        tmp_path, harness):
+        fake_spawn, tmp_path, harness):
     stream = base._stream(harness, 4, claim_last=False)
     runner = _runner(harness, tmp_path,
-                     base._fake_wrapper(tmp_path, stream, linger=True))
+                     fake_spawn.wrapper(stream, linger=True))
     events: list[dict] = []
     _run(runner, tmp_path,
          _watch(events, _caps(per_approach={_AIGW: 1.0}),
@@ -123,9 +134,9 @@ def test_a_per_approach_provider_cap_interrupts_with_its_own_level(
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_stream_under_the_provider_cap_runs_to_its_end_with_no_interrupt(
-        tmp_path, harness):
+        fake_spawn, tmp_path, harness):
     stream = base._stream(harness, 2, claim_last=True)
-    wrapper = base._fake_wrapper(tmp_path, stream, linger=False)
+    wrapper = fake_spawn.wrapper(stream, linger=False)
     bare = _run(_runner(harness, tmp_path, wrapper), tmp_path)
     events: list[dict] = []
     watched = _run(_runner(harness, tmp_path, wrapper), tmp_path,
@@ -139,10 +150,10 @@ def test_a_stream_under_the_provider_cap_runs_to_its_end_with_no_interrupt(
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
-def test_a_cap_on_another_provider_never_interrupts_the_stream(tmp_path, harness):
+def test_a_cap_on_another_provider_never_interrupts_the_stream(fake_spawn, tmp_path, harness):
     stream = base._stream(harness, 4, claim_last=True)
     runner = _runner(harness, tmp_path,
-                     base._fake_wrapper(tmp_path, stream, linger=False))
+                     fake_spawn.wrapper(stream, linger=False))
     events: list[dict] = []
     result = _run(runner, tmp_path,
                   _watch(events, _caps(overall={"anthropic": 0.1})))
