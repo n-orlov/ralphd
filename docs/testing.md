@@ -379,17 +379,29 @@ What a document says about the code is checked in one family,
 `tests/component/docs/conformance/`. `tests/doc_corpus.py` holds its machinery: a
 `Corpus` reads each checked document from disk once and runs each parse of it once
 through `Corpus.parsed(rel, parse)`, which caches the result per document and
-parse function. Its lines, its flattened text and its heading index (behind
-`Corpus.section`) are such parses, and so is each surface's own extraction:
-`_command_doc` (a document's code spans and flag claims) in
-`test_command_surface.py` and `_name_doc` (its routes, fields, cited tests,
-dotted paths and identifiers) in `test_name_claims.py`. Checkers take the parsed
-record, never the raw text. The session-scoped `corpus` fixture of
-`conformance/conftest.py` hands that one `Corpus` to every test, so adding a
-check on a document that is already parsed costs nothing to parse. Each module's
-parse-once test (`test_command_surface.py::test_each_document_is_read_and_parsed_once`
-and its namesakes) runs its clauses twice on one fresh `Corpus` and fails, through `repeated_work`, when any document is read or
-parsed by the same parse more than once (`Corpus.reads`, `Corpus.parses`). A statement a
+parse function. Its lines, its flattened and lower-cased text and its heading index
+(behind `Corpus.section`) are such parses, and so is each surface's own extraction:
+`_command_doc` (a document's code spans and flag claims) and `_tutorial` in
+`test_command_surface.py`, `_name_doc` (its routes, fields, cited tests, dotted
+paths and identifiers) in `test_name_claims.py` and the retired-name scan
+`test_stop_states.py::retired_wording`. What a clause reads out of one section is a parse of that
+section, cached the same way through `Corpus.parsed_section(rel, heading, parse)`:
+SPEC.md 10.1's, 10.2's and 6.2's table rows are one `_table_rows` parse each,
+however many clauses read them. Checkers take the parsed record, never the raw
+text. The session-scoped `corpus` fixture of `conformance/conftest.py` hands that
+one `Corpus` to every test, so adding a check on a document that is already parsed
+costs nothing to parse; a drifted copy (`Corpus.drifted`) reuses every parse of a
+section its drift left unchanged. Each module's parse-once test
+(`test_command_surface.py::test_each_document_is_read_and_parsed_once` and its
+namesakes) runs its clauses twice on the session `Corpus` and fails, through
+`repeated_work`, when any document is read or parsed by the same parse more than
+once (`Corpus.reads`, `Corpus.parses`), or when a document or section text the
+corpus served reaches the same function more than once: `repeated_work` watches
+each served text and counts every time a function of the test tree is handed one,
+and every time a library function or a `str` method runs on one in code that was
+not itself handed it, so a parse that bypasses the cache, or one helper that two
+cached parses both run on the same section, is reported. The command-surface test
+also holds the guard to both of those planted reparses. A statement a
 document makes is a `Clause`: an id, the documents it reads, a check that returns
 the ways the statement is false, and (where an edit can break it) the edit that
 breaks it. Each module holds one parametrised test that runs every clause of one

@@ -7,10 +7,15 @@ where the statement can be broken by an edit -- the edit that breaks it. The
 session-scoped `corpus` fixture (conformance/conftest.py) is the one `Corpus`
 every clause reads: each document is read from disk once, and each parse of it
 (its lines, its flattened text, its heading index, a surface's own extraction
-such as the command spans of `docs/cli.md`) runs once, through
-`Corpus.parsed`, however many clauses ask for it. `Corpus.reads` and
-`Corpus.parses` count both, and `repeated_work` is the check that holds every
-surface's clauses to it.
+such as the command spans of `docs/cli.md`, or a section's table rows) runs
+once, through `Corpus.parsed` or `Corpus.parsed_section`, however many clauses
+ask for it. `Corpus.reads` and `Corpus.parses` count both, and `repeated_work`
+is the check that holds every surface's clauses to it: besides those counters it
+watches every text the corpus serves (a document or a section) and counts each
+time a function of the test tree is handed one, or a library call or a `str`
+method runs on one outside such a function. A parse that runs outside the cache,
+or a helper that two cached parses both run on the same section, is counted
+twice and reported.
 
 A clause's failure message always begins with its id and the documents it
 reads, so a drifted document fails a test that names the sentence it broke.
@@ -21,7 +26,9 @@ other cached read with its parent.
 
 from __future__ import annotations
 
+import inspect
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -48,6 +55,10 @@ def _flatten(text: str) -> str:
     return " ".join(text.split())
 
 
+def _lower(text: str) -> str:
+    return text.lower()
+
+
 def _heading_index(text: str) -> list[tuple[int, int, str]]:
     """Every line that opens with `#`s and a space: (line index, level, line)."""
     return [(i, _heading_level(line), line)
@@ -63,19 +74,26 @@ class Corpus:
         self.root = root
         self._overrides = dict(overrides or {})
         self._text: dict[str, str] = {}
-        self._parsed: dict[tuple[str, Callable], object] = {}
+        self._parsed: dict[tuple, object] = {}
         self._sections: dict[tuple[str, str], str] = {}
         self._docs: tuple[str, ...] | None = None
+        # every text this corpus has handed out, by id: (its label, the text)
+        self._served: dict[int, tuple[str, str]] = {}
+        self._parent: Corpus | None = None
         self.reads: Counter[str] = Counter()
         self.parses: Counter[tuple[str, str]] = Counter()
 
+    def _serve(self, label: str, text: str) -> str:
+        self._served[id(text)] = (label, text)
+        return text
+
     def text(self, rel: str) -> str:
         if rel in self._overrides:
-            return self._overrides[rel]
+            return self._serve(rel, self._overrides[rel])
         if rel not in self._text:
             self.reads[rel] += 1
             self._text[rel] = (self.root / rel).read_text(encoding="utf-8")
-        return self._text[rel]
+        return self._serve(rel, self._text[rel])
 
     def parsed(self, rel: str, parse: Callable[[str], T]) -> T:
         """`parse(text)` of `rel`, computed once per corpus. `parse` must be a
@@ -94,6 +112,27 @@ class Corpus:
         """The document with every run of whitespace collapsed to one space."""
         return self.parsed(rel, _flatten)
 
+    def lower(self, rel: str) -> str:
+        """The document in lower case."""
+        return self.parsed(rel, _lower)
+
+    def parsed_section(self, rel: str, heading: str, parse: Callable[[str], T]) -> T:
+        """`parse(self.section(rel, heading))`, computed once per corpus: a
+        section's table rows, or any other structure read out of one section,
+        is a parse of its own and is cached like a whole document's. A drifted
+        corpus reuses its parent's parse of a section the drift left unchanged."""
+        key = (rel, heading, parse)
+        if key not in self._parsed:
+            section = self.section(rel, heading)
+            parent = self._parent
+            if parent is not None and key in parent._parsed \
+                    and parent._sections.get((rel, heading)) == section:
+                self._parsed[key] = parent._parsed[key]
+            else:
+                self.parses[(f"{rel} {heading.strip()}", parse.__qualname__)] += 1
+                self._parsed[key] = parse(section)
+        return self._parsed[key]  # type: ignore[return-value]
+
     def section(self, rel: str, heading: str) -> str:
         """The section opened by the first heading line starting with `heading`,
         up to the next heading of the same or a shallower level."""
@@ -108,7 +147,7 @@ class Corpus:
             end = next((i for i, lvl, _l in index[at + 1:] if lvl <= level),
                        len(self.lines(rel)))
             self._sections[key] = "\n".join(self.lines(rel)[start:end])
-        return self._sections[key]
+        return self._serve(f"{rel} {heading.strip()}", self._sections[key])
 
     def docs(self) -> tuple[str, ...]:
         """README.md, SPEC.md and every docs/*.md, by repo-relative path."""
@@ -120,7 +159,9 @@ class Corpus:
 
     def drifted(self, rel: str, edit: Callable[[str], str]) -> Corpus:
         """A corpus serving `edit(text)` for `rel`; the edit must change it.
-        Every read and parse of the other documents is shared with this one."""
+        Every read and parse of the other documents is shared with this one,
+        and so is every section parse of `rel` whose section the edit left as
+        it was."""
         before = self.text(rel)
         after = edit(before)
         assert after != before, f"the planted drift left {rel} unchanged"
@@ -129,22 +170,104 @@ class Corpus:
         child._parsed = {k: v for k, v in self._parsed.items() if k[0] != rel}
         child._sections = {k: v for k, v in self._sections.items() if k[0] != rel}
         child._docs = self._docs
+        child._parent = self
         return child
 
 
-def repeated_work(clauses: Iterable[Clause], root: Path = REPO_ROOT) -> list[str]:
-    """Run every clause's check twice on one fresh corpus and name each document
-    read from disk, or parsed by the same parse, more than once. An empty
-    result with nothing parsed at all is reported too: the clauses must go
-    through `Corpus.parsed` for the count to mean anything."""
-    corpus = Corpus(root)
+_CORPUS_CODE = frozenset(f.__code__ for f in vars(Corpus).values()
+                        if inspect.isfunction(f))
+_TEST_TREE = str(REPO_ROOT / "tests")
+
+
+def _handed(frame, served: dict[int, tuple[str, str]]) -> tuple[str, str] | None:
+    """The served text a frame was called with as an argument, if any."""
+    code = frame.f_code
+    names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount
+                             + bool(code.co_flags & inspect.CO_VARARGS)]
+    local = frame.f_locals
+    for name in names:
+        values = local.get(name)
+        for value in values if isinstance(values, tuple) else (values,):
+            if isinstance(value, str) and id(value) in served \
+                    and served[id(value)][1] is value:
+                return served[id(value)]
+    return None
+
+
+def _inside_a_function_handed(frame, text: str, served) -> bool:
+    """Whether `frame` or a caller of it is a function that was handed `text`."""
+    while frame is not None:
+        if frame.f_code not in _CORPUS_CODE:
+            got = _handed(frame, served)
+            if got is not None and got[1] is text:
+                return True
+        frame = frame.f_back
+    return False
+
+
+def _handoffs(corpus: Corpus, run: Callable[[], None]) -> Counter[tuple[str, str]]:
+    """Run `run()` and count, per served text and function, each time a
+    function of the test tree is handed that text as an argument, and each
+    time a library function or a `str` method is called on it by code that was
+    not itself handed it (a check that reads the text instead of a parse of
+    it). The corpus's own methods are not counted: `Corpus.parsed` handing a
+    text to its parse is the one sanctioned handoff, and that parse, being a
+    test-tree function, is counted like any other."""
+    served = corpus._served
+    found: Counter[tuple[str, str]] = Counter()
+
+    def hook(frame, event, arg):
+        if event == "call":
+            code = frame.f_code
+            if code in _CORPUS_CODE:
+                return
+            got = _handed(frame, served)
+            if got is None:
+                return
+            if code.co_filename.startswith(_TEST_TREE) or \
+                    not _inside_a_function_handed(frame.f_back, got[1], served):
+                found[(got[0], code.co_qualname)] += 1
+        elif event == "c_call":
+            owner = getattr(arg, "__self__", None)
+            if not isinstance(owner, str) or id(owner) not in served \
+                    or served[id(owner)][1] is not owner:
+                return
+            if frame.f_code in _CORPUS_CODE or \
+                    _inside_a_function_handed(frame, owner, served):
+                return
+            found[(served[id(owner)][0], f"str.{arg.__name__}")] += 1
+
+    previous = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        run()
+    finally:
+        sys.setprofile(previous)
+    return found
+
+
+def repeated_work(clauses: Iterable[Clause], corpus: Corpus | None = None,
+                  root: Path = REPO_ROOT) -> list[str]:
+    """Run every clause's check twice on one corpus (the session's, when given)
+    and name each document read from disk, or parsed by the same parse, more
+    than once, and each served text (a document or a section) that a function
+    was handed, or a library or `str` call ran on, more than once outside a
+    cached parse. An empty result with nothing parsed at all is reported too:
+    the clauses must go through `Corpus.parsed` for the count to mean anything."""
+    corpus = corpus if corpus is not None else Corpus(root)
     clauses = list(clauses)
-    for _ in range(2):
-        for clause in clauses:
-            clause.check(corpus)
+
+    def run() -> None:
+        for _ in range(2):
+            for clause in clauses:
+                clause.check(corpus)
+
+    handed = _handoffs(corpus, run)
     found = [f"{rel} read from disk {n} times" for rel, n in corpus.reads.items() if n > 1]
     found += [f"{rel} parsed by {parse} {n} times"
               for (rel, parse), n in corpus.parses.items() if n > 1]
+    found += [f"{label} handed to {name} {n} times outside one cached parse"
+              for (label, name), n in sorted(handed.items()) if n > 1]
     if not corpus.parses:
         found.append("no clause parsed a document through Corpus.parsed")
     return found

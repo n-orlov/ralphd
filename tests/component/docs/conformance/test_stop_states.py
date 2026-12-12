@@ -81,7 +81,8 @@ def _name(n: str) -> str:
     return rf"(?i)(?<![\w.]){re.escape(n)}(?!\w)"
 
 
-def _is_the_dead_end_kind(text: str, m: re.Match) -> bool:
+def _is_the_dead_end_kind(m: re.Match) -> bool:
+    text = m.string
     if m.group(0).lower() != "stagnation":
         return False
     if text[max(0, m.start() - 1):m.start()] != "`" or text[m.end():m.end() + 1] != "`":
@@ -95,7 +96,7 @@ def retired_wording(text: str) -> list[str]:
     found = []
     for name in RETIRED:
         for m in re.finditer(_name(name), text):
-            if _is_the_dead_end_kind(text, m):
+            if _is_the_dead_end_kind(m):
                 continue
             ctx = " ".join(text[max(0, m.start() - 60):m.end() + 40].split())
             found.append(f"{name}: ...{ctx}...")
@@ -120,11 +121,9 @@ def _label(heading: str) -> str:
     return f"SPEC {heading.strip('# ').strip()}"
 
 
-def _in_scope(corpus: Corpus, label: str) -> str:
-    """The text of one scope entry: a SPEC section or a whole user doc."""
-    if label.startswith("docs/"):
-        return corpus.text(label)
-    return next(corpus.section(SPEC, h) for h in SPEC_SECTIONS if _label(h) == label)
+def _retired_outside_compat_text(section: str) -> list[str]:
+    """SPEC 5.2's retired names, its compatibility subsection cut out."""
+    return retired_wording(_without_compat(section))
 
 
 def _sections_name_the_states(corpus: Corpus, heading: str) -> list[str]:
@@ -134,9 +133,9 @@ def _sections_name_the_states(corpus: Corpus, heading: str) -> list[str]:
 
 
 def _spec_names_four_states_and_fields(corpus: Corpus) -> list[str]:
-    joined = "\n".join(corpus.section(SPEC, h) for h in SPEC_SECTIONS)
     problems = [f"no stop-state section of SPEC.md names `{t}`"
-                for t in (*STOP_STATES, *STATUS_FIELDS) if t not in joined]
+                for t in (*STOP_STATES, *STATUS_FIELDS)
+                if not any(t in corpus.section(SPEC, h) for h in SPEC_SECTIONS)]
     if "four" not in corpus.section(SPEC, "### 4.1 "):
         problems.append("SPEC 4.1 no longer says there are four stop states")
     return problems
@@ -151,18 +150,27 @@ def _doc_names_states_and_fields(corpus: Corpus, rel: str) -> list[str]:
 def _retired_outside_compat(corpus: Corpus, label: str) -> list[str]:
     """Each text of the scope with only SPEC 5.2's own compatibility text cut:
     a doc, or another section, that grew a heading of the same name is not the
-    compatibility text and is checked whole."""
-    text = _in_scope(corpus, label)
-    if label == _label(COMPAT_SECTION):
-        text = _without_compat(text)
-    return retired_wording(text)
+    compatibility text and is checked whole. Each text's findings are one
+    parse of it, cached on the corpus."""
+    if label.startswith("docs/"):
+        return corpus.parsed(label, retired_wording)
+    heading = next(h for h in SPEC_SECTIONS if _label(h) == label)
+    if heading == COMPAT_SECTION:
+        return corpus.parsed_section(SPEC, heading, _retired_outside_compat_text)
+    return corpus.parsed_section(SPEC, heading, retired_wording)
+
+
+def _compat_text(section: str) -> str | None:
+    """SPEC 5.2's compatibility subsection, or None when it has none."""
+    if COMPAT_HEADING not in section:
+        return None
+    return "\n".join(_after(section, COMPAT_HEADING))
 
 
 def _compat_text_problems(corpus: Corpus) -> list[str]:
-    sec = corpus.section(SPEC, COMPAT_SECTION)
-    if COMPAT_HEADING not in sec:
+    compat = corpus.parsed_section(SPEC, COMPAT_SECTION, _compat_text)
+    if compat is None:
         return [f"SPEC 5.2 has no `{COMPAT_HEADING}` subsection"]
-    compat = "\n".join(line for line in _after(sec, COMPAT_HEADING))
     problems = []
     if "exhausted" not in compat or "awaiting_input" not in compat:
         problems.append("the compatibility text does not say what the old states load as")
@@ -176,14 +184,13 @@ def _compat_text_problems(corpus: Corpus) -> list[str]:
     return problems
 
 
-def _after(section: str, heading: str):
+def _after(section: str, heading: str) -> list[str]:
     """The lines of the `####` subsection that starts at `heading`."""
     lines = section.splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith(heading))
-    for line in lines[start:]:
-        if line is not lines[start] and re.match(r"#{1,4} ", line):
-            return
-        yield line
+    end = next((i for i in range(start + 1, len(lines))
+                if re.match(r"#{1,4} ", lines[i])), len(lines))
+    return lines[start:end]
 
 
 def _retire(name: str):
@@ -230,11 +237,12 @@ def test_a_drifted_document_fails_naming_the_clause(corpus):
     assert not drift_failures([c for c in CLAUSES if c.drift], corpus)
 
 
-def test_each_document_is_read_and_parsed_once():
-    """Every clause runs twice on one corpus: SPEC.md and each user doc are
-    read from disk once and SPEC.md's heading index is built once, however
-    many of its sections the clauses cut."""
-    assert not repeated_work(CLAUSES)
+def test_each_document_is_read_and_parsed_once(corpus):
+    """Every clause runs twice on the session corpus: SPEC.md and each user doc
+    are read from disk once, SPEC.md's heading index is built once however many
+    of its sections the clauses cut, and each section's and doc's retired-name
+    scan runs once."""
+    assert not repeated_work(CLAUSES, corpus)
 
 
 # --------------------------------------------------------------------------

@@ -320,10 +320,11 @@ def test_a_drifted_document_fails_naming_the_clause(corpus):
     assert not drift_failures([c for c in CLAUSES if c.drift], corpus)
 
 
-def test_each_document_is_read_and_parsed_once():
-    """Every clause runs twice on one corpus: each document is read from disk
-    once and its names are extracted once, however many clauses read it."""
-    assert not repeated_work(CLAUSES)
+def test_each_document_is_read_and_parsed_once(corpus):
+    """Every clause runs twice on the session corpus: each document is read
+    from disk once and its names are extracted once, however many clauses
+    read it."""
+    assert not repeated_work(CLAUSES, corpus)
 
 
 # --------------------------------------------------------------------------

@@ -290,19 +290,24 @@ def _table_rows(section: str) -> list[list[str]]:
     return rows
 
 
-def _table_verbs(section: str) -> dict[str, str]:
+def _rows(corpus: Corpus, heading: str) -> list[list[str]]:
+    """The table rows of one SPEC.md section: one parse per section."""
+    return corpus.parsed_section(SPEC, heading, _table_rows)
+
+
+def _table_verbs(rows: list[list[str]]) -> dict[str, str]:
     """{verb: the whole row text} for section 10.1's command table."""
     found = {}
-    for cells in _table_rows(section):
+    for cells in rows:
         m = re.match(r"`([a-z][a-z-]*)", cells[0])
         if m:
             found[m.group(1)] = " ".join(cells)
     return found
 
 
-def _command_table_problems(section: str) -> list[str]:
+def _command_table_problems(rows: list[list[str]]) -> list[str]:
     surface = _subcommands()
-    documented = _table_verbs(section)
+    documented = _table_verbs(rows)
     problems = [f"command table has no row for `{verb}`"
                 for verb in sorted(set(surface) - set(documented))]
     problems += [f"command table names `{verb}`, which argparse rejects"
@@ -310,7 +315,7 @@ def _command_table_problems(section: str) -> list[str]:
     return problems
 
 
-def _action_problems(section: str) -> list[str]:
+def _action_problems(rows: list[list[str]]) -> list[str]:
     """Each action-taking row claims exactly its subparser's own choices. The
     vocabulary is every action word of *some* command, which is what makes `set`
     in the `llm` row catchable: a real word, of `prompts` and `config`, not of
@@ -320,7 +325,7 @@ def _action_problems(section: str) -> list[str]:
     for actions in surface.values():
         vocabulary |= actions or set()
     problems = []
-    for verb, row in _table_verbs(section).items():
+    for verb, row in _table_verbs(rows).items():
         actions = surface.get(verb)
         if not actions:
             continue
@@ -333,15 +338,15 @@ def _action_problems(section: str) -> list[str]:
     return problems
 
 
-def _documented_start_flags(section: str) -> set[str]:
+def _documented_start_flags(rows: list[list[str]]) -> set[str]:
     flags = set()
-    for cells in _table_rows(section):
+    for cells in rows:
         flags.update(re.findall(r"`(--[a-z][a-z-]*)", cells[0]))
     return flags
 
 
-def _start_flag_problems(section: str) -> list[str]:
-    real, documented = _start_flags(), _documented_start_flags(section)
+def _start_flag_problems(rows: list[list[str]]) -> list[str]:
+    real, documented = _start_flags(), _documented_start_flags(rows)
     problems = [f"start flag {flag} is in no table row"
                 for flag in sorted(real - documented)]
     problems += [f"table documents {flag}, which `start` does not accept"
@@ -349,11 +354,12 @@ def _start_flag_problems(section: str) -> list[str]:
     return problems
 
 
-def _hub_column_keys() -> set[str]:
+@functools.lru_cache(maxsize=1)
+def _hub_column_keys() -> frozenset[str]:
     block = re.search(r"const RUN_COLUMNS = \[(.*?)\n\];",
                       APP_JS.read_text(), re.DOTALL)
     assert block, "app.js no longer defines RUN_COLUMNS"
-    return set(re.findall(r'key:\s*"([A-Za-z]+)"', block.group(1)))
+    return frozenset(re.findall(r'key:\s*"([A-Za-z]+)"', block.group(1)))
 
 
 def _documented_sort_keys(text: str) -> set[str]:
@@ -374,36 +380,61 @@ def _count_word_problems(text: str, expected: int) -> list[str]:
     return problems
 
 
+@dataclass(frozen=True)
+class SortSection:
+    """SPEC 10.6 as the sort-key clause reads it: the `--sort {...}` key set
+    and the lines that talk about sorting or columns."""
+
+    keys: frozenset[str]
+    sort_lines: str
+
+
+def _sort_section(section: str) -> SortSection:
+    return SortSection(
+        frozenset(_documented_sort_keys(section)),
+        "\n".join(line for line in section.splitlines()
+                  if "sort" in line or "column" in line))
+
+
 def _sort_key_problems(corpus: Corpus) -> list[str]:
     keys = set(RUN_SORT_KEYS)
     problems = []
     if keys != _hub_column_keys():
         problems.append("CLI and hub sort dialects diverged")
-    section = corpus.section(SPEC, "### 10.6")
-    if _documented_sort_keys(section) != keys:
-        problems.append(f"10.6 documents {sorted(_documented_sort_keys(section))}, "
+    section = corpus.parsed_section(SPEC, "### 10.6", _sort_section)
+    if section.keys != keys:
+        problems.append(f"10.6 documents {sorted(section.keys)}, "
                         f"RUN_SORT_KEYS has {sorted(keys)}")
-    problems += _count_word_problems(
-        "\n".join(line for line in section.splitlines()
-                  if "sort" in line or "column" in line), len(keys))
+    problems += _count_word_problems(section.sort_lines, len(keys))
     return problems
 
 
+def _intro(section: str) -> str:
+    """A section's first eight lines."""
+    return "\n".join(section.splitlines()[:8])
+
+
 def _run_list_column_problems(corpus: Corpus) -> list[str]:
-    intro = "\n".join(corpus.section(SPEC, "### 11.2").splitlines()[:8])
+    intro = corpus.parsed_section(SPEC, "### 11.2", _intro)
     problems = _count_word_problems(intro, len(RUN_SORT_KEYS))
     if "`TASKS`" not in intro:
         problems.append("the run-list column list has no TASKS column")
     return problems
 
 
-def _module_problems(corpus: Corpus) -> list[str]:
-    modules = {p.name for p in (REPO_ROOT / "src" / "ralphd" / "cli").glob("*.py")
-               if p.name != "__init__.py"}
-    preamble = corpus.section(SPEC, "## 10. ralphctl").split("### 10.1")[0]
+def _preamble_modules(section: str) -> frozenset[str]:
+    """The module file names section 10's preamble (before 10.1) names."""
+    preamble = section.split("### 10.1")[0]
     named = set(re.findall(r"`([a-z_]+\.py)`", preamble))
     named |= {Path(p).name
               for p in re.findall(r"`(src/[A-Za-z0-9_/]+\.py)`", preamble)}
+    return frozenset(named)
+
+
+def _module_problems(corpus: Corpus) -> list[str]:
+    modules = {p.name for p in (REPO_ROOT / "src" / "ralphd" / "cli").glob("*.py")
+               if p.name != "__init__.py"}
+    named = corpus.parsed_section(SPEC, "## 10. ralphctl", _preamble_modules)
     problems = [f"section 10 names no module {m}" for m in sorted(modules - named)]
     problems += [f"section 10 names {m}, which the cli package does not hold"
                  for m in sorted(named - modules)]
@@ -411,7 +442,7 @@ def _module_problems(corpus: Corpus) -> list[str]:
 
 
 def _model_overrides_problems(corpus: Corpus) -> list[str]:
-    row = next((" | ".join(r) for r in _table_rows(corpus.section(SPEC, "### 6.2"))
+    row = next((" | ".join(r) for r in _rows(corpus, "### 6.2")
                 if r and r[0] == "`model_overrides` / `models`"), None)
     if row is None:
         return ["6.2 no longer has a model_overrides/models row"]
@@ -429,10 +460,29 @@ def _model_overrides_problems(corpus: Corpus) -> list[str]:
 # the tutorial
 # --------------------------------------------------------------------------
 
+TUTORIAL = "docs/tutorial.md"
+
+
+@dataclass(frozen=True)
+class Tutorial:
+    """The tutorial as its clauses read it: its `##` headers, the verbs it
+    runs `ralphctl` with, and its text in lower case."""
+
+    headers: tuple[str, ...]
+    verbs: frozenset[str]
+    low: str
+
+
+def _tutorial(text: str) -> Tutorial:
+    return Tutorial(tuple(re.findall(r"^## .*$", text, re.MULTILINE)),
+                    frozenset(re.findall(r"ralphctl\s+([a-z][a-z_-]*)", text)),
+                    text.lower())
+
+
 def _tutorial_problems(corpus: Corpus) -> list[str]:
-    text = corpus.text("docs/tutorial.md")
+    tutorial = corpus.parsed(TUTORIAL, _tutorial)
     problems = []
-    headers = re.findall(r"^## .*$", text, re.MULTILINE)
+    headers = list(tutorial.headers)
     lowered = [h.lower() for h in headers]
     positions = []
     for step in REQUIRED_STEPS_IN_ORDER:
@@ -444,7 +494,7 @@ def _tutorial_problems(corpus: Corpus) -> list[str]:
     if positions != sorted(positions):
         problems.append(f"steps out of order: expected {REQUIRED_STEPS_IN_ORDER} "
                         f"in that relative order among {headers}")
-    low = text.lower()
+    low = tutorial.low
     if not ("skill" in low and "cred" in low):
         problems.append("it must cover starting a job with skills and credentials")
     if "artifact" not in low:
@@ -454,8 +504,7 @@ def _tutorial_problems(corpus: Corpus) -> list[str]:
 
 def _tutorial_verb_problems(corpus: Corpus) -> list[str]:
     known = set(_subcommands()) | ALIAS_VERBS
-    referenced = set(re.findall(r"ralphctl\s+([a-z][a-z_-]*)",
-                                corpus.text("docs/tutorial.md")))
+    referenced = set(corpus.parsed(TUTORIAL, _tutorial).verbs)
     problems = [f"it names `ralphctl {v}`, which --help does not list"
                 for v in sorted(referenced - known)]
     if len(referenced & known) < 8:   # a walkthrough names a substantial subset
@@ -482,11 +531,11 @@ def _substantive_problems(corpus: Corpus) -> list[str]:
     surface = _subcommands()
     if len(surface) < 25:
         problems.append(f"the parser has {len(surface)} subcommands, expected 25+")
-    if len(_table_verbs(corpus.section(SPEC, "### 10.1"))) != len(surface):
+    if len(_table_verbs(_rows(corpus, "### 10.1"))) != len(surface):
         problems.append("10.1's verb table does not read as one row per subcommand")
     if not (surface["llm"] and surface["skills"]):
         problems.append("the parser's llm/skills actions were not read")
-    table = _documented_start_flags(corpus.section(SPEC, "### 10.2"))
+    table = _documented_start_flags(_rows(corpus, "### 10.2"))
     if len(table) < 30 or not {"--prd", "--no-detach"} <= table:
         problems.append(f"10.2 yields {len(table)} start flags, expected 30+")
     if "tasks" not in RUN_SORT_KEYS or len(RUN_SORT_KEYS) != 9:
@@ -542,16 +591,16 @@ CLAUSES: list[Clause] = [
     Clause("cli.negation-hatch-stays-narrow", (CLI_DOC,), _negation_problems,
            _on(CLI_DOC, append("\nThere is no global `--no-such-flag`.\n"))),
     Clause("spec-10.1.command-table-is-the-parser", (SPEC,),
-           lambda c: _command_table_problems(c.section(SPEC, "### 10.1")),
+           lambda c: _command_table_problems(_rows(c, "### 10.1")),
            _on(SPEC, drop_lines("| `iteration"))),
     Clause("spec-10.1.action-lists-are-the-parsers-choices", (SPEC,),
-           lambda c: _action_problems(c.section(SPEC, "### 10.1")),
+           lambda c: _action_problems(_rows(c, "### 10.1")),
            _on(SPEC, replace(
                "| `llm …` | `profiles`/`show`/`test` LLM profiles on the host |",
                "| `llm …` | `profiles`/`show`/`test` LLM profiles, `set` to "
                "rotate a live job |"))),
     Clause("spec-10.2.start-flag-table-is-the-parsers", (SPEC,),
-           lambda c: _start_flag_problems(c.section(SPEC, "### 10.2")),
+           lambda c: _start_flag_problems(_rows(c, "### 10.2")),
            _on(SPEC, drop_lines("| `--price-strategy"))),
     Clause("spec-10.6.sort-keys-are-the-cli-and-hub-set", (SPEC,),
            _sort_key_problems,
@@ -585,20 +634,33 @@ def test_a_drifted_document_fails_naming_the_clause(corpus):
     assert not drift_failures([c for c in CLAUSES if c.drift], corpus)
 
 
-def test_each_document_is_read_and_parsed_once(monkeypatch):
+def _table_verb_count(section: str) -> int:
+    return len(_table_verbs(_table_rows(section)))
+
+
+# What the parse-once guard must catch: a section's table re-split by a check
+# outside the cache, and one helper run on the same section by two cached parses.
+_REPARSES = [
+    Clause("planted.rows-read-outside-the-cache", (SPEC,),
+           lambda c: _command_table_problems(_table_rows(c.section(SPEC, "### 10.1")))),
+    Clause("planted.two-parses-split-one-table", (SPEC,),
+           lambda c: [] if c.parsed_section(SPEC, "### 10.1", _table_rows)
+           and c.parsed_section(SPEC, "### 10.1", _table_verb_count) else ["x"]),
+]
+
+
+def test_each_document_is_read_and_parsed_once(corpus):
     """Every clause of this surface -- and the cleanup clauses below -- run
-    twice on one corpus: each document is read from disk once and its command
-    spans are extracted once, however many clauses read it."""
-    span_parses: dict[str, int] = {}
-    real = _code_spans
-
-    def counting(text: str):
-        span_parses[text] = span_parses.get(text, 0) + 1
-        return real(text)
-
-    monkeypatch.setitem(globals(), "_code_spans", counting)
-    assert not repeated_work([*CLAUSES, *CLEANUP_CLAUSES])
-    assert span_parses and set(span_parses.values()) == {1}, sorted(span_parses.values())
+    twice on the session corpus: each document is read from disk once, and no
+    document or section reaches a parse (its command spans, 10.1's and 10.2's
+    table rows, the tutorial's headers) more than once, however many clauses
+    read it. The guard itself is held to the reparse it exists to catch."""
+    assert not repeated_work([*CLAUSES, *CLEANUP_CLAUSES], corpus)
+    planted_spec = Corpus(overrides={SPEC: "### 10.1 Commands\n\n| `start` | starts |\n"})
+    for planted in _REPARSES:
+        found = repeated_work([planted], planted_spec)
+        assert any(f.startswith("SPEC.md ### 10.1 handed to _table_rows")
+                   for f in found), (planted.id, found)
 
 
 # --------------------------------------------------------------------------
@@ -623,6 +685,10 @@ def _parsing(checker):
         return checker(_command_doc(text))
     run.__name__ = checker.__name__
     return run
+
+
+def _action_problems_in(text: str) -> list[str]:
+    return _action_problems(_table_rows(text))
 
 
 def _denial(text: str) -> list[str]:
@@ -663,7 +729,7 @@ CHECKER_CASES = [
               "itself listens on `--port`", False),
     (_denial, "There is no global `--no-such-flag`.", True),
     # an action list naming a real word of *another* command (`set`) is reported
-    (_action_problems, "| `llm …` | `profiles`/`show`/`test`, `set` to rotate |", True),
+    (_action_problems_in, "| `llm …` | `profiles`/`show`/`test`, `set` to rotate |", True),
 ]
 
 
@@ -675,7 +741,7 @@ def test_the_checkers_report_what_they_are_meant_to():
     # the action case above is about a word real elsewhere in the parser
     surface = _subcommands()
     assert "set" not in surface["llm"] and "set" in (surface["prompts"] | surface["config"])
-    problems = _action_problems(
+    problems = _action_problems_in(
         "| `llm …` | `profiles`/`show`/`test`, `set` to rotate |")
     assert "llm" in problems[0]
 
@@ -741,7 +807,7 @@ def _teaches_the_role_filter(corpus) -> list[str]:
             problems.append(f"{rel} labels siblings with the run label but never "
                             "mentions ralphd.role=sibling")
     for rel in WARNING:
-        low = corpus.text(rel).lower()
+        low = corpus.lower(rel)
         if "ralphd.role=sibling" not in low:
             problems.append(f"{rel} never shows the role-filtered form")
         if not any(m in low for m in PROHIBITION_MARKERS[:2]):
@@ -752,7 +818,7 @@ def _teaches_the_role_filter(corpus) -> list[str]:
 
 def _no_one_filter_command(corpus) -> list[str]:
     return [f"{rel}: {line}" for rel in TEACHING
-            for line in _run_label_only_cleanups(corpus.text(rel))]
+            for line in corpus.parsed(rel, _run_label_only_cleanups)]
 
 
 def _wrapper_labels_siblings(corpus) -> list[str]:
