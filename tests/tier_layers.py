@@ -458,9 +458,10 @@ def retired_tier_problems(root: Path) -> list[str]:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        annotated = bool(_OUTSIDE_THE_LANES.search(text))
         carried = False  # an annotation on a line of its own covers the next line's selection
         for number, line in enumerate(text.splitlines(), 1):
-            outside = carried or bool(_OUTSIDE_THE_LANES.search(line))
+            outside = annotated and (carried or bool(_OUTSIDE_THE_LANES.search(line)))
             lane_selection = False
             for match in _TIER_SELECTOR.finditer(line):
                 expr = match.group("expr")
@@ -475,7 +476,7 @@ def retired_tier_problems(root: Path) -> list[str]:
                 if outside and kept:
                     problems.append(f"{rel}:{number}: an 'outside the lanes' selection (-m) keeps the "
                                     f"{'/'.join(kept)} lane: exclude {' and '.join(LANE_MARKERS)}")
-            carried = bool(_OUTSIDE_THE_LANES.search(line)) and not lane_selection
+            carried = annotated and bool(_OUTSIDE_THE_LANES.search(line)) and not lane_selection
             for declaration in _TIER_DECLARATIONS:
                 found = declaration.search(line)
                 if found:
