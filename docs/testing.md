@@ -376,9 +376,11 @@ sleep or ambient state moves to `tests/e2e/` (a `STUB_*` entry that moves there 
 allowlist and the seed, since that ratchet scans every layer). The engine's and the CLI's entries are
 left. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned: `wait_for_event` and `settle`
-for a sync test, `tick` for the poll interval of an async test that watches a task from outside, and
-`EXPIRED_DEADLINE` and `EXPIRED_DEADLINE_EPOCH` for a test that hands the engine a job deadline already
-spent (plain numbers below any real clock reading, so the test reads no clock).
+for a sync test, and `EXPIRED_DEADLINE` and `EXPIRED_DEADLINE_EPOCH` for a test that hands the engine a
+job deadline already spent (plain numbers below any real clock reading, so the test reads no clock). A
+drained module reads no real clock through the adapter either: an async test that drives the engine's
+task and watches the run from outside awaits `StatusWatch` from the same module, which wakes on the
+run's own `status.json` publications (every one, not a sample) and on the task's end, and reads no clock.
 
 ### The document conformance family
 

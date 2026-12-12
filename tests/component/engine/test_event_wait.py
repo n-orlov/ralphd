@@ -18,8 +18,8 @@ from tests import event_wait
 from tests.event_wait import (
     BASE_BOUND_S,
     SCALE_ENV,
+    StatusWatch,
     scaled,
-    tick,
     wait_bound,
     wait_for_event,
 )
@@ -58,15 +58,39 @@ def test_the_helper_returns_at_its_event_and_not_at_its_deadline():
     assert spent < 3.0 + event_wait.POLL_INTERVAL_S + 1e-6, spent
     assert spent < wait_bound() / 10, "waited out (a large part of) the bound"
 
-    # the async twin, `tick`, is one pause of the interval it is given, on the sleep it is given
-    paused: list[float] = []
+    # the async twin, `StatusWatch`, reads no clock at all: it wakes on the status publication
+    # it waits for, sees every publication (not a sample), and returns None when the driven
+    # task ends first
+    class FakeRun:
+        def __init__(self) -> None:
+            self.status: dict = {}
 
-    async def fake_sleep(seconds: float) -> None:
-        paused.append(seconds)
+        def update_status(self, **patch):
+            self.status = {**self.status, **patch}
+            return self.status
 
-    asyncio.run(tick(sleep=fake_sleep))
-    asyncio.run(tick(0.005, sleep=fake_sleep))
-    assert paused == [event_wait.POLL_INTERVAL_S, 0.005]
+    run = FakeRun()
+    watch = StatusWatch(run)
+
+    async def subject(states):
+        for name in states:
+            run.update_status(state=name)
+            await asyncio.sleep(0)
+
+    async def drive():
+        task = asyncio.ensure_future(subject(["running", "paused", "running", "awaiting_input"]))
+        parked = await watch.until(lambda s: s.get("state") == "awaiting_input", task)
+        await task
+        never = await watch.until(lambda s: s.get("state") == "failed",
+                                  asyncio.ensure_future(subject(["running"])))
+        return parked, never
+
+    parked, never = asyncio.run(drive())
+    assert parked == {"state": "awaiting_input"}
+    assert never is None
+    assert [s["state"] for s in watch.states("paused", "awaiting_input")] == [
+        "paused", "awaiting_input"]
+    assert len(watch.published) == 5
 
 
 def test_an_event_that_is_already_there_costs_no_wait():

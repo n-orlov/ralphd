@@ -60,7 +60,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
-from tests.event_wait import scaled, tick
+from tests.event_wait import StatusWatch, scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VERDICT_GATE_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "verdict_gate.md"
@@ -915,17 +915,15 @@ def _mixed_gate_findings() -> list[dict]:
 
 
 async def _drive_until_parked(sup: LoopSupervisor) -> None:
-    """Start `_run_job_core()` in the background, poll status.json for
-    `awaiting_input`, then cancel the task still parked at the gate."""
+    """Start `_run_job_core()` in the background, wait for the status that
+    publishes `awaiting_input`, then cancel the task still parked at the gate."""
+    watch = StatusWatch(sup.run)
     task = asyncio.ensure_future(sup._run_job_core())
     # No inner wall-clock cap: a loaded CI host can take longer than any
     # fixed window to reach the park. The caller's `_bounded` (30 s) is the
     # one bound; a run that never parks raises TimeoutError there.
     try:
-        while not task.done():
-            if sup.run.read_status().get("state") == "awaiting_input":
-                break
-            await tick(0.01)
+        await watch.until(lambda s: s.get("state") == "awaiting_input", task)
     except BaseException:
         task.cancel()
         raise

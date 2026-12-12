@@ -16,6 +16,9 @@ hides the variable from the test and from the processes it spawns: nothing is pu
 A reload of this module keeps the value the first import read, so a reload under the
 fixture cannot drop it for the rest of the process.
 
+`StatusWatch` is the clockless wait of an async test that drives the engine's task: it
+wakes on the run's own status publications, not on a poll interval.
+
 The clock and the sleep are parameters, so the helper's own component test
 (tests/component/engine/test_event_wait.py) runs on a fake clock and never
 sleeps for real.
@@ -118,15 +121,60 @@ def settle(seconds: float, *, sleep: Callable[[float], None] = time.sleep) -> No
     sleep(seconds)
 
 
-async def tick(
-    seconds: float = POLL_INTERVAL_S,
-    *,
-    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> None:
-    """One poll interval of an async test that watches a task from the outside.
+class StatusWatch:
+    """Every `status.json` publication of one run, as an event an async test awaits.
 
-    The loop that polls a run's status while the run's own task makes progress has no event
-    to await, so its pause is this one. It lives here, with the other real-clock reads, so a
-    test module below e2e carries no `asyncio.sleep` of its own (the fake-clock ratchet).
+    An async test that drives the engine's own task and watches the run from outside has no
+    clock to poll: the engine writes `status.json` through one method, `RunDir.update_status`,
+    so this wraps that method on the run the supervisor holds and keeps each status it
+    publishes. `until` wakes on the publication a predicate accepts, or on the driven task's
+    end, and reads no clock and sleeps for nothing. `published` is every status, not a sample
+    of them, so a test asserting a state never appeared sees each one the engine wrote.
     """
-    await sleep(seconds)
+
+    def __init__(self, run) -> None:
+        self.published: list[dict] = []
+        self._wakers: list[Callable[[dict], None]] = []
+        publish = run.update_status
+
+        def update_status(**patch):
+            status = publish(**patch)
+            self.published.append(dict(status))
+            for wake in list(self._wakers):
+                wake(status)
+            return status
+
+        run.update_status = update_status
+
+    def states(self, *names: str) -> list[dict]:
+        """The published statuses whose `state` is one of `names`, in order."""
+        return [s for s in self.published if s.get("state") in names]
+
+    async def until(self, predicate: Callable[[dict], bool],
+                    task: Awaitable | None = None) -> dict | None:
+        """The first status `predicate` accepts, published before this call or after it.
+
+        Returns None when `task` (the engine task the test drives) ends first. A status
+        published from a worker thread wakes the loop through `call_soon_threadsafe`.
+        """
+        for status in self.published:
+            if predicate(status):
+                return status
+        loop = asyncio.get_running_loop()
+        found: asyncio.Future = loop.create_future()
+
+        def deliver(status: dict) -> None:
+            if not found.done():
+                found.set_result(status)
+
+        def wake(status: dict) -> None:
+            if predicate(status):
+                loop.call_soon_threadsafe(deliver, dict(status))
+
+        self._wakers.append(wake)
+        try:
+            waits = {found} if task is None else {found, asyncio.ensure_future(task)}
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            self._wakers.remove(wake)
+        return found.result() if found.done() and not found.cancelled() else None

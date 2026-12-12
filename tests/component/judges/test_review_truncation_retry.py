@@ -21,7 +21,7 @@ from ralphd.engine import state
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
-from tests.event_wait import tick
+from tests.event_wait import StatusWatch
 from tests.conftest import scripted_supervisor
 
 TASK_1 = "001"
@@ -114,14 +114,9 @@ async def _drive(sup):
     """Run the job to its end. The engine never parks on a judge fault
     (v0.36 F.3), so a `paused`/`awaiting_input` state seen on the way is
     returned for the test to assert on (it must be empty)."""
-    task = asyncio.ensure_future(sup._run_job_core())
-    seen: list[dict] = []
-    while not task.done():
-        status = sup.run.read_status()
-        if status.get("state") in ("paused", "awaiting_input"):
-            seen.append(status)
-        await tick(0.005)
-    return await asyncio.wait_for(task, 30.0), seen
+    watch = StatusWatch(sup.run)
+    final = await sup._run_job_core()
+    return final, watch.states("paused", "awaiting_input")
 
 
 def _run_faulted(root: Path, review_steps: list, **kw):

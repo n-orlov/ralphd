@@ -439,7 +439,7 @@ Everything host-side lives under one directory, `~/.ralphd/`, overridable in ful
 │   ├── events.jsonl             # append-only event log, also fed to GET /events
 │   ├── iterations/NNNN/{meta.json,output.jsonl}
 │   ├── approaches/ · artifacts/ · steering/{NNN-*.md,.consumed.json} · waivers/NNN.json
-│   ├── vigilant-verified.json   # legacy (pre-0.9) record, read once by the migration, never written
+│   ├── vigilant-verified.json   # legacy (pre-0.9) record: folded by the migration, deleted unless the fold is uncertain
 │   ├── operator-termination.json# durable record of an operator abort/stop
 │   ├── auto-resume.json         # crash-loop guard: attempts, lastAt, maxAttempts
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
@@ -593,7 +593,7 @@ out of scope (#319 item 2).
 | `src/ralphd/prompts/judge_retry.md` | The bounded-budget wording appended to a judging hat's retry prompt (`LoopSupervisor._dispatch_verdict_gate`): the previous attempt ran out of output budget, so the hat must emit its verdict payload within a bounded investigation. Never part of a first attempt's prompt. |
 | `src/ralphd/engine/main.py` | Entrypoint and startup order: argparse-only `--help`/`--version`, run-dir `flock`, `schemaVersion` check, creds/skills placement, redaction-set build, PRD copy, then `LoopSupervisor.run_job()` + `uvicorn` in one event loop. Owns the `on_complete_cmd` hook and the process exit codes. |
 | `src/ralphd/engine/config.py` | `JobConfig` (every budget, flag, timeout and retry knob, with its default and `RALPHD_*` override) and its `effective()` view for `GET /config`; the container path constants; the overlay → `/config` → builtin resolution order (`overlay_or_config`, `overlay_write_path`); per-hat model resolution (`model_for`, `MODEL_HATS`) and the retired-knob migration (`_migrate_legacy_model_config`, task 006). |
-| `src/ralphd/engine/state.py` | The run directory as an object: paths, atomic write-then-rename JSON, `status.json` merge-patch updates, `events.jsonl` emit (scrubbed), the `.lock` flock, iteration directories and `max_iteration_number()`, steering inbox and consumed marker, the vigilant-verified record, operator-termination record, schema-version policy, the hardened `tasks.json` read (`read_tasks_doc()` → `TasksRead`, §5.3), and the shared duration/time/cost/approach/task-count/image formatters both sides render with. v0.27 requirement B.4 (#274, task 007): `root_cure_task_id` follows `tasks[].reopensCureTaskId` from any cure task id back to the root cure task its whole reopen chain descends from -- the identity `LoopSupervisor._review_cure_pass_available`'s confirmation-review comparison and `findings.reopened_root_finding_ids` both resolve through, never through a finding id's spelling or its `clause` text. |
+| `src/ralphd/engine/state.py` | The run directory as an object: paths, atomic write-then-rename JSON, `status.json` merge-patch updates, `events.jsonl` emit (scrubbed), the `.lock` flock, iteration directories and `max_iteration_number()`, steering inbox and consumed marker, the legacy vigilant-verified migration, operator-termination record, schema-version policy, the hardened `tasks.json` read (`read_tasks_doc()` → `TasksRead`, §5.3), and the shared duration/time/cost/approach/task-count/image formatters both sides render with. v0.27 requirement B.4 (#274, task 007): `root_cure_task_id` follows `tasks[].reopensCureTaskId` from any cure task id back to the root cure task its whole reopen chain descends from -- the identity `LoopSupervisor._review_cure_pass_available`'s confirmation-review comparison and `findings.reopened_root_finding_ids` both resolve through, never through a finding id's spelling or its `clause` text. |
 | `src/ralphd/engine/loop.py` | `LoopSupervisor`: the whole loop. Approaches and composite PRDs, per-phase prompt assembly, budget accounting and refunds, vigilant verification, criteria fingerprinting, the stagnation and instant-failure guards, the infra-retry wrapper and outage-budget episode clock, the budget-hold (`exhausted`) freeze path, steering application, pause/interrupt/abort/retry gates, the live `tasks.json` poller, and reflection. |
 | `src/ralphd/engine/transitions.py` | The declared FSM table (§4, task 008/014): states, legal transitions, guard-predicate names and per-hat entries as one data structure, with vigilant and non-vigilant as two variants of it (`VIGILANT_DELTA`), plus `TransitionExecutor` — the one code path that walks the table and refuses an illegal move — and the router's declared per-state fallback (`ROUTER_FALLBACK`). |
 | `src/ralphd/engine/tiers.py` | Task 012 (#68 half 2, requirements E/J): the three-tier vocabulary (`trivial < normal < hard`) with `escalate_tier`/`step_down_tier` as the only ordering moves, and `resolve_bundle` — the pure `(hat, effective_tier, host_map) -> HatBundle` resolver, no I/O, no clock, never touching `transitions.TABLE`. `default_host_map` is the one place a `JobConfig` is consulted, delegating to `JobConfig.bundle_for` rather than opening a second model-resolution pathway. Applied at the single dispatch call site in `loop.py` (task 016), never inside the transition table itself. |
@@ -1767,9 +1767,14 @@ because it was already verified" from "still `completed` because the previous
 process was killed between the worker iteration and its verify iteration"; the
 status on disk can, so a task left at `awaiting-validation` is verified by the
 next process and a missed verification is never skipped forever. A run
-directory that predates this keeps its `vigilant-verified.json`, which
-`RunDir.migrate_legacy_vigilant_verified()` folds into task statuses and nothing
-writes again.
+directory that predates this may hold a `vigilant-verified.json`:
+`RunDir.migrate_legacy_vigilant_verified()` folds it into task statuses (a
+`completed` task it lists becomes `validated`, any other `completed` task
+`awaiting-validation`) and deletes it. It is kept only when the fold is
+uncertain: the fold fell back to an earlier approach's archived plan, or matched
+none of its entries although `completed` tasks were there. The
+`vigilant_verified_migration` event records which case it was, and nothing
+writes the file again.
 
 **A plan phase is due when all its tasks are terminal (PRD v0.37 requirement
 B.4, #313).** On a phased plan `state.phase_is_due(data, phase_id)` is true when
@@ -3345,7 +3350,7 @@ strictly append-only.
 ├── petitions.md             # RUN-scope impossibility-petition filings/adjudications, never a workspace file (task 065, requirement N.6, #150)
 ├── approach-metadata.json   # engine-owned per-approach judge verdicts: review/verdictGate, each with explicit blocking+residual arrays, written as the judge runs, survives approach archiving (task 035, requirement B.1)
 ├── cure-lineage.json        # run-scope, disk-backed ledger appended for every `state.insert_cure_tasks` caller that inserts at least one cure task -- a granted cure pass or a REFUTED-petition remedy insertion alike -- one entry per call, its own findings-to-cure-task-id map, `kind` (`"granted"` or `"remedy"`, cure-01-01/VG-01: only a `"granted"` entry is a genuine cure pass, and confirmation review, its listed ids and its targeted-root set all key on the most recent one of those, never a later `"remedy"` entry) and pre_cure_head, survives approach archiving and a resume (v0.27 requirement B.5 foundation, #274)
-├── vigilant-verified.json   # legacy (pre-0.9) record, read once by the migration, never written
+├── vigilant-verified.json   # legacy (pre-0.9) record: folded by the migration, deleted unless the fold is uncertain
 ├── operator-termination.json # the operator's abort/stop intent (§4.6), when recorded -- archived on resume (below), never carried forward
 ├── auto-resume.json         # host-side crash-loop guard bookkeeping
 ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)

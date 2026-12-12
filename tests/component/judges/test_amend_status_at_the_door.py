@@ -29,7 +29,7 @@ from ralphd.engine import loop as loop_mod
 from ralphd.engine.state import (AMENDMENT_REFUSED_EVENT, atomic_write_json,
                                  outstanding_refused_rulings, write_amendment)
 from tests.conftest import make_supervisor
-from tests.event_wait import scaled, wait_for_event
+from tests.event_wait import scaled
 
 RUN = "tst-door"
 ILLEGAL_REASON = "illegal transition"
@@ -155,16 +155,23 @@ class _RealEngine:
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(128)
         self.port = self._sock.getsockname()[1]
-        self.server = uvicorn.Server(uvicorn.Config(
+        up = threading.Event()
+
+        class _Server(uvicorn.Server):
+            # the server says it is up: no poll of `started` on a clock
+            async def startup(self, sockets=None):
+                await super().startup(sockets=sockets)
+                up.set()
+
+        self.server = _Server(uvicorn.Config(
             create_app(cfg, self.run, loop), host="127.0.0.1",
             port=self.port, log_level="warning"))
         self._thread = threading.Thread(
             target=lambda: asyncio.run(self.server.serve(sockets=[self._sock])),
             daemon=True)
         self._thread.start()
-        wait_for_event(lambda: getattr(self.server, "started", False) or None,
-                       what="engine API never came up", bound=scaled(5),
-                       interval=0.01)
+        assert up.wait(scaled(5)) and self.server.started, (
+            "engine API never came up")
 
     def point_host_at_it(self, rdir: Path):
         (rdir / "host.json").write_text(json.dumps(
