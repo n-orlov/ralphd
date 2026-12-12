@@ -1,0 +1,2 @@
+# The T2a areas whose ratchet entries are drained, one per line (shrink-only: an area is added
+# by the task that drains it, never removed). Empty until the first area's task completes.

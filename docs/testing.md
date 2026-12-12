@@ -289,6 +289,30 @@ owning an old one means deleting its baseline line in the same change. Draining 
 later work. The guard is shown on planted trees: a new unowned clause, a clause owned at two
 layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
 
+Every baseline line carries a trailing tag, `SPEC §4.4  # area: judges`, naming the one of the nine
+areas of `tests/data/layers/area-table.json` whose source the clause describes. The readers of
+`covers-baseline.txt` and of the three allowlists below take the text before the `#` as the entry, so
+a tag never changes what an entry names. A tag is a comment of the data file, not a second
+list: the frozen `*-launch.txt` seeds carry none.
+
+### The area guards of the ratchet data
+
+`tests/data/ratchets/drained-areas.txt` is the checked-in set of drained T2a areas (docs, judges,
+spend, hub, install, container, distributed), one per line; it starts empty and the task that drains
+an area adds the area, so the set only grows. `tests/ratchet_areas.py` holds two guards over it,
+proven on planted trees with a fixture drained set in
+`tests/component/docs/test_ratchet_area_guards.py`, and the module runs as
+`python -m tests.ratchet_areas [--root DIR]`, which prints one `file:line: problem` per violation and
+exits 1 when there is one:
+
+* the **covers guard** fails on a `covers-baseline.txt` line with no `# area: <area>` tag, on a tag
+  that names none of the nine areas, and on a line tagged with a drained area: by then every clause of
+  that area has an owning test, so the entry is removed, and the entries left are the engine's and the
+  CLI's;
+* the **allowlist guard** fails on a `fake-clock`, `nested-pytest` or `stub-env` allowlist entry whose
+  module is under `tests/component/<area>/` of a drained area and whose line does not end in
+  `# needs: engine-clock`, the tag for an entry only an engine-side clock can drain.
+
 ### The fake-clock and nested-pytest ratchets
 
 Below e2e, a test should neither wait on the real clock nor start a second collection.
@@ -986,7 +1010,7 @@ New tests drive mockagent with a scenario instead. Migrating the listed modules 
 removing the shims is later work.
 
 The listed modules run on the shims as one targeted run, by the list itself:
-`pytest -q -n 8 --dist loadfile $(cat tests/data/ratchets/stub-env-allowlist.txt)`. The
+`pytest -q -n 8 --dist loadfile $(sed 's/ *#.*//' tests/data/ratchets/stub-env-allowlist.txt)`. The
 docker-tier modules among them all use the module-scoped `test_image` fixture of
 `tests/e2e/test_docker_sibling_e2e.py`, which `tests/docker_image_share.py` shares across the xdist
 workers of one host. Under a file lock, the first live user builds the image and the last one

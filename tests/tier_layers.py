@@ -104,6 +104,17 @@ def read_lines(path: Path) -> list[str]:
     return [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
 
+def entry_key(line: str) -> str:
+    """The entry a ratchet-data line names: the text before a trailing `# tag` comment."""
+    return line.split("#", 1)[0].strip()
+
+
+def read_entries(path: Path) -> list[str]:
+    """The entries of a ratchet data file, one per line, each without its `# tag` comment
+    (`# area: <area>`, `# needs: engine-clock`); a blank or comment-only line holds none."""
+    return [key for key in (entry_key(ln) for ln in read_lines(path)) if key]
+
+
 # --- the collected markers --------------------------------------------------
 
 def collect_membership(root: Path) -> dict[str, list[str]]:

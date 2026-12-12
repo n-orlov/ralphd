@@ -96,7 +96,7 @@ def setters(root: Path) -> dict[str, set[str]]:
 
 
 def _lines(root: Path, name: str) -> list[str]:
-    return tier_layers.read_lines(Path(root) / DATA_DIR / name)
+    return tier_layers.read_entries(Path(root) / DATA_DIR / name)
 
 
 def allowlist(root: Path) -> list[str]:

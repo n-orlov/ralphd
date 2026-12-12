@@ -336,6 +336,7 @@
     "tests/component/docs/test_no_rerun_policy.py": 22.5,
     "tests/component/docs/test_node_health.py": 10.34,
     "tests/component/docs/test_py_image_index.py": 0.56,
+    "tests/component/docs/test_ratchet_area_guards.py": 3.0,
     "tests/component/docs/test_reap_scope.py": 0.22,
     "tests/component/docs/test_report_step_containers.py": 20.14,
     "tests/component/docs/test_risky_computed.py": 2.01,
@@ -1408,10 +1409,11 @@
     {
      "id": "component-25",
      "class": "light",
-     "recorded_seconds": 238.1,
+     "recorded_seconds": 241.1,
      "modules": [
       "tests/component/cli/test_cli_rm_force.py",
       "tests/component/docs/test_coverage_floor.py",
+      "tests/component/docs/test_ratchet_area_guards.py",
       "tests/component/docs/test_verify_task.py",
       "tests/component/engine/test_claude_code_runner.py",
       "tests/component/engine/test_claude_transcript_parity.py",
