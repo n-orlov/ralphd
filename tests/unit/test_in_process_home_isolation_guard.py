@@ -96,8 +96,11 @@ def _fixture_defs(root: Path) -> list[tuple[str, ast.FunctionDef]]:
     literally named `hermetic_environment`."""
     out: list[tuple[str, ast.FunctionDef]] = []
     for path in sorted(root.rglob("*.py")):
+        source = path.read_text()
+        if FIXTURE_NAME not in source:
+            continue  # a function of that name spells it in the source: nothing to parse
         try:
-            tree = ast.parse(path.read_text(), filename=str(path))
+            tree = ast.parse(source, filename=str(path))
         except SyntaxError:
             continue
         rel = path.relative_to(root).as_posix()
@@ -162,7 +165,7 @@ def test_no_in_process_home_isolation_regressions_in_tests_tree():
         f"task 003's fixture was removed/renamed, or this guard's target "
         f"name has drifted from it"
     )
-    violations = find_in_process_home_isolation_violations(TESTS_ROOT)
+    violations = [v for rel, func in found for v in _check_fixture(func, rel)]
     assert violations == [], "\n".join(v[2] for v in violations)
 
 
