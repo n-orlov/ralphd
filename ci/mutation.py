@@ -340,6 +340,19 @@ FALLBACK_PEAK_RSS_GB = 2.5
 FALLBACK_PEAK_DISK_GB = 6.0  # the disk one shard is expected to hold at its peak: a prepared tree and six runs of the heaviest test, with headroom
 DISK_HEADROOM = 1.5  # `plan --from` states a measured disk peak this many times over
 SETUP_MULTIPLE = 3  # a shard's mutant phase should be at least this many times its setup
+# A shard's setup, the clean pass of its covering tests, is estimated from the tree's recorded gate seconds
+# (`recorded_test_seconds`): tests timed in the gate's parallel workers, which run slower than the clean pass's
+# single process. The estimate is those seconds times this ratio, the largest measured/estimated ratio over the
+# clean passes of the shards the spend pair and the sample runs measured (measured clean pass over the recorded
+# seconds of the shard's covering tests, rounded up in the third decimal), so no measured shard's setup exceeds
+# its estimate. It scales the setup only: seconds per mutant, the target, SETUP_MULTIPLE and the lane bound
+# are not touched, and it is a ratio, never the speed of the node Prepare ran on.
+SETUP_CALIBRATION = 0.882
+
+
+def setup_estimate(seconds: float) -> float:
+    """The planner's setup for covering tests whose recorded seconds sum to `seconds`."""
+    return seconds * SETUP_CALIBRATION
 
 
 class GenerateError(Exception):
@@ -1744,7 +1757,7 @@ def area_timing(root: Path, area: str, plan: Mapping, shard_plan: Mapping,
     else:
         seconds = recorded_module_seconds(shard_plan)
         modules = covering_modules(root, area, sorted(seconds))
-        setup, setup_source = round(sum(seconds[m] for m in modules), 3), "fallback"
+        setup, setup_source = round(setup_estimate(sum(seconds[m] for m in modules)), 3), "fallback"
     derived = None if tree is None or "seconds_per_mutant" in entry else derived_seconds_per_mutant(*tree)
     if "seconds_per_mutant" in entry:
         per, per_source = float(entry["seconds_per_mutant"]), "plan"
@@ -1847,7 +1860,7 @@ def _own_blocks(tests: Sequence, durations: Mapping[str, float]) -> tuple[list[i
     weight, seen, setups = [0] * len(block_tests), {}, []
     for block, mine in enumerate(block_tests):
         for test in mine:
-            micro = round(durations.get(test, 0.0) * 1_000_000)
+            micro = round(setup_estimate(durations.get(test, 0.0)) * 1_000_000)
             if test in seen:
                 weight[seen[test]] -= micro
             weight[block] += micro
@@ -1943,7 +1956,7 @@ def _own_shards(mutants: Sequence[Mapping], by_function: Mapping, durations: Map
     for number, start in enumerate(starts):
         end = starts[number + 1] if number + 1 < len(starts) else len(mutants)
         runnable, covering = shard_tests(mutants[start:end], by_function)
-        setup, phase = sum(durations.get(t, 0.0) for t in covering), len(runnable) * per
+        setup, phase = setup_estimate(sum(durations.get(t, 0.0) for t in covering)), len(runnable) * per
         shards.append({
             "start": start, "count": end - start, "runnable": len(runnable), "covering_tests": len(covering),
             "setup_seconds": round(setup, 1), "mutant_seconds": round(phase, 1),
@@ -2058,7 +2071,8 @@ def plan_shards(root: Path, counts: Mapping[str, int], shard_minutes: float, pla
             shards = pack_own_shards(mutants, stats, timing.seconds_per_mutant, shard_minutes * 60)
             durations = stats.get("duration_by_test", {})
             _, covering = shard_tests(mutants, stats.get("tests_by_mangled_function_name", {}))
-            setup, setup_source = round(sum(durations.get(t, 0.0) for t in covering), 3), "covering tests"
+            setup = round(setup_estimate(sum(durations.get(t, 0.0) for t in covering)), 3)
+            setup_source = "covering tests"
         else:
             shards = pack_shards(counts[area], timing, shard_minutes * 60)
         for number, shard in enumerate(shards, 1):

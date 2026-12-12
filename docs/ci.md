@@ -967,7 +967,11 @@ mutant when `ci/mutation-plan.json` has one (an entry with the measured setup to
 with that setup on every shard), else the figure from its covering tests: their seconds plus a run's own overhead, over the six children a shard runs at most (every
 mutant charged as a survivor; [Testing](testing.md#triggering-a-build) states the model). The manifest and its sampled ids are the
 same however the area is split. A test's seconds are the tree's: its module's recorded seconds in
-`ci/shard-plan.json` over the module's tests in Prepare's coverage run (a count). The test map supplies
+`ci/shard-plan.json` over the module's tests in Prepare's coverage run (a count), and a shard's setup is those
+seconds times `SETUP_CALIBRATION` (0.882 in `ci/mutation.py`): the recorded seconds are the gate's, run in
+parallel workers, and the ratio is the largest measured clean pass over recorded seconds among the shards the
+spend runs measured, so no measured shard's clean pass is above its estimate. Only the setup is scaled; seconds
+per mutant, `SHARD_MINUTES`, the 3x rule and the shard's bound (twice the target plus half an hour) are not. The test map supplies
 only which tests cover which function, never the seconds it timed on Prepare's node, so the same tree and
 parameters plan the same shards whichever node ran Prepare. The plan's figures are those of the node they
 were measured on (a measured entry's shard node, the gate for recorded seconds); the

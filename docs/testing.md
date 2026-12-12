@@ -494,7 +494,11 @@ serially, once, unmutated. The planner (`ci/mutation.py plan`) charges each shar
 a shard is a contiguous slice of the area's manifest, and its setup is the seconds of those tests, not
 the area's whole covering set. A test's seconds are the tree's own: its module's recorded seconds in
 `ci/shard-plan.json` shared evenly over the module's tests in the junit of Prepare's coverage run (a count,
-the same on every node). The test map says only which tests cover which function; the seconds its run
+the same on every node), times `SETUP_CALIBRATION` (0.882 in `ci/mutation.py`). The recorded seconds are the
+gate's, timed in parallel workers, and run longer than a shard's serial clean pass; the ratio is the largest
+measured clean pass over recorded seconds among the shards the spend runs measured, rounded up, so no
+measured shard's clean pass is above its estimate. It scales the setup only: seconds per mutant, `SHARD_MINUTES`, the
+3x rule, the lane bound and the sample are as they are, and it is a ratio, not the speed of any node. The test map says only which tests cover which function; the seconds its run
 timed are those of whichever node Prepare landed on, and the planner never reads them. So an area split into several shards pays, in each
 of them, only for the tests of the functions it holds, and a slice of one file's functions pays for
 that file's tests. The planner searches every cut of the manifest for the fewest shards that all fit

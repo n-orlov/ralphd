@@ -1012,6 +1012,7 @@ def test_a_planned_shards_clean_pass_runs_every_test_any_of_its_runnable_mutants
         own = {t for m in mutants[shard["start"]:shard["start"] + shard["count"]]
                if not m.get("string_literal") for t in tests.get(m["id"].rpartition("__mutmut_")[0], [])}
         assert set(cleaned) == own == ran, "the clean pass is exactly the shard's own covering tests"
-        assert shard["setup_seconds"] == round(sum(seconds[t] for t in cleaned), 1), "what the planner charged"
+        assert shard["setup_seconds"] == round(mutation.setup_estimate(sum(seconds[t] for t in cleaned)), 1), \
+                "what the planner charged"
         assert shard["covering_tests"] == len(cleaned)
         assert shard["runnable"] == sum(1 for m in result["mutants"] if m["outcome"] == "killed")

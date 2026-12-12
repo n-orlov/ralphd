@@ -337,6 +337,7 @@
     "tests/component/docs/test_mutation_plan.py": 0.57,
     "tests/component/docs/test_mutation_runtime.py": 1.17,
     "tests/component/docs/test_mutation_selection.py": 147.6,
+    "tests/component/docs/test_mutation_setup_estimate.py": 3.0,
     "tests/component/docs/test_no_rerun_allure_results.py": 4.02,
     "tests/component/docs/test_no_rerun_policy.py": 34.62,
     "tests/component/docs/test_node_health.py": 3.1,
@@ -1588,7 +1589,7 @@
     {
      "id": "component-31",
      "class": "light",
-     "recorded_seconds": 239.4,
+     "recorded_seconds": 242.4,
      "modules": [
       "tests/component/cli/test_cli_creds.py",
       "tests/component/cli/test_cli_resume_llm_wiring.py",
@@ -1601,6 +1602,7 @@
       "tests/component/docs/test_host_like_dev_layout_mechanics.py",
       "tests/component/docs/test_jenkinsfile_cps_safe.py",
       "tests/component/docs/test_mutation_pipeline.py",
+      "tests/component/docs/test_mutation_setup_estimate.py",
       "tests/component/engine/test_commit_hooks.py",
       "tests/component/engine/test_engine_exit_wait_wiring.py",
       "tests/component/engine/test_engine_finishing_state.py",

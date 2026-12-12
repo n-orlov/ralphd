@@ -29,6 +29,14 @@ UNIT_IMPORTS_PRICING = "from ralphd.engine import pricing\n\n\ndef test_x():\n  
 UNIT_IMPORTS_LOOP = "import ralphd.loop\n"
 
 
+@pytest.fixture(autouse=True)
+def _recorded_seconds_are_the_setup(monkeypatch):
+    """These cases state their setups as the recorded seconds of the covering tests, to pin how the planner
+    packs and splits. The ratio that turns recorded seconds into the setup estimate (`SETUP_CALIBRATION`) is
+    pinned, and the six areas planned with it, in test_mutation_setup_estimate.py."""
+    monkeypatch.setattr(mutation, "SETUP_CALIBRATION", 1.0)
+
+
 def _root(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     (root / "tests" / "data" / "layers").mkdir(parents=True)
