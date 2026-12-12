@@ -116,7 +116,7 @@ TREE_WIDE_ALLOWLIST = CLI_SCOPE_ALLOWLIST | frozenset({
     "test_reflect_tombstone_cleared.py",
     "test_rm_force_finishing_docs.py",
     "test_sibling_cleanup_job_safe.py",
-    "test_spec_cli_surface.py",
+    "test_command_surface.py",
     "test_status_health_infra_wait.py",
     "test_status_max_approaches.py",
     "test_steering_consumed_on_success.py",

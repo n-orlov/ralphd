@@ -96,7 +96,7 @@ def _without(section: str, needle: str) -> str:
 #
 # The block is prose about a mechanism whose every noun is a constant somewhere
 # in `cli/image.py`, `cli/main.py` or `engine/state.py` -- and none of those
-# nouns is a bare backticked `snake_case` word, so `test_docs_consistency`'s
+# nouns is a bare backticked `snake_case` word, so `conformance/test_name_claims.py`'s
 # identifier scan cannot see a single one of them. These checks read the code.
 # --------------------------------------------------------------------------
 
@@ -850,7 +850,7 @@ def test_the_run_detail_payload_shape_is_the_servers_own(tmp_path):
 #
 # Task 043e (#22): 043d documented the denominator in both hub sections and
 # nothing checked it -- the payload key is camelCase, so
-# `test_docs_consistency`'s backticked-identifier scan cannot see it, and
+# `conformance/test_name_claims.py`'s backticked-identifier scan cannot see it, and
 # reverting either sentence to its pre-v0.6 bare "approach" wording left every
 # SPEC-reading test green. These checks render the three cases through the hub
 # itself and hold the prose against what came back.

@@ -373,6 +373,46 @@ move never adds one. Draining the lists, onto a fake clock and out of nested col
 work. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned.
 
+### The document conformance family
+
+What a document says about the code is checked in one family,
+`tests/component/docs/conformance/`. `tests/doc_corpus.py` holds its machinery: a
+`Corpus` reads each checked document from disk, splits it into lines and
+collapses its whitespace at most once, and the session-scoped `corpus` fixture of
+`conformance/conftest.py` hands that one `Corpus` to every test, so adding a
+check on a document that is already read costs nothing to parse. A statement a
+document makes is a `Clause`: an id, the documents it reads, a check that returns
+the ways the statement is false, and (where an edit can break it) the edit that
+breaks it. Each module holds one parametrised test that runs every clause of one
+surface against the real documents, and one test that plants each clause's
+drift in an edited copy of its document (`Corpus.drifted`) and requires the
+failure to be an `AssertionError` that begins `conformance clause [<id>]` and
+names the documents, so a drifted sentence fails a test that names the clause it
+broke. The tree is never edited.
+
+* `test_command_surface.py`: the tutorial's steps and verbs, every `--flag` and
+  `ralphctl <verb> <action>` in `docs/cli.md`, the README, the tutorial, the agent
+  skill and the LLM-profile doc against the real argparse tree; SPEC 10.1's
+  command and action table, 10.2's `start` flags, 10.6's and 11.2's sort keys, the
+  preamble's module list and 6.2's `--model-for` row; the sibling-only cleanup
+  rule in every document that teaches it; and the four detail commands answering
+  from a run directory alone.
+* `test_name_claims.py`: the routes of `docs/api.md` and `docs/cli.md`, the
+  response fields of `docs/api.md`, every cited test file, every dotted
+  `ralphd.` code path and every backticked identifier against the code.
+* `test_stop_states.py`: the four stop states and the three status fields in the
+  sections and user docs that describe stopping, and the retired pause reasons
+  appearing only in SPEC 5.2's compatibility text.
+
+Each module also holds the table of planted texts that pin its checkers (a fake
+flag is reported, another program's flag is not read as ralphctl's, a denied flag
+is still checked where it is claimed), and each substantive clause fails an
+extractor that matches nothing. A new document-against-code check is a clause in
+the module of its surface; it is not a new module that parses the same document
+again. The modules that quote the wrong wording they exist to catch are left out
+of the identifier corpus by directory, so a quoted fake name is never read as a
+real one.
+
 ### The coverage floor
 
 `ci/coverage-floor.json` is the lowest line and branch coverage per area (the nine areas of the area
