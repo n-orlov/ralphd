@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests import tier_layers
+from tests import event_wait, tier_layers
 from tests.tier_layers import AREAS, LAYER_MARKERS, layout_problems
 
 pytest_plugins = ["pytester"]
@@ -390,10 +390,12 @@ def test_the_lane_markers_select_the_hand_marked_nodes_and_give_them_the_lane_bo
         "import sys\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"
         "from tests.conftest import pytest_collection_modifyitems  # noqa: F401\n")
+    # the lane's 1200 s, at the wait scale this session runs under (1 on a fast agent)
+    bound = 1200 * event_wait.wait_scale()
     for lane in ("docker", "browser", "nightly"):
         _plant(pytester.path, {f"tests/e2e/test_{lane}.py": (
             f"import pytest\n\n@pytest.mark.{lane}\ndef test_node(request):\n"
-            "    assert request.node.get_closest_marker('timeout').args == (1200,)\n")})
+            f"    assert request.node.get_closest_marker('timeout').args == ({bound!r},)\n")})
     _plant(pytester.path, {"tests/component/engine/test_plain.py": "def test_node():\n    pass\n"})
     base = ["-p", "no:cacheprovider", "-p", "no:xdist"]
 
