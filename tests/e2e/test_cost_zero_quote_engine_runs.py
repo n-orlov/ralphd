@@ -11,7 +11,7 @@ from ralphd.engine.state import (
 )
 from tests.flowlib import wait_engine_exit
 from tests.event_wait import scaled
-from tests.component.spend.test_cost_zero_quote import _FREE_MAP
+from tests.unit.test_cost_zero_quote import _FREE_MAP
 
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = pytest.mark.gate

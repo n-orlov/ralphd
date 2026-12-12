@@ -53,18 +53,21 @@ def _message(text: str, *, quoted: bool) -> dict:
 def _fake_wrapper(tmp_path: Path, messages: list[dict], *, linger: bool) -> Path:
     """An executable that ignores its argv, writes `worker-file.txt` in its
     cwd (the workspace), streams every message at once, and then lingers
-    (`linger`) the way a worker that is still going would."""
+    (`linger`) the way a worker that is still going would.
+
+    A lingering wrapper reads no clock and never exits by itself: it blocks in
+    `signal.pause()` until a signal ends it, so only the runner's kill stops it."""
     script = tmp_path / "fake-wrapper"
     script.write_text(
         f"#!{sys.executable}\n"
-        "import os, signal, sys, time\n"
+        "import signal, sys\n"
         "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
         "sys.stdin.read()\n"
         "open('worker-file.txt', 'w').write('edited before the cap\\n')\n"
         f"for line in {[json.dumps(m) for m in messages]!r}:\n"
         "    print(line, flush=True)\n"
-        f"if {linger!r}:\n"
-        "    time.sleep(3600)\n")
+        f"while {linger!r}:\n"
+        "    signal.pause()\n")
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     return script
 
@@ -87,13 +90,21 @@ def _stream(harness: str, count: int, *, claim_last: bool) -> list[dict]:
     return [_message(t, quoted=quoted) for t in texts]
 
 
+# The iteration timeout handed to the runner lies far past the outer bound, so
+# it never ends an iteration here: a run against a lingering wrapper returns
+# only through the spend kill, and a kill path that waited out the child would
+# hang until the outer `wait_for` failed the test.
+ITERATION_TIMEOUT_S = 3600
+OUTER_BOUND_S = 90
+
+
 def _run(runner, tmp_path: Path, harness: str, watch=None) -> IterationResult:
     itdir = tmp_path / "it"
     itdir.mkdir(exist_ok=True)
     kw = {"spend_watch": watch} if watch is not None else {}
     return asyncio.run(asyncio.wait_for(runner.run(
         "the prompt", itdir / "output.jsonl", model=MODELS[harness],
-        timeout_s=60, **kw), 90))
+        timeout_s=ITERATION_TIMEOUT_S, **kw), OUTER_BOUND_S))
 
 
 def _watch(events: list, caps: dict, hat: str = "worker",
@@ -122,7 +133,8 @@ def test_a_cap_crossed_on_the_third_message_stops_the_iteration_after_it(
     # $0.40 a message: $0.80 after two (under $1.00), $1.20 after three
     result = _run(runner, tmp_path, harness,
                   _watch(events, _caps(overall={"worker": 1.0})))
-    # a kill path that waited out the lingering child would run into the per-test bound
+    # the wrapper never exits by itself and the iteration timeout cannot fire
+    # in time: returning at all means the spend kill stopped the child
 
     # stopped after the third message: the fourth was never folded
     assert result.usage["output"] == 300_000

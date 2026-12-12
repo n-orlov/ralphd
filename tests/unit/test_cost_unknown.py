@@ -1,21 +1,18 @@
 """Unknown (unpriced) iteration cost instead of a silent $0 (task 049, #10).
 
-Unit tests drive `PiRunner._scan_line` over the exact NDJSON shapes pi emits;
-the black-box test runs the real engine with the stub `pi` reporting tokens
-and no `cost` block (STUB_UNPRICED_COUNT) and reads only run-dir files.
+These tests drive `PiRunner._scan_line` over the exact NDJSON shapes pi emits,
+in process; a real engine run with the stub `pi` reporting tokens and no `cost`
+block (STUB_UNPRICED_COUNT) is in tests/e2e/test_cost_unknown_engine_runs.py.
 """
 
 from __future__ import annotations
 
 import json
 
-
 from ralphd.engine.runner import IterationResult, PiRunner
 from tests.covers import covers
 
 pytestmark = covers("SPEC §8.6")
-
-__all__ = ["engine_factory"]
 
 
 def _line(usage: dict | None, *, text: str = "hi", stop: str | None = None) -> bytes:
@@ -114,9 +111,4 @@ def test_message_without_a_usage_block_keeps_zero_cost():
     usage = _scan(_line(None))
     assert usage["costUSD"] == 0
     assert "costPriced" not in usage
-
-
-# --- black box: the real engine over the real runner ---------------------
-
-
 

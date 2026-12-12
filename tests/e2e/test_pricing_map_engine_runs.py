@@ -7,7 +7,21 @@ import pytest
 from ralphd.engine.state import COST_UNAVAILABLE, format_cost
 from tests.flowlib import wait_engine_exit
 from tests.event_wait import scaled
-from tests.component.spend.test_pricing_map import MAP, ENGINE_EXIT_WAIT_S
+from tests.unit.test_pricing_map import MAP
+
+# Task cure-01-01 (requirement I): the one engine-exit wait in this module,
+# named once. The black-box node below drives a six-iteration `STUB_SLEEP`-less
+# stub run and needs 0.67 s of `call` time when it runs alone (measured at this
+# tree, `--durations`, both parametrizations 0.67 s) -- but its wait used to be
+# a bare `timeout=60`, and under `-n 8 --dist loadfile` that expired:
+# one red in the fast lane at code sha `f6781b15`, `--durations` recording
+# `60.00s call` plus the fixture's `10.00s teardown` to kill the child. Same
+# shape as the two engine-exit waits cured in `f6781b15` itself. 180 s is ~270x
+# what the node needs alone and still far inside the 20-minute ceiling this
+# run's rules put on any process wait, so a genuinely stuck engine still fails
+# here rather than hanging the lane -- and the assertion it guards (`== 0`, the
+# engine exiting cleanly) is untouched.
+ENGINE_EXIT_WAIT_S = 180
 
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = pytest.mark.gate

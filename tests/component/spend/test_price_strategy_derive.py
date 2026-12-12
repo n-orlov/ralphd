@@ -253,7 +253,7 @@ def test_price_strategy_none_output_is_byte_identical_to_pre_v06(
 
 def test_the_frozen_fixtures_really_are_what_the_old_code_path_produced():
     # The frozen strings above must equal what `PricingMap.from_config` alone
-    # (the pre-011 call site, still exercised by tests/test_pricing_map.py)
+    # (the pre-011 call site, still exercised by tests/unit/test_pricing_map.py)
     # produces -- otherwise the byte-equality test is only comparing task 011
     # with itself.
     for usage, cfg, frozen in ((ITER1_ZERO_QUOTE, {}, NONE_ZERO_QUOTE_NO_MAP),

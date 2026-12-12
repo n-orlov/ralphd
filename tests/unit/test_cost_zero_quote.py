@@ -1,4 +1,4 @@
-"""An implausible ZERO cost quote is unknown, never `$0.00` (task 049, v0.6).
+"""An implausible ZERO cost quote is unknown, never `$0.00` (task 049, v0.6), unit layer.
 
 Steering 001 of the v0.6 run corrected #14's premise with live evidence from
 this very repository's own self-development run: the AIGW/Bedrock route does
@@ -7,10 +7,10 @@ that as `costPriced: true` and rendered `$0.00, 506k tokens` for 505 628
 billed tokens. The verbatim payload is `_LIVE_ITERATION_USAGE` below and is
 used as the fixture everywhere in this file.
 
-What is pinned here:
+What is pinned here, in process:
 
 * `engine/state.is_zero_quote` / `cost_status` / `format_cost` -- one zero
-  quote is `unknown` on every surface, whatever marked it (unit);
+  quote is `unknown` on every surface, whatever marked it;
 * the run-level rollup shape (an **int** `0` with **no** `costStatus`, exactly
   what `/run/.../status.json` held) and `loop._merge_usage`'s verdict;
 * `runner._accumulate_cost` -- a zero quote is recorded like an absent one
@@ -18,9 +18,11 @@ What is pinned here:
   no-traffic sentinel is preserved byte-for-byte;
 * the DECLARED-free case -- `pricing.free` patterns, the only way a $0 over
   billable tokens survives as `$0.00` (never inferred from the zero itself);
-* the surfaces: `ralphctl status`, `ralphctl runs`, the hub's `costDisplay`;
-* the anomaly is reported through task 053's existing mechanism, not a
-  parallel one.
+* the status summary line, and the anomaly's notice (task 053's mechanism).
+
+`ralphctl status`, `ralphctl runs` and the hub's `costDisplay` are in
+tests/component/spend/test_cost_zero_quote_surfaces.py; a real engine run is in
+tests/e2e/test_cost_zero_quote_engine_runs.py.
 """
 
 from __future__ import annotations
@@ -28,12 +30,8 @@ from __future__ import annotations
 import json
 
 import pytest
-from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
-from tests.component.cli.test_cli_resume import _seed_run
-from tests.component.hub.test_cli_ui import _write_dead_run
 
 from ralphd.cli.main import _summarize_usage
-from ralphd.cli.ui_server import run_detail
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.pricing import PricingMap
 from ralphd.engine.runner import IterationResult, PiRunner
@@ -48,8 +46,6 @@ from ralphd.engine.state import (
 from tests.covers import covers
 
 pytestmark = covers("SPEC §8.6")
-
-__all__ = ["ctl", "engine_factory", "unix_sock"]
 
 # Verbatim from /run/ralphd/iterations/0001/meta.json of the v0.6 run
 # (steering 001): 505 628 billed tokens quoted at exactly $0, marked priced.
@@ -313,60 +309,14 @@ def test_a_fully_priced_rollup_is_unchanged():
                                       "costPriced": True})
     assert bucket == {"totalTokens": 110, "costUSD": 0.01}
 
-
 # --------------------------------------------------------------------------
-# the surfaces: `ralphctl status`, `ralphctl runs`, the hub
+# the status summary line `ralphctl status` prints
 # --------------------------------------------------------------------------
 
 def test_status_summary_never_prints_zero_dollars_for_the_live_rollup():
     summary = _summarize_usage(_LIVE_ROLLUP_USAGE)
     assert summary == ("unavailable, 1011k tokens (worker unavailable)")
     assert "$0.00" not in summary
-
-
-_BASE_STATUS = {
-    "state": "failed", "verdict": "unverified", "phase": "worker",
-    "approach": 1, "iterationsUsed": 4, "iterationsBudget": 25,
-    "startedAt": "2024-01-01T00:00:00Z", "schemaVersion": 1,
-}
-
-
-def test_ralphctl_status_and_runs_never_render_the_zero(ctl: Ctl):
-    rdir, _cdir = _seed_run(ctl, "tst-zeroquote")
-    (rdir / "status.json").write_text(json.dumps(
-        {**_BASE_STATUS, "runId": "tst-zeroquote", "usage": _LIVE_ROLLUP_USAGE}))
-    res = ctl.run("status", "tst-zeroquote")
-    assert res.returncode == 0, res.stderr
-    line = [ln for ln in res.stdout.splitlines() if ln.startswith("usage:")]
-    assert len(line) == 1 and COST_UNAVAILABLE in line[0], res.stdout
-    assert "$" not in line[0], line[0]
-    # `ralphctl runs` has no cost column, so it must not grow one by accident
-    res = ctl.run("runs")
-    assert res.returncode == 0, res.stderr
-    assert "$0.00" not in res.stdout and "$0.0000" not in res.stdout
-    # the raw contract is untouched: the honest zero stays on disk
-    res = ctl.run("--json", "status", "tst-zeroquote")
-    assert json.loads(res.stdout)["usage"]["costUSD"] == 0
-
-
-def test_hub_run_detail_ships_unavailable_for_the_live_rollup(tmp_path):
-    registry = tmp_path / "registry"
-    _write_dead_run(registry, "run-zeroquote", state="failed",
-                    usage=json.loads(json.dumps(_LIVE_ROLLUP_USAGE)))
-    usage = run_detail(registry, "run-zeroquote")["status"]["usage"]
-    assert usage["costDisplay"] == COST_UNAVAILABLE
-    assert usage["byPhase"]["worker"]["costDisplay"] == COST_UNAVAILABLE
-    assert usage["byApproach"]["1"]["costDisplay"] == COST_UNAVAILABLE
-    assert usage["costUSD"] == 0, "the raw quote is preserved as recorded"
-
-
-def test_hub_run_detail_still_ships_a_real_zero_for_a_declared_free_run(tmp_path):
-    registry = tmp_path / "registry"
-    _write_dead_run(registry, "run-free", state="succeeded",
-                    usage={"totalTokens": 900, "costUSD": 0.0,
-                           "costFree": True})
-    usage = run_detail(registry, "run-free")["status"]["usage"]
-    assert usage["costDisplay"] == "$0.0000"
 
 
 # --------------------------------------------------------------------------
@@ -380,13 +330,3 @@ def test_hub_run_detail_still_ships_a_real_zero_for_a_declared_free_run(tmp_path
 def test_the_notice_names_the_pricing_map_as_the_remedy():
     assert "`pricing:`" in COST_ZERO_QUOTE_NOTICE
     assert "artifacts/" not in COST_ZERO_QUOTE_NOTICE
-
-
-# --------------------------------------------------------------------------
-# black box: the real engine over a zero-quoting stub gateway
-# --------------------------------------------------------------------------
-
-
-
-
-

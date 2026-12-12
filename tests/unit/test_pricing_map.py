@@ -1,35 +1,28 @@
-"""Optional host-side pricing map (task 052, #10).
+"""The optional host-side pricing map's pure rules (task 052, #10), unit layer.
 
-Task 049 stopped reporting an unpriced iteration as `$0`; this task lets an
+Task 049 stopped reporting an unpriced iteration as `$0`; the pricing map lets an
 operator supply the missing rates themselves, which is the *only* way to get a
 real number for a gateway alias like `aigw-openai/gpt-5` (no upstream pricing
 table can know a model id that is local to one gateway).
 
 The load-bearing rule under test everywhere below: a derived cost is never
 conflated with a provider-reported one. It lives in its own `costDerivedUSD`
-field, carries its own marker, and renders with a `~ ... derived` mark on
-every surface -- and with no map configured, nothing changes at all (an
-unpriced iteration stays *unknown*).
+field, carries its own marker, and renders with a `~ ... derived` mark -- and
+with no map configured, nothing changes at all (an unpriced iteration stays
+*unknown*).
 
-Layers covered: the map itself (unit), the runner's accumulation over real pi
-NDJSON shapes, the bucket merge, the one shared formatter, `ralphctl status`,
-the hub payload, `GET /config`, `ralphctl start`'s job.yaml wiring, and a
-black-box engine run.
+Covered here, in process: the map itself (aliases, rates, derivation), the
+runner's accumulation over real pi NDJSON shapes, the bucket merge, the one
+shared formatter and the logs footer. The CLI, hub and config surfaces are in
+tests/component/spend/test_pricing_map_surfaces.py; a real engine run is in
+tests/e2e/test_pricing_map_engine_runs.py.
 """
 
 from __future__ import annotations
 
 import json
 
-import yaml
-from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
-from tests.component.cli.test_cli_resume import _seed_run
-from tests.component.hub.test_cli_ui import _write_dead_run
-
 from ralphd.cli.log_render import new_render_state, render_to_lines
-from ralphd.cli.main import _summarize_usage
-from ralphd.cli.ui_server import run_detail
-from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.pricing import PricingMap
 from ralphd.engine.runner import IterationResult, PiRunner
@@ -38,23 +31,6 @@ from ralphd.log_merge import boundary_line
 from tests.covers import covers
 
 pytestmark = covers("SPEC §7.3")
-
-__all__ = ["ctl", "engine_factory", "unix_sock"]
-
-
-# Task cure-01-01 (requirement I): the one engine-exit wait in this module,
-# named once. The black-box node below drives a six-iteration `STUB_SLEEP`-less
-# stub run and needs 0.67 s of `call` time when it runs alone (measured at this
-# tree, `--durations`, both parametrizations 0.67 s) -- but its wait used to be
-# a bare `timeout=60`, and under `-n 8 --dist loadfile` that expired:
-# one red in the fast lane at code sha `f6781b15`, `--durations` recording
-# `60.00s call` plus the fixture's `10.00s teardown` to kill the child. Same
-# shape as the two engine-exit waits cured in `f6781b15` itself. 180 s is ~270x
-# what the node needs alone and still far inside the 20-minute ceiling this
-# run's rules put on any process wait, so a genuinely stuck engine still fails
-# here rather than hanging the lane -- and the assertion it guards (`== 0`, the
-# engine exiting cleanly) is untouched.
-ENGINE_EXIT_WAIT_S = 180
 
 # The map used across the layers: one gateway alias family, one exact alias,
 # one pinned model and one family default.
@@ -264,29 +240,6 @@ def test_format_cost_marks_derived_money_and_never_hides_it_in_a_sum():
     # nothing derived, nothing known -> unchanged
     assert format_cost({"costStatus": "unknown"}) == COST_UNAVAILABLE
 
-
-def test_status_cli_summary_marks_derived_cost(ctl: Ctl):
-    usage = {"costDerivedUSD": 0.5, "costStatus": "derived", "totalTokens": 12_000,
-             "byPhase": {"worker": {"costDerivedUSD": 0.5, "costStatus": "derived"}}}
-    assert _summarize_usage(usage) == \
-        "~$0.50 derived, 12k tokens (worker ~$0.50 derived)"
-
-    rdir, _cdir = _seed_run(ctl, "tst-derived")
-    (rdir / "status.json").write_text(json.dumps(
-        {"runId": "tst-derived", "state": "succeeded", "verdict": "verified",
-         "phase": "review", "approach": 1, "iterationsUsed": 4,
-         "iterationsBudget": 25, "startedAt": "2024-01-01T00:00:00Z",
-         "schemaVersion": 1, "usage": usage}))
-    res = ctl.run("status", "tst-derived")
-    assert res.returncode == 0, res.stderr
-    line = [ln for ln in res.stdout.splitlines() if ln.startswith("usage:")]
-    assert len(line) == 1 and "derived" in line[0], res.stdout
-    # --json keeps the raw contract fields untouched
-    doc = json.loads(ctl.run("--json", "status", "tst-derived").stdout)
-    assert doc["usage"]["costDerivedUSD"] == 0.5
-    assert doc["usage"]["costStatus"] == "derived"
-
-
 def test_logs_footer_marks_derived_cost():
     meta = {"number": 2, "phase": "worker", "model": "aigw-openai/gpt-5",
             "approach": 1, "startedAt": "2024-01-01T00:00:00Z",
@@ -296,66 +249,3 @@ def test_logs_footer_marks_derived_cost():
     lines = render_to_lines(boundary_line(meta, "end"), tty=False,
                             state=new_render_state())
     assert "cost=~$0.02 derived" in "\n".join(lines)
-
-
-def test_hub_run_detail_marks_derived_cost(tmp_path):
-    registry = tmp_path / "registry"
-    _write_dead_run(registry, "run-derived", state="succeeded", usage={
-        "costDerivedUSD": 0.02, "costStatus": "derived", "totalTokens": 900,
-        "byPhase": {"worker": {"costDerivedUSD": 0.02, "costStatus": "derived"}},
-        "byApproach": {"1": {"costDerivedUSD": 0.02, "costStatus": "derived"}},
-    })
-    usage = run_detail(registry, "run-derived")["status"]["usage"]
-    assert usage["costDisplay"] == "~$0.0200 derived"
-    assert usage["byPhase"]["worker"]["costDisplay"] == "~$0.0200 derived"
-    assert usage["byApproach"]["1"]["costDisplay"] == "~$0.0200 derived"
-    assert usage["costDerivedUSD"] == 0.02  # raw fields untouched
-
-
-# --------------------------------------------------------------------------
-# config surfaces: GET /config and `ralphctl start`'s job.yaml
-# --------------------------------------------------------------------------
-
-def test_get_config_reports_the_configured_rates(tmp_path):
-    path = tmp_path / "job.yaml"
-    path.write_text("".join(f"{k}: {json.dumps(v)}\n"
-                            for k, v in {"run_id": "r", "pricing": MAP}.items()))
-    cfg = JobConfig.load(path)
-    assert cfg.effective()["pricing"]["models"]["openai/gpt-5"]["input"] == 1.25
-    # the shipped default is no map at all
-    assert JobConfig().effective()["pricing"] is None
-
-
-def test_env_override_supplies_a_map_without_a_job_yaml_edit(tmp_path, monkeypatch):
-    monkeypatch.setenv("RALPHD_PRICING", json.dumps(MAP))
-    cfg = JobConfig.load(tmp_path / "missing.yaml")
-    assert PricingMap.from_config(cfg.pricing).rate_for("aigw-openai/gpt-5")
-    monkeypatch.setenv("RALPHD_PRICING", "{not json")
-    assert JobConfig.load(tmp_path / "missing.yaml").pricing == {}
-
-
-def test_start_inlines_the_registry_pricing_map_into_job_yaml(ctl: Ctl):
-    (ctl.registry / "config.yaml").write_text(yaml.safe_dump({"pricing": MAP}))
-    res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
-                  "--run-id", "tst-pricing")
-    assert res.returncode == 0, res.stderr
-    job_yaml = ctl.registry / "configs" / "tst-pricing" / "job.yaml"
-    job = yaml.safe_load(job_yaml.read_text())
-    assert job["pricing"] == MAP
-    cfg = JobConfig.load(job_yaml)
-    assert PricingMap.from_config(cfg.pricing).rate_for("aigw-openai/gpt-5")
-
-
-def test_start_without_a_registry_pricing_map_writes_no_pricing_key(ctl: Ctl):
-    res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
-                  "--run-id", "tst-nopricing")
-    assert res.returncode == 0, res.stderr
-    job_yaml = ctl.registry / "configs" / "tst-nopricing" / "job.yaml"
-    assert "pricing" not in yaml.safe_load(job_yaml.read_text())
-    assert JobConfig.load(job_yaml).pricing == {}
-
-
-# --------------------------------------------------------------------------
-# black box: the real engine, unpriced stub traffic, a map in job.yaml
-# --------------------------------------------------------------------------
-

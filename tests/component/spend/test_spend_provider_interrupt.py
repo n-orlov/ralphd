@@ -48,8 +48,8 @@ def _run(runner, tmp_path: Path, watch=None):
     itdir.mkdir(exist_ok=True)
     kw = {"spend_watch": watch} if watch is not None else {}
     return asyncio.run(asyncio.wait_for(runner.run(
-        "the prompt", itdir / "output.jsonl", model=_MODEL, timeout_s=60,
-        **kw), 90))
+        "the prompt", itdir / "output.jsonl", model=_MODEL,
+        timeout_s=base.ITERATION_TIMEOUT_S, **kw), base.OUTER_BOUND_S))
 
 
 def _watch(events: list, caps: dict, *, hat: str = "worker",
@@ -73,7 +73,9 @@ def test_a_stream_crossing_the_provider_cap_on_its_third_message_is_interrupted_
     # cap sits on the provider alone: no hat cap and no total cap.
     result = _run(runner, tmp_path,
                   _watch(events, _caps(overall={_AIGW: 1.0})))
-    # a kill path that waited out the lingering child would run into the per-test bound
+    # the wrapper never exits by itself and the iteration timeout cannot fire
+    # in time (base.ITERATION_TIMEOUT_S): returning at all means the spend
+    # kill stopped the child
     assert result.usage["output"] == 300_000          # the fourth was never folded
     assert result.spend_interrupted is True
     assert result.timed_out is True and result.interrupted is True
