@@ -405,7 +405,10 @@ corpus served, or a document's shared line list, reaches the same function more
 than once. The watch is `doc_corpus.observing()`: while it runs, every served text
 and line list is counted each time a function of the test tree is handed one, and
 each time a library function or a `str` or `list` method runs on one in code that
-was not itself handed it. `parsed_lines` handing the list to its parse is one such
+was not itself handed it. A handoff is counted for every watched argument of the
+call, whichever position it holds and whether it is passed by keyword or inside
+`*args` or `**kwargs`, so two calls that share only their second line list hand
+that list twice. `parsed_lines` handing the list to its parse is one such
 handoff, so a direct call of a line-based extractor on `Corpus.lines(rel)` beside
 its cached parse, or two such calls, is reported as the list handed twice. The family's
 autouse fixture (`conformance/conftest.py`) holds every test under it except the

@@ -23,6 +23,7 @@ table at the bottom.
 from __future__ import annotations
 
 import argparse
+import difflib
 import functools
 import json
 import os
@@ -698,20 +699,87 @@ def _split_document_once(c: Corpus) -> None:
     _split_again(c.text(SPEC))
 
 
-# Repeats made BEFORE the guard is called, outside any clause: each call runs
-# twice, in two separate `observing()` blocks, and what the guard reports of
-# it. The shared line list of a document (`Corpus.lines`) is watched like a
-# text, so an extractor handed it twice is a repeat, by position or keyword.
+def _compare_heading_counts(reference: list[str], candidate: list[str]) -> int:
+    return (sum(line.startswith("#") for line in reference)
+            - sum(line.startswith("#") for line in candidate))
+
+
+def _heading_totals(*documents: list[str]) -> list[int]:
+    return [sum(line.startswith("#") for line in lines) for lines in documents]
+
+
+def _headings_by_name(**documents: list[str]) -> dict[str, int]:
+    return {name: sum(line.startswith("#") for line in lines)
+            for name, lines in documents.items()}
+
+
+def _cli_against_readme(c: Corpus) -> None:
+    _compare_heading_counts(c.lines("README.md"), c.lines(CLI_DOC))
+
+
+def _cli_against_spec(c: Corpus) -> None:
+    _compare_heading_counts(c.lines(SPEC), c.lines(CLI_DOC))
+
+
+def _cli_by_keyword_against_readme(c: Corpus) -> None:
+    _compare_heading_counts(reference=c.lines("README.md"), candidate=c.lines(CLI_DOC))
+
+
+def _cli_by_keyword_against_spec(c: Corpus) -> None:
+    _compare_heading_counts(candidate=c.lines(CLI_DOC), reference=c.lines(SPEC))
+
+
+def _spec_totalled_after_readme(c: Corpus) -> None:
+    _heading_totals(c.lines("README.md"), c.lines(SPEC))
+
+
+def _spec_totalled_after_cli(c: Corpus) -> None:
+    _heading_totals(c.lines(CLI_DOC), c.lines(SPEC))
+
+
+def _cli_named_with_readme(c: Corpus) -> None:
+    _headings_by_name(readme=c.lines("README.md"), cli=c.lines(CLI_DOC))
+
+
+def _cli_named_with_spec(c: Corpus) -> None:
+    _headings_by_name(spec=c.lines(SPEC), cli=c.lines(CLI_DOC))
+
+
+def _cli_matched_against_readme(c: Corpus) -> None:
+    difflib.SequenceMatcher(None, c.lines("README.md"), c.lines(CLI_DOC))
+
+
+def _cli_matched_against_spec(c: Corpus) -> None:
+    difflib.SequenceMatcher(None, c.lines(SPEC), c.lines(CLI_DOC))
+
+
+# Repeats made BEFORE the guard is called, outside any clause: each pair of
+# calls runs in two separate `observing()` blocks, and what the guard reports
+# of it (a single call is run twice). The shared line list of a document
+# (`Corpus.lines`) is watched like a text, so an extractor handed it twice is
+# a repeat -- by position or keyword, inside `*args` or `**kwargs`, and
+# whichever argument it is: two calls that share only their second list
+# still hand that list twice.
 _BEFORE_THE_GUARD = [
-    (_table_once, "SPEC.md ### 10.1 handed to _table_rows 2 times"),
-    (_split_section_once, "SPEC.md ### 10.1 handed to str.splitlines 2 times"),
-    (_find_in_text_once, "SPEC.md handed to findall 2 times"),
-    (_split_document_once, "SPEC.md handed to _split_again 2 times"),
-    (_cleanup_scan_once,
+    ((_table_once,), "SPEC.md ### 10.1 handed to _table_rows 2 times"),
+    ((_split_section_once,), "SPEC.md ### 10.1 handed to str.splitlines 2 times"),
+    ((_find_in_text_once,), "SPEC.md handed to findall 2 times"),
+    ((_split_document_once,), "SPEC.md handed to _split_again 2 times"),
+    ((_cleanup_scan_once,),
      "README.md lines handed to _run_label_only_cleanups 2 times"),
-    (_headings_once, "SPEC.md lines handed to _heading_lines 2 times"),
-    (_fences_by_keyword_once, "docs/cli.md lines handed to _fence_lines 2 times"),
-    (_count_in_lines_once, "SPEC.md lines handed to list.count 2 times"),
+    ((_headings_once,), "SPEC.md lines handed to _heading_lines 2 times"),
+    ((_fences_by_keyword_once,), "docs/cli.md lines handed to _fence_lines 2 times"),
+    ((_count_in_lines_once,), "SPEC.md lines handed to list.count 2 times"),
+    ((_cli_against_readme, _cli_against_spec),
+     "docs/cli.md lines handed to _compare_heading_counts 2 times"),
+    ((_cli_by_keyword_against_readme, _cli_by_keyword_against_spec),
+     "docs/cli.md lines handed to _compare_heading_counts 2 times"),
+    ((_spec_totalled_after_readme, _spec_totalled_after_cli),
+     "SPEC.md lines handed to _heading_totals 2 times"),
+    ((_cli_named_with_readme, _cli_named_with_spec),
+     "docs/cli.md lines handed to _headings_by_name 2 times"),
+    ((_cli_matched_against_readme, _cli_matched_against_spec),
+     "docs/cli.md lines handed to SequenceMatcher.__init__ 2 times"),
 ]
 _PLANTED_SPEC = "### 10.1 Commands\n\n| `start` | starts |\n"
 
@@ -760,17 +828,28 @@ def test_each_document_is_read_and_parsed_once(corpus):
     # both calls happen before `repeated_work` is called, outside any clause,
     # each in its own watch: the counts accumulate on the corpus, so the guard
     # still sees the pair; one call alone is no repeat
-    for call, reported in _BEFORE_THE_GUARD:
+    for calls, reported in _BEFORE_THE_GUARD:
+        first, second = calls * 2 if len(calls) == 1 else calls
         planted = Corpus(overrides={SPEC: _PLANTED_SPEC})
-        for _ in range(2):
+        for call in (first, second):
             with observing():
                 call(planted)
         found = repeated_work([], planted)
         assert any(f.startswith(reported) for f in found), (reported, found)
+        # the list the two calls do not share is handed once: no repeat
+        assert len([f for f in found if "handed" in f]) == 1, (reported, found)
         once = Corpus(overrides={SPEC: _PLANTED_SPEC})
         with observing():
-            call(once)
-        assert not [f for f in repeated_work([], once) if "handed" in f], call
+            first(once)
+        assert not [f for f in repeated_work([], once) if "handed" in f], first
+    # one call handed the same two lists twice hands each of them twice
+    both = Corpus(overrides={SPEC: _PLANTED_SPEC})
+    for _ in range(2):
+        with observing():
+            _cli_against_spec(both)
+    assert {f for f in repeated_work([], both) if "handed" in f} >= {
+        "SPEC.md lines handed to _compare_heading_counts 2 times outside one cached parse",
+        "docs/cli.md lines handed to _compare_heading_counts 2 times outside one cached parse"}
     # a direct extraction from the line list on top of the cached parse is
     # the same repeat: the parse's own handoff is counted once, this is twice
     cached = Corpus()

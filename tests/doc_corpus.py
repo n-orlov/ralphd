@@ -13,7 +13,8 @@ ask for it. `Corpus.reads` and `Corpus.parses` count both, and `repeated_work`
 is the check that holds every surface's clauses to it: besides those counters it
 watches every text the corpus serves (a document or a section) and every
 document's shared line list (`Corpus.lines`), and counts each time a function of
-the test tree is handed one, or a library call or a `str`/`list` method runs on
+the test tree is handed one (as any argument of the call: each watched argument
+is a handoff of its own), or a library call or a `str`/`list` method runs on
 one outside such a function. A parse that runs outside the cache,
 or a helper that two cached parses both run on the same section, is counted
 twice and reported.
@@ -212,32 +213,43 @@ _TEST_TREE = str(REPO_ROOT / "tests")
 _ARGNAMES: dict[object, tuple[str, ...]] = {}
 
 
-def _handed(frame, served: dict[int, tuple[str, object]]) -> tuple[str, object] | None:
-    """The served text or line list a frame was called with as an argument, if any."""
+def _handed(frame, served: dict[int, tuple[str, object]]) -> list[tuple[str, object]]:
+    """Every served text or line list a frame was called with as an argument,
+    each once: by position, by keyword, inside `*args` or inside `**kwargs`,
+    and whichever argument it is -- a call handed two watched lists counts as
+    a handoff of each."""
     code = frame.f_code
     names = _ARGNAMES.get(code)
     if names is None:
         names = _ARGNAMES[code] = code.co_varnames[
             :code.co_argcount + code.co_kwonlyargcount
-            + bool(code.co_flags & inspect.CO_VARARGS)]
+            + bool(code.co_flags & inspect.CO_VARARGS)
+            + bool(code.co_flags & inspect.CO_VARKEYWORDS)]
     if not names:
-        return None
+        return []
     local = frame.f_locals
+    found: dict[int, tuple[str, object]] = {}
     for name in names:
         values = local.get(name)
-        for value in values if isinstance(values, tuple) else (values,):
+        if isinstance(values, tuple):
+            pass
+        elif isinstance(values, dict) and code.co_flags & inspect.CO_VARKEYWORDS \
+                and name == names[-1]:
+            values = tuple(values.values())
+        else:
+            values = (values,)
+        for value in values:
             if isinstance(value, (str, list)) and id(value) in served \
                     and served[id(value)][1] is value:
-                return served[id(value)]
-    return None
+                found[id(value)] = served[id(value)]
+    return list(found.values())
 
 
 def _inside_a_function_handed(frame, text: object, served) -> bool:
     """Whether `frame` or a caller of it is a function that was handed `text`."""
     while frame is not None:
         if frame.f_code not in _CORPUS_CODE:
-            got = _handed(frame, served)
-            if got is not None and got[1] is text:
+            if any(got[1] is text for got in _handed(frame, served)):
                 return True
         frame = frame.f_back
     return False
@@ -253,12 +265,11 @@ def _on_call(frame) -> None:
         return
     for corpus in tuple(_LIVE):
         served = corpus._served
-        got = _handed(frame, served)
-        if got is None:
-            continue
-        if code.co_filename.startswith(_TEST_TREE) or \
-                not _inside_a_function_handed(frame.f_back, got[1], served):
-            corpus.handed[(got[0], code.co_qualname)] += 1
+        in_tests = code.co_filename.startswith(_TEST_TREE)
+        for label, value in _handed(frame, served):
+            if in_tests or \
+                    not _inside_a_function_handed(frame.f_back, value, served):
+                corpus.handed[(label, code.co_qualname)] += 1
 
 
 def _on_c_call(frame, name: str, owner: object) -> None:
