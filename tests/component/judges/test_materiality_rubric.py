@@ -26,8 +26,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
 from ralphd.engine import findings
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
@@ -415,7 +413,3 @@ def test_the_engine_call_site_emits_a_log_event_for_an_unresolvable_reference(
     assert any(e.get("type") == "log"
                and "docs/does-not-exist.md" in e.get("message", "")
                for e in events)
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))

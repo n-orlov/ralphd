@@ -21,6 +21,7 @@ from ralphd.engine import state
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.event_wait import tick
 from tests.conftest import scripted_supervisor
 
 TASK_1 = "001"
@@ -119,7 +120,7 @@ async def _drive(sup):
         status = sup.run.read_status()
         if status.get("state") in ("paused", "awaiting_input"):
             seen.append(status)
-        await asyncio.sleep(0.005)
+        await tick(0.005)
     return await asyncio.wait_for(task, 30.0), seen
 
 

@@ -37,6 +37,7 @@ import pytest
 
 import json
 
+from tests.event_wait import scaled
 from tests.flowlib import (assert_step_sequence, events_of, flow_steps,
                                  status, wait_engine_exit)
 
@@ -52,7 +53,8 @@ REMEDY = ("mock the vault client and assert the call shape instead. Done "
           "when: the vault client call shape is asserted by a mock.")
 
 
-pytestmark = pytest.mark.usefixtures("require_stub_pi")
+# the gate runs these nodes, as it ran them below e2e
+pytestmark = [pytest.mark.gate, pytest.mark.usefixtures("require_stub_pi")]
 
 
 def _petition_run(engine_factory, run_id: str, adjudications: list[dict]):
@@ -129,7 +131,7 @@ def test_a_declared_petition_is_filed_and_a_refuted_ruling_is_written_back(
         engine_factory):
     run = _petition_run(engine_factory, "flow-petition-refuted", [
         {"obligation": OBLIGATION, "adjudication": "REFUTED", "remedy": REMEDY}])
-    assert wait_engine_exit(run, timeout=60) == 0, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 0, (
         "flow petition REFUTED: the engine did not exit 0")
 
     assert_step_sequence(flow_steps(run), PETITION_PATH_STEPS,
@@ -170,7 +172,7 @@ def test_a_declared_petition_confirmed_becomes_a_run_scope_exemption(
         engine_factory):
     run = _petition_run(engine_factory, "flow-petition-confirmed", [
         {"obligation": OBLIGATION, "adjudication": "CONFIRMED"}])
-    assert wait_engine_exit(run, timeout=60) == 0, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 0, (
         "flow petition CONFIRMED: the engine did not exit 0")
 
     assert_step_sequence(flow_steps(run), PETITION_PATH_STEPS,

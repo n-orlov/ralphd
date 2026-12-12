@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
 
 from ralphd.engine import findings, loop as loop_mod
@@ -66,11 +65,19 @@ def _write_tasks(run: RunDir) -> None:
     ]})
 
 
-_supervisor = lambda root, run_id, **cfg: make_supervisor(
-    root, **{"run_id": run_id, "workspace": "ws", "iterations": 8, "max_approaches": 3,
-    "vigilant": False, "on_complete": "exit", "infra_retry_backoff_s": [0.0],
-    "infra_retry_backoff_max_s": 0.0, "infra_outage_budget_s": 1000.0,
-    "no_backoff": False, "real_sleep": True, **cfg})
+# The engine's wall clock for every supervisor below: a fixed instant, so the 60 min expiry of a park is
+# measured against a clock the test moves and never against the host's.
+NOW = 1_800_000_000.0
+
+
+def _supervisor(root, run_id, **cfg):
+    sup = make_supervisor(
+        root, **{"run_id": run_id, "workspace": "ws", "iterations": 8, "max_approaches": 3,
+                 "vigilant": False, "on_complete": "exit", "infra_retry_backoff_s": [0.0],
+                 "infra_retry_backoff_max_s": 0.0, "infra_outage_budget_s": 1000.0,
+                 "no_backoff": False, "real_sleep": True, **cfg})
+    sup._now_epoch = lambda: NOW
+    return sup
 
 
 def _pause_via_incurable_rejection(root: Path) -> LoopSupervisor:
@@ -215,7 +222,7 @@ def test_a_restart_over_an_expired_park_takes_the_timeout_outcome_not_a_rejudge(
     monkeypatch.setattr(loop_mod, "CONFIG_DIR", cdir)
 
     sup2 = _supervisor(root, "task007-resume", status=None, max_approaches=1)
-    sup2._now_epoch = lambda: time.time() + 2 * 3600   # past the 60 min expiry
+    sup2._now_epoch = lambda: NOW + 2 * 3600   # past the 60 min expiry
     calls = []
 
     async def _no_judge_runs(prompt, transcript, **kw):

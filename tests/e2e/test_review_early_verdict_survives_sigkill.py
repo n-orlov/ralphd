@@ -25,14 +25,20 @@ import signal
 import time
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine.state import REVIEW_EARLY_VERDICT_FILE
+from tests.event_wait import scaled
 from tests.flowlib import wait_engine_exit
 
 __all__ = ["engine_factory"]
 
+# the gate runs these nodes, as it ran them below e2e
+pytestmark = [pytest.mark.gate, pytest.mark.usefixtures("require_stub_pi")]
+
 
 def _wait_for(predicate, timeout=30, interval=0.02):
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while time.time() < deadline:
         result = predicate()
         if result:
@@ -90,16 +96,14 @@ def test_the_early_verdict_survives_a_sigkill_of_the_review_iteration(
 
     # the checkpoint's own bounded, fixed key set, written before the kill.
     before = json.loads(checkpoint_path.read_text())
-    assert before["verdict"] == "verified"
-    assert before["reason"] == "all requirements checked, cheapest-first"
-    assert before["findingsPath"] == "review-findings.md"
-    assert before["approach"] == 1
+    assert (before["verdict"], before["reason"], before["findingsPath"], before["approach"]) == (
+        "verified", "all requirements checked, cheapest-first", "review-findings.md", 1)
     assert set(before) == {"approach", "verdict", "reason", "findingsPath",
                            "recordedAt"}
 
     pid = e1.proc.pid
     os.kill(pid, signal.SIGKILL)
-    wait_engine_exit(e1, timeout=10)
+    wait_engine_exit(e1, timeout=scaled(10))
     assert e1.proc.returncode is not None and e1.proc.returncode != 0
 
     crashed_meta = json.loads(
@@ -125,7 +129,7 @@ def test_the_early_verdict_survives_a_sigkill_of_the_review_iteration(
         stub_env={"STUB_TASKS": "1", "STUB_SLEEP": "0"},
     )
     assert e2.run_dir == e1.run_dir
-    assert wait_engine_exit(e2, timeout=60) == 0
+    assert wait_engine_exit(e2, timeout=scaled(60)) == 0
     status = json.loads((e2.run_dir / "status.json").read_text())
     assert status.get("state") == "succeeded"
 
@@ -144,7 +148,7 @@ def test_a_refused_review_tool_call_never_lands_a_checkpoint(
         stub_env={"STUB_TASKS": "1", "STUB_SLEEP": "0",
                   "STUB_REVIEW_TOOL_CALLS": review_calls},
     )
-    assert wait_engine_exit(e1, timeout=60) == 0
+    assert wait_engine_exit(e1, timeout=scaled(60)) == 0
     responses_path = e1.run_dir / ".stub-review-tool-responses.json"
     responses = json.loads(_wait_for(lambda: responses_path.exists() and
                                      responses_path.read_text(), timeout=30))

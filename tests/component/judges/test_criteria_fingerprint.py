@@ -15,6 +15,9 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from tests.conftest import supervisor_factory
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.4")
 
 
 # The shared harness (tests/conftest.py, G.1).

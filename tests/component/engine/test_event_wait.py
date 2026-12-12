@@ -7,6 +7,7 @@ shows up as fake time spent past the event.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import importlib.util
 import os
@@ -18,6 +19,7 @@ from tests.event_wait import (
     BASE_BOUND_S,
     SCALE_ENV,
     scaled,
+    tick,
     wait_bound,
     wait_for_event,
 )
@@ -55,6 +57,16 @@ def test_the_helper_returns_at_its_event_and_not_at_its_deadline():
     spent = clock.now - started
     assert spent < 3.0 + event_wait.POLL_INTERVAL_S + 1e-6, spent
     assert spent < wait_bound() / 10, "waited out (a large part of) the bound"
+
+    # the async twin, `tick`, is one pause of the interval it is given, on the sleep it is given
+    paused: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        paused.append(seconds)
+
+    asyncio.run(tick(sleep=fake_sleep))
+    asyncio.run(tick(0.005, sleep=fake_sleep))
+    assert paused == [event_wait.POLL_INTERVAL_S, 0.005]
 
 
 def test_an_event_that_is_already_there_costs_no_wait():

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -26,6 +25,7 @@ from ralphd.cli import main as cli_main
 from ralphd.engine import state
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.event_wait import EXPIRED_DEADLINE, tick
 from tests.conftest import scripted_supervisor
 
 TASK_1 = "001"
@@ -72,7 +72,7 @@ def _gate_truncated(sup, prompt=""):
 
 def _gate_truncated_past_the_deadline(sup, prompt=""):
     """A truncated reply that lands after the run's wall clock is spent."""
-    sup.deadline = time.monotonic() - 1.0
+    sup.deadline = EXPIRED_DEADLINE
     return _gate_truncated(sup, prompt)
 
 
@@ -101,7 +101,7 @@ async def _drive(sup) -> tuple[str, list[dict]]:
         status = sup.run.read_status()
         if status.get("state") in ("paused", "awaiting_input"):
             seen.append(status)
-        await asyncio.sleep(0.005)
+        await tick(0.005)
     return await asyncio.wait_for(task, 30.0), seen
 
 

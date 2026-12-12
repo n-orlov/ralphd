@@ -35,6 +35,7 @@ import pytest
 from ralphd.engine import runner as runner_mod
 from ralphd.engine import state
 from ralphd.engine.runner import IterationResult, PiRunner
+from tests.event_wait import tick
 from tests.conftest import sigint_default_for_children
 from tests.component.judges.test_phase_gate_cure import (
     _cure_ids,
@@ -489,7 +490,7 @@ def _captured(kind: str) -> IterationResult:
             transcript = root / "output.jsonl"
             while not (transcript.exists()
                        and "message_end" in transcript.read_text()):
-                await asyncio.sleep(0.02)
+                await tick(0.02)
             assert runner.interrupt() is True
         return await task
 
@@ -846,7 +847,7 @@ def test_a_parked_phase_is_answered_through_the_dispatch_loop(tmp_path):
                 assert question["planPhase"] == "one"
                 sup.answer(waive=[f["id"] for f in question["findings"]])
                 answered = True
-            await asyncio.sleep(0.005)
+            await tick(0.005)
         assert answered
         return await job
 

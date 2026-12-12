@@ -32,7 +32,7 @@ from ralphd.engine import findings, transitions
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
-from tests.event_wait import scaled
+from tests.event_wait import scaled, tick
 
 FAKE_NOW = 1_800_000_000.0
 HEAD = "a" * 40
@@ -280,7 +280,7 @@ def test_an_answer_with_nothing_changed_re_parks_the_final_peer_gate(tmp_path):
     async def answer_the_park():
         parked = asyncio.ensure_future(sup._step_paused())
         for _ in range(200):
-            await asyncio.sleep(0.01)
+            await tick(0.01)
             if sup.run.read_status().get("state") == "awaiting_input":
                 break
         sup.answer()

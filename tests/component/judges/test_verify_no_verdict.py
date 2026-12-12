@@ -44,6 +44,9 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import supervisor_with_runner
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.4")
 
 
 # -- scaffolding -----------------------------------------------------------

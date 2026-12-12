@@ -145,8 +145,3 @@ def test_skipped_is_never_offered_as_a_petition_resolution_and_no_petitioned_to_
         "petitioned", "skipped", vigilant=True)
     assert not transitions.is_legal_task_status_transition(
         "petitioned", "skipped", vigilant=False)
-
-
-if __name__ == "__main__":
-    import pytest
-    raise SystemExit(pytest.main([__file__, "-q"]))

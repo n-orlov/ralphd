@@ -209,7 +209,3 @@ def test_step_worker_dispatches_adjudication_not_a_no_task_worker_iteration(tmp_
 
     final = sup.run.read_tasks()["tasks"][0]
     assert final["status"] == "petitioned"
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))

@@ -23,10 +23,11 @@ sleeps for real.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TypeVar
 
 T = TypeVar("T")
@@ -34,6 +35,13 @@ T = TypeVar("T")
 BASE_BOUND_S = 60.0
 POLL_INTERVAL_S = 0.05
 SCALE_ENV = "RALPHD_TEST_WAIT_SCALE"
+
+# A job deadline that has already passed, as plain numbers, for a test that hands the engine a spent
+# wall clock without reading the clock itself. `LoopSupervisor.deadline` is a `time.monotonic()` value
+# (seconds since boot, so always above this one) and `_deadline_epoch` its wall-clock twin (seconds
+# since 1970, so always above this one).
+EXPIRED_DEADLINE = 0.0
+EXPIRED_DEADLINE_EPOCH = 1.0
 
 # What CI (or the developer) started pytest with, taken before any fixture can drop it.
 # Taken ONCE per module object: `importlib.reload` re-runs this file in the same namespace,
@@ -108,3 +116,17 @@ def settle(seconds: float, *, sleep: Callable[[float], None] = time.sleep) -> No
     (the fake-clock ratchet) and the unit boundary has one clock adapter to allow.
     """
     sleep(seconds)
+
+
+async def tick(
+    seconds: float = POLL_INTERVAL_S,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """One poll interval of an async test that watches a task from the outside.
+
+    The loop that polls a run's status while the run's own task makes progress has no event
+    to await, so its pause is this one. It lives here, with the other real-clock reads, so a
+    test module below e2e carries no `asyncio.sleep` of its own (the fake-clock ratchet).
+    """
+    await sleep(seconds)

@@ -1,5 +1,1 @@
 tests/component/engine/test_transitions.py
-tests/component/judges/test_materiality_rubric.py
-tests/component/judges/test_petition_deadlock_adjudication.py
-tests/component/judges/test_petition_hold_bound.py
-tests/component/judges/test_petition_hold_report.py

@@ -7,7 +7,6 @@ SPEC §4  # area: engine
 SPEC §4.1  # area: engine
 SPEC §4.2  # area: engine
 SPEC §4.3  # area: engine
-SPEC §4.4  # area: judges
 SPEC §4.5  # area: spend
 SPEC §4.6  # area: engine
 SPEC §4.7  # area: install

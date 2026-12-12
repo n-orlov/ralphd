@@ -60,7 +60,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
-from tests.event_wait import scaled
+from tests.event_wait import scaled, tick
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VERDICT_GATE_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "verdict_gate.md"
@@ -925,7 +925,7 @@ async def _drive_until_parked(sup: LoopSupervisor) -> None:
         while not task.done():
             if sup.run.read_status().get("state") == "awaiting_input":
                 break
-            await asyncio.sleep(0.01)
+            await tick(0.01)
     except BaseException:
         task.cancel()
         raise

@@ -104,11 +104,6 @@ tests/component/install/test_image_dockerfile.py
 tests/component/install/test_image_packaged_inputs.py
 tests/component/install/test_image_recorded.py
 tests/component/install/test_skills_api.py
-tests/component/judges/test_flow_peer_gates.py
-tests/component/judges/test_flow_petition_adjudication.py
-tests/component/judges/test_flow_review_replan_pause.py
-tests/component/judges/test_flow_validation_ladder.py
-tests/component/judges/test_review_early_verdict_survives_sigkill.py
 tests/component/spend/test_budget_spend.py
 tests/component/spend/test_cost_unknown.py
 tests/component/spend/test_cost_zero_quote.py
@@ -130,8 +125,13 @@ tests/e2e/test_control_plane_auth_docker.py
 tests/e2e/test_docker_sibling_e2e.py
 tests/e2e/test_engine_uid_config_owner_mismatch_docker.py
 tests/e2e/test_engine_uid_docker.py
+tests/e2e/test_flow_peer_gates.py
+tests/e2e/test_flow_petition_adjudication.py
+tests/e2e/test_flow_review_replan_pause.py
+tests/e2e/test_flow_validation_ladder.py
 tests/e2e/test_hub_rule_browser.py
 tests/e2e/test_llm_header_visibility_browser.py
+tests/e2e/test_review_early_verdict_survives_sigkill.py
 tests/e2e/test_root_owned_record_operability_docker.py
 tests/e2e/test_steer_docker.py
 tests/e2e/test_stub_claude.py

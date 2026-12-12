@@ -439,7 +439,7 @@ Everything host-side lives under one directory, `~/.ralphd/`, overridable in ful
 │   ├── events.jsonl             # append-only event log, also fed to GET /events
 │   ├── iterations/NNNN/{meta.json,output.jsonl}
 │   ├── approaches/ · artifacts/ · steering/{NNN-*.md,.consumed.json} · waivers/NNN.json
-│   ├── vigilant-verified.json   # engine-owned record of tasks that passed verify
+│   ├── vigilant-verified.json   # legacy (pre-0.9) record, read once by the migration, never written
 │   ├── operator-termination.json# durable record of an operator abort/stop
 │   ├── auto-resume.json         # crash-loop guard: attempts, lastAt, maxAttempts
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
@@ -1755,16 +1755,21 @@ endless loop.
 ### 4.4 Vigilant mode
 
 Vigilant mode (`vigilant: true`) inserts an independent `verify` iteration per
-completed task: after each worker iteration the supervisor lists every task
-currently `completed` that is not in `vigilant-verified.json` and runs one
-`verify` iteration for each, budget permitting.
+completed task: after each worker iteration the supervisor relabels every task
+still `completed` to `awaiting-validation`
+(`_relabel_vigilant_claims()`) and runs one `verify` iteration for each task at
+`awaiting-validation`, budget permitting.
 
-`vigilant-verified.json` is engine-owned and never touched by the agent. A
+The verified record is the task itself: `_verify_task()` writes `validated` to
+`tasks.json`, never the agent, and there is no second file to keep in sync. A
 per-process before/after diff of `tasks.json` cannot tell "still `completed`
 because it was already verified" from "still `completed` because the previous
 process was killed between the worker iteration and its verify iteration"; the
-disk record survives crash and resume, so a missed verification is never skipped
-forever.
+status on disk can, so a task left at `awaiting-validation` is verified by the
+next process and a missed verification is never skipped forever. A run
+directory that predates this keeps its `vigilant-verified.json`, which
+`RunDir.migrate_legacy_vigilant_verified()` folds into task statuses and nothing
+writes again.
 
 **A plan phase is due when all its tasks are terminal (PRD v0.37 requirement
 B.4, #313).** On a phased plan `state.phase_is_due(data, phase_id)` is true when
@@ -1780,21 +1785,6 @@ the phase is due as soon as every task is. A phase whose tasks `failed`, were
 `skipped` or `petitioned` is still due: the phase review judges the phase, and a
 failed task does not reject it automatically. A phase whose gate is `reviewing`
 or `passed`, a phase with no task, and an unphased plan are never due.
-
-**The gate warns when it goes quiet (task 026, requirement N carried from the
-closed #29).** A verified-task record that wrongly claims a completed task is
-verified makes `pending_verify` compute empty, and an engine that just keeps
-running worker iterations looks — from `ralphctl status` and the event stream —
-exactly like a run with nothing left to verify. #29's colliding keys were silent
-for 17 consecutive iterations of a real run. So the first time a worker
-iteration finds the gate empty while some currently-`completed` task was never
-verified *by this process*, the supervisor emits one `log` event at level
-`warning` (`_warn_if_verify_gate_empty()`) naming those task ids and the
-approach. Exactly once per engine process, not per iteration: the condition
-holds for every remaining worker iteration, so repeating it would bury the run's
-real events. A legitimate resume has the same shape (an earlier process did the
-verifying), so the message states both explanations and which one this process's
-own history supports — it is a tripwire, not a verdict.
 
 Task-failure bookkeeping, all in `_verify_task()`:
 
@@ -3355,7 +3345,7 @@ strictly append-only.
 ├── petitions.md             # RUN-scope impossibility-petition filings/adjudications, never a workspace file (task 065, requirement N.6, #150)
 ├── approach-metadata.json   # engine-owned per-approach judge verdicts: review/verdictGate, each with explicit blocking+residual arrays, written as the judge runs, survives approach archiving (task 035, requirement B.1)
 ├── cure-lineage.json        # run-scope, disk-backed ledger appended for every `state.insert_cure_tasks` caller that inserts at least one cure task -- a granted cure pass or a REFUTED-petition remedy insertion alike -- one entry per call, its own findings-to-cure-task-id map, `kind` (`"granted"` or `"remedy"`, cure-01-01/VG-01: only a `"granted"` entry is a genuine cure pass, and confirmation review, its listed ids and its targeted-root set all key on the most recent one of those, never a later `"remedy"` entry) and pre_cure_head, survives approach archiving and a resume (v0.27 requirement B.5 foundation, #274)
-├── vigilant-verified.json   # engine-owned ids of tasks that passed verification
+├── vigilant-verified.json   # legacy (pre-0.9) record, read once by the migration, never written
 ├── operator-termination.json # the operator's abort/stop intent (§4.6), when recorded -- archived on resume (below), never carried forward
 ├── auto-resume.json         # host-side crash-loop guard bookkeeping
 ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)

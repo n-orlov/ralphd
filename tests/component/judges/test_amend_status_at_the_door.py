@@ -29,7 +29,7 @@ from ralphd.engine import loop as loop_mod
 from ralphd.engine.state import (AMENDMENT_REFUSED_EVENT, atomic_write_json,
                                  outstanding_refused_rulings, write_amendment)
 from tests.conftest import make_supervisor
-from tests.event_wait import scaled
+from tests.event_wait import scaled, wait_for_event
 
 RUN = "tst-door"
 ILLEGAL_REASON = "illegal transition"
@@ -133,8 +133,6 @@ class _RealEngine:
                  pre_cure=None):
         import asyncio
         import threading
-        import time
-
         import uvicorn
 
         from ralphd.engine.api import create_app
@@ -164,10 +162,9 @@ class _RealEngine:
             target=lambda: asyncio.run(self.server.serve(sockets=[self._sock])),
             daemon=True)
         self._thread.start()
-        deadline = time.time() + 5
-        while not getattr(self.server, "started", False):
-            assert time.time() < deadline, "engine API never came up"
-            time.sleep(0.01)
+        wait_for_event(lambda: getattr(self.server, "started", False) or None,
+                       what="engine API never came up", bound=scaled(5),
+                       interval=0.01)
 
     def point_host_at_it(self, rdir: Path):
         (rdir / "host.json").write_text(json.dumps(

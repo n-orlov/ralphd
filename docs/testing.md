@@ -375,7 +375,10 @@ into an in-process call or onto the hermetic fixture, and a test that needs a re
 sleep or ambient state moves to `tests/e2e/` (a `STUB_*` entry that moves there is renamed in the
 allowlist and the seed, since that ratchet scans every layer). The engine's and the CLI's entries are
 left. Real-clock reads that a test needs on purpose go through the clock adapter
-(`tests/event_wait.py`), which is not a test module and so is not scanned.
+(`tests/event_wait.py`), which is not a test module and so is not scanned: `wait_for_event` and `settle`
+for a sync test, `tick` for the poll interval of an async test that watches a task from outside, and
+`EXPIRED_DEADLINE` and `EXPIRED_DEADLINE_EPOCH` for a test that hands the engine a job deadline already
+spent (plain numbers below any real clock reading, so the test reads no clock).
 
 ### The document conformance family
 
@@ -1446,23 +1449,24 @@ Deleting or loosening the assertion is not on that list.
 
 ### The stub-`pi` flow lane (the `test_flow_*.py` modules)
 
-The flow modules requirement G.5 asks for are `test_flow_*.py` modules, are
-component tests that spawn a real engine, and each has to
-stay under 20 s serial. The ones the area table places in `engine`, `judges` and
-`spend` live under `tests/component/<area>/` and ask for the stub-`pi` precondition
+The flow modules requirement G.5 asks for are `test_flow_*.py` modules, spawn a real engine, and each has to
+stay under 20 s serial. The ones the area table places in `engine` and `spend` live under
+`tests/component/<area>/` and ask for the stub-`pi` precondition
 (`require_stub_pi` in `tests/conftest.py`) through `pytestmark`, as does the hub flow (`tests/component/hub/test_flow_hub_live.py`); the
-reading and assertion helpers are `tests/flowlib.py`.
+flows of the judges live under `tests/e2e/`, where a module that needs a real engine process and the
+stub-`pi` binary belongs, and carry `gate` besides, so the gate runs them. The reading and assertion helpers
+are `tests/flowlib.py`.
 Measured serially in this container, one module per invocation
 (`.venv/bin/python -m pytest -q <module path>`):
 
 | module | wall clock |
 |---|---|
 | `tests/component/engine/test_flow_happy_path.py` | 1.41 s |
-| `tests/component/judges/test_flow_review_replan_pause.py` | 2.40 s |
-| `tests/component/judges/test_flow_petition_adjudication.py` | 1.40 s |
+| `tests/e2e/test_flow_review_replan_pause.py` | 2.40 s |
+| `tests/e2e/test_flow_petition_adjudication.py` | 1.40 s |
 | `tests/component/engine/test_flow_cure_pass.py` | 1.59 s |
-| `tests/component/judges/test_flow_validation_ladder.py` | 2.32 s |
-| `tests/component/judges/test_flow_peer_gates.py` | 2.13 s |
+| `tests/e2e/test_flow_validation_ladder.py` | 2.32 s |
+| `tests/e2e/test_flow_peer_gates.py` | 2.13 s |
 
 That table is prose, not the budget table `tests/component/docs/test_tier_budgets.py` parses
 (the one under "## Budgets" above): this one carries no `wall clock`/`budget

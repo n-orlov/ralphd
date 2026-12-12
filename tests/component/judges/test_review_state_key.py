@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 
 import pytest
 
 from ralphd.engine import state as engine_state
 from ralphd.engine.runner import IterationResult
+from tests.event_wait import EXPIRED_DEADLINE
 from tests.component.judges import test_review_state_key_edges as edges
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 
@@ -669,7 +669,7 @@ def _spend_budget(sup, how: str) -> None:
     `PATCH /config/budget` path, `set_iteration_budget`), lowered below it,
     or the job deadline passed."""
     if how == "deadline_passed":
-        sup.deadline = time.monotonic() - 1.0
+        sup.deadline = EXPIRED_DEADLINE
     else:
         sup.iterations_used = max(sup.iterations_used, 1)
         target = (sup.iterations_used if how == "iterations_to_used"

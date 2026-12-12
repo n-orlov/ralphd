@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time as real_time
 from pathlib import Path
 
 import pytest
@@ -36,6 +35,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.event_wait import EXPIRED_DEADLINE, EXPIRED_DEADLINE_EPOCH
 
 OBLIGATION = ("Task 1: an obligation this test invents for coverage"
               # Task 018 (requirement E.1, #150): a petition whose
@@ -226,8 +226,8 @@ def test_no_adjudication_episode_starts_at_an_already_expired_boundary(
 
     def _worker_expires_the_boundary(s, prompt=""):
         if boundary == "deadline":
-            s.deadline = real_time.monotonic() - 1.0
-            s._deadline_epoch = real_time.time() - 1.0
+            s.deadline = EXPIRED_DEADLINE
+            s._deadline_epoch = EXPIRED_DEADLINE_EPOCH
         return _ok(json.dumps({"verdict": "no_verdict"}))
 
     agent = _ScriptedAgent({
