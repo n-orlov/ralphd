@@ -86,6 +86,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.event_wait import scaled
 
 CRITERIA = (
     "The task's own success criteria this test invents for coverage; "
@@ -237,8 +238,8 @@ def _bounded(coro, timeout: float = 30.0):
     paused-state Event or a repeating scripted-runner step, so every drive
     of it in this module goes through this wrapper instead.
     """
-    return asyncio.run(asyncio.wait_for(coro, timeout))
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def test_success_criteria_and_fingerprint_byte_identical_after_refuted(tmp_path):

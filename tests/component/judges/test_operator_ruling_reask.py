@@ -45,6 +45,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import PAUSED_STATE, ruling_entries, write_ruling
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 
 def _result(text: str) -> IterationResult:
@@ -76,7 +77,7 @@ _MIXED_FINDINGS = [
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _post_rule(sup, text: str, name: str | None = None) -> httpx.Response:

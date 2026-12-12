@@ -26,6 +26,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import PAUSED_STATE, RunDir, read_events
 from tests.conftest import make_supervisor, supervisor_factory
+from tests.event_wait import scaled
 
 
 def _result(text: str) -> IterationResult:
@@ -93,7 +94,7 @@ _supervisor = supervisor_factory(
 # `tests/test_peer_verdict_gate.py`/`tests/test_peer_plan_review_gate.py`
 # already carry for the identical reason.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _reject(sup, reason="mixed curability"):

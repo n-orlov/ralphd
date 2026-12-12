@@ -34,10 +34,11 @@ from tests.conftest import make_supervisor
 
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
+from tests.event_wait import scaled
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 __all__ = ["ctl", "unix_sock"]

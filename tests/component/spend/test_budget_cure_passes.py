@@ -45,12 +45,13 @@ from ralphd.engine.state import RunDir, atomic_write_json
 from tests.component.cli.test_cli_budget import _seed as _cli_seed
 from tests.component.cli.test_cli_budget import engine
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401 (fixtures)
+from tests.event_wait import scaled
 
 __all__ = ["ctl", "unix_sock", "engine"]
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _client(sup: LoopSupervisor) -> httpx.AsyncClient:

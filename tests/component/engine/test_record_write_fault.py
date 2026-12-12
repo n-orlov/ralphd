@@ -22,10 +22,11 @@ from tests.component.engine.test_engine_finishing_state import (
 
 from ralphd.engine import privsep
 from ralphd.engine.state import RunDir
+from tests.event_wait import scaled
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 class _RecordWrites:

@@ -60,6 +60,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VERDICT_GATE_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "verdict_gate.md"
@@ -453,7 +454,7 @@ _supervisor = scripted_supervisor(run_id="task020-verdict-gate", iterations=20,
 # is the future the earlier deadlock parked on; bounding here fixes it for
 # every importer of the helper at once.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _run_job(root: Path, handlers: dict, **cfg_kw) -> tuple[LoopSupervisor, str]:

@@ -61,6 +61,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import make_supervisor
+from tests.event_wait import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLAN_REVIEW_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "plan_review.md"
@@ -404,7 +405,7 @@ def _router_decisions(root: Path) -> list[dict]:
 # guards is `_step_paused`'s `await self._gate()`, parked on the
 # `asyncio.Event` that only `POST /pause`'s `loop.pause()` clears.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _run_job(root: Path, handlers: dict, router_answer=None,

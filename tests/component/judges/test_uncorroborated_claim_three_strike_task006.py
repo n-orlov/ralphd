@@ -52,6 +52,7 @@ from tests.component.engine.test_worker_hat import (
     _worker_iteration_count,
     _write_plan,
 )
+from tests.event_wait import scaled
 
 
 def _bounded(coro, timeout: float = 30.0):
@@ -60,7 +61,7 @@ def _bounded(coro, timeout: float = 30.0):
     `tests/test_peer_plan_review_gate.py` already do -- a bare
     `asyncio.run(sup._run_job_core())` can wait forever
     (`tests/test_loop_driving_await_guard.py`'s guard)."""
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _uncorroborated_commit_claim(sup, prompt: str = "") -> IterationResult:

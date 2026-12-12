@@ -33,6 +33,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import make_supervisor, scripted_supervisor
+from tests.event_wait import scaled
 
 M = "001"
 F1 = "002"
@@ -300,7 +301,7 @@ _supervisor = scripted_supervisor(run_id="until-tasks-run", iterations=12,
 
 def _bounded(coro, timeout: float = 30.0):
     async def run():
-        return await asyncio.wait_for(coro, timeout)
+        return await asyncio.wait_for(coro, scaled(timeout))
     return asyncio.run(run())
 
 

@@ -74,6 +74,7 @@ from ralphd.engine.state import (
 )
 
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 
 def _bounded(coro, timeout: float = 30.0):
@@ -84,7 +85,7 @@ def _bounded(coro, timeout: float = 30.0):
     through one bounded wrapper, the same shape task 072 gave
     `tests/test_peer_verdict_gate.py`.
     """
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _blocking_curable_finding(clause: str, evidence: str, **overrides) -> dict:
