@@ -1600,7 +1600,9 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 046: +8 nodes (the same eight) -> fast 13017.
     # Task 046 retry: +1 node (the same one) -> fast 13018.
     # Task 046 retry 2: +1 node (the same one) -> fast 13019.
-    "fast": {"tests": 13019, "modules": 667},
+    # Task 012: +8 nodes (the launch ids of the Jenkinsfile guards pinned again, the retried-stage
+    # test parametrized again, the fourteen-field emit test kept) -> fast 13027.
+    "fast": {"tests": 13027, "modules": 667},
     # 012 retry: +4 cases in test_resolver_actions.py -> 9978.
     # 012 retry 2: +2 cases in test_resolver_actions.py -> 9980.
     # 017 (E.3 cure): +3 cases in test_deferred_until_poller.py -> 9983.
@@ -1721,7 +1723,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # Task 046: +8 nodes (the same eight) -> smoke 10901.
     # Task 046 retry: +1 node (the same one) -> smoke 10902.
     # Task 046 retry 2: +1 node (the same one) -> smoke 10903.
-    "smoke": {"tests": 10903, "modules": 536},
+    # Task 012: the same +8 nodes -> smoke 10911.
+    "smoke": {"tests": 10911, "modules": 536},
     # The per-layer ceilings (PRD A.7) ratchet the collected count per new
     # layer, measured the same way from the directory-derived `unit`,
     # `component` and `e2e` markers. A module that moves in raises its layer's
@@ -2083,7 +2086,8 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     # boolean failFast) -> component 11330/581.
     # Task 046 retry 2: +1 node (test_mutation_plan.py: the same tree and parameters plan the same shards whichever
     # node ran Prepare) -> component 11331/581.
-    "component": {"tests": 11331, "modules": 581},
+    # Task 012: +8 nodes (the launch ids of the Jenkinsfile guards, as above) -> component 11339/581.
+    "component": {"tests": 11339, "modules": 581},
     # Task 009: the docker and browser reference nodes of the 35 e2e-bound modules (143 nodes:
     # 45 docker, 98 browser) move to tests/e2e/, measured `.venv/bin/python -m pytest -q -m e2e
     # --collect-only` -> 143/35.

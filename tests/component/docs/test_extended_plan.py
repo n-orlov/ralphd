@@ -99,16 +99,27 @@ def test_a_shards_resources_are_the_selections_and_hold_a_node_of_sixteen_gigaby
 
 # --- the emitted lines the Jenkinsfile reads -------------------------------------------------
 
-def test_emit_prints_one_tab_separated_line_per_shard_with_fifteen_fields(plan):
+def test_emit_prints_one_tab_separated_line_per_shard_with_fourteen_fields(plan):
+    """The fourteen fields the Jenkinsfile read before a shard carried its class keep their places:
+    the class is appended after them, never inserted among them."""
+    lines = ep.emit_lines(plan)
+    shards = [s for sel in plan["selections"].values() for s in sel["shards"]]
+    assert len(lines) == len(shards)
+    for line in lines:
+        f = line.split("\t")
+        assert len(f) >= 14
+        assert f[2] == "EXTENDED_AGENT_LABEL" and f[3] in ("true", "false") and f[5] in ("true", "false")
+        assert f[12] in ep.PLACEMENTS
+        assert f[13] in ep.IO_CLASSES
+
+
+def test_emit_appends_the_shards_class_as_a_fifteenth_field(plan):
     lines = ep.emit_lines(plan)
     shards = [s for sel in plan["selections"].values() for s in sel["shards"]]
     assert len(lines) == len(shards)
     for line, shard in zip(lines, shards):
         f = line.split("\t")
         assert len(f) == 15
-        assert f[2] == "EXTENDED_AGENT_LABEL" and f[3] in ("true", "false") and f[5] in ("true", "false")
-        assert f[12] in ep.PLACEMENTS
-        assert f[13] in ep.IO_CLASSES
         assert f[14] == shard["class"] in ("light", "docker", "heavy")
 
 

@@ -1537,28 +1537,25 @@ def test_every_node_block_removes_its_job_workspace_and_keeps_the_agent_caches()
 
 
 RETRIED_PLANTS = [
-    ("retried-not-written", "J", "writeFile file: 'retried.tsv'", "echo 'retried.tsv'"),
-    ("retried-line-without-the-error", "J", " + '\\t' + r.error.replace('\\t', ' ')", ""),
+    pytest.param("retried-not-written", "J", "writeFile file: 'retried.tsv'", "echo 'retried.tsv'", id="retried-not-written-J-writeFile file: 'retried.tsv'-echo 'retried.tsv'"),
+    pytest.param("retried-line-without-the-error", "J", " + '\\t' + r.error.replace('\\t', ' ')", "", id="retried-line-without-the-error-J- + '\\t' + r.error.replace('\\t', ' ')-"),
     ("retried-line-without-the-class", "J", " + '\\t' + r.cls +\n", " +\n"),
     ("retried-lists-only-the-retried", "J", "for (int i = 0; i < failedTries.size(); i++)", "for (int i = 0; i < retriedStages.size(); i++)"),
-    ("retried-not-on-the-build-page", "J", "addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',",
-     "echo(icon: 'symbol-warning-outline plugin-ionicons-api',"),
-    ("retried-fails-the-build", "J", "            if (retriedStages) {\n              def items = []\n",
-     "            if (retriedStages) {\n              currentBuild.result = 'UNSTABLE'\n              def items = []\n"),
-    ("retried-not-in-the-summary", "R", '<h2>Retried stages</h2>', '<h2>Other</h2>'),
-    ("retried-not-counted", "R", 'tile retried "$retried"', 'tile other "$retried"'),
+    pytest.param("retried-not-on-the-build-page", "J", "addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',",
+     "echo(icon: 'symbol-warning-outline plugin-ionicons-api',", id="retried-not-on-the-build-page-J-addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',-echo(icon: 'symbol-warning-outline plugin-ionicons-api',"),
+    pytest.param("retried-fails-the-build", "J", "            if (retriedStages) {\n              def items = []\n",
+     "            if (retriedStages) {\n              currentBuild.result = 'UNSTABLE'\n              def items = []\n", id='retried-fails-the-build-J-            if (retriedStages) {\n              def items = []\n-new3'),
+    pytest.param("retried-not-in-the-summary", "R", '<h2>Retried stages</h2>', '<h2>Other</h2>', id='retried-not-in-the-summary-R-<h2>Retried stages</h2>-<h2>Other</h2>'),
+    pytest.param("retried-not-counted", "R", 'tile retried "$retried"', 'tile other "$retried"', id='retried-not-counted-R-tile retried "$retried"-tile other "$retried"'),
 ]
 
 
-def test_a_retried_stage_that_is_not_reported_fails(tmp_path):
-    unseen = []
-    for name, source, old, new in RETRIED_PLANTS:
-        planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name)
-        jenkinsfile = planted if source == "J" else JENKINSFILE
-        report = planted if source == "R" else REPORT_SH
-        if not check_retried_stages_are_reported(jenkinsfile, report):
-            unseen.append(name)
-    assert unseen == []
+@pytest.mark.parametrize("name,source,old,new", RETRIED_PLANTS)
+def test_a_retried_stage_that_is_not_reported_fails(tmp_path, name, source, old, new):
+    planted = _plant(tmp_path, JENKINSFILE if source == "J" else REPORT_SH, old, new, name=name)
+    jenkinsfile = planted if source == "J" else JENKINSFILE
+    report = planted if source == "R" else REPORT_SH
+    assert check_retried_stages_are_reported(jenkinsfile, report), name
 
 
 @pytest.mark.parametrize("name,old,new", [
@@ -1575,8 +1572,8 @@ def test_a_retried_stage_that_is_not_reported_fails(tmp_path):
     ("telegram-after-the-cleanup", "          def watched = env.BRANCH_NAME == 'main'",
      "          deleteDir()\n          def watched = env.BRANCH_NAME == 'main'"),
     ("allure-cache-in-the-workspace", "withEnv(['ALLURE_TOOL_CACHE=' + agentCacheDir('.ralphd-allure-tool-cache')])", "withEnv([])"),
-    ("bare-node-keeps-its-workspace", "        authNode(agentLabel(), {}) {\n          checkout scm\n          catchError(",
-     "        node(agentLabel()) {\n          checkout scm\n          catchError("),
+    pytest.param("bare-node-keeps-its-workspace", "        authNode(agentLabel(), {}) {\n          checkout scm\n          catchError(",
+     "        node(agentLabel()) {\n          checkout scm\n          catchError(", id='bare-node-keeps-its-workspace-        authNode(agentLabel()) {\n          checkout scm\n          catchError(-        node(agentLabel()) {\n          checkout scm\n          catchError('),
 ])
 def test_a_node_block_that_keeps_its_workspace_fails(tmp_path, name, old, new):
     planted = _plant(tmp_path, JENKINSFILE, old, new, name=name, raw=True)  # authNode is what is checked
@@ -1689,7 +1686,7 @@ def test_a_shard_stage_without_its_bound_or_over_thirty_minutes_fails(tmp_path, 
     ("literal-shard-label", "label: { int attempt -> shardAttemptLabel(shard, attempt) }", "label: { int attempt -> 'ralphd-dedicated' }"),
     ("literal-lane-label", "label: { int attempt -> laneLabel(lane) }", 'label: { int attempt -> "ralphd-dedicated" }'),
     ("literal-prepare-label", "label: { int attempt -> agentLabel() }", "label: { int attempt -> 'ralphd-dedicated' }"),
-    ("first-try-on-a-literal-label", "        node(asks[i], {\n", "        node('ralphd-dedicated', {\n"),
+    pytest.param("first-try-on-a-literal-label", "        node(asks[i], {\n", "        node('ralphd-dedicated', {\n", id="first-try-on-a-literal-label-          node(label) {\n-          node('ralphd-dedicated') {\n"),
     ("literal-agent-label", "agent { label agentLabel() }", "agent { label 'ralphd-dedicated' }"),
     ("no-docker-label-parameter", "string(name: 'DOCKER_AGENT_LABEL', defaultValue: ''", "string(name: 'OTHER', defaultValue: ''"),
     ("docker-shards-on-the-default-label", "shard.docker ? dockerAgentLabel() : agentLabel()", "agentLabel()"),
@@ -1833,17 +1830,17 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("no-retry", "  retry(count: 2) {\n    attempt++", "  if (true) {\n    attempt++"),
     ("retry-only-on-a-lost-agent", RETRY, "retry(count: 2, conditions: [agent(), nonresumable()])"),
     ("retry-more-than-once", RETRY, "retry(count: 3)"),
-    ("retry-on-the-same-node-allowed", "  def asks = [otherAgentLabel(label, nodes)]", "  def asks = [label]"),
-    ("excluded-node-unquoted", "' + quotedLabelAtom(nodes[i])", "' + nodes[i]"),
-    ("exclusion-binds-to-the-last-atom", "label ==~ /[A-Za-z0-9_.-]+/ ? label : '(' + label + ')'", "label"),
+    pytest.param("retry-on-the-same-node-allowed", "  def asks = [otherAgentLabel(label, nodes)]", "  def asks = [label]", id='retry-on-the-same-node-allowed-def asks = [otherAgentLabel(label, failedNode)]-def asks = [label]'),
+    pytest.param("excluded-node-unquoted", "' + quotedLabelAtom(nodes[i])", "' + nodes[i]", id="excluded-node-unquoted-' + quotedLabelAtom(failedNode)-' + failedNode"),
+    pytest.param("exclusion-binds-to-the-last-atom", "label ==~ /[A-Za-z0-9_.-]+/ ? label : '(' + label + ')'", "label", id="exclusion-binds-to-the-last-atom-return failedNode ? '(' + label + ') && !'-return failedNode ? '' + label + ' && !'"),
     ("quote-in-a-node-name-unescaped", ".replace('\"', '\\\\\"')", ""),
-    ("second-try-waits-unbounded", "      timeoutMinutes(bound) {\n        placedWithin(place, placing) {",
-     "      if (true) {\n        placedWithin(place, placing) {"),
+    pytest.param("second-try-waits-unbounded", "      timeoutMinutes(bound) {\n        placedWithin(place, placing) {",
+     "      if (true) {\n        placedWithin(place, placing) {", id="second-try-waits-unbounded-      timeout(time: bound, unit: 'MINUTES') {\n        node(asks[i]) {-      if (true) {\n        node(asks[i]) {"),
     ("no-fallback-to-the-plain-label", "    asks << label\n", ""),
-    ("no-node-found-passes-silently", "error(o.name + ': no node of ' + asks.join", "echo(o.name + ': no node of ' + asks.join"),
-    ("failure-on-the-retry-node-tried-again", "if (bound <= 0 || placedOn || System.currentTimeMillis()", "if (bound <= 0 || System.currentTimeMillis()"),
-    ("retry-scale-from-the-exclusion", "            held.node = placedOn\n          }) {\n            body(label)",
-     "            held.node = placedOn\n          }) {\n            body(asks[i])"),
+    pytest.param("no-node-found-passes-silently", "error(o.name + ': no node of ' + asks.join", "echo(o.name + ': no node of ' + asks.join", id="no-node-found-passes-silently-error(o.name + ': its second try found no node-echo(o.name + ': its second try found no node"),
+    pytest.param("failure-on-the-retry-node-tried-again", "if (bound <= 0 || placedOn || System.currentTimeMillis()", "if (bound <= 0 || System.currentTimeMillis()", id='failure-on-the-retry-node-tried-again-if (placedOn || System.currentTimeMillis()-if (System.currentTimeMillis()'),
+    pytest.param("retry-scale-from-the-exclusion", "            held.node = placedOn\n          }) {\n            body(label)",
+     "            held.node = placedOn\n          }) {\n            body(asks[i])", id='retry-scale-from-the-exclusion-          placedOn = env.NODE_NAME\n          body(label)-          placedOn = env.NODE_NAME\n          body(asks[i])'),
     ("unscheduled-first-try-retried", "      if (!failedNode) {\n        error(", "      if (false) {\n        error("),
     ("pass-on-the-retry-not-recorded",
      "      retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]\n", ""),
@@ -1855,9 +1852,9 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
     ("classifier-not-run", "python ci/failure_class.py", "python ci/other.py"),
     ("failed-second-try-not-recorded", "        recordFailedTry(o, 2, held.node, failure, firstErrorLine(err))\n", ""),
     ("retry-wait-above-30-minutes", "@Field def RETRY_AGENT_MINUTES = 20\n", "@Field def RETRY_AGENT_MINUTES = 600\n"),
-    ("lane-node-outside-twotries",
+    pytest.param("lane-node-outside-twotries",
      "twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->",
-     "def nodeLabel = laneLabel(lane)\n      node(nodeLabel) {"),
+     "def nodeLabel = laneLabel(lane)\n      node(nodeLabel) {", id='lane-node-outside-twotries-old15-def nodeLabel = laneLabel(lane)\n      node(nodeLabel) {'),
     ("work-before-the-lane-node", "      twoTries(name: lane.name", "      sh 'ci/jenkins-reap.sh'\n      twoTries(name: lane.name"),
     ("work-after-the-shard-node", "        }\n      }\n    }\n  }\n}\n\n// A fixed lane",
      "        }\n        sh 'true'\n      }\n    }\n  }\n}\n\n// A fixed lane"),
@@ -1865,15 +1862,15 @@ def test_a_build_wide_or_constant_lock_in_a_shard_closure_fails(tmp_path, name, 
      "    stage(shard.id) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n",
      "    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n      stage(shard.id) {\n"),
     ("shard-body-unbounded", "timeout(time: shardMinutes(shard), unit: 'MINUTES') {", "if (true) {"),
-    ("image-step-not-retried",
+    pytest.param("image-step-not-retried",
      "twoTries(name: 'Prepare images', kind: 'images', minutes: IMAGE_MINUTES, label: { int attempt -> imageAgentLabel() }) { String nodeLabel ->",
-     "node(imageAgentLabel()) {"),
-    ("prepare-node-not-retried",
+     "node(imageAgentLabel()) {", id='image-step-not-retried-old20-node(imageAgentLabel()) {'),
+    pytest.param("prepare-node-not-retried",
      "twoTries(name: 'Prepare', kind: 'prepare', minutes: PREPARE_MINUTES, label: { int attempt -> agentLabel() }) { String nodeLabel ->",
-     "node(agentLabel()) {"),
-    ("wheelhouse-visit-not-retried",
+     "node(agentLabel()) {", id='prepare-node-not-retried-old21-node(agentLabel()) {'),
+    pytest.param("wheelhouse-visit-not-retried",
      "twoTries(name: 'Prepare wheelhouse (' + label + ')', kind: 'wheelhouse', minutes: OTHER_WHEELHOUSE_MINUTES, boundFirst: true,\n"
-     "               label: { int attempt -> label }) { String nodeLabel ->", "node(label) {"),
+     "               label: { int attempt -> label }) { String nodeLabel ->", "node(label) {", id='wheelhouse-visit-not-retried-old22-node(label) {'),
     ("retried-stash-listed-twice", "  if (!stashNames.contains(name)) {\n    stashNames << name\n  }", "  stashNames << name"),
     ("prepare-retry-doubles-the-plan", "                  gate << [id: f[0]", "                  planShards << [id: f[0]"),
 ])
@@ -1959,10 +1956,10 @@ HEALTH_STEP = (
     ("no-health-check", HEALTH_STEP, ""),
     ("reap-before-the-health-check", HEALTH_STEP + "                    sh 'ci/jenkins-reap.sh'\n",
      "                    sh 'ci/jenkins-reap.sh'\n" + HEALTH_STEP),
-    ("stash-not-in-finally", "                } finally {\n                  stashLane(shard.id)\n                }",
-     "                } finally {\n                  echo 'done'\n                }\n                stashLane(shard.id)"),
-    ("bound-after-checkout", "                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n                    checkout scm\n",
-     "                  checkout scm\n                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n"),
+    pytest.param("stash-not-in-finally", "                } finally {\n                  stashLane(shard.id)\n                }",
+     "                } finally {\n                  echo 'done'\n                }\n                stashLane(shard.id)", id='stash-not-in-finally-                } finally {\n                  stashLane(shard.id)\n                }-new4'),
+    pytest.param("bound-after-checkout", "                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n                    checkout scm\n",
+     "                  checkout scm\n                  timeout(time: shardMinutes(shard), unit: 'MINUTES') {\n", id='bound-after-checkout-old5-new5'),
     ("stash-drops-coverage", ".coverage.*,", ""),
     ("pass-not-recorded", "                  shardResults[shard.id] = 'passed'\n", ""),
 ])

@@ -1594,14 +1594,14 @@ def test_docker_hub_login_is_a_pull_only_wrapper_every_node_goes_through():
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("login-outside-the-helper", "def authNode(String label, Closure placed, Closure body) {",
-     "def stray() { sh 'docker login' }\ndef authNode(String label, Closure placed, Closure body) {"),
+    pytest.param("login-outside-the-helper", "def authNode(String label, Closure placed, Closure body) {",
+     "def stray() { sh 'docker login' }\ndef authNode(String label, Closure placed, Closure body) {", id="login-outside-the-helper-def authNode(String label, Closure body) {-def stray() { sh 'docker login' }\ndef authNode(String label, Closure body) {"),
     ("config-never-removed", "rm -rf \"$DOCKER_AUTH_CFG\" || true", "true"),
     ("login-script-dropped", "script: 'ci/jenkins-docker-login.sh'", "script: 'true'"),
     ("abort-swallowed", "FlowInterruptedException", "SomethingElse"),
-    ("bare-node", "        authNode(asks[i], {", "        node(asks[i], {"),
-    ("push-added", "def authNode(String label, Closure placed, Closure body) {",
-     "def push() { sh 'docker push x' }\ndef authNode(String label, Closure placed, Closure body) {"),
+    pytest.param("bare-node", "        authNode(asks[i], {", "        node(asks[i], {", id='bare-node-        authNode(asks[i]) {-        node(asks[i]) {'),
+    pytest.param("push-added", "def authNode(String label, Closure placed, Closure body) {",
+     "def push() { sh 'docker push x' }\ndef authNode(String label, Closure placed, Closure body) {", id="push-added-def authNode(String label, Closure body) {-def push() { sh 'docker push x' }\ndef authNode(String label, Closure body) {"),
 ])
 def test_the_docker_hub_login_check_rejects_a_broken_jenkinsfile(name, old, new):
     jf = JENKINSFILE.read_text()
