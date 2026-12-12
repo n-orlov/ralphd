@@ -498,7 +498,7 @@ the same on every node), times `SETUP_CALIBRATION` (0.882 in `ci/mutation.py`). 
 gate's, timed in parallel workers, and run longer than a shard's serial clean pass; the ratio is the largest
 measured clean pass over recorded seconds among the shards the spend runs measured, rounded up, so no
 measured shard's clean pass is above its estimate. It scales the setup only: seconds per mutant, `SHARD_MINUTES`, the
-3x rule, the lane bound and the sample are as they are, and it is a ratio, not the speed of any node. The test map says only which tests cover which function; the seconds its run
+3x rule, the lane bound and the sample are as they are, and it is a ratio, not the speed of any node. `tests/component/docs/test_mutation_setup_estimate.py` plans the six T2a areas' seed-1 trees at the default target and pins what the ratio leaves alone: the constants above, the pipeline's `SEED` default of 1 as the seed the shard runner samples with, and each area's mutant count and sample-rule branch, stated as numbers rather than read from the trees it plans. The test map says only which tests cover which function; the seconds its run
 timed are those of whichever node Prepare landed on, and the planner never reads them. So an area split into several shards pays, in each
 of them, only for the tests of the functions it holds, and a slice of one file's functions pays for
 that file's tests. The planner searches every cut of the manifest for the fewest shards that all fit

@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,15 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 TREES = REPO / "tests" / "data" / "mutation_setup" / "seed1-trees.json"
 AREAS = ["judges", "spend", "hub", "install", "container", "distributed"]
+# The seed the pipeline samples with when a build names none (ci/mutation.Jenkinsfile's SEED default), and the
+# mutant count of each area's seed-1 sample at the pre-deletion source, as the generator wrote them in the
+# Prepare of the spend and all-area runs. Stated here, not read from the trees, so a tree or a seed that drifts
+# from them fails this module instead of being planned as if it were the baseline.
+LIVE_SEED = "1"
+BASELINE_MUTANTS = {"judges": 2607, "spend": 1951, "hub": 1486, "install": 945, "container": 1141,
+                    "distributed": 2547}
+BASELINE_SAMPLE_RULE = {"judges": "full", "spend": "full", "hub": "sample", "install": "full", "container": "full",
+                        "distributed": "sample"}
 
 
 def _load():
@@ -98,9 +108,8 @@ def test_the_six_t2a_areas_plan_at_the_default_target_each_shard_within_it(trees
     assert set(result["areas"]) == set(AREAS)
     for shard in result["shards"]:
         assert shard["expected_seconds"] <= 120 * 60 + 0.1, shard
-    data = json.loads(TREES.read_text(encoding="utf-8"))
-    for area, entry in result["areas"].items():  # the sample is the manifest's, whole and in order
-        assert entry["mutants"] == len(data["areas"][area]["mutants"])
+    for area, entry in result["areas"].items():  # the sample is the baseline's, whole and in order
+        assert entry["mutants"] == BASELINE_MUTANTS[area], area
         shards = [s for s in result["shards"] if s["area"] == area]
         assert [s["start"] for s in shards] == [0] + [s["start"] + s["count"] for s in shards[:-1]]
         assert sum(s["count"] for s in shards) == entry["mutants"]
@@ -183,8 +192,30 @@ def test_the_plan_constants_the_calibration_leaves_alone_are_pinned():
     assert mutation.SETUP_CALIBRATION == 0.882
     text = (REPO / "ci" / "mutation.Jenkinsfile").read_text(encoding="utf-8")
     assert "Double.parseDouble(env.MUTATION_SHARD_MINUTES) * 2) + 30" in text
+
+
+def test_the_live_seed_is_the_baseline_seed_and_reaches_the_sampler():
+    """The SEED a build runs with when it names none is 1, the seed of the trees, and the shard runner hands
+    that parameter to the sampler unchanged."""
+    text = (REPO / "ci" / "mutation.Jenkinsfile").read_text(encoding="utf-8")
+    defaults = re.findall(r"string\(name: 'SEED', defaultValue: '([^']*)'", text)
+    assert defaults == [LIVE_SEED], defaults
+    assert "'SEED=' + (params.SEED ?: '').trim()" in text
+    assert "'MUTATION_SEED=' + (params.SEED ?: '').trim()" in text
+    runner = (REPO / "ci" / "jenkins-mutation.sh").read_text(encoding="utf-8")
+    assert 'selection=(--sample "${MUTATION_SEED:?MODE=sample has no SEED}")' in runner
     data = json.loads(TREES.read_text(encoding="utf-8"))
-    assert {area: tree["seed"] for area, tree in data["areas"].items()} == dict.fromkeys(AREAS, 1)
+    assert {area: str(tree["seed"]) for area, tree in data["areas"].items()} == dict.fromkeys(AREAS, LIVE_SEED)
+
+
+def test_the_planned_trees_hold_the_baseline_mutant_counts_under_the_sample_rule():
+    """Each area's tree is its seed-1 sample as the baseline generator wrote it: the same count, and the same
+    branch of the sample rule (every mutant of an area of at most 3,000; a seeded 20 % of each file of a larger
+    one), so the planner sees exactly the baseline's work."""
+    data = json.loads(TREES.read_text(encoding="utf-8"))
+    assert {area: len(tree["mutants"]) for area, tree in data["areas"].items()} == BASELINE_MUTANTS
+    assert {area: tree["mode"] for area, tree in data["areas"].items()} == BASELINE_SAMPLE_RULE
+    assert sum(BASELINE_MUTANTS.values()) == 10677
 
 
 def test_an_area_without_a_map_or_a_plan_entry_is_set_up_at_the_same_ratio(tmp_path):
