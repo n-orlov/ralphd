@@ -32,7 +32,7 @@ import pytest
 
 from tests.doc_corpus import (
     REPO_ROOT, Clause, Corpus, after_heading, append, assert_clause,
-    drift_failures, ids, within,
+    drift_failures, ids, repeated_work, within,
 )
 
 SPEC = "SPEC.md"
@@ -230,6 +230,13 @@ def test_a_drifted_document_fails_naming_the_clause(corpus):
     assert not drift_failures([c for c in CLAUSES if c.drift], corpus)
 
 
+def test_each_document_is_read_and_parsed_once():
+    """Every clause runs twice on one corpus: SPEC.md and each user doc are
+    read from disk once and SPEC.md's heading index is built once, however
+    many of its sections the clauses cut."""
+    assert not repeated_work(CLAUSES)
+
+
 # --------------------------------------------------------------------------
 # the checker's own contract, on planted text
 # --------------------------------------------------------------------------
@@ -278,9 +285,7 @@ def test_the_checker_flags_retired_names_and_only_those():
     wrong = [text for text, flagged in CHECKER_CASES
              if bool(retired_wording(text)) is not flagged]
     assert not wrong, wrong
-
-
-def test_only_spec_5_2_compat_text_is_cut():
+    # only SPEC 5.2's own compatibility text is cut before the check
     spec = ("### 5.2 x\nkeep `timed_out` here\n\n#### Loading a 0.35 run directory\n"
             "`timed_out` loads as exhausted\n\n### 5.3 y\nafter\n")
     cut = _without_compat(spec)

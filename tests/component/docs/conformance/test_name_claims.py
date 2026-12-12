@@ -4,7 +4,9 @@ A reference doc is read as a promise. A route, a response field, a cited test
 file, a dotted code path (`ralphd.engine.state.format_cost`) and a backticked
 snake_case identifier each say "the code spells this thing this way"; when the
 code renames it, the prose keeps sounding precise. Each claim kind is a clause
-over the documents that make it, and each clause plants its own drift.
+over the documents that make it, and each clause plants its own drift. A
+document's claims of every kind are one parse (`_name_doc`), cached on the
+session corpus and shared by every clause that reads that document.
 
 Found by writing it, all of them documented and none of them real: the global
 `--registry`/`--quiet`, `start --prompt-override`, `start --model-<phase>` and
@@ -17,11 +19,13 @@ from __future__ import annotations
 import functools
 import importlib
 import re
+from dataclasses import dataclass
 
 import pytest
 
 from tests.doc_corpus import (
-    REPO_ROOT, Clause, append, assert_clause, drift_failures, ids,
+    REPO_ROOT, Clause, Corpus, append, assert_clause, drift_failures, ids,
+    repeated_work,
 )
 
 API_DOC = "docs/api.md"
@@ -44,7 +48,8 @@ GENERATED_FIELDS = {
     # pi's own model-config keys, quoted in docs/llm-profiles.md's shape
     "baseUrl", "apiKey",
 }
-TEST_PATH_RE = re.compile(r"tests/((?:(?:unit|e2e|component/[a-z]+)/)?test_[a-z0-9_]+\.py)")
+TEST_PATH_RE = re.compile(
+    r"tests/((?:(?:unit|e2e|component(?:/[a-z_]+)+)/)?test_[a-z0-9_]+\.py)")
 DOTTED_RE = re.compile(r"`(ralphd\.[A-Za-z_][A-Za-z0-9_.]*)`")
 IDENTIFIER_RE = re.compile(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`")
 # A handful of SPEC.md's names belong to *pi*'s stream vocabulary rather than to
@@ -92,10 +97,10 @@ def _documented_routes(text: str) -> set[tuple[str, str]]:
             for method in methods.split()}
 
 
-def _route_problems(text: str) -> list[str]:
+def _route_problems(doc: NameDoc) -> list[str]:
     engine, hub = _engine_routes(), _hub_routes()
     problems = []
-    for method, path in sorted(_documented_routes(text)):
+    for method, path in sorted(doc.routes):
         if (method, path) in engine:
             continue
         segs = [s for s in path.split("/") if s]
@@ -130,10 +135,10 @@ def _served_field_names() -> str:
                      for path in sorted((REPO_ROOT / "src").rglob(pattern)))
 
 
-def _field_problems(text: str) -> list[str]:
+def _field_problems(doc: NameDoc) -> list[str]:
     source = _served_field_names()
     return [f"{field}: the code never produces it"
-            for field in sorted(_field_claims(text))
+            for field in sorted(doc.fields)
             if field not in GENERATED_FIELDS and not any(
                 s in source for s in (f'"{field}"', f"'{field}'", f"{field}=",
                                       f".{field}", f"{field}:"))]
@@ -143,9 +148,9 @@ def _field_problems(text: str) -> list[str]:
 # cited tests, dotted paths, identifiers
 # --------------------------------------------------------------------------
 
-def _missing_cited_tests(text: str) -> list[str]:
-    return sorted({name for name in TEST_PATH_RE.findall(text)
-                   if not (REPO_ROOT / "tests" / name).is_file()})
+def _missing_cited_tests(doc: NameDoc) -> list[str]:
+    return sorted(name for name in doc.cited_tests
+                  if not (REPO_ROOT / "tests" / name).is_file())
 
 
 def _import_or_none(name: str):
@@ -199,37 +204,69 @@ def _code_tokens() -> frozenset[str]:
     return frozenset(re.findall(r"\w+", "\n".join(parts)))
 
 
-def _absent_identifiers(text: str) -> list[str]:
+def _absent_identifiers(doc: NameDoc) -> list[str]:
     tokens = _code_tokens()
-    return sorted({name for name in IDENTIFIER_RE.findall(text)
-                   if name not in PI_STREAM_EVENTS and name not in tokens})
+    return sorted(name for name in doc.identifiers
+                  if name not in PI_STREAM_EVENTS and name not in tokens)
 
 
-def _per_doc(corpus, check) -> list[str]:
-    return [f"{rel}: {item}" for rel in corpus.docs() for item in check(corpus.text(rel))]
+def _dotted_problems(doc: NameDoc) -> list[str]:
+    return sorted(d for d in doc.dotted if not _resolves(d))
 
 
-def _dotted_problems(text: str) -> list[str]:
-    return sorted(d for d in _dotted_claims(text) if not _resolves(d))
+# --------------------------------------------------------------------------
+# the one parse of a document
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class NameDoc:
+    """Every name one document claims, by kind."""
+
+    routes: frozenset[tuple[str, str]]
+    fields: frozenset[str]
+    cited_tests: frozenset[str]
+    dotted: frozenset[str]
+    identifiers: frozenset[str]
+
+
+def _name_doc(text: str) -> NameDoc:
+    return NameDoc(
+        routes=frozenset(_documented_routes(text)),
+        fields=frozenset(_field_claims(text)),
+        cited_tests=frozenset(TEST_PATH_RE.findall(text)),
+        dotted=frozenset(_dotted_claims(text)),
+        identifiers=frozenset(IDENTIFIER_RE.findall(text)),
+    )
+
+
+def _names(corpus: Corpus, rel: str) -> NameDoc:
+    return corpus.parsed(rel, _name_doc)
+
+
+def _per_doc(corpus: Corpus, check) -> list[str]:
+    return [f"{rel}: {item}" for rel in corpus.docs()
+            for item in check(_names(corpus, rel))]
+
+
+def _union(corpus: Corpus, kind: str, rels) -> set:
+    return set().union(*(getattr(_names(corpus, rel), kind) for rel in rels))
 
 
 # --------------------------------------------------------------------------
 # substantive: the extractors must be reading something
 # --------------------------------------------------------------------------
 
-def _substantive_problems(corpus) -> list[str]:
-    api = corpus.text(API_DOC)
-    prose = "\n".join(corpus.text(rel) for rel in corpus.docs() if rel.startswith("docs/"))
-    spec_ids = set(IDENTIFIER_RE.findall(corpus.text("SPEC.md")))
+def _substantive_problems(corpus: Corpus) -> list[str]:
+    api = _names(corpus, API_DOC)
+    prose = [rel for rel in corpus.docs() if rel.startswith("docs/")]
     counts = {
-        "routes in api.md": (len(_documented_routes(api)), 25),
-        "fields in api.md": (len(_field_claims(api)), 80),
+        "routes in api.md": (len(api.routes), 25),
+        "fields in api.md": (len(api.fields), 80),
         "engine routes the code serves": (len(_engine_routes()), 30),
-        "cited test files in docs/": (len(set(TEST_PATH_RE.findall(prose))), 15),
-        "dotted code paths in docs/": (len(_dotted_claims(prose)), 20),
-        "identifiers across the docs": (len(set(IDENTIFIER_RE.findall(
-            "\n".join(corpus.text(rel) for rel in corpus.docs())))), 40),
-        "identifiers in SPEC.md": (len(spec_ids), 40),
+        "cited test files in docs/": (len(_union(corpus, "cited_tests", prose)), 15),
+        "dotted code paths in docs/": (len(_union(corpus, "dotted", prose)), 20),
+        "identifiers across the docs": (len(_union(corpus, "identifiers", corpus.docs())), 40),
+        "identifiers in SPEC.md": (len(_names(corpus, "SPEC.md").identifiers), 40),
     }
     problems = [f"{what}: {n} found, expected {need}+"
                 for what, (n, need) in counts.items() if n < need]
@@ -244,14 +281,14 @@ def _substantive_problems(corpus) -> list[str]:
 
 CLAUSES = [
     Clause("api.routes-in-api-md-are-served", (API_DOC,),
-           lambda c: _route_problems(c.text(API_DOC)),
+           lambda c: _route_problems(_names(c, API_DOC)),
            lambda c: c.drifted(API_DOC, append("\nSee `GET /no-such-route`.\n"))),
     Clause("api.routes-in-cli-md-are-served", (CLI_DOC,),
-           lambda c: _route_problems(c.text(CLI_DOC)),
+           lambda c: _route_problems(_names(c, CLI_DOC)),
            lambda c: c.drifted(CLI_DOC, append(
                "\nThe hub serves `GET /api/runs/<id>/nonsense`.\n"))),
     Clause("api.fields-in-api-md-exist-in-the-code", (API_DOC,),
-           lambda c: _field_problems(c.text(API_DOC)),
+           lambda c: _field_problems(_names(c, API_DOC)),
            lambda c: c.drifted(API_DOC, append(
                '\n```json\n{"state": "running", "noSuchField": 3}\n```\n'))),
     Clause("names.cited-test-files-exist", ("README.md", "SPEC.md", "docs/*.md"),
@@ -283,41 +320,63 @@ def test_a_drifted_document_fails_naming_the_clause(corpus):
     assert not drift_failures([c for c in CLAUSES if c.drift], corpus)
 
 
+def test_each_document_is_read_and_parsed_once():
+    """Every clause runs twice on one corpus: each document is read from disk
+    once and its names are extracted once, however many clauses read it."""
+    assert not repeated_work(CLAUSES)
+
+
 # --------------------------------------------------------------------------
 # the checkers' own contract, on planted text
 # --------------------------------------------------------------------------
 
+def _parsing(checker):
+    """A `NameDoc` checker, run on planted text."""
+    def run(text: str) -> list[str]:
+        return checker(_name_doc(text))
+    run.__name__ = checker.__name__
+    return run
+
+
+_route_problems_in = _parsing(_route_problems)
+_field_problems_in = _parsing(_field_problems)
+_missing_cited_tests_in = _parsing(_missing_cited_tests)
+_dotted_problems_in = _parsing(_dotted_problems)
+_absent_identifiers_in = _parsing(_absent_identifiers)
+
 CHECKER_CASES = [
-    (_route_problems, "See `GET /no-such-route` for details.", True),
-    (_route_problems, "See `GET /status` and `GET /iterations/{n}`.", False),
-    (_route_problems, "The hub serves `GET /api/runs/<id>/nonsense`.", True),
-    (_route_problems, "The hub serves `GET /api/runs/<id>/cost`.", False),
+    (_route_problems_in, "See `GET /no-such-route` for details.", True),
+    (_route_problems_in, "See `GET /status` and `GET /iterations/{n}`.", False),
+    (_route_problems_in, "The hub serves `GET /api/runs/<id>/nonsense`.", True),
+    (_route_problems_in, "The hub serves `GET /api/runs/<id>/cost`.", False),
     # a bare `/api/<leaf>` hub route with no `runs` segment at all
-    (_route_problems, "The hub serves `GET /api/nonsense`.", True),
-    (_route_problems, "The hub serves `GET /api/version`.", False),
-    (_field_problems, '```json\n{"state": "running", "noSuchField": 3}\n```\n', True),
-    (_field_problems, '```json\n{"state": "running", "tasksSource": 3}\n```\n', False),
-    (_field_problems, "prose about `noSuchField` counts too", True),
-    (_missing_cited_tests, "pinned by tests/test_no_such_thing.py", True),
-    (_missing_cited_tests,
+    (_route_problems_in, "The hub serves `GET /api/nonsense`.", True),
+    (_route_problems_in, "The hub serves `GET /api/version`.", False),
+    (_field_problems_in, '```json\n{"state": "running", "noSuchField": 3}\n```\n', True),
+    (_field_problems_in, '```json\n{"state": "running", "tasksSource": 3}\n```\n', False),
+    (_field_problems_in, "prose about `noSuchField` counts too", True),
+    (_missing_cited_tests_in, "pinned by tests/test_no_such_thing.py", True),
+    (_missing_cited_tests_in,
      "pinned by tests/component/docs/conformance/test_name_claims.py", False),
-    (_dotted_problems, "`ralphd.engine.state.no_such_function`", True),
-    (_dotted_problems, "`ralphd.engine.state.format_cost`", False),
-    (_dotted_problems, "`ralphd.log_merge.NO_TRANSCRIPT`", False),
+    (_dotted_problems_in, "`ralphd.engine.state.no_such_function`", True),
+    (_dotted_problems_in, "`ralphd.engine.state.format_cost`", False),
+    (_dotted_problems_in, "`ralphd.log_merge.NO_TRANSCRIPT`", False),
     # an event type and a docker label namespace are not code paths
-    (_dotted_problems, "the `ralphd.iteration` boundary event", False),
-    (_absent_identifiers, "`read_tasks_docs`", True),
-    (_absent_identifiers, "`read_tasks_doc`", False),
-    (_absent_identifiers, "`turn_start` `agent_end`", False),
+    (_dotted_problems_in, "the `ralphd.iteration` boundary event", False),
+    (_absent_identifiers_in, "`read_tasks_docs`", True),
+    (_absent_identifiers_in, "`read_tasks_doc`", False),
+    (_absent_identifiers_in, "`turn_start` `agent_end`", False),
     # the wording the verification of 043b caught, and the wording that replaced it
-    (_absent_identifiers, "one shared iteration budget (`max_iterations`)", True),
-    (_absent_identifiers,
+    (_absent_identifiers_in, "one shared iteration budget (`max_iterations`)", True),
+    (_absent_identifiers_in,
      "one shared iteration budget (`iterations` in `job.yaml`, published as "
      "`budgets.iterations`)", False),
     # a tests-only fixture name is a real name; dotted spellings are the dotted
     # check's business, not this one's
-    (_absent_identifiers, "`engine_factory`", False),
-    (_absent_identifiers, "`ralphd.engine.state.format_cost`", False),
+    (_absent_identifiers_in, "`engine_factory`", False),
+    (_absent_identifiers_in, "`ralphd.engine.state.format_cost`", False),
+    # a cited test in a nested component directory is checked too
+    (_missing_cited_tests_in, "see tests/component/docs/conformance/test_no_such_rule.py", True),
 ]
 
 

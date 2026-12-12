@@ -11,7 +11,9 @@ one side only fails here.
 
 Each statement is a `Clause` (tests/doc_corpus.py): one parametrised test checks
 every clause against the real documents, one plants each clause's drift in an
-edited copy of its document and requires the failure to name the clause. The
+edited copy of its document and requires the failure to name the clause. A
+document's command spans and flag claims are one parse (`_command_doc`), cached
+on the session corpus, so every clause reading `docs/cli.md` shares it. The
 checkers' own contract (a fake flag is reported, another program's flag is not
 read as ralphctl's, a denied flag is still checked where it is claimed) is the
 table at the bottom.
@@ -25,6 +27,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -33,7 +36,7 @@ from ralphd.cli.main import RUN_SORT_KEYS, build_parser
 from tests.conftest import RALPHCTL
 from tests.doc_corpus import (
     REPO_ROOT, Clause, Corpus, append, assert_clause, drift_failures,
-    drop_lines, ids, replace,
+    drop_lines, ids, repeated_work, replace,
 )
 
 CLI_DOC = "docs/cli.md"
@@ -193,16 +196,27 @@ def _code_spans(text: str) -> list[tuple[str, int, str | None]]:
     return spans
 
 
-def _doc_flag_claims(text: str) -> list[tuple[str, str | None, bool, int]]:
-    """Extract (flag, section-verb, is_option_table_row, line-no) claims."""
+@dataclass(frozen=True)
+class CommandDoc:
+    """One document's command surface: its lines, its code spans and the
+    (flag, section-verb, is_option_table_row, line-no) claims they make."""
+
+    lines: list[str]
+    spans: list[tuple[str, int, str | None]]
+    claims: list[tuple[str, str | None, bool, int]]
+
+
+def _command_doc(text: str) -> CommandDoc:
+    """The one parse of a document every command-surface clause reads."""
     lines = text.splitlines()
+    spans = _code_spans(text)
     claims: list[tuple[str, str | None, bool, int]] = []
-    for span, lineno, verb in _code_spans(text):
+    for span, lineno, verb in spans:
         row = re.match(r"^\| *`(--[A-Za-z][A-Za-z0-9-]*)", lines[lineno - 1])
         for flag in FLAG_RE.findall(span):
             claims.append((flag, verb, bool(row) and flag == row.group(1),
                            lineno))
-    return claims
+    return CommandDoc(lines, spans, claims)
 
 
 def _denied(lines: list[str], lineno: int) -> bool:
@@ -210,13 +224,12 @@ def _denied(lines: list[str], lineno: int) -> bool:
     return any(m in window for m in NEGATION_MARKERS)
 
 
-def _flag_problems(text: str) -> list[str]:
+def _flag_problems(doc: CommandDoc) -> list[str]:
     """Documented flags that no command in the real parser tree accepts."""
     everything = _flags_under(())
-    lines = text.splitlines()
     problems = []
-    for flag, verb, _row, lineno in _doc_flag_claims(text):
-        if flag in FOREIGN_FLAGS or _denied(lines, lineno):
+    for flag, verb, _row, lineno in doc.claims:
+        if flag in FOREIGN_FLAGS or _denied(doc.lines, lineno):
             continue
         if flag not in everything:
             problems.append(f"line {lineno}: {flag} (documented under "
@@ -224,10 +237,10 @@ def _flag_problems(text: str) -> list[str]:
     return problems
 
 
-def _flag_attribution_problems(text: str) -> list[str]:
+def _flag_attribution_problems(doc: CommandDoc) -> list[str]:
     """Option-table rows claiming a flag the section's own command rejects."""
     problems = []
-    for flag, verb, row, lineno in _doc_flag_claims(text):
+    for flag, verb, row, lineno in doc.claims:
         if not row or verb is None:
             continue
         if flag not in _flags_under((verb,)):
@@ -235,14 +248,13 @@ def _flag_attribution_problems(text: str) -> list[str]:
     return problems
 
 
-def _command_problems(text: str) -> list[str]:
+def _command_problems(doc: CommandDoc) -> list[str]:
     """Documented `ralphctl <verb> <action>` invocations nothing implements."""
     tree = _parser_flags()
     verbs = {path[0] for path in tree if len(path) == 1} | ALIAS_VERBS
-    lines = text.splitlines()
     problems = []
-    for span, lineno, _verb in _code_spans(text):
-        if _denied(lines, lineno):
+    for span, lineno, _verb in doc.spans:
+        if _denied(doc.lines, lineno):
             continue
         for verb, rest in INVOCATION_RE.findall(span):
             if verb not in verbs:
@@ -456,7 +468,7 @@ def _tutorial_verb_problems(corpus: Corpus) -> list[str]:
 # --------------------------------------------------------------------------
 
 def _substantive_problems(corpus: Corpus) -> list[str]:
-    claims = _doc_flag_claims(corpus.text(CLI_DOC))
+    claims = corpus.parsed(CLI_DOC, _command_doc).claims
     flags = {flag for flag, *_ in claims}
     rows = {(flag, verb) for flag, verb, row, _l in claims if row}
     verbs = {verb for _f, verb, _r, _l in claims if verb}
@@ -501,6 +513,13 @@ def _on(rel: str, edit):
     return lambda corpus: corpus.drifted(rel, edit)
 
 
+def _negation_problems(corpus: Corpus) -> list[str]:
+    doc = corpus.parsed(CLI_DOC, _command_doc)
+    denied = {flag for flag, _v, _r, n in doc.claims if _denied(doc.lines, n)}
+    return [f"{flag} is denied in prose but is not one of {sorted(DENIED_TODAY)}"
+            for flag in sorted(denied - DENIED_TODAY)]
+
+
 CLAUSES: list[Clause] = [
     Clause("tutorial.steps-in-order", ("docs/tutorial.md",), _tutorial_problems,
            _on("docs/tutorial.md",
@@ -510,21 +529,17 @@ CLAUSES: list[Clause] = [
            _tutorial_verb_problems,
            _on("docs/tutorial.md", append("\n`ralphctl nosuchverb <run-id>`\n"))),
     *(Clause(f"cli.flags-exist[{rel}]", (rel,),
-             lambda c, rel=rel: _flag_problems(c.text(rel)),
+             lambda c, rel=rel: _flag_problems(c.parsed(rel, _command_doc)),
              _on(rel, append(_FAKE_FLAG_ROW)))
       for rel in FLAG_DOCS),
     *(Clause(f"cli.invocations-exist[{rel}]", (rel,),
-             lambda c, rel=rel: _command_problems(c.text(rel)),
+             lambda c, rel=rel: _command_problems(c.parsed(rel, _command_doc)),
              _on(rel, append(_FAKE_INVOCATION)))
       for rel in INVOCATION_DOCS),
     Clause("cli.option-rows-name-their-own-command", (CLI_DOC,),
-           lambda c: _flag_attribution_problems(c.text(CLI_DOC)),
+           lambda c: _flag_attribution_problems(c.parsed(CLI_DOC, _command_doc)),
            _on(CLI_DOC, append(_WRONG_COMMAND_ROW))),
-    Clause("cli.negation-hatch-stays-narrow", (CLI_DOC,),
-           lambda c: [f"{flag} is denied in prose but is not one of {sorted(DENIED_TODAY)}"
-                      for flag in sorted(
-                          {f for f, _v, _r, n in _doc_flag_claims(c.text(CLI_DOC))
-                           if _denied(c.lines(CLI_DOC), n)} - DENIED_TODAY)],
+    Clause("cli.negation-hatch-stays-narrow", (CLI_DOC,), _negation_problems,
            _on(CLI_DOC, append("\nThere is no global `--no-such-flag`.\n"))),
     Clause("spec-10.1.command-table-is-the-parser", (SPEC,),
            lambda c: _command_table_problems(c.section(SPEC, "### 10.1")),
@@ -570,6 +585,22 @@ def test_a_drifted_document_fails_naming_the_clause(corpus):
     assert not drift_failures([c for c in CLAUSES if c.drift], corpus)
 
 
+def test_each_document_is_read_and_parsed_once(monkeypatch):
+    """Every clause of this surface -- and the cleanup clauses below -- run
+    twice on one corpus: each document is read from disk once and its command
+    spans are extracted once, however many clauses read it."""
+    span_parses: dict[str, int] = {}
+    real = _code_spans
+
+    def counting(text: str):
+        span_parses[text] = span_parses.get(text, 0) + 1
+        return real(text)
+
+    monkeypatch.setitem(globals(), "_code_spans", counting)
+    assert not repeated_work([*CLAUSES, *CLEANUP_CLAUSES])
+    assert span_parses and set(span_parses.values()) == {1}, sorted(span_parses.values())
+
+
 # --------------------------------------------------------------------------
 # the checkers' own contract, on planted text
 # --------------------------------------------------------------------------
@@ -586,31 +617,53 @@ _FOREIGN = ("### `ralphctl llm`\n\n"
             "```\n"
             "Prose: `docker rm -f --volumes` and `pipx install --force`.\n")
 
+def _parsing(checker):
+    """A `CommandDoc` checker, run on planted text."""
+    def run(text: str) -> list[str]:
+        return checker(_command_doc(text))
+    run.__name__ = checker.__name__
+    return run
+
+
+def _denial(text: str) -> list[str]:
+    return ["denied"] if _denied([text], 1) else []
+
+
+_command_problems_in = _parsing(_command_problems)
+_flag_problems_in = _parsing(_flag_problems)
+_flag_attribution_problems_in = _parsing(_flag_attribution_problems)
+
 CHECKER_CASES = [
     # (checker, text, whether it must report something)
-    (_command_problems, "rotate with `ralphctl llm set <run> --profile p`", True),
-    (_command_problems, "inspect with `ralphctl llm show <profile>`", False),
-    (_command_problems, "`ralphctl llm` manages profiles", False),
-    (_command_problems, "`ralphctl artifacts brisk-otter-1408 ls`", False),
-    (_command_problems, "`ralphctl nosuchverb <run-id>`", True),
-    (_flag_problems, _REAL_START + "| `--no-such-flag <x>` | - | invented |\n", True),
-    (_flag_problems, _REAL_START + "| `--reflect` | - | real |\n", False),
+    (_command_problems_in, "rotate with `ralphctl llm set <run> --profile p`", True),
+    (_command_problems_in, "inspect with `ralphctl llm show <profile>`", False),
+    (_command_problems_in, "`ralphctl llm` manages profiles", False),
+    (_command_problems_in, "`ralphctl artifacts brisk-otter-1408 ls`", False),
+    (_command_problems_in, "`ralphctl nosuchverb <run-id>`", True),
+    (_flag_problems_in, _REAL_START + "| `--no-such-flag <x>` | - | invented |\n", True),
+    (_flag_problems_in, _REAL_START + "| `--reflect` | - | real |\n", False),
     # a real flag under the wrong command is the attribution check's business
-    (_flag_problems, _REAL_START + "| `--tail <n>` | - | real, elsewhere |\n", False),
-    (_flag_attribution_problems,
+    (_flag_problems_in, _REAL_START + "| `--tail <n>` | - | real, elsewhere |\n", False),
+    (_flag_attribution_problems_in,
      _REAL_START + "| `--tail <n>` | - | real, elsewhere |\n", True),
     # another program's flags are not ralphctl's, but a ralphctl line in the
     # same block still is
-    (_flag_problems, _FOREIGN, False),
-    (_flag_problems, _FOREIGN.replace("--no-ping", "--no-such-flag"), True),
+    (_flag_problems_in, _FOREIGN, False),
+    (_flag_problems_in, _FOREIGN.replace("--no-ping", "--no-such-flag"), True),
     # a denial is per mention: it does not license documenting the flag as real
-    (_flag_problems, "There is no global `--no-such-flag`.\n\n" + _REAL_START
+    (_flag_problems_in, "There is no global `--no-such-flag`.\n\n" + _REAL_START
      + "| `--no-such-flag` | - | invented |\n", True),
-    (_flag_problems, "There is no global `--no-such-flag`.\n", False),
+    (_flag_problems_in, "There is no global `--no-such-flag`.\n", False),
     (lambda t: _count_word_problems(t, 9),
      "**Those seven keys are exactly the hub's seven sortable columns**", True),
     (lambda t: _count_word_problems(t, 9),
      "**Those nine keys are exactly the hub's nine sortable columns**", False),
+    # a denial is the narrow wording only, never a generic sentence about a flag
+    (_denial, "with `host` there is no port publishing -- the engine "
+              "itself listens on `--port`", False),
+    (_denial, "There is no global `--no-such-flag`.", True),
+    # an action list naming a real word of *another* command (`set`) is reported
+    (_action_problems, "| `llm …` | `profiles`/`show`/`test`, `set` to rotate |", True),
 ]
 
 
@@ -619,21 +672,12 @@ def test_the_checkers_report_what_they_are_meant_to():
              for checker, text, flagged in CHECKER_CASES
              if bool(checker(text)) is not flagged]
     assert not wrong, wrong
-
-
-def test_a_denial_must_be_in_the_narrow_wording():
-    generic = ("with `host` there is no port publishing -- the engine "
-               "itself listens on `--port`")
-    assert not _denied([generic], 1)
-    assert _denied(["There is no global `--no-such-flag`."], 1)
-
-
-def test_the_action_check_names_a_real_word_of_another_command():
+    # the action case above is about a word real elsewhere in the parser
     surface = _subcommands()
     assert "set" not in surface["llm"] and "set" in (surface["prompts"] | surface["config"])
     problems = _action_problems(
         "| `llm …` | `profiles`/`show`/`test`, `set` to rotate |")
-    assert problems and "llm" in problems[0]
+    assert "llm" in problems[0]
 
 # --------------------------------------------------------------------------
 # the sibling-only cleanup rule, in every document that teaches it

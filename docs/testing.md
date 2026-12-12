@@ -377,10 +377,19 @@ work. Real-clock reads that a test needs on purpose go through the clock adapter
 
 What a document says about the code is checked in one family,
 `tests/component/docs/conformance/`. `tests/doc_corpus.py` holds its machinery: a
-`Corpus` reads each checked document from disk, splits it into lines and
-collapses its whitespace at most once, and the session-scoped `corpus` fixture of
+`Corpus` reads each checked document from disk once and runs each parse of it once
+through `Corpus.parsed(rel, parse)`, which caches the result per document and
+parse function. Its lines, its flattened text and its heading index (behind
+`Corpus.section`) are such parses, and so is each surface's own extraction:
+`_command_doc` (a document's code spans and flag claims) in
+`test_command_surface.py` and `_name_doc` (its routes, fields, cited tests,
+dotted paths and identifiers) in `test_name_claims.py`. Checkers take the parsed
+record, never the raw text. The session-scoped `corpus` fixture of
 `conformance/conftest.py` hands that one `Corpus` to every test, so adding a
-check on a document that is already read costs nothing to parse. A statement a
+check on a document that is already parsed costs nothing to parse. Each module's
+parse-once test (`test_command_surface.py::test_each_document_is_read_and_parsed_once`
+and its namesakes) runs its clauses twice on one fresh `Corpus` and fails, through `repeated_work`, when any document is read or
+parsed by the same parse more than once (`Corpus.reads`, `Corpus.parses`). A statement a
 document makes is a `Clause`: an id, the documents it reads, a check that returns
 the ways the statement is false, and (where an edit can break it) the edit that
 breaks it. Each module holds one parametrised test that runs every clause of one
