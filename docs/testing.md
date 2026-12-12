@@ -320,13 +320,19 @@ A drained area's tests reach docker and "today" through fixtures, not the host. 
 answers that argv in process and records it, and `InProcessCtl` is the CLI runner over it): no docker
 process starts and no `STUB_*` variable is set. Any other start of the client, from any module and
 by any road (`subprocess` with an argv or a shell command line, `os.system`, `os.exec*`,
-`os.posix_spawn`), is refused by a `sys.audit` hook with `DockerLaunched` and recorded. A child
-process that starts it runs a canary `docker` put first on PATH, which only records that it ran.
-Either fails the test, even when the code under test swallows the exception. The same conftest
-freezes the built-in AWS rate table's "today" (`PRICING_TODAY`), so a pricing date check reads
-injected dates, never the host clock or the checkout's file dates. The as-of test also checks the
-age at two more injected days, so a host-clock read gives a different number for at least one of
-them, and it fails if any spend test reads the host clock or a file's dates itself.
+`os.posix_spawn`), is refused by a `sys.audit` hook with `DockerLaunched` and recorded. The hook
+judges the program a start runs (an `executable=` or a spawn path, else the argv's first word) as
+well as its argv words. A program counts as the client when it is named `docker`, or when it
+resolves through PATH and symlinks to a file named `docker` or to the host's own client (the same
+file or the same bytes) under any name. A child process that starts it runs a canary `docker` put
+first on PATH, which only records that it ran. Either fails the test, even when the code under test
+swallows the exception. The same conftest freezes the built-in AWS rate table's "today"
+(`PRICING_TODAY`), so a pricing date check reads injected dates, never the host clock or the
+checkout's file dates. The as-of test also checks the age at two more injected days, so a
+host-clock read gives a different number for at least one of them. It runs every date check with
+C-level calls watched (`sys.setprofile`), so a read of the `time` clock, a clock-reading `datetime`
+constructor or a file's `stat` fails however it was reached (alias, `from time import`, `getattr`).
+It also fails if the spend tests or `tests/docker_boundary.py` spell such a read in their source.
 
 ### The fake-clock and nested-pytest ratchets
 

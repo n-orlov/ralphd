@@ -115,6 +115,7 @@ def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_dock
     itself cannot be started by any road, and no `STUB_*` knob is set to make that so. Each road
     below is how a reintroduced launch would look: every one is refused in process and recorded,
     or (a child process's start) seen by the PATH canary, so the test it happens in fails."""
+    from tests import docker_boundary as boundary
     from tests.docker_boundary import DockerLaunched
 
     assert not [k for k in os.environ if k.startswith("STUB_")]
@@ -127,11 +128,37 @@ def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_dock
         "os.system": lambda: os.system("docker ps"),
         "os.posix_spawn": lambda: os.posix_spawn("/usr/bin/docker", ["docker", "ps"], os.environ),
     }
-    for name, road in roads.items():
-        with pytest.raises(DockerLaunched):
-            road()
-        assert len(fake_docker.launches) == 1, f"{name}: the refused start is recorded"
-        fake_docker.launches.clear()
+    # the same client under a name that is not `docker`: named apart from the argv, a link on a
+    # path or on PATH, or a copy of the host's client (the canary stands in for it, so a start
+    # the hook missed would run only the canary)
+    canary = fake_docker.canary_log.parent / "docker-canary-bin" / "docker"
+    aliases = fake_docker.canary_log.parent / "aliases"
+    aliases.mkdir()
+    (aliases / "client").symlink_to(canary)
+    (aliases / "own").mkdir()
+    (aliases / "own" / "alias").symlink_to(canary)
+    os.link(canary, aliases / "hardlinked")
+    (aliases / "copied").write_bytes(canary.read_bytes())
+    (aliases / "copied").chmod(0o755)
+    roads |= {
+        "executable=": lambda: subprocess.run(["client", "version"], executable=str(canary)),
+        "renamed link": lambda: subprocess.run([str(aliases / "client"), "ps"]),
+        "posix_spawn path": lambda: os.posix_spawn(str(canary), ["client", "ps"], os.environ),
+        "link on PATH": lambda: subprocess.run(["client", "ps"]),
+        "link on the child's PATH": lambda: subprocess.run(
+            ["alias", "ps"], env={"PATH": str(aliases / "own")}),
+        "hard link": lambda: subprocess.Popen([str(aliases / "hardlinked"), "ps"]),
+        "copy": lambda: subprocess.run(["env", str(aliases / "copied"), "ps"]),
+    }
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PATH", f"{aliases}{os.pathsep}{os.environ['PATH']}")
+        mp.setattr(boundary, "_HOST_DOCKERS", [str(canary)])
+        for name, road in roads.items():
+            with pytest.raises(DockerLaunched):
+                road()
+            assert len(fake_docker.launches) == 1, f"{name}: the refused start is recorded"
+            fake_docker.launches.clear()
+        assert not fake_docker.canary_runs(), "every road above was refused before it started"
     # a child that spells the name at run time is past the in-process hook: the canary sees it
     child = subprocess.run(["sh", "-c", "d=dock; ${d}er ps"], capture_output=True)
     assert child.returncode == 127 and fake_docker.canary_runs() == [
