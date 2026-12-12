@@ -28,6 +28,9 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from tests.conftest import make_supervisor
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.5")
 
 
 _supervisor = lambda tmp_path, iterations=25, used=0, **cfg: make_supervisor(

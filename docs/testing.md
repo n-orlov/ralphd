@@ -1452,11 +1452,13 @@ Deleting or loosening the assertion is not on that list.
 ### The stub-`pi` flow lane (the `test_flow_*.py` modules)
 
 The flow modules requirement G.5 asks for are `test_flow_*.py` modules, spawn a real engine, and each has to
-stay under 20 s serial. The ones the area table places in `engine` and `spend` live under
-`tests/component/<area>/` and ask for the stub-`pi` precondition
+stay under 20 s serial. The ones the area table places in `engine` live under
+`tests/component/engine/` and ask for the stub-`pi` precondition
 (`require_stub_pi` in `tests/conftest.py`) through `pytestmark`, as does the hub flow (`tests/component/hub/test_flow_hub_live.py`); the
-flows of the judges live under `tests/e2e/`, where a module that needs a real engine process and the
-stub-`pi` binary belongs, and carry `gate` besides, so the gate runs them. The reading and assertion helpers
+flows of the judges and the spend area live under `tests/e2e/`, where a module that needs a real engine process and the
+stub-`pi` binary belongs, and carry `gate` besides, so the gate runs them. The spend area's other tests that
+start a real engine or a stub CLI (the cost, pricing and usage runs, the refund-across-a-resume run) live in
+`tests/e2e/` modules named for their subject. The reading and assertion helpers
 are `tests/flowlib.py`.
 Measured serially in this container, one module per invocation
 (`.venv/bin/python -m pytest -q <module path>`):

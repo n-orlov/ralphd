@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -70,12 +69,11 @@ def test_a_stream_crossing_the_provider_cap_on_its_third_message_is_interrupted_
     runner = _runner(harness, tmp_path,
                      base._fake_wrapper(tmp_path, stream, linger=True))
     events: list[dict] = []
-    t0 = time.monotonic()
     # $0.40 a message: $0.80 after two (under $1.00), $1.20 after three. The
     # cap sits on the provider alone: no hat cap and no total cap.
     result = _run(runner, tmp_path,
                   _watch(events, _caps(overall={_AIGW: 1.0})))
-    assert time.monotonic() - t0 < 25, "the kill path must not wait out the child"
+    # a kill path that waited out the lingering child would run into the per-test bound
     assert result.usage["output"] == 300_000          # the fourth was never folded
     assert result.spend_interrupted is True
     assert result.timed_out is True and result.interrupted is True

@@ -52,8 +52,9 @@ import pytest
 import json
 import time
 
-from tests.flowlib import (assert_step_sequence, assert_steps_include,
-                                 events_of, flow_steps, status, tasks,
+from tests.docker_run_report import assert_run_verified
+from tests.event_wait import scaled
+from tests.flowlib import (assert_step_sequence, events_of, flow_steps, status, tasks,
                                  wait_engine_exit)
 
 # -- ordinary exhaustion: iteration count runs out, tasks incomplete -------
@@ -69,7 +70,8 @@ ORDINARY_STEPS = [
 ]
 
 
-pytestmark = pytest.mark.usefixtures("require_stub_pi")
+# the gate runs these nodes, as it ran them below e2e
+pytestmark = [pytest.mark.gate, pytest.mark.usefixtures("require_stub_pi")]
 
 
 def test_ordinary_budget_exhaustion_with_tasks_incomplete_fails_with_no_review(
@@ -78,7 +80,7 @@ def test_ordinary_budget_exhaustion_with_tasks_incomplete_fails_with_no_review(
         job={"run_id": "flow-budget-ordinary", "on_complete": "exit",
              "iterations": 2, "max_approaches": 1},
         stub_env={"STUB_TASKS": "5"})
-    assert wait_engine_exit(run, timeout=60) == 1, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 1, (
         "flow budget/deadline/grace (ordinary): the engine must exit "
         "non-zero once the iteration budget is spent with work outstanding")
 
@@ -129,7 +131,7 @@ def test_last_task_exhausting_the_budget_holds_exhausted_with_no_review(
         job={"run_id": "flow-budget-last-task-exhausts", "on_complete": "exit",
              "iterations": 3, "max_approaches": 1},
         stub_env={"STUB_TASKS": "2"})
-    assert wait_engine_exit(run, timeout=60) == 1, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 1, (
         "flow budget/deadline/grace (retired grace node): the engine must "
         "exit non-zero once the run holds exhausted with no review")
 
@@ -168,7 +170,7 @@ def test_last_task_exhausting_the_budget_holds_exhausted_regardless_of_a_would_b
         job={"run_id": "flow-budget-last-task-exhausts-review-fails",
              "on_complete": "exit", "iterations": 3, "max_approaches": 1},
         stub_env={"STUB_TASKS": "2", "STUB_REVIEW_FAILS": "1"})
-    assert wait_engine_exit(run, timeout=60) == 1, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 1, (
         "flow budget/deadline/grace (retired grace node, would-be rejection): "
         "the engine must exit non-zero once the run holds exhausted with no "
         "review")
@@ -226,7 +228,7 @@ def _wait_for_last_budget_slot(run, timeout: float = 60.0) -> dict:
     i.e. it is one boundary away from exhausting its budget. Fails loudly if
     the run went terminal first -- that would mean the window was missed and
     any later assertion would be meaningless."""
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while time.time() < deadline:
         st = status(run)
         if st.get("state") in ("succeeded", "failed", "aborted"):
@@ -287,9 +289,8 @@ def test_topup_midflight_lets_the_job_reach_a_terminal_state_it_could_not_have(
     hold_file.touch()  # release the held iteration; no re-arm budget left
 
     # The run keeps going past the original budget and finishes.
-    st = run.wait_terminal(timeout=120)
-    assert st["state"] == "succeeded", st
-    assert st["verdict"] == "verified"
+    st = run.wait_terminal(timeout=scaled(120))
+    assert_run_verified(st, run.run_dir)
     assert st["iterationsBudget"] == TOPUP_STARTING_BUDGET + 10
     # Further iterations really happened, and the job needed them all.
     assert st["iterationsUsed"] > TOPUP_STARTING_BUDGET

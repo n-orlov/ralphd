@@ -65,9 +65,3 @@ tests/component/hub/test_llm_header_e2e.py
 tests/component/hub/test_render_index.py
 tests/component/install/test_image_hash.py
 tests/component/install/test_skills_api.py
-tests/component/spend/test_flow_budget_deadline_grace.py
-tests/component/spend/test_flow_crash_resume_refunds.py
-tests/component/spend/test_pricing_aws.py
-tests/component/spend/test_refunds_survive_resume.py
-tests/component/spend/test_spend_interrupt.py
-tests/component/spend/test_spend_provider_interrupt.py

@@ -13,7 +13,6 @@ import asyncio
 import json
 import stat
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -65,7 +64,7 @@ def _fake_wrapper(tmp_path: Path, messages: list[dict], *, linger: bool) -> Path
         f"for line in {[json.dumps(m) for m in messages]!r}:\n"
         "    print(line, flush=True)\n"
         f"if {linger!r}:\n"
-        "    time.sleep(120)\n")
+        "    time.sleep(3600)\n")
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     return script
 
@@ -121,10 +120,9 @@ def test_a_cap_crossed_on_the_third_message_stops_the_iteration_after_it(
     runner = _runner(harness, tmp_path, _fake_wrapper(tmp_path, stream, linger=True))
     events: list[dict] = []
     # $0.40 a message: $0.80 after two (under $1.00), $1.20 after three
-    t0 = time.monotonic()
     result = _run(runner, tmp_path, harness,
                   _watch(events, _caps(overall={"worker": 1.0})))
-    assert time.monotonic() - t0 < 25, "the kill path must not wait out the child"
+    # a kill path that waited out the lingering child would run into the per-test bound
 
     # stopped after the third message: the fourth was never folded
     assert result.usage["output"] == 300_000

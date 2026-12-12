@@ -1116,7 +1116,7 @@ the ordinary `timeout_s` wait still bounds the iteration (so a silent child
 that merely *spins* is ended by that timer instead). When the counter cannot
 be read at all (no `/proc`, process already reaped) the window expiring is
 the verdict, exactly as before. This is what made
-`tests/component/spend/test_flow_crash_resume_refunds.py` and
+`tests/e2e/test_flow_crash_resume_refunds.py` and
 `tests/component/engine/test_flow_infra_ladder.py` red on the nightly self-hosted box
 (one 4-core runner, `max-parallel 2` across `gate`, `heavy` and `nightly`):
 a healthy `planning` invocation that had not been given a CPU slice yet was
@@ -3624,7 +3624,7 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   any currently-`completed` task not yet in it, so a task whose completion
   survived a crash but whose verify iteration never ran (or never finished)
   still gets verified before the job can reach a terminal verdict. Tests:
-  `tests/component/spend/test_flow_crash_resume_refunds.py::test_sigkill_after_task_completed_before_verify_finishes_then_resume_verifies`
+  `tests/e2e/test_flow_crash_resume_refunds.py::test_sigkill_after_task_completed_before_verify_finishes_then_resume_verifies`
   (SIGKILL a specific PID after a task is durably `completed` but its
   verify iteration's `meta.json` has `startedAt` and no `endedAt`; resume
   proves a `taskVerified` signal and a passing verify iteration for that

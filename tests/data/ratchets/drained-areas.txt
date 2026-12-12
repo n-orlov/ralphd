@@ -2,3 +2,4 @@
 # by the task that drains it, never removed). Empty until the first area's task completes.
 docs
 judges
+spend

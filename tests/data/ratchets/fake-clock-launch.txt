@@ -80,13 +80,13 @@ tests/component/judges/test_resume_after_incurable_rejection.py
 tests/component/judges/test_review_state_key.py
 tests/component/judges/test_review_state_key_edges.py
 tests/component/judges/test_review_truncation_retry.py
-tests/component/spend/test_flow_budget_deadline_grace.py
-tests/component/spend/test_flow_crash_resume_refunds.py
 tests/component/spend/test_pricing_aws.py
-tests/component/spend/test_refunds_survive_resume.py
 tests/component/spend/test_spend_interrupt.py
 tests/component/spend/test_spend_provider_interrupt.py
+tests/e2e/test_flow_budget_deadline_grace.py
+tests/e2e/test_flow_crash_resume_refunds.py
 tests/e2e/test_home_isolation_default.py
+tests/e2e/test_refunds_survive_resume_engine_kill.py
 tests/e2e/test_review_early_verdict_survives_sigkill.py
 tests/e2e/test_stub_claude.py
 tests/e2e/test_stub_codex.py

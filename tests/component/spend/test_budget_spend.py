@@ -158,9 +158,8 @@ def test_a_live_container_gets_the_spend_flags_alone_through_the_api(ctl):
     try:
         _start(ctl, "bud-live2")
         _seed_engine_run_port(ctl, "bud-live2", engine)
-        res = ctl.run("budget", "bud-live2", "--spend-approach", "total=9", env={
-            "STUB_DOCKER_CONTAINERS": "ralphd-bud-live2",
-            "STUB_DOCKER_RUNNING": "ralphd-bud-live2"})
+        res = ctl.run("budget", "bud-live2", "--spend-approach", "total=9",
+                       live=("ralphd-bud-live2",))
         assert res.returncode == 0, res.stderr
         assert engine.requests[0]["body"] == {
             "spendCaps": {"per_approach": ["total=9"]}}

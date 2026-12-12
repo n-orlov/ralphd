@@ -36,7 +36,9 @@ class Ctl:
         self.prd = tmp / "prd.md"
         self.prd.write_text("# Test PRD\n\nDo the thing.\n")
 
-    def run(self, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    def run(self, *argv: str, env: dict | None = None,
+            live: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+        """`live` names containers the stub docker reports as existing and running."""
         # `env` is caller-supplied and several callers use it to hand ralphctl
         # a different HOME (tests/test_cli_resume_llm_wiring.py asserts on the
         # ~/.aws mount it derives from one). On a `pip install --user -e .`
@@ -50,6 +52,8 @@ class Ctl:
             "RALPHD_DOCKER": str(STUB_DOCKER),
             "RALPHD_REGISTRY": str(self.registry),
             "STUB_DOCKER_LOG": str(self.log),
+            **({"STUB_DOCKER_CONTAINERS": ",".join(live),
+                "STUB_DOCKER_RUNNING": ",".join(live)} if live else {}),
             **(env or {}),
         })
         return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
@@ -58,6 +62,15 @@ class Ctl:
         if not self.log.exists():
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+
+def pin_no_such_container(monkeypatch, log: Path) -> None:
+    """Point ralphctl at the stub docker, which answers "no such container" and records its argv
+    in `log`, whatever the host's own docker says."""
+    monkeypatch.setenv("RALPHD_DOCKER", str(STUB_DOCKER))
+    monkeypatch.delenv("STUB_DOCKER_INSPECT_OK", raising=False)
+    monkeypatch.delenv("STUB_DOCKER_CONTAINERS", raising=False)
+    monkeypatch.setenv("STUB_DOCKER_LOG", str(log))
 
 
 @pytest.fixture

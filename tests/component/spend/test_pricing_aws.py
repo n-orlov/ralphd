@@ -37,6 +37,7 @@ import pytest
 from ralphd.engine import pricing_aws as aws
 from ralphd.engine.pricing import PricingMap
 
+
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 TOOL = REPO / "tools" / "refresh_bedrock_rates.py"
 
@@ -257,7 +258,8 @@ def test_the_table_carries_a_machine_readable_as_of_date():
     """A rate table with no as-of date is a future lie."""
     assert aws.AS_OF, "pricing_aws.AS_OF must be set"
     assert aws.as_of_date() == dt.date.fromisoformat(aws.AS_OF)
-    assert aws.as_of_date() <= dt.datetime.now(dt.UTC).date()
+    # never after the day the table's own file was last written (no clock is read)
+    assert aws.as_of_date() <= dt.date.fromtimestamp(Path(aws.__file__).stat().st_mtime)
     assert aws.STALE_AFTER_DAYS > 0
 
 

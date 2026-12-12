@@ -46,6 +46,9 @@ from tests.component.cli.test_cli_budget import _seed as _cli_seed
 from tests.component.cli.test_cli_budget import engine
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock  # noqa: F401 (fixtures)
 from tests.event_wait import scaled
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.5")
 
 __all__ = ["ctl", "unix_sock", "engine"]
 

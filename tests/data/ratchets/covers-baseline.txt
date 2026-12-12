@@ -7,7 +7,6 @@ SPEC §4  # area: engine
 SPEC §4.1  # area: engine
 SPEC §4.2  # area: engine
 SPEC §4.3  # area: engine
-SPEC §4.5  # area: spend
 SPEC §4.6  # area: engine
 SPEC §4.7  # area: install
 SPEC §5  # area: engine
@@ -30,7 +29,6 @@ SPEC §6.7  # area: install
 SPEC §7  # area: engine
 SPEC §7.1  # area: engine
 SPEC §7.2  # area: engine
-SPEC §7.3  # area: spend
 SPEC §7.4  # area: engine
 SPEC §7.5  # area: cli
 SPEC §8  # area: engine
@@ -39,7 +37,6 @@ SPEC §8.2  # area: engine
 SPEC §8.3  # area: engine
 SPEC §8.4  # area: engine
 SPEC §8.5  # area: engine
-SPEC §8.6  # area: spend
 SPEC §8.7  # area: container
 SPEC §8.8  # area: engine
 SPEC §9  # area: engine
