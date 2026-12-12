@@ -401,16 +401,20 @@ namesakes) runs its clauses twice on the session `Corpus` and fails, through
 `repeated_work`, when any document is read or parsed by the same parse more than
 once (`Corpus.reads`, `Corpus.parses`), when a whole document is split into lines
 more than once (`Corpus.line_splits`), or when a document or section text the
-corpus served reaches the same function more than once. The watch is
-`doc_corpus.observing()`: while it runs, every served text is counted each time a
-function of the test tree is handed one, and each time a library function or a
-`str` method runs on one in code that was not itself handed it. The family's
+corpus served, or a document's shared line list, reaches the same function more
+than once. The watch is `doc_corpus.observing()`: while it runs, every served text
+and line list is counted each time a function of the test tree is handed one, and
+each time a library function or a `str` or `list` method runs on one in code that
+was not itself handed it. `parsed_lines` handing the list to its parse is one such
+handoff, so a direct call of a line-based extractor on `Corpus.lines(rel)` beside
+its cached parse, or two such calls, is reported as the list handed twice. The family's
 autouse fixture (`conformance/conftest.py`) holds every test under it except the
 drift tests, whose drifted corpus no guard reads, and the counts accumulate on
 the corpus, so the guard reports a repeat that two earlier calls made before it
 ran, not only one made inside its own run. A parse that bypasses the cache, one
-helper that two cached parses both run on the same section, and a second line
-split of a document are all reported. The command-surface tests hold the guard to
+helper that two cached parses both run on the same section or line list, a
+second line split of a document and a line-based extractor run twice on the
+shared list are all reported. The command-surface tests hold the guard to
 each of them on planted corpora, and to the one split of SPEC.md and
 `docs/cli.md` across every clause of the surface. A statement a
 document makes is a `Clause`: an id, the documents it reads, a check that returns

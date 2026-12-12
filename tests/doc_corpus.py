@@ -11,9 +11,10 @@ such as the command spans of `docs/cli.md`, or a section's table rows) runs
 once, through `Corpus.parsed` or `Corpus.parsed_section`, however many clauses
 ask for it. `Corpus.reads` and `Corpus.parses` count both, and `repeated_work`
 is the check that holds every surface's clauses to it: besides those counters it
-watches every text the corpus serves (a document or a section) and counts each
-time a function of the test tree is handed one, or a library call or a `str`
-method runs on one outside such a function. A parse that runs outside the cache,
+watches every text the corpus serves (a document or a section) and every
+document's shared line list (`Corpus.lines`), and counts each time a function of
+the test tree is handed one, or a library call or a `str`/`list` method runs on
+one outside such a function. A parse that runs outside the cache,
 or a helper that two cached parses both run on the same section, is counted
 twice and reported.
 
@@ -43,6 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 T = TypeVar("T")
+S = TypeVar("S", str, list)
 
 
 def _heading_level(heading: str) -> int:
@@ -79,8 +81,9 @@ class Corpus:
         self._parsed: dict[tuple, object] = {}
         self._sections: dict[tuple[str, str], str] = {}
         self._docs: tuple[str, ...] | None = None
-        # every text this corpus has handed out, by id: (its label, the text)
-        self._served: dict[int, tuple[str, str]] = {}
+        # every text this corpus has handed out, and every document's shared
+        # line list, by id: (its label, the object itself)
+        self._served: dict[int, tuple[str, object]] = {}
         self._whole: set[str] = set()   # the labels that are whole documents
         self._parent: Corpus | None = None
         self.reads: Counter[str] = Counter()
@@ -92,7 +95,7 @@ class Corpus:
         if watched:
             _LIVE.add(self)
 
-    def _serve(self, label: str, text: str) -> str:
+    def _serve(self, label: str, text: S) -> S:
         self._served[id(text)] = (label, text)
         return text
 
@@ -117,8 +120,10 @@ class Corpus:
 
     def lines(self, rel: str) -> list[str]:
         """The document's lines: the one line representation every
-        line-based extractor of it is handed (`parsed_lines`)."""
-        return self.parsed(rel, _split_lines)
+        line-based extractor of it is handed (`parsed_lines`). The list is
+        served and watched like a text (label `<rel> lines`), so an extractor
+        handed it twice outside `parsed_lines` is a repeat the guard reports."""
+        return self._serve(f"{rel} lines", self.parsed(rel, _split_lines))
 
     def parsed_lines(self, rel: str, parse: Callable[[list[str]], T]) -> T:
         """`parse(lines)` of `rel`, computed once per corpus. A line-based
@@ -207,8 +212,8 @@ _TEST_TREE = str(REPO_ROOT / "tests")
 _ARGNAMES: dict[object, tuple[str, ...]] = {}
 
 
-def _handed(frame, served: dict[int, tuple[str, str]]) -> tuple[str, str] | None:
-    """The served text a frame was called with as an argument, if any."""
+def _handed(frame, served: dict[int, tuple[str, object]]) -> tuple[str, object] | None:
+    """The served text or line list a frame was called with as an argument, if any."""
     code = frame.f_code
     names = _ARGNAMES.get(code)
     if names is None:
@@ -221,13 +226,13 @@ def _handed(frame, served: dict[int, tuple[str, str]]) -> tuple[str, str] | None
     for name in names:
         values = local.get(name)
         for value in values if isinstance(values, tuple) else (values,):
-            if isinstance(value, str) and id(value) in served \
+            if isinstance(value, (str, list)) and id(value) in served \
                     and served[id(value)][1] is value:
                 return served[id(value)]
     return None
 
 
-def _inside_a_function_handed(frame, text: str, served) -> bool:
+def _inside_a_function_handed(frame, text: object, served) -> bool:
     """Whether `frame` or a caller of it is a function that was handed `text`."""
     while frame is not None:
         if frame.f_code not in _CORPUS_CODE:
@@ -257,19 +262,19 @@ def _on_call(frame) -> None:
 
 
 def _on_c_call(frame, name: str, owner: object) -> None:
-    if not isinstance(owner, str):
+    if not isinstance(owner, (str, list)):
         return
     for corpus in tuple(_LIVE):
         served = corpus._served
         if id(owner) not in served or served[id(owner)][1] is not owner:
             continue
         label = served[id(owner)][0]
-        if name == "splitlines" and label in corpus._whole:
+        if name == "splitlines" and isinstance(owner, str) and label in corpus._whole:
             corpus.line_splits[label] += 1
         if frame.f_code in _CORPUS_CODE or \
                 _inside_a_function_handed(frame, owner, served):
             continue
-        corpus.handed[(label, f"str.{name}")] += 1
+        corpus.handed[(label, f"{type(owner).__name__}.{name}")] += 1
 
 
 def _hook(frame, event, arg):
@@ -282,10 +287,10 @@ def _hook(frame, event, arg):
 @contextmanager
 def observing() -> Iterator[None]:
     """Watch every corpus alive, for as long as the block runs: on each
-    served text (a document or a section) it counts, in `Corpus.handed`, each
-    time a function of the test tree is handed it as an argument and each time
-    a library function or a `str` method is called on it by code that was not
-    itself handed it (a check that reads the text instead of a parse of it);
+    served text (a document or a section) and each document's shared line list
+    it counts, in `Corpus.handed`, each time a function of the test tree is
+    handed it as an argument and each time a library function or a `str` or
+    `list` method is called on it by code that was not itself handed it (a check that reads the text instead of a parse of it);
     on each whole document it counts, in `Corpus.line_splits`, every
     `splitlines`. The corpus's own methods are not counted: `Corpus.parsed`
     handing a text to its parse is the one sanctioned handoff, and that parse,
@@ -312,9 +317,9 @@ def repeated_work(clauses: Iterable[Clause], corpus: Corpus | None = None,
                   root: Path = REPO_ROOT) -> list[str]:
     """Run every clause's check twice on one corpus (the session's, when given)
     and name each document read from disk, or parsed by the same parse, more
-    than once, and each served text (a document or a section) that a function
-    was handed, or a library or `str` call ran on, more than once outside a
-    cached parse. An empty result with nothing parsed at all is reported too:
+    than once, and each served text (a document or a section) or line list that
+    a function was handed, or a library, `str` or `list` call ran on, more than
+    once outside a cached parse. An empty result with nothing parsed at all is reported too:
     the clauses must go through `Corpus.parsed` for the count to mean anything."""
     corpus = corpus if corpus is not None else Corpus(root)
     _LIVE.add(corpus)

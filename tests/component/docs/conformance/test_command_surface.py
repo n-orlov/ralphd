@@ -198,12 +198,14 @@ def _code_spans(lines: list[str]) -> list[tuple[str, int, str | None]]:
 
 @dataclass(frozen=True)
 class CommandDoc:
-    """One document's command surface: its lines, its code spans and the
-    (flag, section-verb, is_option_table_row, line-no) claims they make."""
+    """One document's command surface: its code spans, the (flag,
+    section-verb, is_option_table_row, line-no) claims they make, and the
+    numbers of the span lines that prose denies (a negation marker on that
+    line or the one before). Checkers read this record, never the lines."""
 
-    lines: list[str]
     spans: list[tuple[str, int, str | None]]
     claims: list[tuple[str, str | None, bool, int]]
+    denied: frozenset[int]
 
 
 def _command_doc(lines: list[str]) -> CommandDoc:
@@ -215,12 +217,16 @@ def _command_doc(lines: list[str]) -> CommandDoc:
         for flag in FLAG_RE.findall(span):
             claims.append((flag, verb, bool(row) and flag == row.group(1),
                            lineno))
-    return CommandDoc(lines, spans, claims)
+    denied = frozenset(n for n in {lineno for _s, lineno, _v in spans}
+                       if _negated(" ".join(lines[max(0, n - 2):n])))
+    return CommandDoc(spans, claims, denied)
 
 
-def _denied(lines: list[str], lineno: int) -> bool:
-    window = " ".join(lines[max(0, lineno - 2):lineno]).lower()
-    return any(m in window for m in NEGATION_MARKERS)
+def _negated(window: str) -> bool:
+    """Whether a window of prose (a span's line and the one before) carries
+    a negation marker."""
+    low = window.lower()
+    return any(m in low for m in NEGATION_MARKERS)
 
 
 def _flag_problems(doc: CommandDoc) -> list[str]:
@@ -228,7 +234,7 @@ def _flag_problems(doc: CommandDoc) -> list[str]:
     everything = _flags_under(())
     problems = []
     for flag, verb, _row, lineno in doc.claims:
-        if flag in FOREIGN_FLAGS or _denied(doc.lines, lineno):
+        if flag in FOREIGN_FLAGS or lineno in doc.denied:
             continue
         if flag not in everything:
             problems.append(f"line {lineno}: {flag} (documented under "
@@ -253,7 +259,7 @@ def _command_problems(doc: CommandDoc) -> list[str]:
     verbs = {path[0] for path in tree if len(path) == 1} | ALIAS_VERBS
     problems = []
     for span, lineno, _verb in doc.spans:
-        if _denied(doc.lines, lineno):
+        if lineno in doc.denied:
             continue
         for verb, rest in INVOCATION_RE.findall(span):
             if verb not in verbs:
@@ -563,7 +569,7 @@ def _on(rel: str, edit):
 
 def _negation_problems(corpus: Corpus) -> list[str]:
     doc = corpus.parsed_lines(CLI_DOC, _command_doc)
-    denied = {flag for flag, _v, _r, n in doc.claims if _denied(doc.lines, n)}
+    denied = {flag for flag, _v, _r, n in doc.claims if n in doc.denied}
     return [f"{flag} is denied in prose but is not one of {sorted(DENIED_TODAY)}"
             for flag in sorted(denied - DENIED_TODAY)]
 
@@ -660,35 +666,52 @@ def _fence_lines(lines: list[str]) -> list[str]:
     return [line for line in lines if line.startswith("```")]
 
 
-def _table_twice(c: Corpus) -> None:
-    section = c.section(SPEC, "### 10.1")
-    _table_rows(section)
-    _table_rows(section)
+def _table_once(c: Corpus) -> None:
+    _table_rows(c.section(SPEC, "### 10.1"))
 
 
-def _split_section_twice(c: Corpus) -> None:
-    section = c.section(SPEC, "### 10.1")
-    section.splitlines()
-    section.splitlines()
+def _split_section_once(c: Corpus) -> None:
+    c.section(SPEC, "### 10.1").splitlines()
 
 
-def _find_in_text_twice(c: Corpus) -> None:
-    re.findall(r"start", c.text(SPEC))
+def _find_in_text_once(c: Corpus) -> None:
     re.findall(r"start", c.text(SPEC))
 
 
-def _split_document_twice(c: Corpus) -> None:
-    _split_again(c.text(SPEC))
+def _cleanup_scan_once(c: Corpus) -> None:
+    _run_label_only_cleanups(c.lines("README.md"))
+
+
+def _headings_once(c: Corpus) -> None:
+    _heading_lines(c.lines(SPEC))
+
+
+def _fences_by_keyword_once(c: Corpus) -> None:
+    _fence_lines(lines=c.lines(CLI_DOC))
+
+
+def _count_in_lines_once(c: Corpus) -> None:
+    c.lines(SPEC).count("")
+
+
+def _split_document_once(c: Corpus) -> None:
     _split_again(c.text(SPEC))
 
 
-# Repeats made BEFORE the guard is called, outside any clause, and what the
-# guard reports of each.
+# Repeats made BEFORE the guard is called, outside any clause: each call runs
+# twice, in two separate `observing()` blocks, and what the guard reports of
+# it. The shared line list of a document (`Corpus.lines`) is watched like a
+# text, so an extractor handed it twice is a repeat, by position or keyword.
 _BEFORE_THE_GUARD = [
-    (_table_twice, "SPEC.md ### 10.1 handed to _table_rows 2 times"),
-    (_split_section_twice, "SPEC.md ### 10.1 handed to str.splitlines 2 times"),
-    (_find_in_text_twice, "SPEC.md handed to findall 2 times"),
-    (_split_document_twice, "SPEC.md handed to _split_again 2 times"),
+    (_table_once, "SPEC.md ### 10.1 handed to _table_rows 2 times"),
+    (_split_section_once, "SPEC.md ### 10.1 handed to str.splitlines 2 times"),
+    (_find_in_text_once, "SPEC.md handed to findall 2 times"),
+    (_split_document_once, "SPEC.md handed to _split_again 2 times"),
+    (_cleanup_scan_once,
+     "README.md lines handed to _run_label_only_cleanups 2 times"),
+    (_headings_once, "SPEC.md lines handed to _heading_lines 2 times"),
+    (_fences_by_keyword_once, "docs/cli.md lines handed to _fence_lines 2 times"),
+    (_count_in_lines_once, "SPEC.md lines handed to list.count 2 times"),
 ]
 _PLANTED_SPEC = "### 10.1 Commands\n\n| `start` | starts |\n"
 
@@ -698,8 +721,10 @@ def test_each_document_is_read_and_parsed_once(corpus):
     twice on the session corpus: each document is read from disk once, and no
     document or section reaches a parse (its command spans, 10.1's and 10.2's
     table rows, the tutorial's headers) more than once, however many clauses
-    read it. The guard itself is held to the reparse it exists to catch, and
-    each whole document is split into lines once."""
+    read it. The guard itself is held to the reparse it exists to catch, each
+    whole document is split into lines once, and an extractor handed that
+    shared line list twice -- even by two calls made before the guard runs --
+    is reported."""
     assert not repeated_work([*CLAUSES, *CLEANUP_CLAUSES], corpus)
     planted_spec = Corpus(overrides={SPEC: _PLANTED_SPEC})
     for planted in _REPARSES:
@@ -732,18 +757,28 @@ def test_each_document_is_read_and_parsed_once(corpus):
         split_twice.parsed(SPEC, _split_again)
     assert "SPEC.md split into lines 2 times" in repeated_work([], split_twice)
 
-    # both calls happen before `repeated_work` is called, outside any clause:
-    # the corpus saw them because it was observed when they ran
-    for repeat, reported in _BEFORE_THE_GUARD:
+    # both calls happen before `repeated_work` is called, outside any clause,
+    # each in its own watch: the counts accumulate on the corpus, so the guard
+    # still sees the pair; one call alone is no repeat
+    for call, reported in _BEFORE_THE_GUARD:
         planted = Corpus(overrides={SPEC: _PLANTED_SPEC})
-        with observing():
-            repeat(planted)
+        for _ in range(2):
+            with observing():
+                call(planted)
         found = repeated_work([], planted)
         assert any(f.startswith(reported) for f in found), (reported, found)
-    once = Corpus(overrides={SPEC: _PLANTED_SPEC})
+        once = Corpus(overrides={SPEC: _PLANTED_SPEC})
+        with observing():
+            call(once)
+        assert not [f for f in repeated_work([], once) if "handed" in f], call
+    # a direct extraction from the line list on top of the cached parse is
+    # the same repeat: the parse's own handoff is counted once, this is twice
+    cached = Corpus()
     with observing():
-        _table_rows(once.section(SPEC, "### 10.1"))
-    assert not [f for f in repeated_work([], once) if "handed" in f]
+        cached.parsed_lines("README.md", _run_label_only_cleanups)
+        _run_label_only_cleanups(cached.lines("README.md"))
+    assert any(f.startswith("README.md lines handed to _run_label_only_cleanups 2")
+               for f in repeated_work([], cached))
 
 
 # --------------------------------------------------------------------------
@@ -775,7 +810,7 @@ def _action_problems_in(text: str) -> list[str]:
 
 
 def _denial(text: str) -> list[str]:
-    return ["denied"] if _denied([text], 1) else []
+    return ["denied"] if _negated(text) else []
 
 
 _command_problems_in = _parsing(_command_problems)
