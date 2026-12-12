@@ -383,30 +383,61 @@ def collected_layer_contradictions(root: Path) -> list[str]:
     return problems
 
 
+# A module named on pytest's command line has its directory listed again for every such module:
+# pytest does not deduplicate a directory's collection when the next path part is a file given
+# directly, so N modules of one directory build N x N file nodes (about 90,000 for the 667 modules
+# below e2e, most of the child's cost). `_collect_dump` names the modules' common directory instead
+# and hands the tests/tier_dump.py plugin the module list (RALPHD_COLLECT_MODULES): its
+# `pytest_ignore_collect` collects exactly those modules and the directories that lead to them, the
+# way naming them would (an ignore rule never drops one) and nothing else (a sibling module is
+# never imported). A path that is not an existing test module is still named directly.
+COLLECT_MODULES_VARIABLE = "RALPHD_COLLECT_MODULES"
+
+
+def _collect_args(root: Path, modules: list[str]) -> tuple[list[str], list[str]]:
+    """The command-line paths of a collect-only child over `modules` (relative to `root`), and the
+    modules the plugin restricts the collection of those paths to (empty: no restriction)."""
+    listed = [m for m in modules if is_test_module(Path(m).name) and (Path(root) / m).is_file()]
+    named = [m for m in modules if m not in set(listed)]
+    if not listed:
+        return named, []
+    common = os.path.commonpath([os.path.dirname(os.path.normpath(m)) or "." for m in listed])
+    return [common or ".", *named], listed
+
+
 def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[int, object, str]:
     """Run a `--collect-only` child session in `root` over `modules` with the tests/tier_dump.py
     plugin writing the dump `variable` names; its exit status, the parsed dump (None when it
-    wrote none) and the tail of its output."""
+    wrote none) and the tail of its output. The child collects exactly `modules`, from their
+    common directory (`_collect_args`)."""
     fd, dump_name = tempfile.mkstemp(prefix="marker-dump-", suffix=".json")
     os.close(fd)
     out = Path(dump_name)
     out.unlink()
+    fd, list_name = tempfile.mkstemp(prefix="collect-modules-", suffix=".txt")
+    os.close(fd)
+    listing = Path(list_name)
+    args, listed = _collect_args(root, sorted(modules))
+    listing.write_text("".join(f"{m}\n" for m in listed), encoding="utf-8")
     env = {k: v for k, v in os.environ.items()
            if k not in ("RALPHD_NOTIFIER_URL", "RALPHD_TIER_DUMP", "RALPHD_AMBIENT_DUMP",
-                        "RALPHD_LAYER_DUMP")}
+                        "RALPHD_LAYER_DUMP", COLLECT_MODULES_VARIABLE)}
     env[variable] = str(out)
+    if listed:
+        env[COLLECT_MODULES_VARIABLE] = str(listing)
     env["PYTHONPATH"] = os.pathsep.join(
         [str(TESTS_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
              "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist", *COLLECT_PLAIN_ASSERT,
-             f"--rootdir={root}", *sorted(modules)],
+             f"--rootdir={root}", *args],
             cwd=str(root), capture_output=True, text=True, env=env, timeout=COLLECT_TIMEOUT_S)
         dump = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
         return proc.returncode, dump, f"{proc.stdout[-3000:]}\n{proc.stderr[-2000:]}"
     finally:
         out.unlink(missing_ok=True)
+        listing.unlink(missing_ok=True)
 
 
 # --- the retired tiers' guard -----------------------------------------------
@@ -548,11 +579,15 @@ class _AmbientFlow:
         self.targets = targets  # the marker names asked about (`ambient`, or layer markers)
         self.kinds: dict[str, set[str]] = {}
         self.strings: dict[str, set[str]] = {}
+        # the module's nodes and its bindings, walked once: every round of the fixpoint below,
+        # the imports and the marker lines read the same lists
+        self._nodes = list(ast.walk(tree))
         self._bind_imports()
+        bindings = list(self._bindings())
         grew = True
         while grew:
             grew = False
-            for target, value in self._bindings():
+            for target, value in bindings:
                 grew |= self._bind(target, value)
 
     # -- bindings ----------------------------------------------------------
@@ -568,7 +603,7 @@ class _AmbientFlow:
         return grew
 
     def _bind_imports(self) -> None:
-        for node in ast.walk(self.tree):
+        for node in self._nodes:
             if isinstance(node, ast.Import):
                 for a in node.names:
                     if a.asname:
@@ -595,7 +630,7 @@ class _AmbientFlow:
                         self._add(local, {_SYS_MODULES}, None)
 
     def _bindings(self) -> Iterable[tuple[ast.expr, ast.expr]]:
-        for node in ast.walk(self.tree):
+        for node in self._nodes:
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     yield from self._pairs(target, node.value)
@@ -795,7 +830,7 @@ class _AmbientFlow:
         of that name, or a call to `add_marker` / `applymarker` handed that name (positionally
         or as `marker=`). Only targets with at least one line appear."""
         lines: dict[str, set[int]] = {}
-        for node in ast.walk(self.tree):
+        for node in self._nodes:
             if not isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
                 continue
             for kind in self.kinds_of(node):

@@ -873,7 +873,12 @@ dict, returned by a function, held in a helper module) still fails the guard, na
 The child session writes its list of carriers at session finish, after every collection hook has
 run, so a marker that a conftest or plugin adds in `pytest_collection_finish`, or in a hook
 wrapper around `pytest_collection_modifyitems`, is read too. The session only collects, so no
-test body runs.
+test body runs. It is handed the modules' common directory, never each module (pytest lists a
+directory again for every module named in it, which made the child's cost grow with the square of
+a directory's module count), and the `tests/tier_dump.py` plugin restricts it to exactly the
+listed modules (`RALPHD_COLLECT_MODULES`): an unlisted sibling is never imported, and a listed
+module that a `collect_ignore` or a non-recursed directory would hide is collected as naming it
+would. The layout guard's collection (`collected_layer_contradictions`) runs the same way.
 A marker applied only at run time (from a fixture or the body) is caught by the backstop: when a
 test outside `tests/e2e/` ends its run carrying the marker, however it got there, its teardown
 report fails, naming the module (`pytest_runtest_makereport` in `tests/conftest.py`, through
