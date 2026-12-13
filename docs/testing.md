@@ -557,6 +557,12 @@ What is mutated and what counts:
   its skills from the tree, as it does from the repository in the gate. A test that compares what the
   package resolves with "this checkout" takes that checkout from `tests/checkout.py`
   (`PRODUCT_CHECKOUT`, the directory that holds the imported package's `src`), never from its own file.
+  A mutant run starts in the checkout, so a test module that hashes the checkout does it on first use,
+  never at import, and the install area's walker contract test runs first in any session that selects it
+  (`tests/component/install/conftest.py`), from a fresh, empty working directory against an explicitly
+  rooted context. A mutant that makes the image walker scan its working directory instead of the path it
+  is given then fails that test by assertion, and `-x` ends the run before a test that hashes the whole
+  checkout could rescan it without end.
   A mutant run that holds more than half of the shard's memory (`memory_limit` of `run_mutant`) is ended and is
   a `timeout` like a run that hangs: a mutant that makes a loop unbounded allocates until the node stalls, so
   the memory-stall watchdog never has to stand for it.

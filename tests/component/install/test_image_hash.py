@@ -348,15 +348,38 @@ def test_hashing_this_repo_is_cheap_and_stable():
     assert "src/ralphd/engine/loop.py" in res.files
 
 
-def test_hash_tree_can_hash_an_arbitrary_context(tree):
-    """H2/H3 hash a user-supplied build context by these same rules; the
-    generic entry point exists so there is never a second walker."""
+def _hash_an_arbitrary_context(tree: Path) -> None:
     only_container = image.hash_tree(tree, ("container",))
     assert set(only_container.files) == {"container/Dockerfile", "container/entrypoint.sh"}
     assert only_container.digest != image.hash_image_inputs(tree).digest
     assert image.hash_tree(tree, ("container",)).digest == only_container.digest
     # requesting nothing is not the same as requesting something absent
     assert image.hash_tree(tree, ()).digest != image.hash_tree(tree, ("nope",)).digest
+
+
+def test_hash_tree_can_hash_an_arbitrary_context(request, monkeypatch, tmp_path, tree):
+    """H2/H3 hash a user-supplied build context by these same rules; the
+    generic entry point exists so there is never a second walker.
+
+    This is also the walker's contract test (install conftest): it runs first,
+    from a fresh, empty working directory, against a context rooted at an
+    explicit path, so a walker that scans its working directory instead of the
+    path it is given fails here by assertion after one scan, before any test
+    that hashes a whole checkout from inside it could rescan that checkout
+    without end."""
+    assert request.session.items[0] is request.node, "the walker contract test does not run first"
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    _hash_an_arbitrary_context(tree)
+
+    # the regression: the same contract over a walker that scans the working
+    # directory whatever path it is handed fails by assertion, and ends
+    real = os.scandir
+    monkeypatch.setattr(image.os, "scandir", lambda path=None: real())
+    with pytest.raises(AssertionError):
+        _hash_an_arbitrary_context(tree)
+    assert not any(cwd.iterdir())
 
 
 def test_a_whole_directory_context_prunes_version_control_and_run_output(tree):
