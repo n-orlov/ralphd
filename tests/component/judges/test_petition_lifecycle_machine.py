@@ -73,6 +73,15 @@ def _remedy_text(remedy: str) -> str:
     return remedy.strip() or "Petition REFUTED with no remedy stated."
 
 
+# The run's petitions file starts with sections that are not petitions: a title and a prose section
+# with no `Type` field. Every write-back the machine makes has to pass over both to reach the
+# petition it names, and no reader may take either for a petition.
+NOT_A_PETITION = (
+    "# Petitions filed by this run\n\nKept by the engine.\n"
+    "\n## Context\n\n**Evidence**: prose, not a petition\n"
+)
+
+
 class PetitionLifecycle(RuleBasedStateMachine):
     """Model: `filed` maps an obligation's key to the petition the run's own file must hold,
     in filing order; `foreign` holds the keys a workspace petitions file already carries (a
@@ -89,6 +98,7 @@ class PetitionLifecycle(RuleBasedStateMachine):
         run_root = base / "run"
         run_root.mkdir()
         self.run = RunDir(root=run_root)
+        self.run.petitions_file.write_text(NOT_A_PETITION)
         self.filed: dict[str, dict] = {}
         self.foreign: set[str] = set()
         self.names: list[str] = []
@@ -191,6 +201,14 @@ class PetitionLifecycle(RuleBasedStateMachine):
             entry["remedy"] = _remedy_text(remedy) if verdict == "REFUTED" else ""
             return
         assert self._run_text() == before, "a write-back that wrote nothing changed the file"
+
+    @precondition(lambda self: bool(self.names))
+    @rule(verdict=_VERDICT, remedy=_REMEDY, variant=st.integers(0, 7))
+    def adjudicate_one_already_filed(self, verdict, remedy, variant):
+        """An obligation the run already filed, in any spelling: the step that reaches a second
+        adjudication of one petition, whatever order the other rules ran in."""
+        self.adjudicate(obligation=self.names[0], verdict=verdict, remedy=remedy, reuse=True,
+                        variant=variant)
 
     @rule(obligation=_OBLIGATION, verdict=st.sampled_from(["CONFIRMED", "REFUTED"]),
           remedy=_REMEDY)
@@ -353,3 +371,4 @@ def test_an_obligation_is_matched_by_its_words_not_its_case_or_spacing(obligatio
     respelled = (" " * spaces).join(obligation.split())
     respelled = respelled.upper() if upper else respelled
     assert petitions._normalize_obligation(respelled) == petitions._normalize_obligation(obligation)
+
