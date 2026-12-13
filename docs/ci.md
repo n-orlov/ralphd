@@ -947,11 +947,15 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   A node runs at most one shard of the build at a time, whatever its executor count: each shard sizes its
   children for the whole node, so a second one would double the load the plan sized. The branches ask for
   the mutation class's label alone, minus the nodes already running a shard of this build, and name no other
-  node, so a shard lands on any free node of the class. A shard placed on a node that another shard claimed
-  meanwhile leaves it before the checkout; while every node of the class runs one, the shard waits in the
-  queue holding no executor, and its request is asked again each time a shard of the build releases its
-  node: a watch beside the request (a `parallel` step with `failFast`, its two branches the request and the
-  watch) withdraws it, and the shard asks again without the nodes still busy. The wait is not a failure and counts against neither the shard's bound (which starts on its node)
+  node, so a shard lands on any free node of the class. The shards ask one at a time, in a line
+  (`shardAskers`): only the first has a request in the Jenkins queue, it claims the node it is given before
+  any other step, and only then does the next ask, without that node. So no two requests of the build are
+  placed on one node, and the build never takes a node's second executor, not even for a moment. While
+  every node of the class runs one, the first in line waits in the queue holding no executor (the rest wait
+  for their turn, holding nothing), and its request is asked again each time a shard of the build releases
+  its node: a watch beside the request (a `parallel` step with `failFast`, its two branches the request and
+  the watch) withdraws it, and the shard goes to the back of the line and asks again without the nodes
+  still busy, so a second try that may not take the released node lets the next shard take it. The wait is not a failure and counts against neither the shard's bound (which starts on its node)
   nor the second try's placement bound (which counts only time the request excluded no node of the build).
   The second try on another node (twoTries, `(<label>) && !"<failed node>"`) keeps both rules.
   The class is whatever nodes carry the mutation label when the build runs: the Jenkinsfile and the planner
@@ -973,8 +977,9 @@ The stage list is the same for every build, whatever the parameters: Validate, P
 
   Then it prints one line: `ralphd shard cleanup: <id> on <node>: <free>G free on the workspace's file system;
   left: none`. Where `none` stands, the line lists instead each `.lanes/mutation-*` still left in this job's
-  workspaces on that node. Anything the cleanup cannot remove is named after `could not remove:`, and the
-  cleanup never fails the build. The job workspace itself is removed after it, as for every node block.
+  workspaces on that node. Anything the cleanup cannot remove is named after `could not remove:`: a path, or
+  `containers(<label>)` and `volumes(<label>)` when docker still lists one under a lane label after the
+  removal (whatever its `rm` answered), or cannot list them. The cleanup never fails the build. The job workspace itself is removed after it, as for every node block.
 - **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`
   (`ci/mutation.py finalize`, which records the commit) and archives them with the plan. With `BEFORE` it
   fetches the before build's files again and `finalize` also compares each area with its before file (the

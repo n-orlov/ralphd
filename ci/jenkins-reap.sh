@@ -19,7 +19,7 @@ for label in ${BUILD_TAG:+"ralphd.ci=$BUILD_TAG"} ${RALPHD_RUN_ID:+"ralphd.run=$
   if [ -n "$ids" ]; then
     echo "removing containers labelled $label"
     # shellcheck disable=SC2086
-    docker rm -f $ids >/dev/null || true
+    docker rm -f $ids >/dev/null || echo "could not remove every container labelled $label" >&2
   fi
 done
 

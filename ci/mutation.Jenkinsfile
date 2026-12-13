@@ -160,6 +160,13 @@ def onNode(Closure placed, Closure body) {
 // it, with no step between them, cannot interleave with another branch.
 @Field def shardNodes = []
 @Field def shardNodeChanges = 0
+// The shard requests of this build waiting for their turn to ask, first in line first. Only the first has a
+// request in the Jenkins queue, so no two requests of the build are ever placed on one node, and the build
+// never holds a second executor of a node: the next asks once the first has claimed its node (and excludes
+// it), or has withdrawn its request. A withdrawn request goes to the back of the line, so a retry that may not
+// take the node just released lets a shard that may take it ask first.
+@Field def shardAskers = []
+@Field def shardAskTickets = 0
 
 // The label a shard asks for: the class's label minus every node already running a shard of this build.
 def freeShardLabel(String label) {
@@ -172,21 +179,31 @@ def freeShardLabel(String label) {
 
 // authNode for a shard: on a node of `label` that runs no other shard of this build, its name returned. The
 // request names no node of the class, only those busy with this build's shards, so it can land on any free one.
-// It waits in the queue, holding no executor, while every node of the label runs one: each time a shard of
-// the build releases its node, the queued request is withdrawn and asked again without that node (a watcher
-// branch beside it, with failFast). A request placed on a node that another shard claimed meanwhile leaves it
-// at once, before the checkout, and asks again. limitMinutes (0: none) bounds how long the request may wait
-// without being placed, counting only the time it excluded no node of this build: a wait for the build's own
-// shards is not a missing node. On that bound it returns '' and runs nothing.
+// It waits for its turn to ask (shardAskers), then in the queue, holding no executor either way, while every
+// node of the label runs one: each time a shard of the build releases its node, the queued request is withdrawn
+// (a watcher branch beside it, with failFast) and asks again, at the back of the line, without that node. The
+// node a request is given is claimed before any other step, so the next shard's request already excludes it.
+// limitMinutes (0: none) bounds how long the request may wait in the queue without being placed, counting only
+// the time it excluded no node of this build: a wait for the build's own shards is not a missing node. On that
+// bound it returns '' and runs nothing.
 def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
   def waited = 0L
   while (true) {
-    def seen = shardNodeChanges
-    def ask = freeShardLabel(label)
-    def counts = shardNodes.isEmpty()
-    def started = System.currentTimeMillis()
+    shardAskTickets++
+    def ticket = shardAskTickets
+    shardAskers = shardAskers + [ticket]
     def claim = [node: '', left: false, replan: false, expired: false]
+    def counts = false
+    def started = 0L
+    def ask = ''
     try {
+      waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
+        shardAskers[0] == ticket
+      }
+      def seen = shardNodeChanges
+      ask = freeShardLabel(label)
+      counts = shardNodes.isEmpty()
+      started = System.currentTimeMillis()
       parallel(failFast: true, place: {
         node(ask) {
           if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME)) {
@@ -196,6 +213,7 @@ def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
           claim.node = env.NODE_NAME
           shardNodes = shardNodes + [claim.node]
           shardNodeChanges++
+          shardAskers = shardAskers - [ticket]
           try {
             onNode(placed, body)
           } finally {
@@ -221,6 +239,8 @@ def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
       if (claim.node || !(claim.replan || claim.expired)) {
         throw err
       }
+    } finally {
+      shardAskers = shardAskers - [ticket]
     }
     if (claim.node) {
       return claim.node

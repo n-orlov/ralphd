@@ -541,7 +541,7 @@ def shard_placement_policy(text: str) -> dict:
         re.search(r"if \(o\.exclusive\) \{\s*shardNode\(", _function(code, "placeNode")) is not None
     options = re.search(r"\n  options \{([^}]*)\}", code)
     policy = {"label": label, "claims": False, "excludes_busy": False, "asks_again": False, "queued": True,
-              "cap": _shard_cap(code),
+              "one_ask_at_a_time": False, "cap": _shard_cap(code),
               # a newer build of the job queues, holding no executor, until the running one ends
               "one_build_at_a_time": bool(options) and "disableConcurrentBuilds()" in options.group(1)}
     if exclusive:
@@ -556,6 +556,14 @@ def shard_placement_policy(text: str) -> dict:
             "shardNodes.size()" in free and "&& !' + quotedLabelAtom(shardNodes[i])" in free
         policy["asks_again"] = "failFast: true" in place and "shardNodeChanges != seen" in place and \
             "claim.replan = true" in place
+        # a request takes its turn (the head of shardAskers) before it reads the busy nodes and asks, and gives
+        # the turn up once it has claimed its node, before any work, or when it ends unplaced
+        enter = place.find("shardAskers = shardAskers + [ticket]")
+        turn = re.search(r"waitUntil\([^)]*\) \{\s*shardAskers\[0\] == ticket\s*\}", place)
+        handed = place.find("shardAskers = shardAskers - [ticket]")
+        policy["one_ask_at_a_time"] = turn is not None and -1 < enter < turn.start() < \
+            place.find("freeShardLabel(label)") and claim < handed < work and \
+            "} finally {\n      shardAskers = shardAskers - [ticket]\n    }" in place[release:]
         if parallel_step_problems(place):
             # Jenkins refuses the step that places the shard: its node request never reaches the queue
             policy["queued"] = False
@@ -604,15 +612,19 @@ def _fleet(nodes: dict) -> dict[str, tuple[int, set[str]]]:
     return out
 
 
-def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple[list, dict[str, int]]:
-    """The fake queue: (shard, node, start, end) of each shard of each build run under `policy`, and the minute
-    each shard was queued. `nodes` maps each node of the class, in the load balancer's order of preference, to its
+def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple[list, dict[str, int], list[str]]:
+    """The fake queue: (shard, node, start, end) of each shard of each build run under `policy`, the minute
+    each shard was queued, and every moment a build held two executors of one node. `nodes` maps each node of the class, in the load balancer's order of preference, to its
     executor count, or to (executors, extra labels); `builds` is each build's shards' run times, every build
     triggered at minute 0. A build that may not run beside another (`one_build_at_a_time`) queues its shards when
-    the build before it has ended. A request waits while no node its label names has a free executor; one placed
-    on a node already running a shard of its build that it claims leaves it at once. A waiting request asks
-    again only when the policy says so; otherwise it keeps the label it first asked for. With a `cap`, a build
-    places no shard while that many of its shards run."""
+    the build before it has ended. A request waits while no node its label names has a free executor. The queue
+    places the waiting requests in passes, as Jenkins' queue maintenance does: every request in the queue during
+    a pass asks with the busy nodes it read before the pass, unless the build lets one request ask at a time
+    (`one_ask_at_a_time`), when each reads them after the one before it claimed its node. A placed request takes
+    an executor of its node first; one placed on a node already running a shard of its build that it claims
+    holds a second executor of that node, leaves it at once and asks again. A waiting request asks again only
+    when the policy says so; otherwise it keeps the label it first asked for. With a `cap`, a build places no
+    shard while that many of its shards run."""
     assert policy["queued"], "the step that places a shard fails before its node request is queued"
     label = jenkins_label(policy["label"])
     fleet = _fleet(nodes)
@@ -626,7 +638,7 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
     left = [len(m) for m in builds]
     started = [False] * len(builds)
     running: list[tuple[int, str, str, int]] = []
-    runs, now = [], 0
+    runs, now, twice = [], 0, []
 
     def start_builds() -> None:
         for b, minutes in enumerate(builds):
@@ -639,14 +651,16 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
 
     start_builds()
     while waiting or running:
-        progressed = True
+        progressed, left_now = True, set()
         while progressed:
             progressed = False
-            for index, (b, shard, length, excluded) in enumerate(waiting):
+            read = [set(on) for on in shard_on]  # the busy nodes as every queued request read them
+            for item in list(waiting):
+                b, shard, length, excluded = item
                 if policy["cap"] is not None and len(shard_on[b]) >= policy["cap"]:
                     continue
                 if policy["excludes_busy"] and policy["asks_again"]:
-                    excluded = set(shard_on[b])
+                    excluded = set(shard_on[b]) if policy["one_ask_at_a_time"] else read[b]
                 elif not policy["excludes_busy"]:
                     excluded = set()
                 free = [n for n in eligible if n not in excluded and busy[n] < fleet[n][0]]
@@ -654,14 +668,20 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
                     continue
                 node = free[0]
                 if policy["claims"] and node in shard_on[b]:
-                    continue  # it leaves the node at once and asks again
+                    if (shard, node) in left_now:
+                        continue  # given the same node again this minute: it waits
+                    left_now.add((shard, node))
+                    # the executor is the build's before the request sees the node is taken
+                    twice.append(f"build {b} held two executors of {node} at minute {now} ({shard_on[b][node]} "
+                                 f"ran there when {shard} was placed)")
+                    progressed = True  # it leaves the node at once and asks again
+                    continue
                 busy[node] += 1
                 shard_on[b][node] = shard
                 running.append((now + length, shard, node, b))
                 runs.append([shard, node, now, now + length])
-                del waiting[index]
+                waiting.remove(item)
                 progressed = True
-                break
         if not running:
             raise AssertionError(f"shards {[w[1] for w in waiting]} wait forever")
         running.sort()
@@ -671,7 +691,7 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
         if shard_on[b].get(node) == shard:
             del shard_on[b][node]
         start_builds()
-    return [tuple(r) for r in runs], queued
+    return [tuple(r) for r in runs], queued, twice
 
 
 def simulate_shards(policy: dict, nodes: dict, minutes: list[int]) -> list[tuple[str, str, int, int]]:
@@ -760,7 +780,18 @@ def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
     text = JENKINSFILE.read_text()
     policy = shard_placement_policy(text)
     assert policy == {"label": "mutationLabel()", "claims": True, "excludes_busy": True, "asks_again": True,
-                      "queued": True, "cap": None, "one_build_at_a_time": True}
+                      "queued": True, "one_ask_at_a_time": True, "cap": None, "one_build_at_a_time": True}
+    # a build never holds a second executor of a node: one request asks at a time, after the one before claimed
+    for fleet, minutes in [(BUILD_22_NODES, [67, 116, 210]), (FLEET, SHARD_MINUTES_12), (FLEET_7, SHARD_MINUTES_12)]:
+        assert simulate_builds(policy, fleet, [minutes])[2] == []
+    # every request queued at once, each with the busy nodes it read before: the next one is placed on the node
+    # the first just claimed, takes its second executor, and only then leaves (build 33's mutation@2 workspaces)
+    at_once = _planted(text, "shardNode",
+                       "      waitUntil(initialRecurrencePeriod: 1000, quiet: true) {\n        shardAskers[0] == ticket\n      }\n", "")
+    assert shard_placement_policy(at_once)["one_ask_at_a_time"] is False
+    for fleet in (FLEET_7, FLEET):
+        twice = simulate_builds(shard_placement_policy(at_once), fleet, [SHARD_MINUTES_12])[2]
+        assert any(p.startswith("build 0 held two executors of node-a at minute 0") for p in twice), twice
     # build 22: three shards on two nodes of two executors each
     runs = simulate_shards(policy, BUILD_22_NODES, [67, 116, 210])
     assert placement_problems(runs, BUILD_22_NODES) == []
@@ -772,13 +803,14 @@ def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
     # two builds triggered together: the newer one queues until the running one ends, so no node holds a shard
     # of each; with the option removed, both builds' first shards land on the preferred node at minute 0
     for fleet in (FLEET_7, FLEET):
-        runs, queued = simulate_builds(policy, fleet, [SHARD_MINUTES_12, SHARD_MINUTES_12[:5]])
+        runs, queued, twice = simulate_builds(policy, fleet, [SHARD_MINUTES_12, SHARD_MINUTES_12[:5]])
+        assert twice == []
         assert placement_problems(runs, fleet, queued) == []
         assert min(queued[r[0]] for r in runs if r[0].startswith("b1-")) == max(r[3] for r in runs if r[0].startswith("b0-"))
     assert text.count("    disableConcurrentBuilds()\n") == 1
     concurrent = text.replace("    disableConcurrentBuilds()\n", "")
     assert shard_placement_policy(concurrent)["one_build_at_a_time"] is False
-    runs, queued = simulate_builds(shard_placement_policy(concurrent), FLEET_7, [SHARD_MINUTES_12, [40, 40]])
+    runs, queued, _ = simulate_builds(shard_placement_policy(concurrent), FLEET_7, [SHARD_MINUTES_12, [40, 40]])
     assert any("b0-s00 and b1-s00 both run on node-a from minute 0" in p
                for p in placement_problems(runs, FLEET_7, queued))
     # the cross-build rule takes nothing another project's job takes, and no node block asks for a second node
@@ -909,17 +941,31 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "docker.log"
+    # a docker holding the lane's container and its tier's volume (files under $FAKE_DOCKER_STATE) that lists by
+    # label and removes them; FAKE_DOCKER_REFUSES names what its rm refuses (exit 1, the object stays)
+    state = tmp_path / "docker-state"
     (bin_dir / "docker").write_text(
-        '#!/bin/sh\necho "$*" >>"$FAKE_DOCKER_LOG"\n'
+        '#!/bin/sh\necho "$*" >>"$FAKE_DOCKER_LOG"\ns=$FAKE_DOCKER_STATE\n'
         'case "$*" in\n'
-        '  "ps -aq --filter label=ralphd.ci=$LANE_TAG") echo c-lane ;;\n'
-        '  "volume ls -q --filter label=ralphd.run=$LANE_RUN") echo v-tier ;;\n'
+        '  "ps -aq --filter label=ralphd.ci=$LANE_TAG") [ ! -e "$s/c-lane" ] || echo c-lane ;;\n'
+        '  "volume ls -q --filter label=ralphd.run=$LANE_RUN") [ ! -e "$s/v-tier" ] || echo v-tier ;;\n'
+        '  "rm -f c-lane"|"volume rm -f v-tier")\n'
+        '    case " $FAKE_DOCKER_REFUSES " in *" ${*##* } "*) echo "refused" >&2; exit 1 ;; esac\n'
+        '    rm -f "$s/${*##* }" ;;\n'
         'esac\nexit 0\n')
     (bin_dir / "docker").chmod(0o755)
     lane_tag, lane_run = tag + suffix + shard_id, tag + suffix + shard_id
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "WORKSPACE": str(ws), "NODE_NAME": "node-c",
            "PY_IMAGE": "python:fake", "BUILD_TAG": lane_tag, "RALPHD_RUN_ID": lane_run,
-           "FAKE_DOCKER_LOG": str(log), "LANE_TAG": lane_tag, "LANE_RUN": lane_run}
+           "FAKE_DOCKER_LOG": str(log), "LANE_TAG": lane_tag, "LANE_RUN": lane_run,
+           "FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_REFUSES": ""}
+
+    def docker_holds(*names: str) -> None:
+        state.mkdir(exist_ok=True)
+        for name in names:
+            (state / name).write_text("")
+
+    docker_holds("c-lane", "v-tier")
     result = subprocess.run(["sh", "-c", command + shard_id], cwd=ws, env=env, capture_output=True, text=True,
                             timeout=60)
     assert result.returncode == 0, result.stderr
@@ -927,6 +973,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     assert not list(tmp_path.joinpath("agent@site").rglob("*.pyc")) and not list(ws.rglob("__pycache__"))
     calls = log.read_text().splitlines()
     assert "rm -f c-lane" in calls and "volume rm -f v-tier" in calls, calls
+    assert not list(state.iterdir()), "the lane's container and its tier's volume are gone"
     assert any(c.startswith(f"run --rm --user 0:0 -v {ws}:/reap ") for c in calls), "handed back as root first"
     line = result.stdout.strip().splitlines()[-1]
     assert re.fullmatch(rf"ralphd shard cleanup: {shard_id} on node-c: [0-9]+\.[0-9]G free on the workspace's "
@@ -946,6 +993,17 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     assert "; left: none" in last
     if os.geteuid() != 0:
         assert last.endswith("; could not remove: .tries"), last
+    # a docker that refuses to remove the lane's container (and so its volume): both named, still exit 0
+    docker_holds("c-lane", "v-tier")
+    refused = subprocess.run(["sh", "-c", command + shard_id], cwd=ws, env=dict(env, FAKE_DOCKER_REFUSES="c-lane v-tier"),
+                             capture_output=True, text=True, timeout=60)
+    assert refused.returncode == 0
+    assert sorted(p.name for p in state.iterdir()) == ["c-lane", "v-tier"]
+    assert refused.stdout.strip().splitlines()[-1].endswith(
+        f"; left: none; could not remove: containers(ralphd.ci={lane_tag}) volumes(ralphd.run={lane_run})"), refused.stdout
+    assert "could not remove every container labelled ralphd.ci=" in subprocess.run(
+        ["ci/jenkins-reap.sh"], cwd=ws, env=dict(env, FAKE_DOCKER_REFUSES="c-lane"), capture_output=True,
+        text=True, timeout=60).stderr, "the reaper says what it could not remove"
 
 
 def test_the_wait_for_a_node_counts_against_neither_the_shard_bound_nor_the_placement_bound():
@@ -954,7 +1012,9 @@ def test_the_wait_for_a_node_counts_against_neither_the_shard_bound_nor_the_plac
     # the shard's own bound starts inside the node block, after the claim
     assert shard.index("twoTries(") < shard.index("timeout(time: shardBound()")
     place = _function(code, "shardNode")
-    assert "def counts = shardNodes.isEmpty()" in place
+    assert "      counts = shardNodes.isEmpty()\n      started = System.currentTimeMillis()" in place
+    assert place.index("shardAskers[0] == ticket") < place.index("started = System.currentTimeMillis()"), \
+        "the wait for its turn to ask is a wait for the build's own shards"
     assert "limitMinutes > 0 && counts &&" in place, "the placement clock runs only while no own shard is excluded"
     assert "if (counts) {\n      waited +=" in place
     other = _function(code, "onOtherAgent")

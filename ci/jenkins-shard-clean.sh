@@ -8,8 +8,9 @@
 # It removes, in order:
 #   * the lane's containers and those of its docker tier (ci/jenkins-reap.sh, by the lane's labels), which
 #     takes the shard's scratch with them (ms-* in the container's own temp directory), and hands the
-#     workspace back to the agent's account (the lane wrote it as uid 1000);
-#   * every docker volume carrying either label;
+#     workspace back to the agent's account (the lane wrote it as uid 1000); a container still listed under
+#     either label afterwards is one it could not remove;
+#   * every docker volume carrying either label, listed again afterwards in the same way;
 #   * the lane workspace .lanes/mutation-<id> (the lane's checkout, its venv, the mutant tree and every
 #     __pycache__ the runs compiled into it), the unstashed trees (mutation-prep), the result copy
 #     (mutation-shards) and the tries' logs and exit status (.tries), then .lanes when it is empty.
@@ -26,16 +27,20 @@ lane="mutation-$id"
 kept=""
 
 if ! ci/jenkins-reap.sh >/dev/null 2>&1; then
-  kept="$kept containers-or-ownership"
+  kept="$kept ownership"
 fi
+# Whatever docker answered while removing, each label is asked again: a container or a volume still listed
+# under it (or a docker that cannot list) is named on the line.
 for label in ${BUILD_TAG:+"ralphd.ci=$BUILD_TAG"} ${RALPHD_RUN_ID:+"ralphd.run=$RALPHD_RUN_ID"}; do
-  if ! vols=$(docker volume ls -q --filter "label=$label" 2>/dev/null); then
-    kept="$kept volumes($label)"
-    continue
+  if ! ids=$(docker ps -aq --filter "label=$label" 2>/dev/null) || [ -n "$ids" ]; then
+    kept="$kept containers($label)"
   fi
-  if [ -n "$vols" ]; then
+  if vols=$(docker volume ls -q --filter "label=$label" 2>/dev/null) && [ -n "$vols" ]; then
     # shellcheck disable=SC2086
-    docker volume rm -f $vols >/dev/null 2>&1 || kept="$kept volumes($label)"
+    docker volume rm -f $vols >/dev/null 2>&1 || true
+  fi
+  if ! vols=$(docker volume ls -q --filter "label=$label" 2>/dev/null) || [ -n "$vols" ]; then
+    kept="$kept volumes($label)"
   fi
 done
 

@@ -658,14 +658,16 @@ give the same plan whichever node prepared it. A factor
 at which an area cannot be split under both rules is refused like any other target, with the least target
 that would hold. The shards run one to a node at a time: a node runs at most one shard of the build, and a
 shard waits in the queue, without failing and without its bound running, until a node of the class runs
-none ([CI](ci.md#the-mutation-job)). The class is the set of nodes that carry the mutation label when the
+none ([CI](ci.md#the-mutation-job)). The shards ask for a node one at a time, each after the one before has
+claimed its node, so the build never takes a second executor of a node. The class is the set of nodes that carry the mutation label when the
 build runs, whatever their number and names: every free one takes a shard, and nothing else bounds how many
 run at once. One build of the job runs at a time, and a newer one waits in the queue, so two builds' shards
 never share a node either. Every try of a shard ends by removing, on its node, what it left there: its lane
 container and volumes, its lane workspace with the mutant tree and the bytecode compiled into it, the
 unstashed trees, the result copy and the tries' logs. This happens after the result is stashed, or after a
 failed try's log has been classified. A line then names the node, its free disk and any mutation lane still
-left in the job's workspaces there.
+left in the job's workspaces there, and anything it could not remove, a container or volume docker still
+lists under the lane's labels included.
 
 ### The paired check with `BEFORE`
 
