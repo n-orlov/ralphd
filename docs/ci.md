@@ -954,6 +954,27 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   watch) withdraws it, and the shard asks again without the nodes still busy. The wait is not a failure and counts against neither the shard's bound (which starts on its node)
   nor the second try's placement bound (which counts only time the request excluded no node of the build).
   The second try on another node (twoTries, `(<label>) && !"<failed node>"`) keeps both rules.
+  The class is whatever nodes carry the mutation label when the build runs: the Jenkinsfile and the planner
+  name no node and no node count, nothing bounds how many shards run at once but the class's free nodes, and
+  a node that joins the label is used by the next build with no change to the tree.
+  One build of the job runs at a time (`disableConcurrentBuilds` in the pipeline's `options`): a newer build
+  waits in the queue, holding no executor, until the running one ends, so no node runs a shard of each of two
+  builds either. That takes no lock and no resource that another job uses. A build holds at most one executor
+  of a node at a time: Validate, Prepare, Shards and Merge run one after another, and no node block asks
+  for a second node.
+  Every try of a shard ends with a cleanup on its node (`cleanShard`, `ci/jenkins-shard-clean.sh`), whether
+  it passed, failed, timed out or was aborted. It runs after the result is stashed, and on a failed try after
+  `ci/failure_class.py` has read the lane's log. It removes:
+  - the lane's containers and docker volumes, by the lane's labels. Its scratch (`ms-*` in the
+    container's own temporary directory) goes with the container;
+  - the lane workspace `.lanes/mutation-<id>`, which holds the lane's checkout, its venv, the mutant tree and
+    the bytecode the runs compiled into it;
+  - the unstashed trees (`mutation-prep`), the result copy (`mutation-shards`) and the tries' logs (`.tries`).
+
+  Then it prints one line: `ralphd shard cleanup: <id> on <node>: <free>G free on the workspace's file system;
+  left: none`. Where `none` stands, the line lists instead each `.lanes/mutation-*` still left in this job's
+  workspaces on that node. Anything the cleanup cannot remove is named after `could not remove:`, and the
+  cleanup never fails the build. The job workspace itself is removed after it, as for every node block.
 - **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`
   (`ci/mutation.py finalize`, which records the commit) and archives them with the plan. With `BEFORE` it
   fetches the before build's files again and `finalize` also compares each area with its before file (the

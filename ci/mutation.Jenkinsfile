@@ -15,8 +15,11 @@
 //             file's ids plus, in full, those of the functions changed since that commit
 
 //   Shards    PARALLEL: one branch per shard, each on a node of the mutation class, run with twoTries; a
-//             node runs at most one shard of the build at a time, whatever its executor count (shardNode),
-//             and the plan sizes every shard for the class's slowest node (SLOWEST_NODE_FACTOR)
+//             node runs at most one shard at a time, whatever its executor count: one of this build
+//             (shardNode), and no other build's, as one build of the job runs at a time
+//             (disableConcurrentBuilds); the plan sizes every shard for the class's slowest node
+//             (SLOWEST_NODE_FACTOR), and every try of a shard ends by removing what it left on its node
+//             (cleanShard, ci/jenkins-shard-clean.sh), once its result is stashed or its failure classified
 //   Merge     one scored mutation/<area>.json per area (ci/mutation.py finalize), archived. With BEFORE each
 //             also holds the paired comparison with the before build's file and its section of changed
 //             functions, and the build fails when any area fails
@@ -303,6 +306,7 @@ def runsAgain(err) {
 // passes only on its second try is listed (retriedStages), with the failed node and the reason.
 // o.name: the name the record and messages use. o.label: { int attempt -> label }. o.minutes: the body's bound.
 // o.exclusive: a shard, placed by shardNode on a node that runs no other shard of the build (both tries).
+// o.clean: run on the node after each try, however it ended (classifiedTry).
 def twoTries(Map o, Closure body) {
   def failedNode = ''
   def firstError = ''
@@ -333,19 +337,25 @@ def twoTries(Map o, Closure body) {
        failedNode + ' (' + firstError + ')'
 }
 
-// body(label) on the node this try holds. A failure is classified here, on the node, while its workspace still
-// holds the lane's log (ci/jenkins-lane.sh keeps it in .tries): the class and reason go to `failure`, and the
-// failure goes on unchanged.
+// body(label) on the node this try holds. A failure of the first try (`failure` given) is classified here, on the
+// node, while its workspace still holds the lane's log (ci/jenkins-lane.sh keeps it in .tries): the class and
+// reason go to `failure`, and the failure goes on unchanged. Then, however the try ended (passed, failed, timed out
+// or aborted), o.clean (a shard's cleanShard) runs on the same node: after the body's last step, so after a
+// shard's stash, and after the classifier has read the log.
 def classifiedTry(Map o, String label, Closure body, Map failure) {
   try {
     body(label)
   } catch (err) {
-    if (err.getClass().getSimpleName() != 'FlowInterruptedException') {
+    if (failure != null && err.getClass().getSimpleName() != 'FlowInterruptedException') {
       def found = classifyFailure(err)
       failure.cls = found.cls
       failure.reason = found.reason
     }
     throw err
+  } finally {
+    if (o.clean != null) {
+      o.clean.call()
+    }
   }
 }
 
@@ -406,7 +416,7 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
     if (o.exclusive) {
       // A shard: its body has its own bound, and the placement bound counts no wait for the build's own shards.
       echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (placement bound ' + bound + ' minutes)'
-      placedOn = shardNode(asks[i], {}, { body(label) }, bound)
+      placedOn = shardNode(asks[i], {}, { classifiedTry(o, label, body, null) }, bound)
       if (placedOn) {
         return placedOn
       }
@@ -417,7 +427,7 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
       echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
       timeout(time: bound, unit: 'MINUTES') {
         authNode(asks[i], { placedOn = env.NODE_NAME }) {
-          body(label)
+          classifiedTry(o, label, body, null)
         }
       }
       return placedOn
@@ -642,7 +652,8 @@ def shardBound() {
 // One branch of Shards: the shard's own node, checkout, clean workspace, venv and mutants, its result stashed.
 def shardBranch(Map shard) {
   return {
-    twoTries(name: shard.id, minutes: shardBound(), exclusive: true, label: { int attempt -> mutationLabel() }) { String nodeLabel ->
+    twoTries(name: shard.id, minutes: shardBound(), exclusive: true, clean: { cleanShard(shard.id) },
+             label: { int attempt -> mutationLabel() }) { String nodeLabel ->
       timeout(time: shardBound(), unit: 'MINUTES') {
         // The node first (ci/node-health, docs/ci.md "Node health"): its docker daemon answers, and the
         // workspace's file system and the docker root hold the plan's peak disk for this shard (NODE_EXTRA_DISK_GB)
@@ -667,6 +678,28 @@ def shardBranch(Map shard) {
         }
       }
     }
+  }
+}
+
+// After every try of a shard, on its node (classifiedTry's finally: after the stash of its result, after the
+// classifier read a failed try's log, and after a timeout or an abort too): ci/jenkins-shard-clean.sh removes
+// the shard's lane container and any volume of it (its scratch, ms-* in the container's own temp directory, goes
+// with the container), its lane workspace .lanes/mutation-<id> with the mutant tree and the bytecode the runs
+// compiled into it, the unstashed trees (mutation-prep), the result copy (mutation-shards) and the tries' logs
+// (.tries), and prints one line: the node, the free space of the workspace's file system and any
+// .lanes/mutation-* still left in this job's workspaces there. What it cannot remove it names on that line;
+// it never fails the build. The job workspace itself goes after it (onNode, cleanJobWorkspace).
+def cleanShard(String id) {
+  try {
+    withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-mutation-' + id,
+             'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-mutation-' + id]) {
+      sh 'ci/jenkins-shard-clean.sh ' + id
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err  // an abort of the cleanup itself, not a cleanup failure
+    }
+    echo 'ralphd shard cleanup: ' + id + ' on ' + env.NODE_NAME + ': the cleanup did not run (' + firstErrorLine(err) + '); the build goes on'
   }
 }
 
@@ -748,6 +781,10 @@ pipeline {
     // A build with BEFORE copies an earlier build's mutation/*.json from this job (fetchBefore). Copy Artifact finds
     // no project, not even this one, unless the source job names the copier's absolute name here.
     copyArtifactPermission('/ralphd/mutation')
+    // One build of this job at a time: a newer build waits in the queue, holding no executor, until the running
+    // one ends. Each shard sizes its children for a whole node, and shardNode keeps two shards of one build off
+    // one node; this keeps a second build's shards off it too. No lock, no resource another job takes.
+    disableConcurrentBuilds()
   }
 
   parameters {
