@@ -28,6 +28,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import state
 from tests.conftest import supervisor_factory
 
@@ -87,20 +89,13 @@ def test_review_cure_task_verify_prompt_carries_the_rule_check_step(tmp_path):
     assert "reject" in prompt
 
 
-def test_planner_origin_task_verify_prompt_omits_the_rule_check_step(tmp_path):
+@pytest.mark.parametrize("make_task", [
+    pytest.param(_planner_task, id="planner-origin"),
+    pytest.param(_steer_task, id="steer-origin"),
+])
+def test_a_non_cure_origin_task_verify_prompt_omits_the_rule_check_step(tmp_path, make_task):
     sup = _supervisor(Path(tmp_path))
-    task = _planner_task()
-    assert not state.is_review_cure_origin(task)
-    extra = sup._verify_task_extra(task)
-    prompt = sup.build_prompt("verify", extra=extra, prompt_name="task-verify")
-
-    assert SECTION_HEADING not in prompt
-    assert "cured_when" not in prompt
-
-
-def test_steer_origin_task_verify_prompt_omits_the_rule_check_step(tmp_path):
-    sup = _supervisor(Path(tmp_path))
-    task = _steer_task()
+    task = make_task()
     assert not state.is_review_cure_origin(task)
     extra = sup._verify_task_extra(task)
     prompt = sup.build_prompt("verify", extra=extra, prompt_name="task-verify")

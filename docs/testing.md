@@ -827,6 +827,21 @@ The per-task recipe:
 4. Push. The plain build runs the gate, and the last stage says whether the diff needs the full matrix
    ([`ci/risky-paths`](ci.md#the-risky-path-rule)).
 
+### Property and stateful tests
+
+Where a behaviour is a set of state transitions, one `hypothesis` state machine replaces the cases
+that enumerated them one at a time: Hypothesis chooses the order and the arguments, and a model of
+the state is the specification each step is checked against. `hypothesis` is pinned (`==`) in
+`pyproject.toml`'s `dev` extra, so the wheelhouse holds exactly that version. The petition lifecycle
+(`tests/component/judges/test_petition_lifecycle_machine.py`: file once per obligation, adjudicate at
+most once, every reader agrees with the file) is the first.
+
+A property test is deterministic. Its `settings` set `derandomize=True`, so the seed derives from the
+test's own source and is the same on every host and in every CI lane, and `database=None`, so no
+counterexample hides in a per-host directory. A counterexample that shrinks out of a run is saved as an
+explicit `@example` (or as a named sequence the machine replays) in the same commit that fixes it, and
+each machine carries a test that plants one illegal transition and expects the machine to fail.
+
 ## Verifying a task: `ci/verify-task`
 
 A task is verified on `unit` plus the component shards of the areas its diff touches, never on a

@@ -75,10 +75,11 @@ def test_all_tasks_completed_true_for_a_mixed_terminal_plan(tmp_path):
 # format_task_fraction: numerator sums every TASK_COMPLETION_STATUSES key
 # ---------------------------------------------------------------------------
 
-def test_fraction_reads_full_for_an_all_validated_seventeen_task_plan():
+def test_an_all_validated_seventeen_task_plan_reads_full_with_no_remainder():
     tasks = [{"id": str(i), "status": "validated"} for i in range(1, 18)]
     counts = task_counts(tasks)
-    assert format_task_fraction(counts) == "17/17"
+    assert format_task_fraction(counts) == "17/17", "checkpoint fraction"
+    assert format_task_counts(counts) == "17/17 completed", "checkpoint counts sentence"
 
 
 def test_fraction_sums_completed_validated_and_skipped():
@@ -89,12 +90,6 @@ def test_fraction_sums_completed_validated_and_skipped():
 # ---------------------------------------------------------------------------
 # format_task_counts: parenthesised remainder never double-counts
 # ---------------------------------------------------------------------------
-
-def test_counts_sentence_for_an_all_validated_plan_has_no_remainder():
-    tasks = [{"id": str(i), "status": "validated"} for i in range(1, 18)]
-    counts = task_counts(tasks)
-    assert format_task_counts(counts) == "17/17 completed"
-
 
 def test_counts_sentence_parenthesised_values_add_up_to_total():
     tasks = (

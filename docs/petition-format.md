@@ -239,15 +239,14 @@ evidence field the schema's own `type: "string"` check cannot catch) is
 refused the same way, through the ordinary contract re-ask ladder, and
 never reaches the file either.
 
-`tests/component/judges/test_duplicate_petition_findings.py` (12 tests) pins each case by
+`tests/component/judges/test_duplicate_petition_findings.py` (9 tests) pins each case by
 name:
 
-- a second petition for the same obligation —
-  `test_duplicate_petition_for_the_same_obligation_is_detected` and
-  `test_duplicate_petition_becomes_a_blocking_finding`;
-- a petition already adjudicated REFUTED and re-filed —
-  `test_refiled_refuted_petition_is_detected` and
-  `test_refiled_refuted_petition_becomes_a_blocking_finding`;
+- a second petition for the same obligation, detected and reported as one blocking finding that
+  names the filing count —
+  `test_a_duplicate_filing_is_detected_and_reported_as_one_blocking_finding`;
+- a petition already adjudicated REFUTED and re-filed, detected and reported the same way —
+  `test_a_refiled_refuted_petition_is_detected_and_reported_as_one_blocking_finding`;
 - the engine/prompt surfaces themselves —
   `test_review_findings_channel_appends_duplicate_finding_engine_side`,
   `test_review_findings_channel_no_extra_finding_without_a_duplicate`,

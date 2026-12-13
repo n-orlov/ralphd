@@ -25,6 +25,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from ralphd.engine import state
 from ralphd.engine.runner import IterationResult
 from tests.event_wait import StatusWatch
@@ -92,12 +94,12 @@ def _exhausted(tmp_path, judge):
     assert status["exhaustedBudget"] == "iterations"
 
 
-def test_a_phase_review_rejection_with_the_budget_spent_is_exhausted(tmp_path):
-    _exhausted(tmp_path, "review")
-
-
-def test_a_phase_peer_rejection_with_the_budget_spent_is_exhausted(tmp_path):
-    _exhausted(tmp_path, "verdict_gate")
+@pytest.mark.parametrize("judge", [
+    pytest.param("review", id="review"),
+    pytest.param("verdict_gate", id="peer-verdict-gate"),
+])
+def test_a_phase_rejection_with_the_budget_spent_is_exhausted(tmp_path, judge):
+    _exhausted(tmp_path, judge)
 
 
 # -- D.2 every blocking finding waived -> pass ---------------------------------------
@@ -120,12 +122,12 @@ def _waived(tmp_path, judge):
     assert not sup.run.verdict_gate_findings_json_file.exists()
 
 
-def test_a_phase_review_rejection_with_both_blocking_findings_waived_passes_the_gate(tmp_path):
-    _waived(tmp_path, "review")
-
-
-def test_a_phase_peer_rejection_with_both_blocking_findings_waived_passes_the_gate(tmp_path):
-    _waived(tmp_path, "verdict_gate")
+@pytest.mark.parametrize("judge", [
+    pytest.param("review", id="review"),
+    pytest.param("verdict_gate", id="peer-verdict-gate"),
+])
+def test_a_phase_rejection_with_both_blocking_findings_waived_passes_the_gate(tmp_path, judge):
+    _waived(tmp_path, judge)
 
 
 # -- D.3 park -> awaiting_input with planPhase ---------------------------------------
@@ -169,12 +171,12 @@ def _parks(tmp_path, judge):
         assert sup._advance("worker", "paused", PARK_REASON) == "paused"
 
 
-def test_a_phase_review_rejection_parks_in_awaiting_input_with_the_plan_phase(tmp_path):
-    _parks(tmp_path, "review")
-
-
-def test_a_phase_peer_rejection_parks_in_awaiting_input_with_the_plan_phase(tmp_path):
-    _parks(tmp_path, "verdict_gate")
+@pytest.mark.parametrize("judge", [
+    pytest.param("review", id="review"),
+    pytest.param("verdict_gate", id="peer-verdict-gate"),
+])
+def test_a_phase_rejection_parks_in_awaiting_input_with_the_plan_phase(tmp_path, judge):
+    _parks(tmp_path, judge)
 
 
 # -- D.5 no verdict -> _park_judge_no_verdict ------------------------------------------
@@ -252,12 +254,12 @@ def _no_verdict(tmp_path, judge):
         assert status["verdict"] == "unreviewed", case
 
 
-def test_a_phase_review_with_no_verdict_is_an_infra_fault_never_a_rejection_or_a_pass(tmp_path):
-    _no_verdict(tmp_path, "review")
-
-
-def test_a_phase_peer_gate_with_no_verdict_is_an_infra_fault_never_a_rejection_or_a_pass(tmp_path):
-    _no_verdict(tmp_path, "verdict_gate")
+@pytest.mark.parametrize("judge", [
+    pytest.param("review", id="review"),
+    pytest.param("verdict_gate", id="peer-verdict-gate"),
+])
+def test_a_phase_with_no_verdict_is_an_infra_fault_never_a_rejection_or_a_pass(tmp_path, judge):
+    _no_verdict(tmp_path, judge)
 
 
 # -- D.5 a judge that crashes or times out has no verdict --------------------------
@@ -339,14 +341,17 @@ def _cut_short_run(tmp_path, judge, hat, reason):
     return sup
 
 
-def test_a_phase_judge_that_crashes_gets_the_judge_retries_then_the_no_verdict_park(tmp_path):
-    for judge in ("review", "verdict_gate"):
-        _cut_short_run(tmp_path / judge, judge, _crashed, "judge_crashed")
-
-
-def test_a_phase_judge_that_times_out_gets_the_judge_retries_then_the_no_verdict_park(tmp_path):
-    for judge in ("review", "verdict_gate"):
-        _cut_short_run(tmp_path / judge, judge, _timed_out, "judge_timed_out")
+@pytest.mark.parametrize("judge", [
+    pytest.param("review", id="review"),
+    pytest.param("verdict_gate", id="peer-verdict-gate"),
+])
+@pytest.mark.parametrize("hat, reason", [
+    pytest.param(_crashed, "judge_crashed", id="crashes"),
+    pytest.param(_timed_out, "judge_timed_out", id="times-out"),
+])
+def test_a_phase_judge_that_is_cut_short_gets_the_judge_retries_then_the_no_verdict_park(
+        tmp_path, judge, hat, reason):
+    _cut_short_run(tmp_path / judge, judge, hat, reason)
 
 
 def test_a_phase_judge_that_crashes_once_and_then_answers_is_read_normally(tmp_path):

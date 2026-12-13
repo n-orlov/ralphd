@@ -1192,123 +1192,46 @@ def test_the_single_file_backcompat_fallback_still_applies(tmp_path):
     assert found[0]["obligation"] == "the lone obligation"
 
 
-def test_an_obligation_naming_a_task_no_longer_in_the_plan_is_history(tmp_path):
+# One petition in the current wave's file, the plan's tasks, and whether the obligation anchors to
+# this run (open) or is history (dropped). The anchors: a task id this plan carries, spelled with
+# the `Task` keyword, as a possessive (`Task 039's ...`, #165) or as a bare id (#212); a
+# requirement the contract declares. Free text that names neither is history. `042` is the
+# placeholder id of the requirement cases on purpose: the bare-id anchor would otherwise match the
+# bare `1` of "predicate 1".
+HISTORY_CASES = [
+    pytest.param("Task 205: a task this plan no longer carries", [("018", "still in the plan")],
+                 False, id="task-no-longer-in-the-plan-is-history"),
+    pytest.param("Task 018: scope petition discovery", [("018", "scope petition discovery")],
+                 True, id="task-still-in-the-plan-stays-open"),
+    pytest.param("Task 039's obligation cannot be met as written", [("039", "still in the plan")],
+                 True, id="possessive-task-in-the-plan-stays-open"),
+    pytest.param("Task 039's obligation cannot be met as written", [("018", "still in the plan")],
+                 False, id="possessive-task-absent-from-the-plan-is-history"),
+    pytest.param("Requirement E, DoD predicate 1 cannot be met", [("1", "x")],
+                 True, id="requirement-the-contract-declares-stays-open"),
+    pytest.param("Requirement Z, DoD predicate 1 cannot be met", [("042", "x")],
+                 False, id="requirement-the-contract-never-declares-is-history"),
+    pytest.param("the criterion can only be verified after it is met", [("042", "x")],
+                 False, id="free-text-naming-neither-a-task-nor-a-requirement-is-history"),
+    pytest.param("999 must send the telegram at the moment it happens",
+                 [("007", "still in the plan")],
+                 False, id="bare-id-absent-from-the-plan-is-history"),
+    pytest.param("007 must send the telegram at the moment it happens",
+                 [("007", "send the telegram")],
+                 True, id="bare-id-in-the-plan-stays-open"),
+]
+
+
+@pytest.mark.parametrize("obligation, plan, stays_open", HISTORY_CASES)
+def test_an_obligation_is_open_only_when_it_anchors_to_this_runs_plan_or_contract(
+        tmp_path, obligation, plan, stays_open):
     ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("Task 205: a task this plan no longer carries"))
-    tasks = [{"id": "018", "title": "still in the plan"}]
+    _write(ws, "v0.19-petitions.md", "# v0.19 petitions\n" + _section(obligation))
+    tasks = [{"id": task_id, "title": title} for task_id, title in plan]
 
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=tasks)
+    found = petitions.open_petitions_in_workspace(ws, CURRENT_CONTRACT, tasks=tasks)
 
-    assert found == []
-
-
-def test_an_obligation_naming_a_task_still_in_the_plan_stays_open(tmp_path):
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("Task 018: scope petition discovery"))
-    tasks = [{"id": "018", "title": "scope petition discovery"}]
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=tasks)
-
-    assert len(found) == 1
-    assert found[0]["obligation"] == "Task 018: scope petition discovery"
-
-
-def test_an_obligation_naming_a_task_with_a_possessive_stays_open(tmp_path):
-    """Task 002 (#165): the task-anchor extraction used to capture `039's`
-    verbatim (possessive apostrophe and all) instead of stopping at the id,
-    so an obligation phrased as "Task 039's ..." -- the possessive shape a
-    plain-English filing takes -- never resolved against `task_ids` even
-    when 039 is squarely in the current plan, and was wrongly dropped as
-    history. Stripping the possessive (and any trailing punctuation) before
-    the membership check fixes that: the obligation names a task this plan
-    still carries, so it is adjudicated, not history."""
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("Task 039's obligation cannot be met as written"))
-    tasks = [{"id": "039", "title": "still in the plan"}]
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=tasks)
-
-    assert len(found) == 1
-    assert found[0]["obligation"] == (
-        "Task 039's obligation cannot be met as written")
-
-
-def test_an_obligation_naming_a_possessive_task_absent_from_the_plan_is_history(
-        tmp_path):
-    """Companion to the test above: the possessive-stripping fix must not
-    turn every possessive task reference into an anchor -- only one whose
-    id is actually in `task_ids`. `039` is not in this plan, so the
-    obligation is still classified as history."""
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("Task 039's obligation cannot be met as written"))
-    tasks = [{"id": "018", "title": "still in the plan"}]
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=tasks)
-
-    assert found == []
-
-
-def test_an_obligation_naming_a_requirement_the_contract_declares_stays_open(
-        tmp_path):
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("Requirement E, DoD predicate 1 cannot be met"))
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=[{"id": "1", "title": "x"}])
-
-    assert len(found) == 1
-
-
-def test_an_obligation_naming_a_requirement_the_contract_never_declares_is_history(
-        tmp_path):
-    """`042` (not the bare digit `1` the older version of this test used)
-    is the placeholder task id here on purpose: task 012's new bare-id
-    anchor (requirement E.1, #212) would otherwise match the bare `1` this
-    obligation's own text carries ("predicate 1"), which has nothing to do
-    with the task-anchor question this test is actually about."""
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("Requirement Z, DoD predicate 1 cannot be met"))
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=[{"id": "042", "title": "x"}])
-
-    assert found == []
-
-
-def test_freeform_obligation_naming_neither_a_task_nor_a_requirement_is_history(
-        tmp_path):
-    """An obligation that anchors to nothing this run carries -- no task id
-    from the current `tasks.json`, no requirement the contract declares -- is
-    history, exactly as this task's criterion of record states ("a petition
-    whose obligation names no task in the current tasks.json and no
-    requirement of the contract"). Free text such as a bare criterion clause
-    names neither, so nothing shows it belongs to this run's own plan or
-    PRD."""
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("the criterion can only be verified after it is met"))
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=[{"id": "042", "title": "x"}])
-
-    assert found == []
+    assert [p["obligation"] for p in found] == ([obligation] if stays_open else [])
 
 
 def test_an_unanchored_obligation_beside_an_anchored_one_is_the_only_one_dropped(
@@ -1434,40 +1357,6 @@ def test_212_three_row_table_all_resolve_against_task_ids(
         row_obligation, task_ids, contract_text="")
 
     assert result is expected_is_history
-
-
-def test_a_bare_id_absent_from_task_ids_is_still_history(tmp_path):
-    """The bare-id anchor only resolves against ids actually IN
-    `task_ids` -- a bare numeral that names no current task is still
-    history, exactly like the possessive-task-absent-from-the-plan
-    companion test above."""
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("999 must send the telegram at the moment it happens"))
-    tasks = [{"id": "007", "title": "still in the plan"}]
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=tasks)
-
-    assert found == []
-
-
-def test_a_bare_id_present_in_task_ids_stays_open_end_to_end(tmp_path):
-    """The same bare-id flip, exercised through the public entry point
-    rather than the private helper directly."""
-    ws = tmp_path / "ws"
-    _write(ws, "v0.19-petitions.md",
-           "# v0.19 petitions\n" +
-           _section("007 must send the telegram at the moment it happens"))
-    tasks = [{"id": "007", "title": "send the telegram"}]
-
-    found = petitions.open_petitions_in_workspace(
-        ws, CURRENT_CONTRACT, tasks=tasks)
-
-    assert len(found) == 1
-    assert found[0]["obligation"] == (
-        "007 must send the telegram at the moment it happens")
 
 
 def test_a_history_drop_emits_an_event_naming_the_filing(tmp_path):
@@ -1922,115 +1811,6 @@ def _result(payload: dict) -> IterationResult:
 
 _supervisor_writeback = supervisor_factory(run_id="task019-petition-writeback", cfg_defaults=False,
                                            run_root="run", workspace="workspace", tasks=[])
-
-
-def _run_wave_file(tmp_path: Path) -> tuple[RunDir, Path]:
-    """The run-dir counterpart of `_wave_file`: a real `RunDir` whose OWN
-    `petitions_file` (never a workspace path) carries `WAVE_FILE_TEXT` --
-    the fixture every run-dir-scoped rewrite of this section's tests uses
-    (task 008, requirement H) so the matching-section/remedy/no-overwrite/
-    invalid-value logic `_append_adjudication_to_section` implements stays
-    covered, just against the ONLY place a run handle ever writes now.
-    """
-    run = RunDir(root=tmp_path / "run-writeback")
-    path = run.petitions_file
-    path.write_text(WAVE_FILE_TEXT)
-    return run, path
-
-
-def test_confirmed_is_appended_to_the_matching_section_only(tmp_path):
-    """Task 008 (requirement H, PRD finding B8): calling the shipped
-    `write_back_petition_adjudication` WITHOUT a run handle used to append
-    `**Adjudication**: CONFIRMED` straight into this workspace file -- the
-    exact counterexample finding B8 named, and the reason this test (and
-    its REFUTED counterpart right below) is rewritten to assert TREE
-    IMMUTABILITY instead of a tree write: no run handle means a
-    documented no-op, `artifacts/reports/` left byte-identical, full
-    stop. The matching-section-only/remedy/no-overwrite/invalid-value
-    behaviour this test used to pin for the tree survives instead at RUN
-    scope -- `test_confirmed_is_appended_to_the_run_dir_matching_section_only`
-    and its neighbours below (parser cover: `_append_adjudication_to_
-    section`/`parse_petitions`, exercised identically either way) -- plus
-    the pre-existing supervisor-level
-    `test_review_verdict_writes_the_adjudication_into_the_run_dir_never_the_workspace_tree`.
-    """
-    path = _wave_file(tmp_path)
-    before = path.read_text()
-    written = petitions.write_back_petition_adjudication(
-        tmp_path, "Requirement E.2 cannot be met", "CONFIRMED")
-    assert written is None
-    assert path.read_text() == before
-    assert sorted((tmp_path / "artifacts" / "reports").iterdir()) == [path]
-
-
-def test_refuted_is_appended_with_its_remedy(tmp_path):
-    """The REFUTED counterpart of the test above (task 008, requirement H,
-    H.3): same claim, a REFUTED call with a remedy is exactly as inert
-    against the workspace tree as a CONFIRMED one -- see that test's own
-    docstring for the run-dir/parser cover this retires in favour of.
-    """
-    path = _wave_file(tmp_path)
-    before = path.read_text()
-    written = petitions.write_back_petition_adjudication(
-        tmp_path, "Task 5: a second, unrelated obligation", "REFUTED",
-        "do X instead")
-    assert written is None
-    assert path.read_text() == before
-    assert sorted((tmp_path / "artifacts" / "reports").iterdir()) == [path]
-
-
-def test_confirmed_is_appended_to_the_run_dir_matching_section_only(tmp_path):
-    """The run-dir survivor of `test_confirmed_is_appended_to_the_matching_
-    section_only`'s original claim: WITH a run handle, the write lands
-    (only) in `run.petitions_file`, in the matching section, leaving the
-    other section untouched."""
-    run, path = _run_wave_file(tmp_path)
-    written = petitions.write_back_petition_adjudication(
-        tmp_path, "Requirement E.2 cannot be met", "CONFIRMED", run=run)
-    assert written == path
-    parsed = {p["obligation"]: p for p in petitions.parse_petitions(
-        path.read_text())}
-    assert parsed["Requirement E.2 cannot be met"]["adjudication"] == "CONFIRMED"
-    # the OTHER section is untouched.
-    assert parsed["Task 5: a second, unrelated obligation"]["adjudication"] is None
-
-
-def test_refuted_with_no_remedy_still_appends_a_line(tmp_path):
-    run, path = _run_wave_file(tmp_path)
-    petitions.write_back_petition_adjudication(
-        tmp_path, "Requirement E.2 cannot be met", "REFUTED", "", run=run)
-    parsed = {p["obligation"]: p for p in petitions.parse_petitions(
-        path.read_text())}
-    entry = parsed["Requirement E.2 cannot be met"]
-    assert entry["adjudication"] == "REFUTED"
-    assert entry["remedy"]  # never blank -- "no remedy stated" text
-
-
-def test_no_matching_obligation_is_a_noop(tmp_path):
-    run, _path = _run_wave_file(tmp_path)
-    written = petitions.write_back_petition_adjudication(
-        tmp_path, "an obligation nothing filed", "CONFIRMED", run=run)
-    assert written is None
-
-
-def test_an_already_adjudicated_section_is_never_overwritten(tmp_path):
-    run, path = _run_wave_file(tmp_path)
-    petitions.write_back_petition_adjudication(
-        tmp_path, "Requirement E.2 cannot be met", "CONFIRMED", run=run)
-    again = petitions.write_back_petition_adjudication(
-        tmp_path, "Requirement E.2 cannot be met", "REFUTED", "a remedy",
-        run=run)
-    assert again is None
-    parsed = {p["obligation"]: p for p in petitions.parse_petitions(
-        path.read_text())}
-    # still CONFIRMED -- the second call never flipped it to REFUTED.
-    assert parsed["Requirement E.2 cannot be met"]["adjudication"] == "CONFIRMED"
-
-
-def test_an_invalid_adjudication_value_is_a_noop(tmp_path):
-    run, _path = _run_wave_file(tmp_path)
-    assert petitions.write_back_petition_adjudication(
-        tmp_path, "Requirement E.2 cannot be met", "MAYBE", run=run) is None
 
 
 def test_review_verdict_writes_the_adjudication_into_the_run_dir_never_the_workspace_tree(

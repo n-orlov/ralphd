@@ -195,45 +195,32 @@ def test_every_hat_including_plan_review_has_exactly_one_schema():
     assert "plan_review" in contracts.hats_with_schemas()
 
 
-def test_an_approved_payload_validates():
-    assert contracts.validate_payload("plan_review", {"verdict": "approved"}) == []
+# Every payload the plan_review hat's schema is checked against, one case per checkpoint: what the schema
+# alone accepts, and what only the semantic report check refuses (a `objected` verdict with no reason).
+PLAN_REVIEW_SCHEMA_CASES = [
+    pytest.param({"verdict": "approved"}, True, id="approved-validates"),
+    pytest.param({"verdict": "objected", "reason": "missing a requirement"}, True, id="objected-with-a-reason-validates"),
+    pytest.param({"verdict": "objected"}, True, id="objected-with-no-reason-passes-the-schema"),
+    pytest.param({"reason": "x"}, False, id="a-payload-missing-verdict-is-rejected"),
+    pytest.param({"verdict": "approved", "task_status": "completed"}, False,
+                 id="an-extra-property-is-rejected"),
+    pytest.param({"verdict": "verified"}, False,
+                 id="an-unrecognised-verdict-value-is-rejected"),
+]
 
 
-def test_an_objected_payload_with_a_reason_validates():
-    errors = contracts.validate_payload(
-        "plan_review", {"verdict": "objected", "reason": "missing a requirement"})
-    assert errors == []
+@pytest.mark.parametrize("payload, valid", PLAN_REVIEW_SCHEMA_CASES)
+def test_the_plan_review_schema_accepts_exactly_the_documented_payloads(payload, valid):
+    assert (contracts.validate_payload("plan_review", payload) == []) is valid
 
 
-def test_an_objected_payload_with_no_reason_is_a_semantic_violation():
-    payload = {"verdict": "objected"}
-    assert contracts.validate_payload("plan_review", payload) == []
-    assert tr.plan_review_report_errors(payload) != []
-
-
-def test_an_objected_payload_with_a_blank_reason_is_a_semantic_violation():
-    payload = {"verdict": "objected", "reason": "   "}
-    assert tr.plan_review_report_errors(payload) != []
-
-
-def test_an_approved_payload_has_no_reason_requirement():
-    assert tr.plan_review_report_errors({"verdict": "approved"}) == []
-
-
-def test_a_payload_missing_verdict_is_rejected():
-    errors = contracts.validate_payload("plan_review", {"reason": "x"})
-    assert errors
-
-
-def test_an_extra_property_is_rejected():
-    errors = contracts.validate_payload(
-        "plan_review", {"verdict": "approved", "task_status": "completed"})
-    assert errors
-
-
-def test_an_unrecognised_verdict_value_is_rejected():
-    errors = contracts.validate_payload("plan_review", {"verdict": "verified"})
-    assert errors
+@pytest.mark.parametrize("payload, refused", [
+    pytest.param({"verdict": "objected"}, True, id="objected-with-no-reason"),
+    pytest.param({"verdict": "objected", "reason": "   "}, True, id="objected-with-a-blank-reason"),
+    pytest.param({"verdict": "approved"}, False, id="approved-has-no-reason-requirement"),
+])
+def test_the_plan_review_report_check_requires_a_reason_for_objected_only(payload, refused):
+    assert (tr.plan_review_report_errors(payload) != []) is refused
 
 
 # ---------------------------------------------------------------------------

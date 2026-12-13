@@ -87,47 +87,39 @@ def test_no_duplicate_when_every_obligation_has_one_filing(tmp_path):
     assert petitions.duplicate_petition_findings(tmp_path / "ws") == []
 
 
-def test_duplicate_petition_for_the_same_obligation_is_detected(tmp_path):
+def test_a_duplicate_filing_is_detected_and_reported_as_one_blocking_finding(tmp_path):
     _write(tmp_path, "v0.15-petitions.md", DUPLICATE_OPEN_MD)
+
     dupes = petitions.duplicate_petition_obligations(tmp_path / "ws")
-    assert len(dupes) == 1
-    assert "Requirement Z" in dupes[0]["obligation"]
-    assert len(dupes[0]["filings"]) == 2
+    assert len(dupes) == 1, "checkpoint detected: one obligation filed twice"
+    assert "Requirement Z" in dupes[0]["obligation"], "checkpoint detected: the obligation's name"
+    assert len(dupes[0]["filings"]) == 2, "checkpoint detected: both filings listed"
 
-
-def test_duplicate_petition_becomes_a_blocking_finding(tmp_path):
-    _write(tmp_path, "v0.15-petitions.md", DUPLICATE_OPEN_MD)
     out = petitions.duplicate_petition_findings(tmp_path / "ws")
-    assert len(out) == 1
+    assert len(out) == 1, "checkpoint finding: one finding for the one obligation"
     f = out[0]
-    assert f["severity"] == "blocking"
-    assert f["curable"] is True
-    assert "Requirement Z" in f["clause"]
-    assert findings.validate_finding(f) == []
+    assert f["severity"] == "blocking", "checkpoint finding: severity"
+    assert f["curable"] is True, "checkpoint finding: curability"
+    assert "Requirement Z" in f["clause"], "checkpoint finding: clause names the obligation"
+    assert "2 petitions filed" in f["evidence"], "checkpoint finding: evidence names the count"
+    assert findings.validate_finding(f) == [], "checkpoint finding: schema"
 
 
-def test_refiled_refuted_petition_is_detected(tmp_path):
+def test_a_refiled_refuted_petition_is_detected_and_reported_as_one_blocking_finding(tmp_path):
     _write(tmp_path, "v0.15-petitions.md", REFILED_REFUTED_MD)
+
     dupes = petitions.duplicate_petition_obligations(tmp_path / "ws")
-    assert len(dupes) == 1
-    assert any(f["adjudication"] == "REFUTED" for f in dupes[0]["filings"])
+    assert len(dupes) == 1, "checkpoint detected: one obligation filed twice"
+    assert any(f["adjudication"] == "REFUTED" for f in dupes[0]["filings"]), (
+        "checkpoint detected: the earlier filing is the refuted one")
 
-
-def test_refiled_refuted_petition_becomes_a_blocking_finding(tmp_path):
-    _write(tmp_path, "v0.15-petitions.md", REFILED_REFUTED_MD)
     out = petitions.duplicate_petition_findings(tmp_path / "ws")
-    assert len(out) == 1
+    assert len(out) == 1, "checkpoint finding: one finding for the one obligation"
     f = out[0]
-    assert f["severity"] == "blocking"
-    assert f["curable"] is True
-    assert "REFUTED" in f["evidence"]
-    assert findings.validate_finding(f) == []
-
-
-def test_duplicate_finding_evidence_names_the_filing_count(tmp_path):
-    _write(tmp_path, "v0.15-petitions.md", DUPLICATE_OPEN_MD)
-    f = petitions.duplicate_petition_findings(tmp_path / "ws")[0]
-    assert "2 petitions filed" in f["evidence"]
+    assert f["severity"] == "blocking", "checkpoint finding: severity"
+    assert f["curable"] is True, "checkpoint finding: curability"
+    assert "REFUTED" in f["evidence"], "checkpoint finding: evidence names the refutation"
+    assert findings.validate_finding(f) == [], "checkpoint finding: schema"
 
 
 def test_no_duplicates_across_disjoint_files_with_distinct_obligations(tmp_path):
