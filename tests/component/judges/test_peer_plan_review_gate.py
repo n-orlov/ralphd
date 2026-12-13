@@ -434,6 +434,12 @@ def test_gate_on_approval_path_proceeds_straight_to_worker(tmp_path):
 
 
 def test_gate_on_objection_then_revision_then_approval(tmp_path):
+    """The one owner of the objection edge: the first `plan_review` objects
+    (spending exactly one revision against approach 1), a genuine second
+    `planning` pass runs with the objection in its prompt, the second
+    `plan_review` approves, and the run reaches its ordinary
+    verified/succeeded end with every task completed. The e2e flow module
+    keeps this edge only inside its both-gates composition."""
     root = tmp_path / "run"
     sup, final_state = _run_job(
         root,
@@ -445,22 +451,30 @@ def test_gate_on_objection_then_revision_then_approval(tmp_path):
         peer_plan_review=True)
 
     agent = sup.runner
+    status = sup.run.read_status()
+    checkpoint = "objection then revision then approval"
     assert agent.phases_seen == [
         "planning", "plan_review", "planning", "plan_review", "worker",
-        "review"]
+        "review"], f"{checkpoint} [phase order]: {agent.phases_seen!r}"
     assert agent.calls == {"planning": 2, "plan_review": 2, "worker": 1,
-                           "review": 1}
-    assert final_state == "succeeded", sup.run.read_status()
+                           "review": 1}, f"{checkpoint} [call counts]: {agent.calls!r}"
+    assert (final_state, status.get("verdict")) == ("succeeded", "verified"), (
+        f"{checkpoint} [terminal state]: {final_state!r}/{status.get('verdict')!r}")
 
     # the objection's reason reached the SECOND planning attempt's prompt.
     second_planning_prompt = agent.prompts[agent.phases_seen.index(
         "planning", 1)]
     assert "the plan omits the PRD's logging requirement" in \
-        second_planning_prompt
+        second_planning_prompt, f"{checkpoint} [objection reaches re-plan]"
 
     # the revision was persisted, disk-side, for approach 1.
-    revisions = sup.run.read_status().get("planReviewRevisions")
-    assert revisions == {"1": 1}
+    assert status.get("planReviewRevisions") == {"1": 1}, (
+        f"{checkpoint} [one revision spent on approach 1]: "
+        f"{status.get('planReviewRevisions')!r}")
+
+    tasks = sup.run.read_tasks().get("tasks") or []
+    assert tasks and all(t["status"] == "completed" for t in tasks), (
+        f"{checkpoint} [every task completed]: {tasks!r}")
 
 
 def test_gate_on_revision_bound_reached_fails_open_to_worker(tmp_path):

@@ -16,17 +16,16 @@ rather than only `status.json`/`meta.json` phases. C.9/C.10 (the fold) are
 the tasks that retire the older modules once every flow they cover exists;
 this task only adds the flow.
 
-Five scenarios: the three shapes requirement C.2 names by name, plus the two
-COMPOSED shapes task 020 (C.9) folded in from
-`tests/test_e2e_composed_gates_task032.py` when that module was deleted --
-the composed pair was the one thing this flow did not cover, so it is here
-rather than left as a disclosed narrowing:
+Four scenarios: two of the three shapes requirement C.2 names by name, plus
+the two COMPOSED shapes task 020 (C.9) folded in from
+`tests/test_e2e_composed_gates_task032.py` when that module was deleted.
+The third named shape, a lone `plan_review` objection that spends one
+revision and is approved on the second pass, is owned at its lowest layer by
+`tests/component/judges/test_peer_plan_review_gate.py::
+test_gate_on_objection_then_revision_then_approval`; this module still drives
+that objection round trip over the real subprocess inside the both-gates
+composition below:
 
-  * **objection** -- `plan_review`'s first invocation objects (spending one
-    real revision, persisted on disk as `planReviewRevisions[str(approach)]`)
-    and routes back to a genuine second `planning` iteration; the SECOND
-    `plan_review` invocation approves and the plan proceeds to `worker`
-    untouched (`test_a_plan_review_objection_spends_a_revision_then_approves`).
   * **reject** -- `verdict_gate` rejects once, carrying a genuinely
     non-curable blocking finding, with an approach still left: v0.21.1
     requirement A means this ends the run failed/unverified RIGHT THERE
@@ -58,7 +57,7 @@ are what this module is about, not the plan's own size. The vigilant
 composition keeps two tasks on purpose: "both mechanisms fire on every task
 the plan carries" is exactly what it asserts, and one task cannot show it.
 
-A sixth scenario (task 029, #157, requirement D.2/D.4) drives an OVERSIZED
+A fifth scenario (task 029, #157, requirement D.2/D.4) drives an OVERSIZED
 plan through the same `peer_plan_review` pipeline: the planner's first
 proposal carries a single task with `estimatedIterations: 4` and no staged
 decomposition, which `plan_ingestion.enforce_plan_ingestion` refuses --
@@ -81,7 +80,7 @@ actually fires first on an exact-shape violation like this one, which is
 exactly why task 026 built it as an ingestion-time refusal in the first
 place rather than leaving the peer hat as the only backstop.
 
-A seventh scenario (task 029, #157, requirement D.4) drives the OTHER half
+A sixth scenario (task 029, #157, requirement D.4) drives the OTHER half
 of that pair -- the refusal `plan_review` itself makes. Its first proposal
 is item 8's near-miss rather than an exact-shape violation: task `001` still
 carries `estimatedIterations: 4` with one flat, unstaged demand, but the
@@ -114,46 +113,6 @@ from tests.flowlib import (
 
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = [pytest.mark.gate, pytest.mark.usefixtures("require_stub_pi")]
-
-
-def test_a_plan_review_objection_spends_a_revision_then_approves(engine_factory):
-    run = engine_factory(
-        job={"run_id": "flow-plan-review-objection", "on_complete": "exit",
-             "peer_plan_review": True, "max_approaches": 1},
-        stub_env={"STUB_TASKS": "1", "STUB_PLAN_REVIEW_OBJECTIONS": "1"})
-    assert wait_engine_exit(run, timeout=scaled(60)) == 0, (
-        "flow peer gates (plan review objection): the engine did not exit 0 "
-        "after the second plan_review invocation approved")
-
-    assert_step_sequence(flow_steps(run), [
-        "state:running",
-        "phase:planning@1",
-        "iteration:planning",
-        "phase:plan_review@1",
-        "iteration:plan_review",           # objects -- spends a revision
-        "phase:planning@1",                # a genuine second planning pass
-        "iteration:planning",
-        "phase:plan_review@1",
-        "iteration:plan_review",           # approves
-        "iteration:worker",
-        "signal:COMPLETE",
-        "phase:review@1",
-        "iteration:review",
-        "verdict:review:verified@1",
-        "signal:VERIFIED",
-        "state:succeeded",
-    ], flow="flow peer gates (plan review objection)")
-
-    st = status(run)
-    assert (st.get("state"), st.get("verdict")) == ("succeeded", "verified"), (
-        f"flow peer gates (plan review objection): expected succeeded/"
-        f"verified, got state={st.get('state')!r} verdict={st.get('verdict')!r}")
-    assert st.get("planReviewRevisions") == {"1": 1}, (
-        f"flow peer gates (plan review objection): the objection must have "
-        f"spent exactly one revision against approach 1, got "
-        f"{st.get('planReviewRevisions')!r}")
-    ts = tasks(run)
-    assert ts and all(t["status"] == "completed" for t in ts), ts
 
 
 def test_a_verdict_gate_rejection_with_a_non_curable_finding_parks_the_run_even_with_an_approach_left(
