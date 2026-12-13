@@ -886,7 +886,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     assert re.search(r"'RALPHD_RUN_ID=' \+ env\.BUILD_TAG\.toLowerCase\(\)[^\n]*\+ '" + re.escape(suffix) + r"' \+ id", clean)
     command = re.search(r"sh '([^']+)' \+ id", clean).group(1)
     shard_id, area, tag = "hub-03", "hub", "jenkins-ralphd-mutation-40"
-    ws = tmp_path / "job" / "mutation"
+    ws = tmp_path / "agent@site" / "mutation"  # an @ in a parent is not a workspace suffix
     (ws / "ci").mkdir(parents=True)
     for script in re.findall(r"ci/[\w.-]+\.sh", (REPO / command.split()[0]).read_text() + command):
         (ws / script).write_bytes((REPO / script).read_bytes())
@@ -904,7 +904,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
                        (ws / "kept.txt", "the checkout's own")]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(data)
-    earlier = tmp_path / "job" / "mutation@2" / ".lanes" / "mutation-judges-01"
+    earlier = tmp_path / "agent@site" / "mutation@2" / ".lanes" / "mutation-judges-01"
     earlier.mkdir(parents=True)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -924,7 +924,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
                             timeout=60)
     assert result.returncode == 0, result.stderr
     assert sorted(p.name for p in ws.iterdir()) == ["ci", "kept.txt"], "the shard's lane, trees, result and logs"
-    assert not list(tmp_path.joinpath("job").rglob("*.pyc")) and not list(ws.rglob("__pycache__"))
+    assert not list(tmp_path.joinpath("agent@site").rglob("*.pyc")) and not list(ws.rglob("__pycache__"))
     calls = log.read_text().splitlines()
     assert "rm -f c-lane" in calls and "volume rm -f v-tier" in calls, calls
     assert any(c.startswith(f"run --rm --user 0:0 -v {ws}:/reap ") for c in calls), "handed back as root first"

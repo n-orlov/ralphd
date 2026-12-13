@@ -48,7 +48,11 @@ if [ -d "$ws/.lanes" ] && [ -z "$(ls -A "$ws/.lanes" 2>/dev/null)" ]; then
 fi
 
 free=$(df -Pk "$ws" 2>/dev/null | awk 'NR == 2 { printf "%.1fG", $4 / 1048576 }')
-base=${ws%%@*}
+# this job's workspace without the @<n> Jenkins gives a second one (an @ only in the last component)
+case ${ws##*/} in
+  *@*) base=${ws%@*} ;;
+  *) base=$ws ;;
+esac
 left=""
 for found in "$base"/.lanes/mutation-* "$base"@*/.lanes/mutation-*; do
   [ -e "$found" ] || continue
