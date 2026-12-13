@@ -456,6 +456,9 @@ What is mutated and what counts:
   its skills from the tree, as it does from the repository in the gate. A test that compares what the
   package resolves with "this checkout" takes that checkout from `tests/checkout.py`
   (`PRODUCT_CHECKOUT`, the directory that holds the imported package's `src`), never from its own file.
+  A mutant run that holds more than half of the shard's memory (`memory_limit` of `run_mutant`) is ended and is
+  a `timeout` like a run that hangs: a mutant that makes a loop unbounded allocates until the node stalls, so
+  the memory-stall watchdog never has to stand for it.
   The tree's sources hold every mutant of an area's files, so one of them is large (the hub's `ui_server.py`
   is about 30 MB) and the interpreter takes more than a minute to compile it. The clean pass therefore
   compiles the whole tree once before its first test (`warm_bytecode`), and neither the clean pass nor a
