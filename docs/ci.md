@@ -1019,6 +1019,12 @@ what it holds:
   that wrote past 2 GiB and exited between two looks is a `timeout` too, whatever its exit status. The run's
   log stays in its directory until the outcome is recorded, so what a run writes to its output counts exactly
   as what it writes to its `TMPDIR`, at the look at its exit and at the shard's look as it ends.
+- a run whose processes hold more than half of the shard's memory (`RUN_MEMORY_SHARE` of the memory it sized its
+  children from; the resident pages of every process of the run's session, `group_rss_bytes`) is allocating without
+  end: it is killed with its process group and is a `timeout`, with its reason in the shard's log, in the same
+  look as the scratch's. A mutant that turns a bounded walk into an unbounded one does that in seconds, and
+  left to run it stalls the node's memory, which the stall watchdog reports as an infrastructure failure that a
+  retry on another node meets again at the same mutant.
 - the shard compiles its prepared tree once before the clean pass (`warm_bytecode`) and keeps the bytecode in the
   tree's own `__pycache__`, about 25 MB for the hub, whatever `PYTHONDONTWRITEBYTECODE` the step exports. The tree
   holds every mutant of an area's files, so a source of about 30 MB takes more than a minute to compile, and
