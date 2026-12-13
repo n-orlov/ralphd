@@ -1,29 +1,26 @@
-"""Black-box tests for `ralphctl start --template <name>` (PRD req 25,
-template part). Reuses tests/test_cli_docker.py's `Ctl` runner (real
-ralphctl subprocess, stub recording docker, temp registry) so it can
-inspect job.yaml plus the recorded `docker run` argv without importing
-any CLI internals.
+"""Tests for `ralphctl start --template <name>` (PRD req 25, template part).
+Driven through the install conftest's `ctl` (ralphctl in process over the
+in-process docker, temp registry), so it can inspect job.yaml plus the recorded
+`docker run` argv without importing any CLI internals.
 """
 
 from __future__ import annotations
 
 import pytest
 import yaml
-from tests.component.cli.test_cli_docker import Ctl
+from tests.covers import covers
+from tests.docker_boundary import InProcessCtl
+
+pytestmark = covers("SPEC §6.7")
 
 
-@pytest.fixture
-def ctl(tmp_path, capsys):
-    return Ctl(tmp_path, capsys)
-
-
-def _template_dir(ctl: Ctl, name: str):
+def _template_dir(ctl: InProcessCtl, name: str):
     d = ctl.registry / "templates" / name
     d.mkdir(parents=True)
     return d
 
 
-def _job_yaml(ctl: Ctl, run_id: str) -> dict:
+def _job_yaml(ctl: InProcessCtl, run_id: str) -> dict:
     # job.yaml lives under <registry>/configs/<run_id>/ (main.py's
     # config_root()) -- glob rather than importing CLI internals.
     matches = list(ctl.tmp.glob(f"**/configs/{run_id}/job.yaml"))
@@ -155,30 +152,17 @@ def test_template_model_and_llm_defaults(ctl):
 # ---------------------------------------------------------------------------
 
 
-def test_operator_input_needed_pause_defaults_true_with_no_template(ctl):
+@pytest.mark.parametrize("template,flags,expected", [
+    pytest.param(None, (), True, id="no-template-defaults-true"),
+    pytest.param("operator_input_needed_pause: false\n", (), False, id="template-disables"),
+    pytest.param("operator_input_needed_pause: true\n", ("--no-operator-input-needed-pause",),
+                 False, id="disable-flag-beats-a-template-that-leaves-it-on"),
+])
+def test_operator_input_needed_pause_resolution(ctl, template, flags, expected):
+    argv = ["--template", "oin"] if template is not None else []
+    if template is not None:
+        (_template_dir(ctl, "oin") / "job.yaml").write_text(template)
     res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
-                  "--run-id", "oin-default")
+                  "--run-id", "oin-run", *argv, *flags)
     assert res.returncode == 0, res.stderr
-    job = _job_yaml(ctl, "oin-default")
-    assert job["operator_input_needed_pause"] is True
-
-
-def test_template_can_disable_operator_input_needed_pause(ctl):
-    tdir = _template_dir(ctl, "oin-off")
-    (tdir / "job.yaml").write_text("operator_input_needed_pause: false\n")
-    res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
-                  "--run-id", "tpl-oin-off", "--template", "oin-off")
-    assert res.returncode == 0, res.stderr
-    job = _job_yaml(ctl, "tpl-oin-off")
-    assert job["operator_input_needed_pause"] is False
-
-
-def test_the_disable_flag_overrides_a_template_that_leaves_it_on(ctl):
-    tdir = _template_dir(ctl, "oin-on")
-    (tdir / "job.yaml").write_text("operator_input_needed_pause: true\n")
-    res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
-                  "--run-id", "tpl-oin-flag-wins", "--template", "oin-on",
-                  "--no-operator-input-needed-pause")
-    assert res.returncode == 0, res.stderr
-    job = _job_yaml(ctl, "tpl-oin-flag-wins")
-    assert job["operator_input_needed_pause"] is False
+    assert _job_yaml(ctl, "oin-run")["operator_input_needed_pause"] is expected

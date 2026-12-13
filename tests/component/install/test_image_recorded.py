@@ -35,7 +35,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.component.install.test_image_build import Ctl, ctl, repo_tag
+from tests.component.install.test_image_build import repo_tag
+from tests.docker_boundary import InProcessCtl
 
 from ralphd.cli import image, main
 from ralphd.engine.api import create_app
@@ -50,8 +51,6 @@ from ralphd.engine.state import (
     image_record_from,
 )
 
-__all__ = ["ctl"]
-
 REPO = Path(__file__).parent.parent.parent.parent
 RECORDED_TAG = "ralphd-derived:0123456789ab"
 RECORDED_ID = "sha256:" + "a" * 64
@@ -63,7 +62,7 @@ def stub_id(ref: str) -> str:
     return "sha256:" + hashlib.sha256(ref.encode()).hexdigest()
 
 
-def seed(c: Ctl, run_id: str, *, host_extra: dict | None = None,
+def seed(c: InProcessCtl, run_id: str, *, host_extra: dict | None = None,
          job_extra: dict | None = None) -> tuple[Path, Path]:
     """A terminal run dir a `resume` can be pointed at, with whatever image
     record (or none) the test wants in its host.json."""
@@ -84,7 +83,7 @@ def seed(c: Ctl, run_id: str, *, host_extra: dict | None = None,
     return rdir, cdir
 
 
-def image_inspects(c: Ctl) -> list[str]:
+def image_inspects(c: InProcessCtl) -> list[str]:
     """The references `docker image inspect` was asked about, in order."""
     return [a[-1] for a in c.of("image inspect")]
 
@@ -189,8 +188,8 @@ def test_a_second_start_records_the_cached_source(ctl):
 def test_a_pinned_start_records_the_pin_with_no_hash(ctl):
     """A pinned reference has no content hash (staleness is unknowable), but
     the image the container got is still identified."""
-    res = ctl.start("rec-pin", "--image", "pinned/elsewhere:9",
-                    env={"STUB_DOCKER_IMAGES": "pinned/elsewhere:9"})
+    ctl.fake.images = {"pinned/elsewhere:9"}
+    res = ctl.start("rec-pin", "--image", "pinned/elsewhere:9")
     assert res.returncode == 0, res.stderr
     meta = ctl.host_json("rec-pin")
     assert meta["image"] == "pinned/elsewhere:9"
@@ -223,9 +222,9 @@ def test_resume_reuses_the_recorded_image_and_neither_hashes_nor_builds(ctl):
                      "imageHash": "0123456789ab",
                      "imageBase": "ubuntu:24.04"},
          job_extra={"base_image": "ubuntu:24.04"})
-    res = ctl.run("resume", "rec-resume",
-                  env={"STUB_DOCKER_IMAGES": f"{RECORDED_TAG},{RECORDED_ID}",
-                       "STUB_DOCKER_IMAGE_IDS": json.dumps({RECORDED_TAG: RECORDED_ID})})
+    ctl.fake.images = {RECORDED_TAG, RECORDED_ID}
+    ctl.fake.image_ids = {RECORDED_TAG: RECORDED_ID}
+    res = ctl.run("resume", "rec-resume")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == RECORDED_TAG
     assert ctl.of("build") == [], "a resume must not build"
@@ -247,8 +246,8 @@ def test_a_pre_v06_record_with_no_id_is_still_reused(ctl):
     """A run dir written before the id was recorded: the reference is all there
     is, and it is enough -- no comparison to make, nothing to rebuild."""
     seed(ctl, "rec-noid", host_extra={"image": RECORDED_TAG})
-    res = ctl.run("resume", "rec-noid",
-                  env={"STUB_DOCKER_IMAGES": RECORDED_TAG})
+    ctl.fake.images = {RECORDED_TAG}
+    res = ctl.run("resume", "rec-noid")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == RECORDED_TAG
     assert ctl.of("build") == []
@@ -260,9 +259,9 @@ def test_a_moved_reference_resumes_on_the_recorded_id(ctl):
     *id* is what the run started on, so that is what runs."""
     seed(ctl, "rec-moved",
          host_extra={"image": "ralphd:dev", "imageId": RECORDED_ID})
-    res = ctl.run("resume", "rec-moved",
-                  env={"STUB_DOCKER_IMAGES": f"ralphd:dev,{RECORDED_ID}",
-                       "STUB_DOCKER_IMAGE_IDS": json.dumps({"ralphd:dev": OTHER_ID})})
+    ctl.fake.images = {"ralphd:dev", RECORDED_ID}
+    ctl.fake.image_ids = {"ralphd:dev": OTHER_ID}
+    res = ctl.run("resume", "rec-moved")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == RECORDED_ID
     assert ctl.of("build") == []
@@ -278,9 +277,9 @@ def test_a_moved_reference_whose_recorded_id_is_gone_says_so(ctl):
     today is the best available answer, and the operator hears about it."""
     seed(ctl, "rec-moved-gone",
          host_extra={"image": "ralphd:dev", "imageId": RECORDED_ID})
-    res = ctl.run("resume", "rec-moved-gone",
-                  env={"STUB_DOCKER_IMAGES": "ralphd:dev",
-                       "STUB_DOCKER_IMAGE_IDS": json.dumps({"ralphd:dev": OTHER_ID})})
+    ctl.fake.images = {"ralphd:dev"}
+    ctl.fake.image_ids = {"ralphd:dev": OTHER_ID}
+    res = ctl.run("resume", "rec-moved-gone")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == "ralphd:dev"
     assert "no longer on this daemon" in res.stderr
@@ -318,8 +317,8 @@ def test_a_run_dir_with_no_record_and_no_recipe_still_resumes(ctl):
 def test_an_image_flag_on_resume_still_pins_and_asks_nothing(ctl):
     seed(ctl, "rec-pinned-resume",
          host_extra={"image": RECORDED_TAG, "imageId": RECORDED_ID})
-    res = ctl.run("resume", "rec-pinned-resume", "--image", "pin:9",
-                  env={"STUB_DOCKER_IMAGES": f"pin:9,{RECORDED_TAG}"})
+    ctl.fake.images = {"pin:9", RECORDED_TAG}
+    res = ctl.run("resume", "rec-pinned-resume", "--image", "pin:9")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == "pin:9"
     assert image_inspects(ctl) == [], "a pin settles it without the daemon"

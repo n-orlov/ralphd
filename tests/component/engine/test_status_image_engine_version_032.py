@@ -16,14 +16,21 @@ from __future__ import annotations
 
 import json
 
-from tests.component.install.test_image_build import Ctl, ctl  # noqa: F401
+import pytest
 from tests.component.install.test_image_recorded import RECORDED_ID, RECORDED_TAG, seed
+from tests.docker_boundary import InProcessCtl, fake_docker_installed
 
 from ralphd.engine.state import format_image
 
 ENGINE_VERSION = "0.20.2"
 
-__all__ = ["ctl"]
+
+
+@pytest.fixture
+def ctl(tmp_path, capsys, monkeypatch, tmp_path_factory):
+    """`ralphctl` in process over the in-process docker, on a temp registry."""
+    with fake_docker_installed(monkeypatch, tmp_path_factory.mktemp("fake-docker")) as fake:
+        yield InProcessCtl(tmp_path, capsys, fake)
 
 
 def test_format_image_renders_the_version_beside_the_tag_alone():

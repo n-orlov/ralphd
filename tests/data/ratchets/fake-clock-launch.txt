@@ -66,7 +66,6 @@ tests/component/hub/test_hub_steer_now_interrupt.py
 tests/component/hub/test_hub_unpause.py
 tests/component/hub/test_render_index.py
 tests/component/install/test_image_hash.py
-tests/component/install/test_skills_api.py
 tests/component/judges/test_amend_status_at_the_door.py
 tests/component/judges/test_h5_peer_gate_deadline.py
 tests/component/judges/test_judge_no_verdict_park.py
@@ -88,6 +87,7 @@ tests/e2e/test_home_isolation_default.py
 tests/e2e/test_llm_header_engine_runs.py
 tests/e2e/test_refunds_survive_resume_engine_kill.py
 tests/e2e/test_review_early_verdict_survives_sigkill.py
+tests/e2e/test_skills_api_engine.py
 tests/e2e/test_stub_claude.py
 tests/e2e/test_stub_codex.py
 tests/unit/test_router.py

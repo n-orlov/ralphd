@@ -4,3 +4,4 @@ docs
 judges
 spend
 hub
+install

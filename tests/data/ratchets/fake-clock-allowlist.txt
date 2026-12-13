@@ -57,5 +57,3 @@ tests/component/engine/test_tasks_stale_api.py
 tests/component/engine/test_undefer.py
 tests/component/engine/test_v05_definition_of_done.py
 tests/component/engine/test_worker_harness_owned_status.py
-tests/component/install/test_image_hash.py
-tests/component/install/test_skills_api.py

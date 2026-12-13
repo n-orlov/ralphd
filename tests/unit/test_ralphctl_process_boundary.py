@@ -107,8 +107,6 @@ TREE_WIDE_ALLOWLIST = CLI_SCOPE_ALLOWLIST | frozenset({
     "test_hub_rule_roundtrip.py",
     "test_hub_run_documents.py",
     "test_hub_steer_roundtrip.py",
-    "test_image_build.py",
-    "test_image_packaged_inputs.py",
     "test_image_recorded.py",
     "test_no_transcript_message.py",
     "test_operator_ruling.py",

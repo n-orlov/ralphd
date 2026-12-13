@@ -45,10 +45,8 @@ import pytest
 from ralphd.cli import image
 from ralphd.cli import main as cli
 from tests.checkout import PRODUCT_CHECKOUT
-from tests.conftest import RALPHCTL
 
 REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
 
 # What this checkout's inputs hash to -- computed, never transcribed, so the
 # central claim ("the staged wheel context hashes the same") cannot rot.
@@ -295,28 +293,6 @@ def test_staging_refuses_a_supply_that_needs_no_staging(tmp_path, kind):
 
 # --------------------------------------------------- resolving and building
 @pytest.fixture
-def stub_daemon(tmp_path, monkeypatch):
-    """`main`'s docker pointed at the recording stub, cache empty (nothing
-    exists until something builds it) -- test_image_build.py's fixture."""
-    log = tmp_path / "argv.jsonl"
-    monkeypatch.setattr(cli, "DOCKER", str(STUB_DOCKER))
-    monkeypatch.setenv("STUB_DOCKER_LOG", str(log))
-    monkeypatch.setenv("STUB_DOCKER_IMAGES", "")
-    monkeypatch.setenv("STUB_DOCKER_IMAGE_FILE", str(tmp_path / "images.txt"))
-    monkeypatch.delenv("STUB_DOCKER_BUILD_FAIL", raising=False)
-
-    def recorded(verb: str) -> list[list[str]]:
-        if not log.exists():
-            return []
-        argvs = [json.loads(ln) for ln in log.read_text().splitlines()]
-        if verb == "image inspect":
-            return [a for a in argvs if a[:2] == ["image", "inspect"]]
-        return [a for a in argvs if a[:1] == [verb]]
-
-    return recorded
-
-
-@pytest.fixture
 def wheel_install(tmp_path, monkeypatch, wheel_pkg):
     """This process, pretending to BE a wheel install: no checkout next to it,
     package data inside it. Two monkeypatches and no more -- the black-box
@@ -433,13 +409,12 @@ def _wheel_ralphctl(pkg: Path, registry: Path, *argv: str,
                     env: dict | None = None) -> subprocess.CompletedProcess:
     """Run ralphctl *as* the wheel install at `pkg` (PYTHONPATH, no patching).
 
-    `source_root()` resolves from the module's own path, so importing ralphd out
-    of a throwaway `site-packages` is a faithful pipx install: there genuinely
-    is no checkout above it.
+    `source_root()` resolves from the module's own path, so importing ralphd
+    out of a throwaway `site-packages` is a faithful pipx install: there
+    genuinely is no checkout above it. Only argv that never reach docker run here.
     """
     full = {k: v for k, v in os.environ.items() if k != "RALPHD_IMAGE"}
     full.update({"PYTHONPATH": str(pkg.parent),
-                 "RALPHD_DOCKER": str(STUB_DOCKER),
                  "RALPHD_REGISTRY": str(registry),
                  **(env or {})})
     return subprocess.run(
@@ -467,35 +442,25 @@ def test_a_real_wheel_layout_has_no_checkout_above_it(tmp_path, wheel_pkg):
     assert digest == _source_hash()
 
 
-def test_doctor_on_a_wheel_install_names_the_packaged_inputs(tmp_path, wheel_pkg):
-    reg = tmp_path / "registry"
-    (reg / "runs").mkdir(parents=True)
-    res = _wheel_ralphctl(wheel_pkg, reg, "--json", "doctor",
-                          env={"STUB_DOCKER_IMAGES": _source_tag()})
-    doc = json.loads(res.stdout)
-    v = doc["imageStaleness"]
+def test_doctor_on_a_wheel_install_names_the_packaged_inputs(ctl, wheel_install):
+    ctl.fake.images = {_source_tag()}
+    res = ctl.run("--json", "doctor")
+    v = json.loads(res.stdout)["imageStaleness"]
     assert v["inputs"] == image.INPUTS_PACKAGED
-    assert v["sourceRoot"] == str(wheel_pkg / image.PACKAGED_DIR_NAME)
+    assert v["sourceRoot"] == str(wheel_install / image.PACKAGED_DIR_NAME)
     # ... and because the staged context is a checkout's, the verdict is real:
     # a wheel install can say "fresh", where before v0.6 it could only shrug
     assert v["sourceHash"] == _source_hash() and v["image"] == _source_tag()
     assert v["staleness"] == cli.IMAGE_STALENESS_FRESH
-    text = _wheel_ralphctl(wheel_pkg, reg, "doctor",
-                           env={"STUB_DOCKER_IMAGES": _source_tag()}).stdout
+    text = ctl.run("doctor").stdout
     assert cli.IMAGE_PACKAGED_INPUTS_NOTICE.format(
-        where=wheel_pkg / image.PACKAGED_DIR_NAME) in text
+        where=wheel_install / image.PACKAGED_DIR_NAME) in text
 
 
-def test_doctor_on_a_checkout_says_so(tmp_path):
+def test_doctor_on_a_checkout_says_so(ctl):
     """The other value of the field: this repo's own install is a checkout."""
-    reg = tmp_path / "registry"
-    (reg / "runs").mkdir(parents=True)
-    res = subprocess.run(
-        [str(RALPHCTL), "--json", "doctor"],
-        env={**{k: v for k, v in os.environ.items() if k != "RALPHD_IMAGE"},
-             "RALPHD_DOCKER": str(STUB_DOCKER), "RALPHD_REGISTRY": str(reg),
-             "STUB_DOCKER_IMAGES": _source_tag()},
-        capture_output=True, text=True, timeout=120)
+    ctl.fake.images = {_source_tag()}
+    res = ctl.run("--json", "doctor")
     v = json.loads(res.stdout)["imageStaleness"]
     assert v["inputs"] == image.INPUTS_CHECKOUT
     assert v["sourceRoot"] == str(PRODUCT_CHECKOUT)

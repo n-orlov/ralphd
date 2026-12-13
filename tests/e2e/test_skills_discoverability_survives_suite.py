@@ -74,7 +74,7 @@ REPO = Path(__file__).resolve().parent.parent.parent
 # #83's task 002 fix (place_skills' explicit `home=` contract) protects.
 SAFE_SUITE_SUBSET = [
     "tests/component/install/test_skills_placement_detection.py",
-    "tests/component/install/test_skills_api.py",
+    "tests/e2e/test_skills_api_engine.py",
     "tests/unit/test_skills_placement_requires_home.py",
     "tests/component/install/test_cli_skills_crud.py",
 ]

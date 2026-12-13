@@ -86,14 +86,6 @@ tests/component/engine/test_status_health_infra_wait.py
 tests/component/engine/test_status_max_approaches.py
 tests/component/engine/test_steer.py
 tests/component/engine/test_terminal_sibling_reap.py
-tests/component/install/test_cli_doctor_image_staleness.py
-tests/component/install/test_cli_skills.py
-tests/component/install/test_image_build.py
-tests/component/install/test_image_derived.py
-tests/component/install/test_image_dockerfile.py
-tests/component/install/test_image_packaged_inputs.py
-tests/component/install/test_image_recorded.py
-tests/component/install/test_skills_api.py
 tests/e2e/test_browser_hub.py
 tests/e2e/test_browser_hub_detail_dialogs.py
 tests/e2e/test_browser_hub_detail_tasks.py
@@ -123,6 +115,7 @@ tests/e2e/test_pricing_map_engine_runs.py
 tests/e2e/test_refunds_survive_resume_engine_kill.py
 tests/e2e/test_review_early_verdict_survives_sigkill.py
 tests/e2e/test_root_owned_record_operability_docker.py
+tests/e2e/test_skills_api_engine.py
 tests/e2e/test_steer_docker.py
 tests/e2e/test_stub_claude.py
 tests/e2e/test_stub_codex.py

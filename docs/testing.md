@@ -330,7 +330,13 @@ modules that start it. The spend area's
 `tests/component/spend/conftest.py` installs, for every test there, `tests/docker_boundary.py`'s
 `FakeDocker` in place of the docker client (`ralphctl` calls docker through `cli.main.sh`; the fake
 answers that argv in process and records it, and `InProcessCtl` is the CLI runner over it): no docker
-process starts and no `STUB_*` variable is set. Any other start of the client, from any module and
+process starts and no `STUB_*` variable is set. The install area's `tests/component/install/conftest.py` installs the
+same fake for its tests with an honest image cache: `FakeDocker.images` is the set of refs the daemon has (`None`
+means every image exists), `image_ids` states the content id of a ref, and a `docker build` the CLI streams is
+answered through the `subprocess` seam of `cli.main` (the lines and status come from `build_lines` and
+`build_fails`, the `-f` file's text is read as the build runs into `dockerfiles`, and a build that succeeds adds its
+tag to `images`). The skills CRUD API over a live engine process is the install area's e2e module
+(`tests/e2e/test_skills_api_engine.py`). Any other start of the client, from any module and
 by any road (`subprocess` with an argv or a shell command line, `os.system`, `os.exec*`,
 `os.posix_spawn`), is refused by a `sys.audit` hook with `DockerLaunched` and recorded. The hook
 judges the program a start runs (an `executable=` or a spawn path, else the argv's first word) as

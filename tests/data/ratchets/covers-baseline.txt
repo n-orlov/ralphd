@@ -8,7 +8,6 @@ SPEC §4.1  # area: engine
 SPEC §4.2  # area: engine
 SPEC §4.3  # area: engine
 SPEC §4.6  # area: engine
-SPEC §4.7  # area: install
 SPEC §5  # area: engine
 SPEC §5.1  # area: engine
 SPEC §5.1.1  # area: engine
@@ -23,9 +22,7 @@ SPEC §6.1  # area: engine
 SPEC §6.2  # area: engine
 SPEC §6.3  # area: container
 SPEC §6.4  # area: engine
-SPEC §6.5  # area: install
 SPEC §6.6  # area: container
-SPEC §6.7  # area: install
 SPEC §7  # area: engine
 SPEC §7.1  # area: engine
 SPEC §7.2  # area: engine

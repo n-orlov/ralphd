@@ -50,6 +50,16 @@ class FakeDocker:
         self.listed: list[str] = []       # ids `docker ps -aq` prints
         self.launches: list[tuple] = []       # client starts the audit hook refused
         self.canary_log: Path | None = None             # what the PATH canary saw run
+        # The image cache. None: every image exists (what most tests need); a set: exactly those
+        # refs exist, and a successful `docker build -t <ref>` adds its tag (an honest cache).
+        self.images: set[str] | None = None
+        self.image_ids: dict[str, str] = {}   # a ref's content id; a ref not here answers fake_image_id
+        self.build_lines = 3                  # how many lines of output a build prints
+        self.build_fails = False              # a build prints its output and exits 1, without its tag
+        self.dockerfiles: list[str] = []      # the text of each build's `-f` file, read as it ran
+        self.exit_code = "0"                  # what `inspect --format {{.State.ExitCode}}` answers
+        self.logs_out = ""                    # what `docker logs` prints on stdout
+        self.logs_err = ""                    # ... and on stderr
 
     def canary_runs(self) -> list[str]:
         """Every start of the PATH canary `docker`, by any process."""
@@ -64,7 +74,25 @@ class FakeDocker:
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess:
         self.calls.append(list(argv))
         out, rc = self._answer(argv)
-        return subprocess.CompletedProcess([DOCKER_NAME, *argv], rc, out, "")
+        err = self.logs_err if argv[:1] == ["logs"] else ""
+        return subprocess.CompletedProcess([DOCKER_NAME, *argv], rc, out, err)
+
+    def has_image(self, ref: str) -> bool:
+        return self.images is None or ref in self.images
+
+    def build(self, argv: list[str]) -> "FakeBuild":
+        """The `docker build` the CLI streams: its output lines, then its exit status. A build that
+        succeeds makes its `-t` tag exist; one that fails does not."""
+        self.calls.append(list(argv))
+        if "-f" in argv:
+            self.dockerfiles.append(Path(argv[argv.index("-f") + 1]).read_text())
+        tag = argv[argv.index("-t") + 1] if "-t" in argv else None
+        lines = [f"Step {i + 1}/{self.build_lines} : RUN true" for i in range(self.build_lines)]
+        if self.build_fails:
+            return FakeBuild(lines + ["The command '/bin/sh -c false' returned a non-zero code: 1"], 1)
+        if tag and self.images is not None:
+            self.images.add(tag)
+        return FakeBuild(lines + [f"Successfully tagged {tag}"], 0)
 
     def _answer(self, argv: list[str]) -> tuple[str, int]:
         cmd = argv[0] if argv else ""
@@ -78,26 +106,63 @@ class FakeDocker:
                 known = self.live | self.exited
                 return (("true\n" if name in self.live else "false\n"), 0) if name in known else ("", 1)
             if fmt == "{{.State.ExitCode}}":
-                return ("0\n", 0) if name in self.live | self.exited else ("", 1)
+                return (f"{self.exit_code}\n", 0) if name in self.live | self.exited else ("", 1)
             if fmt == "{{.Image}}":
                 runs = [c for c in self.calls if c[:1] == ["run"]]
-                return (fake_image_id(runs[-1][-1]) + "\n", 0) if runs else ("", 1)
+                return (self.image_id(runs[-1][-1]) + "\n", 0) if runs else ("", 1)
             return "", 1
         if cmd == "image" and argv[1:2] == ["inspect"]:
+            if not self.has_image(argv[-1]):
+                return "", 1
             if "--format" in argv and argv[argv.index("--format") + 1] == "{{.Id}}":
-                return fake_image_id(argv[-1]) + "\n", 0
-            return "", 0                          # every image exists
+                return self.image_id(argv[-1]) + "\n", 0
+            return "", 0
         if cmd == "version":
             return "29.5.3\n", 0
         if cmd == "ps":
             return "".join(f"{i}\n" for i in self.listed), 0
-        if cmd in ("logs", "rm", "stop", "kill", "network", "volume"):
+        if cmd == "logs":
+            return self.logs_out, 0
+        if cmd in ("rm", "stop", "kill", "network", "volume"):
             return "", 0
         raise AssertionError(f"FakeDocker does not answer `docker {' '.join(argv)}`")
+
+    def calls_of(self, verb: str) -> list[list[str]]:
+        """The argv of one docker verb (`build`, `run`, ...), in the order it was asked."""
+        return [a for a in self.calls if a[:1] == [verb]]
+
+    def image_id(self, ref: str) -> str:
+        return self.image_ids.get(ref) or fake_image_id(ref)
 
     def run_argvs(self) -> list[list[str]]:
         """Every `docker run -d` argv, the job containers `start`/`resume` created."""
         return [a for a in self.calls if a[:2] == ["run", "-d"]]
+
+
+class FakeBuild:
+    """The process `cli.main._build_image` reads a build from: merged output lines, then the status."""
+
+    def __init__(self, lines: list[str], returncode: int) -> None:
+        self.stdout = iter(f"{ln}\n" for ln in lines)
+        self.returncode = returncode
+
+    def wait(self) -> int:
+        return self.returncode
+
+
+class _SubprocessSeam:
+    """`cli.main.subprocess`, except that a `docker build` is answered by the `FakeDocker`."""
+
+    def __init__(self, real, fake: "FakeDocker") -> None:
+        self._real, self._fake = real, fake
+
+    def Popen(self, cmd, *args, **kwargs):
+        if list(cmd[:2]) == [DOCKER_NAME, "build"]:
+            return self._fake.build(list(cmd[1:]))
+        return self._real.Popen(cmd, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
 
 
 # Process launches Python reports through `sys.audit`: where each event keeps the program it
@@ -255,6 +320,7 @@ def fake_docker_installed(monkeypatch, tmp: Path):
     monkeypatch.setattr(cli_main, "DOCKER", DOCKER_NAME)
     monkeypatch.setattr(cli_main, "sh", sh)
     monkeypatch.setattr(cli_main, "shutil", _WhichShutil(shutil))
+    monkeypatch.setattr(cli_main, "subprocess", _SubprocessSeam(subprocess, fake))
     _ACTIVE.append(fake)
     try:
         yield fake
@@ -308,7 +374,7 @@ class InProcessCtl:
         from tests.conftest import call_ralphctl_in_process, with_ralphd_importable
 
         full_env = with_ralphd_importable({
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if k != "RALPHD_IMAGE"},
             "RALPHD_DOCKER": DOCKER_NAME,
             "RALPHD_REGISTRY": str(self.registry),
             **(env or {}),
@@ -316,8 +382,23 @@ class InProcessCtl:
         with live_containers(self.fake, live):
             return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
 
+    def start(self, run_id: str, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
+        return self.run("start", "--prd", str(self.prd), "--llm", "none", "--run-id", run_id,
+                        *argv, env=env)
+
     def recorded(self) -> list[list[str]]:
         return [list(a) for a in self.fake.calls]
+
+    def of(self, verb: str) -> list[list[str]]:
+        """The docker argv of one verb (`build`, `run`, `image inspect`, ...), in order."""
+        if verb == "image inspect":
+            return [a for a in self.recorded() if a[:2] == ["image", "inspect"]]
+        return [a for a in self.recorded() if a[:1] == [verb]]
+
+    def host_json(self, run_id: str) -> dict:
+        import json
+
+        return json.loads((self.registry / "runs" / run_id / "host.json").read_text())
 
     def config_dir(self, run_id: str):
         return self.registry / "configs" / run_id

@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 import subprocess
 from pathlib import Path
 
@@ -35,10 +34,9 @@ import pytest
 from ralphd.cli import image
 from ralphd.cli import main as cli
 from tests.checkout import PRODUCT_CHECKOUT
-from tests.conftest import call_ralphctl_in_process
+from tests.docker_boundary import InProcessCtl
 
 REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
 
 # The hash this checkout's image inputs produce -- computed by the same unit
 # ralphctl uses, never transcribed, so this file cannot rot when a source file
@@ -199,33 +197,24 @@ def test_every_verdict_is_one_of_the_declared_words():
 
 
 # --------------------------------------------------------- black-box tier
-class Ctl:
-    def __init__(self, tmp: Path, capsys):
-        self.tmp = tmp
-        self.capsys = capsys
-        self.registry = tmp / "registry"
+class Ctl(InProcessCtl):
+    """`ralphctl` in process over the in-process docker (tests/docker_boundary.py): `images` states
+    which image refs the daemon has (None: every image exists), `live` which containers run."""
+
+    def __init__(self, tmp: Path, capsys, fake):
+        super().__init__(tmp, capsys, fake)
         (self.registry / "runs").mkdir(parents=True)
-        self.log = tmp / "docker-argv.jsonl"
 
-    def run(self, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
-        full_env = {k: v for k, v in os.environ.items() if k != "RALPHD_IMAGE"}
-        full_env.update({
-            "RALPHD_DOCKER": str(STUB_DOCKER),
-            "RALPHD_REGISTRY": str(self.registry),
-            "STUB_DOCKER_LOG": str(self.log),
-            **(env or {}),
-        })
-        return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
+    def run(self, *argv: str, env: dict | None = None, images=None,
+            live: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+        self.fake.images = None if images is None else set(images)
+        return super().run(*argv, env=env, live=live)
 
-    def doctor(self, *argv: str, env: dict | None = None) -> dict:
-        res = self.run("--json", "doctor", *argv, env=env)
+    def doctor(self, *argv: str, env: dict | None = None, images=None,
+               live: tuple[str, ...] = ()) -> dict:
+        res = self.run("--json", "doctor", *argv, env=env, images=images, live=live)
         assert res.stdout, res.stderr
         return json.loads(res.stdout)
-
-    def argv(self) -> list[list[str]]:
-        if not self.log.exists():
-            return []
-        return [json.loads(x) for x in self.log.read_text().splitlines() if x]
 
     def seed_run(self, run_id: str, state: str = "running",
                  host: dict | None = None) -> Path:
@@ -241,19 +230,12 @@ class Ctl:
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
-    return Ctl(tmp_path, capsys)
-
-
-def _images(*refs: str) -> dict:
-    """Exactly these image refs exist on the stub daemon (an empty string set
-    means the daemon has nothing -- the stub's unset default is 'everything
-    exists', which is what every pre-037 doctor test relies on)."""
-    return {"STUB_DOCKER_IMAGES": ",".join(refs)}
+def ctl(tmp_path, capsys, fake_docker):
+    return Ctl(tmp_path, capsys, fake_docker)
 
 
 def test_doctor_reports_the_current_source_tag_as_fresh(ctl):
-    doc = ctl.doctor(env=_images(_source_tag()))
+    doc = ctl.doctor(images=(_source_tag(),))
     v = doc["imageStaleness"]
     assert v["staleness"] == "fresh"
     assert v["image"] == _source_tag() and v["sourceHash"] == _source_hash()
@@ -263,8 +245,9 @@ def test_doctor_reports_the_current_source_tag_as_fresh(ctl):
 
 
 def test_doctor_reports_a_pinned_older_hash_as_stale_in_text_and_json(ctl):
-    env = {**_images(OLD_TAG, _source_tag()), "RALPHD_IMAGE": OLD_TAG}
-    doc = ctl.doctor(env=env)
+    env = {"RALPHD_IMAGE": OLD_TAG}
+    images = (OLD_TAG, _source_tag())
+    doc = ctl.doctor(env=env, images=images)
     v = doc["imageStaleness"]
     assert v["staleness"] == "stale"
     assert v["image"] == OLD_TAG and v["sourceImage"] == _source_tag()
@@ -272,7 +255,7 @@ def test_doctor_reports_a_pinned_older_hash_as_stale_in_text_and_json(ctl):
     # a stale image is report-only: running an old engine on purpose is
     # supported (`--image`), being unable to tell is not
     assert doc["checks"]["image"] is True
-    res = ctl.run("doctor", env=env)
+    res = ctl.run("doctor", env=env, images=images)
     line = [ln for ln in res.stdout.splitlines() if "job image" in ln]
     assert len(line) == 1, res.stdout
     assert line[0].startswith("! ")
@@ -281,7 +264,7 @@ def test_doctor_reports_a_pinned_older_hash_as_stale_in_text_and_json(ctl):
 
 
 def test_doctor_text_line_is_unmarked_when_the_image_is_fresh(ctl):
-    res = ctl.run("doctor", env=_images(_source_tag()))
+    res = ctl.run("doctor", images=(_source_tag(),))
     line = next(ln for ln in res.stdout.splitlines() if "job image" in ln)
     assert not line.startswith("!") and "fresh" in line
 
@@ -290,7 +273,7 @@ def test_a_missing_buildable_default_tag_still_passes_the_image_check(ctl):
     """The pre-v0.6 check failed a fresh checkout for an image `start` would
     have built anyway. Absence of the content-hashed default is not a
     problem -- it is a build."""
-    doc = ctl.doctor(env=_images())
+    doc = ctl.doctor(images=())
     v = doc["imageStaleness"]
     assert v["staleness"] == "missing" and v["present"] is False
     assert "builds it" in v["note"]
@@ -301,14 +284,14 @@ def test_a_missing_buildable_default_tag_still_passes_the_image_check(ctl):
 def test_a_missing_pin_fails_the_image_check(ctl):
     """The other direction: a pinned reference is run as-is, so if it is not
     here the run cannot start -- that is a failing check, as before."""
-    doc = ctl.doctor(env={**_images(_source_tag()), "RALPHD_IMAGE": "ralphd:dev"})
+    doc = ctl.doctor(env={"RALPHD_IMAGE": "ralphd:dev"}, images=(_source_tag(),))
     assert doc["imageStaleness"]["staleness"] == "missing"
     assert doc["checks"]["image"] is False
     assert doc["ok"] is False
 
 
 def test_an_explicit_image_flag_is_the_reference_reported_on(ctl):
-    doc = ctl.doctor("--image", OLD_TAG, env=_images(OLD_TAG, _source_tag()))
+    doc = ctl.doctor("--image", OLD_TAG, images=(OLD_TAG, _source_tag()))
     assert doc["imageStaleness"]["image"] == OLD_TAG
     assert doc["imageStaleness"]["where"] == cli.IMAGE_IN_USE_FLAG
     assert doc["imageStaleness"]["staleness"] == "stale"
@@ -316,7 +299,7 @@ def test_an_explicit_image_flag_is_the_reference_reported_on(ctl):
 
 def test_the_registry_image_pin_is_the_reference_reported_on(ctl):
     (ctl.registry / "config.yaml").write_text(f"image: {OLD_TAG}\n")
-    doc = ctl.doctor(env=_images(OLD_TAG, _source_tag()))
+    doc = ctl.doctor(images=(OLD_TAG, _source_tag()))
     assert doc["imageStaleness"]["image"] == OLD_TAG
     assert doc["imageStaleness"]["where"] == cli.IMAGE_IN_USE_REGISTRY
     assert doc["imageStaleness"]["staleness"] == "stale"
@@ -329,7 +312,7 @@ def test_a_registry_configured_base_is_named_rather_than_guessed_at(ctl, key, va
     that only exists once it has been derived. Naming one here would mean a
     second resolver (and a build), so doctor reports the base instead."""
     (ctl.registry / "config.yaml").write_text(f"{key}: {val}\n")
-    doc = ctl.doctor(env=_images(_source_tag()))
+    doc = ctl.doctor(images=(_source_tag(),))
     v = doc["imageStaleness"]
     assert v["staleness"] == "unknowable"
     assert v["image"] is None and v["imageBase"] == val
@@ -343,13 +326,10 @@ def test_the_image_check_is_the_only_docker_image_inspect(ctl):
     for i in range(3):
         ctl.seed_run(f"run-{i}", host={"image": OLD_TAG, "imageHash": "aaaaaaaaaaaa",
                                        "imageSource": "built"})
-    doc = ctl.doctor(env={**_images(_source_tag()),
-                          "STUB_DOCKER_CONTAINERS": "ralphd-run-0,ralphd-run-1,"
-                                                    "ralphd-run-2",
-                          "STUB_DOCKER_RUNNING": "ralphd-run-0,ralphd-run-1,"
-                                                 "ralphd-run-2"})
+    doc = ctl.doctor(images=(_source_tag(),),
+                     live=("ralphd-run-0", "ralphd-run-1", "ralphd-run-2"))
     assert len(doc["runImageStaleness"]) == 3
-    inspects = [a for a in ctl.argv() if a[:2] == ["image", "inspect"]]
+    inspects = [a for a in ctl.recorded() if a[:2] == ["image", "inspect"]]
     assert len(inspects) == 1, inspects
 
 
@@ -359,13 +339,12 @@ def test_a_live_run_on_an_older_engine_is_reported_per_run(ctl):
     ctl.seed_run("stale-run", host={"image": OLD_TAG, "imageHash": "aaaaaaaaaaaa",
                                     "imageSource": "built",
                                     "imageId": "sha256:" + "a" * 64})
-    env = {**_images(_source_tag()), "STUB_DOCKER_CONTAINERS": "ralphd-stale-run",
-           "STUB_DOCKER_RUNNING": "ralphd-stale-run"}
-    doc = ctl.doctor(env=env)
+    where = {"images": (_source_tag(),), "live": ("ralphd-stale-run",)}
+    doc = ctl.doctor(**where)
     entry = doc["runImageStaleness"][0]
     assert entry["runId"] == "stale-run" and entry["staleness"] == "stale"
     assert entry["imageSource"] == "built"
-    res = ctl.run("doctor", env=env)
+    res = ctl.run("doctor", **where)
     assert cli.IMAGE_STALE_RUNS_HEADING in res.stdout
     assert "stale-run" in res.stdout and OLD_TAG in res.stdout
     # report-only, exactly like the stray/dangling reports
@@ -375,11 +354,10 @@ def test_a_live_run_on_an_older_engine_is_reported_per_run(ctl):
 def test_a_live_run_on_the_current_engine_is_fresh_and_quiet(ctl):
     ctl.seed_run("fresh-run", host={"image": _source_tag(), "imageHash": _source_hash(),
                                     "imageSource": "cached"})
-    env = {**_images(_source_tag()), "STUB_DOCKER_CONTAINERS": "ralphd-fresh-run",
-           "STUB_DOCKER_RUNNING": "ralphd-fresh-run"}
-    doc = ctl.doctor(env=env)
+    where = {"images": (_source_tag(),), "live": ("ralphd-fresh-run",)}
+    doc = ctl.doctor(**where)
     assert [e["staleness"] for e in doc["runImageStaleness"]] == ["fresh"]
-    res = ctl.run("doctor", env=env)
+    res = ctl.run("doctor", **where)
     assert cli.IMAGE_STALE_RUNS_HEADING not in res.stdout
 
 
@@ -390,16 +368,14 @@ def test_a_pinned_or_unrecorded_run_image_is_reported_as_unknowable(ctl):
     ctl.seed_run("pinned-run", host={"image": "ralphd:dev",
                                      "imageSource": "pinned"})
     ctl.seed_run("old-run")  # no host.json at all
-    env = {**_images(_source_tag()),
-           "STUB_DOCKER_CONTAINERS": "ralphd-pinned-run,ralphd-old-run",
-           "STUB_DOCKER_RUNNING": "ralphd-pinned-run,ralphd-old-run"}
-    doc = ctl.doctor(env=env)
+    where = {"images": (_source_tag(),), "live": ("ralphd-pinned-run", "ralphd-old-run")}
+    doc = ctl.doctor(**where)
     by_run = {e["runId"]: e for e in doc["runImageStaleness"]}
     assert by_run["pinned-run"]["staleness"] == "unknowable"
     assert "`pinned`" in by_run["pinned-run"]["note"]
     assert by_run["old-run"]["staleness"] == "unknowable"
     assert by_run["old-run"]["image"] is None
-    res = ctl.run("doctor", env=env)
+    res = ctl.run("doctor", **where)
     assert cli.IMAGE_STALE_RUNS_HEADING not in res.stdout
 
 
@@ -410,12 +386,12 @@ def test_terminal_runs_are_left_out_of_the_per_run_report(ctl):
         ctl.seed_run(f"done-{state}", state=state,
                      host={"image": OLD_TAG, "imageHash": "aaaaaaaaaaaa",
                            "imageSource": "built"})
-    doc = ctl.doctor(env=_images(_source_tag()))
+    doc = ctl.doctor(images=(_source_tag(),))
     assert doc["runImageStaleness"] == []
 
 
 def test_doctor_json_shape_carries_both_new_fields(ctl):
-    doc = ctl.doctor(env=_images(_source_tag()))
+    doc = ctl.doctor(images=(_source_tag(),))
     assert "imageStaleness" in doc and "runImageStaleness" in doc
     for key in ("image", "imageKind", "imageHash", "imageSource", "sourceHash",
                 "sourceImage", "present", "staleness", "note", "where",

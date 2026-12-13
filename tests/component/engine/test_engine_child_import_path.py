@@ -233,7 +233,7 @@ def test_live_run_engine_starts_and_keeps_the_tmp_home(live, tmp_path):
 def test_engine_proc_starts_and_keeps_the_tmp_home(tmp_path):
     """The same assertions for a direct `LiveRun` construction on the
     registry-less layout (what `EngineProc` was before task 021) -- used by
-    test_llm_api.py, test_creds_api.py, test_skills_api.py
+    test_llm_api.py, test_creds_api.py, test_skills_api_engine.py
     and the rest of the fresh-$HOME tier. Two entry points into the launcher
     means two places to check, so it is asserted twice rather than assumed to
     generalise.
