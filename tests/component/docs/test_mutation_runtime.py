@@ -773,15 +773,28 @@ def test_the_clean_pass_keeps_no_finished_tests_tmp_dir_and_writes_its_own_under
     seen = {}
 
     def fake_run_until(argv, *, env, **kwargs):
-        seen.update(argv=list(argv), tmpdir=env["TMPDIR"])
+        seen.update(argv=list(argv), tmpdir=env["TMPDIR"], discards=env.get("PYTHONDONTWRITEBYTECODE"))
         return 0, False
 
     monkeypatch.setattr(mutation, "_run_until", fake_run_until)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")  # the shard step's own: its children must not inherit it
     junit = tmp_path / "junit.xml"
     junit.write_text("<testsuite><testcase classname='tests.unit.test_x' name='test_a' time='0.5'/></testsuite>")
     mutation.clean_pass(tmp_path, tmp_path, ["tests/unit/test_x.py::test_a"], junit, scratch=tmp_path / "scratch" / "clean")
     assert ["-o", "tmp_path_retention_policy=failed"] == seen["argv"][8:10]
     assert seen["tmpdir"] == str(tmp_path / "scratch" / "clean" / "tmp")
+    assert seen["discards"] is None
+    assert mutation.keep_bytecode({"PYTHONDONTWRITEBYTECODE": "1", "A": "b"}) == {"A": "b"}
+
+    # The tree holds every mutant of an area's files in one source (31 MB for the hub's `ui_server.py`), and
+    # build 32's hub shards stopped at the clean pass because each `ralphctl` a test started compiled it again
+    # (about 80 s on a fast machine) with the shard step's PYTHONDONTWRITEBYTECODE=1 in force. The clean pass's
+    # `warm` compiles the tree's sources once, before any test runs, into the tree's own `__pycache__`.
+    seen.clear()
+    monkeypatch.setattr(mutation, "warm_bytecode", lambda *a, **k: seen.setdefault("warmed", True) and False)
+    mutation.clean_pass(tmp_path, tmp_path, ["tests/unit/test_x.py::test_a"], junit, warm=True,
+                        scratch=tmp_path / "scratch" / "warm")
+    assert seen["warmed"] is True
 
     # The clean pass and every mutant run import the package from the shard's tree (PYTHONPATH at its `src`),
     # and the package then finds its checkout in that tree, as it does next to the repository's `src`: build
@@ -791,6 +804,12 @@ def test_the_clean_pass_keeps_no_finished_tests_tmp_dir_and_writes_its_own_under
     # to hold every image; the tree is complete_tree's own, with a marked copy of an area file standing in for
     # a mutant, and the tree adds only CHECKOUT_DATA, which holds no area's source.
     monkeypatch.undo()
+    pkg = tmp_path / "warm" / "src" / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "mod.py").write_text("X = 1\n")
+    assert mutation.warm_bytecode(tmp_path / "warm") is False
+    assert Path(importlib.util.cache_from_source(str(pkg / "mod.py"))).is_file()
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     for name in list(os.environ):
         if name.startswith(("COVERAGE", "COV_CORE", "PYTHONPATH", "MUTANT_UNDER_TEST", "PYTEST", "RALPHD_IMAGE")):
             monkeypatch.delenv(name)
@@ -819,6 +838,7 @@ def test_the_clean_pass_keeps_no_finished_tests_tmp_dir_and_writes_its_own_under
     seen = seen_by["clean"]
     root = str(tree.resolve())
     assert Path(seen["package"]).resolve().is_relative_to(tree.resolve())
+    assert seen["keeps_bytecode"] is True
     assert seen["source_root"] == root
     assert seen["skills"] == str(tree.resolve() / "skills" / "ralphd")
     assert seen["inputs"] == "checkout" and seen["buildable"] is True
@@ -846,7 +866,8 @@ main.image_exists = lambda ref: True
 root, source_hash = main.current_source_hash()
 supply = image.find_inputs()
 resolved = main.resolve_job_image(None)
-json.dump({"package": ralphd.__file__, "source_root": str(image.source_root()),
+json.dump({"package": ralphd.__file__, "keeps_bytecode": not sys.dont_write_bytecode,
+           "source_root": str(image.source_root()),
            "skills": str(main._skills_install_source_dir()), "inputs": supply.kind,
            "buildable": supply.buildable, "derived_from": str(image.derive(supply.root, "ubuntu:24.04").root),
            "hash": [str(root), source_hash],

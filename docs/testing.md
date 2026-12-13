@@ -553,6 +553,13 @@ What is mutated and what counts:
   its skills from the tree, as it does from the repository in the gate. A test that compares what the
   package resolves with "this checkout" takes that checkout from `tests/checkout.py`
   (`PRODUCT_CHECKOUT`, the directory that holds the imported package's `src`), never from its own file.
+  The tree's sources hold every mutant of an area's files, so one of them is large (the hub's `ui_server.py`
+  is about 30 MB) and the interpreter takes more than a minute to compile it. The clean pass therefore
+  compiles the whole tree once before its first test (`warm_bytecode`), and neither the clean pass nor a
+  mutant run sets `PYTHONDONTWRITEBYTECODE` for its children (`keep_bytecode`, whatever the step that starts
+  the shard exports): every process that imports the tree afterwards, a mutant's pytest or the `ralphctl` a
+  test starts, reads the bytecode in the tree's own `__pycache__` instead of compiling the source again
+  under the per-test bound.
 - **The wait scale.** Every shard lane runs its tests at the shard wait scale, `RALPHD_TEST_WAIT_SCALE`
   4 (`SHARD_WAIT_SCALE` in `ci/mutation.Jenkinsfile`; Prepare's coverage run has its own,
   `PREPARE_WAIT_SCALE`, also 4). A shard sizes its children for the whole node, and on such a node a
