@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 from tests.component.hub.test_cli_ui import StubEngineApi, _get_raw, _write_run_with_api, ui  # noqa: F401
 
 __all__ = ["ui"]
@@ -34,32 +36,26 @@ def _served_app_js(tmp_path, ui):
     return app_js
 
 
-def test_steer_message_is_a_textarea_with_about_8_rows(tmp_path, ui):
+@pytest.mark.parametrize("field,sibling,min_rows,max_rows", [
+    ("steer-message", "steer-name", 6, 10),    # about 8 rows
+    ("rule-text", "rule-name", 12, None),     # at least 12 rows
+])
+def test_the_long_text_fields_are_textareas_of_the_right_height(tmp_path, ui, field, sibling,
+                                                                min_rows, max_rows):
     app_js = _served_app_js(tmp_path, ui)
     # never the old one-line `<input type="text">`
-    assert not re.search(r'h\("input",\s*\{[^}]*id:\s*"steer-message"', app_js), \
-        "the steer message is still a single-line <input>"
-    m = re.search(r'h\("textarea",\s*\{([^}]*id:\s*"steer-message"[^}]*)\}', app_js)
-    assert m, "#steer-message is not rendered as a textarea at all"
+    assert not re.search(rf'h\("input",\s*\{{[^}}]*id:\s*"{field}"', app_js), \
+        f"#{field} is still a single-line <input>"
+    m = re.search(rf'h\("textarea",\s*\{{([^}}]*id:\s*"{field}"[^}}]*)\}}', app_js)
+    assert m, f"#{field} is not rendered as a textarea at all"
     attrs = m.group(1)
     rows_m = re.search(r'rows:\s*"(\d+)"', attrs)
-    assert rows_m, f"#steer-message textarea has no rows attribute: {attrs}"
+    assert rows_m, f"#{field} textarea has no rows attribute: {attrs}"
     rows = int(rows_m.group(1))
-    assert 6 <= rows <= 10, f"#steer-message rows={rows}, expected about 8"
-    # the `name` field (the operator's `--name`) survives the resize.
-    assert 'id: "steer-name"' in app_js
-
-
-def test_rule_text_is_a_textarea_with_at_least_12_rows(tmp_path, ui):
-    app_js = _served_app_js(tmp_path, ui)
-    m = re.search(r'h\("textarea",\s*\{([^}]*id:\s*"rule-text"[^}]*)\}', app_js)
-    assert m, "#rule-text is not rendered as a textarea at all"
-    attrs = m.group(1)
-    rows_m = re.search(r'rows:\s*"(\d+)"', attrs)
-    assert rows_m, f"#rule-text textarea has no rows attribute: {attrs}"
-    rows = int(rows_m.group(1))
-    assert rows >= 12, f"#rule-text rows={rows}, expected at least 12"
-    assert 'id: "rule-name"' in app_js
+    assert rows >= min_rows, f"#{field} rows={rows}, expected at least {min_rows}"
+    assert max_rows is None or rows <= max_rows, f"#{field} rows={rows}, expected at most {max_rows}"
+    # the `name` field survives the resize.
+    assert f'id: "{sibling}"' in app_js
 
 
 def test_steer_apply_now_is_labelled_with_its_cost(tmp_path, ui):

@@ -66,37 +66,34 @@ console.log(JSON.stringify({ nodes, degraded: addedClasses.indexOf('degraded') !
     return result.returncode, result.stdout.strip()
 
 
-def test_hub_does_not_describe_held_degraded_run_as_retry_running():
+@pytest.mark.parametrize("checkpoint,budget,reason", [
+    ("held run with a reason", "time", "deadline reached mid-iteration"),
+    ("held run with no reason", "approaches", None),
+])
+def test_hub_does_not_describe_held_degraded_run_as_retry_running(checkpoint, budget, reason):
     """B.1/DoD 3: `exhausted` + `health: degraded` + `infraWait: null` is the
     HOLD -- no retry attempt is running, no backoff wait is pending, and the
     card must say so, never the generic "a retry attempt is running" line
-    the running-outage branch owns.
+    the running-outage branch owns. With no reason it still reads as held.
     """
-    _, out = _render({
-        "state": "exhausted", "exhaustedBudget": "time",
-        "health": "degraded", "infraWait": None,
-        "reason": "deadline reached mid-iteration",
-    })
+    status = {"state": "exhausted", "exhaustedBudget": budget,
+              "health": "degraded", "infraWait": None}
+    if reason:
+        status["reason"] = reason
+    _, out = _render(status)
     payload = json.loads(out)
     nodes_text = json.dumps(payload["nodes"])
-    assert "retry attempt is running" not in nodes_text
+    assert "retry attempt is running" not in nodes_text, checkpoint
     # v0.36 requirement G.4: the hold names its budget; the 0.24 label
     # "held at the deadline" no longer exists.
-    assert "exhausted (time)" in nodes_text
-    assert "held at the deadline" not in nodes_text
-    assert "deadline reached mid-iteration" in nodes_text
+    assert f"exhausted ({budget})" in nodes_text, checkpoint
+    assert "held at the deadline" not in nodes_text, checkpoint
+    if reason:
+        assert reason in nodes_text, checkpoint
     # health=degraded still gets the degraded treatment (the card itself)
-    assert payload["degraded"] is True
+    assert payload["degraded"] is True, checkpoint
     # and no active retry control is offered for a held run
-    assert payload["retryNowCalled"] is False
-
-
-def test_held_run_with_no_reason_still_reads_as_held_not_retrying():
-    _, out = _render({"state": "exhausted", "exhaustedBudget": "approaches",
-                      "health": "degraded", "infraWait": None})
-    nodes_text = json.dumps(json.loads(out)["nodes"])
-    assert "retry attempt is running" not in nodes_text
-    assert "exhausted (approaches)" in nodes_text
+    assert payload["retryNowCalled"] is False, checkpoint
 
 
 def test_running_outage_between_attempts_keeps_its_existing_wording():

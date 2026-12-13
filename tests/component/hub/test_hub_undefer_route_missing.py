@@ -48,49 +48,36 @@ def _displayed(body) -> str:
     return body.get("error", "") if isinstance(body, dict) else ""
 
 
-def test_missing_route_names_the_engine_version(tmp_path, ui):
-    code, body = _undefer(tmp_path, ui, "run-v", {"engineVersion": "0.30.0"},
-                          undefer_status=404, undefer_body=MISSING_ROUTE)
-    assert code == 404, (code, body)
-    assert _displayed(body) == f"this run's engine (v0.30.0) {SENTENCE}", body
+_OWN_NO_SUCH_TASK = {"title": "no such task", "detail": "unknown task '002'"}
 
 
-def test_missing_route_without_a_version_says_the_same_sentence_bare(tmp_path, ui):
-    code, body = _undefer(tmp_path, ui, "run-nov", {},
-                          undefer_status=404, undefer_body=MISSING_ROUTE)
-    assert code == 404, (code, body)
-    assert _displayed(body) == f"this run's engine {SENTENCE}", body
-
-
-def test_missing_route_with_a_malformed_version_is_treated_as_absent(tmp_path, ui):
-    code, body = _undefer(tmp_path, ui, "run-bad", {"engineVersion": "dev-build"},
-                          undefer_status=404, undefer_body=MISSING_ROUTE)
-    assert code == 404, (code, body)
-    assert _displayed(body) == f"this run's engine {SENTENCE}", body
-
-
-def test_engines_own_404_no_such_task_passes_through_unchanged(tmp_path, ui):
-    own = {"title": "no such task", "detail": "unknown task '002'"}
-    code, body = _undefer(tmp_path, ui, "run-nt", {"engineVersion": "0.30.0"},
-                          undefer_status=404, undefer_body=own)
-    assert (code, body) == (404, own)
-
-
-def test_a_title_only_404_no_such_task_passes_through_unchanged(tmp_path, ui):
-    own = {"title": "no such task"}
-    code, body = _undefer(tmp_path, ui, "run-nt2", {"engineVersion": "0.30.0"},
-                          undefer_status=404, undefer_body=own)
-    assert (code, body) == (404, own)
-
-
-@pytest.mark.parametrize("status_code,payload", [
-    (409, {"title": "task not deferred", "detail": "task '002' is not deferred"}),
-    (503, {"title": "unavailable", "detail": "loop not ready"}),
+@pytest.mark.parametrize("checkpoint,status,engine_status,engine_body,expected", [
+    ("missing route names the engine version", {"engineVersion": "0.30.0"}, 404, MISSING_ROUTE,
+     (404, f"this run's engine (v0.30.0) {SENTENCE}")),
+    ("missing route without a version says the sentence bare", {}, 404, MISSING_ROUTE,
+     (404, f"this run's engine {SENTENCE}")),
+    ("malformed version is treated as absent", {"engineVersion": "dev-build"}, 404, MISSING_ROUTE,
+     (404, f"this run's engine {SENTENCE}")),
 ])
-def test_409_and_503_from_the_engine_pass_through_unchanged(tmp_path, ui, status_code, payload):
-    code, body = _undefer(tmp_path, ui, f"run-{status_code}", {"engineVersion": "0.30.0"},
-                          undefer_status=status_code, undefer_body=payload)
-    assert (code, body) == (status_code, payload)
+def test_a_missing_undefer_route_is_explained(tmp_path, ui, checkpoint, status, engine_status,
+                                              engine_body, expected):
+    code, body = _undefer(tmp_path, ui, "run-miss", status,
+                          undefer_status=engine_status, undefer_body=engine_body)
+    assert (code, _displayed(body)) == expected, (checkpoint, code, body)
+
+
+@pytest.mark.parametrize("checkpoint,engine_status,payload", [
+    ("the engine's own 404 no such task", 404, _OWN_NO_SUCH_TASK),
+    ("a title-only 404 no such task", 404, {"title": "no such task"}),
+    ("409 task not deferred", 409,
+     {"title": "task not deferred", "detail": "task '002' is not deferred"}),
+    ("503 loop not ready", 503, {"title": "unavailable", "detail": "loop not ready"}),
+])
+def test_the_engines_own_answers_pass_through_unchanged(tmp_path, ui, checkpoint, engine_status,
+                                                        payload):
+    code, body = _undefer(tmp_path, ui, "run-own", {"engineVersion": "0.30.0"},
+                          undefer_status=engine_status, undefer_body=payload)
+    assert (code, body) == (engine_status, payload), checkpoint
 
 
 # ---------------------------------------------------------- the version helper

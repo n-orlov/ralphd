@@ -159,15 +159,19 @@ def test_delete_uses_the_cli_removal_sequence(make_hub):
         == cli_argv
 
 
-@pytest.mark.parametrize("state", [s for s in NONTERMINAL_STATES if s != "finishing"])
+@pytest.mark.parametrize("state", sorted(NONTERMINAL_STATES))
 def test_delete_refuses_an_active_run_and_touches_nothing(make_hub, state):
+    """During the reflect unwind (`finishing`) the 409 names the run as
+    finishing, matching `deletion_refusal`'s dedicated sentence -- not the
+    generic "still active" wording the other nonterminal states get."""
     hub = make_hub(container=True, siblings=('sib1',))
     hub.seed(f"hub-{state}", state=state)
 
     code, body = hub.delete(f"hub-{state}")
 
     assert code == 409
-    assert body["error"] == ui_server.DELETE_REFUSED_ACTIVE.format(state=state)
+    assert body["error"] == (ui_server.DELETE_REFUSED_FINISHING if state == "finishing"
+                             else ui_server.DELETE_REFUSED_ACTIVE.format(state=state))
     assert body == {"error": body["error"], "runId": f"hub-{state}",
                     "state": state}
     # not even a `docker inspect`: a refusal is decided from the recorded
@@ -176,24 +180,6 @@ def test_delete_refuses_an_active_run_and_touches_nothing(make_hub, state):
     assert (hub.run_dir(f"hub-{state}") / "status.json").exists()
     assert hub.config_dir(f"hub-{state}").exists()
     assert f"hub-{state}" in hub.run_ids()
-
-
-def test_delete_refuses_a_finishing_run_with_finishing_wording(make_hub):
-    """The endpoint's 409 during the reflect unwind names the run as
-    finishing, matching `deletion_refusal`'s dedicated sentence -- not the
-    generic "still active" wording the other nonterminal states get."""
-    hub = make_hub(container=True, siblings=('sib1',))
-    hub.seed("hub-finishing", state="finishing")
-
-    code, body = hub.delete("hub-finishing")
-
-    assert code == 409
-    assert body["error"] == ui_server.DELETE_REFUSED_FINISHING
-    assert body == {"error": body["error"], "runId": "hub-finishing",
-                    "state": "finishing"}
-    assert hub.recorded() == []
-    assert (hub.run_dir("hub-finishing") / "status.json").exists()
-    assert "hub-finishing" in hub.run_ids()
 
 
 def test_an_idle_finished_run_with_a_live_container_is_still_deletable(make_hub):
