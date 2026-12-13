@@ -28,6 +28,7 @@ from ralphd.engine import petitions
 
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run, _run_argv
+from tests.covers import covers
 
 __all__ = ["ctl", "unix_sock"]
 
@@ -41,6 +42,7 @@ def _mount_pairs(argv: list[str]) -> list[str]:
     return [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
 
 
+@covers("SPEC §3.3")
 def test_start_binds_a_mode_0700_run_secrets_dir_at_the_fixed_container_path(ctl):
     res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
                   "--run-id", "tst-secrets-start")

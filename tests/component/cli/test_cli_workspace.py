@@ -19,6 +19,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.cli.test_cli_docker import Ctl, docker_run_argv, env_vars
+from tests.covers import covers
+
+
+pytestmark = covers("SPEC §6.3")
 
 __all__ = ["engine_factory"]
 

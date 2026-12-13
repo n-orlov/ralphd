@@ -40,6 +40,10 @@ import pytest
 
 from ralphd.engine import privsep
 from tests.conftest import RALPHD_ENGINE
+from tests.covers import covers
+
+
+pytestmark = covers("SPEC §13.4")
 
 REPO = Path(__file__).parent.parent.parent.parent
 SRC = REPO / "src" / "ralphd" / "engine"
@@ -96,57 +100,27 @@ def _missing_container_precondition() -> str | None:
     return None
 
 
-def test_the_container_precondition_check_fires_without_an_agent_account(monkeypatch):
-    monkeypatch.setattr(pwd, "getpwnam",
-                        lambda name: (_ for _ in ()).throw(KeyError(name)))
-    reason = _missing_container_precondition()
-    assert reason is not None
-    assert "agent" in reason and "uid 1000" in reason
+_FAKE_AGENT = pwd.struct_passwd(("agent", "x", 1000, 1000, "", "/home/agent", "/bin/bash"))
 
 
-def test_the_container_precondition_check_fires_on_the_wrong_uid(monkeypatch):
-    """Isolate the uid branch: fake a real `agent` account at 1000:1000 so
-    the account/uid-gid checks above it pass on ANY host (not just inside a
-    job container -- a bare developer host commonly has no `agent` account
-    at all, so without this fake the function would return at the
-    account-missing branch first and never reach the uid check, which is
-    exactly how this test was found to fail on a real host: #57
-    reopening), then force `os.getuid()` to disagree."""
-    fake_agent = pwd.struct_passwd(
-        ("agent", "x", 1000, 1000, "", "/home/agent", "/bin/bash"))
+@pytest.mark.parametrize(("account", "uid", "reason_has"), [
+    pytest.param(False, 1000, ("agent", "uid 1000"), id="no agent account names the account and the uid"),
+    pytest.param(True, 0, ("not running as uid 1000",), id="the wrong uid names exactly the uid"),
+    pytest.param(True, 1000, None, id="the agent account at 1000 as uid 1000 passes"),
+])
+def test_the_container_precondition_check_reflects_the_facts_each_way(monkeypatch, account, uid, reason_has):
+    """Neither direction is fixed by which host runs this test (#57 reopening): the facts are faked
+    each way, and the check flips with them. The agent account is faked present so the uid branch is
+    reached on any host, not only inside a job container."""
     monkeypatch.setattr(pwd, "getpwnam",
-                        lambda name: fake_agent if name == "agent"
+                        lambda name: _FAKE_AGENT if account and name == "agent"
                         else (_ for _ in ()).throw(KeyError(name)))
-    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(os, "getuid", lambda: uid)
     reason = _missing_container_precondition()
-    assert reason is not None
-    assert "not running as uid 1000" in reason
-
-
-def test_the_container_precondition_check_reflects_both_directions(monkeypatch):
-    """Neither direction is fixed by which host runs this test: fake the
-    facts each way and assert the check flips with them, rather than
-    asserting a single hard-coded outcome that only held inside a job
-    container (#57 reopening -- the previous version of this test was named
-    `..._passes_inside_this_container` and its own docstring stated that
-    premise out loud, which is exactly the assumption #57 exists to
-    remove; it passed here and failed on a real developer host, where
-    `_missing_container_precondition()` is never `None`)."""
-    fake_agent = pwd.struct_passwd(
-        ("agent", "x", 1000, 1000, "", "/home/agent", "/bin/bash"))
-    monkeypatch.setattr(pwd, "getpwnam",
-                        lambda name: fake_agent if name == "agent"
-                        else (_ for _ in ()).throw(KeyError(name)))
-
-    # Facts say "this is the job container as the agent": None.
-    monkeypatch.setattr(os, "getuid", lambda: 1000)
-    assert _missing_container_precondition() is None
-
-    # Flip just the uid: a reason naming exactly what disagrees.
-    monkeypatch.setattr(os, "getuid", lambda: 0)
-    reason = _missing_container_precondition()
-    assert reason is not None
-    assert "not running as uid 1000" in reason
+    if reason_has is None:
+        assert reason is None
+    else:
+        assert reason is not None and all(part in reason for part in reason_has), reason
 
 
 # --- privsep: who the agent is -------------------------------------------
@@ -160,30 +134,24 @@ def test_the_agent_identity_resolves_by_name_first():
     assert (ident.name, ident.uid, ident.gid) == ("agent", 1000, 1000)
 
 
-def test_the_agent_identity_falls_back_to_uid_1000_by_number(monkeypatch):
-    """A derived job image inherits whatever uid 1000 is called in the
-    operator's own base, so a name miss must not lose the boundary."""
-    monkeypatch.setenv(privsep.AGENT_USER_ENV, "no-such-account-here")
+def _no_such(arg):
+    raise KeyError(arg)
+
+
+@pytest.mark.parametrize(("user_env", "lookups_fail", "expected_uid"), [
+    pytest.param("no-such-account-here", (), 1000,
+                 id="a name miss falls back to uid 1000 by number (a derived image renames it)"),
+    pytest.param("root", ("getpwuid",), None, id="root is never a valid agent identity"),
+    pytest.param(None, ("getpwnam", "getpwuid"), None, id="no agent account at all means no identity"),
+])
+def test_the_agent_identity_falls_back_by_number_and_never_names_root(
+        monkeypatch, user_env, lookups_fail, expected_uid):
+    if user_env is not None:
+        monkeypatch.setenv(privsep.AGENT_USER_ENV, user_env)
+    for lookup in lookups_fail:
+        monkeypatch.setattr(privsep.pwd, lookup, _no_such)
     ident = privsep.agent_identity()
-    assert ident is not None and ident.uid == 1000
-
-
-def test_root_is_never_a_valid_agent_identity(monkeypatch):
-    monkeypatch.setenv(privsep.AGENT_USER_ENV, "root")
-
-    def only_root(uid):
-        raise KeyError(uid)
-
-    monkeypatch.setattr(privsep.pwd, "getpwuid", only_root)
-    assert privsep.agent_identity() is None
-
-
-def test_no_agent_account_at_all_means_no_identity(monkeypatch):
-    monkeypatch.setattr(privsep.pwd, "getpwnam",
-                        lambda name: (_ for _ in ()).throw(KeyError(name)))
-    monkeypatch.setattr(privsep.pwd, "getpwuid",
-                        lambda uid: (_ for _ in ()).throw(KeyError(uid)))
-    assert privsep.agent_identity() is None
+    assert (ident.uid if ident else None) == expected_uid
 
 
 # --- privsep: the predicate and the spawn kwargs -------------------------
@@ -403,58 +371,16 @@ def test_the_docker_tier_overlay_does_not_re_add_the_agent_user():
 
 # --- task 105: the authoritative task record, root-owned ------------------
 
-def test_root_for_write_is_a_noop_when_unseparated(monkeypatch):
-    """No boundary to raise into: the context manager yields False and never
-    touches setresuid at all (there's nothing to raise or restore)."""
-    monkeypatch.setattr(privsep, "separated", lambda: False)
-    calls: list[tuple] = []
-    monkeypatch.setattr(privsep.os, "setresuid",
-                        lambda r, e, s: calls.append((r, e, s)))
-    with privsep.root_for_write() as elevated:
-        assert elevated is False
-    assert calls == []
+# `privsep.root_for_write` itself (no boundary, raise and restore, restore when the body raises) is owned
+# by the uid hand-off machine in test_privsep_thread_race.py.
 
 
-def test_root_for_write_raises_and_restores_when_separated(monkeypatch):
-    monkeypatch.setattr(privsep, "separated", lambda: True)
-    monkeypatch.setattr(privsep, "agent_identity",
-                        lambda: privsep.AgentIdentity("agent", 1000, 1000))
-    calls: list[tuple] = []
-    monkeypatch.setattr(privsep.os, "setresuid",
-                        lambda r, e, s: calls.append((r, e, s)))
-    with privsep.root_for_write() as elevated:
-        assert elevated is True
-        assert calls == [(0, 0, 0)]  # raised to root before the write
-    assert calls == [(0, 0, 0), (0, 1000, 0)]  # and dropped back after
-
-
-def test_root_for_write_restores_even_if_the_write_raises(monkeypatch):
-    """The restore is in `finally` -- a write that blows up must not leave
-    the engine's effective uid at root."""
-    monkeypatch.setattr(privsep, "separated", lambda: True)
-    monkeypatch.setattr(privsep, "agent_identity",
-                        lambda: privsep.AgentIdentity("agent", 1000, 1000))
-    calls: list[tuple] = []
-    monkeypatch.setattr(privsep.os, "setresuid",
-                        lambda r, e, s: calls.append((r, e, s)))
-    with pytest.raises(RuntimeError):
-        with privsep.root_for_write():
-            raise RuntimeError("boom")
-    assert calls == [(0, 0, 0), (0, 1000, 0)]
-
-
-def test_write_root_owned_json_writes_the_real_content_either_way(tmp_path, monkeypatch):
+def test_write_root_owned_json_writes_the_real_content_at_0644_either_way(tmp_path, monkeypatch):
     monkeypatch.setattr(privsep, "separated", lambda: False)
     target = tmp_path / "tasks.json"
     privsep.write_root_owned_json(target, {"tasks": [{"id": "1"}]})
     assert json.loads(target.read_text()) == {"tasks": [{"id": "1"}]}
     assert not target.with_suffix(".json.tmp").exists()  # no tmp litter
-
-
-def test_write_root_owned_json_chmods_0644(tmp_path, monkeypatch):
-    monkeypatch.setattr(privsep, "separated", lambda: False)
-    target = tmp_path / "tasks.json"
-    privsep.write_root_owned_json(target, {"tasks": []})
     assert (target.stat().st_mode & 0o777) == 0o644
 
 

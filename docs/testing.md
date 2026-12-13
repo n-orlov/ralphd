@@ -843,7 +843,10 @@ the state is the specification each step is checked against. `hypothesis` is pin
 most once, every reader agrees with the file) and the spend cap ladder
 (`tests/component/spend/test_spend_cap_ladder_machine.py`: the layers resolve weakest first, a budget
 request sets, tops up or removes a cap, the first spent cap follows the fixed order, a resume names every
-spent cap, a cap warns once at 80 % per approach and per amount) are the two machines.
+spent cap, a cap warns once at 80 % per approach and per amount) and the engine's uid hand-off
+(`tests/component/container/test_privsep_thread_race.py`: windows nest to any depth, only the
+outermost one changes a uid, an exit that carries an exception still restores the agent uid, an engine with
+no boundary changes none) are the three machines.
 
 A property test is deterministic. Its `settings` set `derandomize=True`, so the seed derives from the
 test's own source and is the same on every host and in every CI lane, and `database=None`, so no

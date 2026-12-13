@@ -20,6 +20,10 @@ from pathlib import Path
 import pytest
 from tests.conftest import LiveRun
 from tests.event_wait import scaled
+from tests.covers import covers
+
+
+pytestmark = covers("SPEC §13.1")
 
 SECRET_VALUE = "sekret-token-do-not-leak-creds-api-abc123"
 

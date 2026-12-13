@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import call_ralphctl_in_process, with_ralphd_importable
+from tests.covers import covers
 
 REPO = Path(__file__).parent.parent.parent.parent
 STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
@@ -103,6 +104,7 @@ def labels(argv: list[str]) -> list[str]:
 
 
 # --------------------------------------------------------------------------
+@covers("SPEC §3.2")
 def test_start_labels_job_role_and_exports_self_container_id(ctl):
     """Task 034 (#7): the job container is distinguishable from the siblings
     the job starts (ralphd.role=job) and knows its own identifier, so the
@@ -136,6 +138,8 @@ def test_start_without_allow_docker_has_label_but_no_socket(ctl):
     assert "root-equivalent" not in res.stderr.lower()
 
 
+@covers("SPEC §13.2")
+@covers("SPEC §6.6")
 def test_start_allow_docker_injects_socket_group_and_env(ctl, tmp_path, unix_sock):
     ws = tmp_path / "ws"
     ws.mkdir()
