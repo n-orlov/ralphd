@@ -14,10 +14,16 @@
 #   * every docker volume carrying either label, listed again afterwards in the same way;
 #   * the lane workspace .lanes/mutation-<id> (the lane's checkout, its venv, the mutant tree and every
 #     __pycache__ the runs compiled into it), the unstashed trees (mutation-prep), the result copy
-#     (mutation-shards) and the tries' logs and exit status (.tries), then .lanes when it is empty.
+#     (mutation-shards) and the tries' logs and exit status (.tries), then .lanes when it is empty;
+#   * with MUTATION_BUILD_TAG (the build's own BUILD_TAG), every lane container an earlier build of this job
+#     left on the node (ci/jenkins-lane.sh names it ralphd-ci-<that build's tag>-...): a build Jenkins killed
+#     outright runs no cleanup of its own, and this build's labels never match that build's containers. The
+#     job runs one build at a time (disableConcurrentBuilds), so a container of another build number is no
+#     running build's.
 # Then it prints one line: the shard, the node, the free space of the workspace's file system and every
 # .lanes/mutation-* still left in this job's workspaces on the node (this one and its @<n> siblings), or
-# `none`. Whatever it cannot remove it names on that line. It always exits 0: a cleanup never fails a build.
+# `none`, then the earlier builds' containers it removed, if any. Whatever it cannot remove it names on that
+# line. It always exits 0: a cleanup never fails a build.
 #
 # POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md).
 set -u
@@ -53,6 +59,37 @@ if [ -d "$ws/.lanes" ] && [ -z "$(ls -A "$ws/.lanes" 2>/dev/null)" ]; then
   rm -rf "${ws:?}/.lanes" 2>/dev/null || true
 fi
 
+# An earlier build's lane containers: the name ci/jenkins-lane.sh gives them starts with ralphd-ci- and that
+# build's tag, which is this build's tag with another number.
+removed=""
+own=$(printf '%s' "${MUTATION_BUILD_TAG:-}" | tr -c 'A-Za-z0-9_.-' '-')
+number=${own##*-}
+job=${own%-*}
+case $number in
+  '' | *[!0-9]*) job="" ;;  # no build tag ending in a build number: nothing to tell an earlier build by
+esac
+if [ -n "$job" ]; then
+  if ! names=$(docker ps -a --filter "name=ralphd-ci-$job-" --format '{{.Names}}' 2>/dev/null); then
+    kept="$kept containers(earlier builds)"
+    names=""
+  fi
+  for name in $names; do
+    rest=${name#"ralphd-ci-$job-"}
+    [ "$rest" != "$name" ] || continue
+    built=${rest%%-*}
+    case $built in
+      '' | *[!0-9]* | "$number") continue ;;
+    esac
+    [ "$rest" != "$built" ] || continue
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    if still=$(docker ps -aq --filter "name=^$name\$" 2>/dev/null) && [ -z "$still" ]; then
+      removed="$removed $name"
+    else
+      kept="$kept container($name)"
+    fi
+  done
+fi
+
 free=$(df -Pk "$ws" 2>/dev/null | awk 'NR == 2 { printf "%.1fG", $4 / 1048576 }')
 # this job's workspace without the @<n> Jenkins gives a second one (an @ only in the last component)
 case ${ws##*/} in
@@ -66,6 +103,7 @@ for found in "$base"/.lanes/mutation-* "$base"@*/.lanes/mutation-*; do
 done
 line="ralphd shard cleanup: $id on ${NODE_NAME:-this node}: ${free:-unknown} free on the workspace's file system; left: ${left# }"
 [ -n "$left" ] || line="${line}none"
+[ -z "$removed" ] || line="$line; removed earlier builds' containers:$removed"
 [ -z "$kept" ] || line="$line; could not remove:$kept"
 echo "$line"
 exit 0

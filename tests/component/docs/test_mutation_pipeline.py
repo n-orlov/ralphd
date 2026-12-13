@@ -1089,6 +1089,97 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
         capture_output=True,
         text=True, timeout=60).stderr, "the reaper says what it could not remove"
 
+    # every lane's containers go by the lane's own labels when its step ends, however it ended: cleanJobWorkspace
+    # reaps with the labels cleared (it removes no container), so an abort Jenkins has to force (the lane's own
+    # trap cut short) would leave the Prepare lane's container, or any lane's, running on the node otherwise
+    assert "withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID='])" in _function(code, "cleanJobWorkspace")
+
+    def lane_reap(source: str) -> str | None:
+        lane = _function(_code_of(source), "mutationLane")
+        labels = lane.find("'BUILD_TAG=' + env.BUILD_TAG + '-' + lane")
+        opened, ran, closed = lane.find("try {"), lane.find("sh 'ci/jenkins-lane.sh '"), lane.find("} finally {")
+        if not -1 < labels < opened < ran < closed or "'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase()" not in lane:
+            return None
+        reaped = re.match(r"\s*(?://[^\n]*\n\s*)*sh '([^']+)'", lane[closed + len("} finally {"):])
+        return reaped.group(1) if reaped else None
+
+    # the shape before: the lane's sh step alone, with nothing around it
+    bare = _planted(text, "mutationLane", "    try {\n      sh 'ci/jenkins-lane.sh '", "    {\n      sh 'ci/jenkins-lane.sh '")
+    assert lane_reap(_planted(bare, "mutationLane", "    } finally {\n", "    }\n    if (false) {\n")) is None
+    reap_command = lane_reap(text)
+    assert reap_command, "mutationLane's finally reaps the lane by its labels"
+    checkout = tmp_path / "prepare-node" / "mutation"
+    (checkout / "ci").mkdir(parents=True)
+    (checkout / "ci" / "jenkins-reap.sh").write_bytes((REPO / "ci" / "jenkins-reap.sh").read_bytes())
+    (checkout / "ci" / "jenkins-reap.sh").chmod(0o755)
+    prepare_tag = tag + "-mutation-prepare"
+    for lane_name, lane_tag_now in [("mutation-prepare", prepare_tag), ("mutation-" + shard_id, tag + suffix + shard_id)]:
+        log.write_text("")
+        docker_holds("c-lane", "v-tier")
+        reaped = subprocess.run(["sh", "-c", reap_command], cwd=checkout,
+                                env=dict(env, WORKSPACE=str(checkout), BUILD_TAG=lane_tag_now, RALPHD_RUN_ID=lane_tag_now,
+                                         LANE_TAG=lane_tag_now, LANE_RUN=lane_tag_now),
+                                capture_output=True, text=True, timeout=60)
+        assert reaped.returncode == 0, reaped.stderr
+        assert "rm -f c-lane" in log.read_text().splitlines(), (lane_name, log.read_text())
+        assert not (state / "c-lane").exists(), lane_name
+    log.write_text("")
+    docker_holds("c-lane")
+    cleared = subprocess.run(["sh", "-c", "[ ! -x ci/jenkins-reap.sh ] || ci/jenkins-reap.sh || true"], cwd=checkout,
+                             env=dict(env, WORKSPACE=str(checkout), BUILD_TAG="", RALPHD_RUN_ID="", LANE_TAG=prepare_tag),
+                             capture_output=True, text=True, timeout=60)
+    assert cleared.returncode == 0 and (state / "c-lane").exists(), "cleared labels remove nothing: the finally is needed"
+
+    # a build Jenkins killed outright ran no cleanup: the next shard on the node removes that build's lane
+    # containers (by the name ci/jenkins-lane.sh gives them) and names them, never this build's own nor another job's
+    assert "'MUTATION_BUILD_TAG=' + env.BUILD_TAG" in clean
+    lane_name_of = re.search(r'name="ralphd-ci-\$tag-\$lane"', (REPO / "ci" / "jenkins-lane.sh").read_text())
+    assert lane_name_of, "the lane container's name the cleanup matches"
+    killed = [f"ralphd-ci-jenkins-ralphd-mutation-36-mutation-{n}-mutation-{n}" for n in ("hub-03", "prepare")]
+    kept_names = [f"ralphd-ci-{tag}-mutation-judges-01-mutation-judges-01",  # this build's own (40)
+                  "ralphd-ci-jenkins-ralphd-mutation-400-mutation-hub-01-mutation-hub-01",  # build 400: earlier, removed
+                  "ralphd-ci-jenkins-ralphd-mutation-extra-3-mutation-hub-01-mutation-hub-01",  # another job
+                  "ralphd-ci-jenkins-ralphd-ci-main-7-fast-fast"]
+    names_dir = tmp_path / "names"
+    names_dir.mkdir()
+    (bin_dir / "docker").write_text(
+        '#!/bin/sh\necho "$*" >>"$FAKE_DOCKER_LOG"\nd=$FAKE_DOCKER_NAMES\n'
+        'case "$1 $2 $3" in\n'
+        '  "ps -a --filter")\n'
+        '    p=${4#name=}\n'
+        '    case $p in\n'
+        '      ^*) n=${p#^}; n=${n%\\$}; [ ! -e "$d/$n" ] || echo "$n" ;;\n'
+        '      *) for f in "$d"/*; do [ -e "$f" ] || continue; case ${f##*/} in *"$p"*) echo "${f##*/}" ;; esac; done ;;\n'
+        '    esac ;;\n'
+        '  "ps -aq --filter")\n'
+        '    n=${4#name=^}; n=${n%\\$}; [ ! -e "$d/$n" ] || echo "id-$n" ;;\n'
+        '  "rm -f "*)\n'
+        '    case " $FAKE_DOCKER_REFUSES " in *" $3 "*) exit 1 ;; esac\n'
+        '    rm -f "$d/$3" ;;\n'
+        'esac\nexit 0\n')
+    for name in killed + kept_names:
+        (names_dir / name).write_text("")
+    swept_env = dict(env, MUTATION_BUILD_TAG=tag, FAKE_DOCKER_NAMES=str(names_dir), FAKE_DOCKER_REFUSES="")
+    swept = subprocess.run(["sh", "-c", command + shard_id], cwd=ws, env=swept_env, capture_output=True, text=True,
+                           timeout=60)
+    assert swept.returncode == 0, swept.stderr
+    removed = sorted(p.name for p in names_dir.iterdir())
+    assert removed == sorted(kept_names[:1] + kept_names[2:]), removed
+    line = swept.stdout.strip().splitlines()[-1]
+    assert "; removed earlier builds' containers: " in line, line
+    assert set(line.split("; removed earlier builds' containers: ")[1].split()) == set(killed + kept_names[1:2]), line
+    # one it cannot remove is named; without the build's tag (an older Jenkinsfile) it touches no container at all
+    (names_dir / killed[0]).write_text("")
+    refusing = subprocess.run(["sh", "-c", command + shard_id], cwd=ws,
+                              env=dict(swept_env, FAKE_DOCKER_REFUSES=killed[0]), capture_output=True, text=True,
+                              timeout=60)
+    assert refusing.returncode == 0
+    assert refusing.stdout.strip().endswith(f"could not remove: container({killed[0]})"), refusing.stdout
+    untagged = subprocess.run(["sh", "-c", command + shard_id], cwd=ws, env=dict(swept_env, MUTATION_BUILD_TAG=""),
+                              capture_output=True, text=True, timeout=60)
+    assert untagged.returncode == 0 and (names_dir / killed[0]).exists()
+    assert "removed earlier builds'" not in untagged.stdout
+
 
 def test_the_wait_for_a_node_counts_against_neither_the_shard_bound_nor_the_placement_bound():
     code = _code_of(JENKINSFILE.read_text())

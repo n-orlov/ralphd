@@ -311,7 +311,10 @@ def reclaimWorkspace() {
 }
 
 // Removes this node's job workspace and its @tmp sibling. Containers write into the workspace as root or the
-// lane uid, so ci/jenkins-reap.sh hands it back first. Never fails the build.
+// lane uid, so ci/jenkins-reap.sh hands it back first. It runs with the container labels cleared, so it removes
+// no container: each lane's containers are removed by the lane's own labels (mutationLane's finally, and a
+// shard's cleanShard), and a lane container an earlier build of this job left on the node by cleanShard
+// (ci/jenkins-shard-clean.sh). Never fails the build.
 def cleanJobWorkspace() {
   try {
     withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID=']) {
@@ -593,9 +596,16 @@ def mutationLane(String lane, int minutes, String extraOptions, String step) {
            'MUTATION_BEFORE_SHA=' + (env.MUTATION_BEFORE_SHA ?: ''),
            'BUILD_TAG=' + env.BUILD_TAG + '-' + lane, 'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-' + lane,
            'GIT_COMMIT=' + env.MUTATION_SHA]) {
-    sh 'ci/jenkins-lane.sh ' + lane + ' ' + minutes + ' "$PY_IMAGE" --pids-limit=4096 ' + extraOptions +
-       ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_BEFORE_SHA -e MUTATION_BEFORE_DIR -e MUTATION_SHARD_MINUTES -e MUTATION_SLOWEST_NODE_FACTOR -e MUTATION_INPUT' +
-       ' -- ci/jenkins-mutation.sh ' + step
+    try {
+      sh 'ci/jenkins-lane.sh ' + lane + ' ' + minutes + ' "$PY_IMAGE" --pids-limit=4096 ' + extraOptions +
+         ' -e MUTATION_AREAS -e MUTATION_MODE -e MUTATION_SEED -e MUTATION_BASE -e MUTATION_BEFORE_SHA -e MUTATION_BEFORE_DIR -e MUTATION_SHARD_MINUTES -e MUTATION_SLOWEST_NODE_FACTOR -e MUTATION_INPUT' +
+         ' -- ci/jenkins-mutation.sh ' + step
+    } finally {
+      // The lane's container and its docker tier's, by the lane's own labels, however the lane ended. An abort
+      // that Jenkins has to force (the step terminated before ci/jenkins-lane.sh's own trap removed the
+      // container) leaves it running otherwise: cleanJobWorkspace reaps with the labels cleared.
+      sh '[ ! -x ci/jenkins-reap.sh ] || ci/jenkins-reap.sh || true'
+    }
   }
 }
 
@@ -741,8 +751,10 @@ def shardBranch(Map shard) {
 // checkout, which a try may not have), removes the shard's lane container and any volume of it (its scratch, ms-*
 // in the container's own temp directory, goes with the container), its lane workspace .lanes/mutation-<id> with
 // the mutant tree and the bytecode the runs compiled into it, the unstashed trees (mutation-prep), the result copy
-// (mutation-shards) and the tries' logs (.tries), and prints one line: the node, the free space of the
-// workspace's file system and any .lanes/mutation-* still left in this job's workspaces there. What it cannot
+// (mutation-shards) and the tries' logs (.tries), and any lane container an earlier build of this job left
+// running on the node (one this build's own label filter cannot match: a build Jenkins killed outright runs no
+// cleanup at all), and prints one line: the node, the free space of the workspace's file system, any
+// .lanes/mutation-* still left in this job's workspaces there and the earlier builds' containers it removed. What it cannot
 // remove it names on that line; it never fails the build. The job workspace itself goes after it
 // (cleanJobWorkspace).
 def cleanShard(String id) {
@@ -753,7 +765,7 @@ def cleanShard(String id) {
     }
     withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-mutation-' + id,
              'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-mutation-' + id,
-             'SHARD_CLEAN=' + scripts]) {
+             'SHARD_CLEAN=' + scripts, 'MUTATION_BUILD_TAG=' + env.BUILD_TAG]) {
       sh 'sh "$SHARD_CLEAN/ci/jenkins-shard-clean.sh" ' + id
     }
   } catch (err) {

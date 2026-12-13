@@ -982,13 +982,22 @@ The stage list is the same for every build, whatever the parameters: Validate, P
     container's own temporary directory) goes with the container;
   - the lane workspace `.lanes/mutation-<id>`, which holds the lane's checkout, its venv, the mutant tree and
     the bytecode the runs compiled into it;
-  - the unstashed trees (`mutation-prep`), the result copy (`mutation-shards`) and the tries' logs (`.tries`).
+  - the unstashed trees (`mutation-prep`), the result copy (`mutation-shards`) and the tries' logs (`.tries`);
+  - every lane container an earlier build of this job left on the node, matched by the name
+    `ci/jenkins-lane.sh` gives it (`ralphd-ci-<that build's tag>-...`). A build that Jenkins killed outright
+    ran no cleanup of its own, and this build's labels never match that build's containers. The job runs one
+    build at a time, so a container with another build number belongs to no running build.
 
   Then it prints one line: `ralphd shard cleanup: <id> on <node>: <free>G free on the workspace's file system;
   left: none`. Where `none` stands, the line lists instead each `.lanes/mutation-*` still left in this job's
-  workspaces on that node. Anything the cleanup cannot remove is named after `could not remove:`: a path, or
-  `containers(<label>)` and `volumes(<label>)` when docker still lists one under a lane label after the
-  removal (whatever its `rm` answered), or cannot list them. The cleanup never fails the build. The job workspace itself is removed after it, as for every node block.
+  workspaces on that node. The earlier builds' containers it removed follow after `removed earlier builds'
+  containers:`. Anything the cleanup cannot remove is named after `could not remove:`: a path, `container(<name>)`
+  for an earlier build's container, or `containers(<label>)` and `volumes(<label>)` when docker still lists one
+  under a lane label after the removal (whatever its `rm` answered), or cannot list them. The cleanup never fails the build. The job workspace itself is removed after it, as for every node block.
+  Every lane of the build, Prepare's included, also removes its own containers by its labels when its step
+  ends, in a `finally` around the step: an abort that Jenkins has to force ends the step before
+  `ci/jenkins-lane.sh`'s own trap has removed the container. The workspace cleanup that ends every node block
+  reaps with the labels cleared and removes no container.
 - **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`
   (`ci/mutation.py finalize`, which records the commit) and archives them with the plan. With `BEFORE` it
   fetches the before build's files again and `finalize` also compares each area with its before file (the
