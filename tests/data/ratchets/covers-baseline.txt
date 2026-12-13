@@ -53,12 +53,6 @@ SPEC §10.4  # area: cli
 SPEC §10.5  # area: cli
 SPEC §10.6  # area: cli
 SPEC §10.7  # area: cli
-SPEC §11  # area: hub
-SPEC §11.1  # area: hub
-SPEC §11.2  # area: hub
-SPEC §11.3  # area: hub
-SPEC §11.4  # area: hub
-SPEC §11.5  # area: hub
 SPEC §12  # area: engine
 SPEC §12.1  # area: engine
 SPEC §12.2  # area: engine

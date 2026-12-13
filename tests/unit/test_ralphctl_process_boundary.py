@@ -102,7 +102,7 @@ TREE_WIDE_ALLOWLIST = CLI_SCOPE_ALLOWLIST | frozenset({
     "test_flow_steer.py",
     "test_hub_artifacts.py",
     "test_hub_cost_dialog.py",
-    "test_hub_delete.py",
+    "test_hub_delete_docker.py",
     "test_hub_fault_dialog.py",
     "test_hub_iteration_dialog.py",
     "test_hub_rule_roundtrip.py",

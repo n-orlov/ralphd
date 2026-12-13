@@ -57,11 +57,5 @@ tests/component/engine/test_tasks_stale_api.py
 tests/component/engine/test_undefer.py
 tests/component/engine/test_v05_definition_of_done.py
 tests/component/engine/test_worker_harness_owned_status.py
-tests/component/hub/test_cli_ui.py
-tests/component/hub/test_hub_current_iteration.py
-tests/component/hub/test_hub_steer_now_interrupt.py
-tests/component/hub/test_hub_unpause.py
-tests/component/hub/test_llm_header_e2e.py
-tests/component/hub/test_render_index.py
 tests/component/install/test_image_hash.py
 tests/component/install/test_skills_api.py

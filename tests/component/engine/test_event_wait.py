@@ -22,6 +22,7 @@ from tests.event_wait import (
     scaled,
     wait_bound,
     wait_for_event,
+    wait_for_event_async,
 )
 from tests.hermetic_probe import run_planted
 
@@ -57,6 +58,21 @@ def test_the_helper_returns_at_its_event_and_not_at_its_deadline():
     spent = clock.now - started
     assert spent < 3.0 + event_wait.POLL_INTERVAL_S + 1e-6, spent
     assert spent < wait_bound() / 10, "waited out (a large part of) the bound"
+
+    # the coroutine form is the same wait, yielding to the loop instead of sleeping
+    async_clock = FakeClock()
+    yielded: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        yielded.append(seconds)
+        async_clock.sleep(seconds)
+        await asyncio.sleep(0)
+
+    got = asyncio.run(wait_for_event_async(
+        lambda: "up" if async_clock.now >= 1002.0 else None, what="event", clock=async_clock, sleep=pause))
+    assert got == "up" and yielded and async_clock.now < 1002.0 + event_wait.POLL_INTERVAL_S + 1e-6
+    with pytest.raises(TimeoutError, match="never came"):
+        asyncio.run(wait_for_event_async(lambda: None, what="never came", bound=4.0, clock=async_clock, sleep=pause))
 
     # the async twin, `StatusWatch`, reads no clock at all: it wakes on the status publication
     # it waits for, sees every publication (not a sample), and returns None when the driven

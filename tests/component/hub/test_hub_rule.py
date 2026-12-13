@@ -2,9 +2,8 @@
 /api/runs/<id>/rule` proxy -- the run page's operator-ruling textarea's
 landing route -- and the textarea ITSELF.
 
-Same shape as `test_steering_post_proxies_and_creates_steering_file` in
-test_cli_ui.py: a real (no-Docker) engine via the `live` fixture, so the
-proxy is proven against production code on both sides, not a stub.
+The proxy against a real (no-Docker) engine lives in
+`tests/e2e/test_hub_live_engine.py`; the nodes here use a stub engine API.
 
 The proxy nodes alone were the gap this module's first cut left (a POST
 aimed straight at `/api/runs/<id>/rule` passes even if the run page has no
@@ -19,10 +18,8 @@ pinned on a host with no browser too.
 from __future__ import annotations
 
 import re
-import shutil
 from pathlib import Path
 
-import pytest
 
 from tests.e2e.test_browser_hub import SCREENSHOTS_DIR, _wait_for, pw  # noqa: F401
 from tests.component.hub.test_cli_ui import (  # noqa: F401
@@ -37,34 +34,6 @@ __all__ = ["ui", "pw"]
 
 APP_JS = (Path(__file__).resolve().parents[3] / "src" / "ralphd" / "cli"
           / "web" / "app.js")
-
-
-def test_rule_post_proxies_and_creates_ruling_file(tmp_path, live, ui):
-    hold_file = tmp_path / "hold-hubrule"
-    run = live(run_id="hubrule", job={"iterations": 12, "max_approaches": 3,
-                                       "on_complete": "idle"},
-               stub_env={"STUB_TASKS": "1", "STUB_HOLD_FILE": str(hold_file),
-                        "STUB_HOLD_PHASE": "worker", "STUB_HOLD_TIMEOUT_S": "30"})
-    run.wait_api()
-
-    server = ui(run.registry)
-    code, resp = server.post(f"/api/runs/{run.run_id}/rule",
-                              {"text": "hub ruling text", "name": "hubtest"})
-    assert code == 202, resp
-    assert "file" in resp
-
-    ruling_files = list((run.run_dir / "rulings").glob("*.md"))
-    assert ruling_files, "ruling POST via the hub never wrote a file"
-    assert any("hub ruling text" in f.read_text() for f in ruling_files)
-
-    # Deliberately never lands in the steering record -- see A.2's own
-    # "distinct command" requirement.
-    steering_files = list((run.run_dir / "steering").glob("*.md")) \
-        if (run.run_dir / "steering").exists() else []
-    assert not any("hub ruling text" in f.read_text() for f in steering_files)
-
-    hold_file.touch()
-    run.wait_terminal()
 
 
 def test_rule_post_unknown_run_404(tmp_path, ui):

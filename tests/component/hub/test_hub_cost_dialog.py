@@ -66,6 +66,7 @@ from tests.component.hub.test_cli_ui import (
     _write_run_with_api,
     ui,
 )
+from tests.covers import covers
 
 # re-exported so the imported `ui` fixture is not flagged as unused
 __all__ = ["StubEngineApi", "UiServer", "ui"]
@@ -154,6 +155,7 @@ def test_cost_view_text_carries_the_buckets_and_labels_18_5_asked_for(tmp_path):
     assert [b["key"] for b in view["byApproach"]] == ["2", "10"]
 
 
+@covers("SPEC §11.5")
 def test_cost_view_headline_is_the_string_the_card_already_shows(tmp_path, ui):
     """The cell that opens the dialog and the dialog itself must agree: both are
     `format_cost` over the same bucket, applied server-side."""
@@ -336,6 +338,7 @@ def test_app_js_words_no_cost_fact_of_its_own():
     assert "toFixed" not in region
 
 
+@covers("SPEC §11.5")
 def test_app_js_renders_the_cost_dialog_as_text_nodes_only():
     src = STATIC_APP_JS.read_text()
     region = src[src.index("const COST_LOAD_FAILED"):

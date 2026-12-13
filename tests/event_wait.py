@@ -111,6 +111,30 @@ def wait_for_event(
         sleep(min(interval, remaining))
 
 
+async def wait_for_event_async(
+    check: Callable[[], T | None],
+    *,
+    what: str,
+    bound: float | None = None,
+    interval: float = POLL_INTERVAL_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> T:
+    """`wait_for_event` for a coroutine: the same rules, yielding to the loop between checks, so the
+    subject running on the same loop keeps going. The clock and the sleep live here, with the other
+    real-clock reads, so an async test module below e2e carries none."""
+    limit = wait_bound() if bound is None else bound
+    deadline = clock() + limit
+    while True:
+        value = check()
+        if value is not None:
+            return value
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError(f"{what} (waited {limit:g}s)")
+        await sleep(min(interval, remaining))
+
+
 def settle(seconds: float, *, sleep: Callable[[float], None] = time.sleep) -> None:
     """Pause for `seconds` of real time, for a test that must see something NOT happen.
 

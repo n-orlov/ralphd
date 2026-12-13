@@ -12,11 +12,16 @@ assertion is new coverage, not a behaviour that regressed.
 
 from __future__ import annotations
 
+import pytest
+
 from ralphd.engine.state import ruling_entries
 
 from tests.component.hub.test_cli_ui import ui  # noqa: F401
 
 __all__ = ["ui"]
+
+# the gate runs this node, as it ran it below e2e
+pytestmark = pytest.mark.gate
 
 MULTI_PARAGRAPH_MARKDOWN = """\
 # Ruling

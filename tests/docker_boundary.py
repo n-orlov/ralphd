@@ -46,6 +46,8 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.live: set[str] = set()       # containers that exist and run
         self.exited: set[str] = set()     # containers that exist and have stopped
+        self.records: set[str] = set()    # names a plain `docker inspect <name>` finds
+        self.listed: list[str] = []       # ids `docker ps -aq` prints
         self.launches: list[tuple] = []       # client starts the audit hook refused
         self.canary_log: Path | None = None             # what the PATH canary saw run
 
@@ -70,7 +72,7 @@ class FakeDocker:
             return ("f" * 64 + "\n", 0) if "-d" in argv else ("", 0)
         if cmd == "inspect":
             if "--format" not in argv:
-                return "", 1                      # no such container
+                return ("", 0) if argv[-1] in self.records else ("", 1)
             fmt, name = argv[argv.index("--format") + 1], argv[-1]
             if fmt == "{{.State.Running}}":
                 known = self.live | self.exited
@@ -87,7 +89,9 @@ class FakeDocker:
             return "", 0                          # every image exists
         if cmd == "version":
             return "29.5.3\n", 0
-        if cmd in ("ps", "logs", "rm", "stop", "kill", "network", "volume"):
+        if cmd == "ps":
+            return "".join(f"{i}\n" for i in self.listed), 0
+        if cmd in ("logs", "rm", "stop", "kill", "network", "volume"):
             return "", 0
         raise AssertionError(f"FakeDocker does not answer `docker {' '.join(argv)}`")
 

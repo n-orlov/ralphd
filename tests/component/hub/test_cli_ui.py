@@ -15,7 +15,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,8 +23,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import RALPHCTL, call_ralphctl_in_process, wait_hold_entered
-from tests.event_wait import scaled
+from tests.conftest import RALPHCTL
+from tests.event_wait import scaled, wait_for_event
+from tests.covers import covers
 
 
 class UiServer:
@@ -68,25 +68,29 @@ class UiServer:
         import re
         import select
         self._early_out = ""
-        deadline = time.time() + scaled(timeout)
-        while time.time() < deadline:
+
+        def read_one():
             ready, _, _ = select.select([self.proc.stdout], [], [], 0.5)
             if not ready:
-                continue
+                return None
             line = self.proc.stdout.readline()
             if not line:
-                return  # EOF: the process is gone, `wait_ready` reports it
+                return True  # EOF: the process is gone, `wait_ready` reports it
             m = re.search(r"serving hub at http://[^:\s]+:(\d+)", line)
             if m:
                 self.port = int(m.group(1))
                 self.startup_line = line
-                return
+                return True
             self._early_out += line
+            return None
 
+        try:
+            wait_for_event(read_one, what="the hub's startup line", bound=scaled(timeout), interval=0)
+        except TimeoutError:
+            pass  # no line in time: `wait_ready` reports it
 
     def wait_ready(self, timeout=60):
-        deadline = time.time() + scaled(timeout)
-        while time.time() < deadline:
+        def up():
             if self.port is None:
                 try:
                     self.proc.wait(timeout=scaled(10))
@@ -102,14 +106,20 @@ class UiServer:
                     # a known, documented residual window.
                     self._bind_retries += 1
                     self._launch()
-                    continue
+                    return None
                 raise RuntimeError(f"ralphctl ui exited early: {out}")
             try:
                 with urllib.request.urlopen(f"{self.base}/api/runs", timeout=scaled(2)):
-                    return
+                    return True
             except (urllib.error.URLError, ConnectionError, TimeoutError):
-                time.sleep(0.2)
-        raise TimeoutError("ralphctl ui never came up")
+                return None
+
+        try:
+            wait_for_event(up, what="ralphctl ui coming up", bound=scaled(timeout), interval=0.2)
+        except TimeoutError as e:
+            if "never printed its port" in str(e):
+                raise
+            raise TimeoutError("ralphctl ui never came up") from e
 
     def get(self, path: str) -> tuple[int, dict]:
         try:
@@ -363,6 +373,7 @@ def _write_run_with_api(registry: Path, run_id: str, engine: StubEngineApi,
     return run_dir
 
 
+@covers("SPEC §11")
 def test_run_list_reads_registry_without_docker_or_live_engine(tmp_path, ui):
     registry = tmp_path / "registry"
     _write_dead_run(registry, "run-alpha", state="succeeded", verdict="verified")
@@ -378,6 +389,7 @@ def test_run_list_reads_registry_without_docker_or_live_engine(tmp_path, ui):
     assert ids["run-beta"]["state"] == "failed"
 
 
+@covers("SPEC §11.3")
 def test_run_detail_degrades_gracefully_for_dead_run(tmp_path, ui):
     registry = tmp_path / "registry"
     _write_dead_run(registry, "gone", state="failed")
@@ -471,91 +483,6 @@ def test_hub_and_cli_share_one_nonterminal_state_set(tmp_path):
         assert ui_mod.container_gone({"state": state}, api_reachable=False) is False
 
 
-def test_run_detail_proxies_live_status_tasks_and_logs(tmp_path, live, ui):
-    # task 010 (B.4): STUB_HOLD_FILE/STUB_HOLD_PHASE="worker" holds the
-    # first worker iteration open instead of racing a real STUB_SLEEP
-    # window to observe the run non-terminal ("live") through the hub.
-    hold_file = tmp_path / "hold-hubtest"
-    run = live(run_id="hubtest", job={"iterations": 12, "max_approaches": 3,
-                                      "on_complete": "idle"},
-               stub_env={"STUB_TASKS": "1", "STUB_HOLD_FILE": str(hold_file),
-                        "STUB_HOLD_PHASE": "worker", "STUB_HOLD_TIMEOUT_S": "30"})
-    run.wait_api()
-
-    server = ui(run.registry)
-
-    code, detail = server.get(f"/api/runs/{run.run_id}")
-    assert code == 200
-    assert detail["live"] is True
-    assert detail["status"]["runId"] == run.run_id
-    assert isinstance(detail["tasks"], dict)
-
-    code, logs = server.get(f"/api/runs/{run.run_id}/logs?tail=50")
-    assert code == 200
-    assert logs["live"] is True
-    # task 014: server-rendered lines (through the same `log_render`
-    # module `ralphctl logs` uses), not raw NDJSON text -- so app.js
-    # doesn't need to reimplement event-to-text rendering.
-    assert isinstance(logs["lines"], list)
-    assert all(isinstance(line, str) for line in logs["lines"])
-
-    hold_file.touch()
-    run.wait_terminal()
-
-
-def _in_process_ralphctl(run, capsys):
-    """Task 004 (requirement F): swap `LiveRun`'s default (real-subprocess)
-    `.ralphctl()` for the in-process helper -- the parity assertion below
-    only needs `ralphctl logs`'s rendered text, and `call_ralphctl_in_process`
-    captures that through `capsys` exactly as non-TTY as a real subprocess's
-    piped stdout would."""
-    def ralphctl(*argv: str):
-        env = {**os.environ, "RALPHD_REGISTRY": str(run.registry)}
-        return call_ralphctl_in_process(list(argv), env=env, capsys=capsys)
-    run.ralphctl = ralphctl
-    return run
-
-
-def test_ui_log_endpoint_matches_cli_pretty_rendering(tmp_path, live, ui, capsys):
-    """Task 014: the hub's `/api/runs/<id>/logs` endpoint must render
-    through the EXACT SAME `log_render.render_to_lines` function
-    `ralphctl logs` uses -- so this asserts the endpoint's `lines` list,
-    joined with newlines, is byte-for-byte identical to what `ralphctl logs
-    <id> --tail 0` prints, driven in-process (task 004, requirement F) so
-    only the process BOUNDARY moved -- the rendering stays non-TTY exactly
-    as a piped subprocess's stdout would be (this endpoint's own
-    `tty=False` rendering), modulo the CLI's own trailing
-    newline, which `logs` prints and a list-of-lines representation has
-    no equivalent slot for."""
-    run = _in_process_ralphctl(
-        live(run_id="hubparity", job={"iterations": 12, "max_approaches": 3,
-                                      "on_complete": "idle"},
-             stub_env={"STUB_RICH_EVENTS": "1", "STUB_TASKS": "1", "STUB_SLEEP": "0"}),
-        capsys)
-    run.wait_api()
-    run.wait_terminal()
-
-    server = ui(run.registry)
-    code, logs = server.get(f"/api/runs/{run.run_id}/logs?tail=0")
-    assert code == 200
-    assert logs["live"] is True
-
-    cli = run.ralphctl("logs", run.run_id, "--tail", "0")
-    assert cli.returncode == 0, (cli.stdout, cli.stderr)
-    cli_lines = cli.stdout.split("\n")
-    if cli_lines and cli_lines[-1] == "":
-        cli_lines = cli_lines[:-1]  # `print()`'s trailing newline
-
-    assert logs["lines"] == cli_lines
-    # sanity: this fixture actually exercises the thinking-collapse path
-    # this task fixes (each iteration collapses its own thinking-delta
-    # burst to exactly one '[thinking…]' line, not one per delta), and
-    # both renderings agree on how many such lines resulted.
-    ui_thinking = sum(1 for line in logs["lines"] if "[thinking" in line)
-    cli_thinking = sum(1 for line in cli_lines if "[thinking" in line)
-    assert ui_thinking == cli_thinking >= 1
-
-
 def _write_iteration(run_dir: Path, n: int, *, phase: str, lines: list[str]) -> None:
     d = run_dir / "iterations" / f"{n:04d}"
     d.mkdir(parents=True)
@@ -596,6 +523,7 @@ def test_log_endpoint_falls_back_to_on_disk_merge_for_a_dead_run(tmp_path, ui):
     assert "iteration" in joined
 
 
+@covers("SPEC §11.4")
 def test_log_endpoint_on_disk_lines_match_the_shared_merge(tmp_path, ui):
     """Task 039: the fallback must be the shared module's output, not a
     second reimplementation -- so the endpoint's lines equal rendering
@@ -617,41 +545,6 @@ def test_log_endpoint_on_disk_lines_match_the_shared_merge(tmp_path, ui):
     expected = render_to_lines("".join(merged_lines(run_dir)), tty=False,
                               state=new_render_state())
     assert logs["lines"] == expected
-
-
-def test_steering_post_proxies_and_creates_steering_file(tmp_path, live, ui):
-    # task 010 (B.4): STUB_HOLD_FILE/STUB_HOLD_PHASE="worker" holds the
-    # first worker iteration open instead of racing a real STUB_SLEEP
-    # window to POST the steering message while the run is still running.
-    hold_file = tmp_path / "hold-hubsteer"
-    run = live(run_id="hubsteer", job={"iterations": 12, "max_approaches": 3,
-                                       "on_complete": "idle"},
-               stub_env={"STUB_TASKS": "1", "STUB_HOLD_FILE": str(hold_file),
-                        "STUB_HOLD_PHASE": "worker", "STUB_HOLD_TIMEOUT_S": "30"})
-    run.wait_api()
-    # The API answers from planning onward, so a POST right after wait_api() can land before the
-    # worker iteration exists (component-14 of build 5 of t1-test-pyramid-2: the run then ended
-    # `succeeded`). Post only once the held worker child has provably entered its hold.
-    assert wait_hold_entered(hold_file) == "worker"
-
-    server = ui(run.registry)
-    code, resp = server.post(f"/api/runs/{run.run_id}/steer",
-                              {"message": "hub steering message", "name": "hubtest"})
-    assert code == 202, resp
-    assert "file" in resp
-
-    steering_files = list((run.run_dir / "steering").glob("*.md"))
-    assert steering_files, "steering POST via the hub never wrote a file"
-    assert any("hub steering message" in f.read_text() for f in steering_files)
-
-    hold_file.touch()
-    # v0.38 B.2 (#320): the steer hat settles the message without moving
-    # HEAD or the task, so the deferred VERIFIED's review state key is
-    # unchanged and the run parks `verified_unchanged` rather than ending.
-    settled = run.wait_state(("awaiting_input", "succeeded", "failed",
-                              "aborted"))
-    assert settled["state"] == "awaiting_input", settled
-    assert settled["pauseReason"] == "verified_unchanged", settled
 
 
 def test_steering_post_unknown_run_404(tmp_path, ui):
@@ -846,6 +739,7 @@ def test_static_bundle_js_has_no_npm_or_node_build_artifacts(tmp_path):
         assert "webpack" not in text.lower()
 
 
+@covers("SPEC §11.1")
 def test_static_bundle_unknown_path_falls_back_to_spa_index(tmp_path, ui):
     """A path that isn't a real asset (e.g. `/run/some-id` client-side hash
     route rendered without a hash by a non-JS client) still serves
@@ -884,6 +778,7 @@ def test_wheel_packages_the_static_bundle():
     assert any(n.endswith("style.css") for n in web_files), web_files
 
 
+@covers("SPEC §11.1")
 def test_ui_server_module_never_imports_fastapi_or_uvicorn():
     """The hub server must stay stdlib-only on the ralphctl side (PRD req
     22): importing it must not pull fastapi/uvicorn into sys.modules, even

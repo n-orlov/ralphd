@@ -314,7 +314,10 @@ exits 1 when there is one:
   module is under `tests/component/<area>/` of a drained area and whose line does not end in
   `# needs: engine-clock`, the tag for an entry only an engine-side clock can drain.
 
-A drained area's tests reach docker and "today" through fixtures, not the host. The spend area's
+A drained area's tests reach docker and "today" through fixtures, not the host. The hub's delete tests
+serve the hub's own server from a thread (`tests/hub_inprocess.py`, fixture `make_hub`) over the same
+`FakeDocker`, which answers `docker inspect <name>` and `docker ps -aq` from the records and ids a test
+states, so the hub's removal sequence is asserted on the fake's recorded argv. The spend area's
 `tests/component/spend/conftest.py` installs, for every test there, `tests/docker_boundary.py`'s
 `FakeDocker` in place of the docker client (`ralphctl` calls docker through `cli.main.sh`; the fake
 answers that argv in process and records it, and `InProcessCtl` is the CLI runner over it): no docker
@@ -397,7 +400,8 @@ allowlist and the seed, since that ratchet scans every layer). The engine's and 
 left. Real-clock reads that a test needs on purpose go through the clock adapter
 (`tests/event_wait.py`), which is not a test module and so is not scanned: `wait_for_event` and `settle`
 for a sync test, and `EXPIRED_DEADLINE` and `EXPIRED_DEADLINE_EPOCH` for a test that hands the engine a
-job deadline already spent (plain numbers below any real clock reading, so the test reads no clock). A
+job deadline already spent (plain numbers below any real clock reading, so the test reads no clock), and
+`wait_for_event_async` for an async test that polls the disk while the subject runs on its loop. A
 drained module reads no real clock through the adapter either: an async test that drives the engine's
 task and watches the run from outside awaits `StatusWatch` from the same module, which wakes on the
 run's own `status.json` publications (every one, not a sample) and on the task's end, and reads no clock.
@@ -1474,11 +1478,12 @@ Deleting or loosening the assertion is not on that list.
 The flow modules requirement G.5 asks for are `test_flow_*.py` modules, spawn a real engine, and each has to
 stay under 20 s serial. The ones the area table places in `engine` live under
 `tests/component/engine/` and ask for the stub-`pi` precondition
-(`require_stub_pi` in `tests/conftest.py`) through `pytestmark`, as does the hub flow (`tests/component/hub/test_flow_hub_live.py`); the
-flows of the judges and the spend area live under `tests/e2e/`, where a module that needs a real engine process and the
+(`require_stub_pi` in `tests/conftest.py`) through `pytestmark`; the
+flows of the judges, the spend area and the hub (`tests/e2e/test_flow_hub_live.py`) live under `tests/e2e/`, where a module that needs a real engine process and the
 stub-`pi` binary belongs, and carry `gate` besides, so the gate runs them. The spend area's other tests that
 start a real engine or a stub CLI (the cost, pricing and usage runs, the refund-across-a-resume run) live in
-`tests/e2e/` modules named for their subject. The reading and assertion helpers
+`tests/e2e/` modules named for their subject, as do the hub's tests that drive a real engine
+(`tests/e2e/test_hub_live_engine.py` and the steer and rule round trips). The reading and assertion helpers
 are `tests/flowlib.py`.
 Measured serially in this container, one module per invocation
 (`.venv/bin/python -m pytest -q <module path>`):

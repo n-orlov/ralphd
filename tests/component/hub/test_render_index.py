@@ -38,7 +38,6 @@ import contextlib
 import json
 import stat
 import sys
-import time
 import zlib
 
 import pytest
@@ -48,6 +47,7 @@ from ralphd.cli import ui_server
 from ralphd.cli.log_render import new_render_state, render_to_lines
 from ralphd.engine.runner import PiRunner
 from ralphd.log_merge import OUTPUT_FILENAME, merged_lines
+from tests.event_wait import wait_for_event_async
 from tests.component.hub.test_log_merge_bounded_reads import (
     _count_transcript_bytes,
     _write_iteration_with_recognized_nonrendering_gap,
@@ -229,13 +229,11 @@ def _run_and_peek_mid_flight(tmp_path, itdir, transcript, script,
     async def go():
         task = asyncio.ensure_future(
             runner.run("prompt", transcript, timeout_s=60))
-        seen = None
-        for _ in range(500):
-            await asyncio.sleep(0.01)
+        def peek():
             index = render_index.load_index(itdir)
-            if index is not None and poll_predicate(index):
-                seen = index
-                break
+            return index if index is not None and poll_predicate(index) else None
+
+        seen = await wait_for_event_async(peek, what="the index the predicate accepts", interval=0.01)
         assert not task.done(), "the runner call must still be mid-flight"
         task.cancel()
         with contextlib.suppress(BaseException):
@@ -401,12 +399,12 @@ class TestPendingToolCallAcrossFlushes:
         async def go_run():
             task = asyncio.ensure_future(
                 runner.run("prompt", transcript, timeout_s=120))
-            deadline = time.monotonic() + 60
-            while b"during" not in (transcript.read_bytes()[-200:]
-                                    if transcript.exists() else b""):
+            def said_during():
                 assert not task.done(), "the fake pi ended early"
-                assert time.monotonic() < deadline, "the fake pi never said 'during'"
-                await asyncio.sleep(0.01)
+                tail = transcript.read_bytes()[-200:] if transcript.exists() else b""
+                return True if b"during" in tail else None
+
+            await wait_for_event_async(said_during, what="the fake pi saying 'during'", interval=0.01)
             # Mid-iteration, the tool call still pending: the writer has
             # flushed many times since `tool_execution_start`.
             mid = assert_index_valid()

@@ -36,7 +36,6 @@ from ralphd.cli import ui_server
 from ralphd.engine.state import NONTERMINAL_STATES, TERMINAL_STATES
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from tests.component.hub.test_hub_delete import HAS_CONTAINER, Hub
 
 __all__ = ["UiServer", "ui"]
 
@@ -175,8 +174,8 @@ def test_a_live_status_claiming_it_finished_does_not_unlock_the_button(tmp_path)
 # hub tier: the promise matches the act
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize("state", sorted({*TERMINAL_STATES, *NONTERMINAL_STATES}))
-def test_deletable_predicts_what_the_endpoint_answers(ui, tmp_path, state):
-    hub = Hub(ui, tmp_path, **HAS_CONTAINER)
+def test_deletable_predicts_what_the_endpoint_answers(make_hub, state):
+    hub = make_hub(container=True)
     hub.seed(f"pred-{state}", state=state)
 
     _, body = hub.server.get("/api/runs")
@@ -200,8 +199,8 @@ def test_deletable_predicts_what_the_endpoint_answers(ui, tmp_path, state):
     {"status": "{ this is not json"},               # unreadable
     {"status": json.dumps({"state": "wat"})},       # unrecognized state
 ])
-def test_an_unestablishable_run_is_disabled_in_the_payload_too(ui, tmp_path, kwargs):
-    hub = Hub(ui, tmp_path, **HAS_CONTAINER)
+def test_an_unestablishable_run_is_disabled_in_the_payload_too(make_hub, kwargs):
+    hub = make_hub(container=True)
     hub.seed("pred-mystery", **kwargs)
 
     _, body = hub.server.get("/api/runs")
@@ -214,8 +213,8 @@ def test_an_unestablishable_run_is_disabled_in_the_payload_too(ui, tmp_path, kwa
     assert hub.run_dir("pred-mystery").exists()
 
 
-def test_the_row_stops_advertising_deletion_once_the_run_is_gone(ui, tmp_path):
-    hub = Hub(ui, tmp_path)
+def test_the_row_stops_advertising_deletion_once_the_run_is_gone(make_hub):
+    hub = make_hub()
     hub.seed("pred-gone", state="succeeded")
     assert hub.server.get("/api/runs")[1]["runs"][0]["deletable"] is True
 

@@ -27,6 +27,7 @@ import pytest
 
 from ralphd.cli import ui_server
 from tests.event_wait import scaled
+from tests.covers import covers
 
 
 @pytest.fixture
@@ -104,6 +105,7 @@ def _expected_tag(run_dir: Path, run_id: str, rels) -> str:
     return f'"{run_id}-{newest:.6f}"'
 
 
+@covers("SPEC §11.1")
 def test_get_run_detail_carries_a_quoted_etag(hub):
     base, reg = hub
     _seed_run(reg)
@@ -115,6 +117,7 @@ def test_get_run_detail_carries_a_quoted_etag(hub):
     assert json.loads(body)["runId"] == "etag-run"
 
 
+@covers("SPEC §11.1")
 def test_matching_if_none_match_gets_304_with_empty_body(hub):
     base, reg = hub
     _seed_run(reg)

@@ -66,12 +66,10 @@ def unscaled_bounds(source: str) -> list[tuple[int, str]]:
 # The modules whose fixed waits stopped build 30's hub mutation shards at their clean pass, on a node under one
 # shard's load (`ralphctl ui never printed its port`, a `ralphctl` subprocess timed out after 60 seconds). A
 # mutation shard runs its tests at the shard wait scale (ci/mutation.Jenkinsfile SHARD_WAIT_SCALE), so each of
-# their bounds is scaled like the extended path's (tests/conftest.py's `wait_state`, which test_flow_hub_live
-# waits through, already is).
+# their bounds is scaled like the extended path's (tests/conftest.py's `wait_state` already is).
 MUTATION_SHARD_WAIT_SOURCES = (
     "tests/component/hub/test_cli_ui.py",
     "tests/component/hub/test_hub_artifacts.py",
-    "tests/component/hub/test_flow_hub_live.py",
     "tests/component/hub/test_artifact_browser_js.py",
     "tests/component/hub/test_hub_approaches.py",
     "tests/component/hub/test_hub_cost_dialog.py",
@@ -90,23 +88,20 @@ def test_no_extended_path_bound_bypasses_the_wait_scale():
     shard = [f"{rel}:{line}: {text}" for rel in MUTATION_SHARD_WAIT_SOURCES
              for line, text in unscaled_bounds((REPO / rel).read_text())]
     assert not shard, "hub waits that ignore RALPHD_TEST_WAIT_SCALE (wrap them in scaled()):\n" + "\n".join(shard)
-    # What the waits come to, on a fake clock: the hub's wait for `ralphctl ui` to print its port, and a
-    # `ralphctl` subprocess's bound, are 60 s at scale 1 (the gate is unchanged) and 60 s times the scale above.
-    code = ("import select, types\n"
+    # What the waits come to: the bound the hub's wait for `ralphctl ui` to print its port hands the event
+    # wait, and a `ralphctl` subprocess's bound, are 60 s at scale 1 (the gate is unchanged) and 60 s times the
+    # scale above.
+    code = ("import types\n"
             "from tests.component.hub import test_cli_ui as ui, test_hub_artifacts as arts\n"
-            "clock = [0.0]\n"
-            "ui.time = types.SimpleNamespace(time=lambda: clock[0])\n"
-            "def nothing_yet(r, w, x, t):\n"
-            "    clock[0] += 1.0\n"
-            "    return [], [], []\n"
-            "select.select = nothing_yet\n"
+            "waited = {}\n"
+            "ui.wait_for_event = lambda check, **kw: waited.update(kw)\n"
             "server = object.__new__(ui.UiServer)\n"
             "server.proc = types.SimpleNamespace(stdout=None)\n"
             "server._read_startup_line()\n"
             "seen = {}\n"
             "arts.subprocess = types.SimpleNamespace(run=lambda argv, **kw: seen.update(kw))\n"
             "arts._ctl(arts.Path('reg'), 'artifacts', 'ls')\n"
-            "print(clock[0], seen['timeout'])")
+            "print(waited['bound'], seen['timeout'])")
     assert _in_child(code, "1") == "60.0 60.0"
     assert _in_child(code, "3") == "180.0 180.0"
 

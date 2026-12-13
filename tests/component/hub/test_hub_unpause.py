@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
 import urllib.request
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
+from tests.event_wait import wait_for_event
 
 __all__ = ["ui"]
 
@@ -71,13 +71,9 @@ class _RealEngine:
     def _serve(self) -> None:
         asyncio.run(self.server.serve(sockets=[self._sock]))
 
-    def _wait_ready(self, timeout: float = 5.0) -> None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if getattr(self.server, "started", False):
-                return
-            time.sleep(0.01)
-        raise TimeoutError("in-thread engine API never came up")
+    def _wait_ready(self) -> None:
+        wait_for_event(lambda: True if getattr(self.server, "started", False) else None,
+                       what="the in-thread engine API coming up")
 
     def status(self) -> dict:
         with urllib.request.urlopen(

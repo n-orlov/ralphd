@@ -41,7 +41,8 @@ from tests.conftest import wait_hold_entered
 from tests.flowlib import assert_steps_include, flow_steps
 from tests.event_wait import scaled
 
-pytestmark = pytest.mark.usefixtures("require_stub_pi")
+# the gate runs this node, as it ran it below e2e
+pytestmark = [pytest.mark.gate, pytest.mark.usefixtures("require_stub_pi")]
 
 # Subsequence, not exact: unlike the happy path's own reference sequence,
 # a steering message pending across a review pass adds a

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import sys
-import time
+import types
 from pathlib import Path
 
 import pytest
@@ -27,8 +27,10 @@ from tests.e2e.test_browser_hub import (  # noqa: F401
 )
 from tests.component.hub.test_cli_ui import UiServer, _write_dead_run
 
+from ralphd.cli import ui_server
 from ralphd.cli.ui_server import current_iteration_panel, run_detail
 from ralphd.engine.state import JOB_CONFIG_FILE, utc_from_epoch
+from tests.covers import covers
 
 SCREENSHOTS_DIR = ARTIFACTS_DIR / "screenshots" / "hub"
 
@@ -39,8 +41,17 @@ def browser(fn):
     return pytest.mark.browser(fn)
 
 
+# The hub's "now" in these tests: a fixed instant, so a deferral or an in-flight start is a fixed offset from it.
+NOW = 1_800_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def fixed_now(monkeypatch):
+    monkeypatch.setattr(ui_server, "time", types.SimpleNamespace(**{**vars(ui_server.time), "time": lambda: NOW}))
+
+
 def _iso(offset_s: float) -> str:
-    return utc_from_epoch(time.time() + offset_s)
+    return utc_from_epoch(NOW + offset_s)
 
 
 def _write_iterations(run_dir: Path, n_finished: int, *, in_flight: dict | None = None):
@@ -91,6 +102,7 @@ def _running_run(registry: Path, run_id: str) -> Path:
 # server payload
 # ---------------------------------------------------------------------------
 
+@covers("SPEC §11.3")
 def test_running_payload_carries_the_in_flight_iteration(tmp_path):
     registry = tmp_path / "registry"
     _running_run(registry, "run-cur")

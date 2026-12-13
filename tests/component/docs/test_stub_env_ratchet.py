@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[3]
 # The frozen seed: the test modules that set a STUB_* variable at the launch sha, keyed by the
 # module paths of the tree now (a `git mv` of a listed module renames its line in both files).
 LAUNCH_SIZE = 141
-LAUNCH_DIGEST = "cd56e48eb9db289c654e3ce32313b2b82884b228fa9ff6daba2dcd35d9a5639e"
+LAUNCH_DIGEST = "9ec6199379e1f29569aa3b18a7ee4fc20d2c496694199a7e65cbb39ab8ba9122"
 
 VAR = "STUB" + "_PLANTED"
 SETS_IT = f'import os\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setenv("{VAR}", "1")\n'
