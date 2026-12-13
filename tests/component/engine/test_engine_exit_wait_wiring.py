@@ -62,9 +62,9 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "Watcher.proc is the `ralphctl watch` CLI subprocess it drives, "
          "never the engine"),
     ],
-    "component/hub/test_cli_ui.py": [
+    "hub_process.py": [
         (re.compile(r"self\.proc\.wait\(timeout="),
-         "UiServer.proc is the ui-server script subprocess, never the "
+         "UiServer.proc is the `ralphctl ui` hub subprocess, never the "
          "engine"),
     ],
     "component/cli/test_cli_logs_resumed_run.py": [
