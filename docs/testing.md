@@ -563,9 +563,6 @@ What is mutated and what counts:
   rooted context. A mutant that makes the image walker scan its working directory instead of the path it
   is given then fails that test by assertion, and `-x` ends the run before a test that hashes the whole
   checkout could rescan it without end.
-  A mutant run that holds more than half of the shard's memory (`memory_limit` of `run_mutant`) is ended and is
-  a `timeout` like a run that hangs: a mutant that makes a loop unbounded allocates until the node stalls, so
-  the memory-stall watchdog never has to stand for it.
   The tree's sources hold every mutant of an area's files, so one of them is large (the hub's `ui_server.py`
   is about 30 MB) and the interpreter takes more than a minute to compile it. The clean pass therefore
   compiles the whole tree once before its first test (`warm_bytecode`), and neither the clean pass nor a

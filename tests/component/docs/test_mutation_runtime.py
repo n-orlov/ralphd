@@ -223,7 +223,6 @@ def test_a_shard_records_its_children_bound_and_each_outcome(tmp_path):
     def runner(root, tree, mutant_id, tests, **kwargs):
         seen["timeout"] = kwargs["timeout"]
         seen["argv"] = kwargs["command"](tests)
-        seen["memory_limit"] = kwargs["memory_limit"]
         return mutation.MutantRun(statuses[int(mutant_id.rpartition("_")[2])], None, "")
 
     result = mutation.run_shard(tmp_path, out, 0, 5, timing=TIMING, memory=(8 * GIB, "MemAvailable"),
@@ -231,9 +230,6 @@ def test_a_shard_records_its_children_bound_and_each_outcome(tmp_path):
                                 clean=clean, runner=runner, peak_gb=lambda: 1.25)
     assert (result["max_children"], result["per_test_bound"]) == (3, 20.0)
     assert "--timeout=20" in seen["argv"] and seen["clean"] == ["tests/unit/test_p.py::test_a"]
-    # a run that holds half the shard's memory is allocating without end (build 32's install-02: a mutant that
-    # turned a bounded directory walk into an unbounded one, on both tries, on two nodes)
-    assert seen["memory_limit"] == 4 * GIB
     assert result["watchdog"]["enabled"] is False
     assert {m["id"].rpartition("_")[2]: m["outcome"] for m in result["mutants"]} == {
         "1": "killed", "2": "survived", "3": "timeout", "4": "string-literal", "5": "uncovered"}
@@ -621,7 +617,6 @@ def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_end
     to_output = "sys.stdout.write('x' * {size}); sys.stdout.flush()"
     nospace = "print(); print('E   OSError: [Errno 28] No space left on device: ' + os.environ['TMPDIR']); "
     hang = "import threading; threading.Event().wait()"
-    grows = "hog = bytearray(256 * 2**20); hog[::4096] = bytes(len(hog[::4096]))"  # 256 MiB, every page touched
     checkpoints = {  # how it writes, bytes, what the child does next, the look's interval -> (status, exit status)
         "killed by the look while it runs": (to_tmpdir, 65536, hang, 0.01, ("timeout", None)),
         "exited between two looks, a test failed": (to_tmpdir, 65536, "sys.exit(1)", 3600.0, ("timeout", 1)),
@@ -634,33 +629,16 @@ def test_a_shards_scratch_is_bounded_by_its_children_and_gone_when_the_shard_end
         "over the cap, a full disk, killed by the look": (nospace + "sys.stdout.flush(); " + to_tmpdir, 65536, hang, 0.01,
                                                           ("infrastructure", None)),
         "under the cap, a test failed": (to_tmpdir, 1024, "sys.exit(1)", 3600.0, ("killed", 1)),
-        # the memory cap (`memory_limit`, 128 MiB here): a run whose processes hold more is a `timeout` with its
-        # reason in the tail, never a kill, a survivor or an infrastructure stop; one under it is judged as ever
-        "holds past the memory cap, killed by the look": (grows, 0, hang, 0.01, ("timeout", None)),
-        "under the memory cap, a test failed": ("pass", 0, "sys.exit(1)", 3600.0, ("killed", 1)),
         "under the cap, failed by a full disk": (to_tmpdir, 1024, nospace + "sys.exit(1)", 3600.0, ("infrastructure", 1)),
     }
-    # what a run holds is the resident pages of every process of its session, read from /proc whatever the
-    # command's name holds (spaces, a parenthesis); another session's processes and a vanished one are not counted
-    proc = tmp_path / "proc"
-    page = os.sysconf("SC_PAGE_SIZE")
-    for pid, comm, session, resident in ((7, "py (we ird) x", 7, 25), (8, "child", 7, 10), (9, "other", 9, 1000)):
-        (proc / str(pid)).mkdir(parents=True)
-        (proc / str(pid) / "stat").write_text(f"{pid} ({comm}) S 1 {pid} {session} 0 -1 4194560\n")
-        (proc / str(pid) / "statm").write_text(f"500 {resident} 3 1 0 20 0\n")
-    (proc / "10").mkdir()  # exited between the listing and the read
-    (proc / "self").mkdir()
-    assert mutation.group_rss_bytes(7, proc) == 35 * page
-    assert mutation.group_rss_bytes(7, tmp_path / "no-proc") == 0
     for name, (how, size, then, poll, expected) in checkpoints.items():
         directory = tmp_path / "runs" / name.replace(" ", "-").replace(",", "")
         code = "import os, sys; " + how.format(size=size) + "; " + then
         run = mutation.run_mutant(tmp_path, tmp_path, "m.x_f__mutmut_1", ["t"], scratch=directory, scratch_limit=4096,
-                                  poll=poll, room=lambda path: 100 * GIB, memory_limit=128 * 2**20,
+                                  poll=poll, room=lambda path: 100 * GIB,
                                   command=lambda tests, code=code: [sys.executable, "-c", code])
         assert (run.status, run.returncode) == expected, name
         assert run.scratch_bytes >= size, f"{name}: the run's scratch measured {run.scratch_bytes} bytes"
-        assert (mutation.MEMORY_LIMIT_MARKER in run.output) == name.startswith("holds past the memory cap"), name
         # the log is left in the run's scratch for the shard's own look as the run ends (the caller removes it)
         assert (directory / "log").stat().st_size >= (size if how == to_output else 0), name
 

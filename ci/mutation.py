@@ -1595,7 +1595,7 @@ def _run_until(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], log,
                timeout: float | None = None, stop: threading.Event | None = None,
                poll: float = 0.5, over=None) -> tuple[int | None, bool]:
     """Run `argv` with its output in `log` until it exits, `timeout` seconds pass, `stop` is set or
-    `over(pid)` (called every `poll` seconds with the run's process id, the leader of its session) says the run has used too much. Past the timeout, on
+    `over()` (called every `poll` seconds) says the run has used too much. Past the timeout, on
     `stop` or when `over` says so the whole process group is killed. Returns (exit status or None
     when killed, whether `stop` killed it)."""
     proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdout=log, stderr=subprocess.STDOUT,
@@ -1610,7 +1610,7 @@ def _run_until(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], log,
             return proc.wait(timeout=wait), False
         except subprocess.TimeoutExpired:
             stopped = stop is not None and stop.is_set()
-            if stopped or (deadline is not None and time.monotonic() >= deadline) or (over and over(proc.pid)):
+            if stopped or (deadline is not None and time.monotonic() >= deadline) or (over and over()):
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
                 return None, stopped
@@ -1623,35 +1623,11 @@ def _read_tail(log, limit: int = LOG_TAIL_BYTES) -> str:
     return log.read().decode("utf-8", "replace")
 
 
-def group_rss_bytes(leader: int, proc: str | Path = "/proc") -> int:
-    """The resident memory of every process in the session `leader` started (`start_new_session`): what a
-    mutant run holds, its pytest and everything its tests start. Without a /proc it is 0, and no run is ever
-    ended for its memory."""
-    try:
-        entries = [entry.name for entry in os.scandir(proc) if entry.name.isdigit()]
-        page = os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError):
-        return 0
-    held = 0
-    for name in entries:
-        try:
-            stat = (Path(proc) / name / "stat").read_text(encoding="utf-8", errors="replace")
-            # `pid (comm) state ppid pgrp session ...`: comm may hold spaces and parentheses, so cut at the last one
-            fields = stat[stat.rindex(")") + 2:].split()
-            if int(fields[3]) != leader:
-                continue
-            held += int((Path(proc) / name / "statm").read_text(encoding="utf-8").split()[1]) * page
-        except (OSError, ValueError, IndexError):
-            continue  # it exited between the listing and the read
-    return held
-
-
 def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
                timeout: float | None = None, command=pytest_command,
                env: Mapping[str, str] | None = None, stop: threading.Event | None = None,
                poll: float = 0.5, scratch: Path | None = None,
-               scratch_limit: int | None = None, room=free_bytes,
-               memory_limit: int | None = None) -> MutantRun:
+               scratch_limit: int | None = None, room=free_bytes) -> MutantRun:
     """Run `tests` in `root` against one mutant of the tree and classify the result.
 
     `command(tests)` builds the argv (pytest by default). A run past `timeout` seconds is killed
@@ -1670,29 +1646,15 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     `[Errno 28] No space left on device`, a program's `...: No space left on device`, ...), or that
     leaves the filesystem of its scratch (`room(path)`, the free bytes) with less than LOW_ROOM_BYTES
     free, is `infrastructure`, never a kill, a survivor or a timeout: the machine failed it, whatever
-    pytest's exit status then says and whether or not it also went over its scratch limit.
-
-    With `memory_limit` (bytes) the resident memory of the run's processes (`group_rss_bytes`) is looked at in
-    the same look: a run that holds more is allocating without end (a mutant that turns a bounded walk into an
-    unbounded one), and it is killed with its process group and is a `timeout`, as one that writes without end
-    is. Left to run, it would take the node's memory, which stalls every other run on it and, found by the
-    memory-stall watchdog, ends the whole shard as an infrastructure failure that every retry meets again."""
+    pytest's exit status then says and whether or not it also went over its scratch limit."""
     if not tests:
         return MutantRun("no tests", None, "")
     limit = RUN_SCRATCH_LIMIT if scratch_limit is None else scratch_limit
     peak = [0]
 
-    ended_for_memory = [False]
-
-    def over(leader: int) -> bool:
-        if scratch is not None:
-            peak[0] = max(peak[0], tree_bytes(scratch))
-            if peak[0] > limit:
-                return True
-        if memory_limit is not None and group_rss_bytes(leader) > memory_limit:
-            ended_for_memory[0] = True
-            return True
-        return False
+    def over() -> bool:
+        peak[0] = max(peak[0], tree_bytes(scratch))
+        return peak[0] > limit
 
     environment = mutant_env(tree, mutant_id, env)
     if scratch is not None:
@@ -1709,14 +1671,12 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
             log = files.enter_context(tempfile.NamedTemporaryFile("w+b", prefix="log-"))
         code, aborted = _run_until(command(list(tests)), cwd=root, env=environment, log=log,
                                    timeout=timeout, stop=stop, poll=poll,
-                                   over=over if scratch is not None or memory_limit is not None else None)
+                                   over=over if scratch is not None else None)
         log.flush()
         text = _read_tail(log)
     if scratch is not None:
         peak[0] = max(peak[0], tree_bytes(scratch))  # the run's TMPDIR and its log, both still in place
     tail = text[-4000:]
-    if ended_for_memory[0]:
-        tail = (tail + f"\n{MEMORY_LIMIT_MARKER}: the run's processes held more than {memory_limit} bytes")[-4000:]
     if aborted:
         return MutantRun("aborted", None, tail, peak[0])
     # The machine's failure is read first: a run that failed by an environment error, or that left its disk
@@ -2363,8 +2323,6 @@ DISK_BUDGET_MARKER = "disk budget exceeded"  # the words of the shard's disk sto
 DISK_INTERVAL = 15.0  # seconds: the shard looks at its disk this often (at most PROGRESS_INTERVAL)
 DISK_FLOOR_GB = 5.0  # the shard stops when the workspace's or its scratch's file system has less free than this
 RUN_SCRATCH_LIMIT = 2 * 2**30  # bytes: one mutant run's scratch may hold this much before the run is ended
-RUN_MEMORY_SHARE = 0.5  # of the shard's memory: one mutant run's processes may hold this much before the run is ended
-MEMORY_LIMIT_MARKER = "mutation.py: memory limit"  # the words a run ended for its memory leaves in its output tail
 SHARD_SCHEMA = 1
 _UNLIMITED = 2**60  # cgroup v1 reports "no limit" as a number near 2**63
 
@@ -2836,8 +2794,7 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         wall = BOUND_MULTIPLE * sum(durations.get(t, 0.0) for t in tests) + bound
         with scratch.run() as directory:
             result = runner(root, out / "mutants", mutant["id"], tests, timeout=wall, stop=stop,
-                            command=lambda t: pytest_command(t, per_test_timeout=bound), scratch=directory,
-                            memory_limit=int(memory_bytes * RUN_MEMORY_SHARE))
+                            command=lambda t: pytest_command(t, per_test_timeout=bound), scratch=directory)
             # a look the moment a run ends, with its scratch still there: a breach found here stops the shard
             # exactly as the watch thread's would, so a run that filled the disk between two looks is never scored
             if disk.sample():
@@ -2849,9 +2806,6 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
         if result.status != "aborted":
             outcomes[mutant["id"]] = result.status
             progress.record(result.status)
-            if result.status == "timeout" and MEMORY_LIMIT_MARKER in result.output:
-                print(f"mutation.py: {mutant['id']} was ended for holding more than {RUN_MEMORY_SHARE:.0%} of the "
-                      "shard's memory: a timeout, left out of the score", flush=True)
             if result.status == "infrastructure":
                 why = ENVIRONMENT_ERRNOS.get(environment_error(result.output) or errno.ENOSPC)
                 print(f"mutation.py: infrastructure: {mutant['id']} failed by an environment error ({why}), "
