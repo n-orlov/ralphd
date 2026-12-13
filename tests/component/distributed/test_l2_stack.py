@@ -65,7 +65,7 @@ def test_the_attempt_label_is_on_every_container_network_and_volume_asked_for(ri
         assert len(held) == 10
 
 
-def test_nothing_labelled_is_left_after_a_successful_session(rig):
+def test_nothing_labelled_is_left_after_a_successful_session_and_teardown_is_by_exact_id(rig):
     daemon = rig[0]
     with up(rig) as s:
         recorded = {(kind, oid) for _, kind, oid in s.objects}
@@ -73,13 +73,8 @@ def test_nothing_labelled_is_left_after_a_successful_session(rig):
     assert daemon.objects() == []
     removed = {a[-1] for _, a in daemon.commands("rm")} | {i for _, a in daemon.commands(
         "rm") for i in a}
-    assert {oid for kind, oid in recorded if kind == "container"} <= removed
-
-
-def test_teardown_removes_by_exact_recorded_id_and_never_with_a_filter(rig):
-    daemon = rig[0]
-    with up(rig) as s:
-        ids = {oid for _, kind, oid in s.objects if kind == "container"}
+    ids = {oid for kind, oid in recorded if kind == "container"}
+    assert ids <= removed
     rm = daemon.commands("rm")
     assert rm and ids <= {i for _, a in rm for i in a}
     for _, args in rm + daemon.commands("network", "rm") + daemon.commands("volume", "rm"):
@@ -87,20 +82,25 @@ def test_teardown_removes_by_exact_recorded_id_and_never_with_a_filter(rig):
         assert not any("*" in x for x in args)
 
 
-def test_nothing_labelled_is_left_after_a_failing_session(rig):
-    daemon = rig[0]
-    with pytest.raises(AssertionError, match="deliberate"), up(rig):
-        assert daemon.objects()
-        raise AssertionError("deliberate failure in the test body")
-    assert daemon.objects() == []
-
-
-def test_nothing_labelled_is_left_after_a_timeout_in_the_session(rig):
-    daemon = rig[0]
+def _timeout_in_the_body(daemon, stack):
     daemon.fail.append(lambda h, a: (_ for _ in ()).throw(DockerTimeout("took too long"))
                        if a[0] == "exec" and "sleep" in a else None)
-    with pytest.raises(l2.StackTimeout), up(rig) as s:
-        s.exec("cli", "sleep", "600", timeout=1)
+    stack.exec("cli", "sleep", "600", timeout=1)
+
+
+def _failing_body(daemon, stack):
+    assert daemon.objects()
+    raise AssertionError("deliberate failure in the test body")
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    pytest.param(_failing_body, AssertionError, id="a-failing-test-body"),
+    pytest.param(_timeout_in_the_body, l2.StackTimeout, id="a-timeout-in-the-session"),
+])
+def test_nothing_labelled_is_left_after_a_session_that_ends_badly(rig, body, expected):
+    daemon = rig[0]
+    with pytest.raises(expected), up(rig) as s:
+        body(daemon, s)
     assert daemon.objects() == []
 
 
@@ -274,27 +274,25 @@ def test_the_harness_runs_no_filtered_prune_and_no_wildcard_remove():
     assert found == []
 
 
-def test_the_guard_fails_on_a_planted_filtered_prune():
-    planted = ('def sweep(d):\n    d.run("container", "prune", "-f", "--filter", '
-               '"label=ralphd.ci")\n')
-    assert violations(planted) == ["<src>:sweep: prune"]
-    assert violations('def go(d):\n    d.run("system", "prune", "-af")\n')
+PLANTED = [
+    pytest.param('def sweep(d):\n    d.run("container", "prune", "-f", "--filter", '
+                 '"label=ralphd.ci")\n', ["<src>:sweep: prune"], id="a-filtered-prune"),
+    pytest.param('def go(d):\n    d.run("system", "prune", "-af")\n', ["<src>:go: prune"],
+                 id="an-unfiltered-prune"),
+    *[pytest.param(f'def sweep(d):\n    d.run("rm", "-f", {arg})\n',
+                   ["<src>:sweep: filtered or wildcard remove"], id=name)
+      for name, arg in (("a-glob-remove", '"l2-*"'), ("an-f-string-glob-remove", 'f"l2-{x}-*"'),
+                        ("a-command-substitution-remove", '"$(docker ps -aq)"'),
+                        ("a-filtered-remove", '"--filter", "label=ralphd.ci"'))],
+    pytest.param('def listing(d):\n    return d.out("ps", "-aq", "--filter", "label=ralphd.ci")\n'
+                 'def drop(d, ids):\n    d.run("rm", "-f", "-v", *ids)\n', [],
+                 id="a-remove-by-exact-id-and-a-filtered-list-pass"),
+]
 
 
-def test_the_guard_fails_on_a_planted_wildcard_remove():
-    for planted in (
-        'def sweep(d):\n    d.run("rm", "-f", "l2-*")\n',
-        'def sweep(d):\n    d.run("rm", "-f", f"l2-{x}-*")\n',
-        'def sweep(d):\n    d.run("rm", "-f", "$(docker ps -aq)")\n',
-        'def sweep(d):\n    d.run("rm", "-f", "--filter", "label=ralphd.ci")\n',
-    ):
-        assert violations(planted) == ["<src>:sweep: filtered or wildcard remove"], planted
-
-
-def test_the_guard_passes_a_remove_by_exact_id_and_a_filtered_list():
-    ok = ('def listing(d):\n    return d.out("ps", "-aq", "--filter", "label=ralphd.ci")\n'
-          'def drop(d, ids):\n    d.run("rm", "-f", "-v", *ids)\n')
-    assert violations(ok) == []
+@pytest.mark.parametrize(("planted", "expected"), PLANTED)
+def test_the_guard_flags_exactly_what_it_should_in_a_planted_source(planted, expected):
+    assert violations(planted) == expected
 
 
 def test_the_stack_module_imports_nothing_that_could_reach_docker_but_the_cli_wrapper():
