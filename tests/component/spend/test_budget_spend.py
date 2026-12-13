@@ -110,6 +110,16 @@ def test_a_run_with_no_cap_left_carries_no_spend_caps_key(ctl):
     assert "spend_caps" not in _job(ctl, "bud-nocap")
 
 
+def _run_from(here, argv, **kw):
+    """`subprocess.run(argv, **kw)` with this process's own cwd at `here` meanwhile."""
+    before = os.getcwd()
+    os.chdir(here)
+    try:
+        return subprocess.run(argv, **kw)
+    finally:
+        os.chdir(before)
+
+
 def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_docker):
     """Every docker call `ralphctl` makes is answered in this process and recorded; the client
     itself cannot be started by any road, and no `STUB_*` knob is set to make that so. Each road
@@ -149,6 +159,17 @@ def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_dock
             ["alias", "ps"], env={"PATH": str(aliases / "own")}),
         "hard link": lambda: subprocess.Popen([str(aliases / "hardlinked"), "ps"]),
         "copy": lambda: subprocess.run(["env", str(aliases / "copied"), "ps"]),
+        # a relative program is found where the child is started, not where this process is
+        "link under the child's cwd": lambda: subprocess.run(["./client", "version"], cwd=aliases),
+        "link under a relative cwd": lambda: _run_from(aliases.parent, ["./client", "version"],
+                                                       cwd=aliases.name),
+        "link beside a wrapper": lambda: subprocess.run(["env", "./client", "ps"], cwd=aliases),
+        "link in a shell line under the cwd": lambda: subprocess.run(
+            ["sh", "-c", "./client ps"], cwd=aliases),
+        "link on the child's relative PATH": lambda: subprocess.run(
+            ["client", "ps"], cwd=aliases, env={"PATH": "."}),
+        "link on the child's empty PATH entry": lambda: subprocess.run(
+            ["client", "ps"], cwd=aliases, env={"PATH": ""}),
     }
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("PATH", f"{aliases}{os.pathsep}{os.environ['PATH']}")

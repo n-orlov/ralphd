@@ -101,10 +101,13 @@ class FakeDocker:
 
 
 # Process launches Python reports through `sys.audit`: where each event keeps the program it
-# runs (None: the argv's first word, or the shell), the argv it hands that program, and the
-# environment the start is given (None: this process's own), whose PATH a bare name is found on.
-_LAUNCH_EVENTS = {"subprocess.Popen": (0, 1, 3), "os.system": (None, 0, None),
-                  "os.exec": (0, 1, 2), "os.posix_spawn": (0, 1, 2), "os.spawn": (1, 2, 3)}
+# runs (None: the argv's first word, or the shell), the argv it hands that program, the
+# environment the start is given (None: this process's own), whose PATH a bare name is found on,
+# and the working directory the child is started in (None: this process's own), where a relative
+# program is found.
+_LAUNCH_EVENTS = {"subprocess.Popen": (0, 1, 3, 2), "os.system": (None, 0, None, None),
+                  "os.exec": (0, 1, 2, None), "os.posix_spawn": (0, 1, 2, None),
+                  "os.spawn": (1, 2, 3, None)}
 _SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "ash"}
 _WORD = re.compile(r"[^\s;&|`()<>'\"$]+")
 # The fakes a test has installed; the audit hook is inert while this is empty.
@@ -122,15 +125,30 @@ def _names_docker(word: str) -> bool:
     return os.path.basename(word) == DOCKER_NAME
 
 
-def runs_docker(program, path: str | None = None) -> bool:
+def _under(cwd: str | None, word: str) -> str:
+    """`word` (a relative path) as the child finds it: relative to the `cwd` it is started in."""
+    return word if not cwd or os.path.isabs(word) else os.path.join(cwd, word)
+
+
+def _path_under(cwd: str | None, path: str | None) -> str | None:
+    """`path` (a PATH) with each relative entry -- the empty one is the working directory --
+    taken relative to the `cwd` the child is started in, where it searches it."""
+    if not cwd:
+        return path
+    entries = (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep)
+    return os.pathsep.join(e if os.path.isabs(e) else os.path.join(cwd, e) for e in entries)
+
+
+def runs_docker(program, path: str | None = None, cwd: str | None = None) -> bool:
     """Whether starting `program` (a path, or a name looked up on PATH) starts the docker client:
     it is called `docker`, or it resolves -- through PATH and symlinks -- to a file called
     `docker`, or to the host's own docker client (the same file or the same bytes) by any name.
-    `path` is the PATH a bare name is looked up on (None: this process's own)."""
+    `path` is the PATH a bare name is looked up on (None: this process's own); `cwd` is the
+    directory the child is started in, where a relative program or PATH entry is found."""
     word = _text(program)
     if not word or _names_docker(word):
         return bool(word)
-    found = word if os.sep in word else shutil.which(word, path=path)
+    found = _under(cwd, word) if os.sep in word else shutil.which(word, path=_path_under(cwd, path))
     if not found or not os.path.exists(found):
         return False
     real = os.path.realpath(found)
@@ -147,31 +165,32 @@ def runs_docker(program, path: str | None = None) -> bool:
     return False
 
 
-def launches_docker(argv, program=None, path: str | None = None) -> bool:
+def launches_docker(argv, program=None, path: str | None = None, cwd: str | None = None) -> bool:
     """Whether a process start runs the docker client: as the program itself (`program`, the
     `executable=`/path a start names apart from its argv, or else the argv's first word), as a
     word handed to a wrapper (`env docker ps`), or as a word of a shell command line
     (`sh -c "docker version"`, `os.system("docker ps")`). A program or word resolves through
     PATH (`path`, else this process's own) and symlinks, so a renamed link to the client is still
-    the client."""
-    if runs_docker(program, path):
+    the client. A relative program or word is found where the child looks: under `cwd`, the
+    directory the start names for it (a link in that directory is the client all the same)."""
+    if runs_docker(program, path, cwd):
         return True
     if isinstance(argv, (str, bytes)):
-        return any(runs_docker(w, path) for w in _WORD.findall(_text(argv)))
+        return any(runs_docker(w, path, cwd) for w in _WORD.findall(_text(argv)))
     words = [_text(a) for a in (argv or ())]
-    if any(runs_docker(w, path) for w in words):
+    if any(runs_docker(w, path, cwd) for w in words):
         return True
     shell = os.path.basename(_text(program) or (words[0] if words else ""))
     if words and shell in _SHELLS:
         flags = [i for i, w in enumerate(words[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w)]
-        return bool(flags) and any(launches_docker(w, path=path) for w in words[flags[0] + 1:][:1])
+        return bool(flags) and any(launches_docker(w, path=path, cwd=cwd) for w in words[flags[0] + 1:][:1])
     return False
 
 
 def _audit(event: str, args) -> None:
     if not _ACTIVE or event not in _LAUNCH_EVENTS:
         return
-    at_program, at_argv, at_env = _LAUNCH_EVENTS[event]
+    at_program, at_argv, at_env, at_cwd = _LAUNCH_EVENTS[event]
     program = args[at_program] if at_program is not None else None
     argv = args[at_argv]
     env = args[at_env] if at_env is not None else None
@@ -179,7 +198,8 @@ def _audit(event: str, args) -> None:
     if isinstance(env, dict):
         found = env.get("PATH", env.get(b"PATH"))
         path = _text(found) if found is not None else os.defpath
-    if launches_docker(argv, program, path):
+    cwd = _text(args[at_cwd]) if at_cwd is not None and args[at_cwd] is not None else None
+    if launches_docker(argv, program, path, cwd):
         _ACTIVE[-1].launches.append((event, program, argv))
         raise DockerLaunched(f"a test below e2e started the docker client: {event} "
                              f"{program!r} {argv!r}")

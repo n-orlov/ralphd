@@ -334,7 +334,8 @@ process starts and no `STUB_*` variable is set. Any other start of the client, f
 by any road (`subprocess` with an argv or a shell command line, `os.system`, `os.exec*`,
 `os.posix_spawn`), is refused by a `sys.audit` hook with `DockerLaunched` and recorded. The hook
 judges the program a start runs (an `executable=` or a spawn path, else the argv's first word) as
-well as its argv words. A program counts as the client when it is named `docker`, or when it
+well as its argv words, and finds a relative program (or relative PATH entry) under the `cwd` the
+start names, since that is where the child looks. A program counts as the client when it is named `docker`, or when it
 resolves through PATH and symlinks to a file named `docker` or to the host's own client (the same
 file or the same bytes) under any name. A child process that starts it runs a canary `docker` put
 first on PATH, which only records that it ran. Either fails the test, even when the code under test
@@ -345,6 +346,9 @@ host-clock read gives a different number for at least one of them. It runs every
 C-level calls watched (`sys.setprofile`), so a read of the `time` clock, a clock-reading `datetime`
 constructor or a file's `stat` fails however it was reached (alias, `from time import`, `getattr`).
 It also fails if the spend tests or `tests/docker_boundary.py` spell such a read in their source.
+A child process's date is a host date too: `test_pricing_aws.py` starts no process (every start is
+refused before it happens, and a swallowed refusal still fails the test), and the same source scan
+rejects a host-clock command (`date`, `hwclock`, `timedatectl`, ...) spelt as an argv or a command line.
 
 ### The fake-clock and nested-pytest ratchets
 
