@@ -3,11 +3,18 @@
 `make_hub` (the fixture of `tests/component/hub/conftest.py`) hands a test a `Hub`: seed runs into its registry, call
 its DELETE/GET routes, and read the docker argv the CLI's removal sequence sent to `FakeDocker`
 (tests/docker_boundary.py). No hub process, no docker process and no `STUB_*` variable is involved.
+
+`hub_ui` (the same conftest) hands a test `ralphctl ui` itself, in process: `ui_factory` parses the `ui` command line
+with the CLI's own parser and runs `cmd_ui` in a thread, so the bind guard, the startup line and the server are the
+command's own. The factory returns once the server is serving, or once `cmd_ui` ended without serving: it waits on
+that event, not on a clock, and a request sent before the first accept waits in the listening socket's backlog.
 """
 
 from __future__ import annotations
 
+import errno
 import json
+import sys
 import threading
 import types
 import urllib.error
@@ -18,6 +25,7 @@ from pathlib import Path
 from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server
 from tests.docker_boundary import FakeDocker, InProcessCtl, fake_docker_installed
+from tests.event_wait import scaled
 
 
 def seed_run(registry: Path, run_id: str, state: str | None = "succeeded",
@@ -123,3 +131,107 @@ def hub_factory(tmp_path, monkeypatch, capsys):
             server.close()
 
 
+
+
+class UiThread:
+    """`ralphctl ui --bind <bind> <extra_args>` served from a thread of this process.
+
+    `startup_line` is the line the command printed on start, `port` the port it bound and `base` the loopback URL
+    a test talks to (a non-loopback bind still accepts loopback connections). `error` is what ended `cmd_ui`
+    before it served (an `OSError` of a lost port race, the `SystemExit` of a refused bind)."""
+
+    def __init__(self, registry: Path, bind: str, extra_args: tuple[str, ...], launches: types.SimpleNamespace):
+        self.registry = registry
+        self.httpd = None
+        self.error: BaseException | None = None
+        self.startup_line = ""
+        self._serving = threading.Event()
+        args = cli_main.build_parser().parse_args(["ui", "--bind", bind, *extra_args])
+        self.thread = threading.Thread(target=self._run, args=(args,), daemon=True)
+        launches.current = self
+        try:
+            self.thread.start()
+            self._serving.wait()
+        finally:
+            launches.current = None
+        if self.httpd is not None:
+            self.port = self.httpd.server_address[1]
+            self.base = f"http://127.0.0.1:{self.port}"
+
+    def _run(self, args) -> None:
+        try:
+            cli_main.cmd_ui(args)
+        except BaseException as exc:
+            self.error = exc
+        finally:
+            self._serving.set()
+
+    def _serves(self, httpd) -> None:
+        """Called from `cmd_ui`'s own `serve_forever` call: the server is bound and about to accept."""
+        self.httpd = httpd
+        self._serving.set()
+
+    def _request(self, req: urllib.request.Request, timeout: float) -> tuple[int, dict]:
+        try:
+            with urllib.request.urlopen(req, timeout=scaled(timeout)) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def get(self, path: str) -> tuple[int, dict]:
+        return self._request(urllib.request.Request(f"{self.base}{path}"), 5)
+
+    def post(self, path: str, body: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(f"{self.base}{path}", method="POST", data=json.dumps(body).encode())
+        req.add_header("Content-Type", "application/json")
+        return self._request(req, 5)
+
+    def delete(self, path: str) -> tuple[int, dict]:
+        return self._request(urllib.request.Request(f"{self.base}{path}", method="DELETE"), 30)
+
+    def stop(self) -> None:
+        if self.httpd is not None:
+            self.httpd.shutdown()
+        self.thread.join()
+
+
+@contextmanager
+def ui_factory(monkeypatch, capsys):
+    """`hub_ui(registry, bind=..., extra_args=...)`: a started `UiThread` over `registry`. A lost race for the port
+    `cmd_ui` probed (EADDRINUSE) is launched again, as a real `ralphctl ui` would be."""
+    launches = types.SimpleNamespace(current=None)
+    make_server = ui_server.make_server
+
+    def make_and_report(registry, bind, port):
+        httpd = make_server(registry, bind, port)
+        hub = launches.current
+        serve_forever = httpd.serve_forever
+
+        def serve(poll_interval: float = 0.5) -> None:
+            hub._serves(httpd)
+            serve_forever(poll_interval=0.01)
+
+        httpd.serve_forever = serve
+        return httpd
+
+    monkeypatch.setattr(ui_server, "make_server", make_and_report)
+    hubs: list[UiThread] = []
+
+    def make(registry: Path, bind: str = "127.0.0.1", extra_args: tuple[str, ...] = ()) -> UiThread:
+        monkeypatch.setenv("RALPHD_REGISTRY", str(registry))
+        for _ in range(5):
+            hub = UiThread(registry, bind, extra_args, launches)
+            hubs.append(hub)
+            if not (isinstance(hub.error, OSError) and hub.error.errno == errno.EADDRINUSE):
+                break
+        if hub.error is not None:
+            raise RuntimeError(f"ralphctl ui ended without serving: {hub.error!r}") from hub.error
+        captured = capsys.readouterr()
+        hub.startup_line = next((line for line in captured.out.splitlines() if "serving hub at" in line), "")
+        sys.stdout.write(captured.out)
+        sys.stderr.write(captured.err)
+        return hub
+
+    yield make
+    for hub in hubs:
+        hub.stop()

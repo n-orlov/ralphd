@@ -66,8 +66,10 @@ def unscaled_bounds(source: str) -> list[tuple[int, str]]:
 # The modules whose fixed waits stopped build 30's hub mutation shards at their clean pass, on a node under one
 # shard's load (`ralphctl ui never printed its port`, a `ralphctl` subprocess timed out after 60 seconds). A
 # mutation shard runs its tests at the shard wait scale (ci/mutation.Jenkinsfile SHARD_WAIT_SCALE), so each of
-# their bounds is scaled like the extended path's (tests/conftest.py's `wait_state` already is).
+# their bounds is scaled like the extended path's (tests/conftest.py's `wait_state` already is). The real
+# `ralphctl ui` process those modules start, `UiServer`, lives in tests/hub_process.py.
 MUTATION_SHARD_WAIT_SOURCES = (
+    "tests/hub_process.py",
     "tests/component/hub/test_cli_ui.py",
     "tests/component/hub/test_hub_artifacts.py",
     "tests/component/hub/test_artifact_browser_js.py",
@@ -92,7 +94,7 @@ def test_no_extended_path_bound_bypasses_the_wait_scale():
     # wait, and a `ralphctl` subprocess's bound, are 60 s at scale 1 (the gate is unchanged) and 60 s times the
     # scale above.
     code = ("import types\n"
-            "from tests.component.hub import test_cli_ui as ui, test_hub_artifacts as arts\n"
+            "from tests import hub_process as ui\nfrom tests.component.hub import test_hub_artifacts as arts\n"
             "waited = {}\n"
             "ui.wait_for_event = lambda check, **kw: waited.update(kw)\n"
             "server = object.__new__(ui.UiServer)\n"

@@ -27,10 +27,10 @@ Two things this module's first take got wrong and now pins explicitly:
   literal -- so a missing key means "pre-047, unknown" and every value of
   such a file renders as `***` on every surface (the NAME still shows).
 * The hub row is asserted in the real rendered page too, not only in the
-  `run_detail` payload: a `@pytest.mark.browser` node here drives Chromium
-  through the same `playwright-cli` harness `tests/test_browser_hub.py`
-  uses and reads the summary card's own rows, so "under the model line"
-  is checked where the operator actually reads it.
+  `run_detail` payload: tests/e2e/test_llm_header_visibility_browser.py
+  drives Chromium through the `playwright-cli` harness and reads the
+  summary card's own rows, so "under the model line" is checked where the
+  operator actually reads it.
 """
 
 from __future__ import annotations
@@ -40,13 +40,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.e2e.test_browser_hub import SCREENSHOTS_DIR, _wait_for, pw  # noqa: F401 (browser fixture)
-from tests.component.cli.test_cli_llm_profiles import Ctl  # noqa: F401 (fixture factory reused)
-from tests.component.hub.test_cli_ui import _write_dead_run
-
 from ralphd.cli import llm_profiles
 from ralphd.cli.llm_profiles import MASK
 from ralphd.cli.ui_server import run_detail
+from tests.component.cli.test_cli_llm_profiles import Ctl
+from tests.component.hub.test_cli_ui import _write_dead_run
 
 
 @pytest.fixture

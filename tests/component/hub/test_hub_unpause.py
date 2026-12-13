@@ -9,10 +9,12 @@ covers those three -- no genuine pause needed for them). The module's own
 subject -- a real, LIVE run actually paused by the operator
 (`pausedBy: "operator"`), released by the hub route -- is proven against
 production code on both sides: a real `LoopSupervisor`/`create_app` engine
-bound to a real TCP port (no Docker, no `pi` subprocess needed since the
-pause is raised directly through `LoopSupervisor.pause()`, exactly the
-method the engine's own `operator_input_needed` escalation edges call) and
-a real `ralphctl ui` hub subprocess proxying to it.
+bound to a real TCP port in a thread (no Docker, no `pi` subprocess needed
+since the pause is raised directly through `LoopSupervisor.pause()`,
+exactly the method the engine's own `operator_input_needed` escalation
+edges call) and the `ralphctl ui` command served in process (`hub_ui`,
+tests/hub_inprocess.py) proxying to it. Neither waits on a clock: the
+engine's start is an event its server sets when its startup is done.
 """
 
 from __future__ import annotations
@@ -23,15 +25,28 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from tests.component.hub.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api, ui  # noqa: F401
-
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
-from tests.event_wait import wait_for_event
+from tests.component.hub.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api
 
-__all__ = ["ui"]
+
+def _start_signalling_server():
+    import uvicorn
+
+    class StartSignallingServer(uvicorn.Server):
+        """A uvicorn server that sets `started_event` when its startup is done."""
+
+        def __init__(self, config, started_event: threading.Event):
+            super().__init__(config)
+            self.started_event = started_event
+
+        async def startup(self, sockets=None) -> None:
+            await super().startup(sockets=sockets)
+            self.started_event.set()
+
+    return StartSignallingServer
 
 
 class _RealEngine:
@@ -61,19 +76,22 @@ class _RealEngine:
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(128)
         self.port = self._sock.getsockname()[1]
-        self.server = uvicorn.Server(
+        self._started = threading.Event()
+        self.server = _start_signalling_server()(
             uvicorn.Config(app, host="127.0.0.1", port=self.port,
-                           log_level="warning"))
+                           log_level="warning"), self._started)
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
-        self._wait_ready()
+        # Set by the server once its startup is done, or by `_serve` if it
+        # ended first (its error then surfaces as `started` being False).
+        self._started.wait()
+        assert self.server.started, "the in-thread engine API never started"
 
     def _serve(self) -> None:
-        asyncio.run(self.server.serve(sockets=[self._sock]))
-
-    def _wait_ready(self) -> None:
-        wait_for_event(lambda: True if getattr(self.server, "started", False) else None,
-                       what="the in-thread engine API coming up")
+        try:
+            asyncio.run(self.server.serve(sockets=[self._sock]))
+        finally:
+            self._started.set()
 
     def status(self) -> dict:
         with urllib.request.urlopen(
@@ -86,7 +104,7 @@ class _RealEngine:
         self._sock.close()
 
 
-def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, ui):
+def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_ui):
     """The genuine article: a real run's engine holds `state: "paused"` with
     `pausedBy: "operator"` on `status.json` (`LoopSupervisor.pause`, the
     method `POST /pause` calls -- `paused` is the operator's alone).
@@ -112,7 +130,7 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, ui):
             "runId": run_id, "port": engine.port,
             "apiUrl": f"http://127.0.0.1:{engine.port}"}))
 
-        server = ui(registry)
+        server = hub_ui(registry)
         code, body = server.post(f"/api/runs/{run_id}/unpause", {})
         assert code == 200, (code, body)
         assert body == {"resumed": True}
@@ -126,7 +144,7 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, ui):
 
 
 def test_unpause_proxy_posts_to_the_runs_resume_and_forwards_the_token(
-        tmp_path, ui):
+        tmp_path, hub_ui):
     """Never a second unpause mechanism: the proxy's target is literally
     `/resume` -- the same route `ralphctl unpause` hits -- and the run's
     `.api-token` is forwarded exactly like every other proxied route."""
@@ -135,7 +153,7 @@ def test_unpause_proxy_posts_to_the_runs_resume_and_forwards_the_token(
     try:
         _write_run_with_api(registry, "run-unpause-tok", engine, token="hub-token",
                             state="paused")
-        server = ui(registry)
+        server = hub_ui(registry)
         code, body = server.post("/api/runs/run-unpause-tok/unpause", {})
         assert code == 200, (code, body)
         assert body == {"resumed": True}
@@ -146,7 +164,7 @@ def test_unpause_proxy_posts_to_the_runs_resume_and_forwards_the_token(
         engine.close()
 
 
-def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, ui):
+def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, hub_ui):
     """The engine's own status code is passed through unedited -- the hub
     never special-cases `/resume`'s answer the way it never special-cases
     `/retry`'s."""
@@ -155,7 +173,7 @@ def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, ui):
                            resume_body={"detail": "engine-side failure"})
     try:
         _write_run_with_api(registry, "run-unpause-500", engine, state="paused")
-        server = ui(registry)
+        server = hub_ui(registry)
         code, body = server.post("/api/runs/run-unpause-500/unpause", {})
         assert code == 500, (code, body)
         assert "engine-side failure" in json.dumps(body)
@@ -163,24 +181,24 @@ def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, ui):
         engine.close()
 
 
-def test_unpause_proxy_returns_503_for_an_unreachable_run(tmp_path, ui):
+def test_unpause_proxy_returns_503_for_an_unreachable_run(tmp_path, hub_ui):
     registry = tmp_path / "registry"
     _write_dead_run(registry, "gone", state="paused")  # no host.json at all
-    server = ui(registry)
+    server = hub_ui(registry)
     code, body = server.post("/api/runs/gone/unpause", {})
     assert code == 503, (code, body)
     assert "unreachable" in body["error"]
 
 
-def test_unpause_proxy_unknown_run_404(tmp_path, ui):
+def test_unpause_proxy_unknown_run_404(tmp_path, hub_ui):
     registry = tmp_path / "registry"
-    server = ui(registry)
+    server = hub_ui(registry)
     code, body = server.post("/api/runs/nope/unpause", {})
     assert code == 404
     assert "not found" in body["error"]
 
 
-def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, ui):
+def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, hub_ui):
     """v0.36 A.3: the hub never reaches the engine's `/resume` for a run that
     is not `paused` -- an `awaiting_input` run is answered."""
     registry = tmp_path / "registry"
@@ -188,7 +206,7 @@ def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, ui)
     try:
         _write_run_with_api(registry, "run-ai", engine, state="awaiting_input",
                             inputQuestion={"kind": "findings"})
-        server = ui(registry)
+        server = hub_ui(registry)
         code, body = server.post("/api/runs/run-ai/unpause", {})
         assert code == 409, (code, body)
         assert "ralphctl answer run-ai" in json.dumps(body)
@@ -197,11 +215,11 @@ def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, ui)
         engine.close()
 
 
-def test_unpause_of_an_exhausted_run_is_refused_naming_resume_budget(tmp_path, ui):
+def test_unpause_of_an_exhausted_run_is_refused_naming_resume_budget(tmp_path, hub_ui):
     registry = tmp_path / "registry"
     _write_dead_run(registry, "run-ex", state="exhausted",
                     exhaustedBudget="iterations")
-    server = ui(registry)
+    server = hub_ui(registry)
     code, body = server.post("/api/runs/run-ex/unpause", {})
     assert code == 409, (code, body)
     assert "ralphctl resume run-ex --iterations" in json.dumps(body)

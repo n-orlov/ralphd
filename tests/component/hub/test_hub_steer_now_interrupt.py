@@ -3,6 +3,7 @@ off to the run's `POST /interrupt` -- the SAME mechanism `ralphctl steer
 --now`/`ralphctl interrupt` already drive (`cli/main.py`'s `cmd_steer`) --
 rather than always proxying to `POST /steering` regardless of the flag.
 
+The hub is `ralphctl ui` served in process (`hub_ui`, tests/hub_inprocess.py).
 The negative case, against a stub engine: `now` absent and `now: false`
 both still reach `/steering` and never touch `/interrupt` at all --
 proven by inspecting the stub's own recorded request paths, not just by
@@ -27,29 +28,9 @@ assertion.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from tests.component.hub.test_cli_ui import StubEngineApi, UiServer, _write_run_with_api
-
-
-@pytest.fixture
-def ui():
-    servers = []
-
-    def make(registry: Path) -> UiServer:
-        s = UiServer(registry)
-        s.wait_ready()
-        servers.append(s)
-        return s
-
-    yield make
-    for s in servers:
-        s.stop()
-
+from tests.component.hub.test_cli_ui import StubEngineApi, _write_run_with_api
 
 # ---------------------------------------------------------------------------
 # Group 1: now absent / now: false -- /steering only, /interrupt untouched.
@@ -59,7 +40,7 @@ def ui():
     {"message": "queued, no now key at all"},
     {"message": "queued, now explicitly false", "now": False},
 ])
-def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, ui, body):
+def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, hub_ui, body):
     engine = StubEngineApi(
         steer_status=202, steer_body={"file": "001-queued.md"},
         interrupt_status=200,
@@ -68,7 +49,7 @@ def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, ui, body
     registry = tmp_path / "registry"
     try:
         _write_run_with_api(registry, "hubnow-neg", engine, state="running")
-        server = ui(registry)
+        server = hub_ui(registry)
         code, resp = server.post("/api/runs/hubnow-neg/steer", body)
         assert code == 202, resp
         assert resp == {"file": "001-queued.md"}, resp
@@ -84,7 +65,7 @@ def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, ui, body
     (400, {"error": "message must be a string", "field": "message"}),
 ])
 def test_now_true_passes_an_engine_rejection_through_unchanged(
-        tmp_path, ui, status, engine_body):
+        tmp_path, hub_ui, status, engine_body):
     """`now: true` + an engine that REJECTS `POST /interrupt`: the hub's
     answer is the engine's own status code and its own body, byte-for-byte
     the same JSON object -- never re-wrapped in the hub's
@@ -93,7 +74,7 @@ def test_now_true_passes_an_engine_rejection_through_unchanged(
     registry = tmp_path / "registry"
     try:
         _write_run_with_api(registry, "hubnow-rej", engine, state="running")
-        server = ui(registry)
+        server = hub_ui(registry)
         code, resp = server.post("/api/runs/hubnow-rej/steer",
                                  {"message": "too late", "now": True})
         assert code == status, resp

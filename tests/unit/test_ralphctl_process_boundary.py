@@ -68,18 +68,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_DIR = REPO_ROOT / "tests"
 
 # The four members ruled legitimate boundary modules by operator ruling
-# (task 001, steer 009 section 4) plus the two task 004 left at the
+# (task 001, steer 009 section 4) plus the one task 004 left at the
 # boundary on purpose: test_cli_logs_resumed_run.py (a real streaming
-# follow across an engine resume) and test_cli_ui.py (hosts the `UiServer`
-# class ~15 external modules construct directly for real subprocess
-# coverage).
+# follow across an engine resume). test_cli_ui.py left it when its tests
+# moved onto the in-process hub (`hub_ui`); the real-process `UiServer` it
+# re-exports lives in tests/hub_process.py, which is not a test module.
 CLI_SCOPE_ALLOWLIST = frozenset({
     "test_cli_logs_pty_termios.py",
     "test_cli_logs_signal.py",
     "test_cli_watch_resumed_run.py",
     "test_cli_logs_follow_liveness.py",
     "test_cli_logs_resumed_run.py",
-    "test_cli_ui.py",
 })
 
 # Every CLI_SCOPE_ALLOWLIST member, plus the modules elsewhere in the tree
@@ -231,7 +230,7 @@ def test_the_cli_scope_process_boundary_is_exactly_the_named_allowlist() -> None
 
 
 def test_mutating_the_cli_scope_allowlist_fails_the_check() -> None:
-    mutated = frozenset(CLI_SCOPE_ALLOWLIST - {"test_cli_ui.py"})
+    mutated = frozenset(CLI_SCOPE_ALLOWLIST - {"test_cli_logs_resumed_run.py"})
     derived = set(_boundary_set("test_cli*.py"))
     assert derived != mutated, (
         "a locally shrunk copy of the CLI-scope allowlist must not still "

@@ -317,7 +317,14 @@ exits 1 when there is one:
 A drained area's tests reach docker and "today" through fixtures, not the host. The hub's delete tests
 serve the hub's own server from a thread (`tests/hub_inprocess.py`, fixture `make_hub`) over the same
 `FakeDocker`, which answers `docker inspect <name>` and `docker ps -aq` from the records and ids a test
-states, so the hub's removal sequence is asserted on the fake's recorded argv. The spend area's
+states, so the hub's removal sequence is asserted on the fake's recorded argv. The hub's route tests
+run `ralphctl ui` itself in process (fixture `hub_ui`, the same module): the command line goes through
+the CLI's own parser and `cmd_ui` serves from a thread, and the fixture returns on the event of the
+command starting to serve (or ending without serving), never after a poll. A live-iteration test of
+the runner answers its spawn with an in-process fake child whose stdout the test feeds, and awaits
+the pump asking for the next line, so it reads no clock and starts no process. The real `ralphctl ui`
+process (`UiServer`, fixture `ui`) lives in `tests/hub_process.py` for the e2e browser tests and the
+modules that start it. The spend area's
 `tests/component/spend/conftest.py` installs, for every test there, `tests/docker_boundary.py`'s
 `FakeDocker` in place of the docker client (`ralphctl` calls docker through `cli.main.sh`; the fake
 answers that argv in process and records it, and `InProcessCtl` is the CLI runner over it): no docker
