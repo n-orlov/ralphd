@@ -1522,7 +1522,31 @@ def mutant_env(tree: Path, mutant_id: str, env: Mapping[str, str] | None = None)
     src = str((Path(tree) / "src").resolve())
     out["PYTHONPATH"] = os.pathsep.join(filter(None, [src, out.get("PYTHONPATH", "")]))
     out["MUTANT_UNDER_TEST"] = mutant_id
-    return out
+    return keep_bytecode(out)
+
+
+def keep_bytecode(env: dict[str, str]) -> dict[str, str]:
+    """`env` without PYTHONDONTWRITEBYTECODE: a run that imports the shard's tree keeps the bytecode it compiles.
+    The tree holds every mutant of an area's files in one source (the hub's `ui_server.py` is 31 MB), and the
+    interpreter compiles it in about a minute and a half on a fast machine and longer on a phone: with the
+    bytecode discarded, every process that imports it (each mutant's pytest, each `ralphctl` a test starts)
+    compiles it again, and a test that starts the product's console scripts takes longer than the per-test
+    bound before it has run a line. The bytecode is written into the tree's own `__pycache__`, which
+    is part of the shard's disk and goes with it."""
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    return env
+
+
+def warm_bytecode(tree: Path, python: str = sys.executable, *, stop: threading.Event | None = None,
+                  env: Mapping[str, str] | None = None, log=subprocess.DEVNULL, poll: float = 0.5) -> bool:
+    """Compile every source of `<tree>/src` once, in parallel, so no later process (a test's `ralphctl`, a
+    mutant's pytest) compiles it on its first import, where the per-test bound is running. Only the
+    interpreter's own parse cost is paid, here and once; a file that does not compile is left to the
+    import that needs it, as it was. True when `stop` ended it (the caller is stopping the shard)."""
+    environment = keep_bytecode(dict(os.environ if env is None else env))
+    code, stopped = _run_until([python, "-m", "compileall", "-q", "-j", "0", str((Path(tree) / "src").resolve())],
+                               cwd=Path(tree), env=environment, log=log, stop=stop, poll=poll)
+    return stopped
 
 
 # pytest keeps every test's `tmp_path` until the session ends (`tmp_path_retention_policy=all`), and the
@@ -2530,7 +2554,8 @@ class OutputTee:
 def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
                python: str = sys.executable, *, stop: threading.Event | None = None,
                command=None, poll: float = 0.5,
-               scratch: Path | None = None, room=free_bytes) -> tuple[float, dict[str, float]]:
+               scratch: Path | None = None, room=free_bytes,
+               warm: bool = False) -> tuple[float, dict[str, float]]:
     """mutmut's clean-test pass of a shard: the covering tests, serially, once, in one process,
     over the tree with no mutant active. Returns the seconds it took and each test's duration.
     It runs under the memory-stall watchdog like the mutants do: when `stop` is set it is killed
@@ -2540,7 +2565,9 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     error (`environment_error`) in that tail or in its junit, or that leaves its filesystem with less than
     LOW_ROOM_BYTES free (`room(path)`), raises OSError with that errno (ENOSPC for the room): the shard
     reports it as infrastructure, not as a suite that is not clean, also when the child died before it
-    could write any junit."""
+    could write any junit. With `warm` the tree's sources are compiled first (`warm_bytecode`), which the pass's
+    seconds include: the clean pass runs the package's first imports, and those are what it would otherwise
+    spend its per-test bound on."""
     argv = (command(list(tests)) if command else
             [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider", *RETENTION,
              f"--junitxml={junit}", *tests])
@@ -2548,13 +2575,17 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str((Path(tree) / "src").resolve()),
                                                       env.get("PYTHONPATH", "")]))
     env.pop("MUTANT_UNDER_TEST", None)
+    keep_bytecode(env)
     if scratch is not None:
         (Path(scratch) / "tmp").mkdir(parents=True, exist_ok=True)
         env["TMPDIR"] = str(Path(scratch) / "tmp")
     started = time.monotonic()
     tee = OutputTee()
     try:
-        code, stopped = _run_until(argv, cwd=root, env=env, log=tee.fd, stop=stop, poll=poll)
+        stopped = warm and warm_bytecode(tree, python, stop=stop, env=env, log=tee.fd, poll=poll)
+        code = 0
+        if not stopped:
+            code, stopped = _run_until(argv, cwd=root, env=env, log=tee.fd, stop=stop, poll=poll)
     finally:
         output = tee.close()
     seconds = time.monotonic() - started
@@ -2665,7 +2696,7 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
     fixed = tree_bytes(out)  # the prepared tree: the part of the shard's disk that does not depend on its mutants
     disk = disk or DiskWatchdog(out, budget=int(timing.peak_disk_gb * GIB), floor=int(DISK_FLOOR_GB * GIB),
                                 used=lambda: fixed + tree_bytes(scratch.root), also=scratch.root.parent)
-    clean = clean or functools.partial(clean_pass, scratch=scratch.root / "clean")
+    clean = clean or functools.partial(clean_pass, scratch=scratch.root / "clean", warm=True)
     runner, peak_gb = runner or run_mutant, peak_gb or _peak_child_gb
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     chosen = manifest["mutants"][start:start + count]

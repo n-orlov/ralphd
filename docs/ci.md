@@ -1019,6 +1019,11 @@ what it holds:
   that wrote past 2 GiB and exited between two looks is a `timeout` too, whatever its exit status. The run's
   log stays in its directory until the outcome is recorded, so what a run writes to its output counts exactly
   as what it writes to its `TMPDIR`, at the look at its exit and at the shard's look as it ends.
+- the shard compiles its prepared tree once before the clean pass (`warm_bytecode`) and keeps the bytecode in the
+  tree's own `__pycache__`, about 25 MB for the hub, whatever `PYTHONDONTWRITEBYTECODE` the step exports. The tree
+  holds every mutant of an area's files, so a source of about 30 MB takes more than a minute to compile, and
+  without the cache every `ralphctl` a test starts and every mutant's pytest compiled it again, which is
+  longer than the per-test bound.
 - the plan states the peak: each shard line and each area of the plan carries `peak_disk_gb`
   (`ci/mutation-plan.json`'s `peak_disk_gb`, which `plan --from` writes from a build's measured peak with 1.5
   times headroom, rounded up to 0.1 GB; an archive with no peak leaves the area's existing figure in the plan,
