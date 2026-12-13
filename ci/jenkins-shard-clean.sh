@@ -2,8 +2,9 @@
 # ci/jenkins-shard-clean.sh <shard id> -- what one try of a mutation shard leaves on its node, removed
 # (ci/mutation.Jenkinsfile cleanShard; docs/ci.md "The mutation job"). The Jenkinsfile runs it on the
 # shard's node after every try, however the try ended: after the shard's result is stashed, after a failed
-# try's log was classified, after a timeout or an abort. It runs in the job workspace with BUILD_TAG and
-# RALPHD_RUN_ID set to the shard lane's own (as ci/jenkins-lane.sh labelled its container) and PY_IMAGE.
+# try's log was classified, after a timeout, an abort or a failed checkout. It runs from Prepare's stash of it
+# (the reaper beside it, in the same directory), in the job workspace, with BUILD_TAG and RALPHD_RUN_ID set to
+# the shard lane's own (as ci/jenkins-lane.sh labelled its container) and PY_IMAGE.
 #
 # It removes, in order:
 #   * the lane's containers and those of its docker tier (ci/jenkins-reap.sh, by the lane's labels), which
@@ -26,7 +27,7 @@ ws=${WORKSPACE:-$PWD}
 lane="mutation-$id"
 kept=""
 
-if ! ci/jenkins-reap.sh >/dev/null 2>&1; then
+if ! sh "$(dirname "$0")/jenkins-reap.sh" >/dev/null 2>&1; then
   kept="$kept ownership"
 fi
 # Whatever docker answered while removing, each label is asked again: a container or a volume still listed

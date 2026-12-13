@@ -226,25 +226,25 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     code = _code_of(JENKINSFILE.read_text())
     auth = code[code.index("def authNode("):]
     auth = auth[:auth.index("\n}\n")]
-    assert auth.startswith("def authNode(String label, Closure placed, Closure body) {")
-    assert "onNode(placed, body)" in auth
+    assert auth.startswith("def authNode(String label, Closure placed, Closure clean, Closure body) {")
+    assert "onNode(placed, body, clean)" in auth
     on_node = code[code.index("def onNode("):]
     on_node = on_node[:on_node.index("\n}\n")]
     assert on_node.index("placed()") < on_node.index("reclaimWorkspace()") < on_node.index("checkoutNode()")
     shard_node = _function(code, "shardNode")
-    assert "onNode(placed, body)" in shard_node, "a shard's node is reclaimed and checked out the same way"
+    assert "onNode(placed, body, clean)" in shard_node, "a shard's node is reclaimed and checked out the same way"
     two_tries = code[code.index("def twoTries("):]
     two_tries = two_tries[:two_tries.index("\n}\n")]
     assert "placeNode(o, label, { failedNode = env.NODE_NAME })" in two_tries
     other = code[code.index("def onOtherAgent("):]
     other = other[:other.index("\n}\n")]
-    assert "authNode(asks[i], { placedOn = env.NODE_NAME })" in other
-    assert "shardNode(asks[i], {}, { classifiedTry(o, label, body, null) }, bound)" in other
+    assert "authNode(asks[i], { placedOn = env.NODE_NAME }, o.clean)" in other
+    assert "shardNode(asks[i], {}, { classifiedTry(o, label, body, null) }, o.clean, bound)" in other
     reclaim = code[code.index("def reclaimWorkspace("):]
     reclaim = reclaim[:reclaim.index("\n}\n")]
     assert 'if [ -n "$(ls -A)" ]' in reclaim, "a node new to this job has nothing to reclaim and pulls nothing"
     assert "chown -R" in reclaim and "chmod -R u+rwX /reap" in reclaim and "|| true" in reclaim
-    assert 'authNode(agentLabel(), {}) {' in code
+    assert 'authNode(agentLabel(), {}, null) {' in code
 
 
 def test_a_refused_request_is_not_run_again_but_a_failed_node_block_is():
@@ -541,7 +541,7 @@ def shard_placement_policy(text: str) -> dict:
         re.search(r"if \(o\.exclusive\) \{\s*shardNode\(", _function(code, "placeNode")) is not None
     options = re.search(r"\n  options \{([^}]*)\}", code)
     policy = {"label": label, "claims": False, "excludes_busy": False, "asks_again": False, "queued": True,
-              "one_ask_at_a_time": False, "cap": _shard_cap(code),
+              "one_ask_at_a_time": False, "fenced": False, "cap": _shard_cap(code),
               # a newer build of the job queues, holding no executor, until the running one ends
               "one_build_at_a_time": bool(options) and "disableConcurrentBuilds()" in options.group(1)}
     if exclusive:
@@ -549,9 +549,18 @@ def shard_placement_policy(text: str) -> dict:
         free = _function(code, "freeShardLabel")
         check = place.find("shardNodes.contains(env.NODE_NAME)")
         claim = place.find("shardNodes = shardNodes + [claim.node]")
-        work = place.find("onNode(placed, body)")
+        work = place.find("onNode(placed, body, clean)")
         release = place.find("shardNodes = shardNodes - [claim.node]")
         policy["claims"] = -1 < check < claim < work < release and "finally" in place[work:release]
+        # the claim outlives the node block: it goes after the block's step has returned and the executor it held
+        # is free again (executorReleased), in the finally that ends every request, placed or withdrawn
+        opened = place.find("node(ask) {")
+        closed = _closing(place, opened + len("node(ask) ")) if opened > -1 else -1
+        ended = place.rfind("} finally {")
+        fence = place.find("executorReleased()", max(ended, 0))
+        policy["fenced"] = -1 < work < closed < ended < fence < release and \
+            re.fullmatch(r"\s*sleep\(time: RELEASE_FENCE_SECONDS, unit: 'SECONDS'\)\s*",
+                         _function(code, "executorReleased").split("{", 1)[1]) is not None
         policy["excludes_busy"] = "node(ask)" in place and "freeShardLabel(label)" in place and \
             "shardNodes.size()" in free and "&& !' + quotedLabelAtom(shardNodes[i])" in free
         policy["asks_again"] = "failFast: true" in place and "shardNodeChanges != seen" in place and \
@@ -561,9 +570,10 @@ def shard_placement_policy(text: str) -> dict:
         enter = place.find("shardAskers = shardAskers + [ticket]")
         turn = re.search(r"waitUntil\([^)]*\) \{\s*shardAskers\[0\] == ticket\s*\}", place)
         handed = place.find("shardAskers = shardAskers - [ticket]")
+        last = place.rfind("shardAskers = shardAskers - [ticket]")
         policy["one_ask_at_a_time"] = turn is not None and -1 < enter < turn.start() < \
             place.find("freeShardLabel(label)") and claim < handed < work and \
-            "} finally {\n      shardAskers = shardAskers - [ticket]\n    }" in place[release:]
+            -1 < ended < release < last and "}" not in place[release:last].replace("        shardNodeChanges++\n      }", "")
         if parallel_step_problems(place):
             # Jenkins refuses the step that places the shard: its node request never reaches the queue
             policy["queued"] = False
@@ -614,23 +624,28 @@ def _fleet(nodes: dict) -> dict[str, tuple[int, set[str]]]:
 
 def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple[list, dict[str, int], list[str]]:
     """The fake queue: (shard, node, start, end) of each shard of each build run under `policy`, the minute
-    each shard was queued, and every moment a build held two executors of one node. `nodes` maps each node of the class, in the load balancer's order of preference, to its
-    executor count, or to (executors, extra labels); `builds` is each build's shards' run times, every build
-    triggered at minute 0. A build that may not run beside another (`one_build_at_a_time`) queues its shards when
-    the build before it has ended. A request waits while no node its label names has a free executor. The queue
-    places the waiting requests in passes, as Jenkins' queue maintenance does: every request in the queue during
-    a pass asks with the busy nodes it read before the pass, unless the build lets one request ask at a time
-    (`one_ask_at_a_time`), when each reads them after the one before it claimed its node. A placed request takes
-    an executor of its node first; one placed on a node already running a shard of its build that it claims
-    holds a second executor of that node, leaves it at once and asks again. A waiting request asks again only
-    when the policy says so; otherwise it keeps the label it first asked for. With a `cap`, a build places no
-    shard while that many of its shards run."""
+    each shard was queued, and every moment a build held two executors of one node. `nodes` maps each node of
+    the class, in the load balancer's order of preference, to its executor count, or to (executors, extra
+    labels); `builds` is each build's shards' run times, every build triggered at minute 0. A build that may not
+    run beside another (`one_build_at_a_time`) queues its shards when the build before it has ended. A request
+    waits while no node its label names has a free executor. The queue places the waiting requests in passes, as
+    Jenkins' queue maintenance does: every request in the queue during a pass asks with the busy nodes it read
+    before the pass, unless the build lets one request ask at a time (`one_ask_at_a_time`), when each reads them
+    after the one before it claimed its node. A placed request takes an executor of its node first; one placed
+    on a node already running a shard of its build that it claims holds a second executor of that node, leaves
+    it at once and asks again. When a shard's block ends, Jenkins frees its executor after the block's step has
+    returned (ExecutorStepExecution.finish, on its timer pool): a build that drops its claim on the node when the
+    block ends lets the queue place a waiting request in between, on that node's other executor; one that keeps
+    the claim until the executor is free (`fenced`) does not. A waiting request asks again only when the policy
+    says so; otherwise it keeps the label it first asked for. With a `cap`, a build places no shard while that
+    many of its shards run."""
     assert policy["queued"], "the step that places a shard fails before its node request is queued"
     label = jenkins_label(policy["label"])
     fleet = _fleet(nodes)
     eligible = [n for n, (_, labels) in fleet.items() if label_matches(label, labels)]
     busy: dict[str, int] = {n: 0 for n in fleet}  # executors in use, by every build
-    shard_on: list[dict[str, str]] = [{} for _ in builds]  # per build: node -> its shard running there
+    held: list[dict[str, list[str]]] = [{n: [] for n in fleet} for _ in builds]  # per build: node -> its holders
+    shard_on: list[dict[str, str]] = [{} for _ in builds]  # per build: node -> its shard claiming it
     single = len(builds) == 1
     names = [[f"s{i:02d}" if single else f"b{b}-s{i:02d}" for i in range(len(m))] for b, m in enumerate(builds)]
     waiting: list[list] = []
@@ -649,8 +664,19 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
                 waiting.append([b, names[b][i], length, set(shard_on[b])])
                 queued[names[b][i]] = now
 
-    start_builds()
-    while waiting or running:
+    def take(b: int, node: str, shard: str) -> None:
+        """An executor of `node` for a request of build `b`; two of the build's at once are recorded."""
+        if held[b][node]:
+            twice.append(f"build {b} held two executors of {node} at minute {now} ({held[b][node][0]} held one "
+                         f"when {shard} was placed)")
+        busy[node] += 1
+        held[b][node].append(shard)
+
+    def give_back(b: int, node: str, shard: str) -> None:
+        busy[node] -= 1
+        held[b][node].remove(shard)
+
+    def place() -> None:
         progressed, left_now = True, set()
         while progressed:
             progressed = False
@@ -671,23 +697,30 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
                     if (shard, node) in left_now:
                         continue  # given the same node again this minute: it waits
                     left_now.add((shard, node))
-                    # the executor is the build's before the request sees the node is taken
-                    twice.append(f"build {b} held two executors of {node} at minute {now} ({shard_on[b][node]} "
-                                 f"ran there when {shard} was placed)")
-                    progressed = True  # it leaves the node at once and asks again
+                    # the executor is the build's before the request sees the node is taken; it leaves at once
+                    take(b, node, shard)
+                    give_back(b, node, shard)
+                    progressed = True
                     continue
-                busy[node] += 1
+                take(b, node, shard)
                 shard_on[b][node] = shard
                 running.append((now + length, shard, node, b))
                 runs.append([shard, node, now, now + length])
                 waiting.remove(item)
                 progressed = True
+
+    start_builds()
+    while waiting or running:
+        place()
         if not running:
             raise AssertionError(f"shards {[w[1] for w in waiting]} wait forever")
         running.sort()
         now, shard, node, b = running.pop(0)
-        busy[node] -= 1
         left[b] -= 1
+        if not policy["fenced"] and shard_on[b].get(node) == shard:
+            del shard_on[b][node]  # the claim goes as the block ends, while Jenkins still holds its executor
+            place()
+        give_back(b, node, shard)
         if shard_on[b].get(node) == shard:
             del shard_on[b][node]
         start_builds()
@@ -756,7 +789,7 @@ def second_node_problems(text: str) -> list[str]:
             if name not in takes and any(re.search(rf"\b{t}\(", body) for t in takes):
                 takes.add(name)
                 grown = True
-    on_node = {"validateParameters": "authNode(agentLabel(), {}) {", "mergeAreas": "authNode(agentLabel(), {}) {",
+    on_node = {"validateParameters": "authNode(agentLabel(), {}, null) {", "mergeAreas": "authNode(agentLabel(), {}, null) {",
                "prepareAreas": "String nodeLabel ->", "shardBranch": "String nodeLabel ->"}
     problems = []
     for function, opening in on_node.items():
@@ -780,7 +813,8 @@ def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
     text = JENKINSFILE.read_text()
     policy = shard_placement_policy(text)
     assert policy == {"label": "mutationLabel()", "claims": True, "excludes_busy": True, "asks_again": True,
-                      "queued": True, "one_ask_at_a_time": True, "cap": None, "one_build_at_a_time": True}
+                      "queued": True, "one_ask_at_a_time": True, "fenced": True, "cap": None,
+                      "one_build_at_a_time": True}
     # a build never holds a second executor of a node: one request asks at a time, after the one before claimed
     for fleet, minutes in [(BUILD_22_NODES, [67, 116, 210]), (FLEET, SHARD_MINUTES_12), (FLEET_7, SHARD_MINUTES_12)]:
         assert simulate_builds(policy, fleet, [minutes])[2] == []
@@ -792,6 +826,27 @@ def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
     for fleet in (FLEET_7, FLEET):
         twice = simulate_builds(shard_placement_policy(at_once), fleet, [SHARD_MINUTES_12])[2]
         assert any(p.startswith("build 0 held two executors of node-a at minute 0") for p in twice), twice
+    # the claim dropped inside the node block, as the block ends (e4cef6798): Jenkins frees the executor after the
+    # block's step has returned, and the waiting request is given that node's other executor in between
+    early = _planted(text, "shardNode", "          onNode(placed, body, clean)\n",
+                     "          try {\n            onNode(placed, body, clean)\n          } finally {\n"
+                     "            shardNodes = shardNodes - [claim.node]\n            shardNodeChanges++\n          }\n")
+    early = _planted(early, "shardNode", "      if (claim.node) {\n        shardNodes = shardNodes - [claim.node]\n"
+                     "        shardNodeChanges++\n      }\n", "")
+    assert shard_placement_policy(early)["fenced"] is False
+    no_fence = _planted(text, "executorReleased", "  sleep(time: RELEASE_FENCE_SECONDS, unit: 'SECONDS')\n", "")
+    assert shard_placement_policy(no_fence)["fenced"] is False
+    for planted in (early, no_fence):
+        for fleet in (FLEET_7, FLEET, BUILD_22_NODES):
+            twice = simulate_builds(shard_placement_policy(planted), fleet, [SHARD_MINUTES_12])[2]
+            assert any(p.startswith("build 0 held two executors of ") for p in twice), (fleet, twice)
+    # every other node block of the build (Validate, Prepare, Merge, a retry) ends with the same fence, so the
+    # first shard is not given Prepare's node while its executor is still held
+    code = _code_of(text)
+    auth = _function(code, "authNode")
+    assert re.search(r"try \{\s*node\(label\) \{\s*onNode\(placed, body, clean\)\s*\}\s*\} finally \{\s*"
+                     r"executorReleased\(\)\s*\}", auth), auth
+    assert re.findall(r"\bnode\(\w+\)", code) == ["node(label)", "node(ask)"], "every node request is one of the two"
     # build 22: three shards on two nodes of two executors each
     runs = simulate_shards(policy, BUILD_22_NODES, [67, 116, 210])
     assert placement_problems(runs, BUILD_22_NODES) == []
@@ -820,7 +875,7 @@ def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
     for function, anchor in [("shardBranch", "        unstash 'mutation-tree-' + shard.area\n"),
                              ("mergeAreas", "      unstash 'mutation-plan'\n"),
                              ("prepareAreas", "      def made = '.lanes/' + lane + '/src/mutation'\n")]:
-        nested = _planted(text, function, anchor, anchor + "        authNode(agentLabel(), {}) { echo 'x' }\n")
+        nested = _planted(text, function, anchor, anchor + "        authNode(agentLabel(), {}, null) { echo 'x' }\n")
         assert any(f"{function}'s node block reaches authNode" in p for p in second_node_problems(nested)), function
 
 
@@ -874,9 +929,11 @@ def test_a_shard_label_narrowed_by_a_memory_label_or_to_named_nodes_is_rejected(
 # --- what a shard leaves on its node ------------------------------------------------------------------
 
 def shard_try_paths(text: str) -> dict[str, list[str]]:
-    """The steps one try of a shard takes on its node, in order, when it passes and when its lane fails: the
-    shard body's lane, stash and any cleanup in it, the classification of a failed try (classifiedTry's catch),
-    and the cleanup classifiedTry's `finally` runs after the body when the shard branch hands one to twoTries."""
+    """The steps one try of a shard takes on its node, in order, when it passes, when its lane fails and when
+    its checkout fails: onNode's checkout, the shard body's lane, stash and any cleanup in it, the
+    classification of a failed try (classifiedTry's catch), and the cleanup the shard branch hands to twoTries,
+    wherever it runs: in onNode's `finally` around the checkout and the body, given to every node request of the
+    shard (its first try and its second), or in classifiedTry's `finally` around the body alone."""
     code = _code_of(text)
     shard = _function(code, "shardBranch")
     body = shard[shard.index("String nodeLabel ->"):]
@@ -884,45 +941,70 @@ def shard_try_paths(text: str) -> dict[str, list[str]]:
         [(m.start(), "stash") for m in re.finditer(r"stash name: 'mutation-shard-'", body)] + \
         [(m.start(), "clean") for m in re.finditer(r"cleanShard\(|jenkins-shard-clean", body)]
     steps = [step for _, step in sorted(marks)]
+    handed = "clean: { cleanShard(shard.id) }" in shard
     tried = _function(code, "classifiedTry")
-    ran, caught, last = tried.find("body(label)"), tried.find("} catch (err) {"), tried.find("} finally {")
-    cleans_after = "clean: { cleanShard(shard.id) }" in shard and -1 < ran < caught < last and \
-        "o.clean.call()" in tried[last:] and "classifyFailure(err)" in tried[caught:last]
-    after = ["clean"] if cleans_after else []
+    caught = tried.find("} catch (err) {")
+    classifies = caught > -1 and "classifyFailure(err)" in tried[caught:]
+    around_body = handed and "} finally {" in tried[caught:] and "o.clean.call()" in tried[caught:]
+    on = _function(code, "onNode")
+    opened, checkout, ran = on.find("try {"), on.find("checkoutNode()"), on.find("withDockerAuth(body)")
+    finished = on.find("} finally {")
+    other = _function(code, "onOtherAgent")
+    around_node = handed and -1 < opened < checkout < ran < finished < on.find("clean.call()") and \
+        "shardNode(label, placed, body, o.clean, 0)" in _function(code, "placeNode") and \
+        "authNode(label, placed, o.clean, body)" in _function(code, "placeNode") and \
+        "{ classifiedTry(o, label, body, null) }, o.clean, bound)" in other and \
+        "authNode(asks[i], { placedOn = env.NODE_NAME }, o.clean) {" in other
+    after = (["clean"] if around_body else []) + (["clean"] if around_node else [])
     failed = steps[:steps.index("lane") + 1] if "lane" in steps else steps
-    return {"passed": steps + after, "failed": failed + ["classify"] + after}
+    return {"passed": steps + after, "failed": failed + (["classify"] if classifies else []) + after,
+            "checkout": ["checkout"] + (["clean"] if around_node else [])}
 
 
 def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing(tmp_path):
     text = JENKINSFILE.read_text()
     code = _code_of(text)
     # the order: the stash, then the cleanup; a failed try: the classifier reads .tries, then the cleanup
+    # and a try whose checkout failed or was interrupted cleans up too
     paths = shard_try_paths(text)
-    assert paths == {"passed": ["lane", "stash", "clean"], "failed": ["lane", "classify", "clean"]}
+    assert paths == {"passed": ["lane", "stash", "clean"], "failed": ["lane", "classify", "clean"],
+                     "checkout": ["checkout", "clean"]}
     assert "classifiedTry(o, label, body, failure)" in _function(code, "twoTries")
     assert _function(code, "onOtherAgent").count("classifiedTry(o, label, body, null)") == 2, \
         "the second try, on another node, cleans up the same way"
     removed = text.replace("clean: { cleanShard(shard.id) },", "")
     early = _planted(removed, "shardBranch", "        stash name: 'mutation-shard-'",
                      "        cleanShard(shard.id)\n        stash name: 'mutation-shard-'")
-    no_finally = _planted(text, "classifiedTry", "  } finally {\n    if (o.clean != null) {\n      o.clean.call()\n    }\n  }",
-                          "  }\n  if (o.clean != null) {\n    o.clean.call()\n  }")
-    assert shard_try_paths(removed) == {"passed": ["lane", "stash"], "failed": ["lane", "classify"]}
+    no_finally = _planted(text, "onNode", "  } finally {\n    try {\n      if (clean != null) {\n        clean.call()\n      }\n"
+                          "    } finally {\n      cleanJobWorkspace()\n    }\n  }",
+                          "    if (clean != null) {\n      clean.call()\n    }\n  } finally {\n    cleanJobWorkspace()\n  }")
+    # e4cef6798's shape: the cleanup in classifiedTry's finally, around the body alone, not the checkout
+    around_body = _planted(_planted(no_finally, "onNode", "    if (clean != null) {\n      clean.call()\n    }\n", ""),
+                           "classifiedTry", "    throw err\n  }\n",
+                           "    throw err\n  } finally {\n    if (o.clean != null) {\n      o.clean.call()\n    }\n  }\n")
+    assert shard_try_paths(removed) == {"passed": ["lane", "stash"], "failed": ["lane", "classify"],
+                                        "checkout": ["checkout"]}
     assert shard_try_paths(early)["passed"] == ["lane", "clean", "stash"]
     assert shard_try_paths(no_finally)["failed"] == ["lane", "classify"]
+    assert shard_try_paths(around_body) == {"passed": ["lane", "stash", "clean"], "failed": ["lane", "classify", "clean"],
+                                            "checkout": ["checkout"]}
+    # a node with no checkout still has the cleanup's scripts: Prepare stashes them, cleanShard unstashes them
+    clean = _function(code, "cleanShard")
+    shipped = re.search(r"stash name: 'mutation-clean', includes: '([^']+)'", _function(code, "prepareAreas")).group(1)
+    assert "dir(scripts) {\n      unstash 'mutation-clean'\n    }" in clean and "'SHARD_CLEAN=' + scripts" in clean
 
     # the commands: cleanShard's environment and sh step, run on a scratch workspace shaped like a finished
     # shard's, with the scripts it calls copied from ci/ now and a docker that only answers and records
-    clean = _function(code, "cleanShard")
     suffix = re.search(r"'BUILD_TAG=' \+ env\.BUILD_TAG \+ '([^']+)' \+ id", clean).group(1)
     assert re.search(r"'RALPHD_RUN_ID=' \+ env\.BUILD_TAG\.toLowerCase\(\)[^\n]*\+ '" + re.escape(suffix) + r"' \+ id", clean)
     command = re.search(r"sh '([^']+)' \+ id", clean).group(1)
     shard_id, area, tag = "hub-03", "hub", "jenkins-ralphd-mutation-40"
     ws = tmp_path / "agent@site" / "mutation"  # an @ in a parent is not a workspace suffix
-    (ws / "ci").mkdir(parents=True)
-    for script in re.findall(r"ci/[\w.-]+\.sh", (REPO / command.split()[0]).read_text() + command):
-        (ws / script).write_bytes((REPO / script).read_bytes())
-        (ws / script).chmod(0o755)
+    ws.mkdir(parents=True)  # no checkout: the scripts come from the stash, unpacked in the node's temp directory
+    unstashed = tmp_path / "agent@site" / "mutation@tmp" / "ralphd-shard-clean"
+    for script in re.split(r",\s*", shipped):
+        (unstashed / script).parent.mkdir(parents=True, exist_ok=True)
+        (unstashed / script).write_bytes((REPO / script).read_bytes())
     tree = ws / ".lanes" / f"mutation-{shard_id}" / "src" / "mutation" / area
     for path, data in [(tree / "src" / "ralphd" / "ui_server.py", "x = 1\n"),
                        (tree / "src" / "ralphd" / "__pycache__" / "ui_server.cpython-312.pyc", "pyc"),
@@ -956,6 +1038,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     (bin_dir / "docker").chmod(0o755)
     lane_tag, lane_run = tag + suffix + shard_id, tag + suffix + shard_id
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "WORKSPACE": str(ws), "NODE_NAME": "node-c",
+           "SHARD_CLEAN": str(unstashed),
            "PY_IMAGE": "python:fake", "BUILD_TAG": lane_tag, "RALPHD_RUN_ID": lane_run,
            "FAKE_DOCKER_LOG": str(log), "LANE_TAG": lane_tag, "LANE_RUN": lane_run,
            "FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_REFUSES": ""}
@@ -969,7 +1052,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     result = subprocess.run(["sh", "-c", command + shard_id], cwd=ws, env=env, capture_output=True, text=True,
                             timeout=60)
     assert result.returncode == 0, result.stderr
-    assert sorted(p.name for p in ws.iterdir()) == ["ci", "kept.txt"], "the shard's lane, trees, result and logs"
+    assert sorted(p.name for p in ws.iterdir()) == ["kept.txt"], "the shard's lane, trees, result and logs"
     assert not list(tmp_path.joinpath("agent@site").rglob("*.pyc")) and not list(ws.rglob("__pycache__"))
     calls = log.read_text().splitlines()
     assert "rm -f c-lane" in calls and "volume rm -f v-tier" in calls, calls
@@ -1002,7 +1085,8 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     assert refused.stdout.strip().splitlines()[-1].endswith(
         f"; left: none; could not remove: containers(ralphd.ci={lane_tag}) volumes(ralphd.run={lane_run})"), refused.stdout
     assert "could not remove every container labelled ralphd.ci=" in subprocess.run(
-        ["ci/jenkins-reap.sh"], cwd=ws, env=dict(env, FAKE_DOCKER_REFUSES="c-lane"), capture_output=True,
+        ["sh", str(unstashed / "ci" / "jenkins-reap.sh")], cwd=ws, env=dict(env, FAKE_DOCKER_REFUSES="c-lane"),
+        capture_output=True,
         text=True, timeout=60).stderr, "the reaper says what it could not remove"
 
 

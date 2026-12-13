@@ -950,7 +950,12 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   node, so a shard lands on any free node of the class. The shards ask one at a time, in a line
   (`shardAskers`): only the first has a request in the Jenkins queue, it claims the node it is given before
   any other step, and only then does the next ask, without that node. So no two requests of the build are
-  placed on one node, and the build never takes a node's second executor, not even for a moment. While
+  placed on one node. A node stays claimed after its shard's block ends until Jenkins has freed the executor
+  the block held: Jenkins frees it on its timer pool, which can be after the `node` step has returned, so the shard waits
+  `RELEASE_FENCE_SECONDS` (15) with a `sleep`, which runs on that same pool after the release was submitted,
+  before it drops the claim (`executorReleased`). A request that was withdrawn, or that left a node it was
+  given, waits the same before the next in line asks. So the build never takes a node's second executor,
+  not even for a moment. While
   every node of the class runs one, the first in line waits in the queue holding no executor (the rest wait
   for their turn, holding nothing), and its request is asked again each time a shard of the build releases
   its node: a watch beside the request (a `parallel` step with `failFast`, its two branches the request and
@@ -964,11 +969,15 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   One build of the job runs at a time (`disableConcurrentBuilds` in the pipeline's `options`): a newer build
   waits in the queue, holding no executor, until the running one ends, so no node runs a shard of each of two
   builds either. That takes no lock and no resource that another job uses. A build holds at most one executor
-  of a node at a time: Validate, Prepare, Shards and Merge run one after another, and no node block asks
-  for a second node.
+  of a node at a time: Validate, Prepare, Shards and Merge run one after another, no node block asks
+  for a second node, and every node block (a second try's included) ends with the same wait for its
+  executor before the build asks for another node.
   Every try of a shard ends with a cleanup on its node (`cleanShard`, `ci/jenkins-shard-clean.sh`), whether
-  it passed, failed, timed out or was aborted. It runs after the result is stashed, and on a failed try after
-  `ci/failure_class.py` has read the lane's log. It removes:
+  it passed, failed, timed out or was aborted, and also when its checkout failed or was interrupted: it runs
+  in the `finally` around the whole block on the node, the checkout included. It runs after the result is
+  stashed, and on a failed try after `ci/failure_class.py` has read the lane's log. It runs the scripts from a
+  stash Prepare made of them (`mutation-clean`), unpacked in the node's temporary directory, so it needs no
+  checkout. It removes:
   - the lane's containers and docker volumes, by the lane's labels. Its scratch (`ms-*` in the
     container's own temporary directory) goes with the container;
   - the lane workspace `.lanes/mutation-<id>`, which holds the lane's checkout, its venv, the mutant tree and

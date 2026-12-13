@@ -17,9 +17,11 @@
 //   Shards    PARALLEL: one branch per shard, each on a node of the mutation class, run with twoTries; a
 //             node runs at most one shard at a time, whatever its executor count: one of this build
 //             (shardNode), and no other build's, as one build of the job runs at a time
-//             (disableConcurrentBuilds); the plan sizes every shard for the class's slowest node
-//             (SLOWEST_NODE_FACTOR), and every try of a shard ends by removing what it left on its node
-//             (cleanShard, ci/jenkins-shard-clean.sh), once its result is stashed or its failure classified
+//             (disableConcurrentBuilds); a node stays claimed until Jenkins has freed the executor its
+//             shard held (executorReleased), and the build never holds two executors of one node; the plan
+//             sizes every shard for the class's slowest node (SLOWEST_NODE_FACTOR), and every try of a shard
+//             ends by removing what it left on its node (cleanShard, ci/jenkins-shard-clean.sh), once its
+//             result is stashed, its failure classified, or its checkout failed
 //   Merge     one scored mutation/<area>.json per area (ci/mutation.py finalize), archived. With BEFORE each
 //             also holds the paired comparison with the before build's file and its section of changed
 //             functions, and the build fails when any area fails
@@ -134,21 +136,51 @@ def withDockerAuth(Closure body) {
 // new to this job has no workspace yet; placed() runs before even that, so a try whose checkout fails still
 // names its node and is run again on another one), with the Docker Hub login around the block, and the job workspace
 // removed when it ends. Validate runs before the commit is fixed and takes the tip of BRANCH (MUTATION_TIP).
-def authNode(String label, Closure placed, Closure body) {
-  node(label) {
-    onNode(placed, body)
+// clean (null: none) runs on the node when the block ends, however it ended (onNode). The build asks for no other
+// node until the executor this request held is free again (executorReleased).
+def authNode(String label, Closure placed, Closure clean, Closure body) {
+  try {
+    node(label) {
+      onNode(placed, body, clean)
+    }
+  } finally {
+    executorReleased()
   }
 }
 
-def onNode(Closure placed, Closure body) {
+// The block on its node: placed(), the workspace reclaimed, the checkout, body with the Docker Hub login. Then,
+// however any of them ended (passed, failed, timed out, aborted, the checkout itself included), clean (a shard's
+// cleanShard: after the body's last step, so after a shard's stash and after a failed try's classifier read the
+// log), and last the job workspace's removal.
+def onNode(Closure placed, Closure body, Closure clean) {
   try {
     placed()
     reclaimWorkspace()
     checkoutNode()
     withDockerAuth(body)
   } finally {
-    cleanJobWorkspace()
+    try {
+      if (clean != null) {
+        clean.call()
+      }
+    } finally {
+      cleanJobWorkspace()
+    }
   }
+}
+
+// How long the build waits, after a node block has ended, before it may ask for that node again. Jenkins frees
+// the executor a node block held on its timer pool (ExecutorStepExecution.finish submits the executable's
+// completion there as the block ends), which can be after the block's step has returned, so a request made at once could be
+// given the same node's other executor while the first is still held: the build would hold two executors of one
+// node. The sleep below is scheduled on that same timer pool after the completion was submitted, so the
+// completion runs first, and the seconds are its margin.
+@Field def RELEASE_FENCE_SECONDS = 15
+
+// After a node request of the build has ended (its block returned or failed, or the request was withdrawn): the
+// fence before the build may ask for that node again. A shard's node stays claimed (shardNodes) through it.
+def executorReleased() {
+  sleep(time: RELEASE_FENCE_SECONDS, unit: 'SECONDS')
 }
 
 // --- one shard per node -----------------------------------------------------------------------------
@@ -157,13 +189,14 @@ def onNode(Closure placed, Closure body) {
 // sizes its children for a whole node (ci/mutation.py shard), so two shards on one node would run twice the
 // load the plan sized: a node holds at most one shard of the build at a time, whatever its executor count.
 // The branches of a parallel step share one program thread, so a check of the list and the claim that follows
-// it, with no step between them, cannot interleave with another branch.
+// it, with no step between them, cannot interleave with another branch. A node stays claimed until the executor
+// its shard held is free again (executorReleased), so no request of the build is given that node's other executor.
 @Field def shardNodes = []
 @Field def shardNodeChanges = 0
 // The shard requests of this build waiting for their turn to ask, first in line first. Only the first has a
 // request in the Jenkins queue, so no two requests of the build are ever placed on one node, and the build
 // never holds a second executor of a node: the next asks once the first has claimed its node (and excludes
-// it), or has withdrawn its request. A withdrawn request goes to the back of the line, so a retry that may not
+// it), or once a withdrawn or left request's executor is free again (executorReleased). A withdrawn request goes to the back of the line, so a retry that may not
 // take the node just released lets a shard that may take it ask first.
 @Field def shardAskers = []
 @Field def shardAskTickets = 0
@@ -182,11 +215,12 @@ def freeShardLabel(String label) {
 // It waits for its turn to ask (shardAskers), then in the queue, holding no executor either way, while every
 // node of the label runs one: each time a shard of the build releases its node, the queued request is withdrawn
 // (a watcher branch beside it, with failFast) and asks again, at the back of the line, without that node. The
-// node a request is given is claimed before any other step, so the next shard's request already excludes it.
+// node a request is given is claimed before any other step, so the next shard's request already excludes it, and
+// stays claimed after the block until its executor is free again (executorReleased). clean: as authNode's.
 // limitMinutes (0: none) bounds how long the request may wait in the queue without being placed, counting only
 // the time it excluded no node of this build: a wait for the build's own shards is not a missing node. On that
 // bound it returns '' and runs nothing.
-def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
+def shardNode(String label, Closure placed, Closure body, Closure clean, int limitMinutes) {
   def waited = 0L
   while (true) {
     shardAskTickets++
@@ -214,12 +248,7 @@ def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
           shardNodes = shardNodes + [claim.node]
           shardNodeChanges++
           shardAskers = shardAskers - [ticket]
-          try {
-            onNode(placed, body)
-          } finally {
-            shardNodes = shardNodes - [claim.node]
-            shardNodeChanges++
-          }
+          onNode(placed, body, clean)
         }
       }, watch: {
         waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
@@ -240,6 +269,14 @@ def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
         throw err
       }
     } finally {
+      // the request is over: its node, if it was given one, is released only once the executor is free again
+      if (ask) {
+        executorReleased()
+      }
+      if (claim.node) {
+        shardNodes = shardNodes - [claim.node]
+        shardNodeChanges++
+      }
       shardAskers = shardAskers - [ticket]
     }
     if (claim.node) {
@@ -259,9 +296,9 @@ def shardNode(String label, Closure placed, Closure body, int limitMinutes) {
 // The node a block runs on: a shard's (o.exclusive) holds no other shard of the build; any other block, authNode.
 def placeNode(Map o, String label, Closure placed, Closure body) {
   if (o.exclusive) {
-    shardNode(label, placed, body, 0)
+    shardNode(label, placed, body, o.clean, 0)
   } else {
-    authNode(label, placed, body)
+    authNode(label, placed, o.clean, body)
   }
 }
 
@@ -326,7 +363,7 @@ def runsAgain(err) {
 // passes only on its second try is listed (retriedStages), with the failed node and the reason.
 // o.name: the name the record and messages use. o.label: { int attempt -> label }. o.minutes: the body's bound.
 // o.exclusive: a shard, placed by shardNode on a node that runs no other shard of the build (both tries).
-// o.clean: run on the node after each try, however it ended (classifiedTry).
+// o.clean: run on the node after each try, however it ended, its checkout included (onNode).
 def twoTries(Map o, Closure body) {
   def failedNode = ''
   def firstError = ''
@@ -359,9 +396,7 @@ def twoTries(Map o, Closure body) {
 
 // body(label) on the node this try holds. A failure of the first try (`failure` given) is classified here, on the
 // node, while its workspace still holds the lane's log (ci/jenkins-lane.sh keeps it in .tries): the class and
-// reason go to `failure`, and the failure goes on unchanged. Then, however the try ended (passed, failed, timed out
-// or aborted), o.clean (a shard's cleanShard) runs on the same node: after the body's last step, so after a
-// shard's stash, and after the classifier has read the log.
+// reason go to `failure`, and the failure goes on unchanged. o.clean runs after it, in onNode's finally.
 def classifiedTry(Map o, String label, Closure body, Map failure) {
   try {
     body(label)
@@ -372,10 +407,6 @@ def classifiedTry(Map o, String label, Closure body, Map failure) {
       failure.reason = found.reason
     }
     throw err
-  } finally {
-    if (o.clean != null) {
-      o.clean.call()
-    }
   }
 }
 
@@ -436,7 +467,7 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
     if (o.exclusive) {
       // A shard: its body has its own bound, and the placement bound counts no wait for the build's own shards.
       echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (placement bound ' + bound + ' minutes)'
-      placedOn = shardNode(asks[i], {}, { classifiedTry(o, label, body, null) }, bound)
+      placedOn = shardNode(asks[i], {}, { classifiedTry(o, label, body, null) }, o.clean, bound)
       if (placedOn) {
         return placedOn
       }
@@ -446,7 +477,7 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
     try {
       echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
       timeout(time: bound, unit: 'MINUTES') {
-        authNode(asks[i], { placedOn = env.NODE_NAME }) {
+        authNode(asks[i], { placedOn = env.NODE_NAME }, o.clean) {
           classifiedTry(o, label, body, null)
         }
       }
@@ -527,7 +558,7 @@ def parameterEnv() {
 
 // Validate: the parameters, resolved. Fails the build, naming the parameter, before any heavy node is asked for.
 def validateParameters() {
-  authNode(agentLabel(), {}) {
+  authNode(agentLabel(), {}, null) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       def resolved = [:]
       withEnv(parameterEnv()) {
@@ -655,6 +686,9 @@ def prepareAreas() {
         stash name: 'mutation-tree-' + areas[i], includes: 'mutation-prep/' + areas[i] + '/**'
       }
       stash name: 'mutation-plan', includes: 'mutation-prep/plan.json, mutation-prep/*/manifest.json', allowEmpty: true
+      // The shard cleanup's scripts, from this commit: cleanShard runs them from this stash, so it runs on a node
+      // whose checkout failed too.
+      stash name: 'mutation-clean', includes: 'ci/jenkins-shard-clean.sh, ci/jenkins-reap.sh'
       planShards = shards
       shardAreas = areas
     }
@@ -701,19 +735,26 @@ def shardBranch(Map shard) {
   }
 }
 
-// After every try of a shard, on its node (classifiedTry's finally: after the stash of its result, after the
-// classifier read a failed try's log, and after a timeout or an abort too): ci/jenkins-shard-clean.sh removes
-// the shard's lane container and any volume of it (its scratch, ms-* in the container's own temp directory, goes
-// with the container), its lane workspace .lanes/mutation-<id> with the mutant tree and the bytecode the runs
-// compiled into it, the unstashed trees (mutation-prep), the result copy (mutation-shards) and the tries' logs
-// (.tries), and prints one line: the node, the free space of the workspace's file system and any
-// .lanes/mutation-* still left in this job's workspaces there. What it cannot remove it names on that line;
-// it never fails the build. The job workspace itself goes after it (onNode, cleanJobWorkspace).
+// After every try of a shard, on its node (onNode's finally, however the try ended: after the stash of its
+// result, after the classifier read a failed try's log, and after a timeout, an abort or a failed checkout too):
+// ci/jenkins-shard-clean.sh, run from Prepare's stash of it in the node's temporary directory (not from the
+// checkout, which a try may not have), removes the shard's lane container and any volume of it (its scratch, ms-*
+// in the container's own temp directory, goes with the container), its lane workspace .lanes/mutation-<id> with
+// the mutant tree and the bytecode the runs compiled into it, the unstashed trees (mutation-prep), the result copy
+// (mutation-shards) and the tries' logs (.tries), and prints one line: the node, the free space of the
+// workspace's file system and any .lanes/mutation-* still left in this job's workspaces there. What it cannot
+// remove it names on that line; it never fails the build. The job workspace itself goes after it
+// (cleanJobWorkspace).
 def cleanShard(String id) {
   try {
+    def scripts = pwd(tmp: true) + '/ralphd-shard-clean'
+    dir(scripts) {
+      unstash 'mutation-clean'
+    }
     withEnv(['BUILD_TAG=' + env.BUILD_TAG + '-mutation-' + id,
-             'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-mutation-' + id]) {
-      sh 'ci/jenkins-shard-clean.sh ' + id
+             'RALPHD_RUN_ID=' + env.BUILD_TAG.toLowerCase().replaceAll('[^a-z0-9_.-]', '-') + '-mutation-' + id,
+             'SHARD_CLEAN=' + scripts]) {
+      sh 'sh "$SHARD_CLEAN/ci/jenkins-shard-clean.sh" ' + id
     }
   } catch (err) {
     if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
@@ -743,7 +784,7 @@ def mergeAreas() {
     return
   }
   def failedAreas = []
-  authNode(agentLabel(), {}) {
+  authNode(agentLabel(), {}, null) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       unstash 'mutation-plan'
       for (int i = 0; i < resultStashes.size(); i++) {
