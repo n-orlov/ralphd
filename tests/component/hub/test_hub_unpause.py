@@ -12,8 +12,8 @@ production code on both sides: a real `LoopSupervisor`/`create_app` engine
 bound to a real TCP port in a thread (no Docker, no `pi` subprocess needed
 since the pause is raised directly through `LoopSupervisor.pause()`,
 exactly the method the engine's own `operator_input_needed` escalation
-edges call) and the `ralphctl ui` command served in process (`hub_ui`,
-tests/hub_inprocess.py) proxying to it. Neither waits on a clock: the
+edges call) and the hub's own server served in process (`hub_in_process`,
+tests/conftest.py) proxying to it. Neither waits on a clock: the
 engine's start is an event its server sets when its startup is done.
 """
 
@@ -104,7 +104,7 @@ class _RealEngine:
         self._sock.close()
 
 
-def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_ui):
+def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process):
     """The genuine article: a real run's engine holds `state: "paused"` with
     `pausedBy: "operator"` on `status.json` (`LoopSupervisor.pause`, the
     method `POST /pause` calls -- `paused` is the operator's alone).
@@ -130,7 +130,7 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_ui):
             "runId": run_id, "port": engine.port,
             "apiUrl": f"http://127.0.0.1:{engine.port}"}))
 
-        server = hub_ui(registry)
+        server = hub_in_process(registry)
         code, body = server.post(f"/api/runs/{run_id}/unpause", {})
         assert code == 200, (code, body)
         assert body == {"resumed": True}
@@ -144,7 +144,7 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_ui):
 
 
 def test_unpause_proxy_posts_to_the_runs_resume_and_forwards_the_token(
-        tmp_path, hub_ui):
+        tmp_path, hub_in_process):
     """Never a second unpause mechanism: the proxy's target is literally
     `/resume` -- the same route `ralphctl unpause` hits -- and the run's
     `.api-token` is forwarded exactly like every other proxied route."""
@@ -153,7 +153,7 @@ def test_unpause_proxy_posts_to_the_runs_resume_and_forwards_the_token(
     try:
         _write_run_with_api(registry, "run-unpause-tok", engine, token="hub-token",
                             state="paused")
-        server = hub_ui(registry)
+        server = hub_in_process(registry)
         code, body = server.post("/api/runs/run-unpause-tok/unpause", {})
         assert code == 200, (code, body)
         assert body == {"resumed": True}
@@ -164,7 +164,7 @@ def test_unpause_proxy_posts_to_the_runs_resume_and_forwards_the_token(
         engine.close()
 
 
-def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, hub_ui):
+def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, hub_in_process):
     """The engine's own status code is passed through unedited -- the hub
     never special-cases `/resume`'s answer the way it never special-cases
     `/retry`'s."""
@@ -173,7 +173,7 @@ def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, hub_ui):
                            resume_body={"detail": "engine-side failure"})
     try:
         _write_run_with_api(registry, "run-unpause-500", engine, state="paused")
-        server = hub_ui(registry)
+        server = hub_in_process(registry)
         code, body = server.post("/api/runs/run-unpause-500/unpause", {})
         assert code == 500, (code, body)
         assert "engine-side failure" in json.dumps(body)
@@ -181,24 +181,24 @@ def test_unpause_proxy_passes_the_engines_status_code_through(tmp_path, hub_ui):
         engine.close()
 
 
-def test_unpause_proxy_returns_503_for_an_unreachable_run(tmp_path, hub_ui):
+def test_unpause_proxy_returns_503_for_an_unreachable_run(tmp_path, hub_in_process):
     registry = tmp_path / "registry"
     _write_dead_run(registry, "gone", state="paused")  # no host.json at all
-    server = hub_ui(registry)
+    server = hub_in_process(registry)
     code, body = server.post("/api/runs/gone/unpause", {})
     assert code == 503, (code, body)
     assert "unreachable" in body["error"]
 
 
-def test_unpause_proxy_unknown_run_404(tmp_path, hub_ui):
+def test_unpause_proxy_unknown_run_404(tmp_path, hub_in_process):
     registry = tmp_path / "registry"
-    server = hub_ui(registry)
+    server = hub_in_process(registry)
     code, body = server.post("/api/runs/nope/unpause", {})
     assert code == 404
     assert "not found" in body["error"]
 
 
-def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, hub_ui):
+def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, hub_in_process):
     """v0.36 A.3: the hub never reaches the engine's `/resume` for a run that
     is not `paused` -- an `awaiting_input` run is answered."""
     registry = tmp_path / "registry"
@@ -206,7 +206,7 @@ def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, hub
     try:
         _write_run_with_api(registry, "run-ai", engine, state="awaiting_input",
                             inputQuestion={"kind": "findings"})
-        server = hub_ui(registry)
+        server = hub_in_process(registry)
         code, body = server.post("/api/runs/run-ai/unpause", {})
         assert code == 409, (code, body)
         assert "ralphctl answer run-ai" in json.dumps(body)
@@ -215,11 +215,11 @@ def test_unpause_of_an_awaiting_input_run_is_refused_naming_answer(tmp_path, hub
         engine.close()
 
 
-def test_unpause_of_an_exhausted_run_is_refused_naming_resume_budget(tmp_path, hub_ui):
+def test_unpause_of_an_exhausted_run_is_refused_naming_resume_budget(tmp_path, hub_in_process):
     registry = tmp_path / "registry"
     _write_dead_run(registry, "run-ex", state="exhausted",
                     exhaustedBudget="iterations")
-    server = hub_ui(registry)
+    server = hub_in_process(registry)
     code, body = server.post("/api/runs/run-ex/unpause", {})
     assert code == 409, (code, body)
     assert "ralphctl resume run-ex --iterations" in json.dumps(body)

@@ -5,8 +5,9 @@ the bound port back from its startup line; the `ui` fixture hands a test a facto
 at teardown. The e2e browser tests drive the hub through it, and the component modules that import it from
 `tests/component/hub/test_cli_ui.py` (which re-exports both names) still do. It is not a test module, so the
 ratchet scans do not read it: its waits go through the event-wait adapter (`tests/event_wait.py`), scaled by
-`RALPHD_TEST_WAIT_SCALE`. The hub's own component tests serve the hub in process instead
-(`tests/hub_inprocess.py`, fixture `hub_ui`).
+`RALPHD_TEST_WAIT_SCALE`. A test whose subject is a payload or a proxied route serves the
+hub in process instead (`tests/conftest.py`'s `hub_in_process`, or `tests/hub_inprocess.py`'s `hub_ui` for the
+`ralphctl ui` command itself).
 """
 
 from __future__ import annotations

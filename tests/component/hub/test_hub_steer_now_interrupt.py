@@ -3,7 +3,7 @@ off to the run's `POST /interrupt` -- the SAME mechanism `ralphctl steer
 --now`/`ralphctl interrupt` already drive (`cli/main.py`'s `cmd_steer`) --
 rather than always proxying to `POST /steering` regardless of the flag.
 
-The hub is `ralphctl ui` served in process (`hub_ui`, tests/hub_inprocess.py).
+The hub is its own server served in process (`hub_in_process`, tests/conftest.py).
 The negative case, against a stub engine: `now` absent and `now: false`
 both still reach `/steering` and never touch `/interrupt` at all --
 proven by inspecting the stub's own recorded request paths, not just by
@@ -40,7 +40,7 @@ from tests.component.hub.test_cli_ui import StubEngineApi, _write_run_with_api
     {"message": "queued, no now key at all"},
     {"message": "queued, now explicitly false", "now": False},
 ])
-def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, hub_ui, body):
+def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, hub_in_process, body):
     engine = StubEngineApi(
         steer_status=202, steer_body={"file": "001-queued.md"},
         interrupt_status=200,
@@ -49,7 +49,7 @@ def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, hub_ui, 
     registry = tmp_path / "registry"
     try:
         _write_run_with_api(registry, "hubnow-neg", engine, state="running")
-        server = hub_ui(registry)
+        server = hub_in_process(registry)
         code, resp = server.post("/api/runs/hubnow-neg/steer", body)
         assert code == 202, resp
         assert resp == {"file": "001-queued.md"}, resp
@@ -65,7 +65,7 @@ def test_now_absent_or_false_reaches_steering_never_interrupt(tmp_path, hub_ui, 
     (400, {"error": "message must be a string", "field": "message"}),
 ])
 def test_now_true_passes_an_engine_rejection_through_unchanged(
-        tmp_path, hub_ui, status, engine_body):
+        tmp_path, hub_in_process, status, engine_body):
     """`now: true` + an engine that REJECTS `POST /interrupt`: the hub's
     answer is the engine's own status code and its own body, byte-for-byte
     the same JSON object -- never re-wrapped in the hub's
@@ -74,7 +74,7 @@ def test_now_true_passes_an_engine_rejection_through_unchanged(
     registry = tmp_path / "registry"
     try:
         _write_run_with_api(registry, "hubnow-rej", engine, state="running")
-        server = hub_ui(registry)
+        server = hub_in_process(registry)
         code, resp = server.post("/api/runs/hubnow-rej/steer",
                                  {"message": "too late", "now": True})
         assert code == status, resp
