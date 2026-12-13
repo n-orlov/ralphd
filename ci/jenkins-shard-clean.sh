@@ -19,11 +19,18 @@
 #     left on the node (ci/jenkins-lane.sh names it ralphd-ci-<that build's tag>-...): a build Jenkins killed
 #     outright runs no cleanup of its own, and this build's labels never match that build's containers. The
 #     job runs one build at a time (disableConcurrentBuilds), so a container of another build number is no
-#     running build's.
+#     running build's;
+#   * every other .lanes/mutation-* in this job's workspaces on the node (this one and its @<n> siblings):
+#     a build Jenkins killed outright leaves its lanes in whatever allocation it had, and the job's other
+#     stages and builds never return to that allocation to remove them. One shard runs on a node at a time and
+#     every node block removes its own workspace, so such a lane belongs to no running stage; a lane that a
+#     running container still mounts (or that docker cannot tell about) is kept all the same and named. A lane
+#     the agent's account cannot remove (a killed lane wrote it as root or uid 1000) is handed back by a root
+#     container of PY_IMAGE first, as ci/jenkins-reap.sh does for the workspace.
 # Then it prints one line: the shard, the node, the free space of the workspace's file system and every
-# .lanes/mutation-* still left in this job's workspaces on the node (this one and its @<n> siblings), or
-# `none`, then the earlier builds' containers it removed, if any. Whatever it cannot remove it names on that
-# line. It always exits 0: a cleanup never fails a build.
+# .lanes/mutation-* still left in this job's workspaces on the node, or `none`, then the earlier builds'
+# containers and lanes it removed, if any. Whatever it cannot remove it names on that line. It always exits
+# 0: a cleanup never fails a build.
 #
 # POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md).
 set -u
@@ -97,13 +104,32 @@ case ${ws##*/} in
   *) base=$ws ;;
 esac
 left=""
+swept=""
 for found in "$base"/.lanes/mutation-* "$base"@*/.lanes/mutation-*; do
   [ -e "$found" ] || continue
-  left="$left $found"
+  # a lane mounted by a running container is some running lane's (or docker cannot tell): kept, and named
+  if ! users=$(docker ps -q --filter "volume=$found" 2>/dev/null) || [ -n "$users" ]; then
+    left="$left $found"
+    continue
+  fi
+  rm -rf "$found" 2>/dev/null || true
+  if [ -e "$found" ] && [ -n "${PY_IMAGE:-}" ]; then
+    docker run --rm --user 0:0 -v "$found:/reap" "$PY_IMAGE" \
+      sh -c 'chown -R "$0:$1" /reap && chmod -R u+rwX /reap' "$(id -u)" "$(id -g)" >/dev/null 2>&1 || true
+    rm -rf "$found" 2>/dev/null || true
+  fi
+  if [ -e "$found" ]; then
+    left="$left $found"
+  else
+    swept="$swept $found"
+    lanes=${found%/*}
+    [ -n "$(ls -A "$lanes" 2>/dev/null)" ] || rmdir "$lanes" 2>/dev/null || true
+  fi
 done
 line="ralphd shard cleanup: $id on ${NODE_NAME:-this node}: ${free:-unknown} free on the workspace's file system; left: ${left# }"
 [ -n "$left" ] || line="${line}none"
 [ -z "$removed" ] || line="$line; removed earlier builds' containers:$removed"
+[ -z "$swept" ] || line="$line; removed earlier lanes:$swept"
 [ -z "$kept" ] || line="$line; could not remove:$kept"
 echo "$line"
 exit 0

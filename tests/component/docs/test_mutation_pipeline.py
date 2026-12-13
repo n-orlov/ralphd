@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1018,8 +1019,13 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
                        (ws / "kept.txt", "the checkout's own")]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(data)
+    # lanes a build Jenkins killed outright left in other allocations of this job on the node (no running
+    # container mounts them): the cleanup removes them too, a sibling's emptied .lanes with them
     earlier = tmp_path / "agent@site" / "mutation@2" / ".lanes" / "mutation-judges-01"
     earlier.mkdir(parents=True)
+    killed_lane = tmp_path / "agent@site" / "mutation@19" / ".lanes" / "mutation-container-06"
+    (killed_lane / "src" / "mutation" / "container").mkdir(parents=True)
+    (killed_lane / "src" / "mutation" / "container" / "manifest.json").write_text("{}")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "docker.log"
@@ -1034,6 +1040,8 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
         '  "rm -f c-lane"|"volume rm -f v-tier")\n'
         '    case " $FAKE_DOCKER_REFUSES " in *" ${*##* } "*) echo "refused" >&2; exit 1 ;; esac\n'
         '    rm -f "$s/${*##* }" ;;\n'
+        '  "ps -q --filter volume=$FAKE_DOCKER_MOUNTED") echo c-running ;;\n'
+        '  "run --rm --user 0:0 -v "*/.lanes/*":/reap "*) m=${6%:/reap}; chmod -R u+rwX "$m" ;;\n'
         'esac\nexit 0\n')
     (bin_dir / "docker").chmod(0o755)
     lane_tag, lane_run = tag + suffix + shard_id, tag + suffix + shard_id
@@ -1041,7 +1049,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
            "SHARD_CLEAN": str(unstashed),
            "PY_IMAGE": "python:fake", "BUILD_TAG": lane_tag, "RALPHD_RUN_ID": lane_run,
            "FAKE_DOCKER_LOG": str(log), "LANE_TAG": lane_tag, "LANE_RUN": lane_run,
-           "FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_REFUSES": ""}
+           "FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_REFUSES": "", "FAKE_DOCKER_MOUNTED": "/nowhere"}
 
     def docker_holds(*names: str) -> None:
         state.mkdir(exist_ok=True)
@@ -1059,10 +1067,41 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     assert not list(state.iterdir()), "the lane's container and its tier's volume are gone"
     assert any(c.startswith(f"run --rm --user 0:0 -v {ws}:/reap ") for c in calls), "handed back as root first"
     line = result.stdout.strip().splitlines()[-1]
-    assert re.fullmatch(rf"ralphd shard cleanup: {shard_id} on node-c: [0-9]+\.[0-9]G free on the workspace's "
-                        rf"file system; left: {re.escape(str(earlier))}", line), line
-    # an earlier build's leftover gone too: the line says none; a path it cannot remove is named, and still exit 0
-    earlier.rmdir()
+    match = re.fullmatch(rf"ralphd shard cleanup: {shard_id} on node-c: [0-9]+\.[0-9]G free on the workspace's "
+                         rf"file system; left: none; removed earlier lanes: (.+)", line)
+    assert match and set(match.group(1).split()) == {str(earlier), str(killed_lane)}, line
+    assert not (tmp_path / "agent@site" / "mutation@2" / ".lanes").exists()
+    assert not (tmp_path / "agent@site" / "mutation@19" / ".lanes").exists()
+    # the same rule from the other side: a try in an @<n> allocation removes what a killed build left in the
+    # job's base workspace (a lane and Prepare's) and a lane the agent cannot remove until a root container of
+    # PY_IMAGE hands it back; a lane a running container still mounts is kept, named under left:
+    sibling = tmp_path / "agent@site" / "mutation@3"
+    sibling.mkdir()
+    base_lanes = [ws / ".lanes" / "mutation-spend-02", ws / ".lanes" / "mutation-prepare"]
+    locked = tmp_path / "agent@site" / "mutation@7" / ".lanes" / "mutation-hub-01"
+    mounted = tmp_path / "agent@site" / "mutation@8" / ".lanes" / "mutation-install-01"
+    for lane_dir in base_lanes + [locked, mounted]:
+        (lane_dir / "src").mkdir(parents=True)
+        (lane_dir / "src" / "x.py").write_text("x = 1\n")
+    locked.chmod(0o500)
+    log.write_text("")
+    try:
+        other = subprocess.run(["sh", "-c", command + shard_id], cwd=sibling,
+                               env=dict(env, WORKSPACE=str(sibling), FAKE_DOCKER_MOUNTED=str(mounted)),
+                               capture_output=True, text=True, timeout=60)
+    finally:
+        if locked.exists():
+            locked.chmod(0o700)
+    assert other.returncode == 0, other.stderr
+    last = other.stdout.strip().splitlines()[-1]
+    assert f"; left: {mounted}; removed earlier lanes: " in last, last
+    assert set(last.split("; removed earlier lanes: ")[1].split()) == {str(p) for p in base_lanes + [locked]}, last
+    assert not any(p.exists() for p in base_lanes + [locked]) and not (ws / ".lanes").exists()
+    assert (mounted / "src" / "x.py").exists(), "a mounted lane is some running lane's: kept"
+    if os.geteuid() != 0:
+        assert f"run --rm --user 0:0 -v {locked}:/reap python:fake sh -c" in " ".join(log.read_text().splitlines())
+    shutil.rmtree(mounted.parent.parent)
+    # every earlier leftover gone: the line says none; a path it cannot remove is named, and still exit 0
     (ws / ".tries").mkdir()
     (ws / ".tries" / "x.log").write_text("log")
     (ws / ".tries").chmod(0o500)

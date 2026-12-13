@@ -753,8 +753,9 @@ def shardBranch(Map shard) {
 // the mutant tree and the bytecode the runs compiled into it, the unstashed trees (mutation-prep), the result copy
 // (mutation-shards) and the tries' logs (.tries), and any lane container an earlier build of this job left
 // running on the node (one this build's own label filter cannot match: a build Jenkins killed outright runs no
-// cleanup at all), and prints one line: the node, the free space of the workspace's file system, any
-// .lanes/mutation-* still left in this job's workspaces there and the earlier builds' containers it removed. What it cannot
+// cleanup at all) and any .lanes/mutation-* such a build left in this job's other workspaces there (@<n>) that no
+// running container mounts, and prints one line: the node, the free space of the workspace's file system, any
+// .lanes/mutation-* still left in this job's workspaces there and the earlier builds' containers and lanes it removed. What it cannot
 // remove it names on that line; it never fails the build. The job workspace itself goes after it
 // (cleanJobWorkspace).
 def cleanShard(String id) {

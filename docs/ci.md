@@ -986,12 +986,19 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   - every lane container an earlier build of this job left on the node, matched by the name
     `ci/jenkins-lane.sh` gives it (`ralphd-ci-<that build's tag>-...`). A build that Jenkins killed outright
     ran no cleanup of its own, and this build's labels never match that build's containers. The job runs one
-    build at a time, so a container with another build number belongs to no running build.
+    build at a time, so a container with another build number belongs to no running build;
+  - every other `.lanes/mutation-*` in this job's workspaces on the node, this one and its `@<n>` siblings.
+    A build that Jenkins killed outright leaves its lanes in whatever allocation it had, and no later node block
+    returns to that allocation to remove them. One shard runs on a node at a time and every node block removes
+    its own workspace, so such a lane belongs to no running stage. A lane that a running container still mounts
+    (`docker ps --filter volume=<path>`), or one docker cannot answer for, is kept and named all the same. A lane
+    the agent's account cannot remove is handed back first by a root container of the pinned image, as
+    `ci/jenkins-reap.sh` does for the workspace.
 
   Then it prints one line: `ralphd shard cleanup: <id> on <node>: <free>G free on the workspace's file system;
   left: none`. Where `none` stands, the line lists instead each `.lanes/mutation-*` still left in this job's
   workspaces on that node. The earlier builds' containers it removed follow after `removed earlier builds'
-  containers:`. Anything the cleanup cannot remove is named after `could not remove:`: a path, `container(<name>)`
+  containers:`, and the earlier lanes it removed after `removed earlier lanes:`. Anything the cleanup cannot remove is named after `could not remove:`: a path, `container(<name>)`
   for an earlier build's container, or `containers(<label>)` and `volumes(<label>)` when docker still lists one
   under a lane label after the removal (whatever its `rm` answered), or cannot list them. The cleanup never fails the build. The job workspace itself is removed after it, as for every node block.
   Every lane of the build, Prepare's included, also removes its own containers by its labels when its step
