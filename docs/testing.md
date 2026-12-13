@@ -834,13 +834,16 @@ that enumerated them one at a time: Hypothesis chooses the order and the argumen
 the state is the specification each step is checked against. `hypothesis` is pinned (`==`) in
 `pyproject.toml`'s `dev` extra, so the wheelhouse holds exactly that version. The petition lifecycle
 (`tests/component/judges/test_petition_lifecycle_machine.py`: file once per obligation, adjudicate at
-most once, every reader agrees with the file) is the first.
+most once, every reader agrees with the file) and the spend cap ladder
+(`tests/component/spend/test_spend_cap_ladder_machine.py`: the layers resolve weakest first, a budget
+request sets, tops up or removes a cap, the first spent cap follows the fixed order, a resume names every
+spent cap, a cap warns once at 80 % per approach and per amount) are the two machines.
 
 A property test is deterministic. Its `settings` set `derandomize=True`, so the seed derives from the
 test's own source and is the same on every host and in every CI lane, and `database=None`, so no
 counterexample hides in a per-host directory. A counterexample that shrinks out of a run is saved as an
 explicit `@example` (or as a named sequence the machine replays) in the same commit that fixes it, and
-each machine carries a test that plants one illegal transition and expects the machine to fail.
+each machine carries a test that plants one wrong transition (or rung) and expects the machine to fail.
 
 ## Verifying a task: `ci/verify-task`
 

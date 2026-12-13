@@ -131,12 +131,6 @@ def test_a_warning_is_not_repeated_by_a_supervisor_that_resumes_the_run(tmp_path
     assert len(_events(again, "spend.warning")) == 1
 
 
-def test_a_raised_cap_warns_again_at_its_new_80_percent():
-    cap = spend_caps.SpentCap("worker", "overall", 1.0, 0.9)
-    raised = spend_caps.SpentCap("worker", "overall", 2.0, 1.7)
-    assert (spend_caps.warning_key(cap, 1) != spend_caps.warning_key(raised, 1))
-
-
 def test_a_live_iteration_that_reaches_80_percent_warns_before_it_ends():
     told: list = []
     watch = spend_caps.SpendWatch(

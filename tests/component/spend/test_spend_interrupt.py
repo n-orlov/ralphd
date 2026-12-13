@@ -240,35 +240,25 @@ def test_a_cap_crossed_on_the_third_message_stops_the_iteration_after_it(
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_the_interrupt_event_carries_the_hat_level_cap_spend_and_overshoot(
         fake_spawn, tmp_path, harness):
-    stream = _stream(harness, 4, claim_last=False)
-    runner = _runner(harness, tmp_path, fake_spawn.wrapper(stream, linger=True))
-    events: list[dict] = []
-    # $0.10 of the worker's cap is already spent: $0.10 + 3 x $0.40 = $1.30
-    _run(runner, tmp_path, harness,
-         _watch(events, _caps(overall={"worker": 1.0}),
-                prior={"overall": {"worker": 0.1}}))
-    assert len(events) == 1
-    event = events[0]
-    assert event["type"] == "spend.interrupted"
-    assert event["hat"] == "worker" and event["level"] == "overall"
-    assert event["cap"] == 1.0
-    assert event["spend"] == pytest.approx(1.3)
-    assert event["overshoot"] == pytest.approx(0.3)
-
-
-@pytest.mark.parametrize("harness", HARNESSES)
-def test_a_per_approach_and_a_total_cap_interrupt_with_their_own_level_and_hat(
-        fake_spawn, tmp_path, harness):
-    stream = _stream(harness, 4, claim_last=False)
-    events: list[dict] = []
-    runner = _runner(harness, tmp_path, fake_spawn.wrapper(stream, linger=True))
-    _run(runner, tmp_path, harness,
-         _watch(events, _caps(per_approach={"total": 1.0}),
-                prior={"per_approach": {"total": 0.5}}))
-    (event,) = events
-    assert (event["hat"], event["level"], event["cap"]) == ("total", "per_approach", 1.0)
-    assert event["spend"] == pytest.approx(1.3)
-    assert event["overshoot"] == pytest.approx(0.3)
+    # (checkpoint, caps, prior spend, expected (hat, level, cap, spend, overshoot))
+    cases = [
+        # $0.10 of the worker's cap is already spent: $0.10 + 3 x $0.40 = $1.30
+        ("an overall hat cap", _caps(overall={"worker": 1.0}),
+         {"overall": {"worker": 0.1}}, ("worker", "overall", 1.0, 1.3, 0.3)),
+        ("a per-approach total cap", _caps(per_approach={"total": 1.0}),
+         {"per_approach": {"total": 0.5}}, ("total", "per_approach", 1.0, 1.3, 0.3)),
+    ]
+    for name, caps, prior, (hat, level, cap, spend, overshoot) in cases:
+        runner = _runner(harness, tmp_path, fake_spawn.wrapper(
+            _stream(harness, 4, claim_last=False), linger=True))
+        events: list[dict] = []
+        _run(runner, tmp_path, harness, _watch(events, caps, prior=prior))
+        assert len(events) == 1, name
+        event = events[0]
+        assert event["type"] == "spend.interrupted", name
+        assert (event["hat"], event["level"], event["cap"]) == (hat, level, cap), name
+        assert event["spend"] == pytest.approx(spend), name
+        assert event["overshoot"] == pytest.approx(overshoot), name
 
 
 # -- a stream that stays under the cap ----------------------------------------
