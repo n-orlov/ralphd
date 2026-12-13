@@ -15,7 +15,10 @@ CONFTEST = (
     "import sys\n"
     f"sys.path.insert(0, {str(REPO)!r})\n"
     "from tests.conftest import hermetic_environment, pytest_runtest_makereport  # noqa: F401\n")
-BASE = ["-p", "no:cacheprovider", "-p", "no:xdist", "-p", "no:rerunfailures"]
+# `hypothesispytest` is off in the planted session: its first import compiles the package's modules, a
+# write under site-packages that the unit boundary refuses in a unit test's own process.
+BASE = ["-p", "no:cacheprovider", "-p", "no:xdist", "-p", "no:rerunfailures",
+        "-p", "no:hypothesispytest"]
 
 
 def run_planted(pytester, where: str, body: str):
