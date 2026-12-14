@@ -70,4 +70,10 @@ def test_scenarios_at_once_on_one_worker_hold_one_label_each(l2_stack):
         assert {sc.worker for sc in at_once.scenarios} == {"worker-1"}
         held = at_once.scenarios[0].observed()["worker_labels"]
         assert held == sorted(sc.ns for sc in at_once.scenarios), "both labels, on the one worker"
+        for sc in at_once.scenarios:
+            seen = sc.observed()
+            assert seen["worker"] == sc.worker
+            assert seen["event_run_ids"] == [sc.id], "the run's events name its own id only"
+            assert seen["repo_ids"] == [sc.id], "the repo holds its own commits only"
+            assert any(c.startswith(f"{sc.id}: task") for c in seen["commits"])
 

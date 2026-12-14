@@ -1,5 +1,7 @@
-"""L2 concurrency (PRD D.5) and the fault proxy (PRD D.1): scenarios share one stack, and a fault
-set on one scenario's route reaches that scenario alone. Real stack, real controller, mockagent."""
+"""The fault proxy on a shared stack (PRD D.1, D.5): a fault set on one scenario's route reaches that
+scenario alone while the other's job runs to `succeeded`. Real stack, real controller, mockagent.
+Two scenarios at once keeping their own labels, events and repo are owned by the gate's overlap
+nodes in tests/e2e/test_l2_scenarios_docker.py."""
 
 from __future__ import annotations
 
@@ -10,25 +12,6 @@ import pytest
 from ralphd.testing.l2 import RouteFault
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient]
-
-
-@pytest.mark.parametrize("workers", [("worker-1", "worker-2"), ("worker-1", "worker-1")],
-                         ids=["two-workers", "one-worker"])
-def test_scenarios_a_and_b_at_once_see_only_their_own_labels_repo_and_records(l2_stack, workers):
-    with l2_stack.scenario(worker=workers[0]) as a, l2_stack.scenario(worker=workers[1]) as b:
-        with ThreadPoolExecutor(2) as ex:
-            runs = list(ex.map(lambda s: s.submit("happy"), (a, b)))
-        for run in runs:
-            run.expect(state="succeeded")
-        assert l2_stack.crosstalk([a, b]) == []
-        for s in (a, b):
-            seen = s.observed()
-            assert s.ns in seen["worker_labels"]
-            assert seen["worker"] == s.worker
-            assert seen["event_run_ids"] == [s.id], "the run's own events name its own id"
-            assert seen["repo_ids"] == [s.id], "the repo holds its own commits"
-            assert any(c.startswith(f"{s.id}: task") for c in seen["commits"])
-    assert l2_stack.peak >= 2
 
 
 def test_a_fault_on_scenario_a_route_reaches_a_and_b_completes_undisturbed(l2_stack):

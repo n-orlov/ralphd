@@ -1285,7 +1285,8 @@ others run in the full matrix. It is set by hand, together with the e2e layer, a
   scenario first and releases the submits through a barrier, so `in_flight_peak` and
   `stack.peak` both read the number of scenarios), each ending in the state its scenario file
   names with `crosstalk` empty and only its own repo commits and, for a happy run, only its own
-  run id in its events; and two happy scenarios on `worker-1` that each hold their own `ns` label.
+  run id in its events; and two happy scenarios on `worker-1` that each hold their own `ns` label
+  and see only their own run id in their events and their own commits in their repo.
   `overlapping` refuses more names than the bound and never starts a stack of its own. A scenario
   over `RALPHD_L2_CONCURRENCY` waiting for a free slot, with `stack.peak` never above the bound, is
   owned by `tests/component/distributed/test_l2_scenario.py` on a fake daemon, not by an e2e node;
@@ -1336,9 +1337,10 @@ lane references one):
   `tests/component/docs/test_host_like_dev_layout_mechanics.py`, with the script's install
   recorded by a stub interpreter instead of performed.
 
-`tests/e2e/test_l2_concurrency_docker.py` (full matrix) runs two scenarios at once, on two workers
-and on one, and checks `crosstalk` and each scenario's own events and repo, and it sets a fault on
-scenario A's route while B's job runs and finds A faulted and B finished `succeeded`.
+The gate's two overlap nodes in `tests/e2e/test_l2_scenarios_docker.py` run scenarios at once, on
+separate workers and on one, and check `crosstalk` and each scenario's own labels, events and repo.
+`tests/e2e/test_l2_concurrency_docker.py` (full matrix) sets a fault on scenario A's route while
+B's job runs and finds A faulted and B finished `succeeded`.
 `tests/component/distributed/test_l2_scenario.py` covers the same objects against the fake daemon
 and real loopback sockets: two routes of the proxy in each mode, the scenario's own id, label,
 repo and deadline, the bound, `crosstalk` over planted foreign data, and `overlapping` (every submit
