@@ -388,31 +388,50 @@ CHECKPOINTS = {
 }
 
 
-def _replay(steps, *, separated=True):
+def _replay(name, steps, *, separated=True):
+    """Replay one named checkpoint, checking every invariant after each step. Whatever goes wrong -- an
+    invariant, a rule's own assertion, an exception out of the hand-off, the teardown -- is re-raised as an
+    `AssertionError` that names the checkpoint, the step and the engine's boundary, so a failure reads
+    `checkpoint '<name>' ...` before any detail of the machine."""
+    where = f"checkpoint {name!r} on {'a separated engine' if separated else 'an engine with no boundary'}"
     machine = UidHandoff()
+    at = "setup"
     try:
-        if not separated:
-            machine.the_engine_gains_or_loses_its_boundary(False)
-        for step in steps:
-            {OPEN: machine.open_a_window, CLOSE: machine.close_the_innermost_window,
-             RAISE: machine.close_the_innermost_window_on_an_exception}[step]()
-            machine.the_effective_uid_is_root_exactly_while_a_window_is_open_on_a_separated_engine()
-            machine.a_window_yields_true_exactly_when_the_engine_has_a_boundary()
-            machine.only_the_outermost_window_changes_a_uid()
-    finally:
-        machine.teardown()
+        try:
+            if not separated:
+                machine.the_engine_gains_or_loses_its_boundary(False)
+            for n, step in enumerate(steps, 1):
+                at = f"step {n} ({step})"
+                {OPEN: machine.open_a_window, CLOSE: machine.close_the_innermost_window,
+                 RAISE: machine.close_the_innermost_window_on_an_exception}[step]()
+                machine.the_effective_uid_is_root_exactly_while_a_window_is_open_on_a_separated_engine()
+                machine.a_window_yields_true_exactly_when_the_engine_has_a_boundary()
+                machine.only_the_outermost_window_changes_a_uid()
+            at = "teardown"
+        finally:
+            machine.teardown()
+    except Exception as exc:
+        raise AssertionError(f"{where}, {at}: {type(exc).__name__}: {exc}") from exc
     return machine
 
 
+def _check_checkpoint(name, steps):
+    """One checkpoint on a separated engine (every window pair a raise and a restore) and on one with no
+    boundary (no uid changes at any depth); every assertion names the checkpoint."""
+    machine = _replay(name, steps)
+    assert machine.layer.euid == AGENT_UID, f"checkpoint {name!r}: the agent uid is not back after the last exit"
+    assert machine.layer.calls == [(0, 0, 0), (0, AGENT_UID, 0)] * machine.outermost, \
+        f"checkpoint {name!r}: not one raise and one restore per outermost window: {machine.layer.calls}"
+    unbounded = _replay(name, steps, separated=False)
+    assert unbounded.layer.calls == [] and unbounded.layer.getresuid() == UNPRIVILEGED, \
+        f"checkpoint {name!r}: an engine with no boundary changed a uid: {unbounded.layer.calls}"
+
+
 def test_every_checkpoint_keeps_the_hand_off_and_the_model_in_step():
-    """Each named checkpoint is replayed on a separated engine (every window pair a raise and a restore) and
-    on one with no boundary (no uid changes at any depth); a failure names the checkpoint."""
+    """Each named checkpoint is replayed on a separated engine and on one with no boundary; a failure names
+    the checkpoint (the plant test below proves it does)."""
     for name, steps in CHECKPOINTS.items():
-        machine = _replay(steps)
-        assert machine.layer.euid == AGENT_UID, name
-        assert machine.layer.calls == [(0, 0, 0), (0, AGENT_UID, 0)] * machine.outermost, name
-        unbounded = _replay(steps, separated=False)
-        assert unbounded.layer.calls == [] and unbounded.layer.getresuid() == UNPRIVILEGED, name
+        _check_checkpoint(name, steps)
 
 
 # --- plants: a wrong hand-off must fail the machine -----------------------------------------
@@ -452,11 +471,23 @@ PLANTS = {
 
 
 def test_a_planted_wrong_hand_off_fails_the_machine():
+    """Each plant fails the generated machine, and fails at least one named checkpoint with a message that
+    begins with that checkpoint's name."""
     for plant, wrong in PLANTS.items():
         with mock.patch.object(privsep, "root_for_write", _hand_off(**wrong)):
             try:
                 # No shrinking: a plant only has to be found. Hypothesis reports distinct failures as a group.
                 run_state_machine_as_test(UidHandoff, settings=settings(PINNED, phases=[Phase.generate]))
             except (AssertionError, ExceptionGroup):
-                continue
-        pytest.fail(f"the machine did not find the planted wrong hand-off: {plant}")
+                pass
+            else:
+                pytest.fail(f"the machine did not find the planted wrong hand-off: {plant}")
+        caught = []
+        for name, steps in CHECKPOINTS.items():
+            with mock.patch.object(privsep, "root_for_write", _hand_off(**wrong)):
+                try:
+                    _check_checkpoint(name, steps)
+                except AssertionError as exc:
+                    assert str(exc).startswith(f"checkpoint {name!r}"), (plant, name, str(exc))
+                    caught.append(name)
+        assert caught, f"no named checkpoint caught the planted wrong hand-off: {plant}"
