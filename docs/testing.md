@@ -476,9 +476,13 @@ the corpus, so the guard reports a repeat that two earlier calls made before it
 ran, not only one made inside its own run. A parse that bypasses the cache, one
 helper that two cached parses both run on the same section or line list, a
 second line split of a document and a line-based extractor run twice on the
-shared list are all reported. The command-surface tests hold the guard to
-each of them on planted corpora, and to the one split of SPEC.md and
-`docs/cli.md` across every clause of the surface. A statement a
+shared list are all reported. A document that a test of the family reads from
+disk itself (`Path.read_text`, `read_bytes` or `open` on README.md, SPEC.md or a
+docs/*.md, by anything but `Corpus.text`) is reported too: `repeated_work` names
+the document and the count, and the autouse fixture fails the test that made the
+read, so a document is only ever read through the session `corpus`. The
+command-surface tests hold the guard to each of them on planted corpora, and to
+the one split of SPEC.md and `docs/cli.md` across every clause of the surface. A statement a
 document makes is a `Clause`: an id, the documents it reads, a check that returns
 the ways the statement is false, and (where an edit can break it) the edit that
 breaks it. Each module holds one parametrised test that runs every clause of one

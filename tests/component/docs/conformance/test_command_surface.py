@@ -38,7 +38,8 @@ from ralphd.cli.main import RUN_SORT_KEYS, build_parser
 from tests.conftest import RALPHCTL
 from tests.doc_corpus import (
     REPO_ROOT, Clause, Corpus, append, assert_clause, drift_failures,
-    drop_lines, ids, observing, repeated_work, replace,
+    capturing_stray_reads, drop_lines, ids, observing, repeated_work, replace,
+    stray_reads,
 )
 
 CLI_DOC = "docs/cli.md"
@@ -858,6 +859,54 @@ def test_each_document_is_read_and_parsed_once(corpus):
         _run_label_only_cleanups(cached.lines("README.md"))
     assert any(f.startswith("README.md lines handed to _run_label_only_cleanups 2")
                for f in repeated_work([], cached))
+    _a_document_read_outside_the_corpus_is_reported()
+
+
+def _own_read_text(_c: Corpus) -> list[str]:
+    (REPO_ROOT / SPEC).read_text(encoding="utf-8")
+    return []
+
+
+def _own_read_bytes(_c: Corpus) -> list[str]:
+    (REPO_ROOT / CLI_DOC).read_bytes()
+    return []
+
+
+def _own_open(_c: Corpus) -> list[str]:
+    with (REPO_ROOT / "README.md").open(encoding="utf-8") as handle:
+        handle.read()
+    return []
+
+
+def _own_read_of_code(_c: Corpus) -> list[str]:
+    (REPO_ROOT / "tests" / "doc_corpus.py").read_text(encoding="utf-8")
+    return []
+
+
+def _a_document_read_outside_the_corpus_is_reported() -> None:
+    """A conformance module that reads SPEC.md, README.md or a docs/*.md itself
+    (`read_text`, `read_bytes`, `open`) instead of through the session corpus is
+    named by the parse-once guard (`test_each_document_is_read_and_parsed_once`, which runs this), the document and the count; a read of code
+    is not a document read, and a read the corpus made is not stray."""
+    before = stray_reads()
+    corpus = Corpus(overrides={SPEC: _PLANTED_SPEC})
+    for read, document in ((_own_read_text, SPEC), (_own_read_bytes, CLI_DOC),
+                           (_own_open, "README.md")):
+        found = repeated_work([Clause("planted.reads-itself", (document,), read)], corpus)
+        assert f"{document} read from disk outside the corpus 2 times" in found, (
+            read.__name__, found)
+    found = repeated_work([Clause("planted.reads-code", (SPEC,), _own_read_of_code)], corpus)
+    assert not [f for f in found if "outside the corpus" in f], found
+    through_the_corpus = Corpus()
+    found = repeated_work(
+        [Clause("planted.reads-through-the-corpus", (SPEC,),
+                lambda c: [] if c.text(SPEC) else ["x"])], through_the_corpus)
+    assert not [f for f in found if "outside the corpus" in f], found
+    # a guard's own plant is not left on the session's tally
+    assert stray_reads() == before
+    with capturing_stray_reads() as seen, observing():
+        _own_read_text(corpus)
+    assert seen == {SPEC: 1} and stray_reads() == before
 
 
 # --------------------------------------------------------------------------
