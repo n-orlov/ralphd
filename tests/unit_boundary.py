@@ -748,6 +748,20 @@ def _at(*pairs):
     return lambda args: [(args[p], None if d is None else args[d]) for p, d in pairs]
 
 
+def _is_coverage_data(raw: str) -> bool:
+    """coverage.py's own data file: the file `COVERAGE_FILE` names, or one of the per-process files
+    next to it (`<name>.<host>.<pid>.<suffix>`). A run with per-test contexts (`--cov-context=test`,
+    the mutation test map) switches context from inside every test, which connects the database there;
+    that write belongs to the measuring tool, not to the test, so it is not the test's to answer for.
+    Any other path beside it is still judged."""
+    named = os.environ.get("COVERAGE_FILE")
+    if not named:
+        return False
+    base = os.path.realpath(named)
+    real = os.path.realpath(raw)
+    return real == base or (real.startswith(base + ".") and os.sep not in real[len(base):])
+
+
 def _audit_sqlite(guard: _Guard, event: str, args: tuple, caller) -> None:
     """`sqlite3.connect` creates its database file: judged like an open for writing. An
     in-memory database touches no file, and a `file:` URI is judged by its path."""
@@ -761,6 +775,8 @@ def _audit_sqlite(guard: _Guard, event: str, args: tuple, caller) -> None:
         raw = raw[len("//localhost"):] if raw.startswith("//localhost/") else raw
         raw = raw[2:] if raw.startswith("///") else raw
     if raw in ("", ":memory:"):
+        return
+    if _is_coverage_data(raw):
         return
     guard.check_write("sqlite3.connect", [(raw, None)], True, False)
 

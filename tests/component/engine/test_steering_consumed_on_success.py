@@ -49,6 +49,7 @@ from ralphd.engine.state import (STEERING_APPLIED, STEERING_CONSUMED_FILE,
                                  STEERING_PENDING, RunDir, steering_entries)
 from tests.conftest import RALPHCTL
 from tests.conftest import supervisor_with_runner
+from tests.event_wait import scaled
 
 NOTE = "Stop rewriting the tests; fix the runner instead.\n"
 
@@ -395,7 +396,7 @@ def _steer_list(registry: Path, run_id: str) -> list[str]:
     import subprocess
     res = subprocess.run([str(RALPHCTL), "steer", run_id, "--list"],
                          env={**os.environ, "RALPHD_REGISTRY": str(registry)},
-                         capture_output=True, text=True, timeout=60)
+                         capture_output=True, text=True, timeout=scaled(60))
     assert res.returncode == 0, (res.stdout, res.stderr)
     return res.stdout.splitlines()
 

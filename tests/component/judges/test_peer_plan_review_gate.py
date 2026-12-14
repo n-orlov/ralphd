@@ -61,6 +61,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import make_supervisor
+from tests.event_wait import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLAN_REVIEW_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "plan_review.md"
@@ -194,45 +195,32 @@ def test_every_hat_including_plan_review_has_exactly_one_schema():
     assert "plan_review" in contracts.hats_with_schemas()
 
 
-def test_an_approved_payload_validates():
-    assert contracts.validate_payload("plan_review", {"verdict": "approved"}) == []
+# Every payload the plan_review hat's schema is checked against, one case per checkpoint: what the schema
+# alone accepts, and what only the semantic report check refuses (a `objected` verdict with no reason).
+PLAN_REVIEW_SCHEMA_CASES = [
+    pytest.param({"verdict": "approved"}, True, id="approved-validates"),
+    pytest.param({"verdict": "objected", "reason": "missing a requirement"}, True, id="objected-with-a-reason-validates"),
+    pytest.param({"verdict": "objected"}, True, id="objected-with-no-reason-passes-the-schema"),
+    pytest.param({"reason": "x"}, False, id="a-payload-missing-verdict-is-rejected"),
+    pytest.param({"verdict": "approved", "task_status": "completed"}, False,
+                 id="an-extra-property-is-rejected"),
+    pytest.param({"verdict": "verified"}, False,
+                 id="an-unrecognised-verdict-value-is-rejected"),
+]
 
 
-def test_an_objected_payload_with_a_reason_validates():
-    errors = contracts.validate_payload(
-        "plan_review", {"verdict": "objected", "reason": "missing a requirement"})
-    assert errors == []
+@pytest.mark.parametrize("payload, valid", PLAN_REVIEW_SCHEMA_CASES)
+def test_the_plan_review_schema_accepts_exactly_the_documented_payloads(payload, valid):
+    assert (contracts.validate_payload("plan_review", payload) == []) is valid
 
 
-def test_an_objected_payload_with_no_reason_is_a_semantic_violation():
-    payload = {"verdict": "objected"}
-    assert contracts.validate_payload("plan_review", payload) == []
-    assert tr.plan_review_report_errors(payload) != []
-
-
-def test_an_objected_payload_with_a_blank_reason_is_a_semantic_violation():
-    payload = {"verdict": "objected", "reason": "   "}
-    assert tr.plan_review_report_errors(payload) != []
-
-
-def test_an_approved_payload_has_no_reason_requirement():
-    assert tr.plan_review_report_errors({"verdict": "approved"}) == []
-
-
-def test_a_payload_missing_verdict_is_rejected():
-    errors = contracts.validate_payload("plan_review", {"reason": "x"})
-    assert errors
-
-
-def test_an_extra_property_is_rejected():
-    errors = contracts.validate_payload(
-        "plan_review", {"verdict": "approved", "task_status": "completed"})
-    assert errors
-
-
-def test_an_unrecognised_verdict_value_is_rejected():
-    errors = contracts.validate_payload("plan_review", {"verdict": "verified"})
-    assert errors
+@pytest.mark.parametrize("payload, refused", [
+    pytest.param({"verdict": "objected"}, True, id="objected-with-no-reason"),
+    pytest.param({"verdict": "objected", "reason": "   "}, True, id="objected-with-a-blank-reason"),
+    pytest.param({"verdict": "approved"}, False, id="approved-has-no-reason-requirement"),
+])
+def test_the_plan_review_report_check_requires_a_reason_for_objected_only(payload, refused):
+    assert (tr.plan_review_report_errors(payload) != []) is refused
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +392,7 @@ def _router_decisions(root: Path) -> list[dict]:
 # guards is `_step_paused`'s `await self._gate()`, parked on the
 # `asyncio.Event` that only `POST /pause`'s `loop.pause()` clears.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _run_job(root: Path, handlers: dict, router_answer=None,
@@ -446,6 +434,12 @@ def test_gate_on_approval_path_proceeds_straight_to_worker(tmp_path):
 
 
 def test_gate_on_objection_then_revision_then_approval(tmp_path):
+    """The one owner of the objection edge: the first `plan_review` objects
+    (spending exactly one revision against approach 1), a genuine second
+    `planning` pass runs with the objection in its prompt, the second
+    `plan_review` approves, and the run reaches its ordinary
+    verified/succeeded end with every task completed. The e2e flow module
+    keeps this edge only inside its both-gates composition."""
     root = tmp_path / "run"
     sup, final_state = _run_job(
         root,
@@ -457,22 +451,30 @@ def test_gate_on_objection_then_revision_then_approval(tmp_path):
         peer_plan_review=True)
 
     agent = sup.runner
+    status = sup.run.read_status()
+    checkpoint = "objection then revision then approval"
     assert agent.phases_seen == [
         "planning", "plan_review", "planning", "plan_review", "worker",
-        "review"]
+        "review"], f"{checkpoint} [phase order]: {agent.phases_seen!r}"
     assert agent.calls == {"planning": 2, "plan_review": 2, "worker": 1,
-                           "review": 1}
-    assert final_state == "succeeded", sup.run.read_status()
+                           "review": 1}, f"{checkpoint} [call counts]: {agent.calls!r}"
+    assert (final_state, status.get("verdict")) == ("succeeded", "verified"), (
+        f"{checkpoint} [terminal state]: {final_state!r}/{status.get('verdict')!r}")
 
     # the objection's reason reached the SECOND planning attempt's prompt.
     second_planning_prompt = agent.prompts[agent.phases_seen.index(
         "planning", 1)]
     assert "the plan omits the PRD's logging requirement" in \
-        second_planning_prompt
+        second_planning_prompt, f"{checkpoint} [objection reaches re-plan]"
 
     # the revision was persisted, disk-side, for approach 1.
-    revisions = sup.run.read_status().get("planReviewRevisions")
-    assert revisions == {"1": 1}
+    assert status.get("planReviewRevisions") == {"1": 1}, (
+        f"{checkpoint} [one revision spent on approach 1]: "
+        f"{status.get('planReviewRevisions')!r}")
+
+    tasks = sup.run.read_tasks().get("tasks") or []
+    assert tasks and all(t["status"] == "completed" for t in tasks), (
+        f"{checkpoint} [every task completed]: {tasks!r}")
 
 
 def test_gate_on_revision_bound_reached_fails_open_to_worker(tmp_path):

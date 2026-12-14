@@ -181,6 +181,37 @@ def test_hub_log_tail_route_parse_work_does_not_grow_with_older_history(
     assert large_calls == small_calls
     assert large_calls < 100
 
+    # The same bound through the on-disk dead-run fallback of the same
+    # renderer, for a suffix that interleaves non-rendering events with the
+    # rendered ones.
+    # Scenario 6 (task 006, PRD P): the fixed 200-line rendered suffix
+    # itself interleaves one non-rendering `ignored` event for every
+    # visible `message_end`, one for one, rather than being preceded by
+    # unrelated filler the way scenarios 1-5 of
+    # test_collapse_state_carries_across_a_cut_mid_iteration_direct_dead_run_and_live
+    # are -- see
+    # `_assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render`.
+    _assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render(
+        monkeypatch, tmp_path)
+
+    # Scenario 6b (task cure-01-02, PRD P.1/P.5): the SAME interleaved
+    # suffix shifted by ONE trailing `ignored` event, so the retained
+    # tail's oldest line is the opaque member of the cycle -- the same
+    # 1,000,000-byte ceiling, unchanged, at the other alignment.
+    _assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render(
+        monkeypatch, tmp_path, trailing_ignored=1)
+
+    # Scenario 6c (task cure-01-02-2, PRD P.1/P.5's own materiality
+    # rule): the same shifted suffix with every OLDER, non-rendering
+    # entry padded by 500 bytes and the rendered tail untouched --
+    # review's `test_P_older_padding_cannot_buy_speculative_reads`, which
+    # measured 2,752,512 bytes for these same 200 rendered lines while a
+    # LINE-count bound held the unpadded alignment at 393,216. The bound
+    # has to be independent of the SIZE of older non-rendering history,
+    # not merely of its line count.
+    _assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render(
+        monkeypatch, tmp_path, trailing_ignored=1, older_padding=500)
+
 
 def test_bounded_tail_empty_or_non_positive_n_returns_no_lines():
     raw_text = _fixture_blob(2)
@@ -605,8 +636,10 @@ def test_collapse_state_carries_across_a_cut_mid_iteration_direct_dead_run_and_l
     same reason; task 006 of the CURRENT PRD -- PRD P, a distinct,
     later requirement that happens to share this same task number under
     a later numbering epoch -- added a sixth, again for the same reason:
-    `_assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render`).
-    Task 007 (PRD Q) added a seventh and an eighth, same reason again: a
+    `_assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render`,
+    whose three calls now run in
+    `test_hub_log_tail_route_parse_work_does_not_grow_with_older_history`
+    so that neither test nears the per-test bound). Task 007 (PRD Q) added a seventh and an eighth, same reason again: a
     RECOGNIZED-but-silent `message_end` gap (empty content, then an
     unrecognized content-item kind) between the thinking flood and the
     replaying `message_end`, reusing `_restart_iteration_lines`'s own
@@ -700,31 +733,12 @@ def test_collapse_state_carries_across_a_cut_mid_iteration_direct_dead_run_and_l
         tail_ns=(1, 2, 3, 4, 5, 6, 10, 50),
         text_occurrences=1, thinking_occurrences=1, tool_occurrences=1)
 
-    # Scenario 6 (task 006, PRD P): the fixed 200-line rendered suffix
-    # itself interleaves one non-rendering `ignored` event for every
-    # visible `message_end`, one for one, rather than being preceded by
-    # unrelated filler the way scenarios 1-5 above all are -- see
-    # `_assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render`.
-    _assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render(
-        monkeypatch, tmp_path)
-
-    # Scenario 6b (task cure-01-02, PRD P.1/P.5): the SAME interleaved
-    # suffix shifted by ONE trailing `ignored` event, so the retained
-    # tail's oldest line is the opaque member of the cycle -- the same
-    # 1,000,000-byte ceiling, unchanged, at the other alignment.
-    _assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render(
-        monkeypatch, tmp_path, trailing_ignored=1)
-
-    # Scenario 6c (task cure-01-02-2, PRD P.1/P.5's own materiality
-    # rule): the same shifted suffix with every OLDER, non-rendering
-    # entry padded by 500 bytes and the rendered tail untouched --
-    # review's `test_P_older_padding_cannot_buy_speculative_reads`, which
-    # measured 2,752,512 bytes for these same 200 rendered lines while a
-    # LINE-count bound held the unpadded alignment at 393,216. The bound
-    # has to be independent of the SIZE of older non-rendering history,
-    # not merely of its line count.
-    _assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render(
-        monkeypatch, tmp_path, trailing_ignored=1, older_padding=500)
+    # Scenarios 6, 6b and 6c (task 006, PRD P) -- the interleaved-ignored
+    # suffix -- run in
+    # `test_hub_log_tail_route_parse_work_does_not_grow_with_older_history`:
+    # their claim is that same bounded read as older history grows, and
+    # together with the scenarios here they ran within a few seconds of the
+    # 120 s per-test bound on a loaded CI lane.
 
     # Scenario 7 (task 007, PRD Q.1/Q.2): 1,000 RECOGNIZED, but silent,
     # empty-content `message_end` events sit between the thinking flood

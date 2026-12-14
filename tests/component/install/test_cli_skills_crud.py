@@ -17,6 +17,9 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import call_ralphctl_in_process
+from tests.covers import covers
+
+pytestmark = covers("SPEC §6.5")
 
 
 def _in_process_ralphctl(run, capsys):

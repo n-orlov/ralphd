@@ -21,8 +21,6 @@ from tests.component.spend.test_spend_provider_compat_039 import SPEND_039, _wri
 from ralphd.cli.ui_server import cost_view, run_detail
 from ralphd.engine.state import RunDir
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 LEVEL_KEY = {"overall": "overall", "per_approach": "approaches"}
 
 

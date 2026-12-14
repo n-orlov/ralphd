@@ -1,0 +1,1 @@
+hudson.remoting.ChannelClosedException: Channel "hudson.remoting.Channel@1:agent-1": Remote call on agent-1 failed. The channel is closing down or has closed down

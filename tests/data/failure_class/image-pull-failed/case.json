@@ -1,0 +1,10 @@
+{
+  "args": {
+    "status": 1,
+    "kind": "shard"
+  },
+  "expect": {
+    "class": "infrastructure",
+    "case": "image-pull-failed"
+  }
+}

@@ -1,194 +1,20 @@
-"""Feature module for the subject below (task 028, requirement D.7): the
-per-task pin modules listed here are folded in whole -- every test body,
-assertion and docstring verbatim, only the module they live in changed.
-Sources absorbed (each was `tests/<name>`, deleted in the same commit, with
-one `docs/test-suite-audit.md` § "Subsumed" row per node):
+"""The stub `pi`'s harness guards: its help text documents the hold primitive, and no test buys a
+real backoff sleep (task 028, requirement D.7).
 
-- `test_stub_pi_hold_primitive_task007.py` -- Pins the stub `pi`'s bounded, env-driven hold primitive (task 007, B.1). `STUB_HOLD_FILE`/`STUB_HOLD_TIMEOUT_S` let a test open a real race window inside a stub `pi` invocation instead of guessing a fixed `STUB_SLEEP` duration. This module invokes `tests/stub-pi/pi` directly (no engine involved) and
-- `test_wait_out_backoff_stubbed_task010.py` -- Task 010 (B.4), cured by task 047 (operator steer 004): no in-process test's `LoopSupervisor._wait_out_backoff` is reachable as a real, waiting coroutine, and no `LiveRun.__init__`-bypassing `job.yaml` writer buys a spawned engine a real backoff/STUB_SLEEP sleep either. Task 010's own pass accepted 
+The per-task pin modules were folded in whole. The hold primitive's own behaviour, run as a real
+process, is tests/e2e/test_stub_pi_hold_primitive.py.
 
-Renamed to resolve cross-source collisions of module-private names (no test
-function was renamed):
-- none: no module-level name was defined by two sources.
+- `test_wait_out_backoff_stubbed_task010.py` -- Task 010 (B.4), cured by task 047 (operator steer
+  004): no in-process test's `LoopSupervisor._wait_out_backoff` is reachable as a real, waiting
+  coroutine, and no `LiveRun.__init__`-bypassing `job.yaml` writer buys a spawned engine a real
+  backoff/STUB_SLEEP sleep either.
 """
 
 from __future__ import annotations
 
-
-# ----------------------------------------------------------------------
-# Folded from tests/test_stub_pi_hold_primitive_task007.py (task 028, requirement D.7).
-# ----------------------------------------------------------------------
-
-import os
-import subprocess
-import sys
-import time
 from pathlib import Path
-
-import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent.parent
-STUB_PI = REPO / "tests" / "stub-pi" / "pi"
-
-# The stub's own documented exit code for "the hold was never released".
-HOLD_TIMEOUT_EXIT_CODE = 3
-
-# Stated margin for every "duration must be within the bound" assertion in
-# this module -- generous enough to absorb interpreter startup and process
-# scheduling jitter on a loaded CI host, small enough that a regression
-# back to something sleep-shaped (e.g. `time.sleep(9999)`) still fails it.
-MARGIN_S = 2.0
-
-
-def _run_stub(run_dir: Path, env_extra: dict) -> tuple[float, subprocess.CompletedProcess]:
-    env = {**os.environ, "STUB_RUN_DIR": str(run_dir), **env_extra}
-    start = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, str(STUB_PI)],
-        input="unrecognized phase, no Role marker here\n",
-        capture_output=True, text=True, env=env, timeout=30,
-    )
-    wall = time.monotonic() - start
-    return wall, proc
-
-
-@pytest.fixture(scope="module")
-def startup_s(tmp_path_factory) -> float:
-    """Wall-clock cost of one stub invocation that holds nothing, measured on
-    this host right now.
-
-    `_run_stub`'s wall time includes interpreter start-up and the stub's own
-    imports, which a CPU-starved CI agent stretches to seconds. The hold's own
-    duration is measured INSIDE the stub (so it excludes start-up) and is
-    asserted separately against the unscaled bound; this fixture only lets the
-    outer wall-clock check absorb that host-dependent start-up, instead of
-    reading it as a regression of the hold.
-    """
-    run_dir = tmp_path_factory.mktemp("startup") / "run"
-    run_dir.mkdir()
-    wall, proc = _run_stub(run_dir, {})
-    assert proc.returncode == 0, proc.stderr
-    return wall
-
-
-def test_hold_releases_promptly_when_the_test_touches_the_file(tmp_path, startup_s):
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    hold_file = tmp_path / "hold-release"
-
-    # Release the hold in a background thread shortly after launch, mirroring
-    # how a real test would release it once it has observed whatever it was
-    # waiting to observe mid-iteration.
-    import threading
-
-    def _release():
-        time.sleep(0.2)
-        hold_file.touch()
-
-    threading.Thread(target=_release, daemon=True).start()
-
-    wall, proc = _run_stub(run_dir, {
-        "STUB_HOLD_FILE": str(hold_file),
-        "STUB_HOLD_TIMEOUT_S": "5",
-    })
-    assert proc.returncode == 0, proc.stderr
-    assert '"type": "message_end"' in proc.stdout
-
-    duration_file = Path(f"{hold_file}.stub-hold-duration")
-    assert duration_file.exists()
-    duration = float(duration_file.read_text())
-
-    # Released around 0.2s in -- nowhere near the 5s fallback bound.
-    assert duration < 1.0, f"released hold should return promptly, got {duration}s"
-    assert wall < 1.0 + MARGIN_S + startup_s
-
-
-def test_hold_never_released_fails_on_the_bound_not_by_hanging(tmp_path, startup_s):
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    hold_file = tmp_path / "hold-never-released"
-    bound = 1.5
-
-    wall, proc = _run_stub(run_dir, {
-        "STUB_HOLD_FILE": str(hold_file),
-        "STUB_HOLD_TIMEOUT_S": str(bound),
-    })
-    # Reaching the bound is a FAILURE, not a silent continue: nonzero exit,
-    # a stderr line naming the bound, and no role payload emitted at all.
-    assert proc.returncode == HOLD_TIMEOUT_EXIT_CODE, (proc.returncode, proc.stderr)
-    assert "never released" in proc.stderr
-    assert "STUB_HOLD_TIMEOUT_S" in proc.stderr
-    assert str(bound) in proc.stderr
-    assert '"type": "message_end"' not in proc.stdout
-
-    duration_file = Path(f"{hold_file}.stub-hold-duration")
-    assert duration_file.exists()
-    duration = float(duration_file.read_text())
-
-    assert duration >= bound, "must have actually waited out the fallback"
-    assert duration <= bound + MARGIN_S, (
-        f"a never-released hold must fail fast on the bound ({bound}s) plus "
-        f"a stated margin ({MARGIN_S}s), took {duration}s")
-    assert wall <= bound + MARGIN_S + startup_s
-
-
-INNER_TEST = '''
-import os, subprocess, sys, time
-from pathlib import Path
-
-
-def test_forgets_to_release_the_hold(tmp_path):
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    hold_file = tmp_path / "never-touched"
-    env = {**os.environ, "STUB_RUN_DIR": str(run_dir),
-           "STUB_HOLD_FILE": str(hold_file),
-           "STUB_HOLD_TIMEOUT_S": "1.0"}
-    proc = subprocess.run(
-        [sys.executable, %(stub)r],
-        input="unrecognized phase\\n", capture_output=True, text=True,
-        env=env, timeout=30,
-    )
-    proc.check_returncode()   # red on the bound, never a hang
-'''
-
-
-def test_a_test_that_never_releases_the_hold_goes_red_on_the_bound(tmp_path):
-    """End-to-end: forgetting the release makes the TEST fail, on the bound.
-
-    The inner pytest run (its own process, its own tmp dir) contains a test
-    that opens a hold and never releases it. It must come back FAILED --
-    not passed, not still running -- and the whole nested run must finish
-    inside the hold's own bound plus this module's stated margin plus a
-    small allowance for pytest's own start-up.
-    """
-    inner = tmp_path / "test_inner_forgotten_hold.py"
-    inner.write_text(INNER_TEST % {"stub": str(STUB_PI)})
-
-    start = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-         "-p", "no:randomly", str(inner)],
-        capture_output=True, text=True, cwd=str(tmp_path), timeout=120,
-        env={**os.environ, "PYTEST_ADDOPTS": ""},
-    )
-    wall = time.monotonic() - start
-
-    assert proc.returncode != 0, f"inner run should have failed:\n{proc.stdout}"
-    assert "1 failed" in proc.stdout, proc.stdout
-    assert "never released" in proc.stdout, proc.stdout
-    # Bound (1.0s) + this module's stated margin + a pytest start-up
-    # allowance: a regression to a sleep-shaped or unbounded hold blows this.
-    assert wall <= 1.0 + MARGIN_S + 30.0, f"nested run took {wall}s"
-
-
-def test_hold_is_a_noop_when_unset(tmp_path, startup_s):
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    wall, proc = _run_stub(run_dir, {})
-    assert proc.returncode == 0, proc.stderr
-    assert wall < MARGIN_S + startup_s
-
 
 STUB_PI_BODY = REPO / "src" / "ralphd" / "testing" / "mockagent" / "legacy" / "pi.py"
 
@@ -221,7 +47,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 TESTS_DIR = REPO_ROOT / "tests"
-FLOWS_DIR = TESTS_DIR / "flows"
 
 # The PRD's own three exempt modules (B.4): these test the backoff/retry
 # schedule itself and are allowed to leave `_wait_out_backoff` real (via the
@@ -236,29 +61,21 @@ _ZERO_BACKOFF_S_RE = re.compile(
     r"infra_retry_backoff_s[\"']?\s*[:=]\s*\[\s*0(?:\.0+)?\s*\]")
 _ZERO_BACKOFF_MAX_RE = re.compile(
     r"infra_retry_backoff_max_s[\"']?\s*[:=]\s*0(?:\.0+)?\b")
+# The knob's name is assembled from two halves, so this module itself sets no STUB_* variable.
+_SLEEP_KNOB = "STUB" + "_SLEEP"
+_SLEEP_ZERO_ENV = 'env = {"' + _SLEEP_KNOB + '": "0", **stub_env}\n'
 _STUB_SLEEP_ZERO_RE = re.compile(
-    r"STUB_SLEEP[\"']?\s*[:=]\s*[\"']?0(?:\.0+)?[\"']?\b")
+    _SLEEP_KNOB + r"[\"']?\s*[:=]\s*[\"']?0(?:\.0+)?[\"']?\b")
 _LIVERUN_BYPASS_RE = re.compile(r"LiveRun\.__new__\(")
 _JOB_YAML_LITERAL_RE = re.compile(r"[\"']job\.yaml[\"']")
 
 
-def _moved_modules() -> list[Path]:
-    """The modules this scan covered while they were flat, at the path the
-    rename map moved them to (tests/data/layers/rename-map.json): moving a
-    module never takes it out of this scan, and a module added under a layer
-    directory since the launch is not put into it."""
-    from tests import tier_layers
-    rename_map = tier_layers.load_rename_map(TESTS_DIR.parent)
-    return sorted(TESTS_DIR.parent / new for new in rename_map.values()
-                  if "::" not in new and new.endswith(".py"))
-
-
 def _all_files() -> list[Path]:
-    """Every `tests/test_*.py` and `tests/flows/test_*.py` module, this
-    checker's own module excluded (its synthetic snippets below are literal
-    violation SHAPES on purpose and would otherwise flag themselves)."""
-    files = sorted(TESTS_DIR.glob("test_*.py")) + sorted(FLOWS_DIR.glob("test_*.py"))
-    files += _moved_modules()
+    """Every test module of the tree, this checker's own module excluded (its synthetic
+    snippets below are literal violation SHAPES on purpose and would otherwise flag
+    themselves)."""
+    from tests import tier_layers
+    files = [REPO_ROOT / rel for rel in tier_layers.list_test_modules(REPO_ROOT)]
     return [f for f in files if f.name != Path(__file__).name]
 
 
@@ -302,7 +119,7 @@ _REAL_BACKOFF_MARK_RE = re.compile(r"pytest\.mark\.real_backoff")
 
 
 def test_exempt_modules_are_the_prds_named_three_and_carry_the_marker():
-    names = {p.name for p in TESTS_DIR.glob("test_*.py")} | {p.name for p in _moved_modules()}
+    names = {p.name for p in _all_files()}
     for exempt in EXEMPT_MODULES:
         assert exempt in names, f"exempt module {exempt} no longer exists on disk"
     assert EXEMPT_MODULES == {
@@ -340,7 +157,7 @@ def job_yaml_writer_violations_in_text(text: str, label: str) -> list[str]:
     if not zeroed_by_helper and not _ZERO_BACKOFF_MAX_RE.search(text):
         missing.append("infra_retry_backoff_max_s: 0.0")
     if not _STUB_SLEEP_ZERO_RE.search(text):
-        missing.append("STUB_SLEEP=0")
+        missing.append(_SLEEP_KNOB + "=0")
     if not missing:
         return []
     return [(f"{label}: LiveRun.__init__-bypassing job.yaml writer omits "
@@ -362,23 +179,23 @@ def test_no_livrun_bypassing_job_yaml_writer_omits_the_zero_backoff_triple():
 
 @pytest.mark.parametrize("snippet,expect_violation", [
     # Bypasses LiveRun.__init__, writes job.yaml, missing infra_retry_backoff_s.
-    (('e = LiveRun.__new__(LiveRun)\n'
-      '(config_dir / "job.yaml").write_text(text)\n'
-      'env = {"STUB_SLEEP": "0", **stub_env}\n'
+    (('e = LiveRun.__new__(LiveRun)\n' +
+      '(config_dir / "job.yaml").write_text(text)\n' +
+      _SLEEP_ZERO_ENV +
       'job = {"infra_retry_backoff_max_s": 0.0}\n'), True),
     # ... missing infra_retry_backoff_max_s.
-    (('e = LiveRun.__new__(LiveRun)\n'
-      '(config_dir / "job.yaml").write_text(text)\n'
-      'env = {"STUB_SLEEP": "0", **stub_env}\n'
+    (('e = LiveRun.__new__(LiveRun)\n' +
+      '(config_dir / "job.yaml").write_text(text)\n' +
+      _SLEEP_ZERO_ENV +
       'job = {"infra_retry_backoff_s": [0.0]}\n'), True),
     # ... missing STUB_SLEEP.
     (('e = LiveRun.__new__(LiveRun)\n'
       '(config_dir / "job.yaml").write_text(text)\n'
       'job = {"infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0}\n'), True),
     # All three present: clean.
-    (('e = LiveRun.__new__(LiveRun)\n'
-      '(config_dir / "job.yaml").write_text(text)\n'
-      'env = {"STUB_SLEEP": "0", **stub_env}\n'
+    (('e = LiveRun.__new__(LiveRun)\n' +
+      '(config_dir / "job.yaml").write_text(text)\n' +
+      _SLEEP_ZERO_ENV +
       'job = {"infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0}\n'), False),
 ])
 def test_the_checker_actually_fires_on_the_shapes_it_claims_to_catch(
@@ -420,7 +237,7 @@ NONZERO_BACKOFF_ALLOWLIST = {
         "stub cannot reach a spawned process, so proving the number booked "
         "matches the schedule configured needs a real, small wait; every "
         "schedule that would run longer is already `@pytest.mark.nightly`, "
-        "out of this fast-tier scan's own -m fast selection",
+        "out of the default selection",
     "test_flow_crash_resume_refunds.py":
         "the same infra-retry-ladder subject as test_flow_infra_ladder.py "
         "(task 016, requirement C.5), here combined with the crash/resume "

@@ -26,6 +26,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import PAUSED_STATE, RunDir, read_events
 from tests.conftest import make_supervisor, supervisor_factory
+from tests.event_wait import scaled
 
 
 def _result(text: str) -> IterationResult:
@@ -93,7 +94,7 @@ _supervisor = supervisor_factory(
 # `tests/test_peer_verdict_gate.py`/`tests/test_peer_plan_review_gate.py`
 # already carry for the identical reason.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _reject(sup, reason="mixed curability"):
@@ -438,6 +439,7 @@ async def test_the_pause_holds_past_timeouts_and_credits_the_wall_clock_on_resum
 
     # Now actually park at the boundary the next dispatch pass would hit
     # (`_step_review`'s own `await self._gate()`), let it park, then resume.
+    parked_at = time.monotonic()
     task = asyncio.ensure_future(sup._gate())
     await asyncio.sleep(0)
     assert not task.done(), "the gate must actually be parked, not skipped"
@@ -446,7 +448,11 @@ async def test_the_pause_holds_past_timeouts_and_credits_the_wall_clock_on_resum
     sup.resume()
     waited_s = await asyncio.wait_for(task, timeout=5)
 
-    assert waited_s == pytest.approx(parked_for, abs=0.05)
+    # The credit is the wall clock the run sat parked, as the gate measured it: positive, and never more than the
+    # test's own clock saw between the park and the resume. (This module's `asyncio.sleep` is the conftest's instant
+    # one, so how long that is depends on the runner, and a loaded node made it past any fixed tolerance around
+    # `parked_for`.) Everything below is held to `waited_s` itself, the one figure the gate recorded.
+    assert 0 < waited_s <= time.monotonic() - parked_at
     assert sup.deadline == pytest.approx(orig_deadline + waited_s, abs=0.05)
     assert sup._deadline_epoch == pytest.approx(orig_epoch + waited_s, abs=0.05)
 

@@ -269,27 +269,6 @@ def test_resolve_materiality_rubric_inline_wins_with_no_reference(tmp_path):
     assert resolution.log_events == ()
 
 
-def test_resolve_materiality_rubric_follows_a_prose_reference(tmp_path):
-    root = _checkout_with_referenced_document(tmp_path)
-    resolution = findings.resolve_materiality_rubric(
-        PROSE_REFERENCE_CONTRACT, root)
-    assert resolution.rubric is not None
-    assert "Blocking" in resolution.rubric and "Residual" in resolution.rubric
-    assert "Petition protocol" not in resolution.rubric
-    assert resolution.source_path == "docs/review-economics.md"
-    assert resolution.log_events == ()
-
-
-def test_resolve_materiality_rubric_follows_a_marker_reference(tmp_path):
-    root = _checkout_with_referenced_document(tmp_path)
-    resolution = findings.resolve_materiality_rubric(
-        MARKER_REFERENCE_CONTRACT, root)
-    assert resolution.rubric is not None
-    assert "Blocking" in resolution.rubric and "Residual" in resolution.rubric
-    assert resolution.source_path == "docs/review-economics.md"
-    assert resolution.log_events == ()
-
-
 # Approach 02 task 001, review finding 1: the prose-reference regex hard-
 # coded `\bapplies\b` but PRD requirement A.1 accepts either verb form
 # ("apply" or "applies") for a by-reference rubric adoption sentence.
@@ -306,27 +285,26 @@ The materiality rubric of `docs/review-economics.md` applies.
 """
 
 
-def test_resolve_materiality_rubric_follows_a_prose_reference_spelled_apply(
-        tmp_path):
-    # Review finding 1: "apply" (not just "applies") must resolve.
-    root = _checkout_with_referenced_document(tmp_path)
-    resolution = findings.resolve_materiality_rubric(
-        APPLY_SPELLING_CONTRACT, root)
-    assert resolution.rubric is not None
-    assert "Blocking" in resolution.rubric and "Residual" in resolution.rubric
-    assert resolution.source_path == "docs/review-economics.md"
-    assert resolution.log_events == ()
+# A contract that adopts the rubric BY REFERENCE resolves to the referenced document's rubric: a
+# prose sentence (either verb form -- review finding 1: the regex once hard-coded `applies` where PRD
+# requirement A.1 accepts "apply" too) or the marker. The prose case also stops at the rubric's own
+# heading, never reading on into the next one.
+REFERENCE_CONTRACTS = [
+    pytest.param(PROSE_REFERENCE_CONTRACT, "Petition protocol", id="prose-reference"),
+    pytest.param(MARKER_REFERENCE_CONTRACT, None, id="marker-reference"),
+    pytest.param(APPLY_SPELLING_CONTRACT, None, id="prose-reference-spelled-apply"),
+    pytest.param(APPLIES_SPELLING_CONTRACT, None, id="prose-reference-spelled-applies"),
+]
 
 
-def test_resolve_materiality_rubric_follows_a_prose_reference_spelled_applies(
-        tmp_path):
-    # Review finding 1: the pre-existing "applies" spelling must keep
-    # resolving once the regex is widened to also accept "apply".
+@pytest.mark.parametrize("contract, excluded", REFERENCE_CONTRACTS)
+def test_resolve_materiality_rubric_follows_a_reference(tmp_path, contract, excluded):
     root = _checkout_with_referenced_document(tmp_path)
-    resolution = findings.resolve_materiality_rubric(
-        APPLIES_SPELLING_CONTRACT, root)
+    resolution = findings.resolve_materiality_rubric(contract, root)
     assert resolution.rubric is not None
     assert "Blocking" in resolution.rubric and "Residual" in resolution.rubric
+    if excluded is not None:
+        assert excluded not in resolution.rubric
     assert resolution.source_path == "docs/review-economics.md"
     assert resolution.log_events == ()
 
@@ -415,7 +393,3 @@ def test_the_engine_call_site_emits_a_log_event_for_an_unresolvable_reference(
     assert any(e.get("type") == "log"
                and "docs/does-not-exist.md" in e.get("message", "")
                for e in events)
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))

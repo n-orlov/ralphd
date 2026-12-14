@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import re
 
 import shutil
 
-from pathlib import Path
 
 import pytest
 
@@ -51,11 +49,11 @@ def test_the_run_pages_rule_textarea_submit_creates_a_ruling_file(
     try:
         pw.open(f"{server.base}/#/run/{run.run_id}")
         _wait_for(pw, "document.body.innerText", "Rule")
-        # The textarea is a textarea, not the one-line steering input: a
-        # ruling is prose, and A.2 calls this surface a textarea by name.
-        tag = _wait_for(pw, "document.getElementById('rule-text').tagName",
-                        "TEXTAREA")
-        assert "TEXTAREA" in tag, tag
+        # The field's shape (a textarea, at least 12 rows) is owned below
+        # e2e by test_hub_steer_textarea_and_rule_rows.py; this node only
+        # waits for the field and checks what needs a browser: the submit.
+        _wait_for(pw, "String(document.getElementById('rule-text') !== null)",
+                  "true")
 
         pw.fill("#rule-text", "browser e2e operator ruling")
         pw.fill("#rule-name", "browser-e2e")

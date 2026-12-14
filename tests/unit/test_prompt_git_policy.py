@@ -74,8 +74,7 @@ def test_worker_gives_the_substitute_wording():
 
 def test_dropping_either_git_policy_sentence_fails_the_check():
     """Mutation case, consolidated (task 008, #204's count-disclosure chain:
-    the fast tier sits at its 5800 ceiling with zero headroom and the smoke
-    tier's MODULE ceiling sits at its own 270 with zero headroom too, so
+    the collected-count ceilings sat at zero headroom, so
     the guard test below shares this file rather than opening a new module
     -- and this function keeps every assertion the two retired functions
     carried, just merged into one body, to keep this file's own test count
@@ -107,18 +106,11 @@ def test_dropping_either_git_policy_sentence_fails_the_check():
 # so #204 asked for exactly that.
 #
 # #204 also recorded a blocker: any brand-new *collected pytest node* would
-# breach the fast tier's zero-headroom ceiling and force either a ceiling
-# raise (forbidden -- non-negotiable 2) or a `docs/testing.md` count-
-# disclosure edit (forbidden by this wave's own standing rules). That
-# blocker does not hold at this tree: this guard adds its check to an
-# EXISTING, already-collected test function above
+# have breached a count ceiling then in force. That does not hold here: this
+# guard adds its check to an EXISTING, already-collected test function above
 # (`test_dropping_either_git_policy_sentence_fails_the_check`'s
 # consolidation freed the slot) rather than a new module or a new node, so
-# the fast tier's live collected count is unchanged (still 5800, `pytest -m
-# fast --collect-only`) and the smoke tier's live module count is unchanged
-# too (still 270, `pytest -m smoke --collect-only`) -- neither ceiling was
-# touched, so nothing here needed a raise or a doc edit. Say so wherever a
-# commit message addresses #204's blocker.
+# the collected count is unchanged.
 #
 # The presence check reads the real, shipped `worker.md`. The mutation
 # check that proves it can actually fail is driven by a *substituted*

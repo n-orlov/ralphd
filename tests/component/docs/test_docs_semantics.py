@@ -1,6 +1,6 @@
 """Task 043 (#22): the semantic doc pass, with a check per correction.
 
-`test_docs_consistency.py` (task 042) is the *mechanical* layer: it catches a
+The conformance family (`tests/component/docs/conformance/`, task 042) is the *mechanical* layer: it catches a
 documented flag, subcommand, route or field **name** that does not exist. This
 module is the layer that catches a documented name whose *meaning* is wrong --
 the class of rot the semantic pass found by hand:
@@ -68,7 +68,7 @@ first two sections of `docs/architecture.md`:
   reaches docker, and §3 of the same doc always listed the two real modes;
 * the shared iteration budget was called `max_iterations`; the field, the
   `job.yaml` key and the published budget are all `iterations` (that check is
-  the identifier scan in `test_docs_consistency.py`, the name layer);
+  the identifier scan in `conformance/test_name_claims.py`, the name layer);
 * the engine was called `ralphd`, which is the *distribution*; the installed
   console script is `ralphd-engine`.
 
@@ -239,7 +239,7 @@ def test_the_error_shape_check_would_catch_the_rfc_7807_claim():
 PAUSED_PHASE_RE = re.compile(r"phase[^.\n]{0,12}`?[\"']?paused", re.IGNORECASE)
 PAUSED_STATE_RE = re.compile(r"state[^.\n]{0,12}`?[\"']?paused", re.IGNORECASE)
 # Prose that *denies* the paused phase names it without promising it -- the
-# same per-mention escape hatch test_docs_consistency.py gives a deliberately
+# same per-mention escape hatch conformance/test_command_surface.py gives a deliberately
 # wrong example. Deliberately narrow, and only on the mention's own line.
 PAUSE_DENIALS = ("there is no", "not a state", "never")
 # v0.36 requirement A: `state: "paused"` IS a recorded value, for exactly one

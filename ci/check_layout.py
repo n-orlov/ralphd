@@ -2,8 +2,8 @@
 """ci/check_layout.py [--collect] [<checkout>] -- run the layout guard over a checkout and exit 1
 naming every problem. The guard is `tests.tier_layers.layout_problems` (docs/testing.md, "The
 layout guard"): a test module outside tests/unit/, tests/component/<area>/ and tests/e2e/, a
-tests/component/ module outside the nine areas, and a layer marker that contradicts its
-directory. Without --collect it needs only the standard library and reads the source. With
+tests/component/ module outside the nine areas, a layer marker that contradicts its
+directory, and a selection or declaration of a retired tier. Without --collect it needs only the standard library and reads the source. With
 --collect it only asks a real `pytest --collect-only` session of the layer directories which
 items carry a layer marker other than their directory's (it needs pytest and whatever the test
 tree's conftests import). The lint lane runs both (ci/jenkins-tier.sh lint)."""

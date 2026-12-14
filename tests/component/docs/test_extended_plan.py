@@ -100,15 +100,27 @@ def test_a_shards_resources_are_the_selections_and_hold_a_node_of_sixteen_gigaby
 # --- the emitted lines the Jenkinsfile reads -------------------------------------------------
 
 def test_emit_prints_one_tab_separated_line_per_shard_with_fourteen_fields(plan):
+    """The fourteen fields the Jenkinsfile read before a shard carried its class keep their places:
+    the class is appended after them, never inserted among them."""
     lines = ep.emit_lines(plan)
     shards = [s for sel in plan["selections"].values() for s in sel["shards"]]
     assert len(lines) == len(shards)
     for line in lines:
         f = line.split("\t")
-        assert len(f) == 14
+        assert len(f) >= 14
         assert f[2] == "EXTENDED_AGENT_LABEL" and f[3] in ("true", "false") and f[5] in ("true", "false")
         assert f[12] in ep.PLACEMENTS
         assert f[13] in ep.IO_CLASSES
+
+
+def test_emit_appends_the_shards_class_as_a_fifteenth_field(plan):
+    lines = ep.emit_lines(plan)
+    shards = [s for sel in plan["selections"].values() for s in sel["shards"]]
+    assert len(lines) == len(shards)
+    for line, shard in zip(lines, shards):
+        f = line.split("\t")
+        assert len(f) == 15
+        assert f[14] == shard["class"] in ("light", "docker", "heavy")
 
 
 def test_docker_host_shards_are_heavy_io_and_browser_shards_latency_sensitive(plan):
@@ -233,19 +245,18 @@ def test_a_plan_without_a_selection_fails_the_guard(plan, membership, gate_plan)
     assert any("no such selection" in p for p in ep.plan_problems(planted, membership, gate_plan))
 
 
-def test_an_unknown_io_class_fails_the_guard(plan, membership, gate_plan):
+@pytest.mark.parametrize(("selection", "io", "expected"), [
+    pytest.param("e2e-ext", "some-node", "io class 'some-node' is not one of heavy-io, latency-sensitive",
+                 id="an unknown io class"),
+    # a browser selection outside the exclusion would run beside a docker host again
+    pytest.param("browser-ext", "heavy-io", "browser-ext: io class is 'heavy-io', want 'latency-sensitive'",
+                 id="a browser selection marked heavy-io"),
+])
+def test_a_wrong_io_class_fails_the_guard(plan, membership, gate_plan, selection, io, expected):
     planted = copy.deepcopy(plan)
-    planted["selections"]["e2e-ext"]["io"] = "some-node"
+    planted["selections"][selection]["io"] = io
     problems = ep.plan_problems(planted, membership, gate_plan)
-    assert any("io class 'some-node' is not one of heavy-io, latency-sensitive" in p for p in problems), problems[:3]
-
-
-def test_a_browser_selection_marked_heavy_io_fails_the_guard(plan, membership, gate_plan):
-    """A browser selection outside the exclusion would run beside a docker host again."""
-    planted = copy.deepcopy(plan)
-    planted["selections"]["browser-ext"]["io"] = "heavy-io"
-    problems = ep.plan_problems(planted, membership, gate_plan)
-    assert any("browser-ext: io class is 'heavy-io', want 'latency-sensitive'" in p for p in problems), problems[:3]
+    assert any(expected in p for p in problems), problems[:3]
 
 
 def test_a_recut_keeps_the_io_class_of_each_selection(plan, membership):
@@ -344,7 +355,7 @@ def test_a_gate_placed_extended_shard_takes_the_gates_label_and_drops_the_extend
     assert "env.CI_NIGHTLY == 'true' && extendedPlacementInUse()" in labels
     in_use = re.search(r"\ndef extendedPlacementInUse\(.*?\n}\n", text, re.S).group(0)
     assert "s.placement != 'gate' && stageSelected([s.id, s.selection, 'extended'])" in in_use
-    assert "f.size() < 14" in text and "placement: f[12]" in text
+    assert "f.size() < 15" in text and "placement: f[12]" in text
 
 
 def test_the_l2_lock_is_taken_by_an_l2_extended_shard_only_while_the_parameter_is_on():

@@ -30,6 +30,7 @@ throwaway `site-packages` with its package data, imported over `PYTHONPATH`, so
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -43,15 +44,23 @@ import pytest
 
 from ralphd.cli import image
 from ralphd.cli import main as cli
-from tests.conftest import RALPHCTL
+from tests.checkout import PRODUCT_CHECKOUT
 
 REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
 
 # What this checkout's inputs hash to -- computed, never transcribed, so the
 # central claim ("the staged wheel context hashes the same") cannot rot.
-SOURCE_HASH = image.hash_image_inputs(REPO).hash
-SOURCE_TAG = image.image_tag(SOURCE_HASH)
+# Hashed on first use, not at import: collecting this module walks nothing, so a
+# run whose walker is broken (a mutant of `_collect` that rescans the working
+# directory without end) reaches the walker contract test in test_image_hash.py,
+# which the install conftest runs first, and fails there by assertion.
+@functools.cache
+def _source_hash() -> str:
+    return image.hash_image_inputs(REPO).hash
+
+
+def _source_tag() -> str:
+    return image.image_tag(_source_hash())
 
 
 def _force_include() -> dict[str, str]:
@@ -139,7 +148,7 @@ def test_a_checkout_wins_over_package_data(wheel_pkg):
     package data instead would tag the files as they were at install time."""
     supply = image.find_inputs(pkg=wheel_pkg)
     assert supply.kind == image.INPUTS_CHECKOUT
-    assert supply.root == REPO and supply.where == REPO
+    assert supply.root == PRODUCT_CHECKOUT and supply.where == PRODUCT_CHECKOUT
     assert supply.buildable and supply.packaged is None
 
 
@@ -226,10 +235,10 @@ def test_staging_reproduces_a_checkout_and_therefore_its_tag(tmp_path, wheel_pkg
     staged = image.stage_inputs(supply, tmp_path / "context")
     tree = image.hash_image_inputs(staged)
     checkout = image.hash_image_inputs(REPO)
-    assert tree.hash == checkout.hash == SOURCE_HASH
+    assert tree.hash == checkout.hash == _source_hash()
     assert tree.digest == checkout.digest
     assert tree.files == checkout.files and tree.complete
-    assert image.image_tag(tree.hash) == SOURCE_TAG
+    assert image.image_tag(tree.hash) == _source_tag()
 
 
 def test_the_staged_context_is_an_installable_recipe(tmp_path, wheel_pkg):
@@ -284,28 +293,6 @@ def test_staging_refuses_a_supply_that_needs_no_staging(tmp_path, kind):
 
 # --------------------------------------------------- resolving and building
 @pytest.fixture
-def stub_daemon(tmp_path, monkeypatch):
-    """`main`'s docker pointed at the recording stub, cache empty (nothing
-    exists until something builds it) -- test_image_build.py's fixture."""
-    log = tmp_path / "argv.jsonl"
-    monkeypatch.setattr(cli, "DOCKER", str(STUB_DOCKER))
-    monkeypatch.setenv("STUB_DOCKER_LOG", str(log))
-    monkeypatch.setenv("STUB_DOCKER_IMAGES", "")
-    monkeypatch.setenv("STUB_DOCKER_IMAGE_FILE", str(tmp_path / "images.txt"))
-    monkeypatch.delenv("STUB_DOCKER_BUILD_FAIL", raising=False)
-
-    def recorded(verb: str) -> list[list[str]]:
-        if not log.exists():
-            return []
-        argvs = [json.loads(ln) for ln in log.read_text().splitlines()]
-        if verb == "image inspect":
-            return [a for a in argvs if a[:2] == ["image", "inspect"]]
-        return [a for a in argvs if a[:1] == [verb]]
-
-    return recorded
-
-
-@pytest.fixture
 def wheel_install(tmp_path, monkeypatch, wheel_pkg):
     """This process, pretending to BE a wheel install: no checkout next to it,
     package data inside it. Two monkeypatches and no more -- the black-box
@@ -333,11 +320,11 @@ def test_a_wheel_install_installs_the_operator_skill_from_package_data(
 def test_a_wheel_install_builds_the_checkouts_tag_from_a_staged_context(
         wheel_install, stub_daemon, capsys):
     res = cli.resolve_job_image(None)
-    assert res == {"image": SOURCE_TAG, "imageSource": cli.IMAGE_SOURCE_BUILT,
-                   "imageHash": SOURCE_HASH, "imageBase": None,
+    assert res == {"image": _source_tag(), "imageSource": cli.IMAGE_SOURCE_BUILT,
+                   "imageHash": _source_hash(), "imageBase": None,
                    "imageDockerfile": None}
     (argv,) = stub_daemon("build")
-    assert argv[:3] == ["build", "-t", SOURCE_TAG]
+    assert argv[:3] == ["build", "-t", _source_tag()]
     context = Path(argv[5])
     assert argv[4] == str(context / image.SOURCE_MARKER)
     # the context was staged, not the install directory, and it is gone again:
@@ -347,7 +334,7 @@ def test_a_wheel_install_builds_the_checkouts_tag_from_a_staged_context(
     err = capsys.readouterr().err
     assert cli.IMAGE_PACKAGED_INPUTS_NOTICE.format(
         where=wheel_install / image.PACKAGED_DIR_NAME) in err
-    assert SOURCE_TAG in err
+    assert _source_tag() in err
 
 
 def test_the_second_start_on_a_wheel_install_is_a_tag_lookup(
@@ -355,7 +342,7 @@ def test_the_second_start_on_a_wheel_install_is_a_tag_lookup(
     assert cli.resolve_job_image(None)["imageSource"] == cli.IMAGE_SOURCE_BUILT
     res = cli.resolve_job_image(None)
     assert res["imageSource"] == cli.IMAGE_SOURCE_CACHED
-    assert res["image"] == SOURCE_TAG and res["imageHash"] == SOURCE_HASH
+    assert res["image"] == _source_tag() and res["imageHash"] == _source_hash()
     assert len(stub_daemon("build")) == 1
 
 
@@ -412,7 +399,7 @@ def test_current_source_hash_reports_the_package_data_and_the_same_hash(
         wheel_install):
     root, digest = cli.current_source_hash()
     assert root == wheel_install / image.PACKAGED_DIR_NAME
-    assert digest == SOURCE_HASH
+    assert digest == _source_hash()
     # the staged copy is not left behind for a later reader to trip over
     assert not (wheel_install / image.PACKAGED_DIR_NAME / "src").exists()
 
@@ -422,13 +409,12 @@ def _wheel_ralphctl(pkg: Path, registry: Path, *argv: str,
                     env: dict | None = None) -> subprocess.CompletedProcess:
     """Run ralphctl *as* the wheel install at `pkg` (PYTHONPATH, no patching).
 
-    `source_root()` resolves from the module's own path, so importing ralphd out
-    of a throwaway `site-packages` is a faithful pipx install: there genuinely
-    is no checkout above it.
+    `source_root()` resolves from the module's own path, so importing ralphd
+    out of a throwaway `site-packages` is a faithful pipx install: there
+    genuinely is no checkout above it. Only argv that never reach docker run here.
     """
     full = {k: v for k, v in os.environ.items() if k != "RALPHD_IMAGE"}
     full.update({"PYTHONPATH": str(pkg.parent),
-                 "RALPHD_DOCKER": str(STUB_DOCKER),
                  "RALPHD_REGISTRY": str(registry),
                  **(env or {})})
     return subprocess.run(
@@ -453,41 +439,31 @@ def test_a_real_wheel_layout_has_no_checkout_above_it(tmp_path, wheel_pkg):
     kind, where, digest = json.loads(out.stdout)
     assert kind == image.INPUTS_PACKAGED
     assert where == str(wheel_pkg / image.PACKAGED_DIR_NAME)
-    assert digest == SOURCE_HASH
+    assert digest == _source_hash()
 
 
-def test_doctor_on_a_wheel_install_names_the_packaged_inputs(tmp_path, wheel_pkg):
-    reg = tmp_path / "registry"
-    (reg / "runs").mkdir(parents=True)
-    res = _wheel_ralphctl(wheel_pkg, reg, "--json", "doctor",
-                          env={"STUB_DOCKER_IMAGES": SOURCE_TAG})
-    doc = json.loads(res.stdout)
-    v = doc["imageStaleness"]
+def test_doctor_on_a_wheel_install_names_the_packaged_inputs(ctl, wheel_install):
+    ctl.fake.images = {_source_tag()}
+    res = ctl.run("--json", "doctor")
+    v = json.loads(res.stdout)["imageStaleness"]
     assert v["inputs"] == image.INPUTS_PACKAGED
-    assert v["sourceRoot"] == str(wheel_pkg / image.PACKAGED_DIR_NAME)
+    assert v["sourceRoot"] == str(wheel_install / image.PACKAGED_DIR_NAME)
     # ... and because the staged context is a checkout's, the verdict is real:
     # a wheel install can say "fresh", where before v0.6 it could only shrug
-    assert v["sourceHash"] == SOURCE_HASH and v["image"] == SOURCE_TAG
+    assert v["sourceHash"] == _source_hash() and v["image"] == _source_tag()
     assert v["staleness"] == cli.IMAGE_STALENESS_FRESH
-    text = _wheel_ralphctl(wheel_pkg, reg, "doctor",
-                           env={"STUB_DOCKER_IMAGES": SOURCE_TAG}).stdout
+    text = ctl.run("doctor").stdout
     assert cli.IMAGE_PACKAGED_INPUTS_NOTICE.format(
-        where=wheel_pkg / image.PACKAGED_DIR_NAME) in text
+        where=wheel_install / image.PACKAGED_DIR_NAME) in text
 
 
-def test_doctor_on_a_checkout_says_so(tmp_path):
+def test_doctor_on_a_checkout_says_so(ctl):
     """The other value of the field: this repo's own install is a checkout."""
-    reg = tmp_path / "registry"
-    (reg / "runs").mkdir(parents=True)
-    res = subprocess.run(
-        [str(RALPHCTL), "--json", "doctor"],
-        env={**{k: v for k, v in os.environ.items() if k != "RALPHD_IMAGE"},
-             "RALPHD_DOCKER": str(STUB_DOCKER), "RALPHD_REGISTRY": str(reg),
-             "STUB_DOCKER_IMAGES": SOURCE_TAG},
-        capture_output=True, text=True, timeout=120)
+    ctl.fake.images = {_source_tag()}
+    res = ctl.run("--json", "doctor")
     v = json.loads(res.stdout)["imageStaleness"]
     assert v["inputs"] == image.INPUTS_CHECKOUT
-    assert v["sourceRoot"] == str(REPO)
+    assert v["sourceRoot"] == str(PRODUCT_CHECKOUT)
     # no path in the record names the packaged directory (as a path segment: a checkout under a
     # workspace such as ``..._proof_images2`` merely contains the letters)
     paths = [x for x in v.values() if isinstance(x, str) and os.sep in x]
@@ -540,4 +516,4 @@ def test_the_real_wheel_ships_the_image_inputs(tmp_path):
     for member in image.PACKAGED_FILES:
         (supply.packaged / member).exists()
     staged = image.stage_inputs(supply, tmp_path / "context")
-    assert image.hash_image_inputs(staged).hash == SOURCE_HASH
+    assert image.hash_image_inputs(staged).hash == _source_hash()

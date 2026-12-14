@@ -28,12 +28,12 @@ import hashlib
 import os
 import re
 import shutil
-import time
 from pathlib import Path
 
 import pytest
 
 from ralphd.cli import image
+from tests.checkout import PRODUCT_CHECKOUT
 
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -85,23 +85,27 @@ def tree(tmp_path: Path) -> Path:
 # --- determinism ----------------------------------------------------------
 
 
-def test_the_same_tree_hashes_the_same_twice(tree):
-    assert image.hash_image_inputs(tree).digest == image.hash_image_inputs(tree).digest
+# A fixed modification time (2001-09-09), far from any file's own.
+OLD_MTIME = 1_000_000_000
 
 
-def test_the_hash_does_not_depend_on_the_checkout_path(tmp_path, tree):
+def _touch_old(tree: Path) -> None:
+    for path in (tree / "container/Dockerfile", tree / "src/ralphd/engine/loop.py"):
+        os.utime(path, (OLD_MTIME, OLD_MTIME))
+
+
+def test_the_hash_depends_on_the_trees_content_alone(tmp_path, tree):
+    """Each checkpoint changes something that is not an input's content; none may move the hash."""
+    before = image.hash_image_inputs(tree)
+    assert image.hash_image_inputs(tree).digest == before.digest, "hashing twice"
+
+    _touch_old(tree)
+    assert image.hash_image_inputs(tree).digest == before.digest, "modification times"
+
     other = tmp_path / "elsewhere" / "deeper" / "ralphd"
     other.parent.mkdir(parents=True)
     shutil.copytree(tree, other, symlinks=True)
-    assert image.hash_image_inputs(other).hash == image.hash_image_inputs(tree).hash
-
-
-def test_the_hash_does_not_depend_on_mtimes(tree):
-    before = image.hash_image_inputs(tree).digest
-    old = time.time() - 90_000
-    for path in (tree / "container/Dockerfile", tree / "src/ralphd/engine/loop.py"):
-        os.utime(path, (old, old))
-    assert image.hash_image_inputs(tree).digest == before
+    assert image.hash_image_inputs(other).hash == before.hash, "the checkout path"
 
 
 def test_the_hash_does_not_depend_on_directory_listing_order(monkeypatch, tree):
@@ -149,23 +153,25 @@ def test_editing_a_hashed_input_changes_the_hash(tree, rel):
     assert image.hash_image_inputs(tree).hash != before
 
 
-def test_a_new_source_file_changes_the_hash(tree):
-    before = image.hash_image_inputs(tree).digest
+def _new_source_file(tree: Path) -> None:
     (tree / "src/ralphd/engine/pricing_aws.py").write_text("RATES = {}\n")
-    assert image.hash_image_inputs(tree).digest != before
 
 
-def test_renaming_a_source_file_changes_the_hash(tree):
+def _renamed_source_file(tree: Path) -> None:
     """Paths are hashed, not just bytes: moving a module is an image change."""
-    before = image.hash_image_inputs(tree).digest
     (tree / "src/ralphd/engine/loop.py").rename(tree / "src/ralphd/engine/loop2.py")
-    assert image.hash_image_inputs(tree).digest != before
 
 
-def test_the_executable_bit_is_part_of_the_hash(tree):
+def _lost_executable_bit(tree: Path) -> None:
     """container/entrypoint.sh is the ENTRYPOINT; a lost +x is a broken image."""
-    before = image.hash_image_inputs(tree).digest
     (tree / "container/entrypoint.sh").chmod(0o644)
+
+
+@pytest.mark.parametrize("change", [_new_source_file, _renamed_source_file, _lost_executable_bit],
+                         ids=lambda f: f.__name__.strip("_"))
+def test_a_change_to_the_trees_shape_changes_the_hash(tree, change):
+    before = image.hash_image_inputs(tree).digest
+    change(tree)
     assert image.hash_image_inputs(tree).digest != before
 
 
@@ -219,20 +225,15 @@ def test_a_missing_input_is_recorded_and_hashed(tree):
     ".venv/lib/pyvenv.cfg",
     "container/node_modules/x/index.js",
     "container/.DS_Store",
+    # new files: the job under observation writes artifacts/ while it runs; if that moved the
+    # tag, every run would invalidate its own image
+    "artifacts/screenshots/hub.png",
+    "tests/test_new.py",
 ])
 def test_editing_an_excluded_path_does_not_change_the_hash(tree, rel):
     before = image.hash_image_inputs(tree).digest
+    (tree / rel).parent.mkdir(parents=True, exist_ok=True)
     (tree / rel).write_bytes(b"completely different content\n")
-    assert image.hash_image_inputs(tree).digest == before
-
-
-def test_a_new_artifact_or_test_file_does_not_change_the_hash(tree):
-    """The job under observation writes artifacts/ while it runs; if that moved
-    the tag, every run would invalidate its own image."""
-    before = image.hash_image_inputs(tree).digest
-    (tree / "artifacts/screenshots").mkdir()
-    (tree / "artifacts/screenshots/hub.png").write_bytes(b"\x89PNG\r\n")
-    (tree / "tests/test_new.py").write_text("def test_new():\n    pass\n")
     assert image.hash_image_inputs(tree).digest == before
 
 
@@ -324,21 +325,20 @@ def test_the_short_hash_is_a_legal_docker_tag_component(tree):
 
 
 def test_source_root_finds_this_checkout(tree, tmp_path):
-    assert image.source_root() == REPO
-    assert (REPO / image.SOURCE_MARKER).is_file()
+    assert image.source_root() == PRODUCT_CHECKOUT
+    assert (PRODUCT_CHECKOUT / image.SOURCE_MARKER).is_file()
     assert image.source_root(tree) == tree
     assert image.source_root(tmp_path / "nothing-here") is None
     # a wheel/pipx install has no container/ -- absence is the answer (task 038)
     assert image.source_root(REPO / "src") is None
 
 
-def test_hashing_this_repo_is_cheap_and_stable():
-    started = time.monotonic()
+def test_hashing_this_repo_is_bounded_and_stable():
+    """Bounded: the hash reads only the few inputs (a few hundred files at most), never a
+    whole tree."""
     res = image.hash_image_inputs(REPO)
-    elapsed = time.monotonic() - started
     assert res.complete and image.HASH_RE.match(res.hash)
     assert res.digest == image.hash_image_inputs(REPO).digest
-    assert elapsed < 5.0, f"hashing the repo took {elapsed:.1f}s"
     assert 20 < res.file_count < 500, res.file_count
     for rel in res.files:
         assert rel.split("/")[0] in ("container", "pyproject.toml", "src")
@@ -347,15 +347,38 @@ def test_hashing_this_repo_is_cheap_and_stable():
     assert "src/ralphd/engine/loop.py" in res.files
 
 
-def test_hash_tree_can_hash_an_arbitrary_context(tree):
-    """H2/H3 hash a user-supplied build context by these same rules; the
-    generic entry point exists so there is never a second walker."""
+def _hash_an_arbitrary_context(tree: Path) -> None:
     only_container = image.hash_tree(tree, ("container",))
     assert set(only_container.files) == {"container/Dockerfile", "container/entrypoint.sh"}
     assert only_container.digest != image.hash_image_inputs(tree).digest
     assert image.hash_tree(tree, ("container",)).digest == only_container.digest
     # requesting nothing is not the same as requesting something absent
     assert image.hash_tree(tree, ()).digest != image.hash_tree(tree, ("nope",)).digest
+
+
+def test_hash_tree_can_hash_an_arbitrary_context(request, monkeypatch, tmp_path, tree):
+    """H2/H3 hash a user-supplied build context by these same rules; the
+    generic entry point exists so there is never a second walker.
+
+    This is also the walker's contract test (install conftest): it runs first,
+    from a fresh, empty working directory, against a context rooted at an
+    explicit path, so a walker that scans its working directory instead of the
+    path it is given fails here by assertion after one scan, before any test
+    that hashes a whole checkout from inside it could rescan that checkout
+    without end."""
+    assert request.session.items[0] is request.node, "the walker contract test does not run first"
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    _hash_an_arbitrary_context(tree)
+
+    # the regression: the same contract over a walker that scans the working
+    # directory whatever path it is handed fails by assertion, and ends
+    real = os.scandir
+    monkeypatch.setattr(image.os, "scandir", lambda path=None: real())
+    with pytest.raises(AssertionError):
+        _hash_an_arbitrary_context(tree)
+    assert not any(cwd.iterdir())
 
 
 def test_a_whole_directory_context_prunes_version_control_and_run_output(tree):

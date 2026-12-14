@@ -297,6 +297,8 @@ DEPENDENCY_EVIDENCE = {
     "build": _Literal("tests/component/install/test_image_packaged_inputs.py", '"-m", "build"'),
     "hatchling": _Literal("pyproject.toml", 'build-backend = "hatchling.build"'),
     "claude-agent-sdk": _Import("claude_agent_sdk", ("src", "tests")),
+    # E.5: the stateful and property tests (tests/component/judges/test_petition_lifecycle_machine.py).
+    "hypothesis": _Import("hypothesis", ("tests",)),
 }
 
 

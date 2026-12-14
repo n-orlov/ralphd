@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.engine import spend_caps
 from ralphd.engine.loop import _SpendCapSpent
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
@@ -197,50 +196,8 @@ def test_a_spent_per_approach_provider_cap_on_the_last_approach_ends_the_run_exh
         _AIGW, "per_approach", "exhausted")
 
 
-# -- (3) which spent cap is reported -------------------------------------------
-
-_SPENT = {"overall": {"worker": 5.0, "total": 5.0},
-          "byApproach": {"1": {"worker": 5.0, "total": 5.0}},
-          "providers": {"overall": {_AIGW: 5.0},
-                        "byApproach": {"1": {_AIGW: 5.0}}}}
-
-
-_EVERY = {"overall": ["worker", _AIGW, "total"],
-          "per_approach": ["worker", _AIGW, "total"]}
-
-
-@pytest.mark.parametrize("caps, order", [
-    # all six spent: overall before per-approach, then hat, provider, total
-    (_EVERY, [("worker", "overall"), (_AIGW, "overall"), ("total", "overall"),
-              ("worker", "per_approach"), (_AIGW, "per_approach"),
-              ("total", "per_approach")]),
-    # overall before per-approach, whatever the key
-    ({"overall": [_AIGW], "per_approach": ["worker", "total"]},
-     [(_AIGW, "overall"), ("worker", "per_approach"), ("total", "per_approach")]),
-    ({"overall": ["total"], "per_approach": ["worker", _AIGW]},
-     [("total", "overall"), ("worker", "per_approach"),
-      (_AIGW, "per_approach")]),
-    # within a level: hat, then provider, then total
-    ({"overall": ["worker", _AIGW, "total"]},
-     [("worker", "overall"), (_AIGW, "overall"), ("total", "overall")]),
-    ({"per_approach": [_AIGW, "total"]},
-     [(_AIGW, "per_approach"), ("total", "per_approach")]),
-])
-def test_when_a_hat_cap_and_a_provider_cap_are_both_spent_the_reported_cap_follows_the_fixed_order(
-        tmp_path, caps, order):
-    sup = _direct(tmp_path, [0.0], status={"state": "running", "approach": 1},
-                  spend_caps=_caps(**{lvl: {k: 1.0 for k in keys}
-                                      for lvl, keys in caps.items()}),
-                  max_approaches=1)
-    sup.run.update_status(spend=json.loads(json.dumps(_SPENT)))
-    reported = []
-    while (refused := _refused(sup)) is not None:
-        key, level = refused.cap.hat, refused.cap.level
-        assert refused.cap.reason == spend_caps.exhausted_reason(key, level)
-        reported.append((key, level))
-        del sup.cfg.spend_caps[level][key]      # lift it; the next one shows
-    assert reported == order
-    assert sup.runner.models == [_MODELS["worker"]]
+# -- (3) which spent cap is reported: the fixed order is the cap ladder machine's
+# (tests/component/spend/test_spend_cap_ladder_machine.py) ----------------------------------------
 
 
 # -- (4) the provider checked is that of the ref about to be dispatched --------

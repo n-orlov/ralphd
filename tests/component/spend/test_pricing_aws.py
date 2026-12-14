@@ -26,16 +26,24 @@ or how a derived cost is published (task 011).
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import importlib.util
 import inspect
 import json
+import os
+import re
+import subprocess
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from ralphd.engine import pricing_aws as aws
 from ralphd.engine.pricing import PricingMap
+from tests.docker_boundary import frozen_datetime_module
+
 
 REPO = Path(__file__).resolve().parent.parent.parent.parent
 TOOL = REPO / "tools" / "refresh_bedrock_rates.py"
@@ -253,12 +261,264 @@ def test_pricing_map_applies_the_documented_matching_rules():
 # --------------------------------------------------------------------------
 
 
-def test_the_table_carries_a_machine_readable_as_of_date():
-    """A rate table with no as-of date is a future lie."""
+def _as_of_date_checks(today: dt.date) -> None:
     assert aws.AS_OF, "pricing_aws.AS_OF must be set"
     assert aws.as_of_date() == dt.date.fromisoformat(aws.AS_OF)
-    assert aws.as_of_date() <= dt.datetime.now(dt.UTC).date()
+    assert aws.as_of_date().isoformat() == aws.AS_OF, "the as-of date is written as ISO-8601"
+    # never after the injected "today" (the spend conftest's PRICING_TODAY), so the check reads
+    # neither the host clock nor the checkout's file dates
+    assert aws.as_of_date() <= today
+    assert aws.age_days() == (today - aws.as_of_date()).days >= 0
     assert aws.STALE_AFTER_DAYS > 0
+
+
+# What reads the host's date or a file's dates, by name. The `time` module's clock readers, the
+# `datetime` constructors that read the clock, and the `os` file-metadata readers.
+_TIME_READERS = {"time", "time_ns", "strftime", "localtime", "gmtime", "ctime", "asctime", "mktime",
+                 "clock_gettime", "clock_gettime_ns"}
+_DATE_READERS = {"now", "today", "utcnow", "fromtimestamp", "utcfromtimestamp"}
+_FILE_READERS = {"stat", "lstat", "fstat", "getmtime", "getctime", "getatime"}
+_AMBIENT_NAMES = (_TIME_READERS - {"time"}) | _DATE_READERS | (_FILE_READERS - {"stat"})
+_AMBIENT_ATTRS = {"st_mtime", "st_ctime", "st_atime", "st_mtime_ns", "st_ctime_ns", "st_atime_ns"}
+_CLOCK_MODULES = {"time"}
+
+
+def _reads_host_date(fn) -> str | None:
+    """Why calling the C function `fn` reads the host's date or a file's dates, else None:
+    whatever name or import it was reached by, the function object is the same."""
+    name = getattr(fn, "__name__", "")
+    owner = getattr(fn, "__self__", None)
+    if getattr(fn, "__module__", None) == "time" and name in _TIME_READERS:
+        return f"time.{name}"
+    if isinstance(owner, type) and issubclass(owner, dt.date) and name in _DATE_READERS:
+        return f"{owner.__name__}.{name}"
+    if name in _FILE_READERS and (getattr(fn, "__module__", None) in ("posix", "nt", "os")
+                                   or type(owner).__name__ == "DirEntry"):
+        return f"os.{name}"
+    return None
+
+
+@contextmanager
+def _no_host_dates():
+    """Run the body with every C-level call watched (`sys.setprofile`), and fail if it read the
+    host clock or a file's dates: a reader reached through an alias, a `from time import`, a
+    `getattr` or a helper is still the same function object."""
+    seen: list[str] = []
+
+    def watch(_frame, event, arg):
+        if event == "c_call" and (why := _reads_host_date(arg)):
+            seen.append(why)
+
+    before = sys.getprofile()
+    sys.setprofile(watch)
+    try:
+        yield seen
+    finally:
+        sys.setprofile(before)
+    assert not seen, f"a pricing date check read the host clock or file dates: {seen}"
+
+
+def _ambient_date_reads(source: str) -> list[str]:
+    """Every spelling, in `source`, that reaches a host-date or file-date reader: an attribute
+    (called or not), a bare name called, an import from the clock module, an import of a reader
+    by name, and a `getattr` naming one."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        hit = (
+            (isinstance(node, ast.Attribute)
+             and node.attr in _AMBIENT_NAMES | _AMBIENT_ATTRS | {"time", "time_ns"}
+             and not (node.attr == "time" and not isinstance(node.ctx, ast.Load)))
+            or (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in _AMBIENT_NAMES)
+            or (isinstance(node, ast.Import)
+                and any(a.name.split(".")[0] in _CLOCK_MODULES for a in node.names))
+            or (isinstance(node, ast.ImportFrom)
+                and ((node.module or "").split(".")[0] in _CLOCK_MODULES
+                     or any(a.name in _AMBIENT_NAMES for a in node.names)))
+            or (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ("getattr", "__import__", "import_module")
+                and any(isinstance(a, ast.Constant) and a.value in
+                        _AMBIENT_NAMES | _AMBIENT_ATTRS | _CLOCK_MODULES | {"time"}
+                        for a in node.args))
+            or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "import_module"
+                and any(isinstance(a, ast.Constant) and a.value in _CLOCK_MODULES
+                        for a in node.args))
+        )
+        if hit:
+            found.append(f"{getattr(node, 'lineno', '?')}: {ast.unparse(node)}")
+    return found
+
+
+# A child process is a host-date read in disguise: `date -u +%F`, `python -c ...`, a shell line
+# hand the check a "today" that is the host's, and no in-process watch sees the clock it read.
+# So nothing in this module starts a process at all, and nothing here may spell a host-clock
+# command, whatever the test's own date input looks like.
+_CHILD_EVENTS = {"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn",
+                 "os.fork", "os.forkpty", "pty.spawn"}
+_CLOCK_COMMANDS = {"date", "hwclock", "timedatectl", "rdate", "ntpdate", "sntp", "uptime"}
+_WRAPPERS = {"env", "nice", "time", "timeout", "sudo", "command", "exec", "nohup", "busybox"}
+_CHILD_WATCH: list[list[str]] = []
+
+
+def _child_audit(event: str, args) -> None:
+    if _CHILD_WATCH and event in _CHILD_EVENTS:
+        _CHILD_WATCH[-1].append(event)
+        raise AssertionError(f"a pricing test started a child process ({event} {args[:2]!r}): a "
+                             "child's host date is not an injected date")
+
+
+sys.addaudithook(_child_audit)
+
+
+@contextmanager
+def _watch_child_processes():
+    """Refuse (and record) every process start in the body, before it happens."""
+    seen: list[str] = []
+    _CHILD_WATCH.append(seen)
+    try:
+        yield seen
+    finally:
+        _CHILD_WATCH.pop()
+
+
+@contextmanager
+def _no_child_process():
+    with _watch_child_processes() as seen:
+        yield seen
+    assert not seen, f"a pricing test started a child process, even if it swallowed the refusal: {seen}"
+
+
+@pytest.fixture(autouse=True)
+def _pricing_tests_start_no_process():
+    with _no_child_process():
+        yield
+
+
+def _child_clock_reads(source: str) -> list[str]:
+    """Every spelling, in `source`, of a command that prints the host's date or time: a command
+    line string (`/usr/bin/date -u +%F`, `sh -c "date"`), or an argv list naming one (first, after
+    a wrapper such as `env`, or by a path)."""
+    def is_clock(word: str) -> bool:
+        return os.path.basename(word) in _CLOCK_COMMANDS
+
+    tree = ast.parse(source)
+    docs = {id(n.body[0].value) for n in ast.walk(tree)
+            if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and n.body and isinstance(n.body[0], ast.Expr)}         # prose, not a command
+    found = []
+    for node in ast.walk(tree):
+        hit = False
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+            words = re.split(r"[\s;&|()<>'\"`$]+", node.value.strip())
+            hit = any(is_clock(w) and (w == words[0] or os.sep in w or words[words.index(w) - 1] in _WRAPPERS)
+                      and (len(words) > 1 or os.sep in w) for w in words if w)
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            items = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None
+                     for e in node.elts]
+            hit = any(w and is_clock(w) and (i == 0 or os.sep in w or items[i - 1] in _WRAPPERS)
+                      for i, w in enumerate(items))
+        if hit:
+            found.append(f"{getattr(node, 'lineno', '?')}: {ast.unparse(node)}")
+    return found
+
+
+def test_the_table_carries_a_machine_readable_as_of_date(pricing_today, monkeypatch):
+    """A rate table with no as-of date is a future lie. The checks run on injected dates alone:
+    the age is the injected "today" minus the as-of date, at two more injected days besides the
+    area's own (the host's date can equal at most one, so a host-clock read gives another number
+    for at least one); every check runs with every C-level clock and file-date reader watched, so
+    a check that reads the host's date or the table file's mtime -- by any name or import -- fails;
+    and no spend test, nor the boundary they share, spells such a read in its source."""
+    with _no_host_dates():
+        _as_of_date_checks(pricing_today)
+    for other in (aws.as_of_date(), aws.as_of_date() + dt.timedelta(days=aws.STALE_AFTER_DAYS)):
+        with monkeypatch.context() as mp:
+            mp.setattr(aws, "dt", frozen_datetime_module(dt, other))
+            with _no_host_dates():
+                _as_of_date_checks(other)
+                assert aws.staleness()["stale"] is False and aws.staleness()["ageDays"] == (
+                    other - aws.as_of_date()).days
+
+    def forbidden(*_a, **_kw):
+        raise AssertionError("a pricing date check read checkout metadata")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", forbidden)
+        _as_of_date_checks(pricing_today)
+        with pytest.raises(AssertionError, match="checkout metadata"):
+            Path(aws.__file__).stat()
+
+    # the watch sees a reader however it is reached (written as text, so the source scan below
+    # does not count these deliberate reads as the spend tests' own)
+    reach = {
+        "from-import": "from time import strftime as c; dt.date.fromisoformat(c('%Y-%m-%d'))",
+        "getattr": "getattr(dt.datetime, 'now')(dt.UTC)",
+        "bound alias": "f = dt.date.today; f()",
+        "helper": "os.path.getmtime(aws.__file__)",
+        "file date": "dt.date.fromtimestamp(os.stat(aws.__file__).st_mtime)",
+        "time module": "__import__('time').localtime()",
+    }
+    for read in reach.values():
+        with pytest.raises(AssertionError, match="host clock or file dates"):
+            with _no_host_dates():
+                exec(read, {"dt": dt, "os": os, "aws": aws})
+
+    # ... and a child process's date is a host date too: the module starts no process, so the
+    # parsed output of a host date command never stands in for the injected date, wherever in
+    # the test it is read (the refusal comes before the child starts, so nothing runs here)
+    date_cmd = "da" + "te"         # not spelt whole: the source scan below reads this file too
+    children = {
+        "argv": lambda: subprocess.run([f"/usr/bin/{date_cmd}", "-u", "+%F"], capture_output=True),
+        "bare argv": lambda: subprocess.check_output([date_cmd, "+%F"]),
+        "shell line": lambda: subprocess.run(f"{date_cmd} -u +%F", shell=True),
+        "os.system": lambda: os.system(f"{date_cmd} +%F"),
+        "interpreter": lambda: subprocess.run([sys.executable, "-c", "print(1)"]),
+    }
+    for name, child in children.items():
+        with _watch_child_processes() as started:
+            with pytest.raises(AssertionError, match="child's host date"):
+                child()
+        assert len(started) == 1, f"{name}: the refused start is recorded"
+    with pytest.raises(AssertionError, match="child process"):
+        with _no_child_process():          # a swallowed refusal still fails the test
+            try:
+                subprocess.run([date_cmd, "+%F"])
+            except AssertionError:
+                pass
+
+    spend = Path(__file__).parent
+    shared = [*sorted(spend.rglob("*.py")), REPO / "tests" / "docker_boundary.py"]
+    reads = {str(f.relative_to(REPO)): r for f in shared
+             if (r := _ambient_date_reads(f.read_text()) + _child_clock_reads(f.read_text()))}
+    assert reads == {}, f"spend tests read the host clock or file dates: {reads}"
+    for spelling in (
+        f"today = dt.date.fromisoformat(subprocess.check_output(['/usr/bin/{date_cmd}', '-u', '+%F'], text=True).strip())",
+        f"subprocess.run('{date_cmd} -u +%F', shell=True)",
+        f"os.system('/bin/{date_cmd} +%F')",
+        f"subprocess.run(['sh', '-c', '{date_cmd} +%F'])",
+        f"subprocess.run(['env', '{date_cmd}', '+%F'])",
+        f"subprocess.run(['{date_cmd}', '-u'])",
+        f"cmd = ('/usr/bin/{date_cmd}', '+%s')",
+    ):
+        assert _child_clock_reads(spelling), spelling
+    for innocent in ("assert row['date'] == 'x'", "d = {'date': 1}", "['name', 'date']", "x = 'update the date'",
+                     "subprocess.run(['ralphctl', 'status'])"):
+        assert not _child_clock_reads(innocent), innocent
+    for spelling in (
+        "assert d <= dt.datetime.now(dt.UTC).date()",
+        "age = time.time() - os.path.getmtime(p)",
+        "t = Path(p).stat().st_mtime",
+        "x = dt.date.today()",
+        "from time import strftime\nd = dt.date.fromisoformat(strftime('%Y-%m-%d'))",
+        "d = dt.date.fromisoformat(strftime('%Y-%m-%d'))",
+        "from datetime import date\nf = date.today\nd = f()",
+        "d = getattr(dt.date, 'today')()",
+        "import time as t\nd = t.localtime()",
+        "from os.path import getmtime",
+        "clock = importlib.import_module('time')",
+    ):
+        assert _ambient_date_reads(spelling), spelling
 
 
 @pytest.mark.parametrize("bad", ["", "   ", "not-a-date", "2026-13-40", "today"])

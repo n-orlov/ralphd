@@ -439,6 +439,30 @@ def test_collected_ambient_carriers_reads_markers_from_pytest_itself(tmp_path):
     assert tier_layers.collected_ambient_carriers(tmp_path, sorted(planted)) == [
         "tests/unit/test_a.py::test_marked"]
     assert tier_layers.collected_ambient_carriers(tmp_path, []) == []
+    # The child names the modules' common directory once, never each module (pytest lists a
+    # directory again for every module named in it), and still collects exactly the modules
+    # asked for: a sibling is never imported, and a module an ignore rule covers -- a conftest's
+    # `collect_ignore`, a directory pytest does not recurse into -- is collected as naming it would.
+    marked = "import pytest\n\n\n@pytest.mark.ambient\ndef test_marked():\n    pass\n"
+    more = {
+        "tests/unit/conftest.py": "collect_ignore = ['test_ignored.py']\n",
+        "tests/unit/test_ignored.py": marked,
+        "tests/unit/build/test_built.py": marked,
+        "tests/unit/test_sibling.py": "raise RuntimeError('a sibling was imported')\n" + marked,
+        "tests/component/docs/test_other_area.py": marked,
+    }
+    for rel, source in more.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(source, encoding="utf-8")
+    asked = sorted([*planted, "tests/unit/test_ignored.py", "tests/unit/build/test_built.py"])
+    assert tier_layers._collect_args(tmp_path, asked) == (["tests/unit"], asked)
+    assert tier_layers.collected_ambient_carriers(tmp_path, asked) == [
+        "tests/unit/build/test_built.py::test_marked", "tests/unit/test_a.py::test_marked",
+        "tests/unit/test_ignored.py::test_marked"]
+    across = ["tests/component/docs/test_other_area.py", "tests/unit/test_b.py"]
+    assert tier_layers._collect_args(tmp_path, across) == (["tests"], across)
+    assert tier_layers.collected_ambient_carriers(tmp_path, across) == [
+        "tests/component/docs/test_other_area.py::test_marked"]
 
 
 # Hooks that put the marker on an item only after pytest_collection_modifyitems has handed its

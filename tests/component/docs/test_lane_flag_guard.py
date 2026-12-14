@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[3]
 JENKINSFILE = REPO / "Jenkinsfile"
 TIER_SCRIPT = REPO / "ci" / "jenkins-tier.sh"
@@ -64,15 +66,12 @@ def test_the_jenkinsfile_runs_no_unbounded_pytest_lane():
     assert lane_flag_problems(JENKINSFILE) == []
 
 
-def test_the_guard_rejects_a_planted_lane_without_max_worker_restart(tmp_path):
+@pytest.mark.parametrize(("flag", "dropped"), [
+    pytest.param("--max-worker-restart", " --max-worker-restart=2", id="max-worker-restart"),
+    pytest.param("--timeout", " --timeout=120", id="per-lane timeout"),
+])
+def test_the_guard_rejects_a_planted_lane_without_a_flag(tmp_path, flag, dropped):
     planted = tmp_path / "jenkins-tier.sh"
-    planted.write_text(TIER_SCRIPT.read_text().replace(" --max-worker-restart=2", "", 1))
+    planted.write_text(TIER_SCRIPT.read_text().replace(dropped, "", 1))
     problems = lane_flag_problems(planted)
-    assert len(problems) == 1 and "--max-worker-restart" in problems[0], problems
-
-
-def test_the_guard_rejects_a_planted_lane_without_a_per_lane_timeout(tmp_path):
-    planted = tmp_path / "jenkins-tier.sh"
-    planted.write_text(TIER_SCRIPT.read_text().replace(" --timeout=120", "", 1))
-    problems = lane_flag_problems(planted)
-    assert len(problems) == 1 and "--timeout" in problems[0], problems
+    assert len(problems) == 1 and flag in problems[0], problems

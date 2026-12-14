@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 from ralphd.cli import ui_server
 from ralphd.cli.ui_server import HUB_CSP
 from tests.event_wait import scaled
@@ -71,66 +73,29 @@ def test_the_policy_defaults_and_scripts_and_images_to_self():
     assert directives["img-src"] == "'self'"
 
 
-# --------------------------------------------------------------------- HTML page
+# ------------------------------------------------------- every response carries it
+
+_TRAVERSAL = "/api/runs/csp-run/artifacts-raw/..%2F..%2Fetc%2Fpasswd"
 
 
-def test_csp_header_present_on_the_static_html_page(tmp_path, ui):
-    registry = tmp_path / "registry"
-    server = ui(registry)
-    code, headers, body = _headers(server, "/")
-    assert code == 200
-    assert headers.get("Content-Security-Policy") == HUB_CSP
-    assert b"<html" in body.lower()
-
-
-def test_csp_header_present_on_js_and_css_assets(tmp_path, ui):
-    registry = tmp_path / "registry"
-    server = ui(registry)
-    for path in ("/app.js", "/style.css"):
-        code, headers, _body = _headers(server, path)
-        assert code == 200
-        assert headers.get("Content-Security-Policy") == HUB_CSP
-
-
-# ---------------------------------------------------------------- JSON API route
-
-
-def test_csp_header_present_on_a_json_api_response(tmp_path, ui):
-    registry = tmp_path / "registry"
-    server = ui(registry)
-    code, headers, body = _headers(server, "/api/runs")
-    assert code == 200
-    assert headers.get("Content-Security-Policy") == HUB_CSP
-    assert json.loads(body) == {"runs": []}
-
-
-def test_csp_header_present_on_a_json_404(tmp_path, ui):
-    registry = tmp_path / "registry"
-    server = ui(registry)
-    code, headers, _body = _headers(server, "/api/runs/nope/logs")
-    assert code == 404
-    assert headers.get("Content-Security-Policy") == HUB_CSP
-
-
-# ---------------------------------------------------------------- raw artifact route
-
-
-def test_csp_header_present_on_the_raw_artifact_route(tmp_path, ui):
-    registry = _seed_run_with_artifact(tmp_path)
-    server = ui(registry)
-    code, headers, body = _headers(server, "/api/runs/csp-run/artifacts-raw/shot.png")
-    assert code == 200
-    assert headers.get("Content-Security-Policy") == HUB_CSP
-    assert body.startswith(PNG_HEADER)
-
-
-def test_csp_header_present_on_a_refused_raw_artifact_request(tmp_path, ui):
-    registry = _seed_run_with_artifact(tmp_path)
-    server = ui(registry)
-    code, headers, _body = _headers(
-        server, "/api/runs/csp-run/artifacts-raw/..%2F..%2Fetc%2Fpasswd")
-    assert code == 404
-    assert headers.get("Content-Security-Policy") == HUB_CSP
+@pytest.mark.parametrize("checkpoint,path,status,body_check", [
+    ("static html page", "/", 200, lambda b: b"<html" in b.lower()),
+    ("app.js asset", "/app.js", 200, None),
+    ("style.css asset", "/style.css", 200, None),
+    ("json api response", "/api/runs", 200, lambda b: [r["runId"] for r in json.loads(b)["runs"]] == ["csp-run"]),
+    ("json 404", "/api/runs/nope/logs", 404, None),
+    ("raw artifact route", "/api/runs/csp-run/artifacts-raw/shot.png", 200,
+     lambda b: b.startswith(PNG_HEADER)),
+    ("refused raw artifact request", _TRAVERSAL, 404, None),
+])
+def test_csp_header_is_present_on_every_kind_of_response(tmp_path, ui, checkpoint, path, status,
+                                                         body_check):
+    server = ui(_seed_run_with_artifact(tmp_path))
+    code, headers, body = _headers(server, path)
+    assert code == status, checkpoint
+    assert headers.get("Content-Security-Policy") == HUB_CSP, checkpoint
+    if body_check is not None:
+        assert body_check(body), checkpoint
 
 
 # ------------------------------------------------------------ mutation-derived

@@ -36,6 +36,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import findings
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
@@ -194,30 +196,17 @@ def test_the_same_unlinked_finding_stays_blocking_on_a_first_review(
     assert downgraded_events == []
 
 
-def test_an_exposed_secret_finding_stays_blocking_with_neither_field(
-        tmp_path):
+@pytest.mark.parametrize("clause, text, exception", [
+    pytest.param("requirement F.1", "a live API secret is printed in the log",
+                 "exposed_secret", id="exposed-secret"),
+    pytest.param("requirement F.2", "the named behaviour is absent from the code",
+                 "absent_behavior", id="absent-behaviour"),
+])
+def test_an_always_blocking_exception_finding_stays_blocking_with_neither_field(
+        tmp_path, clause, text, exception):
     sup, _cure_task_id = _make_confirmation_review(tmp_path)
-    secret_finding = _finding(
-        "requirement F.1", "a live API secret is printed in the log",
-        always_blocking_exception="exposed_secret")
-    findings.write_findings_json(sup.run.findings_json_file, [secret_finding])
-
-    verified, payload, errors = sup._review_verdict(_rejected())
-
-    assert errors == []
-    assert verified is False
-    downgraded_events = [e for e in _events(sup.run.root)
-                         if e["type"] == "review.finding_downgraded"]
-    assert downgraded_events == []
-
-
-def test_an_absent_behaviour_finding_stays_blocking_with_neither_field(
-        tmp_path):
-    sup, _cure_task_id = _make_confirmation_review(tmp_path)
-    absent_finding = _finding(
-        "requirement F.2", "the named behaviour is absent from the code",
-        always_blocking_exception="absent_behavior")
-    findings.write_findings_json(sup.run.findings_json_file, [absent_finding])
+    finding = _finding(clause, text, always_blocking_exception=exception)
+    findings.write_findings_json(sup.run.findings_json_file, [finding])
 
     verified, payload, errors = sup._review_verdict(_rejected())
 

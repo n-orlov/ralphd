@@ -53,11 +53,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time as real_time
 
 from ralphd.engine import findings
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import read_events
+from tests.event_wait import EXPIRED_DEADLINE, EXPIRED_DEADLINE_EPOCH
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 
 
@@ -80,8 +80,8 @@ def _review_verified_expires_deadline_mid_flight(sup, prompt):
     exercised here; only the post-return `peer_verdict_gate` check H.5
     adds is.
     """
-    sup.deadline = real_time.monotonic() - 1.0
-    sup._deadline_epoch = real_time.time() - 1.0
+    sup.deadline = EXPIRED_DEADLINE
+    sup._deadline_epoch = EXPIRED_DEADLINE_EPOCH
     r = IterationResult(exit_code=0)
     r.final_text = json.dumps({"verdict": "verified"})
     r.duration_s = 0.5
@@ -144,8 +144,8 @@ def test_peer_gate_on_post_deadline_pass_holds_exhausted_without_the_gate(
 
 
 def _review_rejects_curable_expires_deadline_mid_flight(sup, prompt):
-    sup.deadline = real_time.monotonic() - 1.0
-    sup._deadline_epoch = real_time.time() - 1.0
+    sup.deadline = EXPIRED_DEADLINE
+    sup._deadline_epoch = EXPIRED_DEADLINE_EPOCH
     findings.write_findings_json(sup.run.findings_json_file, [
         {"severity": "blocking", "curable": True,
          "clause": "task 027 fixture clause unmet",

@@ -28,9 +28,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
-import sys
-from pathlib import Path
 
 from ralphd.engine.config import JobConfig
 from ralphd.engine.runner import IterationResult
@@ -40,7 +37,7 @@ from ralphd.cli.ui_server import cost_view
 from ralphd.engine import loop as loop_module
 from ralphd.engine import state
 from ralphd.engine import tiers as T
-from tests.conftest import RALPHCTL
+from tests.conftest import call_ralphctl_in_process
 
 
 def _make_sup(registry_root, run_id, tasks, **cfg_kw):
@@ -159,13 +156,13 @@ def test_cost_breakdown_and_hub_cost_view_carry_the_tier_buckets(tmp_path):
     assert "trivial" in view["text"] and "hard" in view["text"]
 
 
-def test_ralphctl_status_json_exposes_the_tier_bucket(tmp_path):
+def test_ralphctl_status_json_exposes_the_tier_bucket(tmp_path, capsys):
     registry = tmp_path / "registry"
     _two_tier_run(registry, run_id="tier-cost")
 
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
-    r = subprocess.run([str(RALPHCTL), "--json", "status", "tier-cost"],
-                       env=env, capture_output=True, text=True, timeout=60)
+    r = call_ralphctl_in_process(["--json", "status", "tier-cost"], env=env,
+                                 capsys=capsys)
     assert r.returncode == 0, r.stderr
     doc = json.loads(r.stdout)
     by_tier = doc["usage"]["byTier"]

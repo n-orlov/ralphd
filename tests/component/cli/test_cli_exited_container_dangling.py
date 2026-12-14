@@ -36,6 +36,9 @@ from ralphd.cli.main import (CONTAINER_ABSENT, CONTAINER_EXITED,
                              CONTAINER_LIVENESS_STATES, CONTAINER_RUNNING,
                              _container_liveness, _container_running,
                              _dangling_run_entry)
+from tests.covers import covers
+
+pytestmark = covers("SPEC §8.7")
 
 __all__ = ["ctl", "unix_sock"]
 

@@ -1,18 +1,13 @@
-"""The layer scaffolding of the test suite: directory-derived layer markers, the
-pre-move shim reference lists with their rename map, and the two guards' cores.
+"""The layer scaffolding of the test suite: directory-derived layer markers, the area
+table and the layout guard's core.
 
-Stdlib only, so tests/conftest.py, the guard modules under
-tests/component/docs/ and the planted trees those guards are proven against can
-all import it. The behaviour is described in docs/testing.md ("The three
-layers", "The shim", "The layout guard").
+Stdlib only, so tests/conftest.py, the guard modules under tests/component/docs/ and the
+planted trees those guards are proven against can all import it. The behaviour is described
+in docs/testing.md ("The three layers", "The layout guard").
 
-Three facts live here and nowhere else:
+Two facts live here and nowhere else:
 
 * the layer a module belongs to is a function of its path alone (`layer_of`);
-* `smoke`/`fast` membership of a node that existed before the move is read from
-  the checked-in reference lists (tests/data/layers/reference-<marker>.txt)
-  through the rename map (tests/data/layers/rename-map.json), never recomputed
-  from the module's path or source (`TierMembership`);
 * the layout guard's own scan of the checkout (`list_test_modules`, generated and third-party
   trees excepted) defines the module set: a test module outside tests/unit/, tests/component/<area>/ and tests/e2e/ is a
   problem, with no exemption (`layout_problems`).
@@ -24,11 +19,11 @@ import ast
 import functools
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 from pathlib import Path
 
 LAYER_MARKERS = ("unit", "component", "e2e")
@@ -38,16 +33,18 @@ AREAS = (
     "engine", "judges", "spend", "cli", "hub",
     "container", "distributed", "docs", "install",
 )
-REFERENCE_MARKERS = ("smoke", "fast", "docker", "browser")
-DUMPED_MARKERS = REFERENCE_MARKERS + LAYER_MARKERS
+# The lane markers are applied by hand to the nodes that need them; the layers are derived.
+LANE_MARKERS = ("docker", "browser", "nightly")
 
 DATA_DIR = Path("tests") / "data" / "layers"
-RENAME_MAP_FILE = "rename-map.json"
-# The pre-move nodes no `smoke`/`fast`/`docker`/`browser` list names (what the nightly lane alone ran at
-# the launch sha), minus the nodes the move retired. They are references too: they keep their
-# NON-membership in all four selections.
-NIGHTLY_ONLY_FILE = "reference-nightly.txt"
 AREA_TABLE_FILE = "area-table.json"
+
+# A collect-only child never runs an assert, and pytest's assertion rewriting of every test module it
+# imports is most of a cold collection's cost (no bytecode cache: a fresh lane checkout writes none,
+# `PYTHONDONTWRITEBYTECODE=1` never does): about 34 s against 13 s for the 663 modules below e2e, and
+# several times that on a loaded agent, which took a guard past the per-test bound. Markers, layers and
+# membership do not depend on it.
+COLLECT_PLAIN_ASSERT = ("--assert=plain",)
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -57,7 +54,7 @@ REPO_ROOT = TESTS_DIR.parent
 # The test that reaches one keeps the per-test bound it always had (pyproject's global 120 s at wait
 # scale 1): a slower agent gets more time through `RALPHD_TEST_WAIT_SCALE`, which tests/conftest.py
 # applies to every test's bound, never through a larger absolute bound stated on the module.
-# tests/component/docs/test_tier_shim_guard.py fails a module below e2e that states one.
+# tests/component/docs/test_collection_timeout_guard.py fails a module below e2e that states one.
 COLLECT_TIMEOUT_S = 600
 
 
@@ -95,7 +92,7 @@ def _is_test_module_or_conftest(name: str) -> bool:
     return name == "conftest.py" or is_test_module(name)
 
 
-# --- the rename map and the reference lists -------------------------------
+# --- data files -------------------------------------------------------------
 
 def _data_dir(root: Path) -> Path:
     return Path(root) / DATA_DIR
@@ -107,161 +104,21 @@ def read_lines(path: Path) -> list[str]:
     return [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
 
-def load_rename_map(root: Path) -> dict[str, str]:
-    """old node-id prefix -> new node-id prefix. A key is a module path, a
-    `module::name` (a test or class split off its module), or a directory
-    ending in `/`. The longest matching key wins."""
-    path = _data_dir(root) / RENAME_MAP_FILE
-    if not path.is_file():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+def entry_key(line: str) -> str:
+    """The entry a ratchet-data line names: the text before a trailing `# tag` comment."""
+    return line.split("#", 1)[0].strip()
 
 
-def _candidates(node_id: str) -> Iterable[str]:
-    """Every prefix of a node id a rename-map key may name, longest first."""
-    yield node_id
-    base = node_id.split("[", 1)[0]
-    segments = base.split("::")
-    for end in range(len(segments), 0, -1):
-        cand = "::".join(segments[:end])
-        if cand != node_id:
-            yield cand
-    directories = segments[0].split("/")[:-1]
-    for end in range(len(directories), 0, -1):
-        yield "/".join(directories[:end]) + "/"
+def read_entries(path: Path) -> list[str]:
+    """The entries of a ratchet data file, one per line, each without its `# tag` comment
+    (`# area: <area>`, `# needs: engine-clock`); a blank or comment-only line holds none."""
+    return [key for key in (entry_key(ln) for ln in read_lines(path)) if key]
 
 
-def map_id(old_id: str, rename_map: Mapping[str, str]) -> str:
-    """The post-move node id (or module path) of a pre-move one."""
-    if not rename_map:
-        return old_id
-    for cand in _candidates(old_id):
-        new = rename_map.get(cand)
-        if new is not None:
-            return new + old_id[len(cand):]
-    return old_id
-
-
-def split_images(module: str, rename_map: Mapping[str, str]) -> set[str]:
-    """The modules the rename map carries single nodes of `module` to (a `module::name` key):
-    the halves a module was split into, apart from the one `map_id(module)` names."""
-    prefix = module + "::"
-    return {new.split("::", 1)[0] for key, new in rename_map.items() if key.startswith(prefix)}
-
-
-@dataclass(frozen=True)
-class TierMembership:
-    """The reference lists, already mapped to the post-move node ids."""
-
-    by_marker: Mapping[str, frozenset[str]]
-    universe: frozenset[str]
-    nightly_only: frozenset[str] = frozenset()
-
-    def knows(self, node_id: str) -> bool:
-        return node_id in self.universe
-
-    def has(self, marker: str, node_id: str) -> bool:
-        return node_id in self.by_marker.get(marker, frozenset())
-
-
-def reference_ids(root: Path) -> dict[str, list[str]]:
-    """marker -> the pre-move node ids, as checked in."""
-    return {m: read_lines(_data_dir(root) / f"reference-{m}.txt") for m in REFERENCE_MARKERS}
-
-
-def nightly_only_ids(root: Path) -> list[str]:
-    """The pre-move node ids that sat in none of the four reference lists, as checked in."""
-    return read_lines(_data_dir(root) / NIGHTLY_ONLY_FILE)
-
-
-@functools.cache
-def tier_membership(root: str) -> TierMembership:
-    """Membership for the tree at `root`; empty when it carries no reference
-    lists (a planted tree that does not exercise the shim)."""
-    rename_map = load_rename_map(Path(root))
-    by_marker = {
-        marker: frozenset(map_id(i, rename_map) for i in ids)
-        for marker, ids in reference_ids(Path(root)).items()
-    }
-    nightly_only = frozenset(map_id(i, rename_map) for i in nightly_only_ids(Path(root)))
-    universe = (frozenset().union(*by_marker.values()) if by_marker else frozenset()) | nightly_only
-    return TierMembership(by_marker, universe, nightly_only)
-
-
-# --- the shim guard --------------------------------------------------------
-
-def shim_problems(root: Path, observed: Mapping[str, Iterable[str]]) -> list[str]:
-    """Every way the collection at `root` departs from the reference lists.
-
-    `observed` maps each collected node id to the marker names it carries. A
-    reference node must be collected with its marker (missing, or reclassified
-    out), a node the reference places in one set must not carry another set's
-    marker (reclassified in), and the rename map must be well formed. Nodes the
-    reference has never heard of are new, and are free. A node of the nightly-only list (a
-    pre-move node in none of the four lists) must be collected and must carry none of the four
-    markers: gaining one is a reclassification into a set it was never in.
-    """
-    root = Path(root)
-    problems: list[str] = []
-    rename_map = load_rename_map(root)
-    references = reference_ids(root)
-    membership = tier_membership(str(root))
-    seen = {i: set(m) for i, m in observed.items()}
-
-    for key, target in sorted(rename_map.items()):
-        if not key.startswith("tests/") or not target.startswith("tests/"):
-            problems.append(f"rename-map entry {key!r} -> {target!r}: both sides are tests/ paths")
-        elif key.endswith("/") != target.endswith("/"):
-            problems.append(f"rename-map entry {key!r} -> {target!r}: a directory maps to a directory")
-        elif layer_of(target + "x.py" if target.endswith("/") else target) is None:
-            problems.append(
-                f"rename-map entry {key!r} -> {target!r}: the target is outside the layer directories")
-
-    for marker, old_ids in references.items():
-        new_ids = [map_id(i, rename_map) for i in old_ids]
-        if len(set(new_ids)) != len(new_ids):
-            problems.append(f"reference {marker}: two old ids map to one new id")
-        for old, new in zip(old_ids, new_ids, strict=True):
-            where = old if old == new else f"{old} (now {new})"
-            if new not in seen:
-                problems.append(f"reference {marker} node {where} is not collected")
-            elif marker not in seen[new]:
-                problems.append(
-                    f"reference {marker} node {where} is collected without the {marker} marker "
-                    "(reclassified out of its set)")
-
-    nightly_only = nightly_only_ids(root)
-    new_nightly = [map_id(i, rename_map) for i in nightly_only]
-    if len(set(new_nightly)) != len(new_nightly):
-        problems.append("reference nightly: two old ids map to one new id")
-    listed = {i for ids in references.values() for i in ids}
-    for old, new in zip(nightly_only, new_nightly, strict=True):
-        where = old if old == new else f"{old} (now {new})"
-        if old in listed:
-            problems.append(f"reference nightly node {old} is also in a smoke/fast/docker/browser list")
-        if new not in seen:
-            problems.append(f"reference nightly node {where} is not collected")
-
-    for node_id, markers in sorted(seen.items()):
-        if not membership.knows(node_id):
-            continue
-        if node_id in membership.nightly_only:
-            for marker in REFERENCE_MARKERS:
-                if marker in markers:
-                    problems.append(
-                        f"node {node_id} carries {marker} but the reference puts it in none of the "
-                        "smoke, fast, docker and browser sets (reclassified into a legacy selection)")
-            continue
-        for marker in REFERENCE_MARKERS:
-            if marker in markers and not membership.has(marker, node_id):
-                problems.append(
-                    f"node {node_id} carries {marker} but the reference does not put it there "
-                    "(reclassified into another set)")
-    return problems
-
+# --- the collected markers --------------------------------------------------
 
 def collect_membership(root: Path) -> dict[str, list[str]]:
-    """node id -> its tier and layer markers, from a real `--collect-only`
+    """node id -> its lane and layer markers, from a real `--collect-only`
     child session in `root` (one session; the plugin is tests/tier_dump.py)."""
     return dict(_collect_membership(str(root)))
 
@@ -278,7 +135,7 @@ def _collect_membership(root: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
-             "-p", "no:cacheprovider", "-p", "no:randomly"],
+             "-p", "no:cacheprovider", "-p", "no:randomly", *COLLECT_PLAIN_ASSERT],
             cwd=root, capture_output=True, text=True, env=env, timeout=COLLECT_TIMEOUT_S)
         if proc.returncode not in (0, 5) or not out.stat().st_size:
             raise AssertionError(
@@ -288,15 +145,6 @@ def _collect_membership(root: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     finally:
         out.unlink(missing_ok=True)
     return tuple((i, tuple(m)) for i, m in data.items())
-
-
-def assert_shim_holds(root: Path) -> None:
-    """The shim guard's whole body: collect `root`, compare to its lists."""
-    observed = collect_membership(root)
-    problems = shim_problems(root, observed)
-    assert not problems, (
-        f"{len(problems)} departures from the pre-move reference lists:\n"
-        + "\n".join(problems[:40]))
 
 
 # --- the layout guard ------------------------------------------------------
@@ -476,7 +324,8 @@ def _layer_marker_uses(source: str, markers: Iterable[str] = LAYER_MARKERS) -> d
 def layout_problems(root: Path) -> list[str]:
     """Every way the tree at `root` breaks the layout rule: a test module found by the scan
     of the checkout outside tests/unit/, tests/component/<area>/ and tests/e2e/, a component
-    module outside the nine areas, and a layer marker that contradicts the directory.
+    module outside the nine areas, a layer marker that contradicts the directory, and a selection or
+    a declaration of a retired tier (`retired_tier_problems`).
 
     The layer-marker question has two layers, like the ambient guard's, and the second is the
     authority. This one, the source analysis (`_layer_marker_uses`), names the line in a test
@@ -506,6 +355,7 @@ def layout_problems(root: Path) -> list[str]:
         uses = _layer_marker_uses(path.read_text(encoding="utf-8", errors="replace"), others)
         for used, lineno in sorted(uses.items()):
             problems.append(f"{rel}:{lineno}: applies the {used} marker but lives under the {layer} layer")
+    problems.extend(retired_tier_problems(root))
     return problems
 
 
@@ -533,30 +383,148 @@ def collected_layer_contradictions(root: Path) -> list[str]:
     return problems
 
 
+# A module named on pytest's command line has its directory listed again for every such module:
+# pytest does not deduplicate a directory's collection when the next path part is a file given
+# directly, so N modules of one directory build N x N file nodes (about 90,000 for the 667 modules
+# below e2e, most of the child's cost). `_collect_dump` names the modules' common directory instead
+# and hands the tests/tier_dump.py plugin the module list (RALPHD_COLLECT_MODULES): its
+# `pytest_ignore_collect` collects exactly those modules and the directories that lead to them, the
+# way naming them would (an ignore rule never drops one) and nothing else (a sibling module is
+# never imported). A path that is not an existing test module is still named directly.
+COLLECT_MODULES_VARIABLE = "RALPHD_COLLECT_MODULES"
+
+
+def _collect_args(root: Path, modules: list[str]) -> tuple[list[str], list[str]]:
+    """The command-line paths of a collect-only child over `modules` (relative to `root`), and the
+    modules the plugin restricts the collection of those paths to (empty: no restriction)."""
+    listed = [m for m in modules if is_test_module(Path(m).name) and (Path(root) / m).is_file()]
+    named = [m for m in modules if m not in set(listed)]
+    if not listed:
+        return named, []
+    common = os.path.commonpath([os.path.dirname(os.path.normpath(m)) or "." for m in listed])
+    return [common or ".", *named], listed
+
+
 def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[int, object, str]:
     """Run a `--collect-only` child session in `root` over `modules` with the tests/tier_dump.py
     plugin writing the dump `variable` names; its exit status, the parsed dump (None when it
-    wrote none) and the tail of its output."""
+    wrote none) and the tail of its output. The child collects exactly `modules`, from their
+    common directory (`_collect_args`)."""
     fd, dump_name = tempfile.mkstemp(prefix="marker-dump-", suffix=".json")
     os.close(fd)
     out = Path(dump_name)
     out.unlink()
+    fd, list_name = tempfile.mkstemp(prefix="collect-modules-", suffix=".txt")
+    os.close(fd)
+    listing = Path(list_name)
+    args, listed = _collect_args(root, sorted(modules))
+    listing.write_text("".join(f"{m}\n" for m in listed), encoding="utf-8")
     env = {k: v for k, v in os.environ.items()
            if k not in ("RALPHD_NOTIFIER_URL", "RALPHD_TIER_DUMP", "RALPHD_AMBIENT_DUMP",
-                        "RALPHD_LAYER_DUMP")}
+                        "RALPHD_LAYER_DUMP", COLLECT_MODULES_VARIABLE)}
     env[variable] = str(out)
+    if listed:
+        env[COLLECT_MODULES_VARIABLE] = str(listing)
     env["PYTHONPATH"] = os.pathsep.join(
         [str(TESTS_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--collect-only", "-p", "tier_dump",
-             "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist",
-             f"--rootdir={root}", *sorted(modules)],
+             "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:xdist", *COLLECT_PLAIN_ASSERT,
+             f"--rootdir={root}", *args],
             cwd=str(root), capture_output=True, text=True, env=env, timeout=COLLECT_TIMEOUT_S)
         dump = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
         return proc.returncode, dump, f"{proc.stdout[-3000:]}\n{proc.stderr[-2000:]}"
     finally:
         out.unlink(missing_ok=True)
+        listing.unlink(missing_ok=True)
+
+
+# --- the retired tiers' guard -----------------------------------------------
+# `smoke` and `fast` were derived tiers; they are gone, and a selection names a layer, an area
+# or a lane (`docker`, `browser`, `nightly`). The guard reads every first-party text file of the
+# checkout (the layout guard's own file listing) outside docs/prds/, where earlier versions'
+# requirement documents keep their history, and names a line that selects by either name through
+# the `-m` flag, or declares either as a marker (an ini or pyproject entry, an
+# `addinivalue_line`, a `pytest.mark.<name>` use). It also holds their replacement to its word: a
+# `-m` selection annotated "outside the lanes" (on its own line or the line above) excludes every
+# lane marker, so a recipe that calls `not docker and not browser` everything outside the lanes,
+# while it still collects the `nightly` nodes, is named.
+
+RETIRED_TIERS = ("smoke", "fast")
+_TIER_NAMES = "|".join(RETIRED_TIERS)
+# The `-m` flag as a separate word, followed by a space, an equals sign or the next element of an
+# argv list: the marker expression is the run of words, parentheses and spaces after it, and either
+# retired name as a word in that run is a selection.
+_TIER_SELECTOR = re.compile(
+    r"""(?<![\w-])-m(?:["']?\s*,\s*["']?|=|\s+)["']?(?P<expr>[\w() ]+)""")
+_TIER_DECLARATIONS = (
+    re.compile(rf"\bmark\.({_TIER_NAMES})\b"),
+    re.compile(rf"(?m)^[ \t]*[\"']?({_TIER_NAMES})[\"']?[ \t]*:[ \t]"),
+    re.compile(rf"(?:\\n|\n)[ \t]*({_TIER_NAMES}):[ \t]"),
+    re.compile(rf"[\"']markers[\"']\s*,\s*[\"']({_TIER_NAMES})\b"),
+    re.compile(rf"markers\s*=\s*\[?\s*[\"']({_TIER_NAMES})\b"),
+)
+_OUTSIDE_THE_LANES = re.compile(r"\boutside\s+the\s+lanes\b", re.IGNORECASE)
+_TIER_SCAN_LIMIT = 2_000_000
+RETIRED_TIER_EXEMPT_PREFIXES = ("docs/prds/",)
+
+
+def retired_tier_problems(root: Path) -> list[str]:
+    """One line per place in a first-party text file outside docs/prds/ that selects by a retired
+    tier name through `-m` (alone or inside an expression), declares either as a marker, or
+    annotates a `-m` selection as "outside the lanes" while it keeps a lane (`LANE_MARKERS`)."""
+    root = Path(root)
+    listing = _git_listing(root)
+    if listing is not None:
+        tracked, untracked = listing
+        tracked_dirs = _tracked_dirs(tracked)
+        files = sorted(tracked | {rel for rel in untracked
+                                   if not _in_generated_tree(rel, root, tracked_dirs)})
+    else:
+        files = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            here = Path(dirpath)
+            dirnames[:] = [d for d in dirnames
+                           if not is_generated_dir(here / d, at_root=here == root)]
+            files.extend((here / name).relative_to(root).as_posix() for name in filenames)
+        files.sort()
+    problems: list[str] = []
+    for rel in files:
+        if rel.startswith(RETIRED_TIER_EXEMPT_PREFIXES):
+            continue
+        path = root / rel
+        try:
+            if not path.is_file() or path.stat().st_size > _TIER_SCAN_LIMIT:
+                continue
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        annotated = bool(_OUTSIDE_THE_LANES.search(text))
+        carried = False  # an annotation on a line of its own covers the next line's selection
+        for number, line in enumerate(text.splitlines(), 1):
+            outside = annotated and (carried or bool(_OUTSIDE_THE_LANES.search(line)))
+            lane_selection = False
+            for match in _TIER_SELECTOR.finditer(line):
+                expr = match.group("expr")
+                names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", expr)))
+                if names:
+                    problems.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
+                                    "(-m): select by layer, area or lane marker")
+                if not re.search(rf"\b({'|'.join(LANE_MARKERS)})\b", expr):
+                    continue  # `python -m pytest`, a layer or an area: not a lane selection
+                lane_selection = True
+                kept = [lane for lane in LANE_MARKERS if not re.search(rf"\bnot\s+{lane}\b", expr)]
+                if outside and kept:
+                    problems.append(f"{rel}:{number}: an 'outside the lanes' selection (-m) keeps the "
+                                    f"{'/'.join(kept)} lane: exclude {' and '.join(LANE_MARKERS)}")
+            carried = annotated and bool(_OUTSIDE_THE_LANES.search(line)) and not lane_selection
+            for declaration in _TIER_DECLARATIONS:
+                found = declaration.search(line)
+                if found:
+                    problems.append(f"{rel}:{number}: declares the retired {found.group(1)} marker")
+                    break
+    return problems
 
 
 # --- the ambient marker's guard --------------------------------------------
@@ -611,11 +579,15 @@ class _AmbientFlow:
         self.targets = targets  # the marker names asked about (`ambient`, or layer markers)
         self.kinds: dict[str, set[str]] = {}
         self.strings: dict[str, set[str]] = {}
+        # the module's nodes and its bindings, walked once: every round of the fixpoint below,
+        # the imports and the marker lines read the same lists
+        self._nodes = list(ast.walk(tree))
         self._bind_imports()
+        bindings = list(self._bindings())
         grew = True
         while grew:
             grew = False
-            for target, value in self._bindings():
+            for target, value in bindings:
                 grew |= self._bind(target, value)
 
     # -- bindings ----------------------------------------------------------
@@ -631,7 +603,7 @@ class _AmbientFlow:
         return grew
 
     def _bind_imports(self) -> None:
-        for node in ast.walk(self.tree):
+        for node in self._nodes:
             if isinstance(node, ast.Import):
                 for a in node.names:
                     if a.asname:
@@ -658,7 +630,7 @@ class _AmbientFlow:
                         self._add(local, {_SYS_MODULES}, None)
 
     def _bindings(self) -> Iterable[tuple[ast.expr, ast.expr]]:
-        for node in ast.walk(self.tree):
+        for node in self._nodes:
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     yield from self._pairs(target, node.value)
@@ -858,7 +830,7 @@ class _AmbientFlow:
         of that name, or a call to `add_marker` / `applymarker` handed that name (positionally
         or as `marker=`). Only targets with at least one line appear."""
         lines: dict[str, set[int]] = {}
-        for node in ast.walk(self.tree):
+        for node in self._nodes:
             if not isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
                 continue
             for kind in self.kinds_of(node):

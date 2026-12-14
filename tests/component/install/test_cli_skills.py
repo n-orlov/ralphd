@@ -1,52 +1,18 @@
-"""Black-box tests for `ralphctl start --skills <dir>` validation.
+"""Tests for `ralphctl start --skills <dir>` validation.
 
-Invokes the real `ralphctl` executable with RALPHD_DOCKER pointing at the
-recording stub (tests/stub-docker/docker) and RALPHD_REGISTRY at a tmp dir,
+Drives `ralphctl` in process (the install conftest's `ctl`) over the in-process
+docker (tests/docker_boundary.py) and a tmp registry,
 then asserts on what landed in the job's config dir (`<registry>/configs/
 <run-id>/skills/`).
 """
 
 from __future__ import annotations
 
-import os
-import subprocess
 from pathlib import Path
 
-import pytest
+from tests.covers import covers
 
-from tests.conftest import call_ralphctl_in_process
-
-REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
-
-
-class Ctl:
-    def __init__(self, tmp: Path, capsys):
-        self.tmp = tmp
-        self.capsys = capsys
-        self.registry = tmp / "registry"
-        self.registry.mkdir()
-        self.log = tmp / "docker-argv.jsonl"
-        self.prd = tmp / "prd.md"
-        self.prd.write_text("# Test PRD\n\nDo the thing.\n")
-
-    def run(self, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
-        full_env = {
-            **os.environ,
-            "RALPHD_DOCKER": str(STUB_DOCKER),
-            "RALPHD_REGISTRY": str(self.registry),
-            "STUB_DOCKER_LOG": str(self.log),
-            **(env or {}),
-        }
-        return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
-
-    def config_dir(self, run_id: str) -> Path:
-        return self.registry / "configs" / run_id
-
-
-@pytest.fixture
-def ctl(tmp_path, capsys):
-    return Ctl(tmp_path, capsys)
+pytestmark = covers("SPEC §6.5")
 
 
 def _make_single_skill(base: Path, name: str = "git") -> Path:

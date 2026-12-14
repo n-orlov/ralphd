@@ -60,6 +60,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
+from tests.event_wait import StatusWatch, scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VERDICT_GATE_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "verdict_gate.md"
@@ -286,46 +287,33 @@ def test_every_hat_including_verdict_gate_has_exactly_one_schema():
     assert "verdict_gate" in contracts.hats_with_schemas()
 
 
-def test_a_verified_payload_validates():
-    assert contracts.validate_payload("verdict_gate", {"verdict": "verified"}) == []
+# Every payload the verdict_gate hat's schema is checked against, one case per checkpoint: what the schema
+# alone accepts, and what only the semantic report check refuses (a `rejected` verdict with no reason).
+VERDICT_GATE_SCHEMA_CASES = [
+    pytest.param({"verdict": "verified"}, True, id="verified-validates"),
+    pytest.param({"verdict": "rejected", "reason": "missing a requirement",
+                 "findings_path": "review-findings.md"}, True, id="rejected-with-a-reason-validates"),
+    pytest.param({"verdict": "rejected"}, True, id="rejected-with-no-reason-passes-the-schema"),
+    pytest.param({"reason": "x"}, False, id="a-payload-missing-verdict-is-rejected"),
+    pytest.param({"verdict": "verified", "task_status": "completed"}, False,
+                 id="an-extra-property-is-rejected"),
+    pytest.param({"verdict": "approved"}, False,
+                 id="an-unrecognised-verdict-value-is-rejected"),
+]
 
 
-def test_a_rejected_payload_with_a_reason_validates():
-    errors = contracts.validate_payload(
-        "verdict_gate", {"verdict": "rejected", "reason": "missing a requirement",
-                        "findings_path": "review-findings.md"})
-    assert errors == []
+@pytest.mark.parametrize("payload, valid", VERDICT_GATE_SCHEMA_CASES)
+def test_the_verdict_gate_schema_accepts_exactly_the_documented_payloads(payload, valid):
+    assert (contracts.validate_payload("verdict_gate", payload) == []) is valid
 
 
-def test_a_rejected_payload_with_no_reason_is_a_semantic_violation():
-    payload = {"verdict": "rejected"}
-    assert contracts.validate_payload("verdict_gate", payload) == []
-    assert tr.verdict_gate_report_errors(payload) != []
-
-
-def test_a_rejected_payload_with_a_blank_reason_is_a_semantic_violation():
-    payload = {"verdict": "rejected", "reason": "   "}
-    assert tr.verdict_gate_report_errors(payload) != []
-
-
-def test_a_verified_payload_has_no_reason_requirement():
-    assert tr.verdict_gate_report_errors({"verdict": "verified"}) == []
-
-
-def test_a_payload_missing_verdict_is_rejected():
-    errors = contracts.validate_payload("verdict_gate", {"reason": "x"})
-    assert errors
-
-
-def test_an_extra_property_is_rejected():
-    errors = contracts.validate_payload(
-        "verdict_gate", {"verdict": "verified", "task_status": "completed"})
-    assert errors
-
-
-def test_an_unrecognised_verdict_value_is_rejected():
-    errors = contracts.validate_payload("verdict_gate", {"verdict": "approved"})
-    assert errors
+@pytest.mark.parametrize("payload, refused", [
+    pytest.param({"verdict": "rejected"}, True, id="rejected-with-no-reason"),
+    pytest.param({"verdict": "rejected", "reason": "   "}, True, id="rejected-with-a-blank-reason"),
+    pytest.param({"verdict": "verified"}, False, id="verified-has-no-reason-requirement"),
+])
+def test_the_verdict_gate_report_check_requires_a_reason_for_rejected_only(payload, refused):
+    assert (tr.verdict_gate_report_errors(payload) != []) is refused
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +441,7 @@ _supervisor = scripted_supervisor(run_id="task020-verdict-gate", iterations=20,
 # is the future the earlier deadlock parked on; bounding here fixes it for
 # every importer of the helper at once.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _run_job(root: Path, handlers: dict, **cfg_kw) -> tuple[LoopSupervisor, str]:
@@ -914,17 +902,15 @@ def _mixed_gate_findings() -> list[dict]:
 
 
 async def _drive_until_parked(sup: LoopSupervisor) -> None:
-    """Start `_run_job_core()` in the background, poll status.json for
-    `awaiting_input`, then cancel the task still parked at the gate."""
+    """Start `_run_job_core()` in the background, wait for the status that
+    publishes `awaiting_input`, then cancel the task still parked at the gate."""
+    watch = StatusWatch(sup.run)
     task = asyncio.ensure_future(sup._run_job_core())
     # No inner wall-clock cap: a loaded CI host can take longer than any
     # fixed window to reach the park. The caller's `_bounded` (30 s) is the
     # one bound; a run that never parks raises TimeoutError there.
     try:
-        while not task.done():
-            if sup.run.read_status().get("state") == "awaiting_input":
-                break
-            await asyncio.sleep(0.01)
+        await watch.until(lambda s: s.get("state") == "awaiting_input", task)
     except BaseException:
         task.cancel()
         raise

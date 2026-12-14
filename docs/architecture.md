@@ -1116,7 +1116,7 @@ the ordinary `timeout_s` wait still bounds the iteration (so a silent child
 that merely *spins* is ended by that timer instead). When the counter cannot
 be read at all (no `/proc`, process already reaped) the window expiring is
 the verdict, exactly as before. This is what made
-`tests/component/spend/test_flow_crash_resume_refunds.py` and
+`tests/e2e/test_flow_crash_resume_refunds.py` and
 `tests/component/engine/test_flow_infra_ladder.py` red on the nightly self-hosted box
 (one 4-core runner, `max-parallel 2` across `gate`, `heavy` and `nightly`):
 a healthy `planning` invocation that had not been given a CPU slice yet was
@@ -3624,7 +3624,7 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   any currently-`completed` task not yet in it, so a task whose completion
   survived a crash but whose verify iteration never ran (or never finished)
   still gets verified before the job can reach a terminal verdict. Tests:
-  `tests/component/spend/test_flow_crash_resume_refunds.py::test_sigkill_after_task_completed_before_verify_finishes_then_resume_verifies`
+  `tests/e2e/test_flow_crash_resume_refunds.py::test_sigkill_after_task_completed_before_verify_finishes_then_resume_verifies`
   (SIGKILL a specific PID after a task is durably `completed` but its
   verify iteration's `meta.json` has `startedAt` and no `endedAt`; resume
   proves a `taskVerified` signal and a passing verify iteration for that
@@ -4893,17 +4893,20 @@ installed ralphd (the import path follows `$HOME`, the console scripts resolve i
 ambient `models.json` is left alone) is checked by the L2 install-variant workers (`docs/testing.md`):
 the nightly dev-layout cells that once ran this script are removed.
 
-The script's own pytest invocation defaults to the `fast` tier (task 076),
+Every pytest invocation of the script collects from the layer directories alone: `tests/unit`,
+each area directory `tests/component/<area>` and `tests/e2e`, handed to pytest as a
+`-o testpaths=...` override (`HOST_LIKE_DEV_LAYOUT_LAYERS` narrows it to a layer or an area), so a
+module outside every layer is never collected and a path the caller names still replaces the
+layers. The marker selection defaults to `-m "not docker and not browser and not nightly"` (task 076),
 since the `docker`/`browser` tiers it drops that way are already
 gate-blocking in the Jenkinsfile's Docker and Browser lanes. Task cure-01-01-2 (task 018
 criterion 3) closes the remaining gap that default left: the `nightly`-
-marked nodes and this script's own test module, neither `fast` nor `docker`
-nor `browser`, went uncovered by every CI lane. For the exact shape
+marked nodes, neither `docker` nor `browser`, went uncovered by every CI lane. For the exact shape
 a nightly dev-layout cell called this script with -- no
 `HOST_LIKE_DEV_LAYOUT_TIER` override, no pytest argument of its own -- the
 script now also runs a second pytest pass, in the same already-built
-`$HOME`/user base, selecting `-m "not fast and not smoke and not docker and
-not browser"`: exactly that leftover set. Naming an explicit tier or
+`$HOME`/user base, selecting `-m "nightly and not docker and not browser"`:
+exactly that leftover set. Naming an explicit tier or
 passing any pytest argument of the caller's own retains the caller's
 requested selection alone; the exit code is nonzero if either pass is.
 `tests/component/docs/test_host_like_dev_layout_supplemental_run.py` proves the trigger

@@ -1,0 +1,40 @@
+{
+  "areas": {
+    "cli": {
+      "lines": 91.4,
+      "branches": 87.4
+    },
+    "container": {
+      "lines": 88.2,
+      "branches": 79.9
+    },
+    "distributed": {
+      "lines": 29.3,
+      "branches": 24.5
+    },
+    "docs": {
+      "lines": 100.0,
+      "branches": 100.0
+    },
+    "engine": {
+      "lines": 83.8,
+      "branches": 79.4
+    },
+    "hub": {
+      "lines": 81.3,
+      "branches": 77.0
+    },
+    "install": {
+      "lines": 89.5,
+      "branches": 76.8
+    },
+    "judges": {
+      "lines": 94.1,
+      "branches": 89.3
+    },
+    "spend": {
+      "lines": 96.3,
+      "branches": 93.3
+    }
+  }
+}

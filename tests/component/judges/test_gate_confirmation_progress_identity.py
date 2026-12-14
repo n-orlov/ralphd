@@ -35,6 +35,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 _supervisor = supervisor_factory(
     run_id="cure01-04-gate-confirmation-identity", cfg_defaults=False,
@@ -73,7 +74,7 @@ def _bounded(coro, timeout: float = 30.0):
     same discipline `tests/test_cure_progress_identity.py`'s own
     `_bounded` helper already exists to satisfy.
     """
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def test_b4_gate_origin_pass_also_counts_for_confirmation_progress(

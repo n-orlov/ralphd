@@ -1,0 +1,10 @@
+{
+  "args": {
+    "status": 5,
+    "kind": "shard"
+  },
+  "expect": {
+    "class": "infrastructure",
+    "case": "xdist-worker-crash"
+  }
+}

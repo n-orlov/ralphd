@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="0" skipped="0" tests="2" time="0.896" timestamp="2026-12-10T17:34:05.771249+00:00" hostname="example.invalid"><properties><property name="ralphd.evidence.session" value="2c6c52dd045d6ed4" /><property name="ralphd.evidence" value="{&quot;down&quot;: 0, &quot;exceeded&quot;: false, &quot;kind&quot;: &quot;summary&quot;, &quot;limit&quot;: 2, &quot;timeouts&quot;: 0, &quot;token&quot;: &quot;2c6c52dd045d6ed4&quot;, &quot;v&quot;: 1}" /></properties><testcase classname="" name="tests.test_b" time="0.000"><error message="collection failure">/opt/venv/lib/python3.12/site-packages/_pytest/python.py:528: in importtestmodule
+    mod = import_path(
+/opt/venv/lib/python3.12/site-packages/_pytest/pathlib.py:640: in import_path
+    importlib.import_module(module_name)
+/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+&lt;frozen importlib._bootstrap&gt;:1387: in _gcd_import
+    ???
+&lt;frozen importlib._bootstrap&gt;:1360: in _find_and_load
+    ???
+&lt;frozen importlib._bootstrap&gt;:1331: in _find_and_load_unlocked
+    ???
+&lt;frozen importlib._bootstrap&gt;:935: in _load_unlocked
+    ???
+/opt/venv/lib/python3.12/site-packages/_pytest/assertion/rewrite.py:176: in exec_module
+    source_hash, co = _rewrite_test(fn, self.config)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/venv/lib/python3.12/site-packages/_pytest/assertion/rewrite.py:339: in _rewrite_test
+    tree = ast.parse(source, filename=strfn)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/local/lib/python3.12/ast.py:52: in parse
+    return compile(source, filename, mode, flags,
+E     File "/src/tests/test_b.py", line 1
+E       def test_b(:
+E                  ^
+E   SyntaxError: invalid syntax</error></testcase><testcase classname="tests.test_a" name="test_a" time="0.003" /></testsuite></testsuites>

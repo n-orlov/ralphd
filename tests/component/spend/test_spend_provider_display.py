@@ -24,8 +24,6 @@ from ralphd.engine.api import create_app
 from tests.component.spend import test_spend_provider_enforcement as enf
 from tests.conftest import call_ralphctl_in_process, make_supervisor
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 AIGW = "aigw-openai"
 MODELS = {"worker": f"{AIGW}/gpt-5", "verify": f"{AIGW}/gpt-5",
           "review": f"{AIGW}/gpt-5", "plan_review": f"{AIGW}/gpt-5",

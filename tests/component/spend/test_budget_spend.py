@@ -1,8 +1,8 @@
 """v0.39 (#321 D): `ralphctl budget <run> --spend / --spend-approach` and the
 `resume` rule for a run `exhausted` by spend.
 
-The CLI half drives the real `ralphctl` through tests/test_cli_docker.py's
-`Ctl` (stub docker, temp registry); the live half drives the real
+The CLI half drives the real `ralphctl` through tests/docker_boundary.py's
+`InProcessCtl` (in-process docker, temp registry); the live half drives the real
 `PATCH /config/budget` route against a real supervisor, and the resume half
 runs the engine twice over one run dir with a scripted runner (fake hats,
 injected costs), so no test spends a dollar or waits out a clock."""
@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 
 import httpx
 import pytest
 import yaml
 from tests.component.cli.test_cli_budget import _StubEngine
-from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl as Ctl
 from tests.component.spend.test_spend_enforcement import _caps, _plan, _work
 
 from ralphd.engine import spend_caps
@@ -25,17 +27,14 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.state import RunDir
 from tests.conftest import make_supervisor, scripted_supervisor
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 PRICED = "prov/priced-model"
 PRICING = "pricing:\n  models:\n    \"prov/*\": {input: 1.0, output: 2.0}\n"
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
-    c = Ctl(tmp_path, capsys)
-    (c.registry / "config.yaml").write_text(PRICING)
-    return c
+def ctl(ctl):
+    (ctl.registry / "config.yaml").write_text(PRICING)
+    return ctl
 
 
 def _job_path(ctl: Ctl, run_id: str):
@@ -88,12 +87,6 @@ def test_each_form_at_each_level_is_persisted_in_job_yaml_with_source_budget(
     assert "review" in res.stdout
 
 
-def test_removing_the_last_cap_leaves_no_spend_caps_key(ctl):
-    _start(ctl, "bud-last", "--spend-cap", "review=20")
-    assert ctl.run("budget", "bud-last", "--spend", "review=none").returncode == 0
-    assert "spend_caps" not in _job(ctl, "bud-last")
-
-
 def test_both_flags_are_repeatable_and_combine_in_one_call(ctl):
     _start(ctl, "bud-many")
     res = ctl.run("budget", "bud-many", "--spend", "review=20", "--spend", "total=90",
@@ -104,12 +97,108 @@ def test_both_flags_are_repeatable_and_combine_in_one_call(ctl):
         "per_approach": {"worker": _entry(5.0, "budget"), "review": _entry(4.0, "budget")}}
 
 
-def test_a_top_up_of_a_cap_that_is_not_there_is_refused(ctl):
+def test_a_run_with_no_cap_left_carries_no_spend_caps_key(ctl):
+    """Removing the last cap drops the key; a top-up of a cap that is not there is refused."""
+    _start(ctl, "bud-last", "--spend-cap", "review=20")
+    assert ctl.run("budget", "bud-last", "--spend", "review=none").returncode == 0
+    assert "spend_caps" not in _job(ctl, "bud-last")
+
     _start(ctl, "bud-nocap")
     res = ctl.run("budget", "bud-nocap", "--spend", "review=+5")
     assert res.returncode == 2
     assert "no overall cap to top up" in res.stderr
     assert "spend_caps" not in _job(ctl, "bud-nocap")
+
+
+def _run_from(here, argv, **kw):
+    """`subprocess.run(argv, **kw)` with this process's own cwd at `here` meanwhile."""
+    before = os.getcwd()
+    os.chdir(here)
+    try:
+        return subprocess.run(argv, **kw)
+    finally:
+        os.chdir(before)
+
+
+def test_the_docker_boundary_is_in_process_and_launches_no_client(ctl, fake_docker):
+    """Every docker call `ralphctl` makes is answered in this process and recorded; the client
+    itself cannot be started by any road, and no `STUB_*` knob is set to make that so. Each road
+    below is how a reintroduced launch would look: every one is refused in process and recorded,
+    or (a child process's start) seen by the PATH canary, so the test it happens in fails."""
+    from tests import docker_boundary as boundary
+    from tests.docker_boundary import DockerLaunched
+
+    assert not [k for k in os.environ if k.startswith("STUB_")]
+    roads = {
+        "argv": lambda: subprocess.run(["docker", "ps"]),
+        "shell command line": lambda: subprocess.run("docker version", shell=True),
+        "absolute path": lambda: subprocess.Popen(["/usr/bin/docker", "info"]),
+        "wrapper": lambda: subprocess.run(["env", "docker", "ps"]),
+        "shell -c": lambda: subprocess.run(["bash", "-lc", "true && docker ps"]),
+        "os.system": lambda: os.system("docker ps"),
+        "os.posix_spawn": lambda: os.posix_spawn("/usr/bin/docker", ["docker", "ps"], os.environ),
+    }
+    # the same client under a name that is not `docker`: named apart from the argv, a link on a
+    # path or on PATH, or a copy of the host's client (the canary stands in for it, so a start
+    # the hook missed would run only the canary)
+    canary = fake_docker.canary_log.parent / "docker-canary-bin" / "docker"
+    aliases = fake_docker.canary_log.parent / "aliases"
+    aliases.mkdir()
+    (aliases / "client").symlink_to(canary)
+    (aliases / "own").mkdir()
+    (aliases / "own" / "alias").symlink_to(canary)
+    os.link(canary, aliases / "hardlinked")
+    (aliases / "copied").write_bytes(canary.read_bytes())
+    (aliases / "copied").chmod(0o755)
+    roads |= {
+        "executable=": lambda: subprocess.run(["client", "version"], executable=str(canary)),
+        "renamed link": lambda: subprocess.run([str(aliases / "client"), "ps"]),
+        "posix_spawn path": lambda: os.posix_spawn(str(canary), ["client", "ps"], os.environ),
+        "link on PATH": lambda: subprocess.run(["client", "ps"]),
+        "link on the child's PATH": lambda: subprocess.run(
+            ["alias", "ps"], env={"PATH": str(aliases / "own")}),
+        "hard link": lambda: subprocess.Popen([str(aliases / "hardlinked"), "ps"]),
+        "copy": lambda: subprocess.run(["env", str(aliases / "copied"), "ps"]),
+        # a relative program is found where the child is started, not where this process is
+        "link under the child's cwd": lambda: subprocess.run(["./client", "version"], cwd=aliases),
+        "link under a relative cwd": lambda: _run_from(aliases.parent, ["./client", "version"],
+                                                       cwd=aliases.name),
+        "link beside a wrapper": lambda: subprocess.run(["env", "./client", "ps"], cwd=aliases),
+        "link in a shell line under the cwd": lambda: subprocess.run(
+            ["sh", "-c", "./client ps"], cwd=aliases),
+        "link on the child's relative PATH": lambda: subprocess.run(
+            ["client", "ps"], cwd=aliases, env={"PATH": "."}),
+        "link on the child's empty PATH entry": lambda: subprocess.run(
+            ["client", "ps"], cwd=aliases, env={"PATH": ""}),
+    }
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PATH", f"{aliases}{os.pathsep}{os.environ['PATH']}")
+        mp.setattr(boundary, "_HOST_DOCKERS", [str(canary)])
+        for name, road in roads.items():
+            with pytest.raises(DockerLaunched):
+                road()
+            assert len(fake_docker.launches) == 1, f"{name}: the refused start is recorded"
+            fake_docker.launches.clear()
+        assert not fake_docker.canary_runs(), "every road above was refused before it started"
+    # a child that spells the name at run time is past the in-process hook: the canary sees it
+    child = subprocess.run(["sh", "-c", "d=dock; ${d}er ps"], capture_output=True)
+    assert child.returncode == 127 and fake_docker.canary_runs() == [
+        f"{fake_docker.canary_log.parent}/docker-canary-bin/docker ps"]
+    with pytest.raises(AssertionError, match="child process started docker"):
+        fake_docker.assert_no_launch()
+    fake_docker.canary_log.unlink()
+
+    _start(ctl, "bud-boundary")
+    assert len(_docker_runs(ctl)) == 1 and ctl.recorded() == fake_docker.calls
+
+    def refuse(*_a, **_kw):          # no process of any kind may start while ralphctl answers
+        raise AssertionError("ralphctl started a process")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(subprocess, "Popen", refuse)
+        ctl.run("status", "bud-boundary")
+    assert any(a[:1] == ["inspect"] for a in fake_docker.calls[1:]), "status asks docker in process"
+    fake_docker.assert_no_launch()
 
 
 @pytest.mark.parametrize("spec", ["review", "review=", "review=abc", "review=-3",
@@ -160,9 +249,8 @@ def test_a_live_container_gets_the_spend_flags_alone_through_the_api(ctl):
     try:
         _start(ctl, "bud-live2")
         _seed_engine_run_port(ctl, "bud-live2", engine)
-        res = ctl.run("budget", "bud-live2", "--spend-approach", "total=9", env={
-            "STUB_DOCKER_CONTAINERS": "ralphd-bud-live2",
-            "STUB_DOCKER_RUNNING": "ralphd-bud-live2"})
+        res = ctl.run("budget", "bud-live2", "--spend-approach", "total=9",
+                       live=("ralphd-bud-live2",))
         assert res.returncode == 0, res.stderr
         assert engine.requests[0]["body"] == {
             "spendCaps": {"per_approach": ["total=9"]}}

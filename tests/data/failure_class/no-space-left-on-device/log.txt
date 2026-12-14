@@ -1,0 +1,7 @@
+mutation.py: progress: distributed 527/527 mutants killed=465 survived=11 timeout=19 uncovered=0 elapsed=1:01:30 phase=done
+Traceback (most recent call last):
+  File "<stdin>", line 3, in <module>
+  File "/usr/local/lib/python3.12/pathlib.py", line 1048, in write_text
+    return f.write(data)
+           ^^^^^^^^^^^^^
+OSError: [Errno 28] No space left on device

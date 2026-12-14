@@ -66,8 +66,8 @@ TIER_COMMANDS = {
     "shard": [
         'scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh',
         'export COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon',
-        'scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -m "$marker" "${workers[@]}" '
-        '--max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" '
+        'scripts/run_bounded.sh 1200 "shard $id" -- python -m pytest -q -p ci.xdist_evidence -m "$marker" '
+        '"${workers[@]}" --max-worker-restart=2 --timeout=120 --durations=15 --alluredir="allure-results-$id" '
         '--junitxml="junit-$id.xml" --cov=ralphd --cov-config=ci/coveragerc --cov-report= "${modules[@]}"',
         'workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)',
         'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
@@ -878,7 +878,7 @@ def check_notify_last(jenkinsfile: Path) -> list[str]:
     # Besides the message: its node (whose workspace authNode removes after it, last of all) and the checkout
     # its commit subject is read from, which never stops the message.
     elif any(not (c.startswith("def ") or c.startswith("extra:") or c.startswith("node(agentLabel())")
-                  or c.startswith("authNode(agentLabel())") or c in ("try {", "checkout scm", "} catch (err) {")
+                  or c.startswith("authNode(agentLabel(), {})") or c in ("try {", "checkout scm", "} catch (err) {")
                   or c.startswith("echo 'no checkout for the Telegram message"))
              for c in calls[:first] + calls[first + 1:]):
         problems.append(f"notifyTelegram is not the last thing in post {{ cleanup }}: {calls}")
@@ -1095,9 +1095,9 @@ def test_the_stage_check_rejects_a_broken_pipeline(tmp_path, name, old, new):
      "    stage(lane.name) {\n      {"),
     ("stage-after-the-node",
      "    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
-     "        twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n",
+     "        twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n",
      "    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n"
-     "      twoTries(name: lane.name, minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n"
+     "      twoTries(name: lane.name, kind: (lane.id == 'lint' ? 'lint' : 'shard'), minutes: lane.minutes, label: { int attempt -> laneLabel(lane) }) { String nodeLabel ->\n"
      "        stage(lane.name) {\n"),
     ("catch-before-the-lane-stage",
      "  return {\n    stage(lane.name) {\n      catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {\n        twoTries(name: lane.name",
@@ -1114,6 +1114,7 @@ def test_the_lane_check_rejects_a_broken_lane(tmp_path, name, old, new):
     ("shard-serial", 'workers=(-n "${SHARD_WORKERS:-4}" --dist loadfile)', "workers=()"),
     ("shard-bound-raised", 'run_bounded.sh 1200 "shard $id"', 'run_bounded.sh 2400 "shard $id"'),
     ("shard-shared-coverage-file", 'COVERAGE_FILE="$PWD/.coverage.$id"', 'COVERAGE_FILE="$PWD/.coverage"'),
+    ("shard-no-evidence-plugin", " -p ci.xdist_evidence", ""),
     ("shard-no-coverage-plugin", ' --cov=ralphd --cov-config=ci/coveragerc --cov-report=', ""),
     ("extended-bound-raised", 'run_bounded.sh 2400 "extended shard $id"', 'run_bounded.sh 4800 "extended shard $id"'),
     ("extended-shared-coverage-file", 'COVERAGE_FILE="$PWD/.coverage.$id" COVERAGE_CORE=sysmon\n    scripts/run_bounded.sh 2400', 'COVERAGE_FILE="$PWD/.coverage" COVERAGE_CORE=sysmon\n    scripts/run_bounded.sh 2400'),
@@ -1593,14 +1594,14 @@ def test_docker_hub_login_is_a_pull_only_wrapper_every_node_goes_through():
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("login-outside-the-helper", "def authNode(String label, Closure body) {",
-     "def stray() { sh 'docker login' }\ndef authNode(String label, Closure body) {"),
+    pytest.param("login-outside-the-helper", "def authNode(String label, Closure placed, Closure body) {",
+     "def stray() { sh 'docker login' }\ndef authNode(String label, Closure placed, Closure body) {", id="login-outside-the-helper-def authNode(String label, Closure body) {-def stray() { sh 'docker login' }\ndef authNode(String label, Closure body) {"),
     ("config-never-removed", "rm -rf \"$DOCKER_AUTH_CFG\" || true", "true"),
     ("login-script-dropped", "script: 'ci/jenkins-docker-login.sh'", "script: 'true'"),
     ("abort-swallowed", "FlowInterruptedException", "SomethingElse"),
-    ("bare-node", "        authNode(asks[i]) {", "        node(asks[i]) {"),
-    ("push-added", "def authNode(String label, Closure body) {",
-     "def push() { sh 'docker push x' }\ndef authNode(String label, Closure body) {"),
+    pytest.param("bare-node", "        authNode(asks[i], {", "        node(asks[i], {", id='bare-node-        authNode(asks[i]) {-        node(asks[i]) {'),
+    pytest.param("push-added", "def authNode(String label, Closure placed, Closure body) {",
+     "def push() { sh 'docker push x' }\ndef authNode(String label, Closure placed, Closure body) {", id="push-added-def authNode(String label, Closure body) {-def push() { sh 'docker push x' }\ndef authNode(String label, Closure body) {"),
 ])
 def test_the_docker_hub_login_check_rejects_a_broken_jenkinsfile(name, old, new):
     jf = JENKINSFILE.read_text()

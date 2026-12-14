@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -32,6 +31,7 @@ from ralphd.engine import findings, ladder
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json, read_events
+from tests.event_wait import EXPIRED_DEADLINE
 from tests.conftest import supervisor_factory
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -94,7 +94,7 @@ def _drive(sup: LoopSupervisor, judge: str, items: list[dict], *,
         if not verified:
             findings.write_findings_json(sidecar, items)
         if spend_budget:
-            sup.deadline = time.monotonic() - 1
+            sup.deadline = EXPIRED_DEADLINE
         return _result(json.dumps(payload))
 
     if judge == "review":

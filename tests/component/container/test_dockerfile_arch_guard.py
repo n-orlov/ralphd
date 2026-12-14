@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[3]
 PRODUCT_DOCKERFILE = REPO / "container" / "Dockerfile"
 BROWSER_DOCKERFILE = REPO / "ci" / "browser" / "Dockerfile"
@@ -94,18 +96,18 @@ def browser_install_problems(path: Path) -> list[str]:
     return problems
 
 
-def test_the_product_dockerfile_maps_targetarch_to_the_docker_static_arch():
-    assert product_dockerfile_problems(PRODUCT_DOCKERFILE) == []
-
-
-def test_the_browser_dockerfile_installs_chrome_on_amd64_and_chromium_on_arm64():
-    assert browser_install_problems(BROWSER_DOCKERFILE) == []
-
-
-def test_the_product_dockerfile_installs_chrome_by_targetarch_too():
-    # The product image's browser install is the same shape (its arm64 build
-    # would otherwise fail at `install chrome`).
-    assert browser_install_problems(PRODUCT_DOCKERFILE) == []
+@pytest.mark.parametrize(("guard", "dockerfile"), [
+    pytest.param(product_dockerfile_problems, PRODUCT_DOCKERFILE,
+                 id="the product dockerfile maps TARGETARCH to the docker static arch"),
+    pytest.param(browser_install_problems, BROWSER_DOCKERFILE,
+                 id="the browser dockerfile installs chrome on amd64 and chromium on arm64"),
+    # The product image's browser install is the same shape (its arm64 build would otherwise fail
+    # at `install chrome`).
+    pytest.param(browser_install_problems, PRODUCT_DOCKERFILE,
+                 id="the product dockerfile installs chrome by TARGETARCH too"),
+])
+def test_every_dockerfile_selects_its_architecture_dependent_install_by_targetarch(guard, dockerfile):
+    assert guard(dockerfile) == []
 
 
 def test_the_guard_rejects_a_planted_hard_coded_docker_arch(tmp_path):

@@ -58,6 +58,7 @@ from ralphd.engine.state import (
     read_events,
 )
 from tests.conftest import make_supervisor, supervisor_with_runner
+from tests.covers import covers
 
 PROMPTS_DIR = Path(__file__).resolve().parents[3] / "src" / "ralphd" / "prompts"
 LOOP_PY = Path(__file__).resolve().parents[3] / "src" / "ralphd" / "engine" / "loop.py"
@@ -569,6 +570,7 @@ def _migration_reproduction_plan() -> dict:
     return _migration_plan(*[(i, "completed") for i in _twenty_task_ids()])
 
 
+@covers("SPEC §4.4")
 def test_approach_advanced_past_sidecar_does_not_lose_the_verifications(tmp_path):
     """20 tasks `completed`, verified under approach 3
     (`"3:001"`..`"3:020"`), `status.json.approach` sitting at 4 -- exactly
@@ -607,6 +609,7 @@ def test_approach_advanced_past_sidecar_does_not_lose_the_verifications(tmp_path
     assert events[0]["completedTaskCount"] == 20
 
 
+@covers("SPEC §4.4")
 def test_approach_advanced_but_archive_missing_does_not_fabricate_a_match(tmp_path):
     """The other half of #29's guard, replayed against the NEW fallback
     path: if approach 3 was never actually archived (so there is no
@@ -637,6 +640,7 @@ def test_approach_advanced_but_archive_missing_does_not_fabricate_a_match(tmp_pa
     assert events[-1]["sidecarKept"] is True
 
 
+@covers("SPEC §4.4")
 def test_ordinary_same_approach_fold_still_validates_and_cleans_up(tmp_path):
     run = RunDir(tmp_path)
     run.update_status(approach=1)
@@ -658,6 +662,7 @@ def test_ordinary_same_approach_fold_still_validates_and_cleans_up(tmp_path):
     assert events[-1]["sidecarKept"] is False
 
 
+@covers("SPEC §4.4")
 def test_migration_with_no_completed_tasks_is_legitimately_empty_and_cleans_up(tmp_path):
     """No completed tasks at all to classify -- distinct in the record from
     "matched nothing while there was something to match" (the prior two

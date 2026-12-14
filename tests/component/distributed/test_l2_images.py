@@ -43,22 +43,18 @@ def hashes(s: ImageSet) -> dict[str, str]:
     return {r: p.hash for r, p in s.planned.items()}
 
 
-def test_the_same_context_gives_the_same_tag_in_any_work_directory(tmp_path):
-    a = plan(tmp_path, "one")
-    b = plan(tmp_path, "two")
-    assert hashes(a) == hashes(b)
+def _same_context_other_directory(tmp_path, monkeypatch):
+    a, b = plan(tmp_path, "one"), plan(tmp_path, "two")
     assert [a.tag(r) for r in a.planned] == [b.tag(r) for r in b.planned]
+    return hashes(a), hashes(b)
 
 
-def test_one_changed_byte_of_the_wheel_gives_new_tags_for_the_roles_that_carry_it(tmp_path):
-    before = hashes(plan(tmp_path, "one"))
-    after = hashes(plan(tmp_path, "two", w=wheel(tmp_path, b"wheel-bytez")))
-    changed = sorted(r for r in before if before[r] != after[r])
-    assert changed == ["cli", "worker"]
+def _one_byte_of_the_wheel(tmp_path, monkeypatch):
+    return hashes(plan(tmp_path, "one")), hashes(plan(
+        tmp_path, "two", w=wheel(tmp_path, b"wheel-bytez")))
 
 
-def test_one_changed_byte_of_the_controller_source_moves_the_controller_and_worker_only(
-        tmp_path, monkeypatch):
+def _one_byte_of_the_controller_source(tmp_path, monkeypatch):
     before = hashes(plan(tmp_path, "one"))
     copy = tmp_path / "control"
     shutil.copytree(images_mod.CONTROL, copy)
@@ -66,52 +62,45 @@ def test_one_changed_byte_of_the_controller_source_moves_the_controller_and_work
     assert hashes(plan(tmp_path, "same")) == before
     with open(copy / "common.py", "a") as fh:
         fh.write(" ")
-    after = hashes(plan(tmp_path, "two"))
-    assert sorted(r for r in before if before[r] != after[r]) == ["controller", "worker"]
+    return before, hashes(plan(tmp_path, "two"))
 
 
-def test_a_moved_base_pin_moves_its_base_and_the_top_built_on_it_only(tmp_path, monkeypatch):
+def _a_moved_base_pin(tmp_path, monkeypatch):
     assert all("@sha256:" in spec["base"] for spec in images_mod.ROLES.values())
     before = hashes(plan(tmp_path, "one"))
     pin = images_mod.ROLES["base-controller"]["base"]
     monkeypatch.setitem(images_mod.ROLES["base-controller"], "base", pin[:-1] + "0")
-    after = hashes(plan(tmp_path, "two"))
-    assert sorted(r for r in before if before[r] != after[r]) == ["base-controller", "controller"]
+    return before, hashes(plan(tmp_path, "two"))
 
 
-def test_a_new_wheel_moves_no_base_tag(tmp_path):
-    before = hashes(plan(tmp_path, "one"))
-    after = hashes(plan(tmp_path, "two", w=wheel(tmp_path, b"another wheel")))
-    assert {r: before[r] for r in before if r.startswith("base-")} == \
-        {r: after[r] for r in after if r.startswith("base-")}
-    assert before["git"] == after["git"]
-
-
-def test_the_executable_bit_is_an_input(tmp_path, monkeypatch):
+def _the_executable_bit(tmp_path, monkeypatch):
     before = hashes(plan(tmp_path, "one"))
     copy = tmp_path / "images"
     shutil.copytree(images_mod.IMAGES, copy)
     monkeypatch.setattr(images_mod, "IMAGES", copy)
     (copy / "l2client.py").chmod(0o755)
-    after = hashes(plan(tmp_path, "two"))
-    assert sorted(r for r in before if before[r] != after[r]) == ["cli"]
+    return before, hashes(plan(tmp_path, "two"))
+
+
+@pytest.mark.parametrize(("change", "moved"), [
+    pytest.param(_same_context_other_directory, [], id="the-same-context-in-another-directory"),
+    # a new wheel moves the roles that carry it, no base tag, and not the git image
+    pytest.param(_one_byte_of_the_wheel, ["cli", "worker"], id="one-byte-of-the-wheel"),
+    pytest.param(_one_byte_of_the_controller_source, ["controller", "worker"],
+                 id="one-byte-of-the-controller-source"),
+    pytest.param(_a_moved_base_pin, ["base-controller", "controller"], id="a-moved-base-pin"),
+    pytest.param(_the_executable_bit, ["cli"], id="the-executable-bit"),
+])
+def test_an_input_change_moves_the_tags_of_exactly_the_roles_built_from_it(
+        tmp_path, monkeypatch, change, moved):
+    before, after = change(tmp_path, monkeypatch)
+    assert sorted(r for r in before if before[r] != after[r]) == moved
 
 
 def registry_placement(**extra) -> Placement:
     return Placement.from_doc({"endpoints": {"a": ""}, "roles": dict.fromkeys(
         ("controller", "cli", "git", "worker-1", "worker-2"), "a"),
         "registry": "registry.invalid:5000", **extra})
-
-
-def test_ensure_does_nothing_when_the_endpoint_already_has_the_tag(tmp_path):
-    daemon = FakeDaemon(bases=BASES)
-    s = plan(tmp_path, "one", daemon=daemon)
-    daemon.state.setdefault("", {"containers": {}, "networks": {}, "volumes": {},
-                                 "images": set()})["images"].update(s.refs().values())
-    recs = s.ensure()
-    assert {r["path"] for r in recs} == {"local"}
-    assert not daemon.commands("build") and not daemon.commands("pull")
-    assert not daemon.commands("buildx")
 
 
 def test_ensure_pulls_the_bases_and_builds_each_top_from_them_locally(tmp_path):
@@ -165,8 +154,19 @@ def test_ensure_with_no_registry_builds_on_the_endpoints_own_daemon(tmp_path):
     assert not daemon.commands("buildx") and not daemon.commands("pull")
     for _, args in daemon.commands("build"):
         assert args[args.index("--platform") + 1] == "linux/amd64"
-    # the second call finds every tag in the daemon
+    # the second call finds every tag in the daemon, and asks it for nothing
+    built = len(daemon.commands("build"))
     assert {r["path"] for r in s.ensure()} == {"local"}
+    assert len(daemon.commands("build")) == built
+    assert not daemon.commands("buildx") and not daemon.commands("pull")
+    # an endpoint that already holds the tags (put there, not built here) is left alone as well
+    held = FakeDaemon(bases=BASES)
+    other = plan(tmp_path, "two", daemon=held)
+    held.state.setdefault("", {"containers": {}, "networks": {}, "volumes": {},
+                               "images": set()})["images"].update(other.refs().values())
+    assert {r["path"] for r in other.ensure()} == {"local"}
+    assert not held.commands("build") and not held.commands("pull")
+    assert not held.commands("buildx")
 
 
 def test_ensure_asks_each_endpoint_only_for_the_images_its_roles_run(tmp_path):
@@ -413,13 +413,11 @@ def test_ensure_never_emulates_another_architecture(tmp_path):
     assert not daemon.commands("buildx", "build") and not daemon.commands("build")
 
 
-def test_publish_platforms_need_a_registry(tmp_path):
+def test_publish_platforms_need_a_registry_and_come_from_the_environment_or_refuse_a_malformed_one(
+        tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="need a registry"):
         ImageSet.plan(Placement.local(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
                       docker=FakeDaemon(bases=BASES).factory, platforms=BOTH)
-
-
-def test_publish_platforms_come_from_the_environment_and_refuse_a_malformed_member(monkeypatch):
     monkeypatch.setenv(images_mod.PLATFORMS_ENV, " linux/amd64, linux/aarch64 ,")
     s = ImageSet(registry_placement(), {}, docker=FakeDaemon(bases=BASES).factory)
     assert s.platforms == BOTH
@@ -428,18 +426,6 @@ def test_publish_platforms_come_from_the_environment_and_refuse_a_malformed_memb
         ImageSet(registry_placement(), {}, docker=FakeDaemon(bases=BASES).factory)
     monkeypatch.setenv(images_mod.PLATFORMS_ENV, "")
     assert ImageSet(Placement.local(), {}).platforms == frozenset()
-
-
-def test_a_stage_that_must_not_build_ignores_the_publish_platforms(tmp_path, monkeypatch):
-    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
-    daemon = FakeDaemon(arch={"": "aarch64"}, bases=BASES)
-    s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
-                      docker=daemon.factory, platforms=BOTH)
-    for role in heavy(s):
-        daemon.registry[s.ref(role)] = {"linux/arm64"}
-    assert {r["role"]: r["path"] for r in s.ensure()} == {
-        "git": "pulled", "controller": "built", "worker": "built", "cli": "built"}
-    assert not daemon.commands("buildx", "build")
 
 
 def test_a_half_builds_one_platform_natively_and_merge_makes_the_tag_out_of_the_halves(tmp_path):
@@ -570,7 +556,8 @@ def test_force_rebuilds_a_base_the_registry_already_serves(tmp_path, monkeypatch
     assert s.ensure_half(d, "base-controller", "linux/amd64")["path"] == "built"
 
 
-def test_the_published_job_base_tag_never_depends_on_what_a_node_last_pulled(tmp_path):
+def test_the_published_job_base_tag_never_depends_on_what_a_node_last_pulled_and_needs_a_pin(
+        tmp_path):
     """The images job's halves and its merge run on different nodes, whose daemons may hold
     different digests for container/Dockerfile's FROM tag: the job base must hash the pinned digest
     on each, or the merge looks for a half no node pushed."""
@@ -582,13 +569,10 @@ def test_the_published_job_base_tag_never_depends_on_what_a_node_last_pulled(tmp
         s.plan_job_base(lane_repo(tmp_path, job=PINNED_JOB_RECIPE))
         return s.planned[images_mod.JOB_BASE_ROLE].base
     assert tag("c") == tag("d") == images_mod.JOB_BASE_FROM_PINS[tag_ref]
-
-
-def test_a_registry_build_refuses_a_job_base_from_an_unpinned_tag(tmp_path):
-    s = ImageSet(registry_placement(), {}, docker=FakeDaemon(bases=BASES).factory)
-    s._work = tmp_path / "w"
+    unpinned = ImageSet(registry_placement(), {}, docker=FakeDaemon(bases=BASES).factory)
+    unpinned._work = tmp_path / "w"
     with pytest.raises(ValueError, match="JOB_BASE_FROM_PINS does not pin"):
-        s.plan_job_base(lane_repo(tmp_path))
+        unpinned.plan_job_base(lane_repo(tmp_path))
 
 
 def test_a_tag_the_registry_says_is_not_found_costs_one_round_trip():
@@ -604,26 +588,45 @@ def test_a_tag_the_registry_says_is_not_found_costs_one_round_trip():
     assert calls == ["buildx"]
 
 
-def test_a_no_build_stage_pulls_through_the_daemon_when_its_own_container_cannot_resolve_the_registry(
-        tmp_path, monkeypatch):
+def _publish_platforms_are_ignored(tmp_path, daemon, s):
+    for role in heavy(s):
+        daemon.registry[s.ref(role)] = {"linux/arm64"}
+    assert {r["role"]: r["path"] for r in s.ensure()} == {
+        "git": "pulled", "controller": "built", "worker": "built", "cli": "built"}
+    assert not daemon.commands("buildx", "build")
+
+
+def _the_daemon_pulls_when_the_container_cannot_resolve_the_registry(tmp_path, daemon, s):
     """A lane container has no host network: a client-side `imagetools inspect` of a tailnet
     registry fails to resolve, while the daemon (on the host's resolver) pulls fine. The stage
     must take the pull, not report the published image missing."""
-    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
-    daemon = FakeDaemon(bases=BASES)
-    daemon.fail.append(lambda host, args: Result(1, "", "dial tcp: lookup registry.invalid: no such host")
-                       if args[:2] in (["buildx", "imagetools"], ["manifest", "inspect"]) else None)
-    s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
+    daemon.fail.append(lambda host, args: Result(
+        1, "", "dial tcp: lookup registry.invalid: no such host")
+        if args[:2] in (["buildx", "imagetools"], ["manifest", "inspect"]) else None)
     for role in heavy(s):
         daemon.registry[s.ref(role)] = {"linux/amd64", "linux/arm64"}
     assert {r["path"] for r in s.ensure() if r["role"] in heavy(s)} == {"pulled"}
 
 
-def test_a_no_build_stage_still_refuses_a_tag_without_its_platform(tmp_path, monkeypatch):
-    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
-    daemon = FakeDaemon(bases=BASES)
-    s = plan(tmp_path, "one", daemon=daemon, placement=registry_placement())
+def _a_tag_without_its_platform_is_refused(tmp_path, daemon, s):
     for role in heavy(s):
         daemon.registry[s.ref(role)] = {"linux/arm64"}
     with pytest.raises(RuntimeError, match="is not on endpoint"):
         s.ensure()
+
+
+@pytest.mark.parametrize(("check", "arch", "platforms"), [
+    pytest.param(_publish_platforms_are_ignored, "aarch64", BOTH,
+                 id="ignores-the-publish-platforms"),
+    pytest.param(_the_daemon_pulls_when_the_container_cannot_resolve_the_registry, "x86_64", None,
+                 id="pulls-through-the-daemon-when-its-container-cannot-resolve-the-registry"),
+    pytest.param(_a_tag_without_its_platform_is_refused, "x86_64", None,
+                 id="still-refuses-a-tag-without-its-platform"),
+])
+def test_a_stage_that_must_not_build(tmp_path, monkeypatch, check, arch, platforms):
+    monkeypatch.setenv(images_mod.NO_BUILD_ENV, "1")
+    daemon = FakeDaemon(arch={"": arch}, bases=BASES)
+    kw = {"platforms": platforms} if platforms else {}
+    s = ImageSet.plan(registry_placement(), wheel=wheel(tmp_path), work_dir=tmp_path / "w",
+                      docker=daemon.factory, **kw)
+    check(tmp_path, daemon, s)

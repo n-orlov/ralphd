@@ -7,13 +7,11 @@ from __future__ import annotations
 
 import pytest
 import yaml
-from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl as Ctl
 
 from tests.component.spend.test_spend_provider_enforcement import _direct, _events, _plan, _refused, _run, _work
 
 from ralphd.engine.spend_caps import CAP_KEYS, SpendCapError, check_key
-
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
 OPENAI = "aigw-openai"
 MODEL = f"{OPENAI}/model-a"
@@ -22,10 +20,9 @@ LEVELS = [("overall", "--spend-cap"), ("per_approach", "--spend-cap-approach")]
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
-    c = Ctl(tmp_path, capsys)
-    (c.registry / "config.yaml").write_text(PRICING)
-    return c
+def ctl(ctl):
+    (ctl.registry / "config.yaml").write_text(PRICING)
+    return ctl
 
 
 def _job(ctl: Ctl, run_id: str) -> dict:
@@ -83,7 +80,8 @@ def test_a_malformed_key_at_start_exits_2_naming_the_valid_names(ctl):
     assert not list(ctl.tmp.glob("**/configs/pk-bad"))
 
 
-# -- (2) a provider key at each layer, and the precedence pairs ----------------
+# -- (2) a provider key at each layer (the precedence between layers is the cap ladder machine's:
+# tests/component/spend/test_spend_cap_ladder_machine.py) ------------------------------------------
 
 def test_a_provider_key_is_accepted_at_every_layer_and_recorded_with_its_source(ctl):
     _registry(ctl, f"spend_caps:\n  overall:\n    {OPENAI}: 10\n")
@@ -105,34 +103,6 @@ def test_a_provider_key_is_accepted_at_every_layer_and_recorded_with_its_source(
     assert _job(ctl, "pk-flags")["spend_caps"] == {
         "overall": {OPENAI: {"usd": 2.5, "source": "flag"}},
         "per_approach": {OPENAI: {"usd": 1.0, "source": "flag"}}}
-
-
-@pytest.mark.parametrize("level,flag", LEVELS)
-def test_registry_is_weaker_than_the_template_for_a_provider(ctl, level, flag):
-    _registry(ctl, f"spend_caps:\n  {level}:\n    {OPENAI}: 10\n")
-    _template(ctl, f"spend_caps:\n  {level}:\n    {OPENAI}: 4\n")
-    res = _start(ctl, "pk-reg-tpl", "--template", "caps")
-    assert res.returncode == 0, res.stderr
-    assert _job(ctl, "pk-reg-tpl")["spend_caps"] == {
-        level: {OPENAI: {"usd": 4.0, "source": "template"}}}
-
-
-@pytest.mark.parametrize("level,flag", LEVELS)
-def test_template_is_weaker_than_the_flag_for_a_provider(ctl, level, flag):
-    _template(ctl, f"spend_caps:\n  {level}:\n    {OPENAI}: 4\n")
-    res = _start(ctl, "pk-tpl-flag", "--template", "caps", flag, f"{OPENAI}=2.5")
-    assert res.returncode == 0, res.stderr
-    assert _job(ctl, "pk-tpl-flag")["spend_caps"] == {
-        level: {OPENAI: {"usd": 2.5, "source": "flag"}}}
-
-
-@pytest.mark.parametrize("level,flag", LEVELS)
-def test_registry_is_weaker_than_the_flag_for_a_provider(ctl, level, flag):
-    _registry(ctl, f"spend_caps:\n  {level}:\n    {OPENAI}: 10\n")
-    res = _start(ctl, "pk-reg-flag", flag, f"{OPENAI}=1")
-    assert res.returncode == 0, res.stderr
-    assert _job(ctl, "pk-reg-flag")["spend_caps"] == {
-        level: {OPENAI: {"usd": 1.0, "source": "flag"}}}
 
 
 def test_a_provider_cap_sits_beside_a_hat_cap_and_total(ctl):

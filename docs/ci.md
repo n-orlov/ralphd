@@ -43,7 +43,7 @@ safe to share:
 
 - `ci/jenkins-reap.sh` removes only the containers labelled with this build's own `BUILD_TAG` or
   `RALPHD_RUN_ID` (both carry the build number and the shard), never by name, never node-wide and
-  never by prune, and chowns only `$WORKSPACE` (`tests/component/docs/test_reap_scope.py`).
+  never by prune, and chowns and makes owner-accessible only `$WORKSPACE` (`tests/component/docs/test_reap_scope.py`).
 - Lane containers are named `ralphd-ci-<BUILD_TAG>-<lane>`; a docker shard's images are tagged
   `ralphd:test-<RALPHD_RUN_ID>`; the L2 stacks label every container, network and volume with their
   own attempt id and remove by that label. The one published host port (an L2 stack's)
@@ -82,8 +82,8 @@ wrappers as an offence, and so a docker subcommand it cannot read (computed, or 
 option). The one named exception is `ci/jenkins-reap.sh`, which hands the workspace back to the
 agent's account as root (`--user 0:0`), an identity the wrappers never take. The scripts that run on the agent are the ones `ci/jenkins-reap.sh`, `ci/jenkins-wheelhouse.sh`,
 `ci/jenkins-images.sh`, `ci/jenkins-docker-login.sh`, `ci/jenkins-registry-login.sh`, `ci/jenkins-plan.sh`, `ci/jenkins-risky.sh`, `ci/jenkins-coverage.sh`,
-`ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh` and
-`ci/jenkins-arm64-worker.sh`. The scripts that only run inside a lane's container
+`ci/jenkins-report.sh`, `ci/jenkins-lane.sh`, `ci/jenkins-step.sh`, `ci/jenkins-arm64-image.sh`,
+`ci/jenkins-arm64-worker.sh` and `ci/node-health`. The scripts that only run inside a lane's container
 (`ci/jenkins-lane-entry.sh`, `ci/jenkins-tier.sh`, `ci/jenkins-venv.sh`) may use bash and python.
 
 The host-allowed list (the same three lines are in `tests/component/docs/test_host_dependencies.py`,
@@ -91,9 +91,9 @@ which fails when they differ):
 
 **Tools:** `docker`, `git`
 
-**POSIX utilities:** `awk`, `basename`, `cat`, `chmod`, `cp`, `dirname`, `grep`, `head`, `id`, `ls`, `mkdir`, `mv`, `rm`, `sed`, `tr`, `uname`
+**POSIX utilities:** `awk`, `basename`, `cat`, `chmod`, `cp`, `df`, `dirname`, `grep`, `head`, `id`, `ls`, `mkdir`, `mv`, `rm`, `sed`, `sleep`, `tr`, `uname`
 
-**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `printf`, `pwd`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
+**Shell builtins:** `:`, `[`, `break`, `cd`, `command`, `continue`, `echo`, `exit`, `export`, `kill`, `printf`, `pwd`, `read`, `return`, `set`, `sh`, `shift`, `trap`, `true`, `wait`
 
 Utilities that are common but not POSIX are not on it: `stat -c`, `mktemp`, `cp -a`, `date +%s`, bash
 arrays, `[[ ]]`, `pipefail`. The lane's start time is stamped by its entry script inside the container,
@@ -158,15 +158,18 @@ same node or workspace.
 Jenkinsfile's `shardBranch` makes a closure for each line `ci/jenkins-plan.sh` printed.
 The three selections are `unit`, `component` and `e2e and gate`. The closure's first step opens a stage named by the shard id (`unit-01`,
 `component-07`, `e2e-gate-01`) and, inside it and its `catchError`, takes its own `node(<label>)` (through `twoTries`), so
-the stage order is the map's and a stage's duration includes its wait for a node. In that node it checks out the build's commit, hands the workspace back to the
+the stage order is the map's and a stage's duration includes its wait for a node. In that node it checks out the build's commit, checks the node's health for the shard's class
+(`ci/node-health <class>`, "Node health" below), hands the workspace back to the
 agent (`ci/jenkins-reap.sh`), cleans it (`git clean -ffdx`), and runs
 `ci/jenkins-lane.sh <id> 30 <image> <limits> -- ci/jenkins-tier.sh shard <id>`: a fresh clone
 under `.lanes/<id>/src`, a container as uid 1000, a venv of its own, and that one shard's
 modules (`pytest -m "<marker>" -n 4 --dist loadfile`, without `-n` for an e2e-gate shard, which drives
 docker). In `finally` it stashes the shard's results: `junit-<id>.xml`, `allure-results-<id>/`,
 and the coverage data file `.coverage.<id>`, whose name is unique to the shard.
-`pytest-cov` measures with `ci/coveragerc` (relative file names, so files from different
-checkouts combine without a path map) and `COVERAGE_CORE=sysmon`. The stage's bound is
+`pytest-cov` measures with `ci/coveragerc` (branch coverage on, relative file names, so files
+from different checkouts combine without a path map) and `COVERAGE_CORE=sysmon`, which coverage
+replaces with its default core wherever `sys.monitoring` cannot measure branches (Python before
+3.14). The stage's bound is
 `SHARD_MINUTES` (30) around checkout and run, inside the node: time spent queued for a node is not
 the shard's.
 
@@ -233,6 +236,10 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `GATE_WORKER_LABEL` | empty (`RALPHD_CI_GATE_WORKER_LABEL`) | extra workers, of any architecture, the gate's unit and component shards and Lint may also run on: each asks for `(<its own label>) \|\| (<workers>)`, so it takes whichever is free first. The e2e-gate shards keep `DOCKER_AGENT_LABEL` (their L2 scenarios ran six times slower on an arm64 worker and timed out) and Browser gate its own label (seven times slower), and Prepare, the controller, the image node and the extended shards placed on `gate` keep theirs. Prepare prepares a wheelhouse on the workers (and on `(<workers>) && <arch>` for each of `GATE_WORKER_ARCHES`), and with a registry the images are published for every architecture that wheelhouse names, so every architecture a gate label spans has both; empty means none |
 | `GATE_WORKER_ARCHES` | empty (`RALPHD_CI_GATE_WORKER_ARCHES`) | the architecture agent labels `GATE_WORKER_LABEL` spans when it names agents of several, as `EXTENDED_ARCHES` is for the extended label; empty means the workers are one architecture |
 | `EXTENDED_ARCHES` | empty (`RALPHD_CI_EXTENDED_ARCHES`) | the architecture agent labels `EXTENDED_AGENT_LABEL` spans, when it names agents of several (`amd64 arm64`): Prepare prepares a wheelhouse on `(<label>) && <arch>` for each, so a shard on either finds its own; empty means the label names one architecture |
+| `LIGHT_LABEL` | empty (`RALPHD_CI_LIGHT_LABEL`) | the agents the `light` shards run on (see "Shard classes"): the unit and component shards and the light extended shards; the fixed lanes (Lint, Browser gate) keep their own labels whatever their class. Empty keeps the label a light shard had without classes: `AGENT_LABEL` with `GATE_WORKER_LABEL` added for a unit or component shard, `AGENT_LABEL` for an extended shard the plan places on `gate`, `EXTENDED_AGENT_LABEL` for one placed on `extended` |
+| `DOCKER_LABEL` | empty (`RALPHD_CI_DOCKER_LABEL`) | the agents the `docker` shards run on; empty keeps the label a docker shard had without classes, which follows its plan placement, not its plan: `DOCKER_AGENT_LABEL` for an e2e-gate shard and for an extended shard the plan places on `gate` (the stub-overlay shards), `EXTENDED_AGENT_LABEL` only for an extended shard placed on `extended` (the default) |
+| `HEAVY_LABEL` | empty (`RALPHD_CI_HEAVY_LABEL`) | the agents the `heavy` shards run on; empty keeps the label the shard had without classes, by its kind and placement as for the two rows above (a heavy unit or component shard still takes `GATE_WORKER_LABEL` too) |
+| `MUTATION_LABEL` | empty (`RALPHD_CI_MUTATION_LABEL`) | the agents the `mutation` shards run on; empty means the heavy class's label: `HEAVY_LABEL`, else the label the extended shards ask for. The gate has no mutation shard: `ralphd/mutation` reads the same setting |
 | `EXTENDED_L2_LOCK` | on | whether an extended shard whose modules build an L2 stack takes the per-node `ralphd-l2-<node>` lock; off lets such shards share a node, which only a node with the memory for it should do |
 | `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. With `ARM64_AGENT_LABEL` set, `arm64-image` runs only the arm64 image build, `arm64-worker` only the arm64 worker, and the `arm64` group or an empty selection on a full-matrix build runs both; with the label empty neither runs. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
@@ -247,6 +254,22 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `DEPS_PIP_INDEX_URL` | empty (`RALPHD_CI_PIP_INDEX_URL`) | the pip index of the site's dependency cache that the wheelhouse build and the job image builds use while the cache is healthy (see "The dependency cache"); empty means the site's `RALPHD_CI_PIP_INDEX_URL`, else the public index |
 | `DEPS_NPM_REGISTRY` | empty (`RALPHD_CI_NPM_REGISTRY`) | the npm registry of that cache, used by the image builds; empty means the site's `RALPHD_CI_NPM_REGISTRY`, else the public registry |
 | `DEPS_HEALTH_URL` | empty (`RALPHD_CI_DEPS_HEALTH_URL`) | the URL Prepare asks once to learn whether the cache is up (2xx: yes); empty means the site's `RALPHD_CI_DEPS_HEALTH_URL`, else a configured cache is used unchecked |
+
+**Class labels.** A shard's `class` (see "Shard classes") picks its label: the class's setting (`LIGHT_LABEL`,
+`DOCKER_LABEL`, `HEAVY_LABEL`, `MUTATION_LABEL`), a build parameter first and the site's `RALPHD_CI_<name>`
+variable second. A class whose setting is empty keeps the label its shards had before the classes existed
+(`AGENT_LABEL`, `DOCKER_AGENT_LABEL`, `EXTENDED_AGENT_LABEL`, `GATE_WORKER_LABEL`), so a site that sets none of
+the four sees no change in placement. That label follows the shard's placement, not only its plan: a gate shard
+takes `DOCKER_AGENT_LABEL` when it drives a docker host and `AGENT_LABEL` (or the gate workers) otherwise; an
+extended shard placed on `extended` takes `EXTENDED_AGENT_LABEL`; an extended shard placed on `gate` takes the
+gate's own label of its kind, `DOCKER_AGENT_LABEL` for a docker shard and `AGENT_LABEL` otherwise, never
+`EXTENDED_AGENT_LABEL` and never the gate workers. The classes label plan shards only: the fixed lanes (Lint,
+Browser gate, the full matrix's lanes) keep the labels they always had. A set class label replaces the base label of the shards of that class only;
+`GATE_WORKER_LABEL` still joins a light unit or component shard (`(<label>) || (<workers>)`), and Prepare prepares
+a wheelhouse on each label that is set. A class label does not move the Prepare image node: without
+`IMAGE_REGISTRY` the images live in the daemon of the `DOCKER_AGENT_LABEL` node, so a `docker` class that names
+other agents needs `IMAGE_REGISTRY` too. The event-wait scale follows the label, so a class label that is not
+`AGENT_LABEL`'s takes `AGENT_WAIT_SCALE` unless the scale parameters name it.
 
 A site points the stages at a pool by setting these (the plan names the label parameter of each
 selection: `AGENT_LABEL`, `DOCKER_AGENT_LABEL` for `e2e-gate`, and `EXTENDED_AGENT_LABEL` for the extended plan); nothing about a site is in the
@@ -276,12 +299,14 @@ from its labels; an expression with other than names, `!`, `&&`, `||` and parent
 busy stage holds one slot like a heavy-io one, so an extended browser shard never shares a worker with
 gate work; on the gate's own nodes it takes none, so Browser gate still runs beside it there.
 
-**Retry: once more, on another agent, after any failure.** One bad agent (a full disk, a broken docker
-daemon, a dropped connection, a host too loaded for a test's bound) must not fail the build. Every node
-block of the build runs through `twoTries` in the `Jenkinsfile`, which wraps that block, and nothing else,
-in the build's one `retry(count: 2)`. It has no conditions, so any failure of the first try reruns the
-block once: a failed script or test, the block's own bound running out, or the agent lost. An abort never
-does (`retry` lets a user's abort through). The node blocks are:
+**Retry: once more, on another agent, after an infrastructure failure.** One bad agent (a full disk, a broken docker
+daemon, a dropped connection, a host too loaded for a test's bound) must not fail the build, and a failing test
+must never be run again until it passes. Every node block of the build runs through `twoTries` in the
+`Jenkinsfile`, which wraps that block, and nothing else, in the build's one `retry(count: 2)`. A failed first try
+is classified on its node, before the node's workspace goes, by `ci/failure_class.py` (below), and the rule is:
+**an infrastructure failure runs the block once more, a test failure does not.** A block that fails as a test
+failure fails the stage with that failure, on its first try. An abort never retries either (`retry` lets a user's
+abort through). The node blocks are:
 
 - each shard and each fixed lane (lint, the browser lanes);
 - Prepare's own node, which reads the plans into lists of its own and sets them whole, so a retry never
@@ -291,19 +316,28 @@ does (`retry` lets a user's abort through). The node blocks are:
 
 How the second try picks another agent and never waits forever:
 
-1. **The first try** asks for the block's own label. `twoTries` notes the node it ran on (`NODE_NAME`) and
-   the first line of its error.
-2. **The second try** asks for `(<label>) && !"<that node>"`. The node name is quoted as a label expression
+1. **The first try** asks for the block's own label (without the nodes the build has excluded, see "A node
+   the build keeps out" below). `twoTries` notes the node it was placed on (`NODE_NAME`) as soon as it holds
+   it, before the Docker Hub login and anything else runs there (`authNode`'s placed hook), and the first
+   line of its error. So a login that runs long never withdraws a node already placed, and an agent lost
+   during the login still names its node.
+2. **The second try** asks for `<label> && !"<that node>"`, and `&& !"<node>"` for each node the build has
+   excluded. A label that is not one plain name is parenthesised first, so `a || b` becomes
+   `(a || b) && !"<that node>"`. The node name is quoted as a label expression
    atom, with `\` and `"` escaped. `<label>` is the block's own label, or `FALLBACK_AGENT_LABEL` for a
    shard when that parameter is set, so the exclusion is combined with the fallback label. A fallback
    label has to name agents that carry what the shard needs (a docker host for the e2e-gate shards) and
    agents of an architecture Prepare builds a wheelhouse for: it is one of the stage labels Prepare visits.
 3. **The wait is bounded.** Jenkins queues a node request with no matching agent forever, so the second
-   try's request sits inside `timeout(RETRY_AGENT_MINUTES + <the block's own bound>)` (20 minutes on top of
-   the shard's, the lane's, `PREPARE_MINUTES`' 60, `IMAGE_MINUTES`' 120 or `OTHER_WHEELHOUSE_MINUTES`' 30).
-   The bound also covers the locks the block takes on that node.
-4. **The fallback.** When that bound runs out with no node placed (the failed agent was the only one of its
-   label), the second try asks for the plain label once more, under the same bound. That may land on the
+   try's request is placed within `RETRY_AGENT_MINUTES` (20 minutes) or withdrawn. `placedWithin` bounds the
+   placement alone: a watch beside the request (a `parallel` with `failFast`) gives up when no node was
+   placed in time, and once a node is placed the block runs under its own bound. The whole try, the locks the
+   block takes on that node included, also sits inside `timeout(RETRY_AGENT_MINUTES + <the block's own
+   bound>)` (20 minutes on top of the shard's, the lane's, `PREPARE_MINUTES`' 60, `IMAGE_MINUTES`' 120 or
+   `OTHER_WHEELHOUSE_MINUTES`' 30).
+4. **The fallback.** When no node was placed within `RETRY_AGENT_MINUTES` (the failed agent, and the nodes
+   the build excluded, were the only ones of the label), the second try asks for the plain label once more,
+   with the same placement bound. That may land on the
    agent that failed, which is better than failing a build an agent that has since recovered could pass.
    When that is not placed either, the build fails with an error naming the stage and both labels.
    A failure on a node the retry did get is that failure: there is no third try.
@@ -323,16 +357,134 @@ name on both tries, so the second try's replaces the first's and the stage is li
 (`stashLane`): the controller reads the second try's results, and a shard records `passed` only from the
 try that passed.
 
+**A node the build keeps out.** A node that fails `ci/node-health` (reason `health-check-failed`) or loses its
+agent during a stage (reason `agent-lost`, or a node that cannot even run the classifier afterwards) joins the
+build's exclusion list (`excludedNodes`), once, with the stage and the reason of the first failure. The list
+holds for the rest of the build, not only for that block's retry: every later node request of a `twoTries` block,
+a first try as much as a second, asks for `<label> && !"<node>"` for each excluded node. That request is
+placed within `RETRY_AGENT_MINUTES` (`placementBound`, `placedWithin`, as a second try's is), and when the
+exclusions leave nothing placed in that time it is withdrawn and the try asks for the plain label once,
+waiting for it as a first try waits, so the exclusion never makes a label unschedulable for the build. A
+second try's request that fails on a node it was placed on names that node, so a lost agent there is
+excluded too. Either try names its node from the moment it is placed, before the Docker Hub login, so an agent
+lost during the login is excluded as well. Other infrastructure failures (an image pull, a
+full disk, lost xdist workers) keep out only the node of their own retry. The controller's reports node and the
+Risky paths agent are not `twoTries` blocks and carry no exclusions. `retried.tsv` marks each try whose node
+was excluded (`excluded`, its last field), the CI summary lists each excluded node with its reason, and the
+build page carries one line naming them.
+
 **A flake stays visible.** A stage that passes only on its second try does not fail the build, but it is
 not hidden either. `twoTries` records the stage, the node that failed, the node that passed and the first
 try's error in `retriedStages`. The controller then:
 
-- writes `retried.tsv`, one tab-separated line per retried stage;
-- adds a warning line to the build page listing them, and `retried: <stages>` to the build description;
+- writes `retried.tsv` (every failed try, see below);
+- adds a warning line to the build page listing the retried stages, and `retried: <stages>` to the build
+  description;
 - passes the file to `ci/jenkins-report.sh`, which puts a `retried` count and a **Retried stages** table
   in the CI summary (`ci-summary/retried.tsv`).
 
 A stage that fails on both tries fails the build as before.
+
+**The class of a failed try.** `ci/failure_class.py` reads what the failed try left on its node (the exit status
+of the step that failed, the junit files, the tail of the lane's log that `ci/jenkins-lane.sh` keeps in
+`.tries/<lane>.log`, and Jenkins' own error text) and prints one line, the class and a reason that starts with
+the case that named it. It runs in a throwaway container of `PY_IMAGE` through `ci/jenkins-step.sh`, as the other
+tool steps do. The cases:
+
+| class | case | the evidence |
+|---|---|---|
+| `infrastructure` | `agent-lost` | Jenkins' error text says the node went offline, was removed, or its channel closed |
+| `infrastructure` | `health-check-failed` | exit status 75, or `node-health: FAIL` (`ci/node-health`) before any test ran |
+| `infrastructure` | `prepare-failed` | Prepare's own node block failed (it runs no test) |
+| `infrastructure` | `image-pull-failed` | an image could not be pulled (that block of Prepare, or the pull's own error before any test ran) |
+| `infrastructure` | `wheelhouse-failed` | the wheelhouse could not be built, found or installed from (that block of Prepare, or its error before any test ran) |
+| `infrastructure` | `xdist-worker-crash` | more xdist workers were lost than `--max-worker-restart` allows (2 in every lane), from more independent causes than the limit, and no test ran past `--timeout`: each different test a worker died under counts once and each worker lost holding no test counts once, and no `test-timeout` record was left. Read from the plugin's `summary` record in the junit (see below) |
+| `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case, whatever its log says: pytest that never started (a conftest that does not import, an option it refuses, an internal error) writes no junit either, so that try runs once more on another node and fails there again |
+| `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
+| `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (its `disk budget exceeded` line, see "The mutation job"), or its disk check failed before it started, and no test case failed |
+| `infrastructure` | `no-space` | the log says `No space left on device` and no test case failed: the node's disk filled under the step (a result or coverage file that could not be written). A test case that failed with those words in its message (an assertion that quotes them) is a `test-failure`, whatever the log says |
+| `infrastructure` | `environment-error` | the log names another environment error (`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no test case failed: the node's storage failed under the step. A test case that failed with those words in its message is a `test-failure` |
+| `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or a failed test case whose junit message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.` (its `signal` method), or, only when the try left no session evidence (no junit, as when a thread-method timeout ends a run without xdist, or a lane that did not load the plugin), a log line that is wholly pytest-timeout's `+++ Timeout +++` title around its stack dump. Where the junit holds the session's evidence the log is not read for timeouts at all: a warning or a test's output that quotes `+ Timeout +` or `from pytest-timeout` never keeps workers the node lost past the limit from being `infrastructure` |
+| `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
+| `test` | `test-failure` | everything else: a failed assertion, a collection error (pytest writes it to the junit as a failed case), a failing lint lane, a step that failed after the tests ran |
+
+**What a lost xdist worker leaves.** Under pytest-timeout's `thread` method a test past `--timeout` writes its
+stack dump to the worker's stdout, which xdist discards, and ends its worker with `os._exit(1)`; the junit then
+holds a crash record for the test, exactly as for a worker the kernel killed under it. And under `-q` xdist prints
+no word about `--max-worker-restart` being exceeded. So the gate's shard step (`ci/jenkins-tier.sh shard`)
+loads the pytest plugin `ci/xdist_evidence.py` (`-p ci.xdist_evidence`) with `RALPHD_CI_EVIDENCE_DIR` naming a
+directory the step empties first, so that one try's evidence never mixes with another's. The plugin changes no bound: it
+reads `--timeout` and `--max-worker-restart` as given. It leaves records, each a JSON object with `v`, `kind` and
+`token` (random, the same in every record of one pytest session):
+
+- `test-timeout`: the worker (`gwN`), the test's node id and the bound. A worker appends it to its own file
+  under the directory BEFORE the timer dumps and exits, so it is on disk when the worker is gone, and the
+  controller attributes it to the worker that went down by that worker's own file, never by text in a log.
+- `worker-down`: every worker xdist reports down (not an orderly shutdown), with xdist's own first line of error,
+  how many workers have gone down so far, `--max-worker-restart` and whether the count is over it, and how many
+  `test-timeout` records that worker left. A worker killed from outside leaves a `worker-down` and no
+  `test-timeout`.
+- `summary`: the session's end (`down`, `limit`, `exceeded`, `timeouts`). Every session that loads the plugin
+  writes one, so a try with no evidence of a loss is told from a try that never loaded the plugin.
+
+The controller process writes each record as a log line, the prefix `ralphd-evidence ` and the object (the
+lane's log keeps its tail, `.tries/<lane>.log`), and as a `ralphd.evidence` property of the junit's test suite,
+beside `ralphd.evidence.session`, the session's token. The property is the record a test cannot write: a test's
+own output reaches the log only inside its failure section, and a line there whose `token` is not the session's
+is not this session's. `tests/e2e/test_xdist_evidence_session.py` starts real quiet xdist sessions with `-n 4
+--dist loadfile --max-worker-restart=2 --timeout=1`: four tests past the bound at once leave four distinct
+`test-timeout` records, four workers killed by a signal leave four `worker-down` records over the limit and no
+`test-timeout`, and an assertion whose text is a record leaves nothing. Each session's junit and log are then handed to
+`ci/failure_class.py`: four independent kills past the limit are `infrastructure`, timeouts are `test` however many workers
+went down with them (also with a kill beside them), workers killed under different tests together with idle workers lost
+past the limit are `infrastructure`, and a kill within the limit or one test that ends its worker on every run is a `test`
+crash. The same sessions run beside a module whose import warns with pytest-timeout's words, its title line included
+(the warnings summary puts it in the log): kills under four tests, and a kill beside idle losses, past the limit stay
+`infrastructure`, and four timeouts stay `test`; a `signal`-method timeout fails its test case with pytest-timeout's own
+message and is `test`.
+
+The order is the rule, so that a test failure is never disguised as infrastructure: Jenkins' own error text
+comes first (a test cannot say the agent was lost); a test that timed out is a `test`; a worker lost under a
+test is a `test` unless the evidence says the node lost it (below); any other failed test case is a `test`;
+workers that went down running no test, past `--max-worker-restart`, are infrastructure; only when no test case
+ran are the markers of a node that failed before the tests (the health check, an image pull, the wheelhouse, a
+missing junit, the bound) read, so a failing test that prints "pull access denied" stays a `test`. The lint lane
+writes no junit and is told so (`--kind lint`), so a lint finding is a `test`. When the node cannot run the
+classifier after a failure (the agent, its docker or its checkout is gone) the try is classed `infrastructure`
+with the case `classifier-unavailable`. A try that failed outside its block's body (on its node, or asking for
+one) is `infrastructure` with the case `agent-lost`.
+
+**Lost workers are classed from the evidence, never from the log's words.** For each test a dead worker was
+running, xdist writes a junit error whose whole text is `worker 'gwN' crashed while running '<nodeid>'`; a test's
+own failure cannot read exactly that, because its traceback is part of the text. By itself that record cannot say
+why the worker died: a test past `--timeout` under the `thread` method and a worker the kernel killed under the
+test leave the same record, the same `[gwN] node down` line and the same exit status. The classifier therefore
+reads what `ci/xdist_evidence.py` put in the junit, and only the records whose `token` is the junit's
+`ralphd.evidence.session`:
+
+- any `test-timeout` record: a test ran past `--timeout`, so the try is `test-timeout`, however many workers it
+  took down and even when the junit labels the tests as crashes; a test that timed out is never run again.
+- crash records with no `test-timeout` record, when the `summary` says the limit was exceeded, no other test case
+  failed and the independent losses outnumber the limit: `xdist-worker-crash`. The independent losses are the
+  different tests the workers died under (one test lost on several runs counts once) plus the workers lost
+  holding no test (the `summary`'s `down` less the crash records), so two workers lost under two tests beside
+  one idle worker lost are three, past a limit of 2. A node that kills workers under tests and idle ones alike
+  is the node's fault, and the rerun is on another one. One test that ends its worker on every run, or a loss
+  within the limit, stays a `test-crash`.
+- no crash record and no failed test case: the `summary`'s `down` against its `limit` (the log's `[gwN] node
+  down:` lines only when the lane did not load the plugin).
+
+A lane that did not load the plugin leaves no `summary`, and a crash record there is a `test-crash`. Text a test
+prints (`maximum crashed workers reached` in an assertion, say, or a forged evidence line) is no record and never
+makes a failed test retry; an abrupt end with no junit at all is `no-junit`, and so is a pytest that stopped
+before its junit plugin wrote anything, because a missing junit cannot tell the node's fault from the tree's.
+
+**Every failed try is recorded.** `twoTries` puts each failed try, with its class and reason, in `failedTries`;
+the controller writes them to `retried.tsv`, one tab-separated line per failed try: the stage, the node it failed
+on, the node the block then passed on (empty when it was not run again, or failed again), the error, the class,
+the reason, the try (1 or 2) and `excluded` when that node joined the build's exclusion list. The CI summary's
+**Retried stages** table lists every line, with an **Excluded** column and, under it, each excluded node and its
+reason once; its `retried` count is the tries that passed on another node.
 
 There is no retry around the Gate stage or a whole lane group. Two node blocks are not retried: the
 Arm64 image and Risky paths stages, which keep their declarative `agent { label }`, and the
@@ -542,6 +694,47 @@ in `post { cleanup }` so it carries the final result. Only a red or aborted
 build of `main`, or a red nightly, makes a sound; everything else arrives
 silently.
 
+### Node health
+
+Each shard stage, gate and extended, runs `ci/node-health <class>` on its node right after the checkout,
+before the reap that hands the workspace back (which asks the daemon itself), the `git clean` and the
+shard's tests, as one more step of the stage: there is no stage of its own, so the stage list does not
+change. The class is the shard's `class` in its plan file (`ci/shard-plan.json`, `ci/extended-plan.json`,
+see "Shard classes" below), which each planner's `--emit` line carries to the Jenkinsfile: `light`, `docker` or
+`heavy`, and a `heavy` shard checks what a `docker` one does whether or not it drives a docker host. A
+shard whose line names no known class fails its stage rather than run a weaker check. A node that cannot run the shard
+fails the stage in seconds, with exit status 75 (the infrastructure status the mutation shards use), instead of timing
+out an hour in. Every check runs and each failure prints `node-health: FAIL <check>: <reason>`, so the
+log names what is wrong. A healthy node prints one `node-health: <check> ok` line per check it ran, and
+`node-health: <check> skipped` for one it could not or need not run.
+A node that fails it is a node fault: it joins the build's exclusion list and no later node request of the
+build asks for it ("A node the build keeps out" under Retry).
+
+| Check | Fails when | Docker and heavy shards | Light shards |
+|---|---|---|---|
+| `docker` | `docker info` does not exit 0 within `NODE_DOCKER_TIMEOUT` seconds (default 20); at the bound the client is ended (TERM, then KILL) and never waited for, so the check fails on time even when the client ignores TERM | yes | skipped: a light shard never asks the daemon |
+| `disk` | the workspace has under `NODE_MIN_DISK_GB` plus `NODE_EXTRA_DISK_GB` free (default 10 GB plus 0); for a docker or heavy shard the docker root directory `docker info` names has too | workspace and docker root | the workspace |
+| `memory` | `MemAvailable` in `/proc/meminfo` is under `NODE_MIN_MEM_GB` (default 2 GB) | yes | yes |
+| `quota` | dockerd's cgroup, or a parent of it, caps it below one CPU: a quota under its period, in `cpu.max` of cgroup v2 or in `cpu.cfs_quota_us` and `cpu.cfs_period_us` of the v1 hierarchy holding the `cpu` controller | yes | yes |
+
+Disk and memory are compared as measured, never rounded first, so 9.999 GB free fails a 10 GB minimum;
+the log shows them rounded down to two decimals. The quota is compared as quota against period, never as
+a rounded ratio. dockerd's cgroup is found through its pid file (`/var/run/docker.pid`) and
+`/proc/<pid>/cgroup`, in the v2 hierarchy (`0::<path>`) and in the v1 hierarchy whose controller list
+holds `cpu` (mounted under `/sys/fs/cgroup/<controllers>` or `/sys/fs/cgroup/cpu`); a hybrid node has
+both and both are checked.
+
+The settings are the site's: global environment variables of the Jenkins controller, read by the script
+on the agent (`NODE_MIN_DISK_GB`, `NODE_MIN_MEM_GB`, `NODE_DOCKER_TIMEOUT`); a repository default is
+never a site value. `NODE_EXTRA_DISK_GB` is not a site setting but the shard's own request: the disk it
+holds at its peak, added to the minimum. A mutation shard passes its plan's figure (see "The mutation
+job"), so a node with room for the minimum but not for the shard fails in seconds, naming `disk`; the
+gate's shards pass none. A docker root the node cannot read (a remote daemon), a dockerd cgroup it cannot
+find (a remote or rootless daemon) and a meminfo it cannot read are reported as `skipped`, never as
+healthy and never as a failure. The script is a POSIX sh script of the agent contract (`docker`, `df`, `awk`,
+`kill`, `read`, `sleep`), driven over fakes by `tests/component/docs/test_node_health.py` with the 20 s bound injected small (a fake
+client that ignores TERM included).
+
 ## Images and the wheelhouse
 
 Nothing in a shard stage or a lane builds an image or installs from a network. Prepare does both
@@ -704,12 +897,265 @@ drops the no-build setting. What the docker-marked tests build as their subject 
 `RALPHD_TEST_JOB_BASE` names one) is theirs: they remove it when they exit, and the shard stage's script
 builds nothing.
 
+### The mutation job
+
+`ci/mutation.Jenkinsfile` is the pipeline of the site's mutation job (`ralphd/mutation`, a pipeline job
+in the same folder as the images job, with a `BRANCH` parameter that names the branch the Jenkinsfile
+is read from). It measures how many of an area's mutants the unit and component tests kill
+(docs/testing.md "Mutation testing" says what that means and how to read a result). It is built only
+by hand, with `buildWithParameters`; no gate, extended or nightly build starts it, and no stage of
+`Jenkinsfile` runs `ci/mutation.py`.
+
+Parameters: `BRANCH`, `SHA` (empty: the tip of `BRANCH`), `AREAS` (areas, or `all`; required), `MODE`
+(`sample` or `diff`), `SEED`, `BASE` (`diff`), `BEFORE` (the build number of an earlier build, shown in
+the build description), `SHARD_MINUTES` and `SLOWEST_NODE_FACTOR` (below). A job created with only `BRANCH` learns the others from the
+Jenkinsfile's first build, which stops in Validate for want of `AREAS`; trigger it again.
+
+The stage list is the same for every build, whatever the parameters: Validate, Prepare, Shards, Merge.
+
+- **Validate** (a node of the site's agent label, `RALPHD_CI_AGENT_LABEL`, else `ralphd-dedicated`, as `agentLabel()` returns it; the light class's setting is not read here) runs `ci/mutation.py validate` on the parameters and fails the
+  build naming the first one it cannot serve: an area outside the area table, `MODE=diff` without a
+  `BASE`, a `SHARD_MINUTES` that is not a positive number, a `SLOWEST_NODE_FACTOR` under 1, a malformed `SHA`,
+  `SEED` or `BEFORE`. It also
+  fixes the commit every later node checks out. With `BEFORE`, it copies that build's archived
+  `mutation/*.json` (Copy Artifact, from this job, which grants itself that permission in its `options`) and runs `ci/mutation.py before` on them: the commit they
+  record, or a refusal naming the area, the missing commit or the sample that does not match.
+- **Prepare** (one node of the mutation class, twoTries) makes the mutants of every area in one lane
+  container (`ci/jenkins-mutation.sh prepare`): `generate` for each area, one coverage run of the unit and
+  component layers whose per-test contexts are every area's test map (`map`), and the shard plan
+  (`plan`). That coverage run is traced with branch coverage and a context per test on a node that runs
+  eight workers, which takes the repository-scanning tests past the gate's 120 s per-test bound, so
+  the Prepare lane runs at a wait scale of 4 (`RALPHD_TEST_WAIT_SCALE`, the one way a slow agent gets
+  more time) and every test keeps the bound it states; the mutants' own bound is computed from the clean
+  durations. With `BEFORE`, Prepare copies the before build's files again, mounts them read-only into the
+  lane, and `generate` takes `--before` that area's file and `--changed-since` its commit (resolved in the
+  checkout; a commit it does not hold fails the build, status 2, not retried): every area's mutants are exactly
+  the before file's ids, never a sample drawn again, plus, in full, those of the functions changed since. The
+  prepared trees are stashed, one per area that has a mutant.
+- **Shards** is one stage holding one parallel branch per shard, named by the shard id (`spend-01`,
+  `distributed-02`). The shards are branches, not stages, because their number depends on the parameters.
+  Each branch is a node of the mutation class, run with twoTries, that checks out the commit, unstashes its
+  area's tree and runs its mutants in a lane container (`ci/jenkins-mutation.sh shard`, then
+  `ci/mutation.py shard`): the container is the same pinned python image and offline wheelhouse venv as the
+  gate's unit and component shards. A shard's bound is twice `SHARD_MINUTES` and half an hour.
+  The shard lane runs at a wait scale of 4 (`SHARD_WAIT_SCALE`, set as `RALPHD_TEST_WAIT_SCALE` around the
+  lane, so its clean pass and every mutant run inherit it): a shard sizes its children for the whole node,
+  and the tests' fixed waits (the hub's 60 s for `ralphctl ui` and its `ralphctl` subprocesses) ran out
+  there at scale 1. The scale lengthens the waits and each test's pytest-timeout bound by the same factor,
+  so no test states a longer bound; the tree the lane imports is described in docs/testing.md "Mutation
+  testing".
+  A node runs at most one shard of the build at a time, whatever its executor count: each shard sizes its
+  children for the whole node, so a second one would double the load the plan sized. The branches ask for
+  the mutation class's label alone, minus the nodes already running a shard of this build, and name no other
+  node, so a shard lands on any free node of the class. The shards ask one at a time, in a line
+  (`shardAskers`): only the first has a request in the Jenkins queue, it claims the node it is given before
+  any other step, and only then does the next ask, without that node. So no two requests of the build are
+  placed on one node. A node stays claimed after its shard's block ends until Jenkins has freed the executor
+  the block held: Jenkins frees it on its timer pool, which can be after the `node` step has returned, so the shard waits
+  `RELEASE_FENCE_SECONDS` (15) with a `sleep`, which runs on that same pool after the release was submitted,
+  before it drops the claim (`executorReleased`). A request that was withdrawn, or that left a node it was
+  given, waits the same before the next in line asks. So the build never takes a node's second executor,
+  not even for a moment. While
+  every node of the class runs one, the first in line waits in the queue holding no executor (the rest wait
+  for their turn, holding nothing), and its request is asked again each time a shard of the build releases
+  its node: a watch beside the request (a `parallel` step with `failFast`, its two branches the request and
+  the watch) withdraws it, and the shard goes to the back of the line and asks again without the nodes
+  still busy, so a second try that may not take the released node lets the next shard take it. The wait is not a failure and counts against neither the shard's bound (which starts on its node)
+  nor the second try's placement bound (which counts only time the request excluded no node of the build).
+  The second try on another node (twoTries, `(<label>) && !"<failed node>"`) keeps both rules.
+  The class is whatever nodes carry the mutation label when the build runs: the Jenkinsfile and the planner
+  name no node and no node count, nothing bounds how many shards run at once but the class's free nodes, and
+  a node that joins the label is used by the next build with no change to the tree.
+  One build of the job runs at a time (`disableConcurrentBuilds` in the pipeline's `options`): a newer build
+  waits in the queue, holding no executor, until the running one ends, so no node runs a shard of each of two
+  builds either. That takes no lock and no resource that another job uses. A build holds at most one executor
+  of a node at a time: Validate, Prepare, Shards and Merge run one after another, no node block asks
+  for a second node, and every node block (a second try's included) ends with the same wait for its
+  executor before the build asks for another node.
+  Every try of a shard ends with a cleanup on its node (`cleanShard`, `ci/jenkins-shard-clean.sh`), whether
+  it passed, failed, timed out or was aborted, and also when its checkout failed or was interrupted: it runs
+  in the `finally` around the whole block on the node, the checkout included. It runs after the result is
+  stashed, and on a failed try after `ci/failure_class.py` has read the lane's log. It runs the scripts from a
+  stash Prepare made of them (`mutation-clean`), unpacked in the node's temporary directory, so it needs no
+  checkout. It removes:
+  - the lane's containers and docker volumes, by the lane's labels. Its scratch (`ms-*` in the
+    container's own temporary directory) goes with the container;
+  - the lane workspace `.lanes/mutation-<id>`, which holds the lane's checkout, its venv, the mutant tree and
+    the bytecode the runs compiled into it;
+  - the unstashed trees (`mutation-prep`), the result copy (`mutation-shards`) and the tries' logs (`.tries`);
+  - every lane container an earlier build of this job left on the node, matched by the name
+    `ci/jenkins-lane.sh` gives it (`ralphd-ci-<that build's tag>-...`). A build that Jenkins killed outright
+    ran no cleanup of its own, and this build's labels never match that build's containers. The job runs one
+    build at a time, so a container with another build number belongs to no running build;
+  - every other `.lanes/mutation-*` in this job's workspaces on the node, this one and its `@<n>` siblings.
+    A build that Jenkins killed outright leaves its lanes in whatever allocation it had, and no later node block
+    returns to that allocation to remove them. One shard runs on a node at a time and every node block removes
+    its own workspace, so such a lane belongs to no running stage. A lane that a running container still mounts
+    (`docker ps --filter volume=<path>`), or one docker cannot answer for, is kept and named all the same. A lane
+    the agent's account cannot remove is handed back first by a root container of the pinned image, as
+    `ci/jenkins-reap.sh` does for the workspace.
+
+  Then it prints one line: `ralphd shard cleanup: <id> on <node>: <free>G free on the workspace's file system;
+  left: none`. Where `none` stands, the line lists instead each `.lanes/mutation-*` still left in this job's
+  workspaces on that node. The earlier builds' containers it removed follow after `removed earlier builds'
+  containers:`, and the earlier lanes it removed after `removed earlier lanes:`. Anything the cleanup cannot remove is named after `could not remove:`: a path, `container(<name>)`
+  for an earlier build's container, or `containers(<label>)` and `volumes(<label>)` when docker still lists one
+  under a lane label after the removal (whatever its `rm` answered), or cannot list them. The cleanup never fails the build. The job workspace itself is removed after it, as for every node block.
+  Every lane of the build, Prepare's included, also removes its own containers by its labels when its step
+  ends, in a `finally` around the step: an abort that Jenkins has to force ends the step before
+  `ci/jenkins-lane.sh`'s own trap has removed the container. The workspace cleanup that ends every node block
+  reaps with the labels cleared and removes no container.
+- **Merge** (a node of the site's agent label, `RALPHD_CI_AGENT_LABEL`, else `ralphd-dedicated`, as `agentLabel()` returns it; the light class's setting is not read here) merges each area's shard results into `mutation/<area>.json`
+  (`ci/mutation.py finalize`, which records the commit) and archives them with the plan. With `BEFORE` it
+  fetches the before build's files again and `finalize` also compares each area with its before file (the
+  paired check: docs/testing.md "The paired check with `BEFORE`"), writing the comparison, with the separate
+  section of the changed functions, into the archived file. An area that fails (exit 1) or is refused (exit 2)
+  does not stop the other areas: every file is archived, then the build fails naming the areas.
+
+Shard sizing is the planner's (`ci/mutation.py plan`, `ci/mutation-plan.json`): each area is packed into
+the fewest shards whose expected time fits `SHARD_MINUTES` on the slowest node of the class, and never into a shard whose mutant phase is
+under three times its setup (mutmut's clean pass of the shard's covering tests), unless the whole area
+is smaller (then it is one shard). Prepare has mapped every area, so each shard is a contiguous slice of
+its area's manifest and its setup is the seconds of its own runnable mutants' covering tests, the set its
+clean pass runs, never the whole area's: splitting an area does not repeat the area's whole clean pass in
+every shard. The planner tries every cut of the manifest, not only the most even one, so it takes the
+fewest slices that hold both rules whenever any split does. A mutant costs the area's measured seconds per
+mutant when `ci/mutation-plan.json` has one (an entry with the measured setup too sizes the area alone,
+with that setup on every shard), else the figure from its covering tests: their seconds plus a run's own overhead, over the six children a shard runs at most (every
+mutant charged as a survivor; [Testing](testing.md#triggering-a-build) states the model). The manifest and its sampled ids are the
+same however the area is split. A test's seconds are the tree's: its module's recorded seconds in
+`ci/shard-plan.json` over the module's tests in Prepare's coverage run (a count), and a shard's setup is those
+seconds times `SETUP_CALIBRATION` (0.882 in `ci/mutation.py`): the recorded seconds are the gate's, run in
+parallel workers, and the ratio is the largest measured clean pass over recorded seconds among the shards the
+spend runs measured, so no measured shard's clean pass is above its estimate. Only the setup is scaled; seconds
+per mutant, `SHARD_MINUTES`, the 3x rule and the shard's bound (twice the target plus half an hour) are not. The test map supplies
+only which tests cover which function, never the seconds it timed on Prepare's node, so the same tree and
+parameters plan the same shards whichever node ran Prepare. The plan's figures are those of the node they
+were measured on (a measured entry's shard node, the gate for recorded seconds); the
+slowest node of the class may run a shard several times as long. `SLOWEST_NODE_FACTOR` (a build parameter,
+else the site's `RALPHD_CI_MUTATION_SLOWEST_FACTOR`, else 1; at least 1) is that ratio, a site setting, never
+a node name and never measured on the node Prepare runs on: the planner charges every setup, test and mutant
+second that many times over (`plan --slowest-node-factor`), so every shard fits `SHARD_MINUTES` on whichever
+node of the class it lands, and an area that a fast node runs as one shard becomes several smaller ones. The
+plan records the factor it used (`slowest_node_factor`). A target at which no split holds is refused with the least target
+that would, in Prepare; it is a parameter error, so it is not retried. Inside a shard the mutation run sets
+its own limits and never takes them by hand: mutmut's children are the node's memory (the cgroup limit, else
+`MemAvailable`) times 0.8 over the area's peak child memory, clamped to 1-6 (the plan's recorded figure; an
+area with none is sized by the peak of the shard's own clean pass, and only without either by the stated
+2.5 GB; the shard prints one `mutation.py: shard:` line with the children, memory, child size and where each
+came from). The clean-pass peak is an estimate of a mutant's run, not a bound: a mutant's code can use
+more memory than the unmutated code. So the result's `peak_child_rss_gb` is the peak over the clean pass
+and every mutant's run, which `plan --from` records as the area's figure for later builds; a mutant run
+the kernel kills for memory ends by a signal and is `suspicious`, never a kill; and memory pressure trips
+the memory-stall watchdog. Each test runs under a bound of four times the slowest clean-pass duration of the
+shard's tests, between 10 s and 120 s (the gate's `--timeout=120` does not change). When the node's memory
+pressure (`/proc/pressure/memory`, `full avg10`) stays at or above 50 % for three samples ten seconds
+apart, the shard stops with exit status 75, which is an infrastructure failure: twoTries runs it once
+more on another node.
+
+**A shard's disk.** A mutant run's tests write temporary files, and the distributed and container tests copy
+build contexts of hundreds of MB into theirs. pytest keeps all of a session's `tmp_path` directories (and the
+last three sessions' besides), so a run that maps a hundred tests held gigabytes, in the lane container's
+`/tmp`: its writable layer, on the node's docker root, outside the Jenkins workspace and every bind mount, and
+released only when the container is removed. Six children at once filled a shared node. The shard now bounds
+what it holds:
+
+- every mutant run has its own directory under the shard's scratch (its `TMPDIR`, and its log), and runs
+  pytest with `tmp_path_retention_policy=failed`, which removes a passing test's directory when the test ends. A
+  run holds the test it is running, and under `-x` the one that failed. The directory is removed the moment
+  the run's outcome is recorded, and the clean pass's the moment it ends. What stays per mutant is its id and
+  outcome. So a shard holds its prepared tree plus at most `max_children` runs' scratch, and that does not grow
+  with its mutants. A run whose scratch passes 2 GiB is writing without end: it is killed with its process
+  group and is a `timeout`. The scratch is looked at while the run goes and once more when it exits, so a run
+  that wrote past 2 GiB and exited between two looks is a `timeout` too, whatever its exit status. The run's
+  log stays in its directory until the outcome is recorded, so what a run writes to its output counts exactly
+  as what it writes to its `TMPDIR`, at the look at its exit and at the shard's look as it ends.
+- the shard compiles its prepared tree once before the clean pass (`warm_bytecode`) and keeps the bytecode in the
+  tree's own `__pycache__`, about 25 MB for the hub, whatever `PYTHONDONTWRITEBYTECODE` the step exports. The tree
+  holds every mutant of an area's files, so a source of about 30 MB takes more than a minute to compile, and
+  without the cache every `ralphctl` a test starts and every mutant's pytest compiled it again, which is
+  longer than the per-test bound.
+- the plan states the peak: each shard line and each area of the plan carries `peak_disk_gb`
+  (`ci/mutation-plan.json`'s `peak_disk_gb`, which `plan --from` writes from a build's measured peak with 1.5
+  times headroom, rounded up to 0.1 GB; an archive with no peak leaves the area's existing figure in the plan,
+  and an area with none uses the stated fallback of 6 GB). `merge` keeps the biggest peak of an area's shards
+  in the area result, so the next `plan --from` has it. A shard measures its worst case as the
+  prepared tree plus every child on a run as big as the biggest it saw (the result's `measured.peak_disk_gb`,
+  with the sampled peak and the biggest run in `disk`). The fallback is that figure for the biggest run measured
+  so far, one test of 0.64 GiB (a container build context copied into `tmp_path`), with the headroom. Before anything runs, the shard's branch
+  runs `ci/node-health heavy` with that figure as `NODE_EXTRA_DISK_GB` (a step of the branch, not a stage), and
+  the shard itself looks again before its clean pass: the workspace's file system and the scratch's must have
+  the peak and 5 GiB free.
+- the scratch is `ms-<hash of the area directory>` in the system's temporary directory (`default_scratch` in
+  `ci/mutation.py`), never inside the checkout. A `TMPDIR` inside the checkout made the covering tests that ask
+  whether a workspace is a git work tree see the checkout's repository, and a lane's checkout path plus pytest's
+  own directories is longer than a unix socket path can be (108 bytes), so those tests failed in the clean pass
+  though they pass in the gate. Under `/tmp` they run where the gate runs them; the disk watch measures the free
+  space of that file system as well as the workspace's.
+- while it runs, the shard looks at its disk every 15 s (the progress line's interval is 60 s), and again as
+  each mutant run ends, with that run's scratch still in place. It stops when the free space of the
+  workspace's or the scratch's file system falls under 5 GiB, or when what it holds passes the plan's peak. When the look at a
+  run's end finds this, that run is not scored either. On a stop it ends its children, removes their scratch, writes no result, prints one line
+  `mutation.py: infrastructure failure: disk budget exceeded: ...` with the free space, the floor, what it holds
+  and the budget, and exits 75, the status of the memory stall: a test failure is 1 and a refused request 2.
+  A full disk found anywhere else (the result, the clean pass) ends the same way with
+  `mutation.py: infrastructure failure: no space left on device`, and another environment error (an I/O error, a
+  read-only file system, a quota, the system's file table) with its own words in the same line. The clean pass's
+  output reaches the console through a pipe whose tail the shard keeps in memory, so a clean pass that died of a
+  full disk before it wrote its junit is still read as infrastructure, never as a suite that is not clean (that is
+  exit status 2, which is not run again).
+- a mutant run that fails (any exit status but 0, or killed) with an environment error in its output, or that
+  leaves less than 256 MiB free on its scratch's file system, says nothing about its mutant, whether or not it
+  also passed its 2 GiB or its time: this is read before the `timeout`. The error is read in the C
+  library's own words (`No space left on device`, `Disk quota exceeded`, `Input/output error`, `Read-only file
+  system`, `Too many open files in system`), after Python's `[Errno N]` or ending a program's own diagnostic with
+  no number (`dd: error writing '...': No space left on device`); the clean pass reads its output the same way. A
+  line of a test's assertion that only quotes those words (its message, its diff, pytest's source line) is not
+  read as one. Such a run is `suspicious` in the result, never killed or survived, listed under
+  `infrastructure`, and left out of the score.
+
+`ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded`, a log with `No space left
+on device` and no failed test case as `infrastructure` / `no-space`, and a log with another environment error
+(`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no
+failed test case as `infrastructure` / `environment-error`; a test case that failed with those words in its
+message is still a `test-failure`.
+
+The mutation job classifies a failed try on its node, as the gate does (`ci/failure_class.py`, through
+`ci/jenkins-step.sh`; the lane's log is in `.tries`), and runs a failed first try once more on another agent
+unless it is a test failure, except a node block that fails because the tools refused the request (exit status
+2), which fails the same way on every node. An abort is never retried. The `ralphd retry:` line names the node
+that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
+block that passes only on its second try is listed in the build's log with them.
+
+A try names its node before anything else runs on it, so a checkout that fails there (a workspace an earlier
+build left that Jenkins' own clean cannot empty, such as a directory a test made unreadable) is retried on
+another node like any other infrastructure failure. Before the checkout, a node whose workspace is not empty
+has it handed back and made owner-accessible (`chown`, `chmod -R u+rwX`) in a root container of the pinned
+image, as `ci/jenkins-reap.sh` does after the checkout; a node new to the job pulls nothing for it.
+
+Site settings (Jenkins environment; each of the first two is also a build parameter, empty falling back to
+the setting):
+
+- `RALPHD_CI_MUTATION_LABEL`: the label of the mutation class, where Prepare and every shard run. When it is
+  empty, the heavy label.
+- `RALPHD_CI_HEAVY_LABEL`: the heavy label the mutation class falls back to. When it is empty too, the label the
+  extended shards ask for (`EXTENDED_AGENT_LABEL`, else the docker agents, else `AGENT_LABEL`).
+- `RALPHD_CI_MUTATION_SHARD_MINUTES`: the default of `SHARD_MINUTES`; 120 when unset.
+- the agent, dependency-cache and Docker Hub login settings of the gate apply as they do there
+  (`RALPHD_CI_AGENT_LABEL` for Validate and Merge; `RALPHD_CI_PIP_INDEX_URL`, `RALPHD_CI_NPM_REGISTRY`,
+  `RALPHD_CI_DEPS_HEALTH_URL`; the pull-only `DOCKER_CREDENTIALS_ID`).
+
+The labels are site settings, never node names in the repository. A mutation shard is long (tens of minutes
+to hours) and loads a node's memory, so a site points the mutation class at nodes of its own: hour-long
+shards then never queue in front of gate shards.
+
 ### The wheelhouse
 
 `ci/wheelhouse.py` builds every dependency of the gate's venvs as a wheel, once per
 dependency-lock hash and architecture. There is no lock file in the repository: the lock is the
 sorted set of requirement strings in `pyproject.toml` (dependencies, the `dev` extra, the
-build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `editables`), and the hash is
+build-system requires) plus what the gate adds (`coverage`, `pytest-cov`, `editables`, and `mutmut`, pinned to 3.8.1 for
+`ci/mutation.py`), and the hash is
 16 hex digits of that set and the interpreter's major.minor. A version bump or any other edit
 leaves it alone, a changed requirement gives a new one. The directory is
 `<lock hash>-<architecture>` under `WHEELHOUSE_DIR`, written to a temporary directory and renamed,
@@ -893,6 +1339,31 @@ test module is added, moved or removed, because the guard fails on a collected n
 `junit/junit-merged.xml`). Writing the plan runs one `pytest --collect-only` session, so it needs the dev venv;
 `--emit` and `--shard` need only the standard library.
 
+**Shard classes.** Every shard and lane of both plan files has a `class`, the kind of worker it asks
+for. A selection carries its base class and each shard carries its own:
+
+| class | what it is |
+|---|---|
+| `light` | the unit and component shards, the Lint and Browser gate lanes, and the extended browser shards |
+| `docker` | the e2e-gate shards and every extended shard that drives a docker host |
+| `heavy` | a shard whose recorded peak memory or CPU is above the light budget, whatever its selection |
+| `mutation` | every shard of the mutation job (see "The mutation job"); it never appears in these plan files |
+
+The light budget is `LIGHT_BUDGET` in `ci/shard_plan.py`, recorded in each plan as `light_budget`:
+a peak memory in megabytes (`memory_mb`) and a count of busy CPUs (`cpus`). A peak above either is
+heavy; a peak equal to the budget is light. Peaks are kept and compared exactly as recorded, never
+rounded, so a peak a fraction above the budget is heavy. The recorded source is the plan's `module_peaks` (per
+selection in `ci/shard-plan.json`, once at the top of `ci/extended-plan.json`): module to
+`{"memory_mb": N, "cpus": N}`, either figure optional. A shard records the largest figure of its modules
+as `peak_memory_mb` and `peak_cpus`, and a re-cut keeps them, so a shard's class follows its modules.
+The plans hold no peaks until a measurement is merged in with
+`ci/shard_plan.py --peaks <file>` or `ci/extended_plan.py --peaks <file>` (a JSON file of the same
+shape, merged over what the plan holds, written with the plan); a plan with no peaks has no `heavy`
+shard. Each planner's `--check` fails on a shard with no class or an unknown one, on a `heavy` shard whose
+recorded peaks are within the budget, on a shard over the budget that is not `heavy`, on peaks that
+are not the largest of the shard's modules, and on a selection, lane or budget whose recorded value is not
+the planner's own.
+
 **The guard.** `tests/component/docs/test_shard_plan.py` compares the plan with the node set of
 that collection for the three selections. It fails on a collected node whose module is in no
 shard, on a module in two shards, and on a planned module that collects nothing any more. The
@@ -940,9 +1411,36 @@ wheelhouse mounted read-only.
   It never marks a build unstable on its own: the stages decide.
 - **Shards line and coverage**: the controller prints `N/M shards passed` (M the plan's shards, N the
   ones whose tests passed), and `ci/jenkins-coverage.sh` combines the per-shard coverage data files
-  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived). The combine runs
+  into one report (`coverage/report.txt`, `coverage/coverage.xml`, archived). The gate measures
+  branch coverage, so the report carries line and branch figures, and `ci/coverage_areas.py` splits
+  the combined data file over the areas of `tests/data/layers/area-table.json` (the longest
+  matching prefix wins, so `src/ralphd/engine/petitions.py` counts under `judges` only) into
+  `coverage/areas.json`, archived beside the report: per area the files, the statements and
+  branches counted and run, and the line and branch percentages in one decimal (an area with no
+  branch counts 100.0). The combine runs
   through `ci/jenkins-step.sh` in `$PY_IMAGE` as the lane uid, installing `coverage` offline from the
-  read-only wheelhouse; the script makes `coverage/` writable for that uid first.
+  read-only wheelhouse; the script makes `coverage/` writable for that uid first. An `EXTENDED`
+  build's step also runs the computed risky check ([below](#the-risky-path-rule)).
+- **Coverage floor**: `ci/coverage-floor.json` holds a line and a branch floor per area, one
+  decimal each (`{"areas": {"judges": {"lines": 94.1, "branches": 89.3}, ...}}`), and the same
+  step ends with `ci/coverage_floor.py check`, so a floor that is not met fails the controller's
+  coverage step and turns the build unstable. `check` holds every measured percentage in
+  `coverage/areas.json` to its floor with **0.1 pp of rounding allowance**: a measurement up to
+  0.1 pp below passes (0.05 pp below passes, 0.2 pp below fails, naming the area and the kind).
+  The floor only rises. The step fetches main afresh and takes `ci/coverage-floor.json` of
+  `origin/main` as the base (`coverage/base-floor.json`); a floor file that lowers or drops a
+  number against it fails, naming the area. With no `origin/main`, or none that carries a
+  floor file, nothing is compared and the log says so. The measurement is skipped, with the
+  reason in the log and a pass, when the coverage step produced no data or the build ran with
+  `ONLY_STAGES` (it measured only some shards); the comparison with the base still runs (with no
+  shard data the step fetches main all the same and runs only the check, in the same image as the
+  lane uid). To
+  raise the floor, take `coverage/areas.json` of a green gate build and run
+  `ci/coverage_floor.py raise --areas <that file>`: each number moves up to the measurement
+  when the measurement is higher and stays when it is lower, and an area the file lacks is
+  added. `raise` never lowers a number; a floor file edited down by hand fails the next
+  build's comparison with `origin/main`. Test deletions are governed by this floor together
+  with the mutation score and the clause owners (docs/testing.md "The coverage floor").
 - **Allure**: every lane's Allure results merged into one
   report by `scripts/allure_report.sh`. Its `history/` is archived as
   `allure-history/` and copied into the next build of the same branch, so
@@ -1029,9 +1527,26 @@ with staged, unstaged and untracked files included:
 diffs that match and that do not, the script against a planted git history, and the Jenkinsfile's
 last stage.
 
+**The computed category.** The table is also checked against what the tests cover. In an `EXTENDED`
+build the controller's coverage step (`ci/jenkins-coverage.sh`) combines the gate shards' coverage
+data files and the extended shards' (a shard whose id has `-ext-`) into two data files and runs
+[`ci/risky_computed.py`](../ci/risky_computed.py) over them. For each source file the check takes the
+union of the lines either data file ran and the part of it only the extended data ran: a file whose
+union-covered lines are **more than half** extended-only is *extended-mainly*, so a change to it is
+vouched for by the full matrix alone, and it must match a glob of `ci/risky-paths`. A file that does
+not makes the check print `risky-computed: <path>: <n> of <m> union-covered lines only in the extended
+tests, not in ci/risky-paths` for each such file and exit 1, which fails the coverage step (the build
+turns unstable) after the floor check has also run. The fix is a line in the table, under the kind
+the file belongs to. A file the gate mostly covers, or one the table already lists, passes. The check
+is skipped, with the reason in the log, for a build with no extended data (a plain gate build) or one
+limited by `ONLY_STAGES`, and exits 2 (a usage problem, not a verdict) for a data file it cannot
+read. `tests/component/docs/test_risky_computed.py` holds it over planted gate and extended data
+files and a planted table: an extended-mainly file absent from the table fails naming it, the same
+file listed passes, a file the gate mostly covers passes, and the half boundary.
+
 ## Guards
 
-`tests/unit/test_jenkinsfile_guard.py` (fast tier) pins this page's rules, each
+`tests/unit/test_jenkinsfile_guard.py` (unit layer) pins this page's rules, each
 against a mutated fixture: the stages and the parallel Gate, each lane's
 map entry, command and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,

@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.event_wait import scaled
+
 pytestmark = pytest.mark.skipif(shutil.which("node") is None,
                                 reason="node not installed")
 
@@ -88,7 +90,7 @@ def _run(scenario: str, **input_) -> dict:
     js = js.replace("module.exports = { api, calls, opened, find, byClass, text, El, document, h };", "")
     result = subprocess.run(["node", "-e", js, str(APP_JS),
                              json.dumps(input_)],
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=scaled(60))
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 

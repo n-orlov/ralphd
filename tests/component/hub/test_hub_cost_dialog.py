@@ -55,6 +55,7 @@ from ralphd.engine.state import (
     cost_breakdown_text,
 )
 from tests.conftest import RALPHCTL
+from tests.event_wait import scaled
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from tests.component.engine.test_cli_cost_breakdown import MIXED_USAGE, ZERO_QUOTE
@@ -65,6 +66,7 @@ from tests.component.hub.test_cli_ui import (
     _write_run_with_api,
     ui,
 )
+from tests.covers import covers
 
 # re-exported so the imported `ui` fixture is not flagged as unused
 __all__ = ["StubEngineApi", "UiServer", "ui"]
@@ -76,7 +78,7 @@ STATIC_APP_JS = (Path(__file__).resolve().parents[3] / "src" / "ralphd"
 def _ctl(registry: Path, *argv: str, timeout: int = 60):
     env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
     return subprocess.run([str(RALPHCTL), *argv], env=env,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, timeout=scaled(timeout))
 
 
 def _seed_spender(registry: Path, run_id: str = "hub-cost", *,
@@ -153,6 +155,7 @@ def test_cost_view_text_carries_the_buckets_and_labels_18_5_asked_for(tmp_path):
     assert [b["key"] for b in view["byApproach"]] == ["2", "10"]
 
 
+@covers("SPEC §11.5")
 def test_cost_view_headline_is_the_string_the_card_already_shows(tmp_path, ui):
     """The cell that opens the dialog and the dialog itself must agree: both are
     `format_cost` over the same bucket, applied server-side."""
@@ -335,6 +338,7 @@ def test_app_js_words_no_cost_fact_of_its_own():
     assert "toFixed" not in region
 
 
+@covers("SPEC §11.5")
 def test_app_js_renders_the_cost_dialog_as_text_nodes_only():
     src = STATIC_APP_JS.read_text()
     region = src[src.index("const COST_LOAD_FAILED"):

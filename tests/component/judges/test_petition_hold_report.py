@@ -150,7 +150,3 @@ def test_petition_hold_report_does_not_repeat_on_a_fresh_process(tmp_path):
         "petition-held report instead of reading the earlier one back "
         "off events.jsonl")
     assert len(_petition_held_events(root)) == 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))

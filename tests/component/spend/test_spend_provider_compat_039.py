@@ -4,7 +4,7 @@ continues, one test per state it can be persisted in.
 The directories are written by hand in the shape 0.39 wrote them: a `spend` map
 with no `providers` key, iteration records with a `model`, hat caps in
 `job.yaml`, and no provider key anywhere. Hats are scripted with injected costs
-and the CLI half drives the real `ralphctl` over a stub docker, so no test
+and the CLI half drives the real `ralphctl` over an in-process docker, so no test
 spends a dollar or waits out a clock.
 
 * mid-worker: the engine reads the 0.39 counters, dispatches the worker its hat
@@ -23,15 +23,13 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.component.spend.test_budget_spend_provider import _docker_runs, _entry, _job_path, ctl  # noqa: F401
-from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl as Ctl
 
 from ralphd.engine import spend_caps
 from ralphd.engine.config import JobConfig
 from ralphd.engine.state import RunDir
 from tests.component.spend import test_spend_enforcement as enf
 from tests.conftest import scripted_supervisor
-
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
 AIGW = "aigw-openai"
 MODELS = {"planning": f"{AIGW}/gpt-5", "worker": f"{AIGW}/gpt-5",

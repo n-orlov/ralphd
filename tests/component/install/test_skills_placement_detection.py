@@ -45,6 +45,9 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
 from tests.conftest import supervisor_with_runner
+from tests.covers import covers
+
+pytestmark = covers("SPEC §6.5")
 
 
 # -- unit level: skills.verify_placement / verify_placement_and_report -----

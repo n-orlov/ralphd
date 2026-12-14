@@ -1,0 +1,263 @@
+#!/bin/sh
+# ci/node-health [light|docker|heavy] -- check that the node a shard stage landed on can run it.
+#
+# The Jenkinsfile runs this on the agent, inside each shard stage before the shard's tests, so a node
+# whose docker daemon hangs, whose disk or memory is nearly gone, or whose daemon is throttled by a
+# cgroup CPU quota fails the stage in seconds, with an infrastructure status, instead of timing out
+# an hour into the shard. docs/ci.md "Node health" describes the checks and their settings.
+#
+#   docker   `docker info` answers (exit 0) within NODE_DOCKER_TIMEOUT seconds (default 20).
+#            The bound is hard: at it the client is ended (TERM, then KILL) and never waited for.
+#            Docker and heavy shards only: a light shard never asks the daemon here.
+#   disk     the free space of the workspace, and (docker and heavy shards) of the docker root
+#            directory `docker info` names, is at least NODE_MIN_DISK_GB gigabytes (default 10) plus
+#            NODE_EXTRA_DISK_GB (default 0: the disk the shard itself is expected to use at its peak,
+#            which a mutation shard passes from its plan, docs/ci.md "The mutation job"). A docker
+#            root this node cannot read (a remote daemon) is reported and left out.
+#   memory   the available memory (MemAvailable of /proc/meminfo) is at least NODE_MIN_MEM_GB
+#            gigabytes (default 2).
+#   quota    dockerd's cgroup does not limit it below one CPU: the quota is compared with its period
+#            (quota < period is throttled), in cpu.max of cgroup v2 and in cpu.cfs_quota_us and
+#            cpu.cfs_period_us of the v1 hierarchy holding the cpu controller, for the daemon's own
+#            cgroup and every parent up to the hierarchy's root. The cgroup is found through the
+#            daemon's pid file and /proc/<pid>/cgroup, in either hierarchy (both on a hybrid node). A
+#            daemon whose cgroup this node cannot find or read is reported and left out.
+#
+# Disk and memory are compared as measured, never rounded first (9.999 GB is below 10 GB); the log
+# shows them rounded down to two decimals.
+#
+# Every check runs; each failure prints `node-health: FAIL <check>: <reason>` to stderr, and the
+# script then exits 75 (EX_TEMPFAIL, the status a mutation shard's infrastructure failure carries
+# too). Exit 0 means healthy; 2 is a usage error. The thresholds and the bound are the site's
+# settings, read from the environment (global environment variables of the Jenkins site).
+#
+# For the tests, which run it over fakes: NODE_MEMINFO (the meminfo file), NODE_DOCKERD_CGROUP (the
+# dockerd cgroup directory, checked alone), NODE_DOCKERD_PIDFILE and NODE_CGROUP_ROOT (how the real
+# cgroup is found: the daemon's pid file, /proc/<pid>/cgroup under NODE_PROC, then the directory under
+# the cgroup root), and WORKSPACE (the directory whose disk is measured; default $PWD).
+#
+# POSIX sh on the agent (docs/ci.md "The agent contract"): docker, df, awk, cat, head, kill, sleep, wait.
+
+set -eu
+
+usage="usage: ci/node-health [light|docker|heavy]"
+class=${1:-docker}
+case "$class" in
+  light|docker|heavy) ;;
+  *) echo "ci/node-health: unknown shard class '$class'. $usage" >&2; exit 2 ;;
+esac
+
+min_disk=${NODE_MIN_DISK_GB:-10}
+extra_disk=${NODE_EXTRA_DISK_GB:-0}
+min_mem=${NODE_MIN_MEM_GB:-2}
+limit=${NODE_DOCKER_TIMEOUT:-20}
+for setting in "NODE_MIN_DISK_GB=$min_disk" "NODE_EXTRA_DISK_GB=$extra_disk" "NODE_MIN_MEM_GB=$min_mem"; do
+  case "${setting#*=}" in
+    ""|*[!0-9.]*|.|*.*.*) echo "ci/node-health: ${setting%%=*} must be a non-negative number, got '${setting#*=}'" >&2; exit 2 ;;
+  esac
+done
+case "$limit" in
+  ""|*[!0-9]*|0*) echo "ci/node-health: NODE_DOCKER_TIMEOUT must be a positive whole number of seconds, got '$limit'" >&2; exit 2 ;;
+esac
+
+failed=""
+fail() {
+  echo "node-health: FAIL $1: $2" >&2
+  case " $failed " in *" $1 "*) ;; *) failed="${failed:+$failed }$1" ;; esac
+}
+ok() { echo "node-health: $1 ok: $2"; }
+note() { echo "node-health: $1 skipped: $2"; }
+
+# kb_below <kilobytes> <gigabytes>: succeeds when the kilobytes are under the gigabytes. The measured
+# value is compared as measured, never rounded first: 9.999 GB is below a 10 GB minimum.
+kb_below() { awk -v kb="$1" -v gb="$2" 'BEGIN { exit !(kb + 0 < gb * 1048576) }'; }
+# kb_gb <kilobytes>: the gigabytes for the log, two decimals, rounded down (so a value under a minimum
+# never reads as the minimum itself).
+kb_gb() { awk -v kb="$1" 'BEGIN { printf "%.2f", int(kb * 100 / 1048576) / 100 }'; }
+
+ws=${WORKSPACE:-$PWD}
+tmp="${TMPDIR:-/tmp}/node-health.$$"
+mkdir -p "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+
+# --- docker -----------------------------------------------------------------------------------
+docker_root=""
+if [ "$class" = light ]; then
+  note docker "a light shard does not ask the daemon"
+else
+  # The query runs in a background wrapper that records the client's pid and, once it ends, its
+  # status. This shell never waits on the client: it polls for the status for at most the bound, then
+  # ends the client (TERM, then KILL, which no client can ignore) and the wrapper by the pids it
+  # captured, and goes on. So the check ends within the bound plus one tick whatever the client does.
+  (
+    docker info --format '{{.DockerRootDir}}' >"$tmp/out" 2>"$tmp/err" </dev/null &
+    echo "$!" >"$tmp/qpid"
+    qrc=0
+    wait "$!" || qrc=$?
+    echo "$qrc" >"$tmp/rc"
+  ) >/dev/null 2>&1 </dev/null &
+  wrapper=$!
+  # A fractional sleep (GNU, busybox) polls ten times a second; a POSIX-only sleep once a second.
+  if sleep 0.1 2>/dev/null; then tick=0.1 ticks=$((limit * 10)); else tick=1 ticks=$limit; fi
+  n=0
+  while [ ! -s "$tmp/rc" ] && [ "$n" -lt "$ticks" ]; do
+    sleep "$tick"
+    n=$((n + 1))
+  done
+  rc=""
+  [ -s "$tmp/rc" ] && rc=$(head -n 1 "$tmp/rc")
+  if [ -z "$rc" ]; then
+    : >"$tmp/late"
+    qpid=$(head -n 1 "$tmp/qpid" 2>/dev/null || true)
+    kill -TERM "$wrapper" $qpid 2>/dev/null || true
+    kill -KILL "$wrapper" $qpid 2>/dev/null || true
+  fi
+  if [ -f "$tmp/late" ]; then
+    fail docker "docker info did not answer within ${limit} s"
+  elif [ "$rc" -ne 0 ]; then
+    fail docker "docker info exited $rc ($(head -n 1 "$tmp/err" 2>/dev/null))"
+  else
+    ok docker "docker info answered within ${limit} s"
+    docker_root=$(head -n 1 "$tmp/out")
+  fi
+fi
+
+# --- disk -------------------------------------------------------------------------------------
+# free_kb <dir>: the available kilobytes of the file system holding <dir>; fails when df cannot read it.
+free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4; found = 1 } END { exit !found }'; }
+
+# The disk a try needs: the site's minimum plus what the shard says it will use at its peak.
+need_disk=$(awk -v a="$min_disk" -v b="$extra_disk" 'BEGIN { printf "%.4g", a + b }')
+if [ "$extra_disk" = 0 ]; then
+  need_what="NODE_MIN_DISK_GB"
+else
+  need_what="NODE_MIN_DISK_GB $min_disk plus NODE_EXTRA_DISK_GB $extra_disk"
+fi
+
+check_disk() {
+  what=$1
+  dir=$2
+  if kb=$(free_kb "$dir"); then
+    gb=$(kb_gb "$kb")
+    if kb_below "$kb" "$need_disk"; then
+      fail disk "$what has $gb GB free, need at least $need_disk GB ($need_what)"
+    else
+      ok disk "$what has $gb GB free (at least $need_disk GB)"
+    fi
+    return 0
+  fi
+  return 1
+}
+check_disk "the workspace" "$ws" || fail disk "df cannot read the workspace $ws"
+if [ -n "$docker_root" ]; then
+  check_disk "the docker root" "$docker_root" || note disk "the docker root $docker_root is not readable here (a remote daemon?)"
+fi
+
+# --- memory -----------------------------------------------------------------------------------
+meminfo=${NODE_MEMINFO:-/proc/meminfo}
+if [ -r "$meminfo" ]; then
+  mem_kb=$(awk '$1 == "MemAvailable:" { v = $2 } $1 == "MemFree:" { f = $2 }
+                END { if (v == "") v = f; if (v !~ /^[0-9]+$/) exit 1; print v }' "$meminfo") || mem_kb=""
+  if [ -z "$mem_kb" ]; then
+    fail memory "$meminfo names no MemAvailable"
+  else
+    mem_gb=$(kb_gb "$mem_kb")
+    if kb_below "$mem_kb" "$min_mem"; then
+      fail memory "$mem_gb GB of memory available, need at least $min_mem GB (NODE_MIN_MEM_GB)"
+    else
+      ok memory "$mem_gb GB available (at least $min_mem GB)"
+    fi
+  fi
+else
+  note memory "$meminfo is not readable"
+fi
+
+# --- quota ------------------------------------------------------------------------------------
+# cpu_limit <cgroup dir>: prints `<quota> <period>` (microseconds) of the directory's own quota, `max`
+# when it has none; fails when the directory holds neither a v2 cpu.max nor the v1 cfs files.
+cpu_limit() {
+  if [ -r "$1/cpu.max" ]; then
+    awk 'NR == 1 { if ($1 == "max" || $2 + 0 <= 0) print "max"; else print $1 + 0, $2 + 0 }' "$1/cpu.max"
+  elif [ -r "$1/cpu.cfs_quota_us" ] && [ -r "$1/cpu.cfs_period_us" ]; then
+    awk -v p="$(head -n 1 "$1/cpu.cfs_period_us")" \
+      'NR == 1 { if ($1 + 0 < 0 || p + 0 <= 0) print "max"; else print $1 + 0, p + 0 }' "$1/cpu.cfs_quota_us"
+  else
+    return 1
+  fi
+}
+
+# walk_up <hierarchy root> <cgroup path>: the cgroup's directory and every parent up to the root, one
+# per line: a quota anywhere above the daemon limits it too.
+walk_up() {
+  d=$1${2%/}
+  while [ "$d" != "$1" ] && [ "$d" != / ] && [ "${#d}" -gt "${#1}" ]; do
+    echo "$d"
+    d=$(dirname "$d")
+  done
+  echo "$1"
+}
+
+# v1_mount <controllers>: the directory the v1 hierarchy holding the cpu controller is mounted at
+# (named by its controller list, `cpu,cpuacct`, or by `cpu` alone); the cgroup root itself when the
+# hierarchy is mounted there.
+v1_mount() {
+  for m in "$croot/$1" "$croot/cpu" "$croot/cpu,cpuacct" "$croot/cpuacct,cpu"; do
+    [ -d "$m" ] && { echo "$m"; return 0; }
+  done
+  echo "$croot"
+}
+
+croot=${NODE_CGROUP_ROOT:-/sys/fs/cgroup}
+croot=${croot%/}
+: >"$tmp/cgroups"
+if [ -n "${NODE_DOCKERD_CGROUP:-}" ]; then
+  echo "$NODE_DOCKERD_CGROUP" >"$tmp/cgroups"
+else
+  pidfile=${NODE_DOCKERD_PIDFILE:-/var/run/docker.pid}
+  if [ -r "$pidfile" ]; then
+    dpid=$(head -n 1 "$pidfile")
+    # /proc/<pid>/cgroup: `0::<path>` is the v2 (unified) hierarchy; `<n>:<controllers>:<path>` a v1
+    # one, of which the hierarchy whose controller list holds `cpu` carries the quota. A hybrid node
+    # has both, and both are checked.
+    awk -F: '{ n = split($2, c, ","); for (i = 1; i <= n; i++) if (c[i] == "cpu") { print "v1", $2, $3; next }
+               if ($1 == "0" && $2 == "") print "v2", "-", $3 }' \
+      "${NODE_PROC:-/proc}/$dpid/cgroup" 2>/dev/null >"$tmp/hier" || true
+    while read -r kind controllers path; do
+      case "$path" in /*) ;; *) continue ;; esac
+      if [ "$kind" = v1 ]; then
+        walk_up "$(v1_mount "$controllers")" "$path"
+      else
+        walk_up "$croot" "$path"
+      fi
+    done <"$tmp/hier" >"$tmp/cgroups"
+  fi
+fi
+if [ ! -s "$tmp/cgroups" ]; then
+  note quota "dockerd's cgroup cannot be found on this node (a remote or rootless daemon?)"
+else
+  read_any=0
+  throttled=""
+  while read -r d; do
+    if limit_of=$(cpu_limit "$d"); then
+      read_any=1
+      if [ "$limit_of" != max ] && awk -v q="${limit_of% *}" -v p="${limit_of#* }" 'BEGIN { exit !(q < p) }'; then
+        # compared as quota < period, never as a rounded ratio
+        throttled="a quota of ${limit_of% *} us per ${limit_of#* } us ($(awk -v q="${limit_of% *}" -v p="${limit_of#* }" 'BEGIN { printf "%.4f", int(q * 10000 / p) / 10000 }') CPUs) in $d"
+        break
+      fi
+    fi
+  done <"$tmp/cgroups"
+  if [ -n "$throttled" ]; then
+    fail quota "dockerd is limited to $throttled, below one CPU"
+  elif [ "$read_any" -eq 1 ]; then
+    ok quota "dockerd's cgroup limits it to no less than one CPU"
+  else
+    note quota "no cpu quota file is readable in dockerd's cgroup"
+  fi
+fi
+
+if [ -n "$failed" ]; then
+  echo "node-health: unhealthy node ($failed), class $class" >&2
+  exit 75
+fi
+echo "node-health: healthy node, class $class"

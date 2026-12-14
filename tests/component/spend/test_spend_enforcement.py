@@ -72,35 +72,37 @@ def _events(sup, type_: str) -> list[dict]:
 
 # -- overall caps end the run ------------------------------------------------
 
-def test_a_spent_overall_hat_cap_ends_the_run_exhausted_and_the_hat_is_not_dispatched_again(
-        tmp_path):
-    sup, final, status = _run(
-        tmp_path, {"planning": [_plan(0.1)], "worker": [_work(0.6)]},
-        spend_caps=_caps(overall={"worker": 1.0}), max_approaches=3)
-    assert final == "exhausted", status
-    assert status["state"] == "exhausted"
-    assert status["exhaustedBudget"] == "spend:worker"
-    assert "spend:worker" in status["reason"]
-    # two worker iterations took the worker to $1.20; the third was refused
-    assert sup.runner.calls["worker"] == 2
-    assert status["spend"]["overall"]["worker"] == 1.2
-    [event] = _events(sup, "spend.exhausted")
-    assert (event["hat"], event["level"], event["cap"], event["spend"],
-            event["action"]) == ("worker", "overall", 1.0, 1.2, "exhausted")
-
-
-def test_a_spent_overall_total_cap_ends_the_run_exhausted_with_spend_total(tmp_path):
-    sup, final, status = _run(
-        tmp_path, {"planning": [_plan(0.4)], "worker": [_work(0.4)]},
-        spend_caps=_caps(overall={"total": 1.0}), max_approaches=3)
-    assert final == "exhausted", status
-    assert status["exhaustedBudget"] == "spend:total"
-    # planning $0.4 + worker $0.4 + worker $0.4 = $1.20: nothing runs after it
-    assert sup.runner.calls == {"planning": 1, "worker": 2}
-    [event] = _events(sup, "spend.exhausted")
-    assert (event["hat"], event["level"], event["cap"], event["spend"],
-            event["action"]) == ("total", "overall", 1.0, 1.2, "exhausted")
-    assert event["refusedHat"] == "worker"
+def test_a_spent_overall_cap_ends_the_run_exhausted_and_nothing_is_dispatched_after_it(
+        tmp_path, checkpoint):
+    # (checkpoint, handlers, caps, exhausted budget, worker calls, planning calls, event fields)
+    cases = [
+        # two worker iterations took the worker to $1.20; the third was refused
+        ("a hat cap", {"planning": [_plan(0.1)], "worker": [_work(0.6)]},
+         {"worker": 1.0}, "spend:worker", {"planning": 1, "worker": 2}, 1.2,
+         ("worker", "overall", 1.0, 1.2, "exhausted")),
+        # planning $0.4 + worker $0.4 + worker $0.4 = $1.20: nothing runs after it
+        ("a total cap", {"planning": [_plan(0.4)], "worker": [_work(0.4)]},
+         {"total": 1.0}, "spend:total", {"planning": 1, "worker": 2}, None,
+         ("total", "overall", 1.0, 1.2, "exhausted")),
+    ]
+    for number, (name, handlers, caps, budget, calls, worker_spend, fields) in enumerate(cases):
+        with checkpoint(name):
+            where = tmp_path / f"case-{number}"
+            where.mkdir()
+            sup, final, status = _run(where, handlers, spend_caps=_caps(overall=caps),
+                                      max_approaches=3)
+            assert final == "exhausted", status
+            assert status["state"] == "exhausted"
+            assert status["exhaustedBudget"] == budget
+            assert budget in status["reason"]
+            assert dict(sup.runner.calls) == calls
+            if worker_spend is not None:
+                assert status["spend"]["overall"]["worker"] == worker_spend
+            [event] = _events(sup, "spend.exhausted")
+            assert (event["hat"], event["level"], event["cap"], event["spend"],
+                    event["action"]) == fields
+            if fields[0] == "total":
+                assert event["refusedHat"] == "worker"
 
 
 def test_a_cap_on_another_hat_leaves_the_worker_running(tmp_path):

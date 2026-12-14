@@ -10,13 +10,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 import yaml
 
 from ralphd.cli.ui_server import run_detail
 from ralphd.engine import spend_caps
-
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
 
 CAPS = {"overall": {"review": {"usd": 150.0, "source": "flag"},
                     "worker": {"usd": 20.5, "source": "flag"}},

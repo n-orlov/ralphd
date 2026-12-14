@@ -26,6 +26,9 @@ from __future__ import annotations
 import json
 
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.4")
 
 
 def _plan(*ids_statuses: tuple[str, str]) -> dict:

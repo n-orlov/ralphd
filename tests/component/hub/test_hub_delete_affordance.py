@@ -36,7 +36,6 @@ from ralphd.cli import ui_server
 from ralphd.engine.state import NONTERMINAL_STATES, TERMINAL_STATES
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from tests.component.hub.test_hub_delete import HAS_CONTAINER, Hub
 
 __all__ = ["UiServer", "ui"]
 
@@ -46,54 +45,30 @@ APP_JS = (Path(ui_server.__file__).parent / "web" / "app.js").read_text()
 # --------------------------------------------------------------------------
 # unit tier: the fields, from the gate itself
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("state", sorted(TERMINAL_STATES))
-def test_a_terminal_run_is_offered_deletion_with_no_reason_to_show(state):
-    assert ui_server.deletion_fields({"state": state}) == {
-        "deletable": True, "deleteRefusal": None}
+_EVERY_STATUS_SHAPE = (
+    [(f"terminal run {s}", {"state": s}) for s in sorted(TERMINAL_STATES)]
+    + [(f"active run {s}", {"state": s})
+       for s in sorted(NONTERMINAL_STATES) if s != "finishing"]
+    + [("finishing run", {"state": "finishing"})]
+    + [(f"unreadable state {s!r}", s)
+       for s in ({}, {"state": None}, {"state": ""}, {"state": "wat"}, None, "not a dict")]
+)
 
 
-@pytest.mark.parametrize("state", sorted(s for s in NONTERMINAL_STATES if s != "finishing"))
-def test_an_active_run_is_not_deletable_and_carries_the_reason(state):
-    fields = ui_server.deletion_fields({"state": state})
-    assert fields["deletable"] is False
-    # the server's OWN sentence, not a second wording for the browser
-    assert fields["deleteRefusal"] == ui_server.DELETE_REFUSED_ACTIVE.format(
-        state=state)
-
-
-def test_a_finishing_run_carries_the_finishing_sentence_not_the_active_one():
-    """Task 013 (#56): the disabled button explains the reflect unwind in
-    the SAME sentence `deletion_refusal` gives the endpoint's 409 -- one
-    constant, asserted identical, never the generic `DELETE_REFUSED_ACTIVE`
-    wording that talks about aborting a run that has nothing left to abort."""
-    fields = ui_server.deletion_fields({"state": "finishing"})
-    assert fields["deletable"] is False
-    assert fields["deleteRefusal"] == ui_server.DELETE_REFUSED_FINISHING
-    assert fields["deleteRefusal"] == ui_server.deletion_refusal(
-        {"state": "finishing"})
-    assert fields["deleteRefusal"] != ui_server.DELETE_REFUSED_ACTIVE.format(
-        state="finishing")
-
-
-@pytest.mark.parametrize("status", [{}, {"state": None}, {"state": ""},
-                                    {"state": "wat"}, None, "not a dict"])
-def test_a_state_we_cannot_read_is_never_offered_deletion(status):
-    """`unknown is not permission` (task 030's gate) reaches the button too:
-    the control is disabled and the reason is the unknown-state sentence."""
+@pytest.mark.parametrize("checkpoint,status", _EVERY_STATUS_SHAPE,
+                         ids=[c for c, _ in _EVERY_STATUS_SHAPE])
+def test_the_fields_are_exactly_the_gate_for_every_status_shape(checkpoint, status):
+    """One decision, two spellings of it -- they may never disagree. The gate's own
+    sentences and policy are owned by test_hub_delete.py; here the payload fields
+    must equal the gate's answer for a terminal, an active, a finishing and an
+    unreadable state (the server's OWN sentence reaches the button, no second
+    wording), and only a terminal state is offered deletion."""
+    # a non-mapping status reads as the empty one (the gate takes mappings only)
+    reason = ui_server.deletion_refusal(status if isinstance(status, dict) else {})
     fields = ui_server.deletion_fields(status)
-    assert fields["deletable"] is False
-    assert fields["deleteRefusal"] == ui_server.DELETE_REFUSED_UNKNOWN.format(
-        state=(status.get("state") if isinstance(status, dict) else None)
-        or ui_server.UNKNOWN_STATE)
-
-
-def test_the_fields_are_exactly_the_gate_for_every_status_shape():
-    """One decision, two spellings of it -- and they may never disagree."""
-    for status in [{"state": s} for s in sorted({*TERMINAL_STATES, *NONTERMINAL_STATES})] \
-            + [{}, {"state": "wat"}, {"state": None}]:
-        reason = ui_server.deletion_refusal(status)
-        fields = ui_server.deletion_fields(status)
-        assert fields == {"deletable": reason is None, "deleteRefusal": reason}
+    assert fields == {"deletable": reason is None, "deleteRefusal": reason}, checkpoint
+    state = status.get("state") if isinstance(status, dict) else None
+    assert fields["deletable"] is (state in TERMINAL_STATES), checkpoint
 
 
 # --------------------------------------------------------------------------
@@ -174,48 +149,38 @@ def test_a_live_status_claiming_it_finished_does_not_unlock_the_button(tmp_path)
 # --------------------------------------------------------------------------
 # hub tier: the promise matches the act
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("state", sorted({*TERMINAL_STATES, *NONTERMINAL_STATES}))
-def test_deletable_predicts_what_the_endpoint_answers(ui, tmp_path, state):
-    hub = Hub(ui, tmp_path, **HAS_CONTAINER)
-    hub.seed(f"pred-{state}", state=state)
+_PREDICTED = (
+    [(f"state {s}", {"state": s}) for s in sorted({*TERMINAL_STATES, *NONTERMINAL_STATES})]
+    + [("no status.json at all", {"state": None}),
+       ("unreadable status.json", {"status": "{ this is not json"}),
+       ("unrecognized state", {"status": json.dumps({"state": "wat"})})]
+)
+
+
+@pytest.mark.parametrize("checkpoint,seed_kwargs", _PREDICTED, ids=[c for c, _ in _PREDICTED])
+def test_deletable_predicts_what_the_endpoint_answers(make_hub, checkpoint, seed_kwargs):
+    hub = make_hub(container=True)
+    hub.seed("pred-run", **seed_kwargs)
 
     _, body = hub.server.get("/api/runs")
-    row = next(r for r in body["runs"] if r["runId"] == f"pred-{state}")
-    _, detail = hub.server.get(f"/api/runs/pred-{state}")
-    code, answer = hub.delete(f"pred-{state}")
+    row = next(r for r in body["runs"] if r["runId"] == "pred-run")
+    _, detail = hub.server.get("/api/runs/pred-run")
+    code, answer = hub.delete("pred-run")
 
-    assert (row["deletable"], detail["deletable"]) == (code == 200, code == 200)
+    assert (row["deletable"], detail["deletable"]) == (code == 200, code == 200), checkpoint
     if code == 200:
         assert row["deleteRefusal"] is None
-        assert answer == {"removed": f"pred-{state}", "stoppedContainer": True}
+        assert answer == {"removed": "pred-run", "stoppedContainer": True}
     else:
         assert code == 409
         # byte-equal: the disabled button shows the endpoint's own words
         assert row["deleteRefusal"] == answer["error"]
         assert detail["deleteRefusal"] == answer["error"]
+        assert hub.run_dir("pred-run").exists()
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"state": None},                                # no status.json at all
-    {"status": "{ this is not json"},               # unreadable
-    {"status": json.dumps({"state": "wat"})},       # unrecognized state
-])
-def test_an_unestablishable_run_is_disabled_in_the_payload_too(ui, tmp_path, kwargs):
-    hub = Hub(ui, tmp_path, **HAS_CONTAINER)
-    hub.seed("pred-mystery", **kwargs)
-
-    _, body = hub.server.get("/api/runs")
-    row = body["runs"][0]
-    code, answer = hub.delete("pred-mystery")
-
-    assert row["deletable"] is False
-    assert code == 409
-    assert row["deleteRefusal"] == answer["error"]
-    assert hub.run_dir("pred-mystery").exists()
-
-
-def test_the_row_stops_advertising_deletion_once_the_run_is_gone(ui, tmp_path):
-    hub = Hub(ui, tmp_path)
+def test_the_row_stops_advertising_deletion_once_the_run_is_gone(make_hub):
+    hub = make_hub()
     hub.seed("pred-gone", state="succeeded")
     assert hub.server.get("/api/runs")[1]["runs"][0]["deletable"] is True
 

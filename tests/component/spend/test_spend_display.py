@@ -21,8 +21,6 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from tests.conftest import call_ralphctl_in_process, make_supervisor
 
-pytestmark = [pytest.mark.smoke, pytest.mark.fast]
-
 CAPS = {"overall": {"review": {"usd": 150.0, "source": "flag"},
                     "worker": {"usd": 20.5, "source": "flag"}},
         "per_approach": {"review": {"usd": 50.0, "source": "flag"}}}

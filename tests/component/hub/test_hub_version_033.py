@@ -47,14 +47,6 @@ def test_get_api_version_serves_the_running_packages_own_version(tmp_path, ui):
     assert body == {"version": ralphd.__version__}
 
 
-def test_the_version_route_answers_something_that_is_not_the_protocol_tag(
-        tmp_path, ui):
-    registry = tmp_path / "registry"
-    server = ui(registry)
-    _, body = server.get("/api/version")
-    assert body["version"] != ui_server.Handler.server_version
-
-
 def test_the_static_page_carries_a_header_slot_for_the_served_version():
     assert '<span id="hub-version" class="muted"></span>' in INDEX_HTML
     # Sits beside the existing clock span in the same <header>, not

@@ -33,6 +33,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor, supervisor_factory
+from tests.event_wait import scaled
 
 TASK_1 = "021"
 
@@ -184,7 +185,7 @@ def _review_verified(sup, prompt=""):
 # deadlock shape reproduces here. Bounding the await anyway is defense
 # against a FUTURE regression, not evidence one is live here today.
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def test_a_refused_split_reaches_the_next_worker_prompt_not_only_the_log(

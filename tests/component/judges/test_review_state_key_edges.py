@@ -32,6 +32,7 @@ from ralphd.engine import findings, transitions
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 FAKE_NOW = 1_800_000_000.0
 HEAD = "a" * 40
@@ -61,7 +62,7 @@ def _reply(**payload):
 
 
 def _bounded(coro):
-    return asyncio.run(asyncio.wait_for(coro, 30.0))
+    return asyncio.run(asyncio.wait_for(coro, scaled(30.0)))
 
 
 def _task(tid, status, **extra):
@@ -277,11 +278,18 @@ def test_an_answer_with_nothing_changed_re_parks_the_final_peer_gate(tmp_path):
     assert _bounded(sup._step_verdict_gate())[2] == "verified_unchanged"
 
     async def answer_the_park():
+        # the answer is given once the park is waiting for it, never before
+        waiting = asyncio.Event()
+        wait_for_answer = sup._wait_for_answer_or_expiry
+
+        async def entered_park():
+            waiting.set()
+            return await wait_for_answer()
+
+        sup._wait_for_answer_or_expiry = entered_park
         parked = asyncio.ensure_future(sup._step_paused())
-        for _ in range(200):
-            await asyncio.sleep(0.01)
-            if sup.run.read_status().get("state") == "awaiting_input":
-                break
+        await asyncio.wait({parked, asyncio.ensure_future(waiting.wait())},
+                           return_when=asyncio.FIRST_COMPLETED)
         sup.answer()
         return await parked
 

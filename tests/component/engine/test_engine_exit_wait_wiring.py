@@ -62,9 +62,9 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "Watcher.proc is the `ralphctl watch` CLI subprocess it drives, "
          "never the engine"),
     ],
-    "component/hub/test_cli_ui.py": [
+    "hub_process.py": [
         (re.compile(r"self\.proc\.wait\(timeout="),
-         "UiServer.proc is the ui-server script subprocess, never the "
+         "UiServer.proc is the `ralphctl ui` hub subprocess, never the "
          "engine"),
     ],
     "component/cli/test_cli_logs_resumed_run.py": [
@@ -79,12 +79,12 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "bare `proc` is the PTY-driven `ralphctl logs` CLI subprocess "
          "under test, never the engine"),
     ],
-    "component/docs/test_stub_claude.py": [
+    "e2e/test_stub_claude.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the stub Claude Code CLI under a SIGINT test, "
          "never the engine"),
     ],
-    "component/docs/test_stub_codex.py": [
+    "e2e/test_stub_codex.py": [
         (re.compile(r"(?<![.\w])proc\.wait\(timeout="),
          "bare `proc` is the stub codex CLI under a SIGINT test, never "
          "the engine"),

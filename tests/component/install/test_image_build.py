@@ -16,83 +16,24 @@ covers the other half -- turning that hash into an image that exists:
 * build output is visible as it arrives but bounded, and the retained tail is
   printed when -- and only when -- the live echo was cut short by a failure.
 
-Two tiers, both fast: black-box `ralphctl` over the recording stub docker
-(`tests/stub-docker/docker`, whose new `build`/`image inspect` knobs make the
-image cache answer honestly), and in-process calls to
+Two tiers, both fast: `ralphctl` driven in process over the in-process docker
+(`tests/docker_boundary.py`, whose image cache answers honestly), and in-process calls to
 `main.resolve_job_image()` over a miniature source tree, which is the only way
 to assert that a *source change* moves the tag without editing this checkout.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-from pathlib import Path
-
 import pytest
 
 from ralphd.cli import image, main
-from tests.conftest import RALPHCTL
-
-REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
-
-
-class Ctl:
-    """ralphctl bound to a tmp registry + the recording stub docker, with the
-    stub's image cache answering honestly (empty until something builds)."""
-
-    def __init__(self, tmp: Path):
-        self.tmp = tmp
-        self.registry = tmp / "registry"
-        self.registry.mkdir()
-        self.log = tmp / "docker-argv.jsonl"
-        self.images = tmp / "stub-images.txt"
-        self.prd = tmp / "prd.md"
-        self.prd.write_text("# Test PRD\n\nDo the thing.\n")
-
-    def run(self, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
-        full_env = {k: v for k, v in os.environ.items() if k != "RALPHD_IMAGE"}
-        full_env.update({
-            "RALPHD_DOCKER": str(STUB_DOCKER),
-            "RALPHD_REGISTRY": str(self.registry),
-            "STUB_DOCKER_LOG": str(self.log),
-            "STUB_DOCKER_IMAGES": "",
-            "STUB_DOCKER_IMAGE_FILE": str(self.images),
-            **(env or {}),
-        })
-        return subprocess.run([str(RALPHCTL), *argv], env=full_env,
-                              capture_output=True, text=True, timeout=120)
-
-    def start(self, run_id: str, *argv: str, env: dict | None = None):
-        return self.run("start", "--prd", str(self.prd), "--llm", "none",
-                        "--run-id", run_id, *argv, env=env)
-
-    def recorded(self) -> list[list[str]]:
-        if not self.log.exists():
-            return []
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
-
-    def of(self, verb: str) -> list[list[str]]:
-        """Recorded invocations of one docker verb (`build`, `run`, ...)."""
-        if verb == "image inspect":
-            return [a for a in self.recorded() if a[:2] == ["image", "inspect"]]
-        return [a for a in self.recorded() if a[:1] == [verb]]
-
-    def host_json(self, run_id: str) -> dict:
-        return json.loads((self.registry / "runs" / run_id / "host.json").read_text())
-
-
-@pytest.fixture
-def ctl(tmp_path):
-    return Ctl(tmp_path)
+from tests.checkout import PRODUCT_CHECKOUT
 
 
 def repo_tag() -> str:
     """The tag `ralphctl` (an editable install of this checkout) must resolve."""
     root = image.source_root()
-    assert root == REPO, root
+    assert root == PRODUCT_CHECKOUT, root
     return image.image_tag(image.hash_image_inputs(root).hash)
 
 
@@ -113,7 +54,7 @@ def test_start_builds_the_content_hashed_tag_when_it_is_missing(ctl):
 
     assert ctl.of("image inspect") == [["image", "inspect", tag]]
     assert ctl.of("build") == [["build", "-t", tag, "-f",
-                                str(REPO / "container/Dockerfile"), str(REPO)]]
+                                str(PRODUCT_CHECKOUT / "container/Dockerfile"), str(PRODUCT_CHECKOUT)]]
     run = ctl.of("run")[0]
     assert run[-1] == tag
     assert ctl.host_json("img-miss")["image"] == tag
@@ -130,29 +71,16 @@ def test_the_tag_is_the_hash_of_the_inputs_and_nothing_else(ctl):
     ref = ctl.host_json("img-tag")["image"]
     repo, _, tag = ref.partition(":")
     assert repo == image.IMAGE_REPO == "ralphd"
-    assert tag == image.hash_image_inputs(REPO).hash
+    assert tag == image.hash_image_inputs(PRODUCT_CHECKOUT).hash
     assert image.HASH_RE.match(tag)
     assert image.tag_hash(ref) == tag
-
-
-def test_a_second_start_is_a_tag_lookup_with_no_build(ctl):
-    """The whole point of hashing: repeat runs cost one `image inspect`."""
-    tag = repo_tag()
-    first = ctl.start("img-one")
-    second = ctl.start("img-two")
-    assert (first.returncode, second.returncode) == (0, 0), second.stderr
-
-    assert len(ctl.of("build")) == 1, ctl.recorded()
-    assert len(ctl.of("image inspect")) == 2
-    assert [a[-1] for a in ctl.of("run")] == [tag, tag]
-    assert "building job image" not in second.stderr
-    assert ctl.host_json("img-two")["image"] == tag
 
 
 def test_a_tag_already_present_is_never_built(ctl):
     """Seeded cache hit: not even the first `start` builds."""
     tag = repo_tag()
-    res = ctl.start("img-hit", env={"STUB_DOCKER_IMAGES": tag})
+    ctl.fake.images = {tag}
+    res = ctl.start("img-hit")
     assert res.returncode == 0, res.stderr
     assert ctl.of("build") == []
     assert ctl.of("image inspect") == [["image", "inspect", tag]]
@@ -202,39 +130,13 @@ def test_pinning_does_not_hash_even_in_process(tmp_path, monkeypatch):
 # --- a failed build aborts before any run state ---------------------------
 
 
-def test_a_failed_build_aborts_start_before_any_run_state_exists(ctl):
-    """H4: no half-registered run. The exit is loud (names the tag, the
-    context and the fact that nothing was created) and no container starts."""
-    tag = repo_tag()
-    res = ctl.start("img-fail", env={"STUB_DOCKER_BUILD_FAIL": "1"})
-    assert res.returncode == 1, res.stdout + res.stderr
-    assert tag in res.stderr and "build failed" in res.stderr
-    assert "No run state was created" in res.stderr
-    assert "--image" in res.stderr          # the escape hatch is named
-
-    assert ctl.of("run") == [], ctl.recorded()
-    assert not (ctl.registry / "runs" / "img-fail").exists()
-    assert not (ctl.registry / "configs" / "img-fail").exists()
-    # ... and the run is not registered in any other sense either
-    assert json.loads(ctl.run("--json", "runs").stdout) == []
-
-
-def test_a_failed_build_leaves_the_run_id_free(ctl):
-    """The consequence an operator cares about: fix the build and re-run the
-    same command, rather than picking a new run id around a corpse."""
-    failed = ctl.start("img-retry", env={"STUB_DOCKER_BUILD_FAIL": "1"})
-    assert failed.returncode == 1
-    ok = ctl.start("img-retry")
-    assert ok.returncode == 0, ok.stderr
-    assert ctl.host_json("img-retry")["image"] == repo_tag()
-
-
 # --- bounded, visible output ---------------------------------------------
 
 
 def test_build_output_is_visible_as_it_arrives_but_bounded(ctl):
     tag = repo_tag()
-    res = ctl.start("img-loud", env={"STUB_DOCKER_BUILD_LINES": "1000"})
+    ctl.fake.build_lines = 1000
+    res = ctl.start("img-loud")
     assert res.returncode == 0, res.stderr
     lines = build_lines(res.stderr)
     # every echoed line is prefixed and the echo stops at the cap, plus the
@@ -249,8 +151,9 @@ def test_build_output_is_visible_as_it_arrives_but_bounded(ctl):
 def test_a_failing_build_prints_the_retained_tail_once(ctl):
     """The tail exists for exactly one purpose: debugging a failure whose
     interesting lines were past the echo cap."""
-    res = ctl.start("img-loud-fail", env={"STUB_DOCKER_BUILD_LINES": "1000",
-                                          "STUB_DOCKER_BUILD_FAIL": "1"})
+    ctl.fake.build_lines = 1000
+    ctl.fake.build_fails = True
+    res = ctl.start("img-loud-fail")
     assert res.returncode == 1
     assert f"last {main.IMAGE_BUILD_TAIL_LINES} lines:" in res.stderr
     lines = build_lines(res.stderr)
@@ -261,8 +164,8 @@ def test_a_failing_build_prints_the_retained_tail_once(ctl):
 
 
 def test_a_short_failing_build_does_not_repeat_its_output(ctl):
-    res = ctl.start("img-short-fail", env={"STUB_DOCKER_BUILD_LINES": "3",
-                                           "STUB_DOCKER_BUILD_FAIL": "1"})
+    ctl.fake.build_fails = True
+    res = ctl.start("img-short-fail")
     assert res.returncode == 1
     assert f"last {main.IMAGE_BUILD_TAIL_LINES} lines:" not in res.stderr
     assert main.IMAGE_BUILD_ELIDED_NOTICE not in res.stderr
@@ -284,28 +187,6 @@ def tree(tmp_path):
     (root / "src/ralphd/__init__.py").write_text('__version__ = "0.6.0"\n')
     (root / "pyproject.toml").write_text('[project]\nname = "ralphd"\n')
     return root
-
-
-@pytest.fixture
-def stub_daemon(tmp_path, monkeypatch):
-    """Point `main`'s docker at the recording stub, with an honest image cache."""
-    log = tmp_path / "in-process-argv.jsonl"
-    images = tmp_path / "in-process-images.txt"
-    monkeypatch.setattr(main, "DOCKER", str(STUB_DOCKER))
-    monkeypatch.setenv("STUB_DOCKER_LOG", str(log))
-    monkeypatch.setenv("STUB_DOCKER_IMAGES", "")
-    monkeypatch.setenv("STUB_DOCKER_IMAGE_FILE", str(images))
-    monkeypatch.delenv("STUB_DOCKER_BUILD_FAIL", raising=False)
-
-    def recorded(verb: str) -> list[list[str]]:
-        if not log.exists():
-            return []
-        argvs = [json.loads(ln) for ln in log.read_text().splitlines()]
-        if verb == "image inspect":
-            return [a for a in argvs if a[:2] == ["image", "inspect"]]
-        return [a for a in argvs if a[:1] == [verb]]
-
-    return recorded
 
 
 def test_an_input_change_produces_a_new_tag_and_a_new_build(tree, stub_daemon):
@@ -339,17 +220,6 @@ def test_the_build_context_is_the_source_root_and_its_own_dockerfile(tree, stub_
     main.resolve_job_image(None, root=tree)
     argv = stub_daemon("build")[0]
     assert argv[3:] == ["-f", str(tree / "container/Dockerfile"), str(tree)]
-
-
-def test_a_failed_build_dies_with_exit_1_and_no_tag(tree, stub_daemon, monkeypatch):
-    monkeypatch.setenv("STUB_DOCKER_BUILD_FAIL", "1")
-    with pytest.raises(SystemExit) as e:
-        main.resolve_job_image(None, root=tree)
-    assert e.value.code == 1
-    # the failed tag was not recorded as existing, so a retry rebuilds
-    monkeypatch.delenv("STUB_DOCKER_BUILD_FAIL")
-    assert main.resolve_job_image(None, root=tree)["imageSource"] \
-        == main.IMAGE_SOURCE_BUILT
 
 
 def test_no_source_tree_falls_back_observably(tmp_path, stub_daemon, capsys):

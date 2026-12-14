@@ -68,7 +68,7 @@ outputs. The CLI is documented to be driven by a human **or** by another AI agen
 ## Quickstart
 
 Requirements: Python >= 3.11, `pipx` (or `pip`), and a working `docker` CLI (or
-`podman` with `RALPHD_DOCKER=podman`). Nothing is published to PyPI or a registry yet,
+`podman` with `RALPHD_DOCKER=podman`). ralphd is not released to PyPI or as an image yet,
 so install from a checkout:
 
 ```bash
@@ -153,8 +153,8 @@ a non-loopback bind needs `--allow-non-loopback-bind`.
 | [docs/cli.md](docs/cli.md) | `ralphctl` reference — written for humans and AI agents |
 | [docs/llm-profiles.md](docs/llm-profiles.md) | LLM auth: profile format, host forwarding, Bedrock and generic-gateway presets |
 | [docs/tutorial.md](docs/tutorial.md) | Start-to-finish walkthrough: install, doctor, profile, launch, steer, resume, hub |
-| [docs/testing.md](docs/testing.md) | Test tiers (smoke, fast, nightly), their recipes and time budgets |
-| [docs/ci.md](docs/ci.md) | CI on the homelab Jenkins: the lanes, the nightly cells, reports and badges |
+| [docs/testing.md](docs/testing.md) | Test layers and areas, the docker, browser and nightly lanes, their recipes and time budgets |
+| [docs/ci.md](docs/ci.md) | CI on the homelab Jenkins: the lanes, the nightly build, reports and badges |
 | [docs/review-economics.md](docs/review-economics.md) | Reusable PRD fragment: materiality rubric, petition protocol, late-cure rule |
 | [docs/petition-format.md](docs/petition-format.md) | Format of an impossibility petition a run files with review |
 | [docs/roadmap.md](docs/roadmap.md) | Versioned delivery plan |
@@ -168,8 +168,8 @@ model, fault model, both operator surfaces, testing — see [SPEC.md](SPEC.md).
 Implemented and in use: the engine loop, the container API, `ralphctl`, the web
 hub, LLM profiles, and the resilience/self-recovery layer, covered by a test
 suite that includes a real docker-sibling tier and a real browser tier. What is
-not done: **publishing** — no Docker image is pushed to a registry and the
-`ralphd` distribution is not on PyPI, so both are installed from a checkout
+not done: **publishing** — no ralphd image is pushed to a registry (CI pushes only
+its own test images) and the `ralphd` distribution is not on PyPI, so both are installed from a checkout
 (`pipx install .`, `docker build`). See
 [docs/roadmap.md](docs/roadmap.md) for the version-by-version state and
 [SPEC.md](SPEC.md#15-deferred) for what is deliberately deferred.
@@ -179,12 +179,13 @@ not done: **publishing** — no Docker image is pushed to a registry and the
 ```bash
 pip install -e '.[dev]'
 ci/verify-task                                      # verify one change: unit plus the touched areas' component modules
-python -m pytest -q -m smoke -n 8 --dist loadfile   # every in-process test
-python -m pytest -q -m fast -n 8 --dist loadfile    # adds stub-pi flows and CLI subprocess tests
+python -m pytest -q tests/unit -n 8 --dist loadfile           # the unit layer: in-process, no engine or CLI process
+python -m pytest -q tests/component/hub -n 8 --dist loadfile  # one component area (engine, judges, spend, cli, hub, container, distributed, docs, install)
+python -m pytest -q tests/component -n 8 --dist loadfile      # every component area
 python -m pytest -q -m "docker or browser"          # docker-sibling and real-browser tiers (skip if unavailable)
 ```
 
-About 7,600 tests are collected. Tiers, budgets and the nightly matrix are in
+Over 13,000 tests are collected. Layers, areas, budgets and the nightly matrix are in
 [docs/testing.md](docs/testing.md).
 
 ## Provenance

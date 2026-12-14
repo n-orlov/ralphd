@@ -25,6 +25,7 @@ from ralphd.engine import contracts, findings, transitions
 from ralphd.engine.runner import IterationResult
 from tests.conftest import supervisor_factory
 from tests.component.judges.test_discretionary_gate import _CURE_REOPEN_FINDING, _lane_fixture_tasks
+from tests.event_wait import scaled
 
 
 def _result(text: str) -> IterationResult:
@@ -58,7 +59,7 @@ _MIXED_FINDINGS = [
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 def _events(root: Path, type_: str) -> list[dict]:

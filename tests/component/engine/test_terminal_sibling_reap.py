@@ -40,10 +40,15 @@ from ralphd import siblings
 from ralphd.engine import findings
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
+from tests.event_wait import scaled
+from tests.covers import covers
+
+
+pytestmark = covers("SPEC §3.4")
 
 
 def _bounded(coro, timeout: float = 30.0):
-    return asyncio.run(asyncio.wait_for(coro, timeout))
+    return asyncio.run(asyncio.wait_for(coro, scaled(timeout)))
 
 
 __all__ = ["ctl"]

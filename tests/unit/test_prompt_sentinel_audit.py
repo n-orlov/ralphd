@@ -179,7 +179,7 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "the forbidden value is a runtime fixture string ('x' * 5000 + tail), "
         "not a fixed literal any file could contain"),
     AbsenceAssertion(
-        "test_cost_zero_quote.py", (105,), ("$",),
+        "test_cost_zero_quote.py", (103,), ("$",),
         "`format_cost`'s CLI render", None,
         "not a template-fed artifact, and '$' is legitimately in shell "
         "examples at planning.md:223, task-verify.md:137, worker.md:261 "

@@ -1,0 +1,10 @@
+{
+  "args": {
+    "status": 1,
+    "kind": "lint"
+  },
+  "expect": {
+    "class": "test",
+    "case": "test-failure"
+  }
+}

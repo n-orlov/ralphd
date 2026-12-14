@@ -12,14 +12,12 @@ reference that is not an owner, a typo'd clause and a stale baseline entry.
 from __future__ import annotations
 
 import hashlib
-import json
 import tomllib
 from pathlib import Path
 
 import pytest
 
 from tests import covers_ratchet as guard
-from tests import tier_layers
 
 pytest_plugins = ["pytester"]
 
@@ -37,10 +35,9 @@ CLAUSES = ["SPEC §1", "SPEC §4", "SPEC §4.1", "SPEC §4.2", "SPEC §4.2.1"]
 
 
 def _tree(root: Path, modules: dict[str, str], baseline: list[str], *, launch: list[str] | None = None,
-          rename_map: dict[str, str] | None = None, spec: str = SPEC) -> Path:
+          spec: str = SPEC) -> Path:
     files = dict(modules)
     files[guard.SPEC_FILE] = spec
-    files[f"{tier_layers.DATA_DIR}/{tier_layers.RENAME_MAP_FILE}"] = json.dumps(rename_map or {})
     files[f"{guard.DATA_DIR}/{guard.BASELINE_FILE}"] = "".join(f"{c}\n" for c in baseline)
     files[f"{guard.DATA_DIR}/{guard.LAUNCH_FILE}"] = "".join(f"{c}\n" for c in (baseline if launch is None else launch))
     for rel, text in files.items():
@@ -159,43 +156,29 @@ def test_a_clause_owned_at_two_layers_fails_naming_both_owners(tmp_path):
     assert "tests/unit/test_a.py" in problems[0] and "tests/component/engine/test_b.py" in problems[0]
 
 
-def test_two_owners_in_one_layer_are_fine(tmp_path):
-    _tree(tmp_path, {
-        "tests/component/engine/test_a.py": _owner("SPEC §4.1"),
-        "tests/component/hub/test_b.py": _owner("SPEC §4.1"),
-    }, _all_but("SPEC §4.1"), launch=CLAUSES)
-    assert guard.covers_problems(tmp_path) == []
+_OWNED = _owner("SPEC §4.1")
+_REFERENCE = _owner("SPEC §4.1", reference=True)
 
 
-def test_a_reference_from_a_higher_layer_is_not_an_owner(tmp_path):
-    _tree(tmp_path, {
-        "tests/unit/test_a.py": _owner("SPEC §4.1"),
-        "tests/e2e/test_b.py": _owner("SPEC §4.1", reference=True),
-    }, _all_but("SPEC §4.1"), launch=CLAUSES)
-    assert guard.covers_problems(tmp_path) == []
-
-
-def test_a_reference_alone_leaves_the_clause_unowned(tmp_path):
-    _tree(tmp_path, {"tests/e2e/test_b.py": _owner("SPEC §4.1", reference=True)}, _all_but("SPEC §4.1"),
-          launch=CLAUSES)
+@pytest.mark.parametrize(("modules", "problem"), [
+    pytest.param({"tests/component/engine/test_a.py": _OWNED, "tests/component/hub/test_b.py": _OWNED},
+                 None, id="two owners in one layer are fine"),
+    pytest.param({"tests/unit/test_a.py": _OWNED, "tests/e2e/test_b.py": _REFERENCE},
+                 None, id="a reference from a higher layer is not an owner"),
+    pytest.param({"tests/e2e/test_b.py": _REFERENCE},
+                 "SPEC §4.1 (Phases): no test owns it", id="a reference alone leaves the clause unowned"),
+    pytest.param({"tests/component/engine/test_a.py": _OWNED, "tests/test_b.py": _OWNED},
+                 "", id="a flat owner and a component owner are two layers"),
+])
+def test_what_the_owners_of_one_clause_may_look_like(tmp_path, modules, problem):
+    """One table of owner layouts for SPEC 4.1: the guard accepts them (`problem` is None), or reports
+    exactly one problem, which starts with `problem`."""
+    _tree(tmp_path, modules, _all_but("SPEC §4.1"), launch=CLAUSES)
     problems = guard.covers_problems(tmp_path)
-    assert len(problems) == 1 and problems[0].startswith("SPEC §4.1 (Phases): no test owns it")
-
-
-def test_a_flat_module_and_the_layer_it_moves_to_are_one_owner_through_the_rename_map(tmp_path):
-    _tree(tmp_path, {
-        "tests/component/engine/test_a.py": _owner("SPEC §4.1"),
-        "tests/test_b.py": _owner("SPEC §4.1"),
-    }, _all_but("SPEC §4.1"), launch=CLAUSES, rename_map={"tests/test_b.py": "tests/component/hub/test_b.py"})
-    assert guard.covers_problems(tmp_path) == []
-
-
-def test_a_flat_owner_and_a_component_owner_are_two_layers(tmp_path):
-    _tree(tmp_path, {
-        "tests/component/engine/test_a.py": _owner("SPEC §4.1"),
-        "tests/test_b.py": _owner("SPEC §4.1"),
-    }, _all_but("SPEC §4.1"), launch=CLAUSES)
-    assert len(guard.covers_problems(tmp_path)) == 1
+    if problem is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1 and problems[0].startswith(problem)
 
 
 def test_a_clause_spec_does_not_have_fails_and_a_prd_id_is_not_checked(tmp_path):

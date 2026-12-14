@@ -53,11 +53,10 @@ Per ratchet, two files carry the facts, as for the STUB_* ratchet:
 * `tests/data/ratchets/<name>-launch.txt` is the frozen seed: the modules the scan flags at
   the launch tree (the tree before any module moved). Its digest is pinned by the guard.
 * `tests/data/ratchets/<name>-allowlist.txt` is what is exempt now. It starts equal to the
-  seed and only shrinks: every entry is a seed module, or the module the rename map
-  (tests/data/layers/rename-map.json) carries a seed module to.
+  seed and only shrinks: every entry is a seed module.
 
-The rename map moves an entry with its module, so a moved module needs no edit here, and the
-same offence in a module the map does not carry is a new offender.
+Both files are keyed by current module paths. A `git mv` of a listed module renames its line
+in both files in the same commit; the same offence in a module no list names is a new offender.
 """
 
 from __future__ import annotations
@@ -87,8 +86,13 @@ def _aliases(tree: ast.AST) -> dict[str, set[str]]:
     """local name -> every dotted name an import anywhere in the module binds it to. A name two
     imports bind (say `import asyncio` at the top and `import json as asyncio` in some
     function) stands for both, so neither import hides the other."""
+    return _aliases_of(ast.walk(tree))
+
+
+def _aliases_of(nodes: Iterable[ast.AST]) -> dict[str, set[str]]:
+    """`_aliases` over the given nodes (the imports among them count)."""
     found: dict[str, set[str]] = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 found.setdefault(alias.asname or alias.name.split(".")[0], set()).add(
@@ -339,25 +343,46 @@ def _parse(source: str) -> tuple[ast.AST, dict[str, str]] | None:
 
 def fake_clock_offences(source: str) -> list[tuple[int, str]]:
     """(line, what) for each real sleep or real-clock use in a module's source."""
-    parsed = _parse(source)
-    if parsed is None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
         return []
-    tree, aliases = parsed
-    bindings = _Bindings(tree)
-    stored = {id(n) for n in ast.walk(tree)
-              if isinstance(n, (ast.Attribute, ast.Name)) and isinstance(n.ctx, (ast.Store, ast.Del))}
+    # One walk sorts the nodes the two passes below read (and the imports, for the aliases); the
+    # scope tables are built only for a module that calls asyncio.sleep, the one place a delay
+    # has to be proved.
+    calls: list[ast.Call] = []
+    named: list[ast.AST] = []
+    imports: list[ast.AST] = []
+    stored: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+        elif isinstance(node, ast.Call):
+            calls.append(node)
+            named.append(node)
+        elif isinstance(node, (ast.Attribute, ast.Name)):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                stored.add(id(node))
+            else:
+                named.append(node)
+    aliases = _aliases_of(imports)
+    tables: list[_Bindings] = []
+
+    def bindings() -> _Bindings:
+        if not tables:
+            tables.append(_Bindings(tree))
+        return tables[0]
+
     found: list[tuple[int, str]] = []
     handled: set[int] = set()  # nodes that name the sleep and are accounted for already
     called_partials: set[int] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in calls:
         names = _dotted(node.func, aliases)
         if "time.sleep" in names:
             found.append((node.lineno, "time.sleep"))
         if names & _ASYNC_SLEEP:
             handled.add(id(node.func))
-            verdict = _call_delay(node.args, node.keywords, bindings, tree)
+            verdict = _call_delay(node.args, node.keywords, bindings(), tree)
         elif "time.sleep" in names:
             handled.add(id(node.func))
             continue
@@ -367,13 +392,13 @@ def fake_clock_offences(source: str) -> list[tuple[int, str]]:
             called_partials.add(id(inner))
             handled.add(id(inner.args[0]))
             verdict = _call_delay([*inner.args[1:], *node.args], [*inner.keywords, *node.keywords],
-                                  bindings, tree)
+                                  bindings(), tree)
         else:
             continue
         if verdict != _ZERO:
             found.append((node.lineno, _NONZERO_LABEL if verdict == _NONZERO else _UNPROVABLE_LABEL))
-    for node in ast.walk(tree):
-        if id(node) in stored or id(node) in handled:
+    for node in named:
+        if id(node) in handled:
             continue
         if isinstance(node, ast.Call) and _sleep_partial(node, aliases) \
                 and id(node) not in called_partials:
@@ -468,7 +493,7 @@ def offenders(root: Path, ratchet: Ratchet) -> dict[str, list[tuple[int, str]]]:
 
 
 def _lines(root: Path, name: str) -> list[str]:
-    return tier_layers.read_lines(Path(root) / DATA_DIR / name)
+    return tier_layers.read_entries(Path(root) / DATA_DIR / name)
 
 
 def allowlist(root: Path, ratchet: Ratchet) -> list[str]:
@@ -481,24 +506,20 @@ def launch_modules(root: Path, ratchet: Ratchet) -> list[str]:
 
 def ratchet_problems(root: Path, ratchet: Ratchet, entries: Iterable[str] | None = None) -> list[str]:
     """Every way the tree at `root` departs from `ratchet`: an offending module that is not
-    allowed (under its own name or through the rename map), an entry whose module left the
-    scan or no longer offends, and an entry that is neither a launch module nor the
-    rename-map image of one."""
+    allowed, an entry whose module left the scan or no longer offends, and an entry that is
+    not a launch module."""
     root = Path(root)
     entries = list(allowlist(root, ratchet) if entries is None else entries)
-    rename_map = tier_layers.load_rename_map(root)
-    launch = launch_modules(root, ratchet)
-    launch_images = set(launch) | {tier_layers.map_id(m, rename_map) for m in launch}
+    launch = set(launch_modules(root, ratchet))
     scanned = set(scanned_modules(root))
     seen = offenders(root, ratchet)
     problems: list[str] = []
-    allowed: dict[str, str] = {}
     for entry in entries:
-        allowed[tier_layers.map_id(entry, rename_map)] = entry
-        if entry not in launch_images:
+        if entry not in launch:
             problems.append(
                 f"{entry}: on the {ratchet.name} allowlist but not a launch module (the list "
                 "only shrinks: an entry is never added)")
+    allowed = set(entries)
     for module, hits in sorted(seen.items()):
         if module in allowed:
             continue
@@ -507,16 +528,15 @@ def ratchet_problems(root: Path, ratchet: Ratchet, entries: Iterable[str] | None
         problems.append(
             f"{module}:{line}: {what}, and the module is not on the {ratchet.name} allowlist "
             f"({ratchet.remedy})")
-    for module, entry in sorted(allowed.items()):
+    for module in sorted(allowed):
         if module in seen:
             continue
-        where = entry if entry == module else f"{entry} (now {module})"
         if module not in scanned:
             problems.append(
-                f"{where}: on the {ratchet.name} allowlist but the module left the scan (moved "
+                f"{module}: on the {ratchet.name} allowlist but the module left the scan (moved "
                 "to tests/e2e/ or deleted): remove the entry")
         else:
             problems.append(
-                f"{where}: on the {ratchet.name} allowlist but the module no longer offends: "
+                f"{module}: on the {ratchet.name} allowlist but the module no longer offends: "
                 "remove the entry")
     return problems

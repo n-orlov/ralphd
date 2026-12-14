@@ -59,8 +59,8 @@ supervisor plus the API, PID 1, one process).
 
 The loop itself is small: planning writes a task list, a worker executes one task per
 iteration, an independent review re-checks every PRD requirement, and only the
-reviewer's `VERIFIED` ends the job successfully (§4). Every iteration is a fresh `pi`
-process; continuity flows through files in the run directory, never through a live
+reviewer's `VERIFIED` ends the job successfully (§4). Every iteration is a fresh agent
+process (`pi`, or the wrapper of the `claude-code` or `codex` harness its hat names); continuity flows through files in the run directory, never through a live
 process's memory. That is what makes an iteration interruptible, a job resumable, and
 a container disposable.
 
@@ -145,13 +145,15 @@ deliberately sufficient for an external orchestrator**, human, script, or agent 
 daemon or supervisor process of any kind (self-recovery rides on `ralphctl doctor
 --fix` invoked from the operator's own cron/systemd) · remote/daemon mode as a
 *product* — the `--api-token` + `--api-bind` options already make it possible; TLS,
-discovery and making it *nice* are out · agent runtimes other than `pi` (no adapter
-interface, no Claude Code / Codex / opencode backend) · provider or model failover on
+discovery and making it *nice* are out · agent runtimes beyond the `pi`, `claude-code`
+and `codex` harnesses (no opencode backend) · provider or model failover on
 outage (retrying the same endpoint is this version's answer; failover needs a policy
 design of its own) · an npm/node build step for the hub (the bundle is static files
 served by the CLI) · a separate hub server process to manage · a cloud service, a
-hosted control plane, or any multi-tenant story · CI, published images, or PyPI
-releases (nothing in this repo builds or publishes anything) · a `"degraded"` value
+hosted control plane, or any multi-tenant story · product releases: published
+ralphd images or PyPI releases (nothing in this repo releases ralphd; its CI, `docs/ci.md`,
+tests the tree, and its images job pushes only CI's own test images to the site's
+registry) · a `"degraded"` value
 in `state` (that case is `health` + `infraWait`, so terminal-state consumers keep
 working) · PID-namespace isolation of an *iteration* (v0.7 made the engine
 unsignalable from inside the container by uid instead, §13.4; what a namespace
@@ -187,8 +189,11 @@ rather than rejected, but no part of the current design may assume it arrives.
   the whole integration. That buys `RALPHD_DOCKER=podman` for free, makes every
   container operation reproducible by hand from the recorded argv, and lets the test
   suite substitute a stub `docker` on `PATH` with no in-product test hooks.
-- **Agent runtime: `pi`** (`@earendil-works/pi-coding-agent`), spawned once per
-  iteration as a subprocess emitting NDJSON events on stdout. Both it and Node are
+- **Agent runtime: `pi`** (`@earendil-works/pi-coding-agent`), the default of the three
+  harnesses in `config.HARNESSES` (`pi`, `claude-code`, `codex`), spawned once per
+  iteration as a subprocess emitting NDJSON events on stdout; a hat on `claude-code` or
+  `codex` runs that harness's wrapper instead, and its iteration is recorded in the same
+  pi-shaped `output.jsonl`. Both it and Node are
   **pinned** in the image (`PI_VERSION=0.84.1`, Node 22 via NodeSource; the `codex` harness's CLI `@openai/codex` is pinned the same way, `CODEX_VERSION=0.171.0`, installed by the same npm step, and the derived-image recipe copies that pin) because npm
   silently resolves an ancient `pi` when the node engine requirement is unmet — pin
   both and the failure is loud instead of subtle. Single NDJSON lines routinely
@@ -202,17 +207,17 @@ rather than rejected, but no part of the current design may assume it arrives.
   `@playwright/cli` (`PLAYWRIGHT_CLI_VERSION=0.1.14`) with headless Google Chrome —
   the `chrome` channel specifically, because that is playwright-cli's default and
   chromium would add ~500 MB for no default-path gain. `PI_OFFLINE=1`.
-- **Tests:** `pytest>=8` with `pytest-asyncio` in `asyncio_mode = "auto"`, and two
-  opt-in tiers marked in `pyproject.toml` — `docker` (real docker-sibling e2e, skips
-  cleanly with no socket) and `browser` (real playwright-cli e2e for the hub, skips
-  cleanly when absent). Everything is black-box: tests drive the real `ralphctl` and
-  a real `ralphd-engine` process. The harness is three stub binaries put on `PATH`
-  (`tests/stub-pi/pi`, `tests/stub-docker/docker`,
-  `tests/docker-hostpath-wrapper/docker`) plus a `conftest.py` "live test engine"
-  fixture that launches `ralphd-engine` directly against a temporary registry so
-  `ralphctl` talks to it as if a container had started normally. Lint is `ruff`
-  (`line-length = 100`, `target-version = "py311"`). There is no CI: the suite is run
-  locally.
+- **Tests:** `pytest>=8` with `pytest-asyncio` in `asyncio_mode = "auto"`. A test's layer is
+  its directory (`tests/unit/`, `tests/component/<area>/`, `tests/e2e/`); `pyproject.toml`
+  declares the lane markers `docker` (real docker-sibling e2e, skips cleanly with no socket),
+  `browser` (real playwright-cli e2e for the hub, skips cleanly when absent) and `nightly` (an
+  individual inherently slow node). Below e2e, behaviour is driven with a fake clock, a scripted
+  agent and a fake docker client; e2e drives the real `ralphctl` and a real `ralphd-engine`
+  process. The harness is the stub binaries put on `PATH` (`tests/stub-pi/pi`,
+  `tests/stub-docker/docker`, `tests/docker-hostpath-wrapper/docker`) plus a `conftest.py`
+  "live test engine" fixture that launches `ralphd-engine` directly against a temporary registry
+  so `ralphctl` talks to it as if a container had started normally. Lint is `ruff`
+  (`line-length = 100`, `target-version = "py311"`). CI is Jenkins (`docs/ci.md`).
 
 ---
 
@@ -436,7 +441,7 @@ Everything host-side lives under one directory, `~/.ralphd/`, overridable in ful
 │   ├── events.jsonl             # append-only event log, also fed to GET /events
 │   ├── iterations/NNNN/{meta.json,output.jsonl}
 │   ├── approaches/ · artifacts/ · steering/{NNN-*.md,.consumed.json} · waivers/NNN.json
-│   ├── vigilant-verified.json   # engine-owned record of tasks that passed verify
+│   ├── vigilant-verified.json   # legacy (pre-0.9) record: folded by the migration, deleted unless the fold is uncertain
 │   ├── operator-termination.json# durable record of an operator abort/stop
 │   ├── auto-resume.json         # crash-loop guard: attempts, lastAt, maxAttempts
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
@@ -590,7 +595,7 @@ out of scope (#319 item 2).
 | `src/ralphd/prompts/judge_retry.md` | The bounded-budget wording appended to a judging hat's retry prompt (`LoopSupervisor._dispatch_verdict_gate`): the previous attempt ran out of output budget, so the hat must emit its verdict payload within a bounded investigation. Never part of a first attempt's prompt. |
 | `src/ralphd/engine/main.py` | Entrypoint and startup order: argparse-only `--help`/`--version`, run-dir `flock`, `schemaVersion` check, creds/skills placement, redaction-set build, PRD copy, then `LoopSupervisor.run_job()` + `uvicorn` in one event loop. Owns the `on_complete_cmd` hook and the process exit codes. |
 | `src/ralphd/engine/config.py` | `JobConfig` (every budget, flag, timeout and retry knob, with its default and `RALPHD_*` override) and its `effective()` view for `GET /config`; the container path constants; the overlay → `/config` → builtin resolution order (`overlay_or_config`, `overlay_write_path`); per-hat model resolution (`model_for`, `MODEL_HATS`) and the retired-knob migration (`_migrate_legacy_model_config`, task 006). |
-| `src/ralphd/engine/state.py` | The run directory as an object: paths, atomic write-then-rename JSON, `status.json` merge-patch updates, `events.jsonl` emit (scrubbed), the `.lock` flock, iteration directories and `max_iteration_number()`, steering inbox and consumed marker, the vigilant-verified record, operator-termination record, schema-version policy, the hardened `tasks.json` read (`read_tasks_doc()` → `TasksRead`, §5.3), and the shared duration/time/cost/approach/task-count/image formatters both sides render with. v0.27 requirement B.4 (#274, task 007): `root_cure_task_id` follows `tasks[].reopensCureTaskId` from any cure task id back to the root cure task its whole reopen chain descends from -- the identity `LoopSupervisor._review_cure_pass_available`'s confirmation-review comparison and `findings.reopened_root_finding_ids` both resolve through, never through a finding id's spelling or its `clause` text. |
+| `src/ralphd/engine/state.py` | The run directory as an object: paths, atomic write-then-rename JSON, `status.json` merge-patch updates, `events.jsonl` emit (scrubbed), the `.lock` flock, iteration directories and `max_iteration_number()`, steering inbox and consumed marker, the legacy vigilant-verified migration, operator-termination record, schema-version policy, the hardened `tasks.json` read (`read_tasks_doc()` → `TasksRead`, §5.3), and the shared duration/time/cost/approach/task-count/image formatters both sides render with. v0.27 requirement B.4 (#274, task 007): `root_cure_task_id` follows `tasks[].reopensCureTaskId` from any cure task id back to the root cure task its whole reopen chain descends from -- the identity `LoopSupervisor._review_cure_pass_available`'s confirmation-review comparison and `findings.reopened_root_finding_ids` both resolve through, never through a finding id's spelling or its `clause` text. |
 | `src/ralphd/engine/loop.py` | `LoopSupervisor`: the whole loop. Approaches and composite PRDs, per-phase prompt assembly, budget accounting and refunds, vigilant verification, criteria fingerprinting, the stagnation and instant-failure guards, the infra-retry wrapper and outage-budget episode clock, the budget-hold (`exhausted`) freeze path, steering application, pause/interrupt/abort/retry gates, the live `tasks.json` poller, and reflection. |
 | `src/ralphd/engine/transitions.py` | The declared FSM table (§4, task 008/014): states, legal transitions, guard-predicate names and per-hat entries as one data structure, with vigilant and non-vigilant as two variants of it (`VIGILANT_DELTA`), plus `TransitionExecutor` — the one code path that walks the table and refuses an illegal move — and the router's declared per-state fallback (`ROUTER_FALLBACK`). |
 | `src/ralphd/engine/tiers.py` | Task 012 (#68 half 2, requirements E/J): the three-tier vocabulary (`trivial < normal < hard`) with `escalate_tier`/`step_down_tier` as the only ordering moves, and `resolve_bundle` — the pure `(hat, effective_tier, host_map) -> HatBundle` resolver, no I/O, no clock, never touching `transitions.TABLE`. `default_host_map` is the one place a `JobConfig` is consulted, delegating to `JobConfig.bundle_for` rather than opening a second model-resolution pathway. Applied at the single dispatch call site in `loop.py` (task 016), never inside the transition table itself. |
@@ -1752,16 +1757,26 @@ endless loop.
 ### 4.4 Vigilant mode
 
 Vigilant mode (`vigilant: true`) inserts an independent `verify` iteration per
-completed task: after each worker iteration the supervisor lists every task
-currently `completed` that is not in `vigilant-verified.json` and runs one
-`verify` iteration for each, budget permitting.
+completed task: after each worker iteration the supervisor relabels every task
+still `completed` to `awaiting-validation`
+(`_relabel_vigilant_claims()`) and runs one `verify` iteration for each task at
+`awaiting-validation`, budget permitting.
 
-`vigilant-verified.json` is engine-owned and never touched by the agent. A
+The verified record is the task itself: `_verify_task()` writes `validated` to
+`tasks.json`, never the agent, and there is no second file to keep in sync. A
 per-process before/after diff of `tasks.json` cannot tell "still `completed`
 because it was already verified" from "still `completed` because the previous
 process was killed between the worker iteration and its verify iteration"; the
-disk record survives crash and resume, so a missed verification is never skipped
-forever.
+status on disk can, so a task left at `awaiting-validation` is verified by the
+next process and a missed verification is never skipped forever. A run
+directory that predates this may hold a `vigilant-verified.json`:
+`RunDir.migrate_legacy_vigilant_verified()` folds it into task statuses (a
+`completed` task it lists becomes `validated`, any other `completed` task
+`awaiting-validation`) and deletes it. It is kept only when the fold is
+uncertain: the fold fell back to an earlier approach's archived plan, or matched
+none of its entries although `completed` tasks were there. The
+`vigilant_verified_migration` event records which case it was, and nothing
+writes the file again.
 
 **A plan phase is due when all its tasks are terminal (PRD v0.37 requirement
 B.4, #313).** On a phased plan `state.phase_is_due(data, phase_id)` is true when
@@ -1777,21 +1792,6 @@ the phase is due as soon as every task is. A phase whose tasks `failed`, were
 `skipped` or `petitioned` is still due: the phase review judges the phase, and a
 failed task does not reject it automatically. A phase whose gate is `reviewing`
 or `passed`, a phase with no task, and an unphased plan are never due.
-
-**The gate warns when it goes quiet (task 026, requirement N carried from the
-closed #29).** A verified-task record that wrongly claims a completed task is
-verified makes `pending_verify` compute empty, and an engine that just keeps
-running worker iterations looks — from `ralphctl status` and the event stream —
-exactly like a run with nothing left to verify. #29's colliding keys were silent
-for 17 consecutive iterations of a real run. So the first time a worker
-iteration finds the gate empty while some currently-`completed` task was never
-verified *by this process*, the supervisor emits one `log` event at level
-`warning` (`_warn_if_verify_gate_empty()`) naming those task ids and the
-approach. Exactly once per engine process, not per iteration: the condition
-holds for every remaining worker iteration, so repeating it would bury the run's
-real events. A legitimate resume has the same shape (an earlier process did the
-verifying), so the message states both explanations and which one this process's
-own history supports — it is a tripwire, not a verdict.
 
 Task-failure bookkeeping, all in `_verify_task()`:
 
@@ -3352,7 +3352,7 @@ strictly append-only.
 ├── petitions.md             # RUN-scope impossibility-petition filings/adjudications, never a workspace file (task 065, requirement N.6, #150)
 ├── approach-metadata.json   # engine-owned per-approach judge verdicts: review/verdictGate, each with explicit blocking+residual arrays, written as the judge runs, survives approach archiving (task 035, requirement B.1)
 ├── cure-lineage.json        # run-scope, disk-backed ledger appended for every `state.insert_cure_tasks` caller that inserts at least one cure task -- a granted cure pass or a REFUTED-petition remedy insertion alike -- one entry per call, its own findings-to-cure-task-id map, `kind` (`"granted"` or `"remedy"`, cure-01-01/VG-01: only a `"granted"` entry is a genuine cure pass, and confirmation review, its listed ids and its targeted-root set all key on the most recent one of those, never a later `"remedy"` entry) and pre_cure_head, survives approach archiving and a resume (v0.27 requirement B.5 foundation, #274)
-├── vigilant-verified.json   # engine-owned ids of tasks that passed verification
+├── vigilant-verified.json   # legacy (pre-0.9) record: folded by the migration, deleted unless the fold is uncertain
 ├── operator-termination.json # the operator's abort/stop intent (§4.6), when recorded -- archived on resume (below), never carried forward
 ├── auto-resume.json         # host-side crash-loop guard bookkeeping
 ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
@@ -9394,26 +9394,27 @@ iteration" from "the container is being torn down".
 
 ## 14. Testing
 
-The suite is black-box: it drives the real `ralphctl` and `ralphd-engine`
-executables, asserts through the HTTP API, the run dir's own files and `docker`
-CLI introspection, and does not import engine internals to reach into a running
-job. `tests/` holds **103 `test_*.py` modules with 721 test functions** (more
-collected items than that once parametrisation expands), one `conftest.py`, and
-three stub programs that are the whole reason the suite is affordable.
+The suite has three layers, by directory (`docs/testing.md`): `tests/unit/` (pure, no process),
+`tests/component/<area>/` (one area's behaviour, in process or with the process boundary stubbed)
+and `tests/e2e/` (real processes, real docker, a real browser). The e2e layer drives the real
+`ralphctl` and `ralphd-engine` executables and asserts through the HTTP API, the run dir's own
+files and `docker` CLI introspection. One `conftest.py` holds the shared fixtures, and stub
+programs are the reason the suite is affordable. No count of modules or tests is stated here: a
+count is measured by collecting the suite (`TIER_CEILINGS`).
 
 ### 14.1 Tiers
 
-Two markers are declared in `pyproject.toml` (`docker`, `browser`); the rest of
-the tiering is a matter of which stub a module reaches for.
+`pyproject.toml` declares the lane markers `docker`, `browser` and `nightly` beside the layer
+markers; below the lanes, the tiering is a matter of which stub a module reaches for.
 
 | tier | how it runs | modules | what it proves | cost |
 | --- | --- | --- | --- | --- |
 | **Pure unit** | no subprocess at all | `test_fault_classifier.py`, `test_pricing_map.py`, `test_pricing_aws.py`, `test_log_merge.py`, `test_durations.py`, `test_fault_class_meta.py` | pure functions: the infra signature table, pricing arithmetic and the shipped rate table, transcript merging, duration formatting | milliseconds |
-| **Live engine + stub `pi`** | a real `ralphd-engine` process launched directly, no docker, with `tests/stub-pi/pi` first on `PATH` | ~50 modules | the whole loop, the API, retry/refund, reflection, steering, budgets, crash-and-resume — everything the engine does | seconds per module |
-| **CLI + recording stub `docker`** | `RALPHD_DOCKER` points at `tests/stub-docker/docker`, which appends every argv to a log and fakes just enough daemon behaviour | ~20 modules | that `ralphctl` builds the right `docker run` — labels, mounts, `-e` wiring, ports, network mode — and that `resume` reproduces it | seconds |
+| **Live engine + stub `pi`** | a real `ralphd-engine` process launched directly, no docker, with `tests/stub-pi/pi` first on `PATH` | the engine, hub and judges modules that launch one | the whole loop, the API, retry/refund, reflection, steering, budgets, crash-and-resume — everything the engine does | seconds per module |
+| **CLI + recording stub `docker`** | `RALPHD_DOCKER` points at `tests/stub-docker/docker`, which appends every argv to a log and fakes just enough daemon behaviour | the CLI and container modules that read its log | that `ralphctl` builds the right `docker run` — labels, mounts, `-e` wiring, ports, network mode — and that `resume` reproduces it | seconds |
 | **Real docker siblings** (`-m docker`) | builds `container/Dockerfile` as a real image and drives the real daemon | `test_docker_sibling_e2e.py`, `test_sibling_cleanup_job_safe.py`, `test_cli_docker_integration.py`, `test_image_real_build.py` | the image actually works: creds land at `~/.creds`, skills are symlinked, the API is reachable, `stop` reaps, `resume` continues, `--no-detach` exits on the right verdict, the documented cleanup command spares the job container, and (`test_image_real_build.py`) the *generated* derived recipe really builds on a minimal base and really runs `ralphd-engine` | minutes; needs a socket |
-| **Real browser** (`-m browser`) | shells out to `playwright-cli` (never imports it) driving real Chromium against a real `ralphctl ui` | `test_browser_hub.py`, 18 tests | the hub renders from real fixture and live run dirs, and its interactions have real effects — a submitted steering form creates a file under `steering/` | minutes; needs `playwright-cli` |
-| **Doc and guidance consistency** | greps the tree, walks the real argparse tree (`cli.main.build_parser`) and renders real prompts | `test_docs_consistency.py`, `test_prompt_lint.py`, `test_sibling_cleanup_guidance.py`, `test_toolchain_sibling_guidance.py` | the docs, prompts and example skills say what the code does — including that every documented flag, subcommand, route and response field exists | milliseconds |
+| **Real browser** (`-m browser`) | shells out to `playwright-cli` (never imports it) driving real Chromium against a real `ralphctl ui` | `tests/e2e/test_browser_hub.py` and its siblings | the hub renders from real fixture and live run dirs, and its interactions have real effects — a submitted steering form creates a file under `steering/` | minutes; needs `playwright-cli` |
+| **Doc and guidance consistency** | greps the tree, walks the real argparse tree (`cli.main.build_parser`) and renders real prompts | `tests/component/docs/conformance/` (`test_command_surface.py`, `test_name_claims.py`, `test_stop_states.py`), `test_prompt_lint.py`, `test_sibling_cleanup_guidance.py`, `test_toolchain_sibling_guidance.py` | the docs, prompts and example skills say what the code does — including that every documented flag, subcommand, route and response field exists | milliseconds |
 
 The two heavyweight tiers **skip cleanly** rather than erroring when their
 dependency is missing — no docker socket, no `playwright-cli` on `PATH` — so a
@@ -9473,7 +9474,7 @@ expensive to rediscover.
 | The auto-resume default lives in exactly one literal: `AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`. Every reader — the flag layering, the registry-config default, the pre-existing-run fallback, `doctor --fix` — goes through it, and the tests are parameterised over its value rather than spelling the boolean out, so flipping it is a one-line change that does not rewrite the suite. v0.7 flipped it (§8.8) and that is exactly what it cost: the one literal, the two tests that are *about* the default, and the fixtures that meant "an opted-out run" and now say `--no-auto-resume`. | `tests/component/cli/test_cli_auto_resume.py` (imports the constant and greps the source line) |
 | There is exactly one log-merge implementation. Only `src/ralphd/log_merge.py` may synthesise a `ralphd.iteration` boundary out of a `meta.json`, and only a named allowlist of modules may read `output.jsonl` at all (`log_merge.py`, `engine/api.py`'s single-iteration raw route, `engine/loop.py` which writes it, `engine/redact.py`). | `tests/component/hub/test_log_merge.py::test_no_duplicate_merge_implementation`, plus `::test_api_and_on_disk_merge_are_identical` asserting the live and on-disk paths agree byte-for-byte |
 | The documented sibling-cleanup command leaves the job container alive. The two-filter form is run for real against a real daemon and the job container must survive; the forbidden one-filter form is *also* run, and must really delete it, so the test fails if the danger it guards ever stops being real. | `tests/e2e/test_sibling_cleanup_job_safe.py` (`-m docker`): `::test_documented_cleanup_removes_siblings_and_spares_the_job`, `::test_the_forbidden_form_really_does_delete_the_job_container`, `::test_ralphctl_stop_and_rm_still_reap_everything` |
-| No copy of the docs, prompts or example skills teaches the run-label-only form, and every rendered prompt carries the safe one. | `tests/component/docs/test_docs_consistency.py::test_docs_and_examples_teach_the_sibling_only_cleanup_filter`, `::test_no_run_label_only_cleanup_command_in_docs_or_examples`, `::test_rendered_prompt_has_no_run_label_only_cleanup_command`, `::test_example_skill_run_sh_labels_siblings_with_the_role_label`; `tests/component/engine/test_sibling_cleanup_guidance.py` for the per-prompt and self-id cases |
+| No copy of the docs, prompts or example skills teaches the run-label-only form, and every rendered prompt carries the safe one. | `tests/component/docs/conformance/test_command_surface.py::test_the_documents_teach_the_sibling_only_cleanup_filter` (the `cleanup.*` clauses), `::test_a_drifted_cleanup_document_fails_naming_the_clause`, `::test_rendered_prompt_has_no_run_label_only_cleanup_command`; `tests/component/engine/test_sibling_cleanup_guidance.py` for the per-prompt and self-id cases |
 | The infra signature table holds family by family, with negative cases. Each family — DNS, TCP connect/teardown, half-closed stream, TLS, the SDK's opaque `Connection error.`, gateway 5xx, back-pressure, Bedrock/capacity — is asserted, and so is the converse: ordinary agent failure text is **not** infra. Named regression cases pin the exact strings observed in real incidents. | `tests/unit/test_fault_classifier.py` (`::test_infra_signature_family_classifies_infra` and `::test_ordinary_agent_failure_text_is_not_infra`, both parameterised, plus the `::test_regression_*` cases) |
 | An operator-initiated termination is never an infra fault, and never enters the retry loop, whatever the text says. | `tests/component/engine/test_operator_abort_carve_out.py` (`::test_operator_abort_beats_every_infra_signal`, `::test_operator_abort_never_triggers_the_infra_retry_loop`, `::test_stale_interrupt_with_nothing_running_does_not_shield`) |
 | A secret value never reaches `output.jsonl`, `events.jsonl`, `GET /logs` (tail or follow), the host-side on-disk merge, or the hub's dead-run fallback — while a non-secret sentinel passes through untouched, so redaction is not overzealous. | `tests/component/engine/test_secret_redaction.py::test_secrets_redacted_from_output_events_and_logs` |
@@ -9481,8 +9482,8 @@ expensive to rediscover.
 | A reflect phase that produces no report is recorded as a failure, not silence — including the clean-exit-wrote-nothing case. | `tests/component/engine/test_reflection.py::test_reflect_that_writes_no_report_is_recorded_as_a_failure`, `::test_reflect_agent_error_is_recorded_as_a_failure`; `tests/component/cli/test_cli_status_reflect.py` for the operator surface |
 | Reflection never rewrites how the job ended, and gets its own capped budget rather than the job's. | `tests/component/engine/test_reflect_infra_retry.py::test_reflect_gets_a_capped_outage_budget_every_other_phase_does_not`, `::test_operator_abort_keeps_its_veto_over_reflect`, `tests/component/engine/test_reflection.py::test_reflect_runs_after_terminal_state_leaves_run_state_untouched` |
 | The completion hook cannot change the outcome. | `tests/component/engine/test_on_complete_cmd.py::test_hook_nonzero_exit_logged_but_state_verdict_and_exit_code_unaffected` |
-| Every `ralphctl` verb the tutorial uses really exists in `--help`, and the tutorial's steps stay in the order an operator would follow them. | `tests/component/docs/test_docs_consistency.py::test_every_ralphctl_command_in_tutorial_exists_in_help`, `::test_tutorial_exists_and_covers_required_steps_in_order` |
-| Every flag, subcommand invocation, route and response field the reference docs document really exists in the code — a documented-but-nonexistent `--flag`, `ralphctl <verb> <action>`, route or JSON field fails the suite. | `tests/component/docs/test_docs_consistency.py::test_every_flag_documented_in_cli_md_exists_in_the_parser`, `::test_every_option_table_row_names_a_flag_of_its_own_command`, `::test_every_documented_subcommand_invocation_exists`, `::test_every_route_documented_in_api_md_is_served`, `::test_every_field_documented_in_api_md_exists_in_the_code`, plus `::test_a_fake_cli_flag_in_the_docs_is_reported` / `::test_a_fake_api_route_or_field_in_the_docs_is_reported` keeping the demonstration |
+| Every `ralphctl` verb the tutorial uses really exists in `--help`, and the tutorial's steps stay in the order an operator would follow them. | `tests/component/docs/conformance/test_command_surface.py::test_the_documents_state_what_the_parser_accepts` (the `tutorial.verbs-exist-in-help` and `tutorial.steps-in-order` clauses) |
+| Every flag, subcommand invocation, route and response field the reference docs document really exists in the code — a documented-but-nonexistent `--flag`, `ralphctl <verb> <action>`, route or JSON field fails the suite, with a message naming the clause. | `tests/component/docs/conformance/test_command_surface.py::test_the_documents_state_what_the_parser_accepts` (the `cli.flags-exist[...]`, `cli.invocations-exist[...]` and `cli.option-rows-name-their-own-command` clauses), `tests/component/docs/conformance/test_name_claims.py::test_every_name_a_document_claims_is_a_name_the_code_has` (the `api.*` and `names.*` clauses), and each module's `::test_a_drifted_document_fails_naming_the_clause` keeping the demonstration |
 | No prompt file narrates its own revision history. | `tests/unit/test_prompt_lint.py::test_no_revision_history_phrases_in_prompts` |
 | The hub ships with no build step: the static bundle contains no npm/node build artifacts. | `tests/component/hub/test_cli_ui.py::test_static_bundle_js_has_no_npm_or_node_build_artifacts` |
 | The shipped default retry schedule really rides out a 30-minute outage. | `tests/component/engine/test_v05_definition_of_done.py::test_defaults_can_ride_out_a_thirty_minute_outage` |
@@ -9492,9 +9493,10 @@ expensive to rediscover.
 ```
 pip install -e '.[dev]'
 pytest                                    # everything available
-pytest -m 'not docker and not browser'    # the fast tier
+pytest -m 'not docker and not browser and not nightly'    # everything outside the lanes
 pytest -m docker                          # needs a reachable docker socket
 pytest -m browser                         # needs playwright-cli on PATH
+pytest -m nightly                         # the nightly lane's own nodes
 ruff check .                              # line-length 100, target py311
 ```
 
@@ -9504,11 +9506,11 @@ need no decorator. There are no `addopts` and no deselection by default:
 **a plain `pytest` runs every tier it can**, which is the right default for a
 suite whose heavyweight tiers skip themselves when unavailable.
 
-Cost, measured: the committed full-suite log records `802 passed … 864.50s` —
-a little over 800 items in about fourteen and a half minutes. The fast tier is a
-few minutes; the pure-unit and consistency modules are effectively free and are
-the right thing to run on every edit. There is no CI: the suite runs locally,
-and inside the loop itself on a self-hosted job.
+Cost is measured, not quoted here: the "Budgets" section of `docs/testing.md` states the sweep timing
+targets (the plain gate and `ci/verify-task`) and the collected-count ceilings, and the measured wall
+clocks live in the run's artifacts, never in a document. The pure-unit and consistency modules are
+effectively free and are the right thing to run on every edit. CI is Jenkins (`docs/ci.md`): the gate runs the sharded unit, component and
+e2e-gate layers, and the full matrix adds the extended shards.
 
 ---
 
@@ -9533,9 +9535,11 @@ nobody noticed.
   ralphd on a server and driving it over the network *possible*. Making it
   *nice* — TLS, discovery, a multi-run daemon — is deferred, because the missing
   pieces are the ones that must not be improvised.
-- **Alternative agent runtimes behind an interface** (Claude Code, Codex,
-  opencode). A second runtime while the `pi`-only loop is still settling would
-  freeze an interface around assumptions that are still in motion.
+- **Agent runtimes beyond the `pi`, `claude-code` and `codex` harnesses** (opencode,
+  for one). The three share the `AgentRunner` interface and each has its own runner
+  (`PiRunner`, `ClaudeCodeRunner`, `CodexRunner`). A further runtime costs a wrapper,
+  an event normaliser, a billing basis and a refusal family of its own (§8.3), so one
+  is added for a use case that needs it, not for coverage.
 - **Parallel-job orchestration and queueing.** Out of scope on purpose: every
   CLI verb has `--json`, `start` is asynchronous, and `watch` exits at the run's
   real terminus, which is deliberately sufficient for an external orchestrator —

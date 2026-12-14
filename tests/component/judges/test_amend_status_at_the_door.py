@@ -133,8 +133,6 @@ class _RealEngine:
                  pre_cure=None):
         import asyncio
         import threading
-        import time
-
         import uvicorn
 
         from ralphd.engine.api import create_app
@@ -157,17 +155,23 @@ class _RealEngine:
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(128)
         self.port = self._sock.getsockname()[1]
-        self.server = uvicorn.Server(uvicorn.Config(
+        up = threading.Event()
+
+        class _Server(uvicorn.Server):
+            # the server says it is up: no poll of `started` on a clock
+            async def startup(self, sockets=None):
+                await super().startup(sockets=sockets)
+                up.set()
+
+        self.server = _Server(uvicorn.Config(
             create_app(cfg, self.run, loop), host="127.0.0.1",
             port=self.port, log_level="warning"))
         self._thread = threading.Thread(
             target=lambda: asyncio.run(self.server.serve(sockets=[self._sock])),
             daemon=True)
         self._thread.start()
-        deadline = time.time() + 5
-        while not getattr(self.server, "started", False):
-            assert time.time() < deadline, "engine API never came up"
-            time.sleep(0.01)
+        assert up.wait(scaled(5)) and self.server.started, (
+            "engine API never came up")
 
     def point_host_at_it(self, rdir: Path):
         (rdir / "host.json").write_text(json.dumps(

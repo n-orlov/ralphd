@@ -1,23 +1,24 @@
 """v0.39 (#321, C): a live iteration whose running cost reaches a spend cap is
 interrupted, in the pi, claude-code and codex runners.
 
-Each runner is driven through its real spawn path against a fake wrapper that
-streams pi-shaped `message_end` events with injected usage, writes a file in
-the workspace, and then keeps running (it would stream a fourth message and
-more work if nothing stopped it). No real model, no real dollar, no clock.
+Each runner is driven through its real `run` and `_run_child` path, in process:
+the spawn is answered by `_FakeChild`, which stands in for the agent process. It
+writes a file in the workspace, streams pi-shaped `message_end` events with
+injected usage, and then keeps running (it would stream a fourth message and
+more work if nothing stopped it) until the runner's own kill helper signals it.
+No OS process, no OS signal, no real model, no real dollar, no clock.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import stat
-import sys
-import time
+import signal
 from pathlib import Path
 
 import pytest
 
+from ralphd.engine import runner as runner_mod
 from ralphd.engine import spend_caps
 from ralphd.engine.pricing import PricingMap
 from ralphd.engine.runner import (
@@ -51,32 +52,116 @@ def _message(text: str, *, quoted: bool) -> dict:
         "usage": usage}}
 
 
-def _fake_wrapper(tmp_path: Path, messages: list[dict], *, linger: bool) -> Path:
-    """An executable that ignores its argv, writes `worker-file.txt` in its
-    cwd (the workspace), streams every message at once, and then lingers
-    (`linger`) the way a worker that is still going would."""
-    script = tmp_path / "fake-wrapper"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import os, signal, sys, time\n"
-        "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
-        "sys.stdin.read()\n"
-        "open('worker-file.txt', 'w').write('edited before the cap\\n')\n"
-        f"for line in {[json.dumps(m) for m in messages]!r}:\n"
-        "    print(line, flush=True)\n"
-        f"if {linger!r}:\n"
-        "    time.sleep(120)\n")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    return script
+class _FakeChild:
+    """In-process stand-in for the agent process the runner spawns: enough of
+    `asyncio.subprocess.Process` for `_run_child`, `interrupt()` and the
+    wrapper runners' `_after_child`.
+
+    At spawn it writes `worker-file.txt` in its cwd (the workspace) and has
+    every message on its stdout at once. A lingering child (`linger`) then
+    keeps running: it reads no clock and never exits by itself, so only a
+    signal from the runner's kill helper ends it, and `signals` records each
+    one. A child that does not linger exits 0 after its last message."""
+
+    def __init__(self, pid: int, lines: list[str], *, linger: bool, cwd: str):
+        self.pid = pid
+        self.returncode: int | None = None
+        self.signals: list[int] = []
+        self.stdin_bytes = b""
+        self.stdin = self
+        self.stdout = asyncio.StreamReader(limit=runner_mod.STREAM_LIMIT)
+        self._exited = asyncio.Event()
+        (Path(cwd) / "worker-file.txt").write_text("edited before the cap\n")
+        for line in lines:
+            self.stdout.feed_data(line.encode() + b"\n")
+        if not linger:
+            self._exit(0)
+
+    # stdin
+    def write(self, data: bytes) -> None:
+        self.stdin_bytes += data
+
+    def write_eof(self) -> None:
+        pass
+
+    def _exit(self, code: int) -> None:
+        if self.returncode is None:
+            self.returncode = code
+            self.stdout.feed_eof()
+            self._exited.set()
+
+    def signal(self, sig: int) -> None:
+        if self.returncode is not None:
+            raise ProcessLookupError(self.pid)
+        self.signals.append(sig)
+        self._exit(-sig)
+
+    def kill(self) -> None:
+        self.signal(signal.SIGKILL)
+
+    async def wait(self) -> int:
+        await self._exited.wait()
+        return self.returncode
 
 
-def _runner(harness: str, tmp_path: Path, wrapper: Path):
+class _FakeSpawn:
+    """Answers the runner's spawn with a `_FakeChild` and its kill helpers
+    with a signal to that child. A wrapper is registered under a name the
+    runner is built with (`pi_bin` / `python_bin`), the spawn looks the name
+    up from the command's first argument, and `children` lists every child
+    spawned, in order. `group_kills` records `_killpg_not_own` calls."""
+
+    def __init__(self, tmp_path: Path):
+        self.tmp_path = tmp_path
+        self.wrappers: dict[str, tuple[list[str], bool]] = {}
+        self.children: list[_FakeChild] = []
+        self.group_kills: list[tuple[int, int]] = []
+
+    def wrapper(self, messages: list[dict], *, linger: bool) -> str:
+        name = str(self.tmp_path / f"fake-wrapper-{len(self.wrappers)}")
+        self.wrappers[name] = ([json.dumps(m) for m in messages], linger)
+        return name
+
+    async def spawn(self, *cmd, cwd=None, **_kw) -> _FakeChild:
+        lines, linger = self.wrappers[cmd[0]]
+        child = _FakeChild(4_000_000 + len(self.children), lines,
+                           linger=linger, cwd=cwd)
+        self.children.append(child)
+        return child
+
+    def kill_child(self, pid: int, sig: int) -> None:
+        for child in self.children:
+            if child.pid == pid:
+                child.signal(sig)
+                return
+        raise ProcessLookupError(pid)
+
+    def killpg_not_own(self, pgid: int, sig: int) -> None:
+        self.group_kills.append((pgid, sig))
+
+
+def install_fake_spawn(tmp_path: Path, monkeypatch) -> _FakeSpawn:
+    """Route the runner's spawn and kill helpers to a fresh `_FakeSpawn` for
+    the rest of the test."""
+    spawn = _FakeSpawn(tmp_path)
+    monkeypatch.setattr(runner_mod.asyncio, "create_subprocess_exec", spawn.spawn)
+    monkeypatch.setattr(runner_mod, "_kill_child", spawn.kill_child)
+    monkeypatch.setattr(runner_mod, "_killpg_not_own", spawn.killpg_not_own)
+    return spawn
+
+
+@pytest.fixture
+def fake_spawn(tmp_path, monkeypatch) -> _FakeSpawn:
+    return install_fake_spawn(tmp_path, monkeypatch)
+
+
+def _runner(harness: str, tmp_path: Path, wrapper: str):
     ws = tmp_path / "ws"
     ws.mkdir(exist_ok=True)
     if harness == "pi":
-        return PiRunner(ws, pi_bin=str(wrapper), pricing=PRICING)
+        return PiRunner(ws, pi_bin=wrapper, pricing=PRICING)
     cls = ClaudeCodeRunner if harness == "claude-code" else CodexRunner
-    return cls(ws, python_bin=str(wrapper), pricing=PRICING)
+    return cls(ws, python_bin=wrapper, pricing=PRICING)
 
 
 def _stream(harness: str, count: int, *, claim_last: bool) -> list[dict]:
@@ -88,13 +173,21 @@ def _stream(harness: str, count: int, *, claim_last: bool) -> list[dict]:
     return [_message(t, quoted=quoted) for t in texts]
 
 
+# The iteration timeout handed to the runner lies far past the outer bound, so
+# it never ends an iteration here: a run against a lingering child returns
+# only through the spend kill, and a kill path that waited out the child would
+# hang until the outer `wait_for` failed the test.
+ITERATION_TIMEOUT_S = 3600
+OUTER_BOUND_S = 90
+
+
 def _run(runner, tmp_path: Path, harness: str, watch=None) -> IterationResult:
     itdir = tmp_path / "it"
     itdir.mkdir(exist_ok=True)
     kw = {"spend_watch": watch} if watch is not None else {}
     return asyncio.run(asyncio.wait_for(runner.run(
         "the prompt", itdir / "output.jsonl", model=MODELS[harness],
-        timeout_s=60, **kw), 90))
+        timeout_s=ITERATION_TIMEOUT_S, **kw), OUTER_BOUND_S))
 
 
 def _watch(events: list, caps: dict, hat: str = "worker",
@@ -114,17 +207,21 @@ def _caps(**levels) -> dict:
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_cap_crossed_on_the_third_message_stops_the_iteration_after_it(
-        tmp_path, harness):
+        fake_spawn, tmp_path, harness):
     # four messages are on the wire; the third carries the completion claim
     stream = _stream(harness, 4, claim_last=False)
     stream[2] = _message(f"all done\n{COMPLETE}", quoted=harness == "pi")
-    runner = _runner(harness, tmp_path, _fake_wrapper(tmp_path, stream, linger=True))
+    runner = _runner(harness, tmp_path, fake_spawn.wrapper(stream, linger=True))
     events: list[dict] = []
     # $0.40 a message: $0.80 after two (under $1.00), $1.20 after three
-    t0 = time.monotonic()
     result = _run(runner, tmp_path, harness,
                   _watch(events, _caps(overall={"worker": 1.0})))
-    assert time.monotonic() - t0 < 25, "the kill path must not wait out the child"
+    # the child never exits by itself and the iteration timeout cannot fire
+    # in time: returning at all means the spend kill stopped the child, and
+    # that kill is the one SIGINT the runner sent it
+    (child,) = fake_spawn.children
+    assert child.signals == [signal.SIGINT]
+    assert child.stdin_bytes == b"the prompt"
 
     # stopped after the third message: the fourth was never folded
     assert result.usage["output"] == 300_000
@@ -136,50 +233,42 @@ def test_a_cap_crossed_on_the_third_message_stops_the_iteration_after_it(
     # the file the fake worker wrote stays in the workspace
     assert (tmp_path / "ws" / "worker-file.txt").read_text() == "edited before the cap\n"
     # no process of the fake worker survives
-    assert runner.running is False
+    assert runner.running is False and child.returncode == -signal.SIGINT
+    assert result.exit_code == -signal.SIGINT
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_the_interrupt_event_carries_the_hat_level_cap_spend_and_overshoot(
-        tmp_path, harness):
-    stream = _stream(harness, 4, claim_last=False)
-    runner = _runner(harness, tmp_path, _fake_wrapper(tmp_path, stream, linger=True))
-    events: list[dict] = []
-    # $0.10 of the worker's cap is already spent: $0.10 + 3 x $0.40 = $1.30
-    _run(runner, tmp_path, harness,
-         _watch(events, _caps(overall={"worker": 1.0}),
-                prior={"overall": {"worker": 0.1}}))
-    assert len(events) == 1
-    event = events[0]
-    assert event["type"] == "spend.interrupted"
-    assert event["hat"] == "worker" and event["level"] == "overall"
-    assert event["cap"] == 1.0
-    assert event["spend"] == pytest.approx(1.3)
-    assert event["overshoot"] == pytest.approx(0.3)
-
-
-@pytest.mark.parametrize("harness", HARNESSES)
-def test_a_per_approach_and_a_total_cap_interrupt_with_their_own_level_and_hat(
-        tmp_path, harness):
-    stream = _stream(harness, 4, claim_last=False)
-    events: list[dict] = []
-    runner = _runner(harness, tmp_path, _fake_wrapper(tmp_path, stream, linger=True))
-    _run(runner, tmp_path, harness,
-         _watch(events, _caps(per_approach={"total": 1.0}),
-                prior={"per_approach": {"total": 0.5}}))
-    (event,) = events
-    assert (event["hat"], event["level"], event["cap"]) == ("total", "per_approach", 1.0)
-    assert event["spend"] == pytest.approx(1.3)
-    assert event["overshoot"] == pytest.approx(0.3)
+        fake_spawn, tmp_path, harness, checkpoint):
+    # (checkpoint, caps, prior spend, expected (hat, level, cap, spend, overshoot))
+    cases = [
+        # $0.10 of the worker's cap is already spent: $0.10 + 3 x $0.40 = $1.30
+        ("an overall hat cap", _caps(overall={"worker": 1.0}),
+         {"overall": {"worker": 0.1}}, ("worker", "overall", 1.0, 1.3, 0.3)),
+        ("a per-approach total cap", _caps(per_approach={"total": 1.0}),
+         {"per_approach": {"total": 0.5}}, ("total", "per_approach", 1.0, 1.3, 0.3)),
+    ]
+    for name, caps, prior, (hat, level, cap, spend, overshoot) in cases:
+        with checkpoint(name):
+            runner = _runner(harness, tmp_path, fake_spawn.wrapper(
+                _stream(harness, 4, claim_last=False), linger=True))
+            events: list[dict] = []
+            _run(runner, tmp_path, harness, _watch(events, caps, prior=prior))
+            assert len(events) == 1, events
+            event = events[0]
+            assert event["type"] == "spend.interrupted"
+            assert (event["hat"], event["level"], event["cap"]) == (hat, level, cap)
+            assert event["spend"] == pytest.approx(spend)
+            assert event["overshoot"] == pytest.approx(overshoot)
 
 
 # -- a stream that stays under the cap ----------------------------------------
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_a_stream_under_the_cap_runs_to_its_end_with_an_unchanged_result(
-        tmp_path, harness):
+        fake_spawn, tmp_path, harness):
     stream = _stream(harness, 2, claim_last=True)
-    wrapper = _fake_wrapper(tmp_path, stream, linger=False)
+    wrapper = fake_spawn.wrapper(stream, linger=False)
 
     bare = _run(_runner(harness, tmp_path, wrapper), tmp_path, harness)
     events: list[dict] = []
@@ -193,6 +282,8 @@ def test_a_stream_under_the_cap_runs_to_its_end_with_an_unchanged_result(
     assert watched.final_text == bare.final_text and watched.final_text.endswith(COMPLETE)
     assert watched.usage == bare.usage and watched.usage["output"] == 200_000
     assert (tmp_path / "ws" / "worker-file.txt").exists()
+    # both children ran to their own end: the runner signalled neither
+    assert [c.signals for c in fake_spawn.children] == [[], []]
 
 
 # -- the running cost -------------------------------------------------------------
@@ -339,18 +430,19 @@ def test_a_cost_only_worker_interrupt_is_charged_and_never_retried_as_an_outage(
 
 
 def test_a_real_pi_cut_on_dollars_alone_is_classified_as_reaching_the_model(
-        tmp_path):
+        fake_spawn, tmp_path):
     # pi quotes `usage.cost.total` with no token counts; the real watch still
     # crosses the reflect cap, and the classifier every retry wrapper reads
     # scores that cut as having reached the model, never as an infra outage
     stream = [{"type": "message_end", "message": {
         "role": "assistant", "content": [{"type": "text", "text": f"m{i}"}],
         "usage": {"cost": {"total": 0.5}}}} for i in range(4)]
-    runner = _runner("pi", tmp_path, _fake_wrapper(tmp_path, stream, linger=True))
+    runner = _runner("pi", tmp_path, fake_spawn.wrapper(stream, linger=True))
     events: list[dict] = []
     result = _run(runner, tmp_path, "pi",
                   _watch(events, _caps(overall={"reflect": 1.0}), hat="reflect"))
     assert result.spend_interrupted is True
+    assert [c.signals for c in fake_spawn.children] == [[signal.SIGINT]]
     assert result.usage["totalTokens"] == 0
     assert result.usage["costUSD"] == pytest.approx(1.0)
     (interrupted,) = [e for e in events if e["type"] == "spend.interrupted"]

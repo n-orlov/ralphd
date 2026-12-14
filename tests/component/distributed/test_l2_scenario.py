@@ -188,26 +188,11 @@ def test_the_scenario_submits_a_job_that_requires_its_own_label_and_repo(rig, mo
     assert spec["engine"]["scenario"] == scenario_text("happy")
     assert args[args.index("--deadline") + 1] == "33"
     assert second[1][second[1].index("--deadline") + 1] == "7"
-
-
-def test_the_label_is_added_before_the_submit_and_removed_after(rig):
-    daemon, stack = rig
-    with stack.scenario() as sc:
-        sc.submit("happy")
+    # the label is added before the first submit and removed after the last
     order = [(c["sub"][0], c["sub"][2] if c["sub"][0] == "labels" else "")
              for c in daemon.calls if c["kind"] == "l2client"
              and c["sub"][0] in ("labels", "submit")]
-    assert order == [("labels", "--add"), ("submit", ""), ("labels", "--remove")]
-
-
-def test_the_shipped_scenario_files_name_their_expected_state():
-    import yaml
-    want = {"happy": "succeeded", "agent-fail": "failed", "agent-hang": "timeout"}
-    for name, state in want.items():
-        doc = yaml.safe_load((SCENARIOS / f"{name}.yaml").read_text())
-        assert doc["expect"]["state"] == state
-        from ralphd.testing.mockagent import dsl
-        assert dsl.load(str(SCENARIOS / f"{name}.yaml")).name == name
+    assert order == [("labels", "--add"), ("submit", ""), ("submit", ""), ("labels", "--remove")]
 
 
 # ---- one packaged scenario namespace (PRD B.1, DoD 2) ------------------------------------------
@@ -220,13 +205,18 @@ def _l1_text(name):
     return dsl.resolve(name).read_text()
 
 
-def test_one_packaged_name_resolves_to_the_same_definition_through_both_entry_points():
+@pytest.mark.parametrize(("name", "state"), [
+    ("happy", "succeeded"), ("agent-fail", "failed"), ("agent-hang", "timeout")])
+def test_one_packaged_name_resolves_to_the_same_definition_through_both_entry_points(name, state):
+    import yaml
     from ralphd.testing.mockagent import dsl
-    for name in SHIPPED_L2_NAMES:
-        assert scenario_text(name) == _l1_text(name)
-        assert dsl.resolve(name) == SCENARIOS / f"{name}.yaml"
-        assert name in dsl.list_scenarios()
-        assert dsl.load(name).name == name
+    assert scenario_text(name) == _l1_text(name)
+    assert dsl.resolve(name) == SCENARIOS / f"{name}.yaml"
+    assert name in dsl.list_scenarios()
+    assert dsl.load(name).name == name
+    doc = yaml.safe_load((SCENARIOS / f"{name}.yaml").read_text())
+    assert doc["expect"]["state"] == state, "the shipped file names its expected state"
+    assert dsl.load(str(SCENARIOS / f"{name}.yaml")).name == name
 
 
 def test_the_l2_adapter_reads_the_directory_mockagent_lists_and_no_other():
@@ -242,14 +232,12 @@ def test_the_l2_adapter_reads_the_directory_mockagent_lists_and_no_other():
     assert set(SHIPPED_L2_NAMES) <= set(listed)
 
 
-def test_an_l1_hat_scenario_resolves_through_the_l2_adapter_and_a_yaml_suffix_works_in_both():
+def test_a_hat_scenario_a_yaml_suffix_and_a_path_read_alike_and_an_unknown_name_fails_in_both(
+        tmp_path):
+    from ralphd.testing.mockagent import dsl
     for name in ("hat-worker", "hat-review"):
         assert scenario_text(name) == _l1_text(name)
     assert scenario_text("happy.yaml") == scenario_text("happy") == _l1_text("happy.yaml")
-
-
-def test_a_path_is_read_the_same_way_by_both_entry_points_and_an_unknown_name_fails_in_both(tmp_path):
-    from ralphd.testing.mockagent import dsl
     mine = tmp_path / "mine.yaml"
     mine.write_text("name: mine\nexpect: {state: succeeded}\nphases: {}\n")
     assert scenario_text(mine) == _l1_text(str(mine)) == mine.read_text()
@@ -283,30 +271,26 @@ def test_a_fault_is_put_on_the_scenarios_own_route_only(rig):
     assert {r["mode"] for r in daemon.routes.values()} == {"pass"}, "a route is released on exit"
 
 
-def test_each_scenario_has_its_own_route_port(rig):
+def test_each_scenario_has_its_own_route_port_and_an_unknown_fault_mode_is_refused(rig):
     daemon, stack = rig
     with stack.scenario() as a, stack.scenario() as b:
         assert a.route()["port"] != b.route()["port"]
         assert a.route() is a.route()
+        with pytest.raises(ValueError):
+            a.fault("gremlins")
 
 
-def test_an_unknown_fault_mode_is_refused(rig):
-    with rig[1].scenario() as sc, pytest.raises(ValueError):
-        sc.fault("gremlins")
 
 
 # ---- concurrency -------------------------------------------------------------------------------
-def test_the_bound_is_read_from_the_environment_and_defaults_to_eight():
+def test_the_bound_is_read_from_the_environment_and_defaults_to_eight(tmp_path, monkeypatch):
     assert l2.concurrency_from_env({}) == 8
     assert l2.concurrency_from_env({"RALPHD_L2_CONCURRENCY": "3"}) == 3
     for bad in ("0", "-1", "many"):
         with pytest.raises(ValueError):
             l2.concurrency_from_env({"RALPHD_L2_CONCURRENCY": bad})
-
-
-def test_a_stack_reads_its_bound_from_the_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("RALPHD_L2_CONCURRENCY", "5")
-    assert make_stack(tmp_path)[1].concurrency == 5
+    assert make_stack(tmp_path)[1].concurrency == 5, "a stack reads its bound from the environment"
     monkeypatch.delenv("RALPHD_L2_CONCURRENCY")
     assert make_stack(tmp_path)[1].concurrency == 8
 
@@ -352,33 +336,41 @@ def plant(daemon: FakeDaemon, sc, *, event_ids=None, repo_ids=None, worker=None)
     daemon.git_logs[sc.repo] = "".join(f"{i}: task 001\n" for i in (repo_ids or [sc.id]))
 
 
-def test_two_scenarios_that_kept_to_themselves_show_no_crosstalk(rig):
+def _kept_to_themselves(daemon, a, b):
+    plant(daemon, a)
+    plant(daemon, b)
+    return []
+
+
+def _foreign_ids_and_a_wrong_worker(daemon, a, b):
+    plant(daemon, a, event_ids=[a.id, b.id])
+    plant(daemon, b, repo_ids=[b.id, a.id], worker=a.worker)
+    return [(f"{a.id}: events name", b.id), (f"{b.id}: repo names", a.id),
+            (f"{b.id}: ran on {a.worker}", "")]
+
+
+def _a_label_held_on_a_foreign_worker(daemon, a, b):
+    plant(daemon, a)
+    plant(daemon, b)
+    daemon.worker_labels[a.worker].add(b.ns)
+    return [(f"{a.id}: {a.worker} holds", b.ns)]
+
+
+@pytest.mark.parametrize("case", [
+    pytest.param(_kept_to_themselves, id="scenarios-that-kept-to-themselves-show-none"),
+    pytest.param(_foreign_ids_and_a_wrong_worker,
+                 id="a-foreign-run-id-in-events-or-the-repo-and-a-wrong-worker"),
+    pytest.param(_a_label_held_on_a_foreign_worker, id="a-label-held-by-a-foreign-worker"),
+])
+def test_crosstalk_is_named_exactly_when_scenarios_touched_each_other(rig, case):
     daemon, stack = rig
     with stack.scenario() as a, stack.scenario() as b:
-        plant(daemon, a)
-        plant(daemon, b)
-        assert stack.crosstalk([a, b]) == []
-
-
-def test_crosstalk_names_a_foreign_run_id_in_events_or_the_repo_and_a_wrong_worker(rig):
-    daemon, stack = rig
-    with stack.scenario() as a, stack.scenario() as b:
-        plant(daemon, a, event_ids=[a.id, b.id])
-        plant(daemon, b, repo_ids=[b.id, a.id], worker=a.worker)
-        problems = "\n".join(stack.crosstalk([a, b]))
-        assert f"{a.id}: events name" in problems and b.id in problems
-        assert f"{b.id}: repo names" in problems
-        assert f"{b.id}: ran on {a.worker}" in problems
-
-
-def test_crosstalk_names_a_label_a_worker_holds_for_a_scenario_not_placed_on_it(rig):
-    daemon, stack = rig
-    with stack.scenario() as a, stack.scenario() as b:
-        plant(daemon, a)
-        plant(daemon, b)
-        daemon.worker_labels[a.worker].add(b.ns)
+        expected = case(daemon, a, b)
         problems = stack.crosstalk([a, b])
-        assert any(f"{a.id}: {a.worker} holds" in p for p in problems), problems
+        assert bool(problems) == bool(expected), problems
+        text = "\n".join(problems)
+        for line, detail in expected:
+            assert line in text and detail in text, (line, problems)
 
 
 # ---- install-variant workers -------------------------------------------------------------------
@@ -406,35 +398,17 @@ def test_a_variant_worker_is_labelled_built_from_its_own_image_and_removed_by_id
                                                       "volumes": []}
 
 
-def test_a_variant_worker_is_removed_when_its_test_fails(tmp_path):
+def test_a_variant_worker_is_removed_when_its_test_fails_and_an_unknown_variant_is_refused(
+        tmp_path):
     daemon, stack = make_stack(tmp_path)
     stack.start()
     before = len(daemon.objects())
     with pytest.raises(RuntimeError), stack.variant_worker("pipuser"):
         raise RuntimeError("the test failed")
     assert len(daemon.objects()) == before
-    stack.down()
-
-
-def test_an_unknown_variant_is_refused(tmp_path):
-    daemon, stack = make_stack(tmp_path)
     with pytest.raises(ValueError), stack.variant_worker("conda"):
         pass
-
-
-def test_the_variants_are_built_from_the_wheel_and_not_planned_with_the_stack(tmp_path):
-    daemon, stack = make_stack(tmp_path)
-    assert set(stack.images.planned) == {"controller", "worker", "cli", "git",
-                                         "base-controller", "base-worker", "base-cli"}
-    stack.images.plan_role("worker-pipx")
-    stack.images.plan_role("worker-pipuser")
-    for role in ("worker-pipx", "worker-pipuser"):
-        ctx = stack.images.planned[role].ctx
-        assert list((ctx / "wheels").glob("ralphd-*.whl")), role
-        assert (ctx / "Dockerfile").read_text().count("/tmp/wheels/ralphd-") >= 1
-    base = {r: stack.images.planned[f"base-{r}"].base for r in ("worker-pipx", "worker-pipuser")}
-    assert base["worker-pipx"].startswith("python:3.12-slim@")
-    assert base["worker-pipuser"].startswith("python:3.11-slim@"), "the Python floor"
+    stack.down()
 
 
 def test_each_of_the_six_variants_has_an_image_from_the_wheel_and_one_e2e_node(tmp_path):
@@ -446,6 +420,9 @@ def test_each_of_the_six_variants_has_an_image_from_the_wheel_and_one_e2e_node(t
 
     assert set(VARIANTS) == {"pipx", "pipuser", "uvtool", "venv", "jobimage", "selfdev"}
     daemon, stack = make_stack(tmp_path)
+    assert set(stack.images.planned) == {"controller", "worker", "cli", "git",
+                                         "base-controller", "base-worker", "base-cli"}, (
+        "the variants are not planned with the stack")
     for i, base in enumerate(sorted(set(VARIANT_BASES.values()) - set(daemon.bases))):
         daemon.bases[base] = "sha256:" + f"{i + 1:x}" * 64
     e2e = Path(__file__).resolve().parents[2] / "e2e"
@@ -462,6 +439,9 @@ def test_each_of_the_six_variants_has_an_image_from_the_wheel_and_one_e2e_node(t
         assert len(re.findall(rf'variant_worker\("{variant}"\)', nodes)) == 1, variant
         m = re.match(r"python:(\d+\.\d+)", VARIANT_BASES[variant])
         pythons.add(m.group(1) if m else "distribution")
+    assert stack.images.planned["base-worker-pipx"].base.startswith("python:3.12-slim@")
+    assert stack.images.planned["base-worker-pipuser"].base.startswith(
+        "python:3.11-slim@"), "the Python floor"
     # the floor and the newest supported Python, and the self-dev host's own interpreter
     assert {"3.11", "3.14"} <= pythons and "distribution" in pythons, pythons
 

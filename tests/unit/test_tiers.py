@@ -20,6 +20,9 @@ import pytest
 from ralphd.engine import tiers as T
 from ralphd.engine import transitions as tr
 from ralphd.engine.config import HatBundle, JobConfig, MODEL_HATS
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.7")
 
 
 # ---------------------------------------------------------------------------

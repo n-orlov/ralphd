@@ -36,9 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import stat
-import sys
-import time
+import signal
 import zlib
 
 import pytest
@@ -46,6 +44,7 @@ import pytest
 from ralphd import render_index
 from ralphd.cli import ui_server
 from ralphd.cli.log_render import new_render_state, render_to_lines
+from ralphd.engine import runner as runner_mod
 from ralphd.engine.runner import PiRunner
 from ralphd.log_merge import OUTPUT_FILENAME, merged_lines
 from tests.component.hub.test_log_merge_bounded_reads import (
@@ -197,49 +196,120 @@ class TestCompactOnDiskEncoding:
         assert render_index.load_index(itdir) is None, damage
 
 
-def _fake_pi_emits_then_hangs(tmp_path, n: int):
-    """A `pi` stand-in that streams `n` distinct, recognized NDJSON events
-    -- comfortably more than `render_index.LIVE_FLUSH_EVERY_LINES` -- and
-    then hangs forever, never closing its own stdout. Stands in for the
-    real shape task 012's own criterion 3 needs: an iteration that is
-    genuinely still RUNNING (never reaches EOF on its own) when a reader
-    looks at its render index."""
-    script = tmp_path / "fake-pi-emits-then-hangs"
-    lines = "\n".join(
-        "echo '{\"type\": \"message_update\", \"assistantMessageEvent\": "
-        "{\"type\": \"text_delta\", \"delta\": \"x\"}}'"
-        for _ in range(n))
-    script.write_text(f"#!/bin/sh\ncat >/dev/null\n{lines}\nexec sleep 9999\n")
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
-    return script
+class _FedStdout(asyncio.StreamReader):
+    """The fake child's stdout: the test feeds it lines, and `hungry` is set
+    each time the runner's pump has read every line fed so far and asks for
+    the next one -- the moment everything fed is on disk and in the index's
+    writer, an event and not a clock reading."""
+
+    def __init__(self):
+        super().__init__(limit=runner_mod.STREAM_LIMIT)
+        self.hungry = asyncio.Event()
+        self._fed = 0
+        self._read = 0
+
+    def feed_lines(self, events) -> None:
+        self.hungry.clear()
+        for event in events:
+            self._fed += 1
+            self.feed_data(json.dumps(event).encode() + b"\n")
+
+    async def readline(self) -> bytes:
+        if self._read == self._fed and not self.at_eof():
+            self.hungry.set()
+        line = await super().readline()
+        if line:
+            self._read += 1
+        return line
 
 
-def _run_and_peek_mid_flight(tmp_path, itdir, transcript, script,
-                              poll_predicate):
-    """Start `PiRunner.run` against `script` (which never exits on its
-    own), poll `render_index.load_index(itdir)` until `poll_predicate`
-    accepts it or a bound is hit, then cancel the still-running call and
-    let `PiRunner.run`'s own `finally` clean up the child -- never letting
-    the fake pi's own hang, or the runner's ordinary SIGINT/grace/SIGKILL
-    sequence, cost this test any real wall-clock time. Returns the index
-    dict observed while `PiRunner.run` had NOT yet returned -- i.e.
-    genuinely mid-iteration, never a post-hoc rebuild after the fact."""
-    runner = PiRunner(workspace=tmp_path, pi_bin=str(script))
+class _FakePi:
+    """In-process stand-in for the `pi` child `PiRunner.run` spawns: enough of
+    `asyncio.subprocess.Process` for `_run_child`. The test streams its stdout
+    (`stdout.feed_lines`); it never exits by itself while the test holds it,
+    so the iteration is genuinely still running when the test looks, until
+    `exit()` or a signal from the runner's kill helper ends it."""
+
+    pid = 4_100_000
+
+    def __init__(self):
+        self.returncode: int | None = None
+        self.stdin = self
+        self.stdout = _FedStdout()
+        self._exited = asyncio.Event()
+
+    def write(self, data: bytes) -> None:
+        pass
+
+    def write_eof(self) -> None:
+        pass
+
+    def exit(self, code: int) -> None:
+        if self.returncode is None:
+            self.returncode = code
+            self.stdout.feed_eof()
+            self._exited.set()
+
+    def kill(self) -> None:
+        self.exit(-signal.SIGKILL)
+
+    async def wait(self) -> int:
+        await self._exited.wait()
+        return self.returncode
+
+
+def _runner_over_a_fake_pi(tmp_path, monkeypatch, workspace):
+    """A `PiRunner` whose spawn is answered by a fresh `_FakePi` (`children`
+    lists each one) and whose kill helper signals that child: no OS process,
+    no OS signal and no clock."""
+    children: list[_FakePi] = []
+
+    async def spawn(*cmd, **_kw):
+        children.append(_FakePi())
+        return children[-1]
+
+    def kill_child(pid, sig):
+        for child in children:
+            if child.pid == pid and child.returncode is None:
+                child.exit(-sig)
+                return
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(runner_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(runner_mod, "_kill_child", kill_child)
+    return PiRunner(workspace=workspace, pi_bin=str(tmp_path / "fake-pi")), children
+
+
+_DELTA = {"type": "message_update",
+          "assistantMessageEvent": {"type": "text_delta", "delta": "x"}}
+
+
+def _run_and_peek_mid_flight(tmp_path, monkeypatch, itdir, transcript, n):
+    """Start `PiRunner.run` against a fake pi that streams `n` distinct,
+    recognized NDJSON events -- comfortably more than
+    `render_index.LIVE_FLUSH_EVERY_LINES` -- and then stays running, never
+    closing its stdout: an iteration that is genuinely still RUNNING when a
+    reader looks at its render index. Once the pump has taken every line,
+    read `render_index.load_index(itdir)`, then cancel the still-running
+    call and let `PiRunner.run`'s own `finally` kill the child. Returns the
+    index read while `PiRunner.run` had NOT yet returned -- genuinely
+    mid-iteration, never a post-hoc rebuild after the fact."""
+    runner, children = _runner_over_a_fake_pi(tmp_path, monkeypatch, tmp_path)
 
     async def go():
         task = asyncio.ensure_future(
             runner.run("prompt", transcript, timeout_s=60))
-        seen = None
-        for _ in range(500):
-            await asyncio.sleep(0.01)
-            index = render_index.load_index(itdir)
-            if index is not None and poll_predicate(index):
-                seen = index
-                break
+        while not children:
+            await asyncio.sleep(0)
+        child = children[0]
+        child.stdout.feed_lines([_DELTA] * n)
+        await child.stdout.hungry.wait()
+        seen = render_index.load_index(itdir)
         assert not task.done(), "the runner call must still be mid-flight"
         task.cancel()
         with contextlib.suppress(BaseException):
             await task
+        assert child.returncode == -signal.SIGKILL, "the runner's finally kills the child"
         return seen
 
     return asyncio.run(go())
@@ -253,15 +323,14 @@ class TestWrittenWhileLive:
     iteration (and the whole transcript) is already finished."""
 
     def test_the_index_exists_and_validates_before_the_iteration_ends(
-            self, tmp_path):
+            self, tmp_path, monkeypatch):
         n = render_index.LIVE_FLUSH_EVERY_LINES + 10
-        script = _fake_pi_emits_then_hangs(tmp_path, n)
         itdir = tmp_path / "iterations" / "0001"
         itdir.mkdir(parents=True)
         transcript = itdir / OUTPUT_FILENAME
 
         index = _run_and_peek_mid_flight(
-            tmp_path, itdir, transcript, script, lambda idx: True)
+            tmp_path, monkeypatch, itdir, transcript, n)
 
         assert index is not None, "the live-written index must validate"
         actual_size = transcript.stat().st_size
@@ -281,20 +350,19 @@ class TestWrittenWhileLive:
         covered = transcript.read_bytes()[: index["transcriptBytes"]]
         assert index["checkpoints"] == _independent_checkpoints(covered)
 
-    def test_the_uncovered_suffix_is_unindexed_not_invalid(self, tmp_path):
+    def test_the_uncovered_suffix_is_unindexed_not_invalid(self, tmp_path, monkeypatch):
         """PRD C.1's own reader contract: a transcript that has grown past
         what the index covers does not make the index INVALID -- it stays
         a validated index for a shorter prefix, and the difference between
         `transcriptBytes` and the transcript's actual current size is
         exactly the suffix a bounded reader must treat as unindexed."""
         n = render_index.LIVE_FLUSH_EVERY_LINES + 5
-        script = _fake_pi_emits_then_hangs(tmp_path, n)
         itdir = tmp_path / "iterations" / "0001"
         itdir.mkdir(parents=True)
         transcript = itdir / OUTPUT_FILENAME
 
         index = _run_and_peek_mid_flight(
-            tmp_path, itdir, transcript, script, lambda idx: True)
+            tmp_path, monkeypatch, itdir, transcript, n)
 
         assert index is not None
         actual_size = transcript.stat().st_size
@@ -316,43 +384,18 @@ def _said(text):
         {"type": "text", "text": text}]}}
 
 
-def _fake_pi_calls_a_tool_then_waits(tmp_path, pad: int, go):
-    """A `pi` stand-in that starts a tool call, streams `pad` silent ~1 KB
-    lines while that call is still pending -- many live flushes, and well
-    over a megabyte of transcript -- says 'during', then waits for `go` to
-    exist before ending the call, saying 'after' and exiting."""
-    script = tmp_path / "fake-pi-tool-call"
-    events = {
-        "before": _said("before"),
-        "start": {"type": "tool_execution_start", "toolCallId": "call-1",
-                  "toolName": "bash", "args": {"command": "sleep 1"}},
-        "pad": {"type": "message_end", "message": {"content": []},
-                "padding": "x" * 1000},
-        "during": _said("during"),
-        "end": {"type": "tool_execution_end", "toolCallId": "call-1",
-                "toolName": "bash", "isError": False,
-                "result": {"content": [{"type": "text", "text": "ok"}]}},
-        "after": _said("after"),
-    }
-    script.write_text(f"""#!{sys.executable}
-import json, os, sys, time
-E = {events!r}
-sys.stdin.read()
-def emit(ev):
-    sys.stdout.write(json.dumps(ev) + "\\n")
-    sys.stdout.flush()
-emit(E["before"])
-emit(E["start"])
-for _ in range({pad}):
-    emit(E["pad"])
-emit(E["during"])
-while not os.path.exists({str(go)!r}):
-    time.sleep(0.01)
-emit(E["end"])
-emit(E["after"])
-""")
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
-    return script
+_TOOL_CALL = {
+    "before": _said("before"),
+    "start": {"type": "tool_execution_start", "toolCallId": "call-1",
+              "toolName": "bash", "args": {"command": "sleep 1"}},
+    "pad": {"type": "message_end", "message": {"content": []},
+            "padding": "x" * 1000},
+    "during": _said("during"),
+    "end": {"type": "tool_execution_end", "toolCallId": "call-1",
+            "toolName": "bash", "isError": False,
+            "result": {"content": [{"type": "text", "text": "ok"}]}},
+    "after": _said("after"),
+}
 
 
 class TestPendingToolCallAcrossFlushes:
@@ -375,10 +418,9 @@ class TestPendingToolCallAcrossFlushes:
             "approach": 1, "startedAt": "2025-01-01T00:00:00Z",
             "exitCode": None, "error": None, "usage": {"totalTokens": 1}}))
         transcript = itdir / OUTPUT_FILENAME
-        go = tmp_path / "go"
-        script = _fake_pi_calls_a_tool_then_waits(tmp_path, self.PAD, go)
         (tmp_path / "workspace").mkdir()
-        runner = PiRunner(workspace=tmp_path / "workspace", pi_bin=str(script))
+        runner, children = _runner_over_a_fake_pi(
+            tmp_path, monkeypatch, tmp_path / "workspace")
         # The dead-run on-disk surface; both surfaces try the same
         # `render_index.bounded_tail` first.
         monkeypatch.setattr(ui_server, "_proxy_text",
@@ -401,12 +443,18 @@ class TestPendingToolCallAcrossFlushes:
         async def go_run():
             task = asyncio.ensure_future(
                 runner.run("prompt", transcript, timeout_s=120))
-            deadline = time.monotonic() + 60
-            while b"during" not in (transcript.read_bytes()[-200:]
-                                    if transcript.exists() else b""):
-                assert not task.done(), "the fake pi ended early"
-                assert time.monotonic() < deadline, "the fake pi never said 'during'"
-                await asyncio.sleep(0.01)
+            while not children:
+                await asyncio.sleep(0)
+            pi = children[0]
+            # A tool call starts, `PAD` silent ~1 KB lines stream while it is
+            # still pending -- many live flushes, and well over a megabyte of
+            # transcript -- and the fake pi says 'during'.
+            pi.stdout.feed_lines([_TOOL_CALL["before"], _TOOL_CALL["start"],
+                                  *[_TOOL_CALL["pad"]] * self.PAD,
+                                  _TOOL_CALL["during"]])
+            await pi.stdout.hungry.wait()
+            assert not task.done(), "the fake pi ended early"
+            assert b"during" in transcript.read_bytes()[-200:]
             # Mid-iteration, the tool call still pending: the writer has
             # flushed many times since `tool_execution_start`.
             mid = assert_index_valid()
@@ -415,8 +463,10 @@ class TestPendingToolCallAcrossFlushes:
             size = transcript.stat().st_size
             assert size > 1_000_000
             mid_tail = tail_two()
-            go.touch()
-            await asyncio.wait_for(task, 60)
+            # Then the call ends, the fake pi says 'after' and exits.
+            pi.stdout.feed_lines([_TOOL_CALL["end"], _TOOL_CALL["after"]])
+            pi.exit(0)
+            await task
             return mid_tail, size
 
         (mid_bytes, mid_rendered, mid_full), mid_size = asyncio.run(go_run())

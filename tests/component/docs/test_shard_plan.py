@@ -31,6 +31,17 @@ def _load():
 sp = _load()
 
 
+def _load_extended():
+    spec = importlib.util.spec_from_file_location("extended_plan_classes",
+                                                  REPO / "ci" / "extended_plan.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ep = _load_extended()
+
+
 @pytest.fixture(scope="module")
 def recorded():
     """The fixture's per-node seconds, with the module set derived from its class names."""
@@ -343,7 +354,7 @@ def test_a_smaller_target_in_the_environment_re_cuts_the_plan_into_more_shards()
 
 def test_an_explicit_count_in_the_environment_beats_the_target_and_gives_that_many_shards():
     cut = sp.resolve_plan(checked_in_plan(), {"SHARD_COUNT": "3", "SHARD_TARGET_SECONDS": "60"})
-    assert [len(s["shards"]) for s in cut["selections"].values()] == [3, 3, 2]
+    assert [len(s["shards"]) for s in cut["selections"].values()] == [3, 3, 3]
     assert cut["generated_with"]["count_override"] == 3
 
 
@@ -363,7 +374,9 @@ def test_emit_names_one_line_per_shard_with_its_label_parameter_and_docker_flag(
     assert {l[3] for l in lines if l[1] == "e2e-gate"} == {"true"}
     assert {l[2] for l in lines if l[1] in ("unit", "component")} == {"AGENT_LABEL"}
     assert {l[3] for l in lines if l[1] != "e2e-gate"} == {"false"}
-    assert all(len(l) == 5 for l in lines)
+    assert all(len(l) == 6 for l in lines)
+    classes = {shard["id"]: shard["class"] for sel in plan["selections"].values() for shard in sel["shards"]}
+    assert all(l[5] == classes[l[0]] for l in lines)
 
 
 def test_a_shard_spec_is_the_marker_the_docker_flag_and_its_modules():
@@ -388,3 +401,222 @@ def test_the_command_line_prints_the_stage_list_and_a_shards_spec(capsys, monkey
     monkeypatch.setenv("SHARD_COUNT", "2")
     assert sp.main(["--emit"]) == 0
     assert len(capsys.readouterr().out.splitlines()) == 6
+
+
+# --- the class of every shard and lane (PRD C.1) -------------------------------------------------
+
+EXTENDED_PLAN = REPO / "ci" / "extended-plan.json"
+# One module per selection, each a different kind of worker's work: the classes come from the
+# selection and the recorded peaks, never from the module's name.
+CLASS_MEMBERSHIP = {"tests/unit/test_a.py::t": ["unit"],
+                    "tests/component/x/test_b.py::t": ["component"],
+                    "tests/e2e/test_c.py::t": ["e2e", "gate", "docker"]}
+
+
+def class_fixture_plan(module_peaks=None):
+    nodes = sp.select_nodes(CLASS_MEMBERSHIP)
+    return sp.build_plan(nodes, {n: 5.0 for ns in nodes.values() for n in ns},
+                         target=240, count=None, module_peaks=module_peaks)
+
+
+def run_check_cli(planner, monkeypatch, membership, plan_path, flag):
+    monkeypatch.setattr(sp, "collect_markers", lambda: membership)
+    if planner is ep:
+        monkeypatch.setattr(ep.sp, "collect_markers", lambda: membership)
+    return planner.main(["--check", flag, str(plan_path)])
+
+
+def test_both_checked_in_plan_files_pass_each_planners_check(monkeypatch, capsys):
+    membership = tier_layers.collect_membership(REPO)
+    assert run_check_cli(sp, monkeypatch, membership, REPO / "ci" / "shard-plan.json", "--out") == 0
+    assert run_check_cli(ep, monkeypatch, membership, EXTENDED_PLAN, "--plan") == 0
+    capsys.readouterr()
+
+
+def test_every_shard_and_lane_of_the_checked_in_plans_has_a_class():
+    gate = checked_in_plan()
+    extended = json.loads(EXTENDED_PLAN.read_text(encoding="utf-8"))
+    for plan in (gate, extended):
+        assert plan["light_budget"] == sp.LIGHT_BUDGET
+        for name, sel in plan["selections"].items():
+            assert sel["class"] in sp.CLASSES, name
+            assert all(shard["class"] in sp.CLASSES for shard in sel["shards"]), name
+    assert {n: s["class"] for n, s in gate["selections"].items()} == {
+        "unit": "light", "component": "light", "e2e-gate": "docker"}
+    assert {n: s["class"] for n, s in extended["selections"].items()} == {
+        "e2e-ext": "docker", "browser-ext": "light"}
+    assert {lane: v["class"] for lane, v in gate["lanes"].items()}["lint"] == "light"
+
+
+def test_check_exits_non_zero_on_a_plan_with_one_shards_class_removed(
+        tmp_path, monkeypatch, capsys):
+    membership = tier_layers.collect_membership(REPO)
+    plan = checked_in_plan()
+    victim = plan["selections"]["component"]["shards"][0]
+    del victim["class"]
+    path = tmp_path / "gate.json"
+    path.write_text(json.dumps(plan))
+    assert run_check_cli(sp, monkeypatch, membership, path, "--out") == 1
+    assert f"component: shard {victim['id']} has no class" in capsys.readouterr().err
+
+    extended = json.loads(EXTENDED_PLAN.read_text(encoding="utf-8"))
+    victim = extended["selections"]["e2e-ext"]["shards"][0]
+    del victim["class"]
+    path = tmp_path / "extended.json"
+    path.write_text(json.dumps(extended))
+    assert run_check_cli(ep, monkeypatch, membership, path, "--plan") == 1
+    assert f"e2e-ext: shard {victim['id']} has no class" in capsys.readouterr().out
+
+
+def test_check_exits_non_zero_on_a_unit_shard_below_the_light_budget_classed_heavy(
+        tmp_path, monkeypatch, capsys):
+    plan = class_fixture_plan()
+    shard = plan["selections"]["unit"]["shards"][0]
+    assert "peak_memory_mb" not in shard and "peak_cpus" not in shard
+    shard["class"] = "heavy"
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    assert run_check_cli(sp, monkeypatch, CLASS_MEMBERSHIP, path, "--out") == 1
+    assert (f"unit: shard {shard['id']} has class 'heavy', want 'light': its recorded peaks are "
+            "within the light budget") in capsys.readouterr().err
+
+
+def test_a_shard_over_the_light_budget_that_is_not_heavy_fails_the_check():
+    peaks = {"tests/component/x/test_b.py": {"cpus": sp.LIGHT_BUDGET["cpus"] + 1}}
+    plan = class_fixture_plan(peaks)
+    shard = plan["selections"]["component"]["shards"][0]
+    assert shard["class"] == "heavy"
+    shard["class"] = "light"
+    problems = sp.plan_problems(plan, sp.select_nodes(CLASS_MEMBERSHIP))
+    assert problems == [f"component: shard {shard['id']} has class 'light', want 'heavy': "
+                        "its recorded peaks are above the light budget"]
+
+
+def test_a_fixture_e2e_gate_shard_is_classed_docker():
+    plan = class_fixture_plan()
+    assert plan["selections"]["e2e-gate"]["class"] == "docker"
+    assert [s["class"] for s in plan["selections"]["e2e-gate"]["shards"]] == ["docker"]
+    assert [s["class"] for s in plan["selections"]["unit"]["shards"]] == ["light"]
+    assert [s["class"] for s in plan["selections"]["component"]["shards"]] == ["light"]
+    assert sp.plan_problems(plan, sp.select_nodes(CLASS_MEMBERSHIP)) == []
+
+
+def test_a_fixture_shard_whose_recorded_peak_memory_is_above_the_light_budget_is_classed_heavy():
+    over = sp.LIGHT_BUDGET["memory_mb"] + 1
+    peaks = {"tests/unit/test_a.py": {"memory_mb": over, "cpus": 1},
+             "tests/component/x/test_b.py": {"memory_mb": sp.LIGHT_BUDGET["memory_mb"],
+                                              "cpus": sp.LIGHT_BUDGET["cpus"]}}
+    plan = class_fixture_plan(peaks)
+    unit = plan["selections"]["unit"]["shards"][0]
+    assert unit["class"] == "heavy" and unit["peak_memory_mb"] == over
+    # the budget itself is within it: only a peak above it makes a shard heavy
+    assert plan["selections"]["component"]["shards"][0]["class"] == "light"
+    assert sp.plan_problems(plan, sp.select_nodes(CLASS_MEMBERSHIP)) == []
+
+
+# A hair above the budget: a peak is compared exactly as recorded, never rounded into the budget.
+JUST_OVER = {"memory_mb": sp.LIGHT_BUDGET["memory_mb"] + 0.01, "cpus": sp.LIGHT_BUDGET["cpus"] + 0.01}
+
+
+def test_a_peak_a_fraction_above_the_light_budget_makes_a_gate_shard_heavy_through_the_cli(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sp, "collect_markers", lambda: CLASS_MEMBERSHIP)
+    monkeypatch.setenv("SHARD_COUNT", "1")
+    xml = tmp_path / "j.xml"
+    xml.write_text('<testsuites><testsuite><testcase classname="tests.unit.test_a" name="t" '
+                   'time="9" /></testsuite></testsuites>')
+    peaks = tmp_path / "peaks.json"
+    peaks.write_text(json.dumps({"tests/unit/test_a.py": {"memory_mb": JUST_OVER["memory_mb"]},
+                                 "tests/component/x/test_b.py": {"cpus": JUST_OVER["cpus"]}}))
+    out = tmp_path / "plan.json"
+    assert sp.main(["--junit", str(xml), "--peaks", str(peaks), "--out", str(out)]) == 0
+    plan = json.loads(out.read_text())
+    unit = plan["selections"]["unit"]["shards"][0]
+    component = plan["selections"]["component"]["shards"][0]
+    assert unit["peak_memory_mb"] == JUST_OVER["memory_mb"] and unit["class"] == "heavy"
+    assert component["peak_cpus"] == JUST_OVER["cpus"] and component["class"] == "heavy"
+    assert sp.main(["--check", "--out", str(out)]) == 0
+    unit["class"] = "light"
+    out.write_text(json.dumps(plan))
+    assert sp.main(["--check", "--out", str(out)]) == 1
+    assert (f"unit: shard {unit['id']} has class 'light', want 'heavy': its recorded peaks are "
+            "above the light budget") in capsys.readouterr().err
+
+
+def test_a_peak_a_fraction_above_the_light_budget_makes_an_extended_shard_heavy_through_the_cli(
+        tmp_path, monkeypatch, capsys):
+    membership = tier_layers.collect_membership(REPO)
+    monkeypatch.setattr(ep.sp, "collect_markers", lambda: membership)
+    extended = json.loads(EXTENDED_PLAN.read_text(encoding="utf-8"))
+    browser = extended["selections"]["browser-ext"]["shards"][0]["modules"][0]
+    docker = extended["selections"]["e2e-ext"]["shards"][0]["modules"][0]
+    peaks = tmp_path / "peaks.json"
+    peaks.write_text(json.dumps({browser: {"memory_mb": JUST_OVER["memory_mb"]},
+                                 docker: {"cpus": JUST_OVER["cpus"]}}))
+    plan_path = tmp_path / "extended.json"
+    plan_path.write_text(EXTENDED_PLAN.read_text(encoding="utf-8"))
+    assert ep.main(["--plan", str(plan_path), "--out", str(plan_path),
+                    "--peaks", str(peaks)]) == 0
+    plan = json.loads(plan_path.read_text())
+
+    def shard_of(name, module):
+        return next(s for s in plan["selections"][name]["shards"] if module in s["modules"])
+
+    assert shard_of("browser-ext", browser)["peak_memory_mb"] == JUST_OVER["memory_mb"]
+    assert shard_of("browser-ext", browser)["class"] == "heavy"
+    assert shard_of("e2e-ext", docker)["peak_cpus"] == JUST_OVER["cpus"]
+    assert shard_of("e2e-ext", docker)["class"] == "heavy"
+    assert ep.main(["--check", "--plan", str(plan_path)]) == 0
+    shard_of("browser-ext", browser)["class"] = "light"
+    plan_path.write_text(json.dumps(plan))
+    assert ep.main(["--check", "--plan", str(plan_path)]) == 1
+    assert (f"browser-ext: shard {shard_of('browser-ext', browser)['id']} has class 'light', "
+            "want 'heavy': its recorded peaks are above the light budget") in capsys.readouterr().out
+
+
+def test_a_shards_recorded_peaks_are_the_largest_of_its_modules_and_survive_a_re_cut():
+    peaks = {"tests/unit/test_a.py": {"memory_mb": 9000.0}}
+    plan = class_fixture_plan(peaks)
+    assert plan["selections"]["unit"]["module_peaks"] == peaks
+    recut = sp.resolve_plan(plan, {"SHARD_COUNT": "1"})
+    assert recut["selections"]["unit"]["shards"][0]["class"] == "heavy"
+    plan["selections"]["unit"]["shards"][0]["peak_memory_mb"] = 1.0
+    problems = sp.plan_problems(plan, sp.select_nodes(CLASS_MEMBERSHIP))
+    assert any("records peaks" in p for p in problems)
+
+
+def test_a_fixture_extended_plan_classes_docker_selections_docker_and_peaky_shards_heavy():
+    nodes = {"e2e-ext": ["tests/e2e/test_x_docker.py::t"],
+             "browser-ext": ["tests/e2e/test_browser_y.py::t"]}
+    seconds = {"tests/e2e/test_x_docker.py": 10.0, "tests/e2e/test_browser_y.py": 10.0}
+    plan = ep.build_plan(nodes, seconds, source="fixture", root=REPO)
+    assert [s["class"] for s in plan["selections"]["e2e-ext"]["shards"]] == ["docker"]
+    assert [s["class"] for s in plan["selections"]["browser-ext"]["shards"]] == ["light"]
+    peaks = {"tests/e2e/test_browser_y.py": {"memory_mb": sp.LIGHT_BUDGET["memory_mb"] + 1}}
+    heavy = ep.build_plan(nodes, seconds, source="fixture", root=REPO, module_peaks=peaks)
+    assert [s["class"] for s in heavy["selections"]["browser-ext"]["shards"]] == ["heavy"]
+    assert [s["class"] for s in heavy["selections"]["e2e-ext"]["shards"]] == ["docker"]
+
+
+def test_a_recorded_peaks_file_is_validated_and_merged_over_the_plans_own(tmp_path):
+    good = tmp_path / "peaks.json"
+    good.write_text(json.dumps({"tests/unit/test_a.py": {"memory_mb": 5000}}))
+    assert sp.read_peaks(good) == {"tests/unit/test_a.py": {"memory_mb": 5000.0}}
+    for bad in ({"m": {"memory_mb": -1}}, {"m": {"gpus": 1}}, {"m": {}}, ["m"]):
+        good.write_text(json.dumps(bad))
+        with pytest.raises(sp.PlanError):
+            sp.read_peaks(good)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps({"selections": {"unit": {"module_peaks": {
+        "tests/unit/test_a.py": {"cpus": 6.0}}}}}))
+    good.write_text(json.dumps({"tests/unit/test_a.py": {"memory_mb": 5000}}))
+    assert sp.recorded_peaks(plan_file, good) == {
+        "tests/unit/test_a.py": {"cpus": 6.0, "memory_mb": 5000.0}}
+
+
+def test_docs_ci_names_the_shard_classes_and_the_light_budget():
+    text = (REPO / "docs" / "ci.md").read_text(encoding="utf-8")
+    for name in ("light", "docker", "heavy", "mutation"):
+        assert f"`{name}`" in text, name
+    assert "light budget" in text
+    assert "--peaks" in text

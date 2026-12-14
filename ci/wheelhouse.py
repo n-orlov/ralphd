@@ -9,7 +9,7 @@ no network.
     ci/wheelhouse.py install --wheelhouse DIR --venv DIR [--only NAME ...] [--no-project]
 
 The lock is the set of requirement strings the venvs install: pyproject.toml's dependencies,
-its `dev` extra, its build-system requires, and CI_EXTRAS (what the gate adds: coverage). There
+its `dev` extra, its build-system requires, and CI_EXTRAS (what the gate adds: coverage, mutmut). There
 is no lock file in the repository, so the lock hash is the hash of that sorted set plus the
 interpreter's major.minor. A change to the version field or to anything outside those lists
 leaves the hash alone, a changed requirement gives a new one. The architecture is the second
@@ -42,8 +42,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 # What the gate's venvs install beyond pyproject: the coverage plugin the shards run with
-# (pytest-cov brings coverage), and what an editable install of the build backend needs.
-CI_EXTRAS = ("coverage>=7.4", "pytest-cov>=5", "editables")
+# (pytest-cov brings coverage), what an editable install of the build backend needs, and the
+# mutation tool of ci/mutation.py (PRD Decision 2), pinned: its mutant names are the ids that a
+# before and an after run are paired by.
+CI_EXTRAS = ("coverage>=7.4", "pytest-cov>=5", "editables", "mutmut==3.8.1")
 COMPLETE = ".complete"
 
 _ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}

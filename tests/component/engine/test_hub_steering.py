@@ -56,6 +56,7 @@ from tests.component.hub.test_cli_ui import (
     _write_dead_run,
     _write_run_with_api,
 )
+from tests.conftest import wait_hold_entered
 
 ONE = "First message: do <the thing> & keep going.\n"
 TWO = "Second message.\n"
@@ -478,6 +479,9 @@ def test_real_engine_live_then_container_gone_agree(tmp_path, live, ui):
                         "STUB_HOLD_PHASE": "worker", "STUB_HOLD_TIMEOUT_S": "30",
                         "STUB_TASKS": "4"})
     run.wait_api()
+    # The API answers before the loop is in its worker iteration; a steer posted then can meet an
+    # engine still busy starting up. Steer only once the held worker child is provably in flight.
+    assert wait_hold_entered(hold_file) == "worker"
     server = ui(run.registry)
 
     def entries():

@@ -63,10 +63,49 @@ def unscaled_bounds(source: str) -> list[tuple[int, str]]:
     return out
 
 
+# The modules whose fixed waits stopped build 30's hub mutation shards at their clean pass, on a node under one
+# shard's load (`ralphctl ui never printed its port`, a `ralphctl` subprocess timed out after 60 seconds). A
+# mutation shard runs its tests at the shard wait scale (ci/mutation.Jenkinsfile SHARD_WAIT_SCALE), so each of
+# their bounds is scaled like the extended path's (tests/conftest.py's `wait_state` already is). The real
+# `ralphctl ui` process those modules start, `UiServer`, lives in tests/hub_process.py.
+MUTATION_SHARD_WAIT_SOURCES = (
+    "tests/hub_process.py",
+    "tests/component/hub/test_cli_ui.py",
+    "tests/component/hub/test_hub_artifacts.py",
+    "tests/component/hub/test_artifact_browser_js.py",
+    "tests/component/hub/test_hub_approaches.py",
+    "tests/component/hub/test_hub_cost_dialog.py",
+    "tests/component/hub/test_hub_fault_dialog.py",
+    "tests/component/hub/test_hub_iteration_dialog.py",
+    "tests/component/hub/test_hub_run_documents.py",
+    "tests/component/engine/test_steering_consumed_on_success.py",
+    "tests/component/spend/test_tier_cost_breakdown.py",
+)
+
+
 def test_no_extended_path_bound_bypasses_the_wait_scale():
     problems = [f"{p.relative_to(REPO)}:{line}: {text}"
                 for p in extended_path_sources() for line, text in unscaled_bounds(p.read_text())]
     assert not problems, "bounds that bypass the wait scale (wrap them in scaled()):\n" + "\n".join(problems)
+    shard = [f"{rel}:{line}: {text}" for rel in MUTATION_SHARD_WAIT_SOURCES
+             for line, text in unscaled_bounds((REPO / rel).read_text())]
+    assert not shard, "hub waits that ignore RALPHD_TEST_WAIT_SCALE (wrap them in scaled()):\n" + "\n".join(shard)
+    # What the waits come to: the bound the hub's wait for `ralphctl ui` to print its port hands the event
+    # wait, and a `ralphctl` subprocess's bound, are 60 s at scale 1 (the gate is unchanged) and 60 s times the
+    # scale above.
+    code = ("import types\n"
+            "from tests import hub_process as ui\nfrom tests.component.hub import test_hub_artifacts as arts\n"
+            "waited = {}\n"
+            "ui.wait_for_event = lambda check, **kw: waited.update(kw)\n"
+            "server = object.__new__(ui.UiServer)\n"
+            "server.proc = types.SimpleNamespace(stdout=None)\n"
+            "server._read_startup_line()\n"
+            "seen = {}\n"
+            "arts.subprocess = types.SimpleNamespace(run=lambda argv, **kw: seen.update(kw))\n"
+            "arts._ctl(arts.Path('reg'), 'artifacts', 'ls')\n"
+            "print(waited['bound'], seen['timeout'])")
+    assert _in_child(code, "1") == "60.0 60.0"
+    assert _in_child(code, "3") == "180.0 180.0"
 
 
 @pytest.mark.parametrize("source", [
@@ -142,7 +181,7 @@ def test_the_pytest_timeout_bound_follows_the_scale():
 
 
 # --- the runtime backstop: the deadline pytest-timeout resolves, however the mark was spelt ---------
-# The source guard in test_tier_shim_guard.py reads `pytest.mark.timeout(...)` spellings; an alias
+# The source guard in test_collection_timeout_guard.py reads `pytest.mark.timeout(...)` spellings; an alias
 # (`from pytest import mark as m`), a computed attribute or a `pytest.param(marks=...)` reaches the
 # same marker without that spelling. tests/conftest.py's setup report hook asks pytest-timeout itself
 # for the item's settings, so below e2e a node whose effective bound exceeds its lane's (pyproject's
@@ -365,7 +404,7 @@ def test_the_runtime_backstop_judges_an_interval_timer_re_armed_wider_after_the_
 
 @pytest.mark.parametrize("name", sorted(WIDENING_SPELLINGS))
 def test_the_runtime_backstop_fails_a_widened_deadline_below_e2e_however_it_is_spelt(pytester, monkeypatch, name):
-    from tests.component.docs.test_tier_shim_guard import collection_timeout_problems
+    from tests.component.docs.test_collection_timeout_guard import collection_timeout_problems
     _at_scale_one(monkeypatch)
     where = "tests/component/engine/test_planted_widening.py"
     _plant(pytester, where, WIDENING_SPELLINGS[name])

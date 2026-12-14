@@ -74,6 +74,7 @@ from ralphd.cli.log_render import new_render_state, render_to_lines
 from tests.component.engine.test_d1_real_pirunner_active_iteration_reads_within_cap import _fixture_lines
 from tests.component.cli.test_log_render_bounded_tail import _count_transcript_bytes  # noqa: F401 (re-exported via _measured_call)
 from tests.component.hub.test_tail_whole_call_read_bound import _FROZEN_CAP, _measured_call
+from tests.covers import covers
 
 # PRD Q's own canonical fixture, then both of its named silent-prelude
 # depths -- byte-for-byte the same three combinations
@@ -225,6 +226,7 @@ def _assert_bounded_and_exact(tmp_path, monkeypatch, prelude_count, gap_count,
         assert read <= _FROZEN_CAP, (case, read)
 
 
+@covers("SPEC §11.4")
 @pytest.mark.parametrize("collapse", _COLLAPSE_KINDS)
 @pytest.mark.parametrize("surface", ["live", "disk"])
 @pytest.mark.parametrize("index_kind", ["live", "rebuilt"])

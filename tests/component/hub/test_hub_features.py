@@ -38,6 +38,7 @@ from ralphd.engine.state import (
     format_task_trouble,
     task_counts,
 )
+from tests.covers import covers
 
 __all__ = ["UiServer", "ui"]
 
@@ -168,6 +169,7 @@ def test_run_list_writes_nothing_into_the_run_dir(tmp_path):
     assert {p.name: p.stat().st_mtime_ns for p in run_dir.iterdir()} == before
 
 
+@covers("SPEC §11.2")
 def test_run_list_makes_no_http_call_while_rendering(tmp_path, ui):
     """The list's contract: local reads only. A run whose `host.json` points
     at a live API must be listed WITHOUT a single request reaching it (the
@@ -203,6 +205,7 @@ def test_run_list_makes_no_http_call_while_rendering(tmp_path, ui):
 # the payload a real `ralphctl ui` serves
 # --------------------------------------------------------------------------
 
+@covers("SPEC §11.2")
 def test_run_list_row_carries_the_fraction_counts_and_summary(tmp_path, ui):
     reg = tmp_path / "reg"
     _seed_hub_run(reg, "run-mid", tasks_text=json.dumps(MID_PLAN))
@@ -376,6 +379,7 @@ def test_app_js_has_a_tasks_column_between_approach_and_iterations():
     assert "completed" not in code, code
 
 
+@covers("SPEC §11.2")
 def test_the_tasks_column_sorts_on_the_ratio_not_the_rendered_text():
     block = hc_APP_JS.split("const RUN_COLUMNS = [")[1].split("];")[0]
     tasks_col = next(ln for ln in block.splitlines() if '"TASKS"' in ln)
@@ -445,6 +449,7 @@ def test_task_rows_are_clickable_and_keyboard_reachable():
     assert ".task-row" in STYLE_CSS
 
 
+@covers("SPEC §11.5")
 def test_task_dialog_text_uses_text_nodes_only():
     block = hd_APP_JS.split("function taskDialogText(")[1].split("\n// ----")[0]
     for forbidden in ("innerHTML", "html:", "insertAdjacentHTML"):

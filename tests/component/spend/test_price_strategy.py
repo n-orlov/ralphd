@@ -33,7 +33,7 @@ import logging
 
 import pytest
 import yaml
-from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
+from tests.docker_boundary import InProcessCtl as Ctl
 from tests.component.cli.test_cli_resume import _seed_run
 from tests.conftest import LiveRun
 
@@ -45,8 +45,6 @@ from ralphd.engine.config import (
     normalize_price_strategy,
 )
 
-__all__ = ["ctl", "unix_sock"]
-
 
 def _write_job(path, **fields):
     path.write_text("".join(f"{k}: {json.dumps(v)}\n" for k, v in fields.items()))
@@ -54,7 +52,7 @@ def _write_job(path, **fields):
 
 
 def _write_profile(ctl: Ctl, name: str, doc: dict):
-    """An `<registry>/llm-profiles/<name>.yaml` for the stub-docker `Ctl`
+    """An `<registry>/llm-profiles/<name>.yaml` for the in-process `Ctl`
     (test_cli_llm_profiles' richer harness is not needed here -- these tests
     only care about one scalar field)."""
     d = ctl.registry / "llm-profiles"
@@ -332,7 +330,7 @@ def test_resume_replays_the_strategy_the_run_started_with(ctl: Ctl):
     cdir = ctl.registry / "configs" / "tst-ps-resume"
     (ctl.registry / "runs" / "tst-ps-resume" / "status.json").write_text(
         json.dumps({"state": "failed"}))
-    ctl.log.unlink(missing_ok=True)
+    ctl.forget()
     res = ctl.run("resume", "tst-ps-resume")
     assert res.returncode == 0, res.stderr
     # the resumed container mounts the same config dir, and the strategy is

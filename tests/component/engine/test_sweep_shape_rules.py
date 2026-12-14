@@ -121,7 +121,7 @@ def test_new_rule_7_shaped_criterion_passes_lint_proposal():
 def test_old_rule_shaped_criterion_is_refused_by_lint_proposal():
     criteria = (
         "The sweep is launched as `nohup timeout 1100 .venv/bin/python -m "
-        "pytest -q -m fast -n 8 --dist loadfile > /tmp/fast.log 2>&1 &`, "
+        "pytest -q -m unit -n 8 --dist loadfile > /tmp/unit.log 2>&1 &`, "
         "polled every 30 seconds, and nothing else."
     )
     clause = pi._command_form_shape_clause(criteria)

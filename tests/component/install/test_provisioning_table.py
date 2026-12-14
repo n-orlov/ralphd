@@ -14,8 +14,6 @@ import pytest
 from ralphd.cli.ui_server import provisioning_table_cells
 from ralphd.engine.config import MODEL_HATS, JobConfig
 
-pytestmark = pytest.mark.fast
-
 APP_JS = (Path(__file__).resolve().parents[3]
           / "src" / "ralphd" / "cli" / "web" / "app.js")
 WORKER = "anthropic/claude-sonnet-5"

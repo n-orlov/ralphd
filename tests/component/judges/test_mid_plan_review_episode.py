@@ -31,7 +31,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import time as real_time
 from pathlib import Path
 
 import pytest
@@ -41,6 +40,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.event_wait import EXPIRED_DEADLINE, EXPIRED_DEADLINE_EPOCH
 
 
 def _ok(text: str) -> IterationResult:
@@ -272,6 +272,7 @@ def test_an_interrupted_episode_still_spends_the_approachs_one_episode(tmp_path)
     """
     sup, run, root = _worker_supervisor(tmp_path, mid_plan_review=True)
     marker_at_dispatch: dict = {}
+    dispatched = asyncio.Event()
 
     async def _interrupted_mid_dispatch(s, prompt=""):
         # Read the marker from inside the dispatch itself, then hang until
@@ -279,7 +280,8 @@ def test_an_interrupted_episode_still_spends_the_approachs_one_episode(tmp_path)
         # in flight when the process dies.
         marker_at_dispatch["value"] = (
             s.run.read_status().get("midPlanReviewEpisodes"))
-        await asyncio.sleep(3600)
+        dispatched.set()
+        await asyncio.Event().wait()
         raise AssertionError("the dispatch was never cancelled")
 
     agent = _ScriptedAgent({
@@ -293,11 +295,9 @@ def test_an_interrupted_episode_still_spends_the_approachs_one_episode(tmp_path)
     async def _dispatch_then_cancel() -> None:
         episode = asyncio.ensure_future(
             sup._maybe_run_mid_plan_review_episode())
-        for _ in range(2000):
-            if "value" in marker_at_dispatch:
-                break
-            await asyncio.sleep(0.005)
-        else:  # pragma: no cover - the dispatch never happened
+        await asyncio.wait({episode, asyncio.ensure_future(dispatched.wait())},
+                           return_when=asyncio.FIRST_COMPLETED)
+        if not dispatched.is_set():  # pragma: no cover - the dispatch never happened
             episode.cancel()
             raise AssertionError("the review dispatch never started")
         episode.cancel()
@@ -378,8 +378,8 @@ def test_no_mid_plan_review_episode_starts_at_an_already_expired_boundary(
             # `set_job_deadline`/`_extend_deadline_by` always move, and
             # squarely into the past -- from INSIDE the worker iteration
             # `_step_worker` already dispatched.
-            s.deadline = real_time.monotonic() - 1.0
-            s._deadline_epoch = real_time.time() - 1.0
+            s.deadline = EXPIRED_DEADLINE
+            s._deadline_epoch = EXPIRED_DEADLINE_EPOCH
         return _no_verdict(s, prompt)
 
     agent = _ScriptedAgent({

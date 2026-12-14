@@ -39,11 +39,11 @@ avoids that trap entirely.
 Two node ids apply the rule and pin its answer:
 
 * `test_the_cli_scope_process_boundary_is_exactly_the_named_allowlist` --
-  the `tests/test_cli*.py` family (the one requirement 7 converts to
+  the `test_cli*.py` family (the one requirement 7 converts to
   in-process `main()` + capsys) against `CLI_SCOPE_ALLOWLIST` below, at
   most 8 entries per the PRD's cap on requirement F.
 * `test_the_tree_wide_process_boundary_is_exactly_the_named_allowlist` --
-  every `tests/test_*.py` module against `TREE_WIDE_ALLOWLIST` below; every
+  every `test_*.py` module of the tree against `TREE_WIDE_ALLOWLIST` below; every
   member of `CLI_SCOPE_ALLOWLIST` is also a member of this one, plus the
   modules elsewhere in the tree whose own subject is a real subprocess
   contract (`docs/test-suite-audit.md`'s requirement-7 section names each
@@ -59,6 +59,7 @@ while the same source with one `subprocess.run([str(RALPHCTL)])` added is.
 from __future__ import annotations
 
 import ast
+import functools
 import glob
 import os
 from pathlib import Path
@@ -67,18 +68,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_DIR = REPO_ROOT / "tests"
 
 # The four members ruled legitimate boundary modules by operator ruling
-# (task 001, steer 009 section 4) plus the two task 004 left at the
+# (task 001, steer 009 section 4) plus the one task 004 left at the
 # boundary on purpose: test_cli_logs_resumed_run.py (a real streaming
-# follow across an engine resume) and test_cli_ui.py (hosts the `UiServer`
-# class ~15 external modules construct directly for real subprocess
-# coverage).
+# follow across an engine resume). test_cli_ui.py left it when its tests
+# moved onto the in-process hub (`hub_ui`); the real-process `UiServer` it
+# re-exports lives in tests/hub_process.py, which is not a test module.
 CLI_SCOPE_ALLOWLIST = frozenset({
     "test_cli_logs_pty_termios.py",
     "test_cli_logs_signal.py",
     "test_cli_watch_resumed_run.py",
     "test_cli_logs_follow_liveness.py",
     "test_cli_logs_resumed_run.py",
-    "test_cli_ui.py",
 })
 
 # Every CLI_SCOPE_ALLOWLIST member, plus the modules elsewhere in the tree
@@ -95,28 +95,28 @@ TREE_WIDE_ALLOWLIST = CLI_SCOPE_ALLOWLIST | frozenset({
     "test_docs_semantics.py",
     "test_durations.py",
     "test_engine_child_import_path.py",
+    # The two modules that lived under tests/flows/, which this scan never read: each runs a
+    # real `ralphctl` for its own subject.
+    "test_flow_budget_deadline_grace.py",
+    "test_flow_steer.py",
     "test_hub_artifacts.py",
     "test_hub_cost_dialog.py",
-    "test_hub_delete.py",
+    "test_hub_delete_docker.py",
     "test_hub_fault_dialog.py",
     "test_hub_iteration_dialog.py",
     "test_hub_rule_roundtrip.py",
     "test_hub_run_documents.py",
     "test_hub_steer_roundtrip.py",
-    "test_image_build.py",
-    "test_image_packaged_inputs.py",
     "test_image_recorded.py",
     "test_no_transcript_message.py",
     "test_operator_ruling.py",
     "test_reflect_tombstone_cleared.py",
-    "test_rm_force_finishing_docs.py",
     "test_sibling_cleanup_job_safe.py",
-    "test_spec_cli_surface.py",
+    "test_command_surface.py",
     "test_status_health_infra_wait.py",
     "test_status_max_approaches.py",
     "test_steering_consumed_on_success.py",
     "test_tasks_stale_cli.py",
-    "test_tier_cost_breakdown.py",
 })
 
 
@@ -173,8 +173,15 @@ def _ralphctl_argv_lines(tree: ast.Module) -> list[int]:
 
 
 def _spawns(path: Path) -> list[str]:
-    """Reasons `path`'s OWN source spawns a real ralphctl process, or []."""
-    return _spawn_reasons(ast.parse(path.read_text(), str(path)))
+    """Reasons `path`'s OWN source spawns a real ralphctl process, or [].
+
+    Both signals need the module to name `ralphctl` (a `.ralphctl(...)` call) or `RALPHCTL` (the
+    resolved path) in its text, so a module that names neither is never parsed: the scan reads
+    every test module of the tree and the parse of the rest is what made it slow."""
+    text = path.read_text()
+    if "ralphctl" not in text and "RALPHCTL" not in text:
+        return []
+    return _spawn_reasons(ast.parse(text, str(path)))
 
 
 def _spawn_reasons(tree: ast.Module) -> list[str]:
@@ -194,27 +201,17 @@ def _spawn_reasons(tree: ast.Module) -> list[str]:
     return why
 
 
-def _flat_launch_modules(pattern: str) -> list[str]:
-    """The `tests/<pattern>` modules of the launch tree, where they live now:
-    the ones still at the top of tests/ and the ones the rename map moved into
-    a layer directory (modules added under a layer since do not count)."""
-    import fnmatch
-
-    from tests import tier_layers
-    found = glob.glob(str(TESTS_DIR / pattern))
-    rename_map = tier_layers.load_rename_map(TESTS_DIR.parent)
-    for old, new in rename_map.items():
-        if (old.startswith("tests/test_") and old.count("/") == 1 and "::" not in new
-                and fnmatch.fnmatch(os.path.basename(old), pattern)):
-            found.append(str(TESTS_DIR.parent / new))
-    return found
+def _modules_matching(pattern: str) -> list[str]:
+    """Every `<pattern>` test module of the tree, wherever its layer directory is."""
+    return glob.glob(str(TESTS_DIR / "**" / pattern), recursive=True)
 
 
+@functools.cache
 def _boundary_set(pattern: str) -> dict[str, list[str]]:
     """{module basename: reasons} for every module matching `pattern` under
     tests/ whose own source spawns a real ralphctl process."""
     out: dict[str, list[str]] = {}
-    for p in sorted(_flat_launch_modules(pattern)):
+    for p in sorted(_modules_matching(pattern)):
         why = _spawns(Path(p))
         if why:
             out[os.path.basename(p)] = why
@@ -231,7 +228,7 @@ def test_the_cli_scope_process_boundary_is_exactly_the_named_allowlist() -> None
 
 
 def test_mutating_the_cli_scope_allowlist_fails_the_check() -> None:
-    mutated = frozenset(CLI_SCOPE_ALLOWLIST - {"test_cli_ui.py"})
+    mutated = frozenset(CLI_SCOPE_ALLOWLIST - {"test_cli_logs_resumed_run.py"})
     derived = set(_boundary_set("test_cli*.py"))
     assert derived != mutated, (
         "a locally shrunk copy of the CLI-scope allowlist must not still "
