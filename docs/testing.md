@@ -1279,16 +1279,16 @@ others run in the full matrix. It is set by hand, together with the e2e layer, a
 
 - `tests/e2e/test_l2_scenarios_docker.py`: a happy path ending `succeeded` and read back through
   the controller, an agent that exits nonzero ending `failed`, and an agent that hangs ending at the
-  scenario's deadline (`timeout`, the job `aborted`), and three nodes that run scenarios at the
+  scenario's deadline (`timeout`, the job `aborted`), and two nodes that run scenarios at the
   same moment on the session's one stack, through `stack.overlapping(names, workers=...)`: a
   happy, an agent-fail and a second happy scenario submitted together (the call opens every
   scenario first and releases the submits through a barrier, so `in_flight_peak` and
   `stack.peak` both read the number of scenarios), each ending in the state its scenario file
   names with `crosstalk` empty and only its own repo commits and, for a happy run, only its own
-  run id in its events; two happy scenarios on `worker-1` that each hold their own `ns` label; and
-  a scenario over `RALPHD_L2_CONCURRENCY` that waits on the same stack until a slot frees, with
-  `stack.peak` never above the bound. `overlapping` refuses more names than the bound and never
-  starts a stack of its own;
+  run id in its events; and two happy scenarios on `worker-1` that each hold their own `ns` label.
+  `overlapping` refuses more names than the bound and never starts a stack of its own. A scenario
+  over `RALPHD_L2_CONCURRENCY` waiting for a free slot, with `stack.peak` never above the bound, is
+  owned by `tests/component/distributed/test_l2_scenario.py` on a fake daemon, not by an e2e node;
 - `tests/e2e/test_l2_install_variants_docker.py`: one worker per install variant, built from the
   tree's wheel, that signs up and finishes a stub job. `pipx` installs the wheel with pipx
   (`~/.local/pipx/venvs/ralphd`) and the engine and the mockagent launchers run from that venv.
