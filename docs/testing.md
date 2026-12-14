@@ -882,7 +882,7 @@ component modules in one `pytest -n 8 --dist loadfile` session with the gate's f
 
 The mapping itself: a `src/ralphd/` path reaches its area through the
 [area table](#the-area-table). A `tests/component/<area>/` path is that area. The files outside the
-package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `README.md`, `examples/`,
+package map by prefix (`ci/verify_task.py`'s `OTHER_PATHS`): docs, `SPEC.md`, `README.md`, `REMIX.md`, `examples/`,
 `ci/`, `Jenkinsfile` and `scripts/` to `docs` (the guards over them live there), `container/` to
 `container`, and `pyproject.toml`, `tests_package_pin.py` and `skills/` to `install`. A change to the
 test support outside `tests/unit/`, `tests/component/<area>/` and `tests/e2e/` touches every area. A
