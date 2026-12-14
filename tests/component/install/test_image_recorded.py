@@ -425,10 +425,19 @@ def test_the_cli_and_the_api_render_the_same_record(ctl, engine_app, tmp_path):
         == {k: served[k] for k in IMAGE_RECORD_KEYS}
 
 
-def test_a_live_engine_serves_the_record_from_its_own_run_dir(live):
+def test_a_live_engine_serves_the_record_from_its_own_run_dir(live, monkeypatch, tmp_path):
     """The same thing against a real engine process: `ralphctl status` on a
     LIVE run gets the image out of `GET /status`, not from its own host.json
-    read."""
+    read.
+
+    The engine finishes its empty job within a fraction of a second, and
+    `ralphctl status` of a finished run asks docker how many containers it
+    left (`liveSiblings`). Which of the two states the status call meets
+    depends on how loaded the host is, so the child processes are given no
+    docker client at all (`RALPHD_DOCKER` names a program that does not
+    exist): the status reads the same either way and no `docker` process can
+    start."""
+    monkeypatch.setenv("RALPHD_DOCKER", str(tmp_path / "no-docker-client"))
     run = live(run_id="rec-live", job={"iterations": 8, "on_complete": "idle"})
     run.wait_api()
     (run.run_dir / "host.json").write_text(json.dumps({
