@@ -87,7 +87,10 @@ def test_a_mutant_that_failed_by_the_per_test_bound_merges_as_a_timeout_not_a_ki
         tmp_path, out, 0, 2, timing=mutation.AreaTiming(1.0, 1.0, 2.0, "plan", "plan", "plan"),
         memory=(8 * 2**30, "MemAvailable"), watchdog=mutation.StallWatchdog(tmp_path / "absent", log=lambda _: None),
         clean=lambda root, tree, tests, junit, *, stop: (1.0, {"tests/unit/test_p.py::test_a": 1.0}),
-        runner=runner, peak_gb=lambda: 1.0)
+        runner=runner, peak_gb=lambda: 1.0,
+        # the node's free disk is not what this test measures: the watch sees room, whatever node runs it
+        disk=mutation.DiskWatchdog(out, budget=6 * 2**30, floor=5 * 2**30, used=lambda: 0,
+                                   free=lambda: 100 * 2**30))
     merged = mutation.merge_results([shard])
     outcomes = {m["id"]: m["outcome"] for m in merged["mutants"]}
     assert outcomes == {ids[0]: "timeout", ids[1]: "killed"}
