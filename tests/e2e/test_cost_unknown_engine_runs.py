@@ -1,4 +1,4 @@
-"""A real engine over the stub pi: an unpriced run records unknown cost, a priced one records cost (moved out of the spend component module: it drives a real engine process with STUB_* settings)."""
+"""A real engine over the stub pi: an unpriced run records unknown cost (moved out of the spend component module: it drives a real engine process with STUB_* settings)."""
 
 from __future__ import annotations
 
@@ -31,15 +31,7 @@ def test_unpriced_run_records_unknown_cost_in_iteration_meta(engine_factory):
     assert status["usage"]["totalTokens"] > 0
 
 
-def test_priced_run_still_records_cost_in_iteration_meta(engine_factory):
-    e = engine_factory(job={"on_complete": "exit", "iterations": 6})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
-
-    metas = [json.loads(p.read_text())
-             for p in sorted(e.run_dir.glob("iterations/*/meta.json"))]
-    assert metas
-    for meta in metas:
-        assert meta["usage"]["costUSD"] > 0, meta
-        assert meta["usage"]["costPriced"] is True, meta
-    status = json.loads((e.run_dir / "status.json").read_text())
-    assert status["usage"]["costUSD"] > 0
+# A priced iteration recording its cost and `costPriced: true` is owned by
+# tests/unit/test_cost_unknown.py::test_priced_iteration_records_cost_and_marks_it_priced,
+# and a priced run's money reaching status.json end to end by
+# tests/e2e/test_usage_accounting_engine_runs.py::test_status_usage_by_phase_and_by_approach_sum_to_total.

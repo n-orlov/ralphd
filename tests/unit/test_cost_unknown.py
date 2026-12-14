@@ -1,8 +1,9 @@
 """Unknown (unpriced) iteration cost instead of a silent $0 (task 049, #10).
 
 These tests drive `PiRunner._scan_line` over the exact NDJSON shapes pi emits,
-in process; a real engine run with the stub `pi` reporting tokens and no `cost`
-block (STUB_UNPRICED_COUNT) is in tests/e2e/test_cost_unknown_engine_runs.py.
+in process, and own the priced and unpriced cases; a real engine run with the
+stub `pi` reporting tokens and no `cost` block (STUB_UNPRICED_COUNT) is in
+tests/e2e/test_cost_unknown_engine_runs.py.
 """
 
 from __future__ import annotations
