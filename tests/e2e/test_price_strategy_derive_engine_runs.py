@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 import pytest
 from tests.conftest import LiveRun
-from ralphd.engine import pricing_aws as aws
-from ralphd.engine.state import COST_UNAVAILABLE, format_cost
+from ralphd.engine.state import format_cost
 from tests.flowlib import wait_engine_exit
 from tests.event_wait import scaled
 from tests.component.spend.test_price_strategy_derive import GATEWAY_MODEL
@@ -65,20 +64,9 @@ def test_a_zero_quoting_run_over_a_gateway_id_reports_derived_money(price_engine
     assert rendered.startswith("~$") and rendered.endswith("derived")
 
 
-def test_the_same_run_without_the_strategy_stays_unavailable(price_engine):
-    e = price_engine(stub_env={"STUB_ZERO_COST_COUNT": "99"})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
-    usage = json.loads((e.run_dir / "status.json").read_text())["usage"]
-    assert usage["costStatus"] == "unknown"
-    assert "costDerivedUSD" not in usage
-    assert format_cost(usage, decimals=4) == COST_UNAVAILABLE
-
-
-def test_get_config_names_the_table_that_may_price_a_live_run(price_engine):
-    e = price_engine({"price_strategy": "aws", "on_complete": "idle"})
-    e.wait_api()
-    status, doc = e.api("GET", "/config")
-    assert status == 200
-    assert doc["priceTables"]["names"] == [aws.TABLE_NAME]
-    assert doc["priceTables"]["answers"] == aws.TABLE_NAME
-    assert doc["priceTables"]["tables"][0]["asOf"] == aws.AS_OF
+# Owned below e2e, so not repeated here:
+# - no strategy leaving a zero quote unavailable:
+#   tests/component/spend/test_price_strategy_derive.py::test_the_default_strategy_resolves_to_the_operator_map_alone
+#   (the zero-quote-to-unknown path itself stays end to end in test_cost_zero_quote_engine_runs.py);
+# - the price tables GET /config names:
+#   tests/component/spend/test_price_strategy_derive.py::test_effective_config_carries_the_price_tables.

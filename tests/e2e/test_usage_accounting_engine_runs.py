@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-from tests.flowlib import wait_engine_exit
 import pytest
-from tests.event_wait import scaled
 
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = pytest.mark.gate
@@ -79,47 +77,6 @@ def test_status_usage_by_approach_breaks_down_across_a_rejected_approach(engine_
     assert by_approach["2"]["totalTokens"] > 0
 
 
-def test_fully_priced_run_usage_carries_no_cost_status_anywhere(engine_factory):
-    """Regression guard for the contract: nothing about a normal, fully priced
-    run's usage changes."""
-    e = engine_factory(job={"on_complete": "exit", "iterations": 8})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
-    usage = json.loads((e.run_dir / "status.json").read_text())["usage"]
-    assert usage["costUSD"] > 0
-    assert "costStatus" not in usage
-    for bucket in list(usage["byPhase"].values()) + list(usage["byApproach"].values()):
-        assert "costStatus" not in bucket, bucket
-
-
-def test_fully_unpriced_run_marks_total_and_buckets_unknown(engine_factory):
-    e = engine_factory(job={"on_complete": "exit", "iterations": 8},
-                       stub_env={"STUB_UNPRICED_COUNT": "99"})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
-    usage = json.loads((e.run_dir / "status.json").read_text())["usage"]
-    assert usage["totalTokens"] > 0
-    assert usage["costStatus"] == "unknown"
-    assert "costUSD" not in usage
-    for bucket in list(usage["byPhase"].values()) + list(usage["byApproach"].values()):
-        assert bucket["costStatus"] == "unknown", bucket
-        assert "costUSD" not in bucket, bucket
-
-
-def test_mixed_run_marks_the_total_partial(engine_factory):
-    """Iteration 1 (planning) is priced, iteration 2 is not: the run total
-    mixes both and must say so instead of publishing the priced subset as
-    the cost."""
-    e = engine_factory(job={"on_complete": "exit", "iterations": 8},
-                       stub_env={"STUB_UNPRICED_SKIP": "1",
-                                 "STUB_UNPRICED_COUNT": "1"})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
-    usage = json.loads((e.run_dir / "status.json").read_text())["usage"]
-    assert usage["costStatus"] == "partial"
-    assert usage["costUSD"] > 0, "the priced subtotal is still reported"
-    # The phase that ran the unpriced iteration is flagged; a phase whose
-    # iterations were all priced keeps a clean, fully-known cost.
-    flagged = {p for p, b in usage["byPhase"].items() if b.get("costStatus")}
-    assert flagged, usage["byPhase"]
-    assert all(usage["byPhase"][p]["costStatus"] in ("partial", "unknown")
-               for p in flagged)
-    assert usage["byPhase"]["planning"].get("costStatus") is None
-    assert usage["byApproach"]["1"]["costStatus"] == "partial"
+# The bucket cost status (none when fully priced, unknown when unpriced,
+# partial when mixed) is owned below e2e by tests/component/spend/test_usage_accounting.py
+# over LoopSupervisor._merge_usage, the one merge every bucket goes through.

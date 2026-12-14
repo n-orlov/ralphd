@@ -8,10 +8,10 @@ from tests.conftest import LiveRun
 from tests.component.spend.test_price_strategy_derive import (
     GATEWAY_MODEL,
 )
-from ralphd.engine.state import COST_UNAVAILABLE, format_cost
+from ralphd.engine.state import format_cost
 from tests.flowlib import wait_engine_exit
 from tests.event_wait import scaled
-from tests.component.spend.test_price_strategy_observed_model import UNKNOWN_REF, OBSERVED_PROVIDER, OBSERVED_MODEL
+from tests.component.spend.test_price_strategy_observed_model import OBSERVED_PROVIDER, OBSERVED_MODEL
 
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = pytest.mark.gate
@@ -63,19 +63,5 @@ def test_an_unpinned_engine_run_reports_derived_money(observed_engine):
     assert rendered.startswith("~$") and rendered.endswith("derived")
 
 
-def test_an_engine_run_pinning_an_unknown_ref_stays_unavailable(observed_engine, tmp_path):
-    # Task 026: isolated HOME -- see test_cost_zero_quote.py's identical
-    # comment; "mystery" names no provider this container's real ambient
-    # models.json declares, so check_hat_routes (task 009) would abort the
-    # process at start without this override.
-    fake_home = tmp_path / "fakehome"
-    fake_home.mkdir()
-    e = observed_engine({"model": UNKNOWN_REF}, stub_env={"HOME": str(fake_home)})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
-    status = json.loads((e.run_dir / "status.json").read_text())
-    # the observed id is recorded (task 012) but deliberately NOT priced
-    assert status["model"] == GATEWAY_MODEL
-    usage = status["usage"]
-    assert usage["costStatus"] == "unknown"
-    assert "costDerivedUSD" not in usage
-    assert format_cost(usage, decimals=4) == COST_UNAVAILABLE
+# A pinned but unknown ref staying unavailable is owned below e2e by
+# tests/component/spend/test_price_strategy_observed_model.py::test_a_pinned_but_unknown_ref_stays_unavailable.
