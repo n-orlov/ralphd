@@ -2142,8 +2142,9 @@ and `nightly` are the lane markers:
 | `tests/e2e/`, markers `docker`, `browser` | Real sibling-container tests (including the agent-UID boundary probes) and Chromium-driven hub tests | The gate's `gate` subset and the extended build's shards |
 | `scripts/host_like_dev_layout.sh` | A developer's host-layout run under a populated `$HOME`, collected from the layer directories (`tests/unit`, `tests/component/<area>`, `tests/e2e`): everything outside `docker`, `browser` and `nightly`, then the `nightly` nodes | A developer; no CI lane runs it |
 
-`tests/component/docs/test_tier_budgets.py` checks the recorded wall-clock budgets in
-[testing.md](testing.md). It also checks collected counts against ratcheting
+`tests/component/docs/test_tier_budgets.py` checks that [testing.md](testing.md) states the sweep
+timing targets (the plain gate and `ci/verify-task`, measured at the sweep and recorded outside the
+repository). It also checks collected counts against ratcheting
 `TIER_CEILINGS`, one test and module ceiling per layer and per component area. Loop-driving tests must be
 bounded. The records-lint lane and the sweep-sha practice are retired. See
 [testing.md](testing.md) and [ci.md](ci.md) for current commands, runner placement

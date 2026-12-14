@@ -8,7 +8,7 @@ module runs, in `ci/verify-task` and in the gate's unit and component shards (to
 nodes below e2e are three `nightly` nodes in `tests/component/engine/`). An e2e lane node runs in
 the full matrix unless it also carries the hand-set `gate` marker: the gate runs every
 `e2e and gate` node whatever lane it is in ([the gate nodes](#scenarios-concurrency-and-the-gate-nodes)). No tier is derived from a module's source, and no list of node ids stands behind a selection.
-The budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads this file.
+The budgets (the [sweep timing targets and the collected-count ceilings](#budgets)) are checked by `tests/component/docs/test_tier_budgets.py`, which reads this file for the targets and the collection for the ceilings.
 
 | selection | marker or path | who runs it | what it covers |
 |---|---|---|---|
@@ -1487,40 +1487,33 @@ never a deleted assertion, to make the guard pass.
 
 ## Budgets
 
-Two different things are checked under this name, by `tests/component/docs/test_tier_budgets.py`:
+Two different things are called a budget, and they are checked differently.
 
-* **Wall clock (recorded).** Measuring a lane's wall clock means *running* it,
-  which no per-task check can afford, so the table below is a recorded
-  measurement, checked against the recorded budget beside it and against the
-  PRD's own target, with a miss stated with its measured number rather than
-  rounded quietly into compliance.
-* **Collected count (live, in code).** How many tests and modules each of the
-  three layers (`unit`, `component`, `e2e`) and each component area collects is
-  asked of pytest itself at check time and compared against a ratcheting
-  ceiling, `TIER_CEILINGS` in `tests/component/docs/test_tier_budgets.py` -- a
-  code constant, not a cell in the table below, so it cannot go stale silently
-  when this file is edited. A ceiling moves only with the measured count named
-  in the commit message that moves it; neither the count nor its history is
-  written into this doc or into a code comment.
+* **Sweep timing targets (measured at the sweep, recorded outside the repository).** Measuring a
+  lane's wall clock means *running* it, which no per-task check can afford, so no document and no
+  test carries a wall-clock number. Two targets stand:
+  * the plain Jenkins gate (`EXTENDED=false`) finishes within 30 minutes, measured with no
+    `ralphd/mutation` build running at the same time;
+  * `ci/verify-task` finishes within 2 minutes for a diff that touches one area, measured on the job
+    container.
 
-| lane | marker | recipe | wall clock | budget wall clock | PRD target | target met? |
-|---|---|---|---|---|---|---|
-| dev-layout, `PYTHONUSERBASE` unset (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE=unset scripts/host_like_dev_layout.sh` | 2047.32 s | 3600 s | < 900 s (15 min) | MISSED -- 2047.32 s measured against the 900 s target |
-| dev-layout, `PYTHONUSERBASE` exported (retired unfiltered measurement, superseded by task 076) | n/a (no marker; the whole suite, unfiltered -- this recipe no longer runs; see below) | `scripts/host_like_dev_layout.sh` (default mode, no `HOST_LIKE_DEV_LAYOUT_PYTHONUSERBASE_MODE` override) | 2146.54 s | 3600 s | < 900 s (15 min) | MISSED -- 2146.54 s measured against the 900 s target |
+  Both timings are recorded in the run's artifacts when the sweep takes them, never in a commit. A
+  timing that misses its target is not a finding by itself: the same measurement is taken at the
+  launch SHA of the wave under the same conditions and the two numbers are compared side by side, and
+  only a head that is slower than the launch SHA is a finding, fixed at its root.
+* **Collected count (live, in code).** How many tests and modules each of the three layers (`unit`,
+  `component`, `e2e`) and each component area collects is asked of pytest itself at check time and
+  compared against a ratcheting ceiling, `TIER_CEILINGS` in
+  `tests/component/docs/test_tier_budgets.py` -- a code constant, so it cannot go stale silently when
+  this file is edited. A ceiling only moves down, to the measured count; neither the count nor its
+  history is written into this doc or into a code comment.
 
-**The two dev-layout rows above are retired measurements, kept verbatim as history.** They timed
-`scripts/host_like_dev_layout.sh` running the whole suite unfiltered, from the nightly container
-matrix of dev-layout cells that once ran it. That matrix, its Jenkinsfile stage and its test module
-are removed ([above](#scenarios-concurrency-and-the-gate-nodes)), and no CI lane runs the script today: it is a
-developer's own host-layout run. Its default selection is `-m "not docker and not browser and not nightly"` followed by a second pass
-over the `nightly` nodes that are neither `docker` nor `browser`. `HOST_LIKE_DEV_LAYOUT_TIER`
-names another selection, and its literal value `unfiltered` reproduces the recipe the two rows
-measured. What the script does is checked at L1 by
+`tests/component/docs/test_tier_budgets.py` checks the live half against the collection, proves with a
+planted module that an overage goes red, and checks that this section still states the sweep targets
+and carries no recorded wall-clock table. `scripts/host_like_dev_layout.sh` is a developer's own
+host-layout run that no CI lane runs, and no timing guard rests on it; what it does is checked at L1 by
 `tests/component/docs/test_host_like_dev_layout_mechanics.py` and
-`tests/component/docs/test_host_like_dev_layout_supplemental_run.py`, not by a wall-clock row. The
-rows keep their recipe text, wall clock and budget columns because they are the only measurement of
-that unfiltered invocation; they are labelled retired rather than rewritten to a recipe they were
-never run against.
+`tests/component/docs/test_host_like_dev_layout_supplemental_run.py`.
 
 ## When a tier goes over budget
 
@@ -1531,14 +1524,12 @@ answers, in order of preference:
    module in-process) so the tier stays inside its ceiling;
 2. move the expensive coverage to the layer that can afford it -- a claim about a
    real process boundary belongs in `tests/e2e/`, a docker-dependent one in a lane;
-3. raise the ceiling -- `TIER_CEILINGS` in `tests/component/docs/test_tier_budgets.py` for a
-   collected-count ceiling, the `budget wall clock` column above for a
-   wall-clock one -- and name the measurement that earned the raise in the
-   raising commit's OWN message, never as a fresh row or cell edited into
-   this table: a committed measurement whose subject is this wave's own
-   work is exactly the class of record the PRD prohibits (requirement N.4),
-   whichever budget is being raised. The commit message is the visible,
-   reviewable act; the table is not where a future raise's evidence lives.
+3. raise the ceiling -- `TIER_CEILINGS` in `tests/component/docs/test_tier_budgets.py` -- and name
+   the measurement that earned the raise in the raising commit's OWN message, never as a
+   number written into a document: a committed measurement whose subject is this wave's own work is
+   exactly the class of record the PRD prohibits (requirement N.4). A sweep timing target is never
+   raised to make a lane pass. The commit message is the visible, reviewable act; no doc is where a
+   future raise's evidence lives.
 
 Deleting or loosening the assertion is not on that list.
 
@@ -1554,21 +1545,6 @@ start a real engine or a stub CLI (the cost, pricing and usage runs, the refund-
 `tests/e2e/` modules named for their subject, as do the hub's tests that drive a real engine
 (`tests/e2e/test_hub_live_engine.py` and the steer and rule round trips). The reading and assertion helpers
 are `tests/flowlib.py`.
-Measured serially in this container, one module per invocation
-(`.venv/bin/python -m pytest -q <module path>`):
-
-| module | wall clock |
-|---|---|
-| `tests/component/engine/test_flow_happy_path.py` | 1.41 s |
-| `tests/e2e/test_flow_review_replan_pause.py` | 2.40 s |
-| `tests/e2e/test_flow_petition_adjudication.py` | 1.40 s |
-| `tests/component/engine/test_flow_cure_pass.py` | 1.59 s |
-| `tests/e2e/test_flow_validation_ladder.py` | 2.32 s |
-| `tests/e2e/test_flow_peer_gates.py` | 2.13 s |
-
-That table is prose, not the budget table `tests/component/docs/test_tier_budgets.py` parses
-(the one under "## Budgets" above): this one carries no `wall clock`/`budget
-wall clock` header pair, so the guard leaves it alone.
 
 ### The stub Claude Code CLI (`tests/stub-claude/claude`)
 

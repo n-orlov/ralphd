@@ -9506,9 +9506,10 @@ need no decorator. There are no `addopts` and no deselection by default:
 **a plain `pytest` runs every tier it can**, which is the right default for a
 suite whose heavyweight tiers skip themselves when unavailable.
 
-Cost is measured, not quoted here: the budget table of `docs/testing.md` records each lane's
-wall clock. The pure-unit and consistency modules are effectively free and are the right thing to
-run on every edit. CI is Jenkins (`docs/ci.md`): the gate runs the sharded unit, component and
+Cost is measured, not quoted here: the "Budgets" section of `docs/testing.md` states the sweep timing
+targets (the plain gate and `ci/verify-task`) and the collected-count ceilings, and the measured wall
+clocks live in the run's artifacts, never in a document. The pure-unit and consistency modules are
+effectively free and are the right thing to run on every edit. CI is Jenkins (`docs/ci.md`): the gate runs the sharded unit, component and
 e2e-gate layers, and the full matrix adds the extended shards.
 
 ---

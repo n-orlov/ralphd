@@ -10,17 +10,12 @@ Two halves, because the two facts have very different costs to check:
   062, requirement N.4: "the ratcheting ceilings ... are code, they cannot go stale silently").
   Add enough tests to push a layer or an area past its ceiling and this goes red; a planted module
   proves it does.
-* **Wall clock (recorded).** Measuring a lane's wall clock means *running* it, which no per-task
-  records test can afford. So the wall clock is a recorded measurement in `docs/testing.md`'s
-  budget table, and what is checked here is that every recorded number sits inside the budget
-  declared beside it, and that a number which misses the PRD's target is disclosed as missed *with*
-  that measured number rather than quietly rounded into compliance.
-
-The wall-clock half still reads the doc, since that half checks a *recorded*
-measurement against a *recorded* budget -- both numbers already live nowhere
-else. The live count/module ratchet no longer does: its ceiling is a code
-constant below, not a doc cell, so it cannot drift when `docs/testing.md`'s
-count rows are edited or deleted (v0.21 task 063).
+* **Sweep timing targets (stated, not recorded).** Measuring a lane's wall clock means *running* it,
+  which no per-task check can afford, so no document carries a measurement and nothing here reads
+  one. What `docs/testing.md`'s "Budgets" section states, and what is checked here, is the policy:
+  the plain Jenkins gate's and `ci/verify-task`'s targets, where the timings are recorded (the run's
+  artifacts, never a commit) and the launch-SHA comparison for a miss. The section carries no
+  wall-clock table, and the retired dev-layout rows are gone.
 """
 
 from __future__ import annotations
@@ -55,7 +50,7 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 # in the commit message that moves it.
 TIER_CEILINGS: dict[str, dict[str, int]] = {
     "unit": {"tests": 1762, "modules": 87},
-    "component": {"tests": 11100, "modules": 567},
+    "component": {"tests": 11099, "modules": 567},
     "e2e": {"tests": 325, "modules": 79},
     "engine": {"tests": 4004, "modules": 250},
     "judges": {"tests": 1394, "modules": 87},
@@ -64,83 +59,51 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     "hub": {"tests": 813, "modules": 43},
     "container": {"tests": 64, "modules": 5},
     "distributed": {"tests": 101, "modules": 4},
-    "docs": {"tests": 2675, "modules": 61},
+    "docs": {"tests": 2674, "modules": 61},
     "install": {"tests": 290, "modules": 16},
 }
 
-# The budget table: one row per *lane* (a tier plus the recipe that runs it).
-# No `tests`/`modules`/`budget tests`/`budget modules` columns -- those moved
-# out of this doc entirely (v0.21 task 062/063, requirement N.4); this table
-# now carries only the wall-clock half, which is a recorded measurement
-# against a recorded budget, not a live collected count.
-BUDGET_COLUMNS = ("lane", "marker", "recipe", "wall clock",
-                  "budget wall clock", "PRD target", "target met?")
-
-_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
-# A cell that deliberately states "no target of this kind for this lane".
-_NO_TARGET = {"-", "--", "\u2014", "n/a", "none"}
-
-
-def _cells(line: str) -> list[str]:
-    return [c.strip() for c in line.strip().strip("|").split("|")]
-
-
-def _is_separator(cells: list[str]) -> bool:
-    return all(set(c) <= set("-: ") and c for c in cells)
+# What the "Budgets" section of docs/testing.md must state about the sweep timing targets. Each clause
+# is a name and the phrase (whitespace-normalised, case-insensitive) that carries it.
+BUDGETS_HEADING = "## Budgets"
+SWEEP_CLAUSES: dict[str, str] = {
+    "gate-target": r"plain Jenkins gate .{0,40}finishes within 30 minutes",
+    "gate-without-mutation": r"no `ralphd/mutation` build running at the same time",
+    "verify-task-target": r"`ci/verify-task` finishes within 2 minutes for a diff that touches one area",
+    "verify-task-where": r"measured on the job container",
+    "recorded-outside-the-repo": r"recorded in the run's artifacts .{0,40}never in a commit",
+    "launch-sha-comparison": r"same measurement is taken at the launch SHA",
+    "only-slower-is-a-finding": r"only a head that is slower than the launch SHA is a finding",
+}
+# A table whose header names a wall-clock column is a recorded measurement, which this doc no longer
+# carries; `wall clock` in prose is fine.
+_RECORDED_COLUMN_RE = re.compile(
+    r"^\s*\|(?:[^|\n]*\|)*?\s*(?:budget )?(?:wall clock|PRD target|target met\?)\s*\|[^\n]*$",
+    re.IGNORECASE | re.MULTILINE)
 
 
-def parse_budget_table(text: str) -> list[dict[str, str]]:
-    """Every row of the budget table, as `column name -> raw cell text`.
-
-    The table is found by its header, not by position, so prose may move
-    around it freely.
-    """
-    rows: list[dict[str, str]] = []
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if not line.lstrip().startswith("|"):
-            continue
-        header = _cells(line)
-        if [c.lower() for c in header] != [c.lower() for c in BUDGET_COLUMNS]:
-            continue
-        for following in lines[index + 1:]:
-            if not following.lstrip().startswith("|"):
-                break
-            cells = _cells(following)
-            if _is_separator(cells):
-                continue
-            if len(cells) != len(BUDGET_COLUMNS):
-                pytest.fail(f"budget table row has {len(cells)} cells, "
-                            f"expected {len(BUDGET_COLUMNS)}: {following!r}")
-            rows.append(dict(zip(BUDGET_COLUMNS, cells)))
-        break
-    return rows
+def budgets_section(text: str) -> str:
+    """The text of the "## Budgets" section, up to the next level-two heading."""
+    start = text.index(BUDGETS_HEADING + "\n")
+    end = re.search(r"^## ", text[start + len(BUDGETS_HEADING):], re.MULTILINE)
+    return text[start:start + len(BUDGETS_HEADING) + end.start()] if end else text[start:]
 
 
-def _number(cell: str) -> float | None:
-    match = _NUMBER_RE.search(cell.replace(",", ""))
-    return float(match.group(0)) if match else None
+def budget_doc_problems(text: str) -> list[str]:
+    """Every way the doc fails to state the sweep targets, or still records a wall-clock table.
 
-
-def budget_violations(text: str) -> list[str]:
-    """Every lane whose recorded measurement exceeds its declared budget.
-
-    The whole discriminator of this module, kept as a plain function over the
-    doc's text so a mutated table can be checked without touching the file.
-    """
+    The whole discriminator of this module's doc half, kept as a plain function over the doc's text
+    so a mutated doc can be checked without touching the file."""
     problems: list[str] = []
-    for row in parse_budget_table(text):
-        lane = row["lane"]
-        for measured_col, budget_col in (("wall clock", "budget wall clock"),):
-            measured, budget = _number(row[measured_col]), _number(row[budget_col])
-            if measured is None or budget is None:
-                problems.append(f"{lane}: {measured_col}/{budget_col} carries no "
-                                f"number ({row[measured_col]!r} / {row[budget_col]!r})")
-                continue
-            if measured > budget:
-                problems.append(
-                    f"{lane}: measured {measured_col} {row[measured_col]!r} exceeds "
-                    f"the declared budget {row[budget_col]!r}")
+    section = " ".join(budgets_section(text).split())
+    for name, pattern in SWEEP_CLAUSES.items():
+        if not re.search(pattern, section, re.IGNORECASE):
+            problems.append(f"the Budgets section does not state `{name}` (/{pattern}/)")
+    for match in _RECORDED_COLUMN_RE.finditer(text):
+        problems.append(f"a table header records wall clock again: {match.group(0).strip()[:80]!r}")
+    for retired in ("dev-layout, `PYTHONUSERBASE`", "retired unfiltered measurement"):
+        if retired in text:
+            problems.append(f"the retired dev-layout measurement is back: {retired!r}")
     return problems
 
 
@@ -164,67 +127,45 @@ def test_the_verify_prompt_selects_the_projects_per_task_tier() -> None:
 
 
 # --------------------------------------------------------------------------
-# the budget guard
+# the sweep timing targets, stated in the doc
 # --------------------------------------------------------------------------
 
-def test_the_budget_table_exists() -> None:
-    rows = parse_budget_table(TESTING_DOC.read_text())
-    assert rows, ("docs/testing.md has no budget table with the columns "
-                  f"{BUDGET_COLUMNS}")
+def test_the_budgets_section_states_the_sweep_timing_targets() -> None:
+    problems = budget_doc_problems(TESTING_DOC.read_text())
+    assert not problems, "docs/testing.md:\n" + "\n".join(problems)
 
 
-def test_no_lane_exceeds_its_declared_budget() -> None:
-    problems = budget_violations(TESTING_DOC.read_text())
-    assert not problems, (
-        "docs/testing.md records a tier over its own declared budget:\n"
-        + "\n".join(problems))
-
-
-def test_the_budget_guard_discriminates() -> None:
-    """The mutation this guard exists to catch: a measurement pushed past the
-    budget beside it. Applied to a copy of the real table, so the check is
-    proven on the real column layout rather than on a hand-built fixture."""
+def test_the_sweep_target_guard_discriminates() -> None:
+    """Each clause is load-bearing: dropping or changing the phrase that carries it is reported by
+    name, on a copy of the real doc. A retired dev-layout row or a recorded wall-clock table put back
+    is reported too."""
     text = TESTING_DOC.read_text()
-    assert not budget_violations(text)
-    rows = parse_budget_table(text)
-    row = rows[0]
-    blown = text.replace(
-        f"| {row['recipe']} | {row['wall clock']} |",
-        f"| {row['recipe']} | 99999 s |", 1)
-    assert blown != text, "could not mutate the first budget row"
-    problems = budget_violations(blown)
-    assert any("wall clock" in p for p in problems), (
-        f"a 99999 s wall clock inside a smaller budget went unreported: {problems}")
+    assert not budget_doc_problems(text)
+    section = budgets_section(text)
+    for name, pattern in SWEEP_CLAUSES.items():
+        flat = " ".join(section.split())
+        phrase = re.search(pattern, flat, re.IGNORECASE).group(0)
+        # the section is hard-wrapped, so mutate its whitespace-normalised copy
+        body = flat[len(BUDGETS_HEADING):].replace(phrase, "X")
+        mutated = text.replace(section, BUDGETS_HEADING + "\n" + body + "\n\n", 1)
+        assert mutated != text, name
+        assert any(f"`{name}`" in p for p in budget_doc_problems(mutated)), name
+    recorded = text + "\n| lane | wall clock | budget wall clock |\n|---|---|---|\n| gate | 1 s | 9 s |\n"
+    assert any("records wall clock again" in p for p in budget_doc_problems(recorded))
+    retired = text + "\n| dev-layout, `PYTHONUSERBASE` unset | 2047.32 s |\n"
+    assert any("retired dev-layout" in p for p in budget_doc_problems(retired))
 
 
-def test_a_missed_prd_target_is_disclosed_with_its_measured_number() -> None:
-    """A target the suite does not meet is stated as missed, with the number.
-
-    The PRD's rule for requirement G: "a missed target is disclosed with its
-    number, not hidden".
-    """
-    text = TESTING_DOC.read_text()
-    for row in parse_budget_table(text):
-        target = _number(row["PRD target"])
-        if target is None:
-            assert row["PRD target"].lower() in _NO_TARGET, (
-                f"{row['lane']}: PRD target cell {row['PRD target']!r} carries "
-                "neither a number nor an explicit 'no target' marker")
-            continue
-        measured = _number(row["wall clock"])
-        verdict = row["target met?"]
-        if measured is not None and measured > target:
-            assert "MISSED" in verdict.upper(), (
-                f"{row['lane']}: measured {row['wall clock']} against a "
-                f"{row['PRD target']} target, but the verdict cell says "
-                f"{verdict!r}")
-            assert _NUMBER_RE.search(verdict), (
-                f"{row['lane']}: the miss is declared without its measured "
-                f"number: {verdict!r}")
-        else:
-            assert "MISSED" not in verdict.upper(), (
-                f"{row['lane']}: measured {row['wall clock']} is inside its "
-                f"{row['PRD target']} target, but the verdict says {verdict!r}")
+def test_spec_14_4_points_at_the_budgets_section_not_a_wall_clock_table() -> None:
+    """SPEC §14.4 describes what the linked section holds: the sweep targets and the ceilings, with
+    the measured wall clocks in the run's artifacts."""
+    spec = " ".join((REPO_ROOT / "SPEC.md").read_text().split())
+    start = spec.index("### 14.4 Running the suite")
+    section = spec[start:spec.index("## 15. Deferred", start)]
+    assert re.search(r'the "Budgets" section of `docs/testing\.md` states the sweep timing targets', section)
+    assert "records each lane's wall clock" not in section
+    assert "budget table" not in section
+    assert "never in a document" in section
 
 
 # --------------------------------------------------------------------------
