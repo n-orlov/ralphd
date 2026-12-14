@@ -305,12 +305,21 @@ LEGAL_SEQUENCES = {
 }
 
 
+def _replay_named(name, steps):
+    """One named checkpoint: whatever goes wrong in it -- a broken invariant, or a bare error out of a
+    step whose field is missing or whose event never came -- fails as `checkpoint '<name>': ...`."""
+    try:
+        _replay(*steps)
+    except Exception as failure:
+        raise AssertionError(f"checkpoint {name!r}: {type(failure).__name__}: {failure}") from failure
+
+
 def test_every_explicit_sequence_keeps_the_model_and_the_files_in_step():
     for name, steps in LEGAL_SEQUENCES.items():
-        try:
-            _replay(*steps)
-        except AssertionError as failure:
-            raise AssertionError(f"checkpoint {name!r}: {failure}") from failure
+        _replay_named(name, steps)
+    # the checkpoint is named for a bare error as well as for a failed assertion
+    with pytest.raises(AssertionError, match=r"^checkpoint 'a step missing its field': TypeError"):
+        _replay_named("a step missing its field", [("file_a_declaration", {})])
 
 
 def test_the_lifecycle_machine_holds_for_every_generated_order_of_steps():
