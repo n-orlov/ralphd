@@ -154,7 +154,7 @@ a non-loopback bind needs `--allow-non-loopback-bind`.
 | [docs/llm-profiles.md](docs/llm-profiles.md) | LLM auth: profile format, host forwarding, Bedrock and generic-gateway presets |
 | [docs/tutorial.md](docs/tutorial.md) | Start-to-finish walkthrough: install, doctor, profile, launch, steer, resume, hub |
 | [docs/testing.md](docs/testing.md) | Test layers and areas, the docker, browser and nightly lanes, their recipes and time budgets |
-| [docs/ci.md](docs/ci.md) | CI on the homelab Jenkins: the lanes, the nightly cells, reports and badges |
+| [docs/ci.md](docs/ci.md) | CI on the homelab Jenkins: the lanes, the nightly build, reports and badges |
 | [docs/review-economics.md](docs/review-economics.md) | Reusable PRD fragment: materiality rubric, petition protocol, late-cure rule |
 | [docs/petition-format.md](docs/petition-format.md) | Format of an impossibility petition a run files with review |
 | [docs/roadmap.md](docs/roadmap.md) | Versioned delivery plan |

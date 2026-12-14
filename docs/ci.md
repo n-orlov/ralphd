@@ -913,7 +913,7 @@ Jenkinsfile's first build, which stops in Validate for want of `AREAS`; trigger 
 
 The stage list is the same for every build, whatever the parameters: Validate, Prepare, Shards, Merge.
 
-- **Validate** (a node of the light class) runs `ci/mutation.py validate` on the parameters and fails the
+- **Validate** (a node of the site's agent label, `RALPHD_CI_AGENT_LABEL`, else `ralphd-dedicated`, as `agentLabel()` returns it; the light class's setting is not read here) runs `ci/mutation.py validate` on the parameters and fails the
   build naming the first one it cannot serve: an area outside the area table, `MODE=diff` without a
   `BASE`, a `SHARD_MINUTES` that is not a positive number, a `SLOWEST_NODE_FACTOR` under 1, a malformed `SHA`,
   `SEED` or `BEFORE`. It also
@@ -1005,7 +1005,7 @@ The stage list is the same for every build, whatever the parameters: Validate, P
   ends, in a `finally` around the step: an abort that Jenkins has to force ends the step before
   `ci/jenkins-lane.sh`'s own trap has removed the container. The workspace cleanup that ends every node block
   reaps with the labels cleared and removes no container.
-- **Merge** (a node of the light class) merges each area's shard results into `mutation/<area>.json`
+- **Merge** (a node of the site's agent label, `RALPHD_CI_AGENT_LABEL`, else `ralphd-dedicated`, as `agentLabel()` returns it; the light class's setting is not read here) merges each area's shard results into `mutation/<area>.json`
   (`ci/mutation.py finalize`, which records the commit) and archives them with the plan. With `BEFORE` it
   fetches the before build's files again and `finalize` also compares each area with its before file (the
   paired check: docs/testing.md "The paired check with `BEFORE`"), writing the comparison, with the separate

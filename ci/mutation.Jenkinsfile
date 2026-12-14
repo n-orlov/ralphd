@@ -63,7 +63,7 @@ import groovy.transform.Field
 @Field def SHARD_WAIT_SCALE = '4'
 // How long the second try of a node block waits for a node other than the one that failed, on top of its bound.
 @Field def RETRY_AGENT_MINUTES = 20
-// Validate and Merge are short: a node of the light class, bounded.
+// Validate and Merge are short: a node of agentLabel() (the site's agent label), bounded.
 @Field def SMALL_STEP_MINUTES = 30
 
 // --- labels ----------------------------------------------------------------------------------------

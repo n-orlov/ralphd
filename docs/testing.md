@@ -2,8 +2,11 @@
 
 A test is selected by its layer, its area or its lane. The layer (`unit`, `component`, `e2e`) is
 the directory the module lives in; the area is the directory under `tests/component/`; a lane
-marker (`docker`, `browser`, `nightly`) is applied by hand to the nodes of a lane tier. A lane node
-runs in the full matrix unless it also carries the hand-set `gate` marker: the gate runs every
+marker (`docker`, `browser`, `nightly`) is applied by hand to the nodes of a lane tier. A lane
+marker never takes a `unit` or `component` node out of its layer: such a node runs wherever its
+module runs, in `ci/verify-task` and in the gate's unit and component shards (today the only lane
+nodes below e2e are three `nightly` nodes in `tests/component/engine/`). An e2e lane node runs in
+the full matrix unless it also carries the hand-set `gate` marker: the gate runs every
 `e2e and gate` node whatever lane it is in ([the gate nodes](#scenarios-concurrency-and-the-gate-nodes)). No tier is derived from a module's source, and no list of node ids stands behind a selection.
 The budgets are checked by `tests/component/docs/test_tier_budgets.py`, which reads this file.
 
@@ -12,7 +15,7 @@ The budgets are checked by `tests/component/docs/test_tier_budgets.py`, which re
 | unit | `unit`, `tests/unit/` | `ci/verify-task` on every task, and the gate's unit shards | modules that pass the [unit boundary](#the-unit-boundary): one function or class, no process, socket, real clock or docker |
 | component | `component`, `tests/component/<area>/` | `ci/verify-task` for the areas a diff touches, and the gate's component shards | the in-process and stubbed-boundary tests of one area: a supervisor plus scripted attempts, in-process CLI, in-process hub, the docs and SPEC.md checks against the code |
 | e2e | `e2e`, `tests/e2e/` | the gate runs the `gate` nodes of the e2e shards; the full matrix runs the rest | real processes, real docker, a real browser |
-| lanes | `docker`, `browser`, `nightly` | a lane node that also carries `gate` runs in the gate (the `e2e and gate` shards, and the browser gate's `e2e and browser and gate`); every other lane node runs in the full matrix only (an `EXTENDED=true` build, and the sweep): its extended shards (`ci/extended-plan.json`: `e2e and not gate and not browser`, `browser and not gate`) in `ci/jenkins-tier.sh`; never a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it), the browser tier, and the individual nodes marked `nightly` for being inherently slow |
+| lanes | `docker`, `browser`, `nightly` | a `unit` or `component` lane node runs with its layer and area: in `ci/verify-task` and in the gate's unit and component shards. An e2e lane node that also carries `gate` runs in the gate (the `e2e and gate` shards, and the browser gate's `e2e and browser and gate`); every other e2e lane node runs in the full matrix only (an `EXTENDED=true` build, and the sweep): its extended shards (`ci/extended-plan.json`: `e2e and not gate and not browser`, `browser and not gate`) in `ci/jenkins-tier.sh`, never in a per-task check | the docker-sibling tier (the L2 install-variant nodes are in it), the browser tier, and the individual nodes marked `nightly` for being inherently slow |
 
 ## Recipes
 
@@ -34,7 +37,7 @@ The budgets are checked by `tests/component/docs/test_tier_budgets.py`, which re
 
 `-n 8 --dist loadfile` is the parallel recipe: `loadfile` keeps a module's tests
 on one worker, which is what the module-scoped fixtures in this suite assume.
-The lane nodes without `gate` are run by the full matrix's extended shards, which
+The e2e lane nodes without `gate` are run by the full matrix's extended shards, which
 `ci/jenkins-tier.sh` runs through pytest directly ([CI](ci.md#stages)). `scripts/host_like_pytest.sh` and
 `scripts/host_like_dev_layout.sh` are a developer's own host-layout runs: no lane runs either.
 
