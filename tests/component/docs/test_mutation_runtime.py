@@ -211,6 +211,16 @@ def _area(tmp_path: Path, count: int = 5) -> Path:
 TIMING = mutation.AreaTiming(1.0, 1.0, 2.0, "plan", "plan", "plan")
 
 
+@pytest.fixture(autouse=True)
+def _a_node_with_room(monkeypatch):
+    """No test here measures the node's own free disk: every shard's disk watch sees room, whatever
+    node runs the test (a gate node with 10 GiB free is under the plan's 6 GiB budget plus the 5 GiB
+    floor, and a shard started there would stop before its first mutant). A test of the watch itself
+    replaces `disk_usage` again, or hands the shard its own `DiskWatchdog`."""
+    monkeypatch.setattr(mutation.shutil, "disk_usage",
+                        lambda path: type("Usage", (), {"free": 500 * GIB})())
+
+
 def test_a_shard_records_its_children_bound_and_each_outcome(tmp_path):
     out = _area(tmp_path)
     seen: dict[str, object] = {}
