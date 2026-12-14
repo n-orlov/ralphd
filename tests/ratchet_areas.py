@@ -57,6 +57,12 @@ def data_lines(root: Path, name: str) -> list[Line]:
             if tier_layers.entry_key(text)]
 
 
+def area_tag(text: str) -> str | None:
+    """The area a data line's trailing `# area: <area>` tag names, or None without one."""
+    match = _AREA_TAG.search(text)
+    return None if match is None else match.group(1)
+
+
 def drained_areas(root: Path) -> list[str]:
     return [line.key for line in data_lines(root, DRAINED_FILE)]
 
@@ -71,16 +77,16 @@ def covers_area_problems(root: Path, drained: set[str] | None = None) -> list[st
     drained = set(drained_areas(root) if drained is None else drained)
     problems = []
     for line in data_lines(root, COVERS_FILE):
-        match = _AREA_TAG.search(line.text)
-        if match is None:
+        area = area_tag(line.text)
+        if area is None:
             problems.append(f"{line.file}:{line.number}: {line.key} has no '# area: <area>' tag")
-        elif match.group(1) not in tier_layers.AREAS:
+        elif area not in tier_layers.AREAS:
             problems.append(
-                f"{line.file}:{line.number}: {line.key} is tagged with {match.group(1)!r}, "
+                f"{line.file}:{line.number}: {line.key} is tagged with {area!r}, "
                 f"which is none of the areas {', '.join(tier_layers.AREAS)}")
-        elif match.group(1) in drained:
+        elif area in drained:
             problems.append(
-                f"{line.file}:{line.number}: {line.key} is tagged '# area: {match.group(1)}', a drained "
+                f"{line.file}:{line.number}: {line.key} is tagged '# area: {area}', a drained "
                 "area: give the clause an owning test and remove the entry")
     return problems
 
