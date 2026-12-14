@@ -97,23 +97,24 @@ def test_a_stream_crossing_the_provider_cap_on_its_third_message_is_interrupted_
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_the_interrupt_event_carries_the_provider_key_level_cap_spend_and_overshoot(
-        fake_spawn, tmp_path, harness):
+        fake_spawn, tmp_path, harness, checkpoint):
     # (checkpoint, level, prior spend, spend, overshoot): $0.10 already spent: $0.10 + 3 x $0.40
     # = $1.30; $0.50 already spent in the approach: $0.50 + 2 x $0.40 = $1.30 (the cap is crossed
     # by the second message)
     cases = [("an overall provider cap", "overall", 0.1, 1.3, 0.3),
              ("a per-approach provider cap", "per_approach", 0.5, 1.3, 0.3)]
     for name, level, prior, spend, overshoot in cases:
-        runner = _runner(harness, tmp_path, fake_spawn.wrapper(
-            base._stream(harness, 4, claim_last=False), linger=True))
-        events: list[dict] = []
-        _run(runner, tmp_path, _watch(events, _caps(**{level: {_AIGW: 1.0}}),
-                                      prior={level: {_AIGW: prior}}))
-        (event,) = events
-        assert event["type"] == "spend.interrupted", name
-        assert (event["hat"], event["level"], event["cap"]) == (_AIGW, level, 1.0), name
-        assert event["spend"] == pytest.approx(spend), name
-        assert event["overshoot"] == pytest.approx(overshoot), name
+        with checkpoint(name):
+            runner = _runner(harness, tmp_path, fake_spawn.wrapper(
+                base._stream(harness, 4, claim_last=False), linger=True))
+            events: list[dict] = []
+            _run(runner, tmp_path, _watch(events, _caps(**{level: {_AIGW: 1.0}}),
+                                          prior={level: {_AIGW: prior}}))
+            (event,) = events
+            assert event["type"] == "spend.interrupted"
+            assert (event["hat"], event["level"], event["cap"]) == (_AIGW, level, 1.0)
+            assert event["spend"] == pytest.approx(spend)
+            assert event["overshoot"] == pytest.approx(overshoot)
 
 
 # -- (2) a stream that stays under the provider cap ----------------------------

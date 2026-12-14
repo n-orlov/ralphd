@@ -239,7 +239,7 @@ def test_a_cap_crossed_on_the_third_message_stops_the_iteration_after_it(
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_the_interrupt_event_carries_the_hat_level_cap_spend_and_overshoot(
-        fake_spawn, tmp_path, harness):
+        fake_spawn, tmp_path, harness, checkpoint):
     # (checkpoint, caps, prior spend, expected (hat, level, cap, spend, overshoot))
     cases = [
         # $0.10 of the worker's cap is already spent: $0.10 + 3 x $0.40 = $1.30
@@ -249,16 +249,17 @@ def test_the_interrupt_event_carries_the_hat_level_cap_spend_and_overshoot(
          {"per_approach": {"total": 0.5}}, ("total", "per_approach", 1.0, 1.3, 0.3)),
     ]
     for name, caps, prior, (hat, level, cap, spend, overshoot) in cases:
-        runner = _runner(harness, tmp_path, fake_spawn.wrapper(
-            _stream(harness, 4, claim_last=False), linger=True))
-        events: list[dict] = []
-        _run(runner, tmp_path, harness, _watch(events, caps, prior=prior))
-        assert len(events) == 1, name
-        event = events[0]
-        assert event["type"] == "spend.interrupted", name
-        assert (event["hat"], event["level"], event["cap"]) == (hat, level, cap), name
-        assert event["spend"] == pytest.approx(spend), name
-        assert event["overshoot"] == pytest.approx(overshoot), name
+        with checkpoint(name):
+            runner = _runner(harness, tmp_path, fake_spawn.wrapper(
+                _stream(harness, 4, claim_last=False), linger=True))
+            events: list[dict] = []
+            _run(runner, tmp_path, harness, _watch(events, caps, prior=prior))
+            assert len(events) == 1, events
+            event = events[0]
+            assert event["type"] == "spend.interrupted"
+            assert (event["hat"], event["level"], event["cap"]) == (hat, level, cap)
+            assert event["spend"] == pytest.approx(spend)
+            assert event["overshoot"] == pytest.approx(overshoot)
 
 
 # -- a stream that stays under the cap ----------------------------------------

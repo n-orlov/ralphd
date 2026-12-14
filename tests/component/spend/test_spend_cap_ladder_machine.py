@@ -287,10 +287,14 @@ class SpendCapLadder(RuleBasedStateMachine):
 
 def _replay(*steps) -> None:
     machine = SpendCapLadder()
-    for name, kwargs in steps:
-        getattr(machine, name)(**kwargs)
-        for invariant_ in machine.invariants:
-            invariant_.function(machine)
+    for number, (name, kwargs) in enumerate(steps, 1):
+        try:
+            getattr(machine, name)(**kwargs)
+            for invariant_ in machine.invariants:
+                invariant_.function(machine)
+        except Exception as failure:
+            raise AssertionError(f"step {number} ({name}): {type(failure).__name__}: {failure}") \
+                from failure
 
 
 def _resolved(*flags, registry=None, template=None):
@@ -343,7 +347,7 @@ def test_every_checkpoint_keeps_the_ladder_and_the_model_in_step():
     for name, steps in LEGAL_SEQUENCES.items():
         try:
             _replay(*steps)
-        except AssertionError as failure:
+        except Exception as failure:
             raise AssertionError(f"checkpoint {name!r}: {failure}") from failure
 
 
@@ -380,9 +384,13 @@ def test_a_planted_wrong_rung_fails_the_machine(monkeypatch):
     for plant, (attribute, replacement) in plants.items():
         with monkeypatch.context() as patched:
             patched.setattr(spend_caps, attribute, replacement)
-            with pytest.raises(BaseException) as failure:  # noqa: PT011 - an assertion or a group
+            try:
                 run_state_machine_as_test(SpendCapLadder, settings=found)
-        assert not isinstance(failure.value, (KeyboardInterrupt, SystemExit)), plant
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:  # an assertion, or a group of them: the plant was found
+                continue
+        raise AssertionError(f"plant {plant!r}: the machine passed against a planted wrong rung")
 
 
 # --- the pure helpers the ladder stands on ---------------------------------------------------------

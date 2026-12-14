@@ -72,7 +72,8 @@ def _events(sup, type_: str) -> list[dict]:
 
 # -- overall caps end the run ------------------------------------------------
 
-def test_a_spent_overall_cap_ends_the_run_exhausted_and_nothing_is_dispatched_after_it(tmp_path):
+def test_a_spent_overall_cap_ends_the_run_exhausted_and_nothing_is_dispatched_after_it(
+        tmp_path, checkpoint):
     # (checkpoint, handlers, caps, exhausted budget, worker calls, planning calls, event fields)
     cases = [
         # two worker iterations took the worker to $1.20; the third was refused
@@ -85,22 +86,23 @@ def test_a_spent_overall_cap_ends_the_run_exhausted_and_nothing_is_dispatched_af
          ("total", "overall", 1.0, 1.2, "exhausted")),
     ]
     for number, (name, handlers, caps, budget, calls, worker_spend, fields) in enumerate(cases):
-        where = tmp_path / f"case-{number}"
-        where.mkdir()
-        sup, final, status = _run(where, handlers, spend_caps=_caps(overall=caps),
-                                  max_approaches=3)
-        assert final == "exhausted", (name, status)
-        assert status["state"] == "exhausted", name
-        assert status["exhaustedBudget"] == budget, name
-        assert budget in status["reason"], name
-        assert dict(sup.runner.calls) == calls, name
-        if worker_spend is not None:
-            assert status["spend"]["overall"]["worker"] == worker_spend, name
-        [event] = _events(sup, "spend.exhausted")
-        assert (event["hat"], event["level"], event["cap"], event["spend"],
-                event["action"]) == fields, name
-        if fields[0] == "total":
-            assert event["refusedHat"] == "worker", name
+        with checkpoint(name):
+            where = tmp_path / f"case-{number}"
+            where.mkdir()
+            sup, final, status = _run(where, handlers, spend_caps=_caps(overall=caps),
+                                      max_approaches=3)
+            assert final == "exhausted", status
+            assert status["state"] == "exhausted"
+            assert status["exhaustedBudget"] == budget
+            assert budget in status["reason"]
+            assert dict(sup.runner.calls) == calls
+            if worker_spend is not None:
+                assert status["spend"]["overall"]["worker"] == worker_spend
+            [event] = _events(sup, "spend.exhausted")
+            assert (event["hat"], event["level"], event["cap"], event["spend"],
+                    event["action"]) == fields
+            if fields[0] == "total":
+                assert event["refusedHat"] == "worker"
 
 
 def test_a_cap_on_another_hat_leaves_the_worker_running(tmp_path):

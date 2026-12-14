@@ -121,7 +121,7 @@ def _held_exhausted(sup, final, status, budget, *, refused="reflect"):
 
 # -- pre-dispatch: a spent cap refuses the reflection ---------------------------
 
-def test_a_spent_cap_refuses_the_reflection_and_holds_the_run_exhausted(tmp_path):
+def test_a_spent_cap_refuses_the_reflection_and_holds_the_run_exhausted(tmp_path, checkpoint):
     # (checkpoint, handlers, seed, caps, max_approaches, exhausted budget, (event hat, event level))
     cases = [
         ("an overall reflect cap", {"reflect": [_reflected()]}, {"reflect": 1.2},
@@ -135,19 +135,20 @@ def test_a_spent_cap_refuses_the_reflection_and_holds_the_run_exhausted(tmp_path
          ("total", "per_approach")),
     ]
     for number, (name, handlers, seed, caps, approaches, budget, (hat, level)) in enumerate(cases):
-        where = tmp_path / f"case-{number}"
-        where.mkdir()
-        sup, final, status = _run(where, handlers, spend_caps=caps, seed=seed,
-                                  max_approaches=approaches)
-        event = _held_exhausted(sup, final, status, budget)
-        assert (event["hat"], event["level"]) == (hat, level), name
-        assert "reflect" not in sup.runner.calls, name    # zero dispatches past the cap
-        # not silently skipped as success: the refusal is on the record
-        assert status["reflect"]["ok"] is None, name
-        assert status["reflect"]["attempted"] is False, name
-        assert "spend cap" in status["reflect"]["skipped"], name
-        assert not (sup.run.artifacts_dir / "reflection" / "FAILED.md").exists(), name
-        assert len(_events(sup, "reflect_skipped")) == 1, name
+        with checkpoint(name):
+            where = tmp_path / f"case-{number}"
+            where.mkdir()
+            sup, final, status = _run(where, handlers, spend_caps=caps, seed=seed,
+                                      max_approaches=approaches)
+            event = _held_exhausted(sup, final, status, budget)
+            assert (event["hat"], event["level"]) == (hat, level)
+            assert "reflect" not in sup.runner.calls    # zero dispatches past the cap
+            # not silently skipped as success: the refusal is on the record
+            assert status["reflect"]["ok"] is None
+            assert status["reflect"]["attempted"] is False
+            assert "spend cap" in status["reflect"]["skipped"]
+            assert not (sup.run.artifacts_dir / "reflection" / "FAILED.md").exists()
+            assert len(_events(sup, "reflect_skipped")) == 1
 
 
 def test_a_spent_per_approach_cap_on_a_non_last_approach_archives_and_replans_instead_of_reflecting(
@@ -193,7 +194,7 @@ def _interrupted_record(sup, status, reason=None):
     [skipped] = _events(sup, "reflect_skipped")
     assert skipped["attempted"] is True and skipped["signal"] is None
 
-def test_a_reflection_interrupted_by_a_spent_cap_holds_the_run_exhausted(tmp_path):
+def test_a_reflection_interrupted_by_a_spent_cap_holds_the_run_exhausted(tmp_path, checkpoint):
     # (checkpoint, caps, max_approaches, exhausted budget, (event hat, event level))
     cases = [
         ("its overall reflect cap", _caps(overall={"reflect": 1.0}), 3, "spend:reflect",
@@ -204,15 +205,16 @@ def test_a_reflection_interrupted_by_a_spent_cap_holds_the_run_exhausted(tmp_pat
          "spend:reflect:approach", ("reflect", "per_approach")),
     ]
     for number, (name, caps, approaches, budget, (hat, level)) in enumerate(cases):
-        where = tmp_path / f"case-{number}"
-        where.mkdir()
-        sup, final, status = _run(where, {"reflect": [_spend_interrupted(1.2)]},
-                                  spend_caps=caps, max_approaches=approaches)
-        event = _held_exhausted(sup, final, status, budget)
-        assert (event["hat"], event["level"]) == (hat, level), name
-        assert sup.runner.calls["reflect"] == 1, name
-        assert status["spend"]["overall"][hat] == 1.2, name      # counted
-        _interrupted_record(sup, status, budget)
+        with checkpoint(name):
+            where = tmp_path / f"case-{number}"
+            where.mkdir()
+            sup, final, status = _run(where, {"reflect": [_spend_interrupted(1.2)]},
+                                      spend_caps=caps, max_approaches=approaches)
+            event = _held_exhausted(sup, final, status, budget)
+            assert (event["hat"], event["level"]) == (hat, level)
+            assert sup.runner.calls["reflect"] == 1
+            assert status["spend"]["overall"][hat] == 1.2      # counted
+            _interrupted_record(sup, status, budget)
 
 
 def test_a_reflection_interrupted_by_its_per_approach_cap_on_a_non_last_approach_replans(

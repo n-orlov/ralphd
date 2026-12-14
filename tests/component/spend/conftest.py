@@ -4,10 +4,15 @@ Every spend test sees `FakeDocker` in place of the docker client (tests/docker_b
 docker process is started, no `STUB_*` variable is set, and the answers do not depend on whether
 the host carries docker. A test that starts the docker client by any road fails. The built-in AWS rate table's staleness reads "today"; every spend test
 reads `PRICING_TODAY` instead of the host clock, and no test reads the checkout's file dates.
+
+A table-driven spend test runs each case inside `checkpoint(<name>)`: whatever goes wrong in the case
+-- an assertion, an unpacking of the wrong number of events, an exception out of the engine -- is
+re-raised as an `AssertionError` whose message begins `checkpoint '<name>':`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 
 import pytest
@@ -29,6 +34,20 @@ def fake_docker(monkeypatch, tmp_path):
 def pricing_today(monkeypatch):
     monkeypatch.setattr(pricing_aws, "dt", frozen_datetime_module(dt, PRICING_TODAY))
     return PRICING_TODAY
+
+
+@contextlib.contextmanager
+def _named_checkpoint(name: str):
+    try:
+        yield
+    except Exception as failure:
+        raise AssertionError(f"checkpoint {name!r}: {type(failure).__name__}: {failure}") from failure
+
+
+@pytest.fixture
+def checkpoint():
+    """`with checkpoint(name):` around one case of a table names that case in any failure."""
+    return _named_checkpoint
 
 
 @pytest.fixture
