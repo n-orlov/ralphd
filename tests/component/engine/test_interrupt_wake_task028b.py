@@ -50,7 +50,7 @@ is the first pass of this very task: `_wait_out_backoff` waiting only on
 `self._retry_now` (`asyncio.wait_for(self._retry_now.wait(), ...)`) leaves
 `test_interrupt_wakes_a_loop_parked_in_an_infra_backoff_wait` and
 `test_an_abort_wakes_a_loop_parked_in_an_infra_backoff_wait` timing out at
-`asyncio.wait_for(task, timeout=5.0)` against a 30s bound, while collapsing
+`asyncio.wait_for(task, timeout=...)` (5 s at wait scale 1) against a 30s bound, while collapsing
 the two bells into one flag fails
 `test_retry_now_is_still_the_bell_that_reports_a_manual_retry` or the
 `retry_woke is False` assertion beside it.
@@ -74,6 +74,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir, read_events, utc_from_epoch
 from tests.conftest import ScriptedRunner, make_supervisor
+from tests.event_wait import scaled, wait_scale
 
 # Captured at IMPORT time, before tests/conftest.py's autouse class-level
 # `_wait_out_backoff` stub can touch the class (the
@@ -332,6 +333,20 @@ def _task(**over) -> dict:
 _ABORT_GUARD_BOUND_S = 30.0   # far larger than the 5s this guard proves
 
 
+def _prompt_bound(guard_bound_s: float) -> float:
+    """The 5 s a prompt wake must beat, at the lane's wait scale (`tests/event_wait.scaled`).
+
+    A slow or shared agent runs the wind-down slower too, so the 5 s reads the same
+    RALPHD_TEST_WAIT_SCALE every other wait reads; at scale 1 it is exactly 5 s. It must
+    stay under the wait's own bound, or a missed wake that sat the bound out would pass.
+    """
+    bound = scaled(5.0)
+    assert bound < guard_bound_s, (
+        f"wait scale {wait_scale()} lifts the {bound:.1f}s prompt bound to the "
+        f"{guard_bound_s}s wait bound: the guard could no longer tell a wake from the bound")
+    return bound
+
+
 async def _wake_after(sleep_fn, delay: float, action) -> None:
     await sleep_fn(delay)
     action()
@@ -369,6 +384,7 @@ def test_an_abort_during_a_deferred_wait_winds_down_in_under_5s(tmp_path):
 
     real_sleep_fn = asyncio.sleep
     wake_delay = 0.2
+    prompt_s = _prompt_bound(_ABORT_GUARD_BOUND_S)
     started = time.time()
     final_state = asyncio.run(_drive_with_waker(
         real_sleep_fn, sup, wake_delay,
@@ -377,7 +393,7 @@ def test_an_abort_during_a_deferred_wait_winds_down_in_under_5s(tmp_path):
 
     assert final_state == "aborted", sup.run.read_status()
     assert sup.run.read_status().get("state") == "aborted", sup.run.read_status()
-    assert elapsed < 5.0, (
+    assert elapsed < prompt_s, (
         f"abort during a {_ABORT_GUARD_BOUND_S}s deferred wait took "
         f"{elapsed:.3f}s wall clock -- the wake, not the bound, must have "
         "ended it")
@@ -417,6 +433,7 @@ async def test_interrupt_wakes_a_loop_parked_in_an_infra_backoff_wait(tmp_path):
     sup.runner.running = False        # nothing running: the idle case
     task = await _parked_in_a_backoff_wait(sup, _BACKOFF_BOUND_S)
 
+    prompt_s = _prompt_bound(_BACKOFF_BOUND_S)
     loop = asyncio.get_running_loop()
     started = loop.time()
     async with _client(sup) as client:
@@ -426,12 +443,12 @@ async def test_interrupt_wakes_a_loop_parked_in_an_infra_backoff_wait(tmp_path):
     assert resp.json() == {"interrupted": True, "target": "idle",
                           "signalled": False, "woken": True}, resp.text
 
-    waited_s, retry_woke = await asyncio.wait_for(task, timeout=5.0)
+    waited_s, retry_woke = await asyncio.wait_for(task, timeout=prompt_s)
     elapsed = loop.time() - started
-    assert elapsed < 5.0, (
+    assert elapsed < prompt_s, (
         f"a {_BACKOFF_BOUND_S}s backoff wait took {elapsed:.3f}s to end "
         "after the 200 said the idle loop was woken -- the body lied")
-    assert waited_s < 5.0, "only the seconds actually spent are booked"
+    assert waited_s < prompt_s, "only the seconds actually spent are booked"
     # The retry-now flag is the caller's "restart the outage-budget episode
     # clock" signal (`if woken:` in `run_iteration`'s ladder). A steer is not
     # the operator asserting the endpoint is back, so it must stay False.
@@ -454,14 +471,15 @@ async def test_an_abort_wakes_a_loop_parked_in_an_infra_backoff_wait(tmp_path):
     sup = _supervisor(tmp_path)
     task = await _parked_in_a_backoff_wait(sup, _BACKOFF_BOUND_S)
 
+    prompt_s = _prompt_bound(_BACKOFF_BOUND_S)
     loop = asyncio.get_running_loop()
     started = loop.time()
     sup.abort("operator asked to stop")
-    waited_s, retry_woke = await asyncio.wait_for(task, timeout=5.0)
+    waited_s, retry_woke = await asyncio.wait_for(task, timeout=prompt_s)
 
-    assert loop.time() - started < 5.0, (
+    assert loop.time() - started < prompt_s, (
         f"an abort during a {_BACKOFF_BOUND_S}s backoff wait was not woken")
-    assert waited_s < 5.0 and retry_woke is False
+    assert waited_s < prompt_s and retry_woke is False
     logs = [e for e in read_events(sup.run.root)
             if e.get("type") == "log" and e.get("boundedBy")]
     assert logs and logs[-1]["boundedBy"] == "abort", logs
@@ -476,13 +494,14 @@ async def test_retry_now_is_still_the_bell_that_reports_a_manual_retry(tmp_path)
     sup = _supervisor(tmp_path)
     task = await _parked_in_a_backoff_wait(sup, _BACKOFF_BOUND_S)
 
+    prompt_s = _prompt_bound(_BACKOFF_BOUND_S)
     loop = asyncio.get_running_loop()
     started = loop.time()
     assert sup.retry_now() is True, "parked in a wait -- there IS something to wake"
-    waited_s, retry_woke = await asyncio.wait_for(task, timeout=5.0)
+    waited_s, retry_woke = await asyncio.wait_for(task, timeout=prompt_s)
 
     assert retry_woke is True, "the manual-retry sense of `woken` must survive"
-    assert loop.time() - started < 5.0 and waited_s < 5.0
+    assert loop.time() - started < prompt_s and waited_s < prompt_s
     # Narrow by construction, unchanged: nothing waiting -> False (the 409).
     assert sup.retry_now() is False
 
