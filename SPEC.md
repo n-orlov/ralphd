@@ -150,8 +150,10 @@ and `codex` harnesses (no opencode backend) · provider or model failover on
 outage (retrying the same endpoint is this version's answer; failover needs a policy
 design of its own) · an npm/node build step for the hub (the bundle is static files
 served by the CLI) · a separate hub server process to manage · a cloud service, a
-hosted control plane, or any multi-tenant story · published images, or PyPI
-releases (nothing in this repo publishes anything; its CI, `docs/ci.md`, only tests) · a `"degraded"` value
+hosted control plane, or any multi-tenant story · product releases: published
+ralphd images or PyPI releases (nothing in this repo releases ralphd; its CI, `docs/ci.md`,
+tests the tree, and its images job pushes only CI's own test images to the site's
+registry) · a `"degraded"` value
 in `state` (that case is `health` + `infraWait`, so terminal-state consumers keep
 working) · PID-namespace isolation of an *iteration* (v0.7 made the engine
 unsignalable from inside the container by uid instead, §13.4; what a namespace

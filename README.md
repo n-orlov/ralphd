@@ -68,7 +68,7 @@ outputs. The CLI is documented to be driven by a human **or** by another AI agen
 ## Quickstart
 
 Requirements: Python >= 3.11, `pipx` (or `pip`), and a working `docker` CLI (or
-`podman` with `RALPHD_DOCKER=podman`). Nothing is published to PyPI or a registry yet,
+`podman` with `RALPHD_DOCKER=podman`). ralphd is not released to PyPI or as an image yet,
 so install from a checkout:
 
 ```bash
@@ -168,8 +168,8 @@ model, fault model, both operator surfaces, testing — see [SPEC.md](SPEC.md).
 Implemented and in use: the engine loop, the container API, `ralphctl`, the web
 hub, LLM profiles, and the resilience/self-recovery layer, covered by a test
 suite that includes a real docker-sibling tier and a real browser tier. What is
-not done: **publishing** — no Docker image is pushed to a registry and the
-`ralphd` distribution is not on PyPI, so both are installed from a checkout
+not done: **publishing** — no ralphd image is pushed to a registry (CI pushes only
+its own test images) and the `ralphd` distribution is not on PyPI, so both are installed from a checkout
 (`pipx install .`, `docker build`). See
 [docs/roadmap.md](docs/roadmap.md) for the version-by-version state and
 [SPEC.md](SPEC.md#15-deferred) for what is deliberately deferred.
