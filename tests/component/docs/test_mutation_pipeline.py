@@ -249,7 +249,7 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     assert 'authNode(agentLabel(), {}, null) {' in code
 
 
-def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failure_is_not_run_again(tmp_path):
+def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failure_is_not_run_again():
     text = JENKINSFILE.read_text()
     code = _code_of(text)
     assert "endsWith('exit code 2')" in code
@@ -295,7 +295,7 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
     # which classes name their node: the lost agent and the failed health check keep it out of the build, a full
     # disk, a test failure and lost workers (the node's fault only for this block's retry) do not
     kept = {name: node_fault(text, reason) for name, (_, reason) in classes.items()}
-    assert kept == {"health": True, "lost": True, "test": False, "no-space": False, "disk": False, "workers": False,
+    assert kept == {"health": True, "lost": True, "test": False, "no-space": False, "disk": False, "tests-ran": False,
                     "no-junit": False}
 
 
@@ -853,15 +853,13 @@ def _failure_classes() -> dict[str, tuple[str, str]]:
         "test": dict(status=1, junit=failed, log="1 failed", error="script returned exit code 1"),
         "no-space": dict(status=1, junit=none, log="OSError: [Errno 28] No space left on device\n", error="script returned exit code 1"),
         "disk": dict(status=75, junit=none, log="mutation.py: infrastructure failure: disk budget exceeded: 1 GB free\n", error="script returned exit code 75"),
-        "workers": dict(status=1, junit=ran, log="", error="script returned exit code 1"),
+        "tests-ran": dict(status=1, junit=ran, log="", error="script returned exit code 1"),
         "no-junit": dict(status=1, junit=none, log="boom", error="script returned exit code 1"),
     }
     found = {name: fc.classify(**args) for name, args in tries.items()}
     assert found["health"][1].startswith("health-check-failed:") and found["lost"][1].startswith("agent-lost:")
     assert found["test"][0] == "test" and found["no-space"][1].startswith("no-space:")
     assert found["disk"][1].startswith("disk-budget-exceeded:")
-    # lost workers with every test passing end `test-failure` here; what matters is that no class but the two
-    # node faults and an unrunnable classifier names its node
     return found
 
 
@@ -993,7 +991,7 @@ def second_node_problems(text: str) -> list[str]:
     return problems
 
 
-def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
+def test_no_node_runs_two_shards_at_once_and_a_faulty_node_stays_out_of_every_later_request():
     text = JENKINSFILE.read_text()
     policy = shard_placement_policy(text)
     assert policy == {"label": "mutationLabel()", "claims": True, "excludes_busy": True, "asks_again": True,
