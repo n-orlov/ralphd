@@ -457,7 +457,11 @@ _TIER_NAMES = "|".join(RETIRED_TIERS)
 # argv list: the marker expression is the run of words, parentheses and spaces after it, and either
 # retired name as a word in that run is a selection.
 _TIER_SELECTOR = re.compile(
-    r"""(?<![\w-])-m(?:["']?\s*,\s*["']?|=|\s+)["']?(?P<expr>[\w() ]+)""")
+    r"""(?<![\w-])-m(?:["']?\s*,\s*["']?|=|\s*)["']?(?P<expr>[\w() ]+)""")
+# An argv list that wraps between the flag and its expression: `"-m",` then the expression on a
+# later line. The line-by-line pass cannot see across the break, so this one reads the whole text.
+_TIER_SELECTOR_WRAPPED = re.compile(
+    r"""["']-m["']\s*,[^\S\n]*(?:\#[^\n]*)?\n\s*["'](?P<expr>[\w() ]+)["']""")
 _TIER_DECLARATIONS = (
     re.compile(rf"\bmark\.({_TIER_NAMES})\b"),
     re.compile(rf"(?m)^[ \t]*[\"']?({_TIER_NAMES})[\"']?[ \t]*:[ \t]"),
@@ -465,6 +469,11 @@ _TIER_DECLARATIONS = (
     re.compile(rf"[\"']markers[\"']\s*,\s*[\"']({_TIER_NAMES})\b"),
     re.compile(rf"markers\s*=\s*\[?\s*[\"']({_TIER_NAMES})\b"),
 )
+# A marker entry as pytest reads it: `<name>` or `<name>: <description>`, in any position of the
+# `markers` list (an array of strings, or an ini value with one entry per indented line).
+_TIER_ENTRY = re.compile(rf"^\s*({_TIER_NAMES})\s*(?::|$)")
+_MARKERS_ARRAY = re.compile(r"""\bmarkers\s*[=:]\s*\[""")
+_MARKERS_INI = re.compile(r"""(?m)^[ \t]*markers[ \t]*[=:][ \t]*""")
 _OUTSIDE_THE_LANES = re.compile(r"\boutside\s+the\s+lanes\b", re.IGNORECASE)
 _TIER_SCAN_LIMIT = 2_000_000
 RETIRED_TIER_EXEMPT_PREFIXES = ("docs/prds/",)
@@ -501,14 +510,16 @@ def retired_tier_problems(root: Path) -> list[str]:
         except (OSError, UnicodeDecodeError):
             continue
         annotated = bool(_OUTSIDE_THE_LANES.search(text))
-        carried = False  # an annotation on a line of its own covers the next line's selection
-        for number, line in enumerate(text.splitlines(), 1):
+        carried = False  # an annotation on a line of its own covers the next logical line's selection
+        reported: set[int] = set()
+        for number, line in _logical_lines(text):
             outside = annotated and (carried or bool(_OUTSIDE_THE_LANES.search(line)))
             lane_selection = False
             for match in _TIER_SELECTOR.finditer(line):
                 expr = match.group("expr")
                 names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", expr)))
                 if names:
+                    reported.add(number)
                     problems.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
                                     "(-m): select by layer, area or lane marker")
                 if not re.search(rf"\b({'|'.join(LANE_MARKERS)})\b", expr):
@@ -523,8 +534,94 @@ def retired_tier_problems(root: Path) -> list[str]:
                 found = declaration.search(line)
                 if found:
                     problems.append(f"{rel}:{number}: declares the retired {found.group(1)} marker")
+                    reported.add(number)
                     break
+        for match in _TIER_SELECTOR_WRAPPED.finditer(text):
+            names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", match.group("expr"))))
+            number = text.count("\n", 0, match.start()) + 1
+            if names and number not in reported:
+                problems.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
+                                "(-m): select by layer, area or lane marker")
+        for number, name in _declared_marker_entries(text):
+            if number not in reported:
+                problems.append(f"{rel}:{number}: declares the retired {name} marker")
     return problems
+
+
+def _logical_lines(text: str) -> list[tuple[int, str]]:
+    """The text's lines as the shell reads them: a line ending in a backslash continues on the next
+    one, so a command wrapped over several physical lines is one entry, numbered by its first."""
+    out: list[tuple[int, str]] = []
+    pending: list[str] = []
+    start = 0
+    for number, line in enumerate(text.splitlines(), 1):
+        if not pending:
+            start = number
+        stripped = line.rstrip()
+        trailing = len(stripped) - len(stripped.rstrip("\\"))
+        if trailing % 2 == 1:
+            pending.append(stripped[:-1])
+            continue
+        pending.append(line)
+        out.append((start, " ".join(part.strip() if i else part for i, part in enumerate(pending))))
+        pending = []
+    if pending:
+        out.append((start, " ".join(pending)))
+    return out
+
+
+def _array_strings(text: str, at: int) -> list[tuple[int, str]]:
+    """The string literals (with the offset each starts at) of the array whose `[` is at `at`:
+    brackets inside a string do not count, and a `#` comment runs to the end of its line."""
+    found: list[tuple[int, str]] = []
+    depth = 0
+    i = at
+    while i < len(text):
+        char = text[i]
+        if char in "\"'":
+            j = i + 1
+            while j < len(text) and text[j] != char and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            found.append((i, text[i + 1:j]))
+            i = j
+        elif char == "#":
+            i = text.find("\n", i)
+            if i < 0:
+                break
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    return found
+
+
+def _declared_marker_entries(text: str) -> list[tuple[int, str]]:
+    """(line, name) of every retired marker declared as an entry of a `markers` list, whatever its
+    position in the list: a bare `<name>` or a `<name>: <description>` string of an array, or an
+    indented line of an ini value."""
+    found: list[tuple[int, str]] = []
+    for match in _MARKERS_ARRAY.finditer(text):
+        for offset, entry in _array_strings(text, match.end() - 1):
+            entered = _TIER_ENTRY.match(entry)
+            if entered:
+                found.append((text.count("\n", 0, offset) + 1, entered.group(1)))
+    lines = text.splitlines()
+    for match in _MARKERS_INI.finditer(text):
+        number = text.count("\n", 0, match.start()) + 1
+        rest = lines[number - 1][match.end() - match.start():] if number <= len(lines) else ""
+        following = [(number, rest)]
+        for extra in range(number, len(lines)):
+            if lines[extra][:1] not in (" ", "\t"):
+                break
+            following.append((extra + 1, lines[extra]))
+        for at, entry in following:
+            entered = _TIER_ENTRY.match(entry.strip().strip(",").strip("\"'"))
+            if entered and not entry.lstrip().startswith("["):
+                found.append((at, entered.group(1)))
+    return sorted(set(found))
 
 
 # --- the ambient marker's guard --------------------------------------------

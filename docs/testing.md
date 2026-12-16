@@ -130,9 +130,12 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   outside the layer directories is named by node id. A collect-only session that fails is a
   problem too, because its items cannot be judged.
 * a file outside `docs/prds/` that selects by the retired `smoke` or `fast` tier name through the
-  `-m` flag, or declares either name as a marker (a pyproject or ini entry, an `addinivalue_line`,
-  a `pytest.mark.<name>` use). `tests.tier_layers.retired_tier_problems` reads every first-party
-  text file by the listing described below and names the line; `docker`, `browser`, `nightly` and
+  `-m` flag, or declares either name as a marker (an entry in any position of a pyproject or ini
+  `markers` list, bare or with a description, an `addinivalue_line`, a `pytest.mark.<name>` use).
+  `tests.tier_layers.retired_tier_problems` reads every first-party text file by the listing
+  described below, follows a command wrapped over shell continuation lines (and an argv list
+  wrapped between `-m` and its expression) as one selection, and names its first line; `docker`,
+  `browser`, `nightly` and
   the layer names are the selections that remain
   (`tests/component/docs/test_test_layout_guard.py` plants each shape).
 * a `-m` selection annotated "everything outside the lanes", on its own line or in a comment on
