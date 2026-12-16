@@ -532,8 +532,10 @@ floor file with the copy on `origin/main` and fails when a number is lowered or 
 a deleted or merged test that loses coverage cannot be paid for by editing the floor down. To raise
 it after a green gate build, run `ci/coverage_floor.py raise --areas <that build's areas.json>`:
 each number moves up to the measurement when that is higher and stays otherwise. In a build limited by
-`ONLY_STAGES` the measurement is skipped, and the log says so; the comparison with `origin/main`'s
-floor file still runs, so a limited build cannot lower a floor. A full gate whose coverage step
+an `ONLY_STAGES` that names a stage the measurement is skipped, and the log says so; the comparison
+with `origin/main`'s floor file still runs, so a limited build cannot lower a floor. `ONLY_STAGES` is
+read as the Jenkinsfile reads it (split on commas and whitespace, empty pieces dropped), so a value
+of separators only, such as `" , , "`, is a full gate. A full gate whose coverage step
 produced no data fails (`FAIL no measurement`) rather than passing a floor nothing measured. The tool's own tests, and a run of the
 gate's coverage step over a fixture `origin/main`, are `tests/component/docs/test_coverage_floor.py`.
 See docs/ci.md "Coverage floor".

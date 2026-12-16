@@ -241,7 +241,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `HEAVY_LABEL` | empty (`RALPHD_CI_HEAVY_LABEL`) | the agents the `heavy` shards run on; empty keeps the label the shard had without classes, by its kind and placement as for the two rows above (a heavy unit or component shard still takes `GATE_WORKER_LABEL` too) |
 | `MUTATION_LABEL` | empty (`RALPHD_CI_MUTATION_LABEL`) | the agents the `mutation` shards run on; empty means the heavy class's label: `HEAVY_LABEL`, else the label the extended shards ask for. The gate has no mutation shard: `ralphd/mutation` reads the same setting |
 | `EXTENDED_L2_LOCK` | on | whether an extended shard whose modules build an L2 stack takes the per-node `ralphd-l2-<node>` lock; off lets such shards share a node, which only a node with the memory for it should do |
-| `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. With `ARM64_AGENT_LABEL` set, `arm64-image` runs only the arm64 image build, `arm64-worker` only the arm64 worker, and the `arm64` group or an empty selection on a full-matrix build runs both; with the label empty neither runs. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
+| `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. With `ARM64_AGENT_LABEL` set, `arm64-image` runs only the arm64 image build, `arm64-worker` only the arm64 worker, and the `arm64` group or an empty selection on a full-matrix build runs both; with the label empty neither runs. A token no stage answers to fails the build in Prepare; empty, or separators only (`" , , "`), is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
 | `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
 | `GATE_WORKER_WAIT_SCALE` | empty | the same scale for any shard or lane, gate or extended, whose node matches `GATE_WORKER_LABEL` (the scale belongs to the agent, not the stage); empty means the site's `RALPHD_CI_GATE_WORKER_WAIT_SCALE`, else the scale the extended agents' class gets |
@@ -1431,9 +1431,12 @@ wheelhouse mounted read-only.
   `origin/main` as the base (`coverage/base-floor.json`); a floor file that lowers or drops a
   number against it fails, naming the area. With no `origin/main`, or none that carries a
   floor file, nothing is compared and the log says so. The measurement is skipped, with the
-  reason in the log, only when the build ran with `ONLY_STAGES` (it measured only some shards);
-  the comparison with the base still runs, so a limited build cannot lower a floor. A full build
-  (no `ONLY_STAGES`, or a blank one) that has no shard coverage data is not a pass: the step
+  reason in the log, only when the build ran with an `ONLY_STAGES` that names a stage (it
+  measured only some shards); the comparison with the base still runs, so a limited build cannot
+  lower a floor. The step reads `ONLY_STAGES` as the Jenkinsfile does (split on commas and
+  whitespace, empty pieces dropped; `ci/coverage_floor.py stages` prints the names), so a value of
+  separators only, such as `" , , "`, names no stage and is a full build. A full build
+  (no `ONLY_STAGES`, a blank one, or one of separators only) that has no shard coverage data is not a pass: the step
   fails with `FAIL no measurement: the coverage step produced no data`, as it does for a floor
   not met, because a floor nothing measured is a floor nothing held. With no shard data the step
   fetches main all the same and runs only the check, in the same image as the lane uid. To
@@ -1541,7 +1544,7 @@ tests, not in ci/risky-paths` for each such file and exit 1, which fails the cov
 turns unstable) after the floor check has also run. The fix is a line in the table, under the kind
 the file belongs to. A file the gate mostly covers, or one the table already lists, passes. The check
 is skipped, with the reason in the log, for a build with no extended data (a plain gate build) or one
-limited by `ONLY_STAGES`, and exits 2 (a usage problem, not a verdict) for a data file it cannot
+limited by an `ONLY_STAGES` that names a stage (one of separators only is a full build, and is checked), and exits 2 (a usage problem, not a verdict) for a data file it cannot
 read. `tests/component/docs/test_risky_computed.py` holds it over planted gate and extended data
 files and a planted table: an extended-mainly file absent from the table fails naming it, the same
 file listed passes, a file the gate mostly covers passes, and the half boundary.
