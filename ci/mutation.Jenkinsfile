@@ -35,8 +35,9 @@
 // stalls on memory, or stops itself because its disk is running out (`disk budget exceeded`), exits 75
 // (ci/mutation.py shard) and runs again elsewhere, as does a try that failed by `No space left on device`; the
 // retry line names the node and the reason. A node that fails ci/node-health or whose agent is lost (Jenkins' own
-// judgement: judgedAgentLoss) is excluded from every later node request of the build for the rest of it, a
-// shard's, Prepare's, Merge's and the record's alike (excludedNodes, excludeNode), the plain label being asked
+// judgement: judgedAgentLoss) in any stage, Validate, Prepare, a shard, Merge or the post step's record (the blocks
+// outside twoTries through keptOutBlock), is a failed try on the record and is excluded from every later node
+// request of the build for the rest of it, alike (excludedNodes, excludeNode), the plain label being asked
 // only once the exclusions left nothing placed within RETRY_AGENT_MINUTES; every failed try, retried or not, is a
 // line of retried.tsv with its class and reason, and the build page and log name each excluded
 // node. Each shard branch first runs ci/node-health on its node with the
@@ -389,6 +390,39 @@ def keptOutNode(String label, Closure placed, Closure clean, Closure body) {
          ' minutes; asking for the plain label ' + label
   }
   authNode(label, placed, clean, body)
+}
+
+// A node block of agentLabel() that is no twoTries block (Validate, Merge, the post step's record), on a node
+// outside the build's exclusions (keptOutNode). A try whose agent Jenkins lost (judgedAgentLoss), in whichever of
+// them, is a failed try like a shard's: on the record (recordFailedTry: infrastructure, `agent-lost`, with its
+// stage and try), its node excluded from every later request of the build, and the block runs once more on a
+// node outside the exclusions (the plain label only after RETRY_AGENT_MINUTES), named in the first try's line
+// when it passes there. A second lost agent is recorded too and fails the block. Any other failure goes on
+// unchanged. body runs from the start on each try.
+def keptOutBlock(String name, Closure body) {
+  def first = null
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    def held = [node: '']
+    try {
+      keptOutNode(agentLabel(), { held.node = env.NODE_NAME }, null, body)
+      if (first != null) {
+        first.retry = held.node
+        retriedStages << [stage: name, failed: first.node, node: held.node, error: first.cls + ': ' + first.reason]
+        echo 'ralphd retry: ' + name + ' passed on its second try on ' + held.node + ' after losing its agent on ' + first.node
+      }
+      return
+    } catch (err) {
+      if (!agentLost(err)) {
+        throw err
+      }
+      def entry = recordFailedTry([name: name], attempt, held.node, [cls: '', reason: '', node: ''], err)
+      if (attempt == 2) {
+        throw err
+      }
+      first = entry
+      echo 'ralphd retry: ' + name + ' lost its agent on ' + (held.node ?: 'no node') + ' (' + entry.reason + '); running it once more without that node'
+    }
+  }
 }
 
 // authNode(ask, ...), its request withdrawn when no node was placed for it within `minutes` (a watcher branch
@@ -769,8 +803,9 @@ def parameterEnv() {
 }
 
 // Validate: the parameters, resolved. Fails the build, naming the parameter, before any heavy node is asked for.
+// A Validate whose agent Jenkins lost is recorded, its node excluded, and runs again on another node (keptOutBlock).
 def validateParameters() {
-  keptOutNode(agentLabel(), {}, null) {
+  keptOutBlock('Validate') {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       def resolved = [:]
       withEnv(parameterEnv()) {
@@ -999,14 +1034,16 @@ def runShards() {
 // Merge: each area's shard results into mutation/<area>.json, archived with the plan. With BEFORE each area's
 // result is also compared with the before build's (ci/mutation.py finalize): the comparison is in the archived
 // file whatever the verdict, and the build fails once every area is done and archived, when any area failed
-// (exit 1: its score dropped by more than the before's threshold) or was refused (exit 2).
+// (exit 1: its score dropped by more than the before's threshold) or was refused (exit 2). A Merge whose agent
+// Jenkins lost is recorded, its node excluded, and runs again from the start on another node (keptOutBlock).
 def mergeAreas() {
   if (!planShards) {
     echo 'nothing to merge: no area had a mutant to run'
     return
   }
   def failedAreas = []
-  keptOutNode(agentLabel(), {}, null) {
+  keptOutBlock('Merge') {
+    failedAreas.clear()
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       unstash 'mutation-plan'
       for (int i = 0; i < resultStashes.size(); i++) {
@@ -1044,8 +1081,25 @@ def mergeAreas() {
 // What the build records of its failed tries, however it ended (the pipeline's post step, so a shard that fails the
 // build in Shards is on the record too): retried.tsv, archived, one tab-separated line per failed try, retried or
 // not (retriedLines), and the build's log, page and description: the failed tries, the nodes the build kept out
-// of its later requests and why, and each block that passed only on its second try. It never fails the build.
+// of its later requests and why, and each block that passed only on its second try. The file is written first, on
+// a node outside the exclusions (keptOutBlock), so a record whose own agent Jenkins lost is a failed try of the
+// record: its node excluded, the file written on another node with that line in it, and the log, page and
+// description, which follow, name it too. It never fails the build.
 def reportRetries() {
+  // a build that never got past Validate without a failed try has nothing to record, and asks for no node for it
+  if (failedTries || planShards) {
+    try {
+      timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
+        keptOutBlock('record') {
+          def now = retriedLines()
+          writeFile file: 'retried.tsv', text: now ? now.join('\n') + '\n' : ''
+          archiveArtifacts artifacts: 'retried.tsv', allowEmptyArchive: true
+        }
+      }
+    } catch (err) {
+      echo 'the record of the failed tries could not be archived (' + firstErrorLine(err) + '); it is in the log below'
+    }
+  }
   def lines = retriedLines()
   echo lines ? 'failed tries (a stage with a node in its third column passed on a second try, on another agent):\n' + lines.join('\n') : 'no try failed'
   if (retriedStages) {
@@ -1077,17 +1131,8 @@ def reportRetries() {
                  text: 'Failed tries: ' + htmlText(lines.join('; ').replace('\t', ' / ')) +
                        (excluded ? ' Excluded from the rest of the build: ' + htmlText(excluded.join('; ')) : ''))
     }
-    // a build that never got past Validate has nothing to record, and asks for no node for it
-    if (lines || planShards) {
-      timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
-        keptOutNode(agentLabel(), {}, null) {
-          writeFile file: 'retried.tsv', text: lines ? lines.join('\n') + '\n' : ''
-          archiveArtifacts artifacts: 'retried.tsv', allowEmptyArchive: true
-        }
-      }
-    }
   } catch (err) {
-    echo 'the record of the failed tries could not be archived (' + firstErrorLine(err) + '); it is in the log above'
+    echo 'the build page could not name the failed tries (' + firstErrorLine(err) + '); they are in the log above'
   }
 }
 

@@ -246,7 +246,8 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     reclaim = reclaim[:reclaim.index("\n}\n")]
     assert 'if [ -n "$(ls -A)" ]' in reclaim, "a node new to this job has nothing to reclaim and pulls nothing"
     assert "chown -R" in reclaim and "chmod -R u+rwX /reap" in reclaim and "|| true" in reclaim
-    assert 'keptOutNode(agentLabel(), {}, null) {' in code
+    assert "keptOutNode(agentLabel(), { held.node = env.NODE_NAME }, null, body)" in _function(code, "keptOutBlock"), \
+        "Validate's, Merge's and the record's block names its node before the checkout too"
 
 
 def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failure_is_not_run_again():
@@ -309,6 +310,22 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
         ("taken for an abort", "recordFailedTry", "  if (agentLost(err)) {", "  if (false) {"),
     ]:
         assert agent_loss_problems(_planted(text, function, old, new)) != [], name
+    # a lost agent in a block outside twoTries (Validate, Merge, the post step's record) is a failed try as well:
+    # recorded, its node excluded, the block run once more off that node; the record writes before it reports
+    assert kept_out_block_problems(text) == []
+    for name, function, old, new in [
+        ("Merge's lost agent off the record", "keptOutBlock",
+         "      def entry = recordFailedTry([name: name], attempt, held.node, [cls: '', reason: '', node: ''], err)\n",
+         "      def entry = [node: held.node, cls: '', reason: '']\n"),
+        ("second loss off the record", "keptOutBlock", "      if (attempt == 2) {\n        throw err\n      }\n      first = entry\n",
+         "      first = entry\n"),
+        ("every failure taken for a lost agent", "keptOutBlock", "      if (!agentLost(err)) {\n        throw err\n      }\n", ""),
+        ("pass node not named", "keptOutBlock", "        first.retry = held.node\n", ""),
+        ("Merge keeps its first try's failed areas", "mergeAreas", "    failedAreas.clear()\n", ""),
+        ("written after the report", "reportRetries", "  def lines = retriedLines()\n  echo lines ?",
+         "  def lines = []\n  echo lines ?"),
+    ]:
+        assert kept_out_block_problems(_planted(text, function, old, new)) != [], name
     lost = {"stage": "hub-05", "attempt": "1", "node": "node-h", "retry": "node-i", "cls": "infrastructure",
             "error": "hudson.AbortException: ralphd agent-lost: Jenkins lost the agent of the node under the block "
                      "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)",
@@ -986,6 +1003,36 @@ def agent_loss_problems(text: str) -> list[str]:
     return problems
 
 
+def kept_out_block_problems(text: str) -> list[str]:
+    """Why a node block outside twoTries (Validate, Merge, the post step's record) whose agent Jenkins lost could
+    leave its node in the build or its failure off the record: keptOutBlock takes judgedAgentLoss's failure for a
+    failed try (recordFailedTry, which classes it agent-lost and excludes the node), runs the block once more
+    outside the exclusions and names that node in the first try's line, records a second loss too, and lets any
+    other failure go on unchanged. The record writes retried.tsv before it reports, so its own loss is in both."""
+    code = _code_of(text)
+    problems = []
+    kept = " ".join(_function(code, "keptOutBlock").split())
+    loop = kept.find("for (int attempt = 1; attempt <= 2; attempt++) {")
+    judged = kept.find("if (!agentLost(err)) { throw err }")
+    recorded = kept.find("def entry = recordFailedTry([name: name], attempt, held.node, [cls: '', reason: '', node: ''], err)")
+    last = kept.find("if (attempt == 2) { throw err }")
+    if not -1 < loop < judged < recorded < last:
+        problems.append("keptOutBlock does not record a lost agent of either try (and only a lost agent) before it judges a rerun")
+    if "first = entry" not in kept or "first.retry = held.node" not in kept or \
+            "retriedStages << [stage: name, failed: first.node, node: held.node" not in kept:
+        problems.append("keptOutBlock does not name the node a block passed on after it lost its agent")
+    if "failedAreas.clear()" not in _function(code, "mergeAreas"):
+        problems.append("a Merge run again after a lost agent keeps the areas its first try failed")
+    report = " ".join(_function(code, "reportRetries").split())
+    write = report.find("keptOutBlock('record') { def now = retriedLines() writeFile file: 'retried.tsv'")
+    lines = report.find("def lines = retriedLines()")
+    if not -1 < write < lines or report.find("addSummary(") < lines:
+        problems.append("the record reports before it writes retried.tsv: its own lost agent is on neither")
+    if "if (failedTries || planShards) {" not in report:
+        problems.append("a build that failed a try before it planned a shard writes no retried.tsv")
+    return problems
+
+
 def kept_out_request_problems(text: str) -> list[str]:
     """Why a node request that is not a shard's (Validate, Prepare, Merge, the post step's record) could be placed
     on a node the build excluded: each goes through keptOutNode, which asks for its label without the excluded
@@ -993,9 +1040,15 @@ def kept_out_request_problems(text: str) -> list[str]:
     (nodeWithin) and only then asks for the plain label."""
     code = _code_of(text)
     problems = []
-    for function in ("validateParameters", "mergeAreas", "reportRetries"):
-        if "keptOutNode(agentLabel(), {}, null) {" not in _function(code, function):
+    for function, name in (("validateParameters", "Validate"), ("mergeAreas", "Merge"), ("reportRetries", "record")):
+        if f"keptOutBlock('{name}') {{" not in _function(code, function):
             problems.append(f"{function} asks for its node without the excluded nodes")
+    if "keptOutNode(agentLabel(), { held.node = env.NODE_NAME }, null, body)" not in _function(code, "keptOutBlock"):
+        problems.append("keptOutBlock asks for its node without the excluded nodes")
+    callers = {name for name, body in _defs(code).items() if re.search(r"\bkeptOutNode\(", body) and name != "keptOutNode"}
+    if callers != {"placeNode", "keptOutBlock"}:
+        problems.append(f"keptOutNode is asked for directly by {sorted(callers - {'placeNode', 'keptOutBlock'})}: "
+                        "a lost agent there is on no record and excludes no node")
     if "keptOutNode(label, placed, o.clean, body)" not in _function(code, "placeNode"):
         problems.append("Prepare's first try asks for its node without the excluded nodes")
     callers = {name for name, body in _defs(code).items() if re.search(r"\bauthNode\(", body) and name != "authNode"}
@@ -1059,7 +1112,7 @@ def second_node_problems(text: str) -> list[str]:
             if name not in takes and any(re.search(rf"\b{t}\(", body) for t in takes):
                 takes.add(name)
                 grown = True
-    on_node = {"validateParameters": "keptOutNode(agentLabel(), {}, null) {", "mergeAreas": "keptOutNode(agentLabel(), {}, null) {",
+    on_node = {"validateParameters": "keptOutBlock('Validate') {", "mergeAreas": "keptOutBlock('Merge') {",
                "prepareAreas": "String nodeLabel ->", "shardBranch": "String nodeLabel ->"}
     problems = []
     for function, opening in on_node.items():
@@ -1184,8 +1237,11 @@ def test_no_node_runs_two_shards_at_once_and_a_faulty_node_stays_out_of_every_la
     # post step's record, each through keptOutNode, with the same bounded fallback to the plain label
     assert kept_out_request_problems(text) == []
     for name, function, old, new in [
-        ("Merge on the bare label", "mergeAreas", "keptOutNode(agentLabel(), {}, null) {", "authNode(agentLabel(), {}, null) {"),
-        ("the record on the bare label", "reportRetries", "keptOutNode(agentLabel(), {}, null) {", "authNode(agentLabel(), {}, null) {"),
+        ("Merge on the bare label", "mergeAreas", "keptOutBlock('Merge') {", "authNode(agentLabel(), {}, null) {"),
+        ("the record on the bare label", "reportRetries", "keptOutBlock('record') {", "authNode(agentLabel(), {}, null) {"),
+        ("Merge kept out but off the record", "mergeAreas", "keptOutBlock('Merge') {", "keptOutNode(agentLabel(), {}, null) {"),
+        ("Validate kept out but off the record", "validateParameters", "keptOutBlock('Validate') {",
+         "keptOutNode(agentLabel(), {}, null) {"),
         ("Prepare on the bare label", "placeNode", "    keptOutNode(label, placed, o.clean, body)\n", "    authNode(label, placed, o.clean, body)\n"),
         ("exclusions not read", "keptOutNode", "  def kept = excludedNodeNames()\n", "  def kept = []\n"),
         ("no fallback", "keptOutNode", "    if (nodeWithin(ask, RETRY_AGENT_MINUTES, placed, clean, body)) {\n      return\n    }\n",
