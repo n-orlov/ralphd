@@ -1129,21 +1129,27 @@ block that passes only on its second try is listed in the build's log with them.
 
 **A node the mutation build keeps out.** A node whose try failed `ci/node-health` (reason `health-check-failed`),
 whose agent was lost (`agent-lost`) or that could not even run the classifier afterwards joins the build's
-exclusion list (`excludedNodes`, `excludeNode`), once, with the stage and the first reason. The list holds for the
-rest of the build, not only for the retry of the shard that failed: every later request of a Prepare or shard
-block asks for the mutation class's label minus the excluded nodes, a shard's request (`shardNode`) reading the
-list when it asks, after it has waited its turn (`freeShardLabel`), so a shard that was queued when the node failed
-asks without it. A request already queued asks again when a node is excluded (the same trigger as a released
-node), and a node it was given that was excluded since is left at once. When the exclusions leave nothing placed
-within `RETRY_AGENT_MINUTES` (counted, as the second try's placement bound is, only while the build runs no
-other shard), the request is withdrawn and the block asks for the plain label once, so a build never waits on a
-label its own exclusions emptied. Other infrastructure failures (a full disk, a memory stall, the disk budget)
-keep out only the node of their own retry. Validate and Merge are not retried blocks and carry no exclusions.
+exclusion list (`excludedNodes`, `excludeNode`), once, with the stage and the first reason. Whether an agent was
+lost is Jenkins' own judgement: a node removed under a running block interrupts it the way an abort does, with a
+cause a sandboxed pipeline cannot read, so every node request runs inside `judgedAgentLoss`, where the `retry`
+step's `agent()` condition tells a removed node, an agent gone offline or a closed channel from an abort, a
+timeout or a failFast. The step never runs the block twice: the block fails with `ralphd agent-lost:`, and the try
+is an `agent-lost` infrastructure failure, run again on another node, never an `aborted` one. The list holds for
+the rest of the build, not only for the retry of the shard that failed: every later request of the build asks
+without the excluded nodes. A shard's request (`shardNode`) reads the list when it asks, after it has waited its
+turn (`freeShardLabel`), so a shard that was queued when the node failed asks without it; a request already
+queued asks again when a node is excluded (the same trigger as a released node), and a node it was given that was
+excluded since is left at once. Every other request, Validate's, Prepare's, Merge's and the `post` step's record
+(`keptOutNode`), asks for its label minus the excluded nodes too. When the exclusions leave nothing placed within
+`RETRY_AGENT_MINUTES` (for a shard counted, as the second try's placement bound is, only while the build runs no
+other shard), the request is withdrawn (`nodeWithin` for the others) and the block asks for the plain label once,
+so a build never waits on a label its own exclusions emptied. Other infrastructure failures (a full disk, a
+memory stall, the disk budget) keep out only the node of their own retry.
 
 **Every failed try is recorded.** `twoTries` puts each failed try in `failedTries` with its class and reason,
 whether or not the block ran again and whether or not the second try passed: the class is the classifier's
-(`infrastructure` or `test`), `refused` for a request the tools refused, or `aborted` for an abort or a bound
-that ran out. The pipeline's `post` step (`reportRetries`) runs whatever stage ended the build, so a shard that
+(`infrastructure` or `test`), `infrastructure` with reason `agent-lost` for a try whose agent Jenkins lost,
+`refused` for a request the tools refused, or `aborted` for an abort or a bound that ran out. The pipeline's `post` step (`reportRetries`) runs whatever stage ended the build, so a shard that
 fails the build in Shards is on the record too. It writes `retried.tsv`, one tab-separated line per failed try
 (the stage, the node it failed on, the node the block then passed on, empty when it was not run again or failed
 again, the error, the class, the reason, the try (1 or 2) and `excluded` when that node joined the exclusion

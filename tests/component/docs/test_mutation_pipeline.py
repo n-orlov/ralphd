@@ -246,7 +246,7 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     reclaim = reclaim[:reclaim.index("\n}\n")]
     assert 'if [ -n "$(ls -A)" ]' in reclaim, "a node new to this job has nothing to reclaim and pulls nothing"
     assert "chown -R" in reclaim and "chmod -R u+rwX /reap" in reclaim and "|| true" in reclaim
-    assert 'authNode(agentLabel(), {}, null) {' in code
+    assert 'keptOutNode(agentLabel(), {}, null) {' in code
 
 
 def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failure_is_not_run_again():
@@ -297,6 +297,26 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
     kept = {name: node_fault(text, reason) for name, (_, reason) in classes.items()}
     assert kept == {"health": True, "lost": True, "test": False, "no-space": False, "disk": False, "tests-ran": False,
                     "no-junit": False}
+    # a node Jenkins removed under a try (its interruption looks like an abort to the script): Jenkins' own agent()
+    # condition judges it, and the try is an agent-lost infrastructure failure, excluded and run again, not `aborted`
+    assert agent_loss_problems(text) == []
+    for name, function, old, new in [
+        ("shard request not judged", "shardNode", "        judgedAgentLoss {\n          node(ask) {", "        {\n          node(ask) {"),
+        ("other requests not judged", "authNode", "    judgedAgentLoss {\n      node(label) {", "    {\n      node(label) {"),
+        ("judged by the wrong condition", "judgedAgentLoss", "conditions: [agent()]", "conditions: [nonresumable()]"),
+        ("block run twice", "judgedAgentLoss", "if (seen.passes == 1) {", "if (seen.passes >= 1) {"),
+        ("judgement dropped", "judgedAgentLoss", "    error(AGENT_LOST_MARK + ", "    echo(AGENT_LOST_MARK + "),
+        ("taken for an abort", "recordFailedTry", "  if (agentLost(err)) {", "  if (false) {"),
+    ]:
+        assert agent_loss_problems(_planted(text, function, old, new)) != [], name
+    lost = {"stage": "hub-05", "attempt": "1", "node": "node-h", "retry": "node-i", "cls": "infrastructure",
+            "error": "hudson.AbortException: ralphd agent-lost: Jenkins lost the agent of the node under the block "
+                     "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)",
+            "reason": "agent-lost: Jenkins lost the agent of the node under the block "
+                      "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)"}
+    lost["excluded"] = node_fault(text, lost["reason"])
+    assert [(r[1], r[2], r[4], r[5].split(":")[0], r[7]) for r in tsv_rows(text, [lost])] == [
+        ("node-h", "node-i", "infrastructure", "agent-lost", "excluded")]
 
 
 def test_each_shard_branch_checks_its_node_for_the_plans_peak_disk_first_and_a_retry_names_the_reason():
@@ -928,6 +948,74 @@ def audit_trail_problems(text: str) -> list[str]:
     return problems
 
 
+def agent_loss_problems(text: str) -> list[str]:
+    """Why a try whose node Jenkins removed (or whose agent went offline) could pass for an abort: Jenkins sends
+    such a block an interruption (FlowInterruptedException carrying RemovedNodeCause) whose cause a sandboxed
+    script cannot read, so every node request runs inside judgedAgentLoss, where the retry step's own agent()
+    condition judges it; the step's second pass never runs the block again and fails it with AGENT_LOST_MARK,
+    which recordFailedTry takes for an `agent-lost` infrastructure failure of the node: excluded, run again."""
+    code = _code_of(text)
+    problems = []
+    judged = " ".join(_function(code, "judgedAgentLoss").split())
+    if "retry(count: 2, conditions: [agent()]) {" not in judged:
+        problems.append("the lost agent is not judged by Jenkins' own agent() condition of the retry step")
+    once = judged.find("if (seen.passes == 1) {")
+    if not -1 < once < judged.find("body()") or "seen.error = firstErrorLine(err)" not in judged:
+        problems.append("the retry step's second pass runs the block again, or the first error is not kept")
+    if "if (seen.passes > 1) { error(AGENT_LOST_MARK + " not in judged:
+        problems.append("a block Jenkins judged a lost agent does not fail with AGENT_LOST_MARK")
+    if not re.search(r"@Field def AGENT_LOST_MARK = '[^']+'", code) or \
+            "startsWith(AGENT_LOST_MARK)" not in _function(code, "agentLost"):
+        problems.append("agentLost does not recognise judgedAgentLoss's failure")
+    for function in ("authNode", "shardNode"):
+        body = _function(code, function)
+        wrapper = body.find("judgedAgentLoss {")
+        request = body.find("node(label) {" if function == "authNode" else "node(ask) {")
+        if not -1 < wrapper < request < _closing(body, wrapper + len("judgedAgentLoss ")):
+            problems.append(f"{function}'s node request is not inside judgedAgentLoss: its lost agent passes for an abort")
+    record = _function(code, "recordFailedTry")
+    lost = re.search(r"if \(agentLost\(err\)\) \{\s*failure\.cls = 'infrastructure'\s*failure\.reason = 'agent-lost: '", record)
+    if not lost or lost.start() > record.find("FlowInterruptedException"):
+        problems.append("recordFailedTry does not take a lost agent for an agent-lost infrastructure failure first")
+    elif not node_fault(text, "agent-lost: Jenkins lost the agent of the node under the block (x)"):
+        problems.append("an agent-lost reason does not exclude its node")
+    # the failure is the error step's (not an interruption) and does not end in exit status 2: it runs again
+    if "FlowInterruptedException" not in _function(code, "runsAgain") or \
+            not re.search(r"error\(AGENT_LOST_MARK \+ [^\n]*'\)'\)", judged):
+        problems.append("a lost agent is not run again on another node")
+    return problems
+
+
+def kept_out_request_problems(text: str) -> list[str]:
+    """Why a node request that is not a shard's (Validate, Prepare, Merge, the post step's record) could be placed
+    on a node the build excluded: each goes through keptOutNode, which asks for its label without the excluded
+    nodes, read when it asks, withdraws that request when nothing was placed within RETRY_AGENT_MINUTES
+    (nodeWithin) and only then asks for the plain label."""
+    code = _code_of(text)
+    problems = []
+    for function in ("validateParameters", "mergeAreas", "reportRetries"):
+        if "keptOutNode(agentLabel(), {}, null) {" not in _function(code, function):
+            problems.append(f"{function} asks for its node without the excluded nodes")
+    if "keptOutNode(label, placed, o.clean, body)" not in _function(code, "placeNode"):
+        problems.append("Prepare's first try asks for its node without the excluded nodes")
+    callers = {name for name, body in _defs(code).items() if re.search(r"\bauthNode\(", body) and name != "authNode"}
+    if callers != {"keptOutNode", "nodeWithin", "onOtherAgent"}:
+        problems.append(f"authNode is asked for directly by {sorted(callers - {'keptOutNode', 'nodeWithin', 'onOtherAgent'})}")
+    kept = " ".join(_function(code, "keptOutNode").split())
+    order = [kept.find(s) for s in ("def kept = excludedNodeNames()", "if (kept) {", "def ask = labelWithout(label, kept)",
+                                    "if (nodeWithin(ask, RETRY_AGENT_MINUTES, placed, clean, body)) { return }",
+                                    "authNode(label, placed, clean, body)")]
+    if not all(-1 < a < b for a, b in zip(order, order[1:])) or order[0] < 0:
+        problems.append("keptOutNode does not ask without the excluded nodes first and the plain label only after the bound")
+    within = " ".join(_function(code, "nodeWithin").split())
+    for want in ("parallel(failFast: true, place: {", "if (claim.expired) { error(", "claim.node = env.NODE_NAME placed.call()",
+                 "System.currentTimeMillis() - started > minutes * 60000L", "claim.expired = true error(",
+                 "if (claim.node || !claim.expired) { throw err }", "return claim.node"):
+        if want not in within:
+            problems.append(f"nodeWithin does not withdraw an unplaced request after its bound ({want!r} missing)")
+    return problems
+
+
 def kept_out_problems(runs: list, faults: dict[str, int]) -> list[str]:
     """A request placed on a node after a shard's first try failed on it (a node fault): the build keeps that
     node out of every later request, whichever shard asks."""
@@ -971,7 +1059,7 @@ def second_node_problems(text: str) -> list[str]:
             if name not in takes and any(re.search(rf"\b{t}\(", body) for t in takes):
                 takes.add(name)
                 grown = True
-    on_node = {"validateParameters": "authNode(agentLabel(), {}, null) {", "mergeAreas": "authNode(agentLabel(), {}, null) {",
+    on_node = {"validateParameters": "keptOutNode(agentLabel(), {}, null) {", "mergeAreas": "keptOutNode(agentLabel(), {}, null) {",
                "prepareAreas": "String nodeLabel ->", "shardBranch": "String nodeLabel ->"}
     problems = []
     for function, opening in on_node.items():
@@ -1026,8 +1114,8 @@ def test_no_node_runs_two_shards_at_once_and_a_faulty_node_stays_out_of_every_la
     # first shard is not given Prepare's node while its executor is still held
     code = _code_of(text)
     auth = _function(code, "authNode")
-    assert re.search(r"try \{\s*node\(label\) \{\s*onNode\(placed, body, clean\)\s*\}\s*\} finally \{\s*"
-                     r"executorReleased\(\)\s*\}", auth), auth
+    assert re.search(r"try \{\s*judgedAgentLoss \{\s*node\(label\) \{\s*onNode\(placed, body, clean\)\s*\}\s*\}\s*"
+                     r"\} finally \{\s*executorReleased\(\)\s*\}", auth), auth
     assert re.findall(r"\bnode\(\w+\)", code) == ["node(label)", "node(ask)"], "every node request is one of the two"
     # build 22: three shards on two nodes of two executors each
     runs = simulate_shards(policy, BUILD_22_NODES, [67, 116, 210])
@@ -1077,7 +1165,7 @@ def test_no_node_runs_two_shards_at_once_and_a_faulty_node_stays_out_of_every_la
          "if (!shardNode(label, placed, body, o.clean, 0, false)) {"),
         ("node never excluded", "  entry.excluded = excludeNode(entry.node, o.name, failure.reason)\n", "  entry.excluded = false\n"),
         ("waiting requests not told", "    shardNodeChanges++\n    echo 'ralphd: node ' + node", "    echo 'ralphd: node ' + node"),
-        ("an excluded node kept when given", " ||\n              (keepOut && excludedNodeNames().contains(env.NODE_NAME))", ""),
+        ("an excluded node kept when given", " ||\n                (keepOut && excludedNodeNames().contains(env.NODE_NAME))", ""),
     ]:
         planted = text.replace(old, new, 1)
         assert planted != text, name
@@ -1092,6 +1180,19 @@ def test_no_node_runs_two_shards_at_once_and_a_faulty_node_stays_out_of_every_la
     runs = simulate_builds(policy, BUILD_22_NODES, [[40, 40, 40]], two_faults)[0]
     assert {r[0] for r in runs} == {"s00", "s01", "s02"} and len([r for r in runs if r[0] == "s02"]) == 1
     assert [r for r in runs if r[0] == "s02"][0][2] == 6, "placed on the plain label as soon as nothing of the build runs"
+    # the build's other node requests keep the excluded nodes out too: Validate, Prepare's first try, Merge and the
+    # post step's record, each through keptOutNode, with the same bounded fallback to the plain label
+    assert kept_out_request_problems(text) == []
+    for name, function, old, new in [
+        ("Merge on the bare label", "mergeAreas", "keptOutNode(agentLabel(), {}, null) {", "authNode(agentLabel(), {}, null) {"),
+        ("the record on the bare label", "reportRetries", "keptOutNode(agentLabel(), {}, null) {", "authNode(agentLabel(), {}, null) {"),
+        ("Prepare on the bare label", "placeNode", "    keptOutNode(label, placed, o.clean, body)\n", "    authNode(label, placed, o.clean, body)\n"),
+        ("exclusions not read", "keptOutNode", "  def kept = excludedNodeNames()\n", "  def kept = []\n"),
+        ("no fallback", "keptOutNode", "    if (nodeWithin(ask, RETRY_AGENT_MINUTES, placed, clean, body)) {\n      return\n    }\n",
+         "    nodeWithin(ask, 0, placed, clean, body)\n    return\n"),
+        ("never withdrawn", "nodeWithin", "    if (claim.node || !claim.expired) {", "    if (true) {"),
+    ]:
+        assert kept_out_request_problems(_planted(text, function, old, new)) != [], name
     unbounded = _planted(text, "placeNode", "      shardNode(label, placed, body, o.clean, 0, false)\n", "")
     assert shard_placement_policy(unbounded)["fallback"] is False
     with pytest.raises(AssertionError, match="wait forever"):
@@ -1171,7 +1272,9 @@ def shard_try_paths(text: str) -> dict[str, list[str]]:
     other = _function(code, "onOtherAgent")
     around_node = handed and -1 < opened < checkout < ran < finished < on.find("clean.call()") and \
         "shardNode(label, placed, body, o.clean, 0, true)" in _function(code, "placeNode") and \
-        "authNode(label, placed, o.clean, body)" in _function(code, "placeNode") and \
+        "keptOutNode(label, placed, o.clean, body)" in _function(code, "placeNode") and \
+        "authNode(label, placed, clean, body)" in _function(code, "keptOutNode") and \
+        "}, clean, body)" in _function(code, "nodeWithin") and \
         "{ classifiedTry(o, label, body, failure) }, o.clean, bound, keepOut)" in other and \
         "authNode(ask, { placedOn = env.NODE_NAME; held.node = placedOn }, o.clean) {" in other
     after = (["clean"] if around_body else []) + (["clean"] if around_node else [])

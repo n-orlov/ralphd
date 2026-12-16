@@ -34,10 +34,11 @@
 // way on every node, and so is a failed try that ci/failure_class.py classes as a test failure. A shard that
 // stalls on memory, or stops itself because its disk is running out (`disk budget exceeded`), exits 75
 // (ci/mutation.py shard) and runs again elsewhere, as does a try that failed by `No space left on device`; the
-// retry line names the node and the reason. A node that fails ci/node-health or whose agent is lost is excluded
-// from every later request of its blocks for the rest of the build (excludedNodes, excludeNode), the plain label
-// being asked only once the exclusions left nothing placed within RETRY_AGENT_MINUTES; every failed try, retried
-// or not, is a line of retried.tsv with its class and reason, and the build page and log name each excluded
+// retry line names the node and the reason. A node that fails ci/node-health or whose agent is lost (Jenkins' own
+// judgement: judgedAgentLoss) is excluded from every later node request of the build for the rest of it, a
+// shard's, Prepare's, Merge's and the record's alike (excludedNodes, excludeNode), the plain label being asked
+// only once the exclusions left nothing placed within RETRY_AGENT_MINUTES; every failed try, retried or not, is a
+// line of retried.tsv with its class and reason, and the build page and log name each excluded
 // node. Each shard branch first runs ci/node-health on its node with the
 // disk the plan says the shard holds at its peak (NODE_EXTRA_DISK_GB): a node without it fails in seconds.
 // The agents provide only the docker daemon, the docker CLI, git and a POSIX sh, as for the gate.
@@ -75,6 +76,8 @@ import groovy.transform.Field
 @Field def RETRY_AGENT_MINUTES = 20
 // Validate and Merge are short: a node of agentLabel() (the site's agent label), bounded.
 @Field def SMALL_STEP_MINUTES = 30
+// The head of the error a node request fails with when Jenkins judged its failure a lost agent (judgedAgentLoss).
+@Field def AGENT_LOST_MARK = 'ralphd agent-lost: '
 
 // --- labels ----------------------------------------------------------------------------------------
 
@@ -147,15 +150,50 @@ def withDockerAuth(Closure body) {
 // names its node and is run again on another one), with the Docker Hub login around the block, and the job workspace
 // removed when it ends. Validate runs before the commit is fixed and takes the tip of BRANCH (MUTATION_TIP).
 // clean (null: none) runs on the node when the block ends, however it ended (onNode). The build asks for no other
-// node until the executor this request held is free again (executorReleased).
+// node until the executor this request held is free again (executorReleased). A block whose agent Jenkins lost
+// fails with AGENT_LOST_MARK (judgedAgentLoss).
 def authNode(String label, Closure placed, Closure clean, Closure body) {
   try {
-    node(label) {
-      onNode(placed, body, clean)
+    judgedAgentLoss {
+      node(label) {
+        onNode(placed, body, clean)
+      }
     }
   } finally {
     executorReleased()
   }
+}
+
+// body (a node block), with Jenkins' own judgement of whether its failure is a lost agent: the retry step's agent()
+// condition, which takes the interruption Jenkins sends a block whose node was removed (a FlowInterruptedException
+// carrying RemovedNodeCause), an agent gone offline and a closed channel, and nothing else (not an abort, a
+// timeout or a failFast). A script cannot read those causes itself in the sandbox (FlowInterruptedException's
+// getCauses needs a script approval), and the interruption looks like an abort to it. The step never runs body
+// twice: a second pass means the first failed with a lost agent, and the block then fails with AGENT_LOST_MARK
+// and the first line of Jenkins' error, which recordFailedTry takes for an `agent-lost` failure of the node
+// (an infrastructure failure, run again on another node, and the node excluded). Any other failure goes on
+// unchanged.
+def judgedAgentLoss(Closure body) {
+  def seen = [passes: 0, error: '']
+  retry(count: 2, conditions: [agent()]) {
+    seen.passes++
+    if (seen.passes == 1) {
+      try {
+        body()
+      } catch (err) {
+        seen.error = firstErrorLine(err)
+        throw err
+      }
+    }
+  }
+  if (seen.passes > 1) {
+    error(AGENT_LOST_MARK + 'Jenkins lost the agent of the node under the block (' + seen.error + ')')
+  }
+}
+
+// Whether a failed request's error is judgedAgentLoss's: Jenkins lost the agent of its node.
+def agentLost(err) {
+  return ('' + err.getMessage()).startsWith(AGENT_LOST_MARK)
 }
 
 // The block on its node: placed(), the workspace reclaimed, the checkout, body with the Docker Hub login. Then,
@@ -231,7 +269,8 @@ def freeShardLabel(String label, boolean keepOut) {
 // node of the label runs one: each time a shard of the build releases its node, the queued request is withdrawn
 // (a watcher branch beside it, with failFast) and asks again, at the back of the line, without that node. The
 // node a request is given is claimed before any other step, so the next shard's request already excludes it, and
-// stays claimed after the block until its executor is free again (executorReleased). clean: as authNode's.
+// stays claimed after the block until its executor is free again (executorReleased). clean: as authNode's, and a
+// block whose agent Jenkins lost fails with AGENT_LOST_MARK as authNode's does (judgedAgentLoss).
 // limitMinutes (0: none) bounds how long the request may wait in the queue without being placed, counting only
 // the time it excluded no node of this build: a wait for the build's own shards is not a missing node. On that
 // bound it returns '' and runs nothing. keepOut: the request also excludes the nodes the build keeps out
@@ -262,17 +301,19 @@ def shardNode(String label, Closure placed, Closure body, Closure clean, int lim
       counts = shardNodes.isEmpty()
       started = System.currentTimeMillis()
       parallel(failFast: true, place: {
-        node(ask) {
-          if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME) ||
-              (keepOut && excludedNodeNames().contains(env.NODE_NAME))) {
-            claim.left = true
-            return
+        judgedAgentLoss {
+          node(ask) {
+            if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME) ||
+                (keepOut && excludedNodeNames().contains(env.NODE_NAME))) {
+              claim.left = true
+              return
+            }
+            claim.node = env.NODE_NAME
+            shardNodes = shardNodes + [claim.node]
+            shardNodeChanges++
+            shardAskers = shardAskers - [ticket]
+            onNode(placed, body, clean)
           }
-          claim.node = env.NODE_NAME
-          shardNodes = shardNodes + [claim.node]
-          shardNodeChanges++
-          shardAskers = shardAskers - [ticket]
-          onNode(placed, body, clean)
         }
       }, watch: {
         waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
@@ -319,7 +360,7 @@ def shardNode(String label, Closure placed, Closure body, Closure clean, int lim
 
 // The node a block runs on: a shard's (o.exclusive) holds no other shard of the build and none the build keeps
 // out (shardNode, the plain label only once the exclusions left nothing placed within RETRY_AGENT_MINUTES); any
-// other block, authNode (Prepare's first try is the first node block of the build: no node is excluded yet).
+// other block's, none the build keeps out either (keptOutNode, with the same fallback).
 def placeNode(Map o, String label, Closure placed, Closure body) {
   if (o.exclusive) {
     if (!shardNode(label, placed, body, o.clean, 0, true)) {
@@ -328,8 +369,58 @@ def placeNode(Map o, String label, Closure placed, Closure body) {
       shardNode(label, placed, body, o.clean, 0, false)
     }
   } else {
-    authNode(label, placed, o.clean, body)
+    keptOutNode(label, placed, o.clean, body)
   }
+}
+
+// authNode for a node block that is not a shard's (Validate, Prepare's first try, Merge, the post step's record):
+// on a node of `label` outside the nodes the build keeps out (excludedNodes, read when it asks). With none
+// excluded it asks for the label itself. Else it asks for the label without them, and when that request was not
+// placed within RETRY_AGENT_MINUTES (withdrawn: nodeWithin), for the plain label once, so a build never waits on a
+// label its own exclusions emptied.
+def keptOutNode(String label, Closure placed, Closure clean, Closure body) {
+  def kept = excludedNodeNames()
+  if (kept) {
+    def ask = labelWithout(label, kept)
+    if (nodeWithin(ask, RETRY_AGENT_MINUTES, placed, clean, body)) {
+      return
+    }
+    echo 'ralphd placement: no node of ' + ask + ' was placed within ' + RETRY_AGENT_MINUTES +
+         ' minutes; asking for the plain label ' + label
+  }
+  authNode(label, placed, clean, body)
+}
+
+// authNode(ask, ...), its request withdrawn when no node was placed for it within `minutes` (a watcher branch
+// beside it, with failFast, as shardNode's): the node it ran on, or '' when it was withdrawn and ran nothing. A
+// node given to it after it was withdrawn is left at once, before placed().
+def nodeWithin(String ask, int minutes, Closure placed, Closure clean, Closure body) {
+  def claim = [node: '', expired: false]
+  def started = System.currentTimeMillis()
+  try {
+    parallel(failFast: true, place: {
+      authNode(ask, {
+        if (claim.expired) {
+          error('ralphd placement: the request for ' + ask + ' was given a node after it was withdrawn')
+        }
+        claim.node = env.NODE_NAME
+        placed.call()
+      }, clean, body)
+    }, watch: {
+      waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
+        claim.node || System.currentTimeMillis() - started > minutes * 60000L
+      }
+      if (!claim.node) {
+        claim.expired = true
+        error('ralphd placement: the request for ' + ask + ' is withdrawn')
+      }
+    })
+  } catch (err) {
+    if (claim.node || !claim.expired) {
+      throw err
+    }
+  }
+  return claim.node
 }
 
 // A workspace an earlier build left behind that Jenkins' own clean before a fresh clone cannot empty (a
@@ -483,11 +574,16 @@ def excludeNode(String node, String stage, String reason) {
 
 // One failed try on the record (failedTries), with its class and reason: the classifier's (a try that failed
 // outside its body, on its node or asking for one, was never classified: the node or the request failed, which
-// is infrastructure), `refused` for a request the tools refused (exit status 2) and `aborted` for an abort or
-// a bound that ran out, neither of which is run again. The entry is returned: a second try that passes sets its
-// retry. A node that failed its health check or lost its agent joins the exclusion list.
+// is infrastructure), `agent-lost` (infrastructure, run again) for a try whose agent Jenkins lost (judgedAgentLoss:
+// a node removed under it is interrupted, which would otherwise look like an abort), `refused` for a request the
+// tools refused (exit status 2) and `aborted` for an abort or a bound that ran out, neither of which is run again.
+// The entry is returned: a second try that passes sets its retry. A node that failed its health check or lost its
+// agent joins the exclusion list.
 def recordFailedTry(Map o, int attempt, String node, Map failure, err) {
-  if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+  if (agentLost(err)) {
+    failure.cls = 'infrastructure'
+    failure.reason = 'agent-lost: ' + ('' + err.getMessage()).substring(AGENT_LOST_MARK.length())
+  } else if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
     failure.cls = 'aborted'
     failure.reason = 'aborted-or-bound: the build was aborted or the try ran past its bound, and is not run again'
   } else if (!runsAgain(err)) {
@@ -674,7 +770,7 @@ def parameterEnv() {
 
 // Validate: the parameters, resolved. Fails the build, naming the parameter, before any heavy node is asked for.
 def validateParameters() {
-  authNode(agentLabel(), {}, null) {
+  keptOutNode(agentLabel(), {}, null) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       def resolved = [:]
       withEnv(parameterEnv()) {
@@ -910,7 +1006,7 @@ def mergeAreas() {
     return
   }
   def failedAreas = []
-  authNode(agentLabel(), {}, null) {
+  keptOutNode(agentLabel(), {}, null) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       unstash 'mutation-plan'
       for (int i = 0; i < resultStashes.size(); i++) {
@@ -984,7 +1080,7 @@ def reportRetries() {
     // a build that never got past Validate has nothing to record, and asks for no node for it
     if (lines || planShards) {
       timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
-        authNode(agentLabel(), {}, null) {
+        keptOutNode(agentLabel(), {}, null) {
           writeFile file: 'retried.tsv', text: lines ? lines.join('\n') + '\n' : ''
           archiveArtifacts artifacts: 'retried.tsv', allowEmptyArchive: true
         }
