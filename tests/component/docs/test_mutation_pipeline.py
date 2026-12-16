@@ -315,17 +315,45 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
     assert kept_out_block_problems(text) == []
     for name, function, old, new in [
         ("Merge's lost agent off the record", "keptOutBlock",
-         "      def entry = recordFailedTry([name: name], attempt, held.node, [cls: '', reason: '', node: ''], err)\n",
+         "      def entry = recordFailedTry([name: name], attempt, held.node, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], err)\n",
          "      def entry = [node: held.node, cls: '', reason: '']\n"),
-        ("second loss off the record", "keptOutBlock", "      if (attempt == 2) {\n        throw err\n      }\n      first = entry\n",
+        ("second loss off the record", "keptOutBlock", "      if (!agentLost(err) || attempt == 2) {\n        throw err\n      }\n      first = entry\n",
          "      first = entry\n"),
-        ("every failure taken for a lost agent", "keptOutBlock", "      if (!agentLost(err)) {\n        throw err\n      }\n", ""),
+        ("every failure taken for a lost agent", "keptOutBlock", "      if (!agentLost(err) || attempt == 2) {\n        throw err\n      }\n",
+         "      if (attempt == 2) {\n        throw err\n      }\n"),
+        ("a failure that is no lost agent judged before it is recorded", "keptOutBlock",
+         "      def entry = recordFailedTry(",
+         "      if (!agentLost(err)) {\n        throw err\n      }\n      def entry = recordFailedTry("),
+        ("a failure that is no lost agent recorded as infrastructure", "keptOutBlock",
+         "[cls: 'failed', reason: BLOCK_FAILED_REASON, node: '']", "[cls: '', reason: '', node: '']"),
+        ("a failed block taken for its node's fault", "nodeFaultReason",
+         "return reason.startsWith('agent-lost:')", "return reason.startsWith('block-failed:') || reason.startsWith('agent-lost:')"),
         ("pass node not named", "keptOutBlock", "        first.retry = held.node\n", ""),
         ("Merge keeps its first try's failed areas", "mergeAreas", "    failedAreas.clear()\n", ""),
         ("written after the report", "reportRetries", "  def lines = retriedLines()\n  echo lines ?",
          "  def lines = []\n  echo lines ?"),
     ]:
         assert kept_out_block_problems(_planted(text, function, old, new)) != [], name
+    # an agent lost under a block's own cleanup is the same lost agent; an ordinary cleanup error is not a failure
+    assert cleanup_problems(text) == []
+    for name, function, old, new in [
+        ("a closed channel swallowed by the job workspace cleanup", "cleanJobWorkspace",
+         "    def closed = closedChannel(err)\n    if (closed != null) {\n      throw closed  // the agent is gone, not a cleanup failure: judgedAgentLoss takes it from here\n    }\n", ""),
+        ("a closed channel swallowed by the shard cleanup", "cleanShard",
+         "    def closed = closedChannel(err)\n    if (closed != null) {\n      throw closed  // the agent is gone, not a cleanup failure: judgedAgentLoss takes it from here\n    }\n", ""),
+        ("only a top-level closed channel found", "closedChannel", "    cause = cause.getCause()\n", "    cause = null\n"),
+        ("the wrapping exception rethrown", "closedChannel", "      return cause\n", "      return err\n"),
+        ("another exception taken for the agent", "closedChannel", "== 'ChannelClosedException'", "== 'IOException'"),
+        ("an ordinary cleanup error fails the block", "cleanJobWorkspace", "    echo 'workspace cleanup on ' + env.NODE_NAME + ' did not finish (' + err + '); the build goes on'\n",
+         "    throw err\n"),
+        ("an ordinary shard cleanup error fails the block", "cleanShard",
+         "    echo 'ralphd shard cleanup: ' + id + ' on ' + env.NODE_NAME + ': the cleanup did not run (' + firstErrorLine(err) + '); the build goes on'\n",
+         "    throw err\n"),
+        ("an abort of the cleanup swallowed", "cleanJobWorkspace",
+         "    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {\n      throw err  // an abort or a timeout, not a cleanup failure\n    }\n", ""),
+        ("the cleanup not last", "onNode", "      cleanJobWorkspace()\n", ""),
+    ]:
+        assert cleanup_problems(_planted(text, function, old, new)) != [], name
     lost = {"stage": "hub-05", "attempt": "1", "node": "node-h", "retry": "node-i", "cls": "infrastructure",
             "error": "hudson.AbortException: ralphd agent-lost: Jenkins lost the agent of the node under the block "
                      "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)",
@@ -1007,17 +1035,24 @@ def kept_out_block_problems(text: str) -> list[str]:
     """Why a node block outside twoTries (Validate, Merge, the post step's record) whose agent Jenkins lost could
     leave its node in the build or its failure off the record: keptOutBlock takes judgedAgentLoss's failure for a
     failed try (recordFailedTry, which classes it agent-lost and excludes the node), runs the block once more
-    outside the exclusions and names that node in the first try's line, records a second loss too, and lets any
-    other failure go on unchanged. The record writes retried.tsv before it reports, so its own loss is in both."""
+    outside the exclusions and names that node in the first try's line, and records a second loss too. Any other
+    failure of either try is recorded as well (class `failed`, `refused` or `aborted`, no exclusion, no rerun)
+    before its error goes on unchanged. The record writes retried.tsv before it reports, so its own loss is in both."""
     code = _code_of(text)
     problems = []
     kept = " ".join(_function(code, "keptOutBlock").split())
     loop = kept.find("for (int attempt = 1; attempt <= 2; attempt++) {")
-    judged = kept.find("if (!agentLost(err)) { throw err }")
-    recorded = kept.find("def entry = recordFailedTry([name: name], attempt, held.node, [cls: '', reason: '', node: ''], err)")
-    last = kept.find("if (attempt == 2) { throw err }")
-    if not -1 < loop < judged < recorded < last:
-        problems.append("keptOutBlock does not record a lost agent of either try (and only a lost agent) before it judges a rerun")
+    recorded = kept.find("def entry = recordFailedTry([name: name], attempt, held.node, "
+                         "[cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], err)")
+    judged = kept.find("if (!agentLost(err) || attempt == 2) { throw err }")
+    catch = kept.find("} catch (err) {")
+    if not -1 < loop < catch < recorded < judged or "throw err" in kept[catch:recorded]:
+        problems.append("keptOutBlock does not record every failed try, of either attempt and whatever failed it, before "
+                        "it judges whether to run the block again (only a lost agent, on the first attempt, is)")
+    if not re.search(r"@Field def BLOCK_FAILED_REASON = 'block-failed: [^']+'", code) or \
+            not node_fault(text, "agent-lost: x") or node_fault(text, "block-failed: the block failed on its node"):
+        problems.append("a failed try of a block outside twoTries that is no lost agent is not classed `failed`, "
+                        "or excludes its node")
     if "first = entry" not in kept or "first.retry = held.node" not in kept or \
             "retriedStages << [stage: name, failed: first.node, node: held.node" not in kept:
         problems.append("keptOutBlock does not name the node a block passed on after it lost its agent")
@@ -1030,6 +1065,42 @@ def kept_out_block_problems(text: str) -> list[str]:
         problems.append("the record reports before it writes retried.tsv: its own lost agent is on neither")
     if "if (failedTries || planShards) {" not in report:
         problems.append("a build that failed a try before it planned a shard writes no retried.tsv")
+    return problems
+
+
+def cleanup_problems(text: str) -> list[str]:
+    """Why an agent lost under a node block's cleanup could pass for a cleanup error, or an ordinary cleanup error
+    could fail a block or exclude a node. cleanJobWorkspace and cleanShard end every block on its node: an error of
+    their own is logged and the build goes on, but a closed channel (hudson.remoting.ChannelClosedException, found
+    in the error's causes by closedChannel) is the agent itself gone, so it goes on as the failure of the block,
+    where judgedAgentLoss takes it for a lost agent (recorded, node excluded, run again) as it does one raised in
+    the body. An abort or a timeout of the cleanup goes on too, as before."""
+    code = _code_of(text)
+    problems = []
+    closed = " ".join(_function(code, "closedChannel").split())
+    if "cause.getClass().getSimpleName() == 'ChannelClosedException'" not in closed or "cause = cause.getCause()" not in closed \
+            or "return cause" not in closed or not closed.rstrip().endswith("return null"):
+        problems.append("closedChannel does not find a ChannelClosedException in the causes of a failure, or returns "
+                        "something that is not that exception")
+    for function in ("cleanJobWorkspace", "cleanShard"):
+        body = " ".join(_function(code, function).split())
+        catch = body.find("} catch (err) {")
+        if catch < 0:
+            problems.append(f"{function} has no catch: an ordinary cleanup error would fail the block")
+            continue
+        handler = body[catch:]
+        passed_on = ("if (err.getClass().getSimpleName() == 'FlowInterruptedException') { throw err",
+                     "def closed = closedChannel(err) if (closed != null) { throw closed")
+        positions = [handler.find(want) for want in passed_on]
+        logged = handler.find("echo '")
+        if -1 in positions or not positions[0] < positions[1] < logged:
+            problems.append(f"{function} swallows a closed channel (or an abort): the lost agent is on no record and "
+                            "its node stays in the build")
+        if logged < 0 or "throw err" in handler[logged:]:
+            problems.append(f"{function} fails the block for an ordinary cleanup error")
+    on_node = " ".join(_function(code, "onNode").split())
+    if not re.search(r"finally \{ try \{ if \(clean != null\) \{ clean\.call\(\) \} \} finally \{ cleanJobWorkspace\(\) \} \}", on_node):
+        problems.append("a block's cleanup does not run last, in onNode's finally, whatever ended the block")
     return problems
 
 

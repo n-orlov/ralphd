@@ -39,9 +39,12 @@
 // outside twoTries through keptOutBlock), is a failed try on the record and is excluded from every later node
 // request of the build for the rest of it, alike (excludedNodes, excludeNode), the plain label being asked
 // only once the exclusions left nothing placed within RETRY_AGENT_MINUTES; every failed try, retried or not, is a
-// line of retried.tsv with its class and reason, and the build page and log name each excluded
-// node. Each shard branch first runs ci/node-health on its node with the
-// disk the plan says the shard holds at its peak (NODE_EXTRA_DISK_GB): a node without it fails in seconds.
+// line of retried.tsv with its class and reason (a block outside twoTries that fails for another reason than its
+// agent is a line too, class `failed`, `refused` or `aborted`, and excludes no node), and the build page and log
+// name each excluded node. An agent lost under a block's own cleanup is the same lost agent (closedChannel); an
+// ordinary error of a cleanup is logged and the build goes on. Each shard branch first runs ci/node-health on its
+// node with the disk the plan says the shard holds at its peak (NODE_EXTRA_DISK_GB): a node without it fails in
+// seconds.
 // The agents provide only the docker daemon, the docker CLI, git and a POSIX sh, as for the gate.
 import groovy.transform.Field
 
@@ -79,6 +82,9 @@ import groovy.transform.Field
 @Field def SMALL_STEP_MINUTES = 30
 // The head of the error a node request fails with when Jenkins judged its failure a lost agent (judgedAgentLoss).
 @Field def AGENT_LOST_MARK = 'ralphd agent-lost: '
+// The reason of a failed try of a block outside twoTries (keptOutBlock) that is neither a lost agent, a refused
+// request nor an abort: the block failed on its node, and only a lost agent runs such a block again.
+@Field def BLOCK_FAILED_REASON = 'block-failed: the block failed on its node for a reason other than its agent, and is not run again'
 
 // --- labels ----------------------------------------------------------------------------------------
 
@@ -397,8 +403,10 @@ def keptOutNode(String label, Closure placed, Closure clean, Closure body) {
 // them, is a failed try like a shard's: on the record (recordFailedTry: infrastructure, `agent-lost`, with its
 // stage and try), its node excluded from every later request of the build, and the block runs once more on a
 // node outside the exclusions (the plain label only after RETRY_AGENT_MINUTES), named in the first try's line
-// when it passes there. A second lost agent is recorded too and fails the block. Any other failure goes on
-// unchanged. body runs from the start on each try.
+// when it passes there. A second lost agent is recorded too and fails the block. Any other failure of either try
+// (a failed step, a refused request, an abort or a bound that ran out) is recorded as well, with its node, its try,
+// its class (`failed`, `refused` or `aborted`) and reason, and excludes no node; it is not run again, and its error
+// goes on unchanged. body runs from the start on each try.
 def keptOutBlock(String name, Closure body) {
   def first = null
   for (int attempt = 1; attempt <= 2; attempt++) {
@@ -412,11 +420,9 @@ def keptOutBlock(String name, Closure body) {
       }
       return
     } catch (err) {
-      if (!agentLost(err)) {
-        throw err
-      }
-      def entry = recordFailedTry([name: name], attempt, held.node, [cls: '', reason: '', node: ''], err)
-      if (attempt == 2) {
+      // Every failed try is on the record before its error goes on; only a lost agent runs the block again.
+      def entry = recordFailedTry([name: name], attempt, held.node, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], err)
+      if (!agentLost(err) || attempt == 2) {
         throw err
       }
       first = entry
@@ -469,7 +475,8 @@ def reclaimWorkspace() {
 // lane uid, so ci/jenkins-reap.sh hands it back first. It runs with the container labels cleared, so it removes
 // no container: each lane's containers are removed by the lane's own labels (mutationLane's finally, and a
 // shard's cleanShard), and a lane container an earlier build of this job left on the node by cleanShard
-// (ci/jenkins-shard-clean.sh). Never fails the build.
+// (ci/jenkins-shard-clean.sh). An error of its own never fails the build (the build goes on); the agent's closed
+// channel does: that is a lost agent, which fails the block it ends (judgedAgentLoss) and not a cleanup error.
 def cleanJobWorkspace() {
   try {
     withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID=']) {
@@ -482,6 +489,10 @@ def cleanJobWorkspace() {
   } catch (err) {
     if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
       throw err  // an abort or a timeout, not a cleanup failure
+    }
+    def closed = closedChannel(err)
+    if (closed != null) {
+      throw closed  // the agent is gone, not a cleanup failure: judgedAgentLoss takes it from here
     }
     echo 'workspace cleanup on ' + env.NODE_NAME + ' did not finish (' + err + '); the build goes on'
   }
@@ -503,6 +514,20 @@ def labelWithout(String label, List nodes) {
     ask = '(' + ask + ') && !' + quotedLabelAtom(nodes[i])
   }
   return ask
+}
+
+// The closed channel (hudson.remoting.ChannelClosedException) a failure is or was caused by, null when there is
+// none: the mark of an agent that is gone, which the retry step's agent() condition takes for a lost agent only
+// when it is the failure itself, so the cleanups hand that one on, never the exception that wraps it.
+def closedChannel(err) {
+  def cause = err
+  for (int depth = 0; cause != null && depth < 8; depth++) {
+    if (cause.getClass().getSimpleName() == 'ChannelClosedException') {
+      return cause
+    }
+    cause = cause.getCause()
+  }
+  return null
 }
 
 def firstErrorLine(err) {
@@ -1000,7 +1025,8 @@ def shardBranch(Map shard) {
 // cleanup at all) and any .lanes/mutation-* such a build left in this job's other workspaces there (@<n>) that no
 // running container mounts, and prints one line: the node, the free space of the workspace's file system, any
 // .lanes/mutation-* still left in this job's workspaces there and the earlier builds' containers and lanes it removed. What it cannot
-// remove it names on that line; it never fails the build. The job workspace itself goes after it
+// remove it names on that line; an error of its own never fails the build, but the agent's closed channel fails the
+// block as a lost agent (judgedAgentLoss). The job workspace itself goes after it
 // (cleanJobWorkspace).
 def cleanShard(String id) {
   try {
@@ -1016,6 +1042,10 @@ def cleanShard(String id) {
   } catch (err) {
     if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
       throw err  // an abort of the cleanup itself, not a cleanup failure
+    }
+    def closed = closedChannel(err)
+    if (closed != null) {
+      throw closed  // the agent is gone, not a cleanup failure: judgedAgentLoss takes it from here
     }
     echo 'ralphd shard cleanup: ' + id + ' on ' + env.NODE_NAME + ': the cleanup did not run (' + firstErrorLine(err) + '); the build goes on'
   }

@@ -1144,7 +1144,14 @@ excluded since is left at once. Every other request, Validate's, Prepare's, Merg
 happens: Validate, Merge and the record are no `twoTries` blocks, so each runs through `keptOutBlock`, which takes
 a block whose agent Jenkins lost for a failed try like a shard's (recorded as `agent-lost`, its node excluded) and
 runs the block once more from the start, outside the exclusions; a second lost agent is recorded too and fails
-the block, and any other failure of these blocks goes on unchanged. When the exclusions leave nothing placed within
+the block. Any other failure of either try (a failed step, a refused request, an abort or a bound that ran out) is
+recorded before its error goes on, with its node, its try, its class and its reason, and is not run again.
+An agent lost while a block's own cleanup runs (`cleanJobWorkspace`, a shard's `cleanShard`) is the same lost
+agent: both cleanups hand a closed channel (`closedChannel`, a `ChannelClosedException` the error is or was caused
+by) on as the failure of the block, where `judgedAgentLoss` takes it, so it is recorded as `agent-lost`, its node
+is excluded and the block runs again, whether the block's body passed or not. An ordinary error of a cleanup (a
+file system that cannot be emptied, a script that fails) is logged and the build goes on: it fails no block and
+excludes no node. When the exclusions leave nothing placed within
 `RETRY_AGENT_MINUTES` (for a shard counted, as the second try's placement bound is, only while the build runs no
 other shard), the request is withdrawn (`nodeWithin` for the others) and the block asks for the plain label once,
 so a build never waits on a label its own exclusions emptied. Other infrastructure failures (a full disk, a
@@ -1154,7 +1161,10 @@ memory stall, the disk budget) keep out only the node of their own retry.
 whether or not the block ran again and whether or not the second try passed: the class is the classifier's
 (`infrastructure` or `test`), `infrastructure` with reason `agent-lost` for a try whose agent Jenkins lost,
 `refused` for a request the tools refused, or `aborted` for an abort or a bound that ran out; `keptOutBlock`
-puts a lost agent of Validate, Merge or the record there the same way. The pipeline's `post` step
+puts every failed try of Validate, Merge or the record there the same way: a lost agent as above, and any other
+failure with class `failed` (reason `block-failed`: the block failed on its node for a reason other than its
+agent), `refused` or `aborted`, none of which excludes its node. A record whose own two tries both fail has no
+file to write: its failed tries are in the build's log, description and summary. The pipeline's `post` step
 (`reportRetries`) runs whatever stage ended the build, so a shard that fails the build in Shards is on the record
 too. It writes `retried.tsv` first, one tab-separated line per failed try (the stage, the node it failed on, the
 node the block then passed on, empty when it was not run again or failed again, the error, the class, the reason,
