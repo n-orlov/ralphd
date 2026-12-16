@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -239,8 +240,8 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     assert "placeNode(o, label, { failedNode = env.NODE_NAME })" in two_tries
     other = code[code.index("def onOtherAgent("):]
     other = other[:other.index("\n}\n")]
-    assert "authNode(asks[i], { placedOn = env.NODE_NAME }, o.clean)" in other
-    assert "shardNode(asks[i], {}, { classifiedTry(o, label, body, null) }, o.clean, bound)" in other
+    assert "authNode(ask, { placedOn = env.NODE_NAME; held.node = placedOn }, o.clean)" in other
+    assert "shardNode(asks[i], { held.node = env.NODE_NAME }, { classifiedTry(o, label, body, failure) }, o.clean, bound, keepOut)" in other
     reclaim = code[code.index("def reclaimWorkspace("):]
     reclaim = reclaim[:reclaim.index("\n}\n")]
     assert 'if [ -n "$(ls -A)" ]' in reclaim, "a node new to this job has nothing to reclaim and pulls nothing"
@@ -248,13 +249,54 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     assert 'authNode(agentLabel(), {}, null) {' in code
 
 
-def test_a_refused_request_is_not_run_again_but_a_failed_node_block_is():
-    code = _code_of(JENKINSFILE.read_text())
+def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failure_is_not_run_again(tmp_path):
+    text = JENKINSFILE.read_text()
+    code = _code_of(text)
     assert "endsWith('exit code 2')" in code
     two_tries = code[code.index("def twoTries("):]
     two_tries = two_tries[:two_tries.index("\n}\n")]
     assert "if (!runsAgain(err))" in two_tries
     assert "onOtherAgent(" in two_tries
+    # the audit trail: every failed try, run again or not, is a line of retried.tsv with its class and reason
+    assert audit_trail_problems(text) == []
+    for name, old, new in [
+        ("first try recorded after it is judged", "    first = recordFailedTry(o, 1, failedNode, failure, err)\n    if (!runsAgain(err)) {\n      throw err\n    }\n",
+         "    if (!runsAgain(err)) {\n      throw err\n    }\n    first = recordFailedTry(o, 1, failedNode, failure, err)\n"),
+        ("second try not recorded", "    recordFailedTry(o, 2, held.node, second, err)\n", ""),
+        ("retry node not named", "  first.retry = passedOn\n", ""),
+        ("failed tries not kept", "  failedTries << entry\n", ""),
+        ("refusal given the classifier's class", "    failure.cls = 'refused'\n", ""),
+        ("report only in Merge", "  post {\n    always {\n      script {\n        reportRetries()\n      }\n    }\n  }\n", ""),
+        ("class column dropped", " + '\\t' + r.cls +\n", " +\n"),
+        ("excluded column dropped", " + '\\t' + (r.excluded ? 'excluded' : '')", ""),
+        ("file not archived", "          archiveArtifacts artifacts: 'retried.tsv', allowEmptyArchive: true\n", ""),
+        ("excluded nodes not named", "    echo 'excluded from the rest of the build:\\n' + excluded.join('\\n')\n", ""),
+    ]:
+        assert old in text, name
+        assert audit_trail_problems(text.replace(old, new, 1)) != [], name
+    # the rows: what each kind of failed try leaves in retried.tsv, with the class and reason the classifier gives
+    classes = _failure_classes()
+    tries = [  # (stage, attempt, node, retry node, error, classifier case, excluded)
+        ("hub-01", 1, "node-a", "node-b", "script returned exit code 75", "health", True),
+        ("hub-02", 1, "node-c", "node-d", "Agent node-c was marked offline", "lost", True),
+        ("hub-03", 1, "node-e", "", "script returned exit code 1", "test", False),
+        ("hub-04", 1, "node-f", "node-g", "script returned exit code 75", "no-space", False),
+        ("hub-04", 2, "node-g", "", "script returned exit code 1", "test", False),
+    ]
+    rows = tsv_rows(text, [dict(stage=t[0], attempt=str(t[1]), node=t[2], retry=t[3], error=t[4], cls=classes[t[5]][0],
+                                reason=classes[t[5]][1], excluded=t[6]) for t in tries])
+    assert [(r[0], r[1], r[2], r[4], r[6], r[7]) for r in rows] == [
+        ("hub-01", "node-a", "node-b", "infrastructure", "1", "excluded"),
+        ("hub-02", "node-c", "node-d", "infrastructure", "1", "excluded"),
+        ("hub-03", "node-e", "", "test", "1", ""),
+        ("hub-04", "node-f", "node-g", "infrastructure", "1", ""),
+        ("hub-04", "node-g", "", "test", "2", "")]
+    assert [r[5].split(":")[0] for r in rows] == ["health-check-failed", "agent-lost", "test-failure", "no-space", "test-failure"]
+    # which classes name their node: the lost agent and the failed health check keep it out of the build, a full
+    # disk, a test failure and lost workers (the node's fault only for this block's retry) do not
+    kept = {name: node_fault(text, reason) for name, (_, reason) in classes.items()}
+    assert kept == {"health": True, "lost": True, "test": False, "no-space": False, "disk": False, "workers": False,
+                    "no-junit": False}
 
 
 def test_each_shard_branch_checks_its_node_for_the_plans_peak_disk_first_and_a_retry_names_the_reason():
@@ -539,10 +581,11 @@ def shard_placement_policy(text: str) -> dict:
     shard = _function(code, "shardBranch")
     label = re.search(r"label: \{ int attempt -> ([^}]*)\}", shard).group(1).strip()
     exclusive = "exclusive: true" in shard and "def placeNode(" in code and \
-        re.search(r"if \(o\.exclusive\) \{\s*shardNode\(", _function(code, "placeNode")) is not None
+        re.search(r"if \(o\.exclusive\) \{\s*(?:if \(!)?shardNode\(", _function(code, "placeNode")) is not None
     options = re.search(r"\n  options \{([^}]*)\}", code)
     policy = {"label": label, "claims": False, "excludes_busy": False, "asks_again": False, "queued": True,
               "one_ask_at_a_time": False, "fenced": False, "cap": _shard_cap(code),
+              "keeps_out": False, "fallback": False,
               # a newer build of the job queues, holding no executor, until the running one ends
               "one_build_at_a_time": bool(options) and "disableConcurrentBuilds()" in options.group(1)}
     if exclusive:
@@ -562,7 +605,7 @@ def shard_placement_policy(text: str) -> dict:
         policy["fenced"] = -1 < work < closed < ended < fence < release and \
             re.fullmatch(r"\s*sleep\(time: RELEASE_FENCE_SECONDS, unit: 'SECONDS'\)\s*",
                          _function(code, "executorReleased").split("{", 1)[1]) is not None
-        policy["excludes_busy"] = "node(ask)" in place and "freeShardLabel(label)" in place and \
+        policy["excludes_busy"] = "node(ask)" in place and "freeShardLabel(label, keepOut)" in place and \
             "shardNodes.size()" in free and "&& !' + quotedLabelAtom(shardNodes[i])" in free
         policy["asks_again"] = "failFast: true" in place and "shardNodeChanges != seen" in place and \
             "claim.replan = true" in place
@@ -573,11 +616,27 @@ def shard_placement_policy(text: str) -> dict:
         handed = place.find("shardAskers = shardAskers - [ticket]")
         last = place.rfind("shardAskers = shardAskers - [ticket]")
         policy["one_ask_at_a_time"] = turn is not None and -1 < enter < turn.start() < \
-            place.find("freeShardLabel(label)") and claim < handed < work and \
+            place.find("freeShardLabel(label, keepOut)") and claim < handed < work and \
             -1 < ended < release < last and "}" not in place[release:last].replace("        shardNodeChanges++\n      }", "")
         if parallel_step_problems(place):
             # Jenkins refuses the step that places the shard: its node request never reaches the queue
             policy["queued"] = False
+        # a node that failed its health check or lost its agent stays out of every later request of the build:
+        # the request asks without the excluded nodes (read when it asks, so also after it waited its turn), leaves
+        # an excluded node it was given, asks again when one is excluded (shardNodeChanges), and the first try
+        # asks that way first; the plain label comes only once that was not placed within RETRY_AGENT_MINUTES
+        first = _function(code, "placeNode")
+        exclusion = _function(code, "excludeNode")
+        asks_without = re.search(r"if \(!shardNode\(label, placed, body, o\.clean, 0, true\)\) \{", first)
+        policy["keeps_out"] = bool(
+            "def kept = keepOut ? excludedNodeNames() : []" in free and "quotedLabelAtom(kept[i])" in free
+            and asks_without and "(keepOut && excludedNodeNames().contains(env.NODE_NAME))" in place
+            and "shardNodeChanges++" in exclusion and "excludedNodes << [node: node, stage: stage, reason: reason]" in exclusion
+            and "entry.excluded = excludeNode(entry.node, o.name, failure.reason)" in _function(code, "recordFailedTry")
+            and "shardNodeChanges != seen" in place)
+        policy["fallback"] = bool(
+            asks_without and "shardNode(label, placed, body, o.clean, 0, false)" in first[asks_without.end():]
+            and re.search(r"if \(keepOut && limit <= 0 && excludedNodes\) \{\s*limit = RETRY_AGENT_MINUTES", place))
     return policy
 
 
@@ -623,7 +682,8 @@ def _fleet(nodes: dict) -> dict[str, tuple[int, set[str]]]:
     return out
 
 
-def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple[list, dict[str, int], list[str]]:
+def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]],
+                    faults: dict[str, int] | None = None) -> tuple[list, dict[str, int], list[str]]:
     """The fake queue: (shard, node, start, end) of each shard of each build run under `policy`, the minute
     each shard was queued, and every moment a build held two executors of one node. `nodes` maps each node of
     the class, in the load balancer's order of preference, to its executor count, or to (executors, extra
@@ -639,7 +699,12 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
     block ends lets the queue place a waiting request in between, on that node's other executor; one that keeps
     the claim until the executor is free (`fenced`) does not. A waiting request asks again only when the policy
     says so; otherwise it keeps the label it first asked for. With a `cap`, a build places no shard while that
-    many of its shards run."""
+    many of its shards run. `faults` maps a shard (of the first build) to the minutes after which its first try
+    fails on the node it was placed on, a node fault (a lost agent, a failed health check): the node leaves the
+    build's claim at once, and the shard asks again (its second try) without that node. A build that keeps a
+    faulty node out (`keeps_out`) asks no later request, of any shard, for it; only when nothing of the build
+    runs and the exclusions left no node placeable does it ask for the plain label (`fallback`: the request
+    withdrawn after RETRY_AGENT_MINUTES), and without that fallback such a request waits forever."""
     assert policy["queued"], "the step that places a shard fails before its node request is queued"
     label = jenkins_label(policy["label"])
     fleet = _fleet(nodes)
@@ -653,7 +718,9 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
     queued: dict[str, int] = {}
     left = [len(m) for m in builds]
     started = [False] * len(builds)
-    running: list[tuple[int, str, str, int]] = []
+    running: list[tuple[int, str, str, int, bool]] = []
+    faulty: set[str] = set()  # the nodes of the first build that failed under a shard
+    tried: set[str] = set()
     runs, now, twice = [], 0, []
 
     def start_builds() -> None:
@@ -662,7 +729,7 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
                 continue
             started[b] = True
             for i, length in enumerate(minutes):
-                waiting.append([b, names[b][i], length, set(shard_on[b])])
+                waiting.append([b, names[b][i], length, set(shard_on[b]), set()])
                 queued[names[b][i]] = now
 
     def take(b: int, node: str, shard: str) -> None:
@@ -683,14 +750,17 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
             progressed = False
             read = [set(on) for on in shard_on]  # the busy nodes as every queued request read them
             for item in list(waiting):
-                b, shard, length, excluded = item
+                b, shard, length, excluded, avoid = item
                 if policy["cap"] is not None and len(shard_on[b]) >= policy["cap"]:
                     continue
                 if policy["excludes_busy"] and policy["asks_again"]:
                     excluded = set(shard_on[b]) if policy["one_ask_at_a_time"] else read[b]
                 elif not policy["excludes_busy"]:
                     excluded = set()
-                free = [n for n in eligible if n not in excluded and busy[n] < fleet[n][0]]
+                out = set(avoid) | (faulty if policy["keeps_out"] and b == 0 else set())
+                free = [n for n in eligible if n not in excluded | out and busy[n] < fleet[n][0]]
+                if not free and out and policy["fallback"] and not shard_on[b]:
+                    free = [n for n in eligible if n not in excluded and busy[n] < fleet[n][0]]
                 if not free:
                     continue
                 node = free[0]
@@ -705,8 +775,11 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
                     continue
                 take(b, node, shard)
                 shard_on[b][node] = shard
-                running.append((now + length, shard, node, b))
-                runs.append([shard, node, now, now + length])
+                fails = b == 0 and shard in (faults or {}) and shard not in tried
+                tried.add(shard)
+                ends = now + (faults[shard] if fails else length)
+                running.append((ends, shard, node, b, fails))
+                runs.append([shard, node, now, ends])
                 waiting.remove(item)
                 progressed = True
 
@@ -716,8 +789,13 @@ def simulate_builds(policy: dict, nodes: dict, builds: list[list[int]]) -> tuple
         if not running:
             raise AssertionError(f"shards {[w[1] for w in waiting]} wait forever")
         running.sort()
-        now, shard, node, b = running.pop(0)
-        left[b] -= 1
+        now, shard, node, b, failed = running.pop(0)
+        if failed:
+            faulty.add(node)
+            # the second try: the same shard asks again, not for the node its first try failed on
+            waiting.append([b, shard, builds[b][int(shard[-2:]) if single else int(shard.split("-s")[1])], set(shard_on[b]), {node}])
+        else:
+            left[b] -= 1
         if not policy["fenced"] and shard_on[b].get(node) == shard:
             del shard_on[b][node]  # the claim goes as the block ends, while Jenkins still holds its executor
             place()
@@ -758,6 +836,111 @@ FLEET_7 = {"node-a": (2, {"mem-8g"}), "node-b": (2, {"mem-12g"}), "node-c": (2, 
            "node-d": (2, {"mem-12g"}), "node-e": (2, {"mem-8g"}), "node-f": (2, {"mem-8g"}),
            "node-g": (2, {"mem-12g"})}
 SHARD_MINUTES_12 = [30, 50, 70, 90, 20, 40, 60, 10, 80, 45, 35, 25]
+
+
+def _failure_classes() -> dict[str, tuple[str, str]]:
+    """The class and reason ci/failure_class.py gives each kind of failed try (its own `classify`)."""
+    spec = importlib.util.spec_from_file_location("failure_class_for_pipeline", REPO / "ci" / "failure_class.py")
+    fc = importlib.util.module_from_spec(spec)
+    sys.modules["failure_class_for_pipeline"] = fc
+    spec.loader.exec_module(fc)
+    none = fc.Junit(files=0, unreadable=0, cases=0, failed=0, messages=())
+    ran = fc.Junit(files=1, unreadable=0, cases=5, failed=0, messages=())
+    failed = fc.Junit(files=1, unreadable=0, cases=5, failed=1, messages=("assert 1 == 2",))
+    tries = {
+        "health": dict(status=75, junit=none, log="node-health: FAIL docker did not answer\n", error="script returned exit code 75"),
+        "lost": dict(status=1, junit=none, log="", error="Agent node-c was marked offline: Connection was broken"),
+        "test": dict(status=1, junit=failed, log="1 failed", error="script returned exit code 1"),
+        "no-space": dict(status=1, junit=none, log="OSError: [Errno 28] No space left on device\n", error="script returned exit code 1"),
+        "disk": dict(status=75, junit=none, log="mutation.py: infrastructure failure: disk budget exceeded: 1 GB free\n", error="script returned exit code 75"),
+        "workers": dict(status=1, junit=ran, log="", error="script returned exit code 1"),
+        "no-junit": dict(status=1, junit=none, log="boom", error="script returned exit code 1"),
+    }
+    found = {name: fc.classify(**args) for name, args in tries.items()}
+    assert found["health"][1].startswith("health-check-failed:") and found["lost"][1].startswith("agent-lost:")
+    assert found["test"][0] == "test" and found["no-space"][1].startswith("no-space:")
+    assert found["disk"][1].startswith("disk-budget-exceeded:")
+    # lost workers with every test passing end `test-failure` here; what matters is that no class but the two
+    # node faults and an unrunnable classifier names its node
+    return found
+
+
+def node_fault(text: str, reason: str) -> bool:
+    """Whether the Jenkinsfile's `nodeFaultReason` takes the reason for its node's fault, read from its own text:
+    the prefixes it tests with `startsWith`, evaluated on the reason."""
+    body = _function(_code_of(text), "nodeFaultReason")
+    prefixes = re.findall(r"reason\.startsWith\('([^']+)'\)", body)
+    assert prefixes, "nodeFaultReason tests no reason prefix"
+    return any(reason.startswith(prefix) for prefix in prefixes)
+
+
+def tsv_rows(text: str, tries: list[dict]) -> list[list[str]]:
+    """retried.tsv's rows for `tries` (each: stage, attempt, node, retry, error, cls, reason, excluded), by
+    evaluating the line expression of the Jenkinsfile's `retriedLines` (the Groovy concatenation, with each
+    `r.<field>` read from the try and `(r.excluded ? 'excluded' : '')` as a conditional)."""
+    body = _function(_code_of(text), "retriedLines")
+    expression = " ".join(re.search(r"lines << (.*?)\n  \}", body, re.S).group(1).split())
+    expression = re.sub(r"\(r\.excluded \? 'excluded' : ''\)", "('excluded' if r['excluded'] else '')", expression)
+    expression = re.sub(r"\br\.(\w+)", r"r['\1']", expression)
+    rows = []
+    for r in tries:
+        line = eval(expression, {"r": r})  # only string concatenation and replace over the fields
+        rows.append(line.split("\t"))
+    return rows
+
+
+def audit_trail_problems(text: str) -> list[str]:
+    """Why a failed try of the mutation pipeline could be missing from retried.tsv or the build's report."""
+    code = _code_of(text)
+    problems = []
+    two = " ".join(_function(code, "twoTries").split())
+    first = two.find("first = recordFailedTry(o, 1, failedNode, failure, err)")
+    again = two.find("if (!runsAgain(err))")
+    judged = two.find("failure.cls == 'test'")
+    if not -1 < first < again < judged:
+        problems.append("a failed first try is not recorded before it is judged: a refused request, an abort or a "
+                        "test failure, which are not run again, would leave no line")
+    if "recordFailedTry(o, 2, held.node, second, err)" not in two or \
+            "onOtherAgent(o, o.label.call(2), failedNode, body, held, second)" not in two:
+        problems.append("a failed second try is not recorded with its node and class")
+    if "first.retry = passedOn" not in two:
+        problems.append("the first try's line does not name the node the block passed on")
+    record = " ".join(_function(code, "recordFailedTry").split())
+    for want in ("failure.cls = 'aborted'", "failure.cls = 'refused'", "failure.cls = 'infrastructure'", "failedTries << entry",
+                 "entry.excluded = excludeNode(entry.node, o.name, failure.reason)", "cls: failure.cls, reason: failure.reason",
+                 "node: failure.node ?: node"):
+        if want not in record:
+            problems.append(f"recordFailedTry lacks {want!r}")
+    lines = " ".join(_function(code, "retriedLines").split())
+    columns = ("r.stage + '\\t' + r.node + '\\t' + r.retry + '\\t' + r.error.replace('\\t', ' ') + '\\t' + r.cls + "
+               "'\\t' + r.reason.replace('\\t', ' ') + '\\t' + r.attempt + '\\t' + (r.excluded ? 'excluded' : '')")
+    if columns not in lines or "for (int i = 0; i < failedTries.size(); i++)" not in lines:
+        problems.append("retriedLines is not one line per failed try: stage, node, retry node, error, class, reason, try, excluded")
+    report = " ".join(_function(code, "reportRetries").split())
+    if "writeFile file: 'retried.tsv'" not in report or "archiveArtifacts artifacts: 'retried.tsv'" not in report:
+        problems.append("reportRetries does not write and archive retried.tsv")
+    for want in ("echo 'excluded from the rest of the build:", "currentBuild.description", "addSummary(", "Excluded from the rest of the build: "):
+        if want not in report:
+            problems.append(f"the report does not name the excluded nodes and why ({want!r} missing)")
+    if not re.search(r"post \{\s*always \{\s*script \{\s*reportRetries\(\)", code):
+        problems.append("the failed tries are reported only when a stage runs them: a build that fails in Shards is on no record")
+    merge = text[text.index("stage('Merge')"):]
+    if "reportRetries" in merge.split("post {")[0]:
+        problems.append("the Merge stage reports the failed tries: a build that ends before it records none")
+    return problems
+
+
+def kept_out_problems(runs: list, faults: dict[str, int]) -> list[str]:
+    """A request placed on a node after a shard's first try failed on it (a node fault): the build keeps that
+    node out of every later request, whichever shard asks."""
+    problems = []
+    for shard in faults:
+        first = next(r for r in runs if r[0] == shard)
+        for other in runs:
+            if other is not first and other[1] == first[1] and other[2] >= first[3]:
+                problems.append(f"{other[0]} was placed on {first[1]} at minute {other[2]}, after {shard} failed "
+                                f"there at minute {first[3]}")
+    return problems
 
 
 def _without_exclusive(text: str) -> str:
@@ -815,7 +998,7 @@ def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
     policy = shard_placement_policy(text)
     assert policy == {"label": "mutationLabel()", "claims": True, "excludes_busy": True, "asks_again": True,
                       "queued": True, "one_ask_at_a_time": True, "fenced": True, "cap": None,
-                      "one_build_at_a_time": True}
+                      "keeps_out": True, "fallback": True, "one_build_at_a_time": True}
     # a build never holds a second executor of a node: one request asks at a time, after the one before claimed
     for fleet, minutes in [(BUILD_22_NODES, [67, 116, 210]), (FLEET, SHARD_MINUTES_12), (FLEET_7, SHARD_MINUTES_12)]:
         assert simulate_builds(policy, fleet, [minutes])[2] == []
@@ -878,6 +1061,43 @@ def test_no_node_runs_two_shards_at_once_within_a_build_or_across_builds():
                              ("prepareAreas", "      def made = '.lanes/' + lane + '/src/mutation'\n")]:
         nested = _planted(text, function, anchor, anchor + "        authNode(agentLabel(), {}, null) { echo 'x' }\n")
         assert any(f"{function}'s node block reaches authNode" in p for p in second_node_problems(nested)), function
+
+
+    # a node that fails its health check or loses its agent under a shard stays out of every later request of the
+    # build, of the shard that failed (its second try) and of every other shard that asks after the failure: the
+    # node s01 failed on at minute 5 takes no other shard, though it is the free one
+    faults = {"s01": 5}
+    minutes = [60, 60, 60, 60, 30, 30, 30, 30]
+    runs = simulate_builds(policy, FLEET, [minutes], faults)[0]
+    assert kept_out_problems(runs, faults) == []
+    assert {r[0] for r in runs} == {f"s{i:02d}" for i in range(8)}
+    tries = [r for r in runs if r[0] == "s01"]
+    assert len(tries) == 2 and tries[1][1] != tries[0][1], "the second try is on another node"
+    for name, old, new in [
+        ("no exclusion in the request", "  def kept = keepOut ? excludedNodeNames() : []\n", "  def kept = []\n"),
+        ("first ask not without the excluded nodes", "if (!shardNode(label, placed, body, o.clean, 0, true)) {",
+         "if (!shardNode(label, placed, body, o.clean, 0, false)) {"),
+        ("node never excluded", "  entry.excluded = excludeNode(entry.node, o.name, failure.reason)\n", "  entry.excluded = false\n"),
+        ("waiting requests not told", "    shardNodeChanges++\n    echo 'ralphd: node ' + node", "    echo 'ralphd: node ' + node"),
+        ("an excluded node kept when given", " ||\n              (keepOut && excludedNodeNames().contains(env.NODE_NAME))", ""),
+    ]:
+        planted = text.replace(old, new, 1)
+        assert planted != text, name
+        assert shard_placement_policy(planted)["keeps_out"] is False, name
+    unkept = text.replace("  def kept = keepOut ? excludedNodeNames() : []\n", "  def kept = []\n", 1)
+    placed_again = kept_out_problems(simulate_builds(shard_placement_policy(unkept), FLEET, [minutes], faults)[0], faults)
+    assert any(p.startswith("s04 was placed on node-b at minute 5, after s01 failed there at minute 5")
+               for p in placed_again), placed_again
+    # two nodes of the class, both failed: the exclusions leave nothing to place, and the request asks for the plain
+    # label (once nothing of the build runs), so every shard still runs; without that fallback it waits for ever
+    two_faults = {"s00": 5, "s01": 6}
+    runs = simulate_builds(policy, BUILD_22_NODES, [[40, 40, 40]], two_faults)[0]
+    assert {r[0] for r in runs} == {"s00", "s01", "s02"} and len([r for r in runs if r[0] == "s02"]) == 1
+    assert [r for r in runs if r[0] == "s02"][0][2] == 6, "placed on the plain label as soon as nothing of the build runs"
+    unbounded = _planted(text, "placeNode", "      shardNode(label, placed, body, o.clean, 0, false)\n", "")
+    assert shard_placement_policy(unbounded)["fallback"] is False
+    with pytest.raises(AssertionError, match="wait forever"):
+        simulate_builds(shard_placement_policy(unbounded), BUILD_22_NODES, [[40, 40, 40]], two_faults)
 
 
 def test_shards_use_every_free_node_of_the_live_class_seven_or_four_and_a_waiting_shard_takes_any_released_one():
@@ -952,10 +1172,10 @@ def shard_try_paths(text: str) -> dict[str, list[str]]:
     finished = on.find("} finally {")
     other = _function(code, "onOtherAgent")
     around_node = handed and -1 < opened < checkout < ran < finished < on.find("clean.call()") and \
-        "shardNode(label, placed, body, o.clean, 0)" in _function(code, "placeNode") and \
+        "shardNode(label, placed, body, o.clean, 0, true)" in _function(code, "placeNode") and \
         "authNode(label, placed, o.clean, body)" in _function(code, "placeNode") and \
-        "{ classifiedTry(o, label, body, null) }, o.clean, bound)" in other and \
-        "authNode(asks[i], { placedOn = env.NODE_NAME }, o.clean) {" in other
+        "{ classifiedTry(o, label, body, failure) }, o.clean, bound, keepOut)" in other and \
+        "authNode(ask, { placedOn = env.NODE_NAME; held.node = placedOn }, o.clean) {" in other
     after = (["clean"] if around_body else []) + (["clean"] if around_node else [])
     failed = steps[:steps.index("lane") + 1] if "lane" in steps else steps
     return {"passed": steps + after, "failed": failed + (["classify"] if classifies else []) + after,
@@ -971,7 +1191,7 @@ def test_every_try_of_a_shard_cleans_its_node_after_the_stash_and_leaves_nothing
     assert paths == {"passed": ["lane", "stash", "clean"], "failed": ["lane", "classify", "clean"],
                      "checkout": ["checkout", "clean"]}
     assert "classifiedTry(o, label, body, failure)" in _function(code, "twoTries")
-    assert _function(code, "onOtherAgent").count("classifiedTry(o, label, body, null)") == 2, \
+    assert _function(code, "onOtherAgent").count("classifiedTry(o, label, body, failure)") == 2, \
         "the second try, on another node, cleans up the same way"
     removed = text.replace("clean: { cleanShard(shard.id) },", "")
     early = _planted(removed, "shardBranch", "        stash name: 'mutation-shard-'",
@@ -1229,7 +1449,7 @@ def test_the_wait_for_a_node_counts_against_neither_the_shard_bound_nor_the_plac
     assert "      counts = shardNodes.isEmpty()\n      started = System.currentTimeMillis()" in place
     assert place.index("shardAskers[0] == ticket") < place.index("started = System.currentTimeMillis()"), \
         "the wait for its turn to ask is a wait for the build's own shards"
-    assert "limitMinutes > 0 && counts &&" in place, "the placement clock runs only while no own shard is excluded"
+    assert "limit > 0 && counts &&" in place, "the placement clock runs only while no own shard is excluded"
     assert "if (counts) {\n      waited +=" in place
     other = _function(code, "onOtherAgent")
     exclusive = other[other.index("if (o.exclusive) {"):other.index("continue")]

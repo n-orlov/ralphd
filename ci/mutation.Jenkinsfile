@@ -34,7 +34,11 @@
 // way on every node, and so is a failed try that ci/failure_class.py classes as a test failure. A shard that
 // stalls on memory, or stops itself because its disk is running out (`disk budget exceeded`), exits 75
 // (ci/mutation.py shard) and runs again elsewhere, as does a try that failed by `No space left on device`; the
-// retry line names the node and the reason. Each shard branch first runs ci/node-health on its node with the
+// retry line names the node and the reason. A node that fails ci/node-health or whose agent is lost is excluded
+// from every later request of its blocks for the rest of the build (excludedNodes, excludeNode), the plain label
+// being asked only once the exclusions left nothing placed within RETRY_AGENT_MINUTES; every failed try, retried
+// or not, is a line of retried.tsv with its class and reason, and the build page and log name each excluded
+// node. Each shard branch first runs ci/node-health on its node with the
 // disk the plan says the shard holds at its peak (NODE_EXTRA_DISK_GB): a node without it fails in seconds.
 // The agents provide only the docker daemon, the docker CLI, git and a POSIX sh, as for the gate.
 import groovy.transform.Field
@@ -47,6 +51,12 @@ import groovy.transform.Field
 // [stage:, failed:, node:, error:] per node block that passed only on its second try (error: the class and
 // reason ci/failure_class.py gave the failed try, then Jenkins' own first line).
 @Field def retriedStages = []
+// [node:, stage:, reason:] per node the build keeps out of its later node requests (excludeNode): it failed
+// ci/node-health or its agent was lost. The list holds for the rest of the build, whichever shard asks next.
+@Field def excludedNodes = []
+// [stage:, attempt:, node:, retry:, error:, cls:, reason:, excluded:] per failed try of a node block, whether it
+// was run again or not (retry: the node the block then passed on, else ''): the rows of retried.tsv.
+@Field def failedTries = []
 
 // Prepare's bound, in minutes: the venv, every area's generation, the one coverage run of the test map.
 @Field def PREPARE_MINUTES = 180
@@ -201,9 +211,14 @@ def executorReleased() {
 @Field def shardAskers = []
 @Field def shardAskTickets = 0
 
-// The label a shard asks for: the class's label minus every node already running a shard of this build.
-def freeShardLabel(String label) {
+// The label a shard asks for: the class's label minus the nodes the build keeps out (keepOut: excludedNodes) and
+// every node already running a shard of this build.
+def freeShardLabel(String label, boolean keepOut) {
   def ask = label
+  def kept = keepOut ? excludedNodeNames() : []
+  for (int i = 0; i < kept.size(); i++) {
+    ask = '(' + ask + ') && !' + quotedLabelAtom(kept[i])
+  }
   for (int i = 0; i < shardNodes.size(); i++) {
     ask = '(' + ask + ') && !' + quotedLabelAtom(shardNodes[i])
   }
@@ -219,8 +234,12 @@ def freeShardLabel(String label) {
 // stays claimed after the block until its executor is free again (executorReleased). clean: as authNode's.
 // limitMinutes (0: none) bounds how long the request may wait in the queue without being placed, counting only
 // the time it excluded no node of this build: a wait for the build's own shards is not a missing node. On that
-// bound it returns '' and runs nothing.
-def shardNode(String label, Closure placed, Closure body, Closure clean, int limitMinutes) {
+// bound it returns '' and runs nothing. keepOut: the request also excludes the nodes the build keeps out
+// (excludedNodes, read each time it asks, so a node excluded while it waits is left out of its next ask, and a
+// node it is given that was excluded since is left at once); when it asks that way with no bound of its own it is
+// bounded at RETRY_AGENT_MINUTES, so the caller can ask for the plain label once the exclusions left nothing
+// placed in that time, and a build never waits on a label its own exclusions emptied.
+def shardNode(String label, Closure placed, Closure body, Closure clean, int limitMinutes, boolean keepOut) {
   def waited = 0L
   while (true) {
     shardAskTickets++
@@ -235,12 +254,17 @@ def shardNode(String label, Closure placed, Closure body, Closure clean, int lim
         shardAskers[0] == ticket
       }
       def seen = shardNodeChanges
-      ask = freeShardLabel(label)
+      ask = freeShardLabel(label, keepOut)
+      def limit = limitMinutes
+      if (keepOut && limit <= 0 && excludedNodes) {
+        limit = RETRY_AGENT_MINUTES
+      }
       counts = shardNodes.isEmpty()
       started = System.currentTimeMillis()
       parallel(failFast: true, place: {
         node(ask) {
-          if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME)) {
+          if (claim.replan || claim.expired || shardNodes.contains(env.NODE_NAME) ||
+              (keepOut && excludedNodeNames().contains(env.NODE_NAME))) {
             claim.left = true
             return
           }
@@ -253,7 +277,7 @@ def shardNode(String label, Closure placed, Closure body, Closure clean, int lim
       }, watch: {
         waitUntil(initialRecurrencePeriod: 1000, quiet: true) {
           claim.node || claim.left || shardNodeChanges != seen ||
-            (limitMinutes > 0 && counts && waited + System.currentTimeMillis() - started > limitMinutes * 60000L)
+            (limit > 0 && counts && waited + System.currentTimeMillis() - started > limit * 60000L)
         }
         if (!claim.node && !claim.left) {
           if (shardNodeChanges != seen) {
@@ -288,15 +312,21 @@ def shardNode(String label, Closure placed, Closure body, Closure clean, int lim
     if (claim.expired) {
       return ''
     }
-    echo 'ralphd placement: ' + (claim.left ? 'the node it was given runs another shard of this build' :
-                                 'a node of this build was released') + '; asking again'
+    echo 'ralphd placement: ' + (claim.left ? 'the node it was given runs another shard of this build or is excluded from it' :
+                                 'a node of this build was released or excluded') + '; asking again'
   }
 }
 
-// The node a block runs on: a shard's (o.exclusive) holds no other shard of the build; any other block, authNode.
+// The node a block runs on: a shard's (o.exclusive) holds no other shard of the build and none the build keeps
+// out (shardNode, the plain label only once the exclusions left nothing placed within RETRY_AGENT_MINUTES); any
+// other block, authNode (Prepare's first try is the first node block of the build: no node is excluded yet).
 def placeNode(Map o, String label, Closure placed, Closure body) {
   if (o.exclusive) {
-    shardNode(label, placed, body, o.clean, 0)
+    if (!shardNode(label, placed, body, o.clean, 0, true)) {
+      echo 'ralphd placement: ' + o.name + ': no node of ' + label + ' outside the excluded nodes was placed within ' +
+           RETRY_AGENT_MINUTES + ' minutes; asking for the plain label'
+      shardNode(label, placed, body, o.clean, 0, false)
+    }
   } else {
     authNode(label, placed, o.clean, body)
   }
@@ -341,6 +371,15 @@ def otherAgentLabel(String label, String failedNode) {
   return failedNode ? '(' + label + ') && !' + quotedLabelAtom(failedNode) : label
 }
 
+// The label without each of the given nodes.
+def labelWithout(String label, List nodes) {
+  def ask = label
+  for (int i = 0; i < nodes.size(); i++) {
+    ask = '(' + ask + ') && !' + quotedLabelAtom(nodes[i])
+  }
+  return ask
+}
+
 def firstErrorLine(err) {
   def s = ('' + err).trim()
   def nl = s.indexOf('\n')
@@ -359,18 +398,22 @@ def runsAgain(err) {
   return !(('' + err.getMessage()).endsWith('exit code 2'))
 }
 
-// Runs body(label) in a node, at most twice: the first try asks for the block's own label; a failure of it
-// (a failed script, its bound, a lost agent) is classified on its node (classifyFailure) and, unless it is a
-// test failure, runs once more on another agent of the label, `(<label>) && !"<failed node>"`, waiting at most
+// Runs body(label) in a node, at most twice: the first try asks for the block's own label (a shard's without the
+// nodes the build keeps out); a failure of it (a failed script, its bound, a lost agent) is classified on its node
+// (classifyFailure) and, unless it is a test failure, runs once more on another agent of the label,
+// `(<label>) && !"<failed node>"` and `&& !"<node>"` for each node the build excluded, waiting at most
 // RETRY_AGENT_MINUTES for one on top of the block's bound, then the plain label, then fails. A block that
-// passes only on its second try is listed (retriedStages), with the failed node and the reason.
+// passes only on its second try is listed (retriedStages), with the failed node and the reason. Every failed
+// try is recorded (failedTries, recordFailedTry) with its class and reason, run again or not, and a node that
+// failed its health check or lost its agent joins the build's exclusion list (excludeNode).
 // o.name: the name the record and messages use. o.label: { int attempt -> label }. o.minutes: the body's bound.
 // o.exclusive: a shard, placed by shardNode on a node that runs no other shard of the build (both tries).
 // o.clean: run on the node after each try, however it ended, its checkout included (onNode).
 def twoTries(Map o, Closure body) {
   def failedNode = ''
   def firstError = ''
-  def failure = [:]
+  def failure = [cls: '', reason: '', node: '']
+  def first = null
   def label = o.label.call(1)
   try {
     placeNode(o, label, { failedNode = env.NODE_NAME }) {
@@ -378,6 +421,7 @@ def twoTries(Map o, Closure body) {
     }
     return
   } catch (err) {
+    first = recordFailedTry(o, 1, failedNode, failure, err)
     if (!runsAgain(err)) {
       throw err
     }
@@ -391,10 +435,73 @@ def twoTries(Map o, Closure body) {
   if (!failedNode) {
     error(o.name + ': its first try got no node of ' + label + ', so no second try (' + firstError + ')')
   }
-  def passedOn = onOtherAgent(o, o.label.call(2), failedNode, body)
+  def held = [node: '']
+  def second = [cls: '', reason: '', node: '']
+  def passedOn = ''
+  try {
+    passedOn = onOtherAgent(o, o.label.call(2), failedNode, body, held, second)
+  } catch (err) {
+    recordFailedTry(o, 2, held.node, second, err)
+    throw err
+  }
+  first.retry = passedOn
   retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]
   echo 'ralphd retry: ' + o.name + ' passed on its second try on ' + passedOn + ' after failing on ' +
        failedNode + ' (' + firstError + ')'
+}
+
+// The names of the nodes the build keeps out of its node requests (a copy, built by index).
+def excludedNodeNames() {
+  def names = []
+  for (int i = 0; i < excludedNodes.size(); i++) {
+    names << excludedNodes[i].node
+  }
+  return names
+}
+
+// Whether a failed try's reason (ci/failure_class.py) says its node is the fault: the agent was lost, the node
+// failed ci/node-health, or the node could not even run the classifier afterwards.
+def nodeFaultReason(String reason) {
+  return reason.startsWith('agent-lost:') || reason.startsWith('health-check-failed:') ||
+         reason.startsWith('classifier-unavailable: the node could not run it')
+}
+
+// Puts the node of a failed try on the build's exclusion list when the reason names the node, once per node (the
+// first reason stays), and tells the requests waiting in the queue to ask again without it (shardNodeChanges).
+// True when the node is on the list afterwards.
+def excludeNode(String node, String stage, String reason) {
+  if (!node || !nodeFaultReason(reason)) {
+    return false
+  }
+  if (!excludedNodeNames().contains(node)) {
+    excludedNodes << [node: node, stage: stage, reason: reason]
+    shardNodeChanges++
+    echo 'ralphd: node ' + node + ' is excluded from the rest of the build (' + stage + ': ' + reason + ')'
+  }
+  return true
+}
+
+// One failed try on the record (failedTries), with its class and reason: the classifier's (a try that failed
+// outside its body, on its node or asking for one, was never classified: the node or the request failed, which
+// is infrastructure), `refused` for a request the tools refused (exit status 2) and `aborted` for an abort or
+// a bound that ran out, neither of which is run again. The entry is returned: a second try that passes sets its
+// retry. A node that failed its health check or lost its agent joins the exclusion list.
+def recordFailedTry(Map o, int attempt, String node, Map failure, err) {
+  if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+    failure.cls = 'aborted'
+    failure.reason = 'aborted-or-bound: the build was aborted or the try ran past its bound, and is not run again'
+  } else if (!runsAgain(err)) {
+    failure.cls = 'refused'
+    failure.reason = 'request-refused: the tools refused the request (exit status 2), which fails the same way on every node'
+  } else if (!failure.cls) {
+    failure.cls = 'infrastructure'
+    failure.reason = 'agent-lost: the try failed outside its body, on its node or asking for one'
+  }
+  def entry = [stage: o.name, attempt: attempt, node: failure.node ?: node, retry: '', error: firstErrorLine(err),
+               cls: failure.cls, reason: failure.reason]
+  entry.excluded = excludeNode(entry.node, o.name, failure.reason)
+  failedTries << entry
+  return entry
 }
 
 // body(label) on the node this try holds. A failure of the first try (`failure` given) is classified here, on the
@@ -405,6 +512,7 @@ def classifiedTry(Map o, String label, Closure body, Map failure) {
     body(label)
   } catch (err) {
     if (failure != null && err.getClass().getSimpleName() != 'FlowInterruptedException') {
+      failure.node = env.NODE_NAME
       def found = classifyFailure(err)
       failure.cls = found.cls
       failure.reason = found.reason
@@ -458,7 +566,10 @@ def exitStatusOf(String text) {
   return digits
 }
 
-def onOtherAgent(Map o, String label, String failedNode, Closure body) {
+// The second try: asks for the label without the node the first try failed on and the nodes the build excluded,
+// then the plain label. held.node names the node the try was placed on as soon as it is, and `failure` gets its
+// class and reason when it fails there (classifiedTry), so the record of a failed second try names both.
+def onOtherAgent(Map o, String label, String failedNode, Closure body, Map held, Map failure) {
   def bound = RETRY_AGENT_MINUTES + o.minutes
   def asks = [otherAgentLabel(label, failedNode)]
   if (asks[0] != label) {
@@ -467,10 +578,11 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
   for (int i = 0; i < asks.size(); i++) {
     def placedOn = ''
     def started = System.currentTimeMillis()
+    def keepOut = asks[i] != label
     if (o.exclusive) {
       // A shard: its body has its own bound, and the placement bound counts no wait for the build's own shards.
       echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (placement bound ' + bound + ' minutes)'
-      placedOn = shardNode(asks[i], {}, { classifiedTry(o, label, body, null) }, o.clean, bound)
+      placedOn = shardNode(asks[i], { held.node = env.NODE_NAME }, { classifiedTry(o, label, body, failure) }, o.clean, bound, keepOut)
       if (placedOn) {
         return placedOn
       }
@@ -478,10 +590,11 @@ def onOtherAgent(Map o, String label, String failedNode, Closure body) {
       continue
     }
     try {
-      echo 'ralphd retry: ' + o.name + ' asks for ' + asks[i] + ' (bound ' + bound + ' minutes)'
+      def ask = keepOut ? labelWithout(asks[i], excludedNodeNames()) : asks[i]
+      echo 'ralphd retry: ' + o.name + ' asks for ' + ask + ' (bound ' + bound + ' minutes)'
       timeout(time: bound, unit: 'MINUTES') {
-        authNode(asks[i], { placedOn = env.NODE_NAME }, o.clean) {
-          classifiedTry(o, label, body, null)
+        authNode(ask, { placedOn = env.NODE_NAME; held.node = placedOn }, o.clean) {
+          classifiedTry(o, label, body, failure)
         }
       }
       return placedOn
@@ -832,16 +945,73 @@ def mergeAreas() {
   }
 }
 
+// What the build records of its failed tries, however it ended (the pipeline's post step, so a shard that fails the
+// build in Shards is on the record too): retried.tsv, archived, one tab-separated line per failed try, retried or
+// not (retriedLines), and the build's log, page and description: the failed tries, the nodes the build kept out
+// of its later requests and why, and each block that passed only on its second try. It never fails the build.
 def reportRetries() {
-  if (!retriedStages) {
-    return
+  def lines = retriedLines()
+  echo lines ? 'failed tries (a stage with a node in its third column passed on a second try, on another agent):\n' + lines.join('\n') : 'no try failed'
+  if (retriedStages) {
+    def passed = []
+    for (int i = 0; i < retriedStages.size(); i++) {
+      def r = retriedStages[i]
+      passed << (r.stage + ': failed on ' + r.failed + ', passed on ' + r.node + ' (' + r.error + ')')
+    }
+    echo 'passed only on a second try:\n' + passed.join('\n')
   }
+  def excluded = []
+  for (int i = 0; i < excludedNodes.size(); i++) {
+    excluded << (excludedNodes[i].node + ' (' + excludedNodes[i].stage + ': ' + excludedNodes[i].reason + ')')
+  }
+  if (excluded) {
+    echo 'excluded from the rest of the build:\n' + excluded.join('\n')
+  }
+  try {
+    if (lines) {
+      def failedStages = []
+      for (int i = 0; i < failedTries.size(); i++) {
+        if (!failedStages.contains(failedTries[i].stage)) {
+          failedStages << failedTries[i].stage
+        }
+      }
+      currentBuild.description = (currentBuild.description ? currentBuild.description + '; ' : '') +
+                                 'failed tries: ' + failedStages.join(', ') + (excluded ? '; excluded nodes: ' + excludedNodeNames().join(', ') : '')
+      addSummary(icon: 'symbol-warning-outline plugin-ionicons-api',
+                 text: 'Failed tries: ' + htmlText(lines.join('; ').replace('\t', ' / ')) +
+                       (excluded ? ' Excluded from the rest of the build: ' + htmlText(excluded.join('; ')) : ''))
+    }
+    // a build that never got past Validate has nothing to record, and asks for no node for it
+    if (lines || planShards) {
+      timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
+        authNode(agentLabel(), {}, null) {
+          writeFile file: 'retried.tsv', text: lines ? lines.join('\n') + '\n' : ''
+          archiveArtifacts artifacts: 'retried.tsv', allowEmptyArchive: true
+        }
+      }
+    }
+  } catch (err) {
+    echo 'the record of the failed tries could not be archived (' + firstErrorLine(err) + '); it is in the log above'
+  }
+}
+
+// retried.tsv's lines, one per failed try: the stage, the node it failed on, the node the block then passed on
+// (empty when it was not run again, or failed again), the error, the class (infrastructure, test, refused or
+// aborted), the reason (ci/failure_class.py), the try (1 or 2) and `excluded` when that node joined the build's
+// exclusion list (it failed its health check or lost its agent).
+def retriedLines() {
   def lines = []
-  for (int i = 0; i < retriedStages.size(); i++) {
-    def r = retriedStages[i]
-    lines << (r.stage + ': failed on ' + r.failed + ', passed on ' + r.node + ' (' + r.error + ')')
+  for (int i = 0; i < failedTries.size(); i++) {
+    def r = failedTries[i]
+    lines << r.stage + '\t' + r.node + '\t' + r.retry + '\t' + r.error.replace('\t', ' ') + '\t' + r.cls +
+             '\t' + r.reason.replace('\t', ' ') + '\t' + r.attempt + '\t' + (r.excluded ? 'excluded' : '')
   }
-  echo 'passed only on a second try:\n' + lines.join('\n')
+  return lines
+}
+
+// Text for the build page's HTML summary.
+def htmlText(String s) {
+  return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 }
 
 pipeline {
@@ -920,12 +1090,17 @@ pipeline {
     stage('Merge') {
       steps {
         script {
-          try {
-            mergeAreas()
-          } finally {
-            reportRetries()
-          }
+          mergeAreas()
         }
+      }
+    }
+  }
+
+  // Every build records its failed tries, whatever stage ended it.
+  post {
+    always {
+      script {
+        reportRetries()
       }
     }
   }
