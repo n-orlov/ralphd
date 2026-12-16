@@ -492,6 +492,13 @@ _WRAPPED_SELECTIONS = [
     ("scripts/run.sh", f"pytest -m{SMOKE}\n", 1),
     ("ci/run.py", f'subprocess.run(["pytest", "-m",\n    "{FAST}"])\n', 1),
     ("ci/run.py", f'args = [\n    "pytest", "-m",  # the tier\n    "{SMOKE}",\n]\n', 2),
+    # bash deletes a backslash-newline outright, so a word split over it is one word: the name, the
+    # flag itself, a make recipe line (make drops the continuation's leading tab first), and a
+    # Python string literal all select the retired tier
+    ("scripts/run.sh", f"pytest -m {FAST[:2]}\\\n{FAST[2:]}\n", 1),
+    ("scripts/run.sh", f"echo start\npytest -q -\\\nm {SMOKE}\n", 2),
+    ("Makefile", f"check:\n\tpytest -q -m {FAST[:2]}\\\n\t{FAST[2:]}\n", 2),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m", "{SMOKE[:3]}\\\n{SMOKE[3:]}"])\n', 1),
 ]
 
 
@@ -514,6 +521,13 @@ _MARKER_LISTS = [
     ("pytest.ini", f"[pytest]\nmarkers =\n    docker: needs docker\n    {FAST}\n", 4),
     ("tox.ini", f"[pytest]\nmarkers = {SMOKE}\n    docker\n", 2),
     ("tests/conftest.py", f'config.addinivalue_line("markers", "{FAST}")\n', 1),
+    # the key quoted, or as the last part of a dotted key, and a TOML string value that pytest
+    # splits into lines (a `\n` escape, or a multi-line string whose lines are not indented)
+    ("pyproject.toml", f'[tool.pytest.ini_options]\n"markers" = ["docker", "{SMOKE}", "nightly"]\n', 2),
+    ("pyproject.toml", f"[tool.pytest.ini_options]\n'markers' = ['docker', '{FAST}']\n", 2),
+    ("pyproject.toml", f'[tool.pytest]\nini_options."markers" = ["{SMOKE}: tier"]\n', 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\n"markers" = "docker\\n{SMOKE}"\n', 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = """\ndocker: x\n{FAST}\n"""\n', 4),
 ]
 
 
@@ -533,6 +547,10 @@ _ACCEPTED = [
     ("pyproject.toml", 'markers = [\n    "docker: needs docker",\n    "browser",\n    "nightly",\n]\n'),
     ("pyproject.toml", f'markers = ["docker"]\nkeywords = ["{FAST}"]\n'),
     ("pytest.ini", f"[pytest]\nmarkers =\n    docker\n    browser: ui\naddopts = --{FAST}\n"),
+    ("scripts/run.sh", "pytest -m dock\\\ner\n"),
+    ("scripts/run.sh", f"echo {FAST[:2]}\\\n{FAST[2:]} && pytest -m nightly\n"),
+    ("pyproject.toml", '[tool.pytest.ini_options]\n"markers" = ["docker", "browser", "nightly"]\n'),
+    ("pyproject.toml", f'markers = """\ndocker\nnightly\n"""\nkeywords = "{FAST}"\n'),
 ]
 
 
