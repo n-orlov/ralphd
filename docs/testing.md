@@ -138,8 +138,15 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   lines (and an argv list wrapped between `-m` and its expression) as one selection, and names its
   first line. It reads the join the way each tool does: the shell deletes a backslash-newline, so
   a word split over one is a single word; a make recipe also drops the next line's leading tab;
-  an ini reader puts a space there. `docker`, `browser`, `nightly` and the layer names are the
-  selections that remain (`tests/component/docs/test_test_layout_guard.py` plants each shape).
+  an ini reader puts a space there. Each logical line is also split into words as bash splits it,
+  quotes removed (`'fa'"st"` and `$'...'` are one word each), and pytest's argument rules decide
+  the selection: `-m <expr>`, `-m<expr>`, and `-m` after value-less short flags (`-qm <expr>`). A
+  TOML, ini/cfg or Python file is also parsed by its own parser (`tomllib`, `configparser`,
+  `ast`), so a triple-quoted, escaped or inline-table string, an argv list of joined literals or
+  an `addinivalue_line` reads as pytest receives it, and a `markers` entry names the marker
+  pytest registers (`<name>`, `<name>: ...`, `<name>(args): ...`). `docker`, `browser`, `nightly`
+  and the layer names are the selections that remain
+  (`tests/component/docs/test_test_layout_guard.py` plants each shape).
 * a `-m` selection annotated "everything outside the lanes", on its own line or in a comment on
   the line above, that does not exclude all three lanes (`not docker and not browser and not
   nightly`). The same function names the line and the lane it keeps.

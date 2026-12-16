@@ -499,6 +499,15 @@ _WRAPPED_SELECTIONS = [
     ("scripts/run.sh", f"echo start\npytest -q -\\\nm {SMOKE}\n", 2),
     ("Makefile", f"check:\n\tpytest -q -m {FAST[:2]}\\\n\t{FAST[2:]}\n", 2),
     ("ci/run.py", f'subprocess.run(["pytest", "-m", "{SMOKE[:3]}\\\n{SMOKE[3:]}"])\n', 1),
+    # bash removes quotes and joins the pieces of a word, so quoted halves on either side of a
+    # continuation, or touching on one line, are one word; `$'...'` is decoded; pytest's value-less
+    # short flags combine with `-m` in one word; Python joins adjacent literals; TOML decodes escapes
+    ("scripts/run.sh", f"pytest -m '{FAST[:2]}'\\\n\"{FAST[2:]}\" tests\n", 1),
+    ("scripts/run.sh", f"pytest -q -m '{FAST[:2]}'\"{FAST[2:]}\"\n", 1),
+    ("scripts/run.sh", f"pytest -qm {FAST}\n", 1),
+    ("scripts/run.sh", f"pytest -m $'{FAST[:2]}\\x73t'\n", 1),
+    ("ci/run.py", f'import subprocess\nsubprocess.run(["pytest", "-m", "{FAST[:2]}" "{FAST[2:]}"])\n', 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\naddopts = ["-q", "-m", "{FAST[:2]}\\u0073t"]\n', 2),
 ]
 
 
@@ -528,6 +537,15 @@ _MARKER_LISTS = [
     ("pyproject.toml", f'[tool.pytest]\nini_options."markers" = ["{SMOKE}: tier"]\n', 2),
     ("pyproject.toml", f'[tool.pytest.ini_options]\n"markers" = "docker\\n{SMOKE}"\n', 2),
     ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = """\ndocker: x\n{FAST}\n"""\n', 4),
+    # a triple-quoted entry in the middle of the array, a literal-string entry, the signature form
+    # pytest strips at `(`, an inline table with an escaped name, a setup.cfg entry, and a conftest
+    # `addinivalue_line` of joined literals: each registers the retired marker with pytest
+    ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = [\n    "docker",\n    """\n{SMOKE}:quick\n""",\n    "nightly",\n]\n', 5),
+    ("pyproject.toml", f"[tool.pytest.ini_options]\nmarkers = ['docker', '''{FAST}''', 'nightly']\n", 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = ["docker", "{SMOKE}(level): parametrised", "nightly"]\n', 2),
+    ("pyproject.toml", f'[tool.pytest]\nini_options = {{ markers = ["docker", "{FAST[:2]}\\u0073t"] }}\n', 2),
+    ("setup.cfg", f"[tool:pytest]\nmarkers =\n    docker\n    {FAST}(x): y\n    nightly\n", 4),
+    ("tests/conftest.py", f'def pytest_configure(config):\n    config.addinivalue_line("markers", "{SMOKE[:3]}" "{SMOKE[3:]}: tier")\n', 2),
 ]
 
 
@@ -551,6 +569,12 @@ _ACCEPTED = [
     ("scripts/run.sh", f"echo {FAST[:2]}\\\n{FAST[2:]} && pytest -m nightly\n"),
     ("pyproject.toml", '[tool.pytest.ini_options]\n"markers" = ["docker", "browser", "nightly"]\n'),
     ("pyproject.toml", f'markers = """\ndocker\nnightly\n"""\nkeywords = "{FAST}"\n'),
+    ("scripts/run.sh", "pytest -qm 'not docker and not browser and not nightly'\n"),
+    ("scripts/run.sh", "pytest -m 'dock'\"er\" tests\n"),
+    ("scripts/run.sh", f"echo '{FAST[:2]}'\"{FAST[2:]}\" && pytest -m nightly\n"),
+    ("pyproject.toml", f"[tool.pytest.ini_options]\nmarkers = ['docker', '''browser: ui''', \"{SMOKE}_test: x\"]\n"),
+    ("ci/run.py", f'import subprocess\nsubprocess.run(["pytest", "-m", "docker", "tests/{FAST}_check.py"])\n'),
+    ("setup.cfg", "[tool:pytest]\nmarkers =\n    docker\n    browser(x): ui\naddopts = -q -m 'not nightly'\n"),
 ]
 
 
