@@ -6,7 +6,8 @@ owns, compares the list to the checked-in, shrink-only baseline
 
 The real tree is held to it, the baseline is held to its frozen launch seed, and the guard is
 proven on planted trees: a new unowned clause, a clause owned at two layers, a higher-layer
-reference that is not an owner, a typo'd clause and a stale baseline entry.
+reference that is not an owner, a typo'd clause, a stale baseline entry and a baseline entry
+tagged with a drained area.
 """
 
 from __future__ import annotations
@@ -190,16 +191,30 @@ def test_a_clause_spec_does_not_have_fails_and_a_prd_id_is_not_checked(tmp_path)
     assert len(problems) == 1 and "names no numbered heading of SPEC.md" in problems[0]
 
 
-def test_a_baseline_entry_that_is_owned_now_must_be_removed(tmp_path):
-    _tree(tmp_path, {"tests/unit/test_a.py": _owner("SPEC §4.1")}, CLAUSES, launch=CLAUSES)
-    problems = guard.covers_problems(tmp_path)
+def test_a_baseline_entry_owned_now_or_gone_from_spec_must_be_removed(tmp_path):
+    owned = _tree(tmp_path / "owned", {"tests/unit/test_a.py": _owner("SPEC §4.1")}, CLAUSES, launch=CLAUSES)
+    problems = guard.covers_problems(owned)
     assert len(problems) == 1 and problems[0].startswith("SPEC §4.1: in the covers baseline but a test owns it")
-
-
-def test_a_baseline_entry_spec_lost_must_be_removed(tmp_path):
-    _tree(tmp_path, {}, [*CLAUSES, "SPEC §9"], launch=[*CLAUSES, "SPEC §9"])
-    problems = guard.covers_problems(tmp_path)
+    gone = _tree(tmp_path / "gone", {}, [*CLAUSES, "SPEC §9"], launch=[*CLAUSES, "SPEC §9"])
+    problems = guard.covers_problems(gone)
     assert len(problems) == 1 and "SPEC has no such clause" in problems[0]
+
+
+def test_a_baseline_entry_tagged_with_a_drained_area_fails(tmp_path):
+    """Only the tag changes between the two trees: `# area: judges` with judges drained fails and
+    names the clause; `# area: engine`, never drained, passes."""
+    def tagged(area: str) -> list[str]:
+        return [f"{c}  # area: {area if c == 'SPEC §4.1' else 'engine'}" for c in CLAUSES]
+
+    for name, area, problem in [("judges", "judges", True), ("engine", "engine", False)]:
+        root = _tree(tmp_path / name, {"tests/data/ratchets/drained-areas.txt": "docs\njudges\n"},
+                     tagged(area), launch=CLAUSES)
+        problems = guard.covers_problems(root)
+        if problem:
+            assert len(problems) == 1, problems
+            assert problems[0].startswith("SPEC §4.1: in the covers baseline tagged '# area: judges', a drained area")
+        else:
+            assert problems == []
 
 
 def test_a_baseline_entry_that_was_never_unowned_at_launch_fails(tmp_path):

@@ -284,7 +284,9 @@ reference is never an owner.
   layer is the one the module's directory gives);
 * a `SPEC §` clause that no heading carries (a typo, or a removed section);
 * a baseline entry that a test owns now, that SPEC no longer has, or that was not unowned at
-  the launch tree.
+  the launch tree;
+* a baseline line whose `# area: <area>` tag names an area of the drained set
+  (`tests/data/ratchets/drained-areas.txt`, below): a drained area's clauses all have an owner.
 
 The baseline is the shrink-only list of clauses nothing owns yet: the frozen seed
 `covers-launch.txt` (digest pinned) holds the clauses unowned at the launch tree, and the
@@ -292,7 +294,8 @@ baseline starts equal to it. So a SPEC clause added later is refused until a tes
 owning an old one means deleting its baseline line in the same change. A T2a area's clauses are
 drained by owning tests at the lowest layer that observes them; the entries left are the engine's
 and the CLI's. The guard is shown on planted trees: a new unowned clause, a clause owned at two
-layers, a higher-layer reference that passes, a typo'd clause and a stale entry.
+layers, a higher-layer reference that passes, a typo'd clause, a stale entry and an entry tagged
+with a drained area.
 
 Every baseline line carries a trailing tag, `SPEC §4.4  # area: judges`, naming the one of the nine
 areas of `tests/data/layers/area-table.json` whose source the clause describes. The readers of
@@ -473,9 +476,13 @@ the corpus, so the guard reports a repeat that two earlier calls made before it
 ran, not only one made inside its own run. A parse that bypasses the cache, one
 helper that two cached parses both run on the same section or line list, a
 second line split of a document and a line-based extractor run twice on the
-shared list are all reported. The command-surface tests hold the guard to
-each of them on planted corpora, and to the one split of SPEC.md and
-`docs/cli.md` across every clause of the surface. A statement a
+shared list are all reported. A document that a test of the family reads from
+disk itself (`Path.read_text`, `read_bytes` or `open` on README.md, SPEC.md or a
+docs/*.md, by anything but `Corpus.text`) is reported too: `repeated_work` names
+the document and the count, and the autouse fixture fails the test that made the
+read, so a document is only ever read through the session `corpus`. The
+command-surface tests hold the guard to each of them on planted corpora, and to
+the one split of SPEC.md and `docs/cli.md` across every clause of the surface. A statement a
 document makes is a `Clause`: an id, the documents it reads, a check that returns
 the ways the statement is false, and (where an edit can break it) the edit that
 breaks it. Each module holds one parametrised test that runs every clause of one

@@ -17,7 +17,11 @@ the test tree is handed one (as any argument of the call: each watched argument
 is a handoff of its own), or a library call or a `str`/`list` method runs on
 one outside such a function. A parse that runs outside the cache,
 or a helper that two cached parses both run on the same section, is counted
-twice and reported.
+twice and reported. A document read from disk by a test of the family itself
+(`Path.read_text`, `read_bytes` or `open` on README.md, SPEC.md or a docs/*.md,
+made by anything but `Corpus.text`) is a read the corpus never saw, and it is
+reported too: `repeated_work` names it, and the family's autouse watch
+(conformance/conftest.py) fails the test that made it.
 
 A clause's failure message always begins with its id and the documents it
 reads, so a drifted document fails a test that names the sentence it broke.
@@ -259,8 +263,58 @@ _LIVE: weakref.WeakSet[Corpus] = weakref.WeakSet()
 _observing = 0
 
 
+_PATH_READERS = frozenset(f.__code__ for f in (Path.read_text, Path.read_bytes))
+_PATH_OPEN = Path.open.__code__
+_STRAY: list[Counter[str]] = [Counter()]
+
+
+@contextmanager
+def capturing_stray_reads() -> Iterator[Counter[str]]:
+    """Collect, instead of leaving them on the session's tally, the documents
+    read from disk outside the corpus while the block runs: how a guard's own
+    test plants such a read and reads what the guard says about it."""
+    seen: Counter[str] = Counter()
+    _STRAY.append(seen)
+    try:
+        yield seen
+    finally:
+        _STRAY.pop()
+
+
+def stray_reads() -> Counter[str]:
+    """What the session has read from disk outside the corpus so far."""
+    return Counter(_STRAY[0])
+
+
+def _document_of(path: object) -> str | None:
+    """The repo-relative name of the document `path` is, if it is one."""
+    try:
+        rel = Path(path).resolve().relative_to(REPO_ROOT)  # type: ignore[arg-type]
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+    name = rel.as_posix()
+    if name in ("README.md", "SPEC.md") or (rel.parent.as_posix() == "docs"
+                                            and rel.suffix == ".md"):
+        return name
+    return None
+
+
+def _on_path_read(frame) -> None:
+    """A `Path` read of a document: stray unless the corpus itself made it."""
+    caller = frame.f_back
+    if caller is not None and (caller.f_code in _CORPUS_CODE
+                               or caller.f_code in _PATH_READERS):
+        return
+    document = _document_of(frame.f_locals.get("self"))
+    if document is not None:
+        _STRAY[-1][document] += 1
+
+
 def _on_call(frame) -> None:
     code = frame.f_code
+    if code in _PATH_READERS or code is _PATH_OPEN:
+        _on_path_read(frame)
+        return
     if code in _CORPUS_CODE:
         return
     for corpus in tuple(_LIVE):
@@ -341,9 +395,11 @@ def repeated_work(clauses: Iterable[Clause], corpus: Corpus | None = None,
             for clause in clauses:
                 clause.check(corpus)
 
-    with observing():
+    with capturing_stray_reads() as stray, observing():
         run()
-    found = [f"{rel} read from disk {n} times" for rel, n in corpus.reads.items() if n > 1]
+    found = [f"{rel} read from disk outside the corpus {n} times"
+             for rel, n in sorted(stray.items())]
+    found += [f"{rel} read from disk {n} times" for rel, n in corpus.reads.items() if n > 1]
     found += [f"{rel} split into lines {n} times"
               for rel, n in sorted(corpus.line_splits.items()) if n > 1]
     found += [f"{rel} parsed by {parse} {n} times"

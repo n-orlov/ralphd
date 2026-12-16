@@ -18,6 +18,9 @@ its guard").
   shrink: it names clauses of the frozen seed `covers-launch.txt` (the clauses unowned at the
   launch tree, digest pinned by the guard), an owned clause leaves it, and a clause no one
   owns that it does not list fails.
+* A baseline line tagged `# area: <area>` with an area of the drained set
+  (`tests/data/ratchets/drained-areas.txt`, tests/ratchet_areas.py) fails: a drained area's
+  clauses all have an owning test, so only the engine's and the CLI's stay in the baseline.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from tests import tier_layers
+from tests import ratchet_areas, tier_layers
 
 DATA_DIR = Path("tests") / "data" / "ratchets"
 BASELINE_FILE = "covers-baseline.txt"
@@ -130,8 +133,10 @@ def covers_problems(root: Path, entries: Iterable[str] | None = None) -> list[st
     """Every way the tree at `root` departs from the `covers` rule: a clause owned at two
     layers, a `SPEC §` clause SPEC does not have, an unowned clause the baseline does not
     list, and a baseline entry that is owned now, is not a SPEC clause any more or was not
-    unowned at the launch tree."""
+    unowned at the launch tree, and (reading the checked-in baseline) a baseline line tagged
+    with a drained area."""
     root = Path(root)
+    tagged = entries is None
     entries = list(baseline(root) if entries is None else entries)
     clauses = spec_clauses(root)
     own = owners(root)
@@ -162,4 +167,19 @@ def covers_problems(root: Path, entries: Iterable[str] | None = None) -> list[st
             problems.append(f"{entry}: in the covers baseline but a test owns it now (remove the entry)")
         elif entry not in clauses:
             problems.append(f"{entry}: in the covers baseline but SPEC has no such clause (remove the entry)")
+    if tagged:
+        problems.extend(drained_entry_problems(root))
+    return problems
+
+
+def drained_entry_problems(root: Path) -> list[str]:
+    """Every baseline line tagged `# area: <area>` with an area of the drained set."""
+    drained = set(ratchet_areas.drained_areas(root))
+    problems = []
+    for line in ratchet_areas.data_lines(root, BASELINE_FILE):
+        area = ratchet_areas.area_tag(line.text)
+        if area in drained:
+            problems.append(
+                f"{line.key}: in the covers baseline tagged '# area: {area}', a drained area "
+                f"({line.file}:{line.number}): give the clause an owning test and remove the entry")
     return problems
