@@ -18,9 +18,11 @@ script's `coverage/areas.json`.
     lost an area or a kind counts as lowered). Without `--base`, or with a base that is not a floor
     file, nothing is compared and the output says so.
 
-`check` skips the measurement, reports why and exits 0 when the coverage step produced no data (no
-areas file) or `--only-stages` is non-empty (a build limited to some stages measured only some
-shards). The comparison with the base still runs.
+`check` skips the measurement, reports why, and still runs the comparison with the base, when
+`--only-stages` is non-empty (a build limited to some stages measured only some shards). A build
+that is not limited has every shard's data, so a missing areas file is a failure there: a full gate
+whose coverage step produced no data fails, naming the file, and never passes as a floor it did not
+measure.
 
 `raise` writes the floor file with every number at least the measured one: a number the
 measurement is higher than moves up to it, one it is lower than stays, and an area or kind the
@@ -156,7 +158,8 @@ def check(areas: Path, floor_path: Path, base: Path | None, only_stages: str) ->
             print(f"coverage floor: skipped the measurement: ONLY_STAGES ({only_stages.strip()}) "
                   "measured only some shards")
         elif not Path(areas).is_file():
-            print(f"coverage floor: skipped the measurement: the coverage step produced no data ({areas})")
+            failures.append(f"FAIL no measurement: the coverage step produced no data ({areas}), so the "
+                            "floor was not checked; only an ONLY_STAGES build may skip the measurement")
         else:
             bad, notes = below(floor, read_measured(areas))
             failures += bad

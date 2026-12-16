@@ -8,7 +8,8 @@ plain script whose `main` is called in-process, so no coverage data and no git r
 The gate's own step, `ci/jenkins-coverage.sh`, runs for real in a tmp git checkout whose fixture
 `origin/main` carries a floor file, with no shard data, under a `docker` stub that records its
 arguments and runs the container's command locally (never the real daemon): the comparison with
-origin/main's copy runs even when the coverage step produced no data.
+origin/main's copy runs even when the coverage step produced no data. A full gate (no ONLY_STAGES)
+with no data fails; only a build limited by ONLY_STAGES may skip the measurement.
 """
 
 from __future__ import annotations
@@ -130,11 +131,41 @@ def test_no_comparison_is_reported_when_the_base_has_no_floor_file(tmp_path, cap
     assert "no comparison with the base" in out
 
 
-def test_the_check_skips_with_a_message_when_the_coverage_step_produced_no_data(tmp_path, capsys):
-    floor = _floor(tmp_path, judges=(90.0, 80.0))
-    code, out = _check(capsys, tmp_path / "absent" / "areas.json", floor)
-    assert code == 0, out
-    assert "skipped the measurement" in out and "no data" in out
+def test_no_coverage_data_fails_a_full_gate_and_only_an_only_stages_build_may_skip_it(tmp_path, capsys):
+    """Named checkpoints over one absent measurement: a full gate (no ONLY_STAGES, or a blank one)
+    fails, with or without a base and alongside a lowered floor; a build limited by ONLY_STAGES
+    skips the measurement with an explanation and still enforces the comparison with the base;
+    present data is judged against the floor as before."""
+    absent = tmp_path / "absent" / "areas.json"
+    base = _floor(tmp_path, "base.json", judges=(90.0, 80.0), spend=(95.0, 90.0))
+    holds = _floor(tmp_path, "holds.json", judges=(90.0, 80.0), spend=(95.0, 90.0))
+    lowers = _floor(tmp_path, "lowers.json", judges=(90.0, 80.0), spend=(94.0, 90.0))
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "low").mkdir()
+    present = _areas(tmp_path / "ok", judges=(90.0, 80.0), spend=(95.0, 90.0))
+    below = _areas(tmp_path / "low", judges=(80.0, 80.0), spend=(95.0, 90.0))
+    # (checkpoint, areas, floor, extra argv, exit code, lines the output must carry, lines it must not)
+    table = [
+        ("full gate, no base", absent, holds, [], 1,
+         ["FAIL no measurement", "no data", str(absent), "failed (1)"], ["skipped the measurement", "floor: passed"]),
+        ("full gate, blank ONLY_STAGES", absent, holds, ["--only-stages", "   ", "--base", str(base)], 1,
+         ["FAIL no measurement", "no number lowered", "failed (1)"], ["skipped the measurement", "floor: passed"]),
+        ("full gate, floor lowered", absent, lowers, ["--base", str(base)], 1,
+         ["FAIL no measurement", "lowers the base", "failed (2)"], ["floor: passed"]),
+        ("limited build holds", absent, holds, ["--only-stages", "unit-01", "--base", str(base)], 0,
+         ["skipped the measurement: ONLY_STAGES (unit-01)", "no number lowered", "floor: passed"], ["FAIL"]),
+        ("limited build lowers", absent, lowers, ["--only-stages", "l2-02", "--base", str(base)], 1,
+         ["skipped the measurement", "FAIL spend lines"], ["FAIL no measurement"]),
+        ("full gate, data at the floor", present, holds, [], 0, ["floor: passed"], ["skipped", "FAIL"]),
+        ("full gate, data below the floor", below, holds, [], 1, ["FAIL judges lines"], ["skipped"]),
+    ]
+    for name, areas, floor, extra, want_code, carries, lacks in table:
+        code, out = _check(capsys, areas, floor, *extra)
+        assert code == want_code, f"checkpoint '{name}': exit {code}: {out}"
+        for needle in carries:
+            assert needle in out, f"checkpoint '{name}': {needle!r} missing from {out}"
+        for needle in lacks:
+            assert needle not in out, f"checkpoint '{name}': {needle!r} present in {out}"
 
 
 def test_only_stages_skips_the_measurement_but_not_the_comparison_with_the_base(tmp_path, capsys):
@@ -290,32 +321,49 @@ def _coverage_step(ws: Path, env: dict) -> subprocess.CompletedProcess:
                           env=env, capture_output=True, text=True, timeout=120)
 
 
-def test_the_gate_step_compares_with_origin_mains_floor_when_no_shard_left_data(checkout):
-    """No shard left a coverage data file, and the checkout's floor file lowers origin/main's: the
-    step still fetches main, runs the check (in the step's container), skips the measurement with a
-    message and fails naming the area the floor file lowers."""
+def test_a_limited_gate_step_compares_with_origin_mains_floor_when_no_shard_left_data(checkout):
+    """A build limited by ONLY_STAGES and no shard data file, and the checkout's floor file lowers
+    origin/main's: the step still fetches main, runs the check (in the step's container), skips the
+    measurement with a message and fails naming the area the floor file lowers."""
     ws, env, push_main_floor = checkout
     push_main_floor(judges=(90.0, 80.0), spend=(95.0, 90.0))
     _floor(ws / "ci", "coverage-floor.json", judges=(90.0, 80.0), spend=(94.0, 90.0))
-    proc = _coverage_step(ws, env)
+    proc = _coverage_step(ws, {**env, "ONLY_STAGES": "unit-01"})
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, out
     assert "no shard left a coverage data file" in out
     assert "base is ci/coverage-floor.json of origin/main" in out
-    assert "skipped the measurement" in out and "no data" in out
+    assert "skipped the measurement: ONLY_STAGES (unit-01)" in out
     failing = [line for line in out.splitlines() if "FAIL" in line]
     assert len(failing) == 1 and "spend" in failing[0] and "lines" in failing[0], out
     runs = [json.loads(line) for line in Path(env["FAKE_DOCKER_LOG"]).read_text().splitlines()]
     assert [r[:4] for r in runs] == [["run", "--rm", "--user", "1000:1000"]], runs
     assert not (ws / "coverage" / "areas.json").exists()
+    # the same limited build, with a floor that holds against origin/main: the measurement is skipped, it passes
+    _floor(ws / "ci", "coverage-floor.json", judges=(90.5, 80.0), spend=(95.0, 90.0))
+    proc = _coverage_step(ws, {**env, "ONLY_STAGES": "unit-01 l2-02"})
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "skipped the measurement: ONLY_STAGES (unit-01 l2-02)" in out
+    assert "no number lowered" in out and "coverage floor: passed" in out
 
 
-def test_the_gate_step_passes_without_data_when_the_floor_holds_against_origin_main(checkout):
+def test_a_full_gate_step_fails_when_no_shard_left_data_even_if_the_floor_holds(checkout):
+    """No ONLY_STAGES: the controller took the no-data path with every shard expected, so the build
+    fails naming the missing measurement, whether the floor file agrees with origin/main or lowers it."""
     ws, env, push_main_floor = checkout
     push_main_floor(judges=(90.0, 80.0))
     _floor(ws / "ci", "coverage-floor.json", judges=(90.5, 80.0))
     proc = _coverage_step(ws, env)
     out = proc.stdout + proc.stderr
-    assert proc.returncode == 0, out
-    assert "skipped the measurement" in out
-    assert "no number lowered" in out and "passed" in out
+    assert proc.returncode != 0, out
+    assert "no shard left a coverage data file" in out
+    assert "no number lowered" in out
+    assert "FAIL no measurement" in out and "no data" in out
+    assert "skipped the measurement" not in out and "coverage floor: passed" not in out
+    _floor(ws / "ci", "coverage-floor.json", judges=(89.0, 80.0))
+    proc = _coverage_step(ws, env)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0 and "FAIL no measurement" in out and "lowers the base" in out, out
+
+

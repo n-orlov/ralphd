@@ -1431,10 +1431,12 @@ wheelhouse mounted read-only.
   `origin/main` as the base (`coverage/base-floor.json`); a floor file that lowers or drops a
   number against it fails, naming the area. With no `origin/main`, or none that carries a
   floor file, nothing is compared and the log says so. The measurement is skipped, with the
-  reason in the log and a pass, when the coverage step produced no data or the build ran with
-  `ONLY_STAGES` (it measured only some shards); the comparison with the base still runs (with no
-  shard data the step fetches main all the same and runs only the check, in the same image as the
-  lane uid). To
+  reason in the log, only when the build ran with `ONLY_STAGES` (it measured only some shards);
+  the comparison with the base still runs, so a limited build cannot lower a floor. A full build
+  (no `ONLY_STAGES`, or a blank one) that has no shard coverage data is not a pass: the step
+  fails with `FAIL no measurement: the coverage step produced no data`, as it does for a floor
+  not met, because a floor nothing measured is a floor nothing held. With no shard data the step
+  fetches main all the same and runs only the check, in the same image as the lane uid. To
   raise the floor, take `coverage/areas.json` of a green gate build and run
   `ci/coverage_floor.py raise --areas <that file>`: each number moves up to the measurement
   when the measurement is higher and stays when it is lower, and an area the file lacks is
