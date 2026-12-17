@@ -514,6 +514,12 @@ _WRAPPED_SELECTIONS = [
     ("scripts/run.sh", f"pytest -m $'{FAST[:2]}\\x73t'\n", 1),
     ("ci/run.py", f'import subprocess\nsubprocess.run(["pytest", "-m", "{FAST[:2]}" "{FAST[2:]}"])\n', 2),
     ("pyproject.toml", f'[tool.pytest.ini_options]\naddopts = ["-q", "-m", "{FAST[:2]}\\u0073t"]\n', 2),
+    # a script is read whole: a quote spans lines, and a `<shell> -c` script, a `$(...)` inside
+    # double quotes and a here-document line are commands too; a file is a script by its `#!` line
+    ("ci/check", f"#!/bin/sh\necho start\npytest -m 'not docker\nor {FAST}'\n", 3),
+    ("scripts/run.sh", f"bash -ec 'pytest -m {SMOKE}'\n", 1),
+    ("ci/check", f"#!/usr/bin/env bash\necho \"$(pytest -m {FAST})\"\n", 2),
+    ("scripts/run.sh", f"cat <<'EOF'\ndon't\nEOF\nbash <<EOF\npytest -m {SMOKE}\nEOF\n", 5),
 ]
 
 
@@ -529,14 +535,13 @@ def test_the_recorded_cases_are_decoded_as_bash_does_and_named_as_pytest_reads_t
     """`tests/retired_tier_cases.py` records, per tracked file, the words real bash makes of its
     line and the retired names real pytest's selection or registration depends on (the e2e node
     `test_the_retired_tier_cases_match_real_bash_and_real_pytest` derives both again from the real
-    tools). The guard must decode every line into the recorded words, and name exactly the cases
+    tools). The guard must decode every script into the recorded words, and name exactly the cases
     that carry a name: a name used as a keyword argument or its value is not one."""
     expand = retired_tier_cases.expand
     for number, case in enumerate(retired_tier_cases.SHELL_CASES):
         text = expand(case.text)
-        readings = tier_layers._logical_lines(text)[0][1]
-        words = [tier_layers._shell_words(reading) for reading in readings]
-        assert [expand(word) for word in case.argv] in words, (case.name, words)
+        commands = [words for _first, _last, words in tier_layers._shell_commands(text)]
+        assert commands == [[expand(word) for word in case.argv]], (case.name, commands)
         root = _git_repo(tmp_path / f"shell{number}", {"scripts/run.sh": text})
         problems = tier_layers.retired_tier_problems(root)
         names = [expand(name) for name in case.names]
@@ -623,6 +628,9 @@ _ACCEPTED = [
     ("pyproject.toml", f'[tool.pytest.ini_options]\naddopts = ["-m", "docker(mode=\'{FAST}\')"]\n'),
     ("setup.cfg", f"[tool:pytest]\naddopts = -m \"docker(mode='{FAST}')\"\n"),
     ("scripts/run.sh", f"pytest -o markers=docker -m 'not browser'\necho markers={FAST}\n"),
+    # bash's quoted fragments of one word are no argv list, in a script or in a make recipe
+    ("Makefile", f"check:\n\tpytest -m \"docker(mode='\"'-m'\\ '{FAST}'\"')\"\n"),
+    ("scripts/run.sh", f"cat <<EOF\ndon't\nEOF\npytest -m 'docker(mode=\"-m {SMOKE}\")'\n"),
 ]
 
 

@@ -136,14 +136,20 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   `-o markers=...` option; a `pytest.mark.<name>` use). `tests.tier_layers.retired_tier_problems`
   reads every first-party text file by the listing described below. It decodes first and matches
   second: no pattern is matched against the raw text of a line to decide whether it holds an
-  option. Each logical line is split into the words bash makes of it, and a command wrapped over
+  option. A shell script (a `.sh` or `.bash` file, or one whose `#!` line names a shell) is read
+  whole, as bash reads it: a quoted string runs over every line it spans, quoted fragments that
+  touch are one word, an unquoted newline or control operator ends a command, and a comment, a
+  here-document line, a `$(...)` (also inside double quotes) and the script of `<shell> -c` or
+  `eval` are read as commands too; a command is named at the line it starts on. Any other file is
+  read by logical lines: each is split into the words bash makes of it, and a command wrapped over
   backslash continuation lines (and an argv list wrapped between `-m` and its expression) is one
   line, named at its first. The join is read the way each tool reads it: the shell deletes a
   backslash-newline, so a word split over one is a single word; a make recipe also drops the next
   line's leading tab; an ini reader puts a space there. Quotes are resolved (`'fa'"st"` is one
-  word, `$'...'` is decoded, so `$'-\x6d'` is `-m`), and the quoted literals of an argv list
-  (`["pytest", "-m", "<expr>"]`) are decoded as their own syntax. Only then are the `-m` options
-  looked for among the decoded words, as pytest's argument rules read them: `-m <expr>`,
+  word, `$'...'` is decoded, so `$'-\x6d'` is `-m`), and outside a script the comma-separated
+  quoted literals of an argv list (`["pytest", "-m", "<expr>"]`) are decoded as their own syntax;
+  literals that touch without a comma are pieces of one bash word, not a list. Only then are the
+  `-m` options looked for among the decoded words, as pytest's argument rules read them: `-m <expr>`,
   `-m<expr>`, `-m=<expr>`, `-m` after value-less short flags (`-qm <expr>`), and `--markers`,
   which the guard reads the same way. The value is read as the pytest mark expression it is
   (`and`, `or`, `not`, parentheses, marker names and `name(keyword=value)` matchers), and a retired
@@ -156,7 +162,7 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   remain. `tests/retired_tier_cases.py` records the guard's cases as tracked files; what each
   expects is never written by hand: the e2e node
   `test_the_retired_tier_cases_match_real_bash_and_real_pytest` runs real bash over every recorded
-  line and real `pytest --collect-only` (or `--markers`) over items that carry or lack each
+  script and real `pytest --collect-only` (or `--markers`) over items that carry or lack each
   retired marker, and fails when a recorded word list or name list differs, and the component node
   `test_the_recorded_cases_are_decoded_as_bash_does_and_named_as_pytest_reads_them` holds the guard
   to the same record (`tests/component/docs/test_test_layout_guard.py` plants the remaining

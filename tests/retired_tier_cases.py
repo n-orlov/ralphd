@@ -6,7 +6,8 @@ them nor declares them; `expand` puts them back. What the guard must answer is n
 hand. The e2e node `test_the_retired_tier_cases_match_real_bash_and_real_pytest` derives it again
 for every case from the real tools and fails when this table disagrees:
 
-* a shell case (`ShellCase`) records `argv`, the words real bash makes of the line (`expand`ed), and
+* a shell case (`ShellCase`) records `argv`, the words real bash makes of its one command (`expand`ed;
+  a quoted string may span lines), and
   `names`, the retired names real pytest's selection depends on: `pytest --collect-only -m <expr>`
   over items that carry or lack each marker, in every combination with the lanes, selects a
   different set because of the name. A name used only as a keyword argument or its value
@@ -135,6 +136,21 @@ SHELL_CASES: tuple[ShellCase, ...] = (
     ShellCase('keywords across a continuation line',
               'pytest -m "docker(mode=\'{F}\', \\\n    level=1)"\n',
               ('pytest', '-m', "docker(mode='{F}',     level=1)"), ()),
+    ShellCase('quoted fragments of one keyword value that hold the flag',
+              "pytest -m \"docker(mode='\"'-m'\\ '{F}'\"')\"\n",
+              ('pytest', '-m', "docker(mode='-m {F}')"), ()),
+    ShellCase('quoted fragments of keyword values that hold the flag and a comma',
+              "pytest -m \"docker(mode='\"'-m'\"', x='{S}')\"\n",
+              ('pytest', '-m', "docker(mode='-m', x='{S}')"), ()),
+    ShellCase('a keyword value spanning a newline, then a name',
+              "pytest -m \"docker(mode='x\n') or {S}\"\n",
+              ('pytest', '-m', "docker(mode='x\n') or {S}"), ('{S}',)),
+    ShellCase('a keyword value spanning a newline that holds the flag and a name',
+              "pytest -m \"docker(mode='a\n-m {F}')\"\n",
+              ('pytest', '-m', "docker(mode='a\n-m {F}')"), ()),
+    ShellCase('a double-quoted keyword value spanning a newline inside single quotes',
+              "pytest -m 'nightly and not docker(mode=\"\n\") and not {F}'\n",
+              ('pytest', '-m', 'nightly and not docker(mode="\n") and not {F}'), ('{F}',)),
     ShellCase('an active lane',
               'pytest -m docker\n',
               ('pytest', '-m', 'docker'), ()),
