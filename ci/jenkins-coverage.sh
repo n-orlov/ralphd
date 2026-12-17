@@ -12,8 +12,10 @@
 # It then checks the areas against the rise-only floor (ci/coverage_floor.py check, ci/coverage-floor.json):
 # a measurement more than 0.1 pp below its floor, or a floor file that lowers a number against
 # origin/main's copy (fetched here, written to coverage/base-floor.json), fails the step. A build
-# limited by ONLY_STAGES, or one with no data, skips the measurement and says so; the comparison
-# with origin/main's copy runs either way (with no data, in a container that runs only the check).
+# limited by ONLY_STAGES (one that names a stage; a selector of separators only is a full gate, as
+# in the Jenkinsfile) skips the measurement and says so; the comparison with origin/main's copy
+# runs either way. A build that is not limited and has no shard data fails the step (the check names
+# the missing measurement), in a container that runs only the check.
 # An EXTENDED build's step ends with the computed risky check (ci/risky_computed.py): the gate shards'
 # data and the extended shards' (`-ext-` in the shard id) are combined apart, and a source file
 # whose union-covered lines mostly ran in the extended data alone, and that ci/risky-paths does not
@@ -25,9 +27,9 @@
 # the data files name (relative to each shard's checkout, ci/coveragerc) are the build's own. The
 # script makes coverage/ writable for that uid, and the wrapper's umask 0 leaves what the
 # container writes deletable by the agent. With no data file there is nothing to combine: the step
-# says so and runs only the floor check, which skips the measurement and still compares the floor
-# file with the base. A data file that does not combine fails it. The coverage package
-# comes from the wheelhouse ($WHEELHOUSE, ci/jenkins-wheelhouse.sh locate), never an index.
+# says so and runs only the floor check, which still compares the floor file with the base and
+# fails a full gate for the missing measurement (ONLY_STAGES skips it, saying so). A data file that
+# does not combine fails it. The coverage package comes from the wheelhouse ($WHEELHOUSE, ci/jenkins-wheelhouse.sh locate), never an index.
 #
 # POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md).
 set -eu
@@ -75,8 +77,9 @@ chmod a+rwx coverage/gate coverage/extended
 chmod a+r coverage/.coverage.* coverage/gate/.coverage.* coverage/extended/.coverage.* coverage/base-floor.json 2>/dev/null || true
 
 if [ "$count" -eq 0 ]; then
-  # Nothing to combine and no coverage/areas.json: the check skips the measurement, says so and
-  # compares the floor file with the base. ci/coverage_floor.py needs only the image's python.
+  # Nothing to combine and no coverage/areas.json: the check compares the floor file with the base
+  # and fails a full gate for the missing measurement; an ONLY_STAGES build skips it, saying so.
+  # ci/coverage_floor.py needs only the image's python.
   echo "coverage: no shard left a coverage data file"
   "$here/ci/jenkins-step.sh" coverage-floor "$image" -e ONLY_STAGES -- sh -euc '
     python ci/coverage_floor.py check --areas coverage/areas.json --floor ci/coverage-floor.json --base coverage/base-floor.json --only-stages "${ONLY_STAGES:-}"
@@ -103,7 +106,9 @@ echo "coverage: combining $count per-shard data files"
   # Skipped, saying so, for a build with no extended data or one limited by ONLY_STAGES.
   ext=$(ls coverage/extended/.coverage.* 2>/dev/null | wc -l)
   echo "risky-computed: $(ls -A coverage/gate coverage/extended 2>/dev/null | grep -c "^.coverage\.") shard data files, $ext of them extended shards"
-  if [ -n "${ONLY_STAGES:-}" ]; then
+  # Limited or not is decided by the floor check, which reads ONLY_STAGES as the Jenkinsfile does
+  # (splitWords): a selector of separators only names no stage, so the build ran the full gate and is checked.
+  if /tmp/covenv/bin/python ci/coverage_floor.py stages --only-stages "${ONLY_STAGES:-}" >/dev/null; then
     echo "risky-computed: skipped, the build ran only some stages (ONLY_STAGES)"
   elif [ "$ext" -eq 0 ]; then
     echo "risky-computed: skipped, no extended shard left a coverage data file (not an EXTENDED build)"

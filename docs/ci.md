@@ -241,7 +241,7 @@ Agent labels come from parameters, never from a literal in a `node()`:
 | `HEAVY_LABEL` | empty (`RALPHD_CI_HEAVY_LABEL`) | the agents the `heavy` shards run on; empty keeps the label the shard had without classes, by its kind and placement as for the two rows above (a heavy unit or component shard still takes `GATE_WORKER_LABEL` too) |
 | `MUTATION_LABEL` | empty (`RALPHD_CI_MUTATION_LABEL`) | the agents the `mutation` shards run on; empty means the heavy class's label: `HEAVY_LABEL`, else the label the extended shards ask for. The gate has no mutation shard: `ralphd/mutation` reads the same setting |
 | `EXTENDED_L2_LOCK` | on | whether an extended shard whose modules build an L2 stack takes the per-node `ralphd-l2-<node>` lock; off lets such shards share a node, which only a node with the memory for it should do |
-| `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. With `ARM64_AGENT_LABEL` set, `arm64-image` runs only the arm64 image build, `arm64-worker` only the arm64 worker, and the `arm64` group or an empty selection on a full-matrix build runs both; with the label empty neither runs. A token no stage answers to fails the build in Prepare; empty is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
+| `ONLY_STAGES` | empty | run only these stages (Prepare always runs): shard ids (`e2e-ext-03`, `unit-02`), selections (`unit`, `component`, `e2e-gate`, `e2e-ext`, `browser-ext`), lane ids (`lint`, `browser-gate`), `arm64-image`, `arm64-worker`, or the groups `gate`, `extended`, `arm64`, `risky`. Naming an extended or arm64 stage turns the full matrix on. With `ARM64_AGENT_LABEL` set, `arm64-image` runs only the arm64 image build, `arm64-worker` only the arm64 worker, and the `arm64` group or an empty selection on a full-matrix build runs both; with the label empty neither runs. A token no stage answers to fails the build in Prepare; empty, or separators only (`" , , "`), is every stage the build runs anyway. A push build carries no parameters, so it is unchanged |
 | `ARM64_AGENT_LABEL` | empty | the arm64 image build and the arm64 worker; empty means no arm64 checks |
 | `AGENT_WAIT_SCALE` | `1` | the scale of the tests' event-wait bound (60 s times it) on the agents `AGENT_LABEL` selects: one value per agent class, `1` for a fast agent (its bound is never above 60 s), a larger value for a slower class; anything but a positive plain number is `1` |
 | `GATE_WORKER_WAIT_SCALE` | empty | the same scale for any shard or lane, gate or extended, whose node matches `GATE_WORKER_LABEL` (the scale belongs to the agent, not the stage); empty means the site's `RALPHD_CI_GATE_WORKER_WAIT_SCALE`, else the scale the extended agents' class gets |
@@ -1127,6 +1127,73 @@ unless it is a test failure, except a node block that fails because the tools re
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
 block that passes only on its second try is listed in the build's log with them.
 
+**A node the mutation build keeps out.** A node whose try failed `ci/node-health` (reason `health-check-failed`),
+whose agent was lost (`agent-lost`) or that could not even run the classifier afterwards joins the build's
+exclusion list (`excludedNodes`, `excludeNode`), once, with the stage and the first reason. Whether an agent was
+lost is Jenkins' own judgement: a node removed under a running block interrupts it the way an abort does, with a
+cause a sandboxed pipeline cannot read, so every node request runs inside `judgedAgentLoss`, where the `retry`
+step's `agent()` condition tells a removed node, an agent gone offline or a closed channel from an abort, a
+timeout or a failFast. The step never runs the block twice: the block fails with `ralphd agent-lost:`, and the try
+is an `agent-lost` infrastructure failure, run again on another node, never an `aborted` one. The list holds for
+the rest of the build, not only for the retry of the shard that failed: every later request of the build asks
+without the excluded nodes. A shard's request (`shardNode`) reads the list when it asks, after it has waited its
+turn (`freeShardLabel`), so a shard that was queued when the node failed asks without it; a request already
+queued asks again when a node is excluded (the same trigger as a released node), and a node it was given that was
+excluded since is left at once. Every other request, Validate's, Prepare's, Merge's and the `post` step's record
+(`keptOutNode`), asks for its label minus the excluded nodes too. A lost agent counts in whichever stage it
+happens: Validate, Merge and the record are no `twoTries` blocks, so each runs through `keptOutBlock`, which takes
+a block whose agent Jenkins lost for a failed try like a shard's (recorded as `agent-lost`, its node excluded) and
+runs the block once more from the start, outside the exclusions; a second lost agent is recorded too and fails
+the block. Any other failure of either try (a failed step, a refused request, an abort or a bound that ran out) is
+recorded before its error goes on, with its node, its try, its class and its reason, and is not run again.
+An agent lost while a helper that logs its own errors runs on the block's node (the cleanups `cleanJobWorkspace`
+and a shard's `cleanShard`, the Docker Hub login, the dependency-cache health check) is the same lost agent. What
+counts as a lost agent is the `agent()` condition's to say, never a list of exception classes kept in the
+pipeline: `agentTakes` asks the condition about the error and each of its causes (`lostAgentIn`), so an agent
+gone offline, a closed channel, an end of stream, a removed node or a node context the block no longer has all
+count. `passOnAgentOrAbort` hands the one the condition took on as the failure of the block, where
+`judgedAgentLoss` takes it, so it is recorded as `agent-lost`, its node is excluded and the block runs again,
+whether the block's body passed or not. An ordinary error of such a helper (a file system that cannot be emptied,
+a script that fails, a registry that refuses the login) is logged and the build goes on: it fails no block and
+excludes no node. When the exclusions leave nothing placed within
+`RETRY_AGENT_MINUTES` (for a shard counted, as the second try's placement bound is, only while the build runs no
+other shard), the request is withdrawn (`nodeWithin` for the others) and the block asks for the plain label once,
+so a build never waits on a label its own exclusions emptied. Other infrastructure failures (a full disk, a
+memory stall, the disk budget) keep out only the node of their own retry.
+
+**Every failed try is recorded.** Every try of a node block runs through one helper, `recordedTry`: `twoTries`'
+two tries of Prepare and the shards, and `keptOutBlock`'s of Validate, Merge and the record. Whatever a try fails
+with, in its body, on its node or in its node request, `recordedTry` records it (`recordFailedTry`) before the
+error goes on. That record holds the node, the try, the class and the reason, and the node joins the build's
+exclusions when the reason names it. A helper on the node that logs its own errors (the cleanups, the Docker Hub
+login, the dependency-cache health check) hands a lost agent on, so the lost agent ends the try there too.
+`twoTries` puts each failed try in `failedTries` with its class and reason,
+whether or not the block ran again and whether or not the second try passed: the class is the classifier's
+(`infrastructure` or `test`), `infrastructure` with reason `agent-lost` for a try whose agent Jenkins lost,
+`refused` for a request the tools refused, or `aborted` for an abort or a bound that ran out; `keptOutBlock`
+puts every failed try of Validate, Merge or the record there the same way: a lost agent as above, and any other
+failure with class `failed` (reason `block-failed`: the block failed on its node for a reason other than its
+agent), `refused` or `aborted`, none of which excludes its node. A second try names its node in the first try's
+line as soon as it holds it, and takes it back if it fails. The pipeline's `post` step
+(`reportRetries`) runs whatever stage ended the build, so a shard that fails the build in Shards is on the record
+too. It writes `retried.tsv` first, one tab-separated line per failed try (the stage, the node it failed on, the
+node the block then passed on, empty when it was not run again or failed again, the error, the class, the reason,
+the try (1 or 2) and `excluded` when that node joined the exclusion list), archives it with the build's other
+results, and then names the failed tries, each excluded node with its stage and reason, and each block that passed
+only on its second try in the build's log, description and summary. A record whose own agent was lost is a line of
+the file it then writes on another node, and of the report. A try of the record can also fail after the file it
+archived was written (its cleanup loses the agent once the archive is done) or before any file was archived (the
+archive itself fails). The archived file then differs from the record of every failed try (`recordArchived`
+against `retriedLines`), so the record is published once more as `record-again` (`publishRecord`). That request
+keeps out every node a try of the record or of `record-again` failed on, as well as the build's exclusions. It
+joins none of them to the exclusions and falls back to the plain label as the other requests do. The file it
+archives holds every failed try before it, the record's own included. A `record-again` that fails in turn leaves
+the archived file short again, so the record is published once more for as long as the file is short and the last
+publication failed on a node no earlier one kept out (`recordMayPublishAgain`). Each node of the label fails it at
+most once, so the publications end. They also stop after an abort, or a publication that ran past its bound. A
+`record-again` runs no test and is not a second try of a failed block. The failure of the last publication is in
+the build's log, description and summary only, because no file can hold the failure of its own publication.
+
 A try names its node before anything else runs on it, so a checkout that fails there (a workspace an earlier
 build left that Jenkins' own clean cannot empty, such as a directory a test made unreadable) is retried on
 another node like any other infrastructure failure. Before the checkout, a node whose workspace is not empty
@@ -1431,10 +1498,15 @@ wheelhouse mounted read-only.
   `origin/main` as the base (`coverage/base-floor.json`); a floor file that lowers or drops a
   number against it fails, naming the area. With no `origin/main`, or none that carries a
   floor file, nothing is compared and the log says so. The measurement is skipped, with the
-  reason in the log and a pass, when the coverage step produced no data or the build ran with
-  `ONLY_STAGES` (it measured only some shards); the comparison with the base still runs (with no
-  shard data the step fetches main all the same and runs only the check, in the same image as the
-  lane uid). To
+  reason in the log, only when the build ran with an `ONLY_STAGES` that names a stage (it
+  measured only some shards); the comparison with the base still runs, so a limited build cannot
+  lower a floor. The step reads `ONLY_STAGES` as the Jenkinsfile does (split on commas and
+  whitespace, empty pieces dropped; `ci/coverage_floor.py stages` prints the names), so a value of
+  separators only, such as `" , , "`, names no stage and is a full build. A full build
+  (no `ONLY_STAGES`, a blank one, or one of separators only) that has no shard coverage data is not a pass: the step
+  fails with `FAIL no measurement: the coverage step produced no data`, as it does for a floor
+  not met, because a floor nothing measured is a floor nothing held. With no shard data the step
+  fetches main all the same and runs only the check, in the same image as the lane uid. To
   raise the floor, take `coverage/areas.json` of a green gate build and run
   `ci/coverage_floor.py raise --areas <that file>`: each number moves up to the measurement
   when the measurement is higher and stays when it is lower, and an area the file lacks is
@@ -1539,7 +1611,7 @@ tests, not in ci/risky-paths` for each such file and exit 1, which fails the cov
 turns unstable) after the floor check has also run. The fix is a line in the table, under the kind
 the file belongs to. A file the gate mostly covers, or one the table already lists, passes. The check
 is skipped, with the reason in the log, for a build with no extended data (a plain gate build) or one
-limited by `ONLY_STAGES`, and exits 2 (a usage problem, not a verdict) for a data file it cannot
+limited by an `ONLY_STAGES` that names a stage (one of separators only is a full build, and is checked), and exits 2 (a usage problem, not a verdict) for a data file it cannot
 read. `tests/component/docs/test_risky_computed.py` holds it over planted gate and extended data
 files and a planted table: an extended-mainly file absent from the table fails naming it, the same
 file listed passes, a file the gate mostly covers passes, and the half boundary.

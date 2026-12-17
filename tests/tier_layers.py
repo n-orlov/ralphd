@@ -16,6 +16,7 @@ Two facts live here and nowhere else:
 from __future__ import annotations
 
 import ast
+import configparser
 import functools
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -450,14 +452,18 @@ def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[in
 # `-m` selection annotated "outside the lanes" (on its own line or the line above) excludes every
 # lane marker, so a recipe that calls `not docker and not browser` everything outside the lanes,
 # while it still collects the `nightly` nodes, is named.
+#
+# A selection is found by decoding first and matching second: a shell script is read whole into the
+# commands bash makes of it (a quote spans lines, touching quoted fragments are one word), any other
+# file's logical lines are split into the words bash makes of each (continuations joined, quotes and
+# `$'...'` resolved) and into its comma-separated argv lists of literals, the `-m` option and
+# its value are looked for among those decoded words only, and the value is read as the pytest mark
+# expression it is, so a retired name counts only where it names a marker (`docker(mode='fast')`
+# names `docker`; `mode` and `'fast'` are a keyword and its value). No pattern is matched against
+# the raw text of a line to decide whether it holds an option.
 
 RETIRED_TIERS = ("smoke", "fast")
 _TIER_NAMES = "|".join(RETIRED_TIERS)
-# The `-m` flag as a separate word, followed by a space, an equals sign or the next element of an
-# argv list: the marker expression is the run of words, parentheses and spaces after it, and either
-# retired name as a word in that run is a selection.
-_TIER_SELECTOR = re.compile(
-    r"""(?<![\w-])-m(?:["']?\s*,\s*["']?|=|\s+)["']?(?P<expr>[\w() ]+)""")
 _TIER_DECLARATIONS = (
     re.compile(rf"\bmark\.({_TIER_NAMES})\b"),
     re.compile(rf"(?m)^[ \t]*[\"']?({_TIER_NAMES})[\"']?[ \t]*:[ \t]"),
@@ -465,6 +471,14 @@ _TIER_DECLARATIONS = (
     re.compile(rf"[\"']markers[\"']\s*,\s*[\"']({_TIER_NAMES})\b"),
     re.compile(rf"markers\s*=\s*\[?\s*[\"']({_TIER_NAMES})\b"),
 )
+# A marker entry as pytest reads it: `<name>` or `<name>: <description>`, in any position of the
+# `markers` list (an array of strings, or an ini value with one entry per indented line).
+_TIER_ENTRY = re.compile(rf"^\s*({_TIER_NAMES})\s*(?::|$)")
+# The `markers` key, bare or quoted (a TOML key may be `"markers"` or `'markers'`, alone or as the
+# last part of a dotted key), before an array value or an ini / TOML string value.
+_MARKERS_ARRAY = re.compile(r"""\bmarkers["']?\s*[=:]\s*\[""")
+_MARKERS_INI = re.compile(
+    r"""(?m)^[ \t]*(?:(?:[\w-]+|"[^"\n]*"|'[^'\n]*')[ \t]*\.[ \t]*)*["']?markers["']?[ \t]*[=:][ \t]*""")
 _OUTSIDE_THE_LANES = re.compile(r"\boutside\s+the\s+lanes\b", re.IGNORECASE)
 _TIER_SCAN_LIMIT = 2_000_000
 RETIRED_TIER_EXEMPT_PREFIXES = ("docs/prds/",)
@@ -501,30 +515,936 @@ def retired_tier_problems(root: Path) -> list[str]:
         except (OSError, UnicodeDecodeError):
             continue
         annotated = bool(_OUTSIDE_THE_LANES.search(text))
-        carried = False  # an annotation on a line of its own covers the next line's selection
-        for number, line in enumerate(text.splitlines(), 1):
+        shell = is_shell_script(rel, text)
+        commands = _script_problems(rel, text, annotated) if shell else {}
+        carried = False  # an annotation on a line of its own covers the next logical line's selection
+        reported: set[int] = set()
+        for number, readings in _logical_lines(text):
+            line = readings[0]
             outside = annotated and (carried or bool(_OUTSIDE_THE_LANES.search(line)))
             lane_selection = False
-            for match in _TIER_SELECTOR.finditer(line):
-                expr = match.group("expr")
-                names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", expr)))
-                if names:
-                    problems.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
-                                    "(-m): select by layer, area or lane marker")
-                if not re.search(rf"\b({'|'.join(LANE_MARKERS)})\b", expr):
-                    continue  # `python -m pytest`, a layer or an area: not a lane selection
-                lane_selection = True
-                kept = [lane for lane in LANE_MARKERS if not re.search(rf"\bnot\s+{lane}\b", expr)]
-                if outside and kept:
-                    problems.append(f"{rel}:{number}: an 'outside the lanes' selection (-m) keeps the "
-                                    f"{'/'.join(kept)} lane: exclude {' and '.join(LANE_MARKERS)}")
+            named: list[str] = commands.pop(number, [])  # once each, whatever reading found them
+            for reading in readings:
+                if not shell:  # a script's selections are its commands', read whole above
+                    words = _shell_words(reading)
+                    for expr in _line_expressions(reading, words):
+                        extra, lane = _expression_problems(rel, number, expr, outside)
+                        named += extra
+                        lane_selection = lane_selection or lane
+                    for names in _override_declarations(words):
+                        named.append(f"{rel}:{number}: declares the retired {names} marker")
+                for declaration in _TIER_DECLARATIONS:
+                    found = declaration.search(reading)
+                    if found:
+                        named.append(f"{rel}:{number}: declares the retired {found.group(1)} marker")
+                        break
             carried = annotated and bool(_OUTSIDE_THE_LANES.search(line)) and not lane_selection
-            for declaration in _TIER_DECLARATIONS:
-                found = declaration.search(line)
-                if found:
-                    problems.append(f"{rel}:{number}: declares the retired {found.group(1)} marker")
-                    break
+            unique = list(dict.fromkeys(named))
+            if any("the retired" in problem for problem in unique):
+                reported.add(number)
+            problems.extend(unique)
+        for number, named in sorted(commands.items()):
+            reported.add(number)
+            problems.extend(dict.fromkeys(named))
+        for match in () if shell else _WRAPPED_ARGV.finditer(text):
+            names = _retired_names(_ansi_c(match.group("expr")))
+            number = text.count("\n", 0, match.start()) + 1
+            if names and number not in reported:
+                problems.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
+                                "(-m): select by layer, area or lane marker")
+        for number, name in _declared_marker_entries(text):
+            if number not in reported:
+                problems.append(f"{rel}:{number}: declares the retired {name} marker")
+                reported.add(number)
+        problems.extend(_parsed_problems(rel, text, [p for p in problems if p.startswith(f"{rel}:")]))
     return problems
+
+
+def _expression_problems(rel: str, number: int, expr: str, outside: bool) -> tuple[list[str], bool]:
+    """The problems of one `-m` expression at line `number`, and whether it selects by a lane: a
+    retired name it references as a marker, and, `outside` the lanes, a lane it keeps."""
+    named: list[str] = []
+    names = _retired_names(expr)
+    if names:
+        named.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
+                     "(-m): select by layer, area or lane marker")
+    references = _marker_references(expr)
+    if not any(name in LANE_MARKERS for name, _ in references):
+        return named, False  # `python -m pytest`, a layer or an area: not a lane selection
+    excluded = {name for name, negated in references if negated}
+    kept = [lane for lane in LANE_MARKERS if lane not in excluded]
+    if outside and kept:
+        named.append(f"{rel}:{number}: an 'outside the lanes' selection (-m) keeps the "
+                     f"{'/'.join(kept)} lane: exclude {' and '.join(LANE_MARKERS)}")
+    return named, True
+
+
+def _script_problems(rel: str, text: str, annotated: bool) -> dict[int, list[str]]:
+    """The problems of a shell script's commands, read whole as bash reads the script, by the line
+    each command starts on: its `-m` selections and its `-o markers=...` registrations. An
+    'outside the lanes' annotation covers a command on its lines, or the next command when the
+    annotation's line holds no lane selection."""
+    rows = text.split("\n")
+
+    def annotation(number: int) -> bool:
+        return annotated and 0 < number <= len(rows) and bool(_OUTSIDE_THE_LANES.search(rows[number - 1]))
+
+    found: dict[int, list[str]] = {}
+    lane_lines: set[int] = set()
+    for first, last, words in _shell_commands(text):
+        outside = any(annotation(number) for number in range(first, last + 1)) \
+            or (annotation(first - 1) and first - 1 not in lane_lines)
+        for expr in _argv_expressions(words):
+            named, lane = _expression_problems(rel, first, expr, outside)
+            found.setdefault(first, []).extend(named)
+            if lane:
+                lane_lines.update(range(first, last + 1))
+        for names in _override_declarations(words):
+            found.setdefault(first, []).append(f"{rel}:{first}: declares the retired {names} marker")
+    return {number: named for number, named in found.items() if named}
+
+
+# --- reading a file as the tool that runs it does -------------------------------
+# The line readings above find a retired name as text. A tool reads more than text: bash removes
+# quotes and joins the pieces of a word (`'fa'"st"` is one word, `fast`), pytest's short options
+# combine (`-qm <expr>`), TOML and ini files have string syntaxes of their own (`"""..."""`,
+# `'''...'''`, `\uXXXX` escapes, inline tables) and Python joins adjacent string literals. So each
+# logical line is also split into shell words, and a TOML, ini/cfg or Python file is also parsed
+# by the same parser its tool uses, and the guard asks what pytest would receive: the `-m`
+# argument, and the name pytest registers for each `markers` entry
+# (`entry.split(":")[0].split("(")[0].strip()`, after pytest splits a string value into lines).
+
+_OPERATOR_CHARS = frozenset(";&|<>()")
+# pytest's short options that take no value, so `-q`, `-v`, ... may stand before `m` in one word
+_FLAG_LETTERS = "qvxslhV"
+_SHORT_M = re.compile(rf"^-[{_FLAG_LETTERS}]*m(?P<attached>.*)$", re.DOTALL)
+_ANSI_C = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+           "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansi_c(body: str) -> str:
+    """The value of a bash `$'...'` string body."""
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char != "\\" or i + 1 >= len(body):
+            out.append(char)
+            i += 1
+            continue
+        nxt = body[i + 1]
+        if nxt in _ANSI_C:
+            out.append(_ANSI_C[nxt])
+            i += 2
+            continue
+        width = {"x": 2, "u": 4, "U": 8}.get(nxt)
+        if width:
+            digits = re.match(rf"[0-9a-fA-F]{{1,{width}}}", body[i + 2:])
+            if digits:
+                out.append(chr(int(digits.group(0), 16)))
+                i += 2 + len(digits.group(0))
+                continue
+        octal = re.match(r"[0-7]{1,3}", body[i + 1:])
+        if octal:
+            out.append(chr(int(octal.group(0), 8) & 0xFF))
+            i += 1 + len(octal.group(0))
+            continue
+        out.append(char + nxt)
+        i += 2
+    return "".join(out)
+
+
+# One token of a shell line: the whitespace and control operators that end a word, or a piece that
+# joins the word it touches (a backslash escape, a single-quoted, `$'...'`-quoted or double-quoted
+# string, or a run of plain characters). An unterminated quote runs to the end of the line.
+_SHELL_TOKEN = re.compile(
+    r"""(?P<sep>[ \t\n;&|<>()]+)"""
+    r"""|\\(?P<esc>.?)"""
+    r"""|'(?P<sq>[^']*)'?"""
+    r"""|\$'(?P<ansi>(?:[^'\\]|\\.)*)(?P<ansi_tail>\\?)'?"""
+    r"""|\$?"(?P<dq>(?:[^"\\]|\\.)*)(?P<dq_tail>\\?)"?"""
+    r"""|(?P<plain>[^ \t\n;&|<>()\\'"$]+)"""
+    r"""|(?P<dollar>\$)""", re.DOTALL)
+_DOUBLE_QUOTE_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _double_quoted(body: str) -> str:
+    """The value of a bash double-quoted string body: a backslash before `$`, a backtick, `"` or a
+    backslash is dropped, a backslash-newline vanishes, any other backslash stays."""
+    def unescape(match: re.Match[str]) -> str:
+        char = match.group(1)
+        if char in '$`"\\':
+            return char
+        return "" if char == "\n" else match.group(0)
+    return _DOUBLE_QUOTE_ESCAPE.sub(unescape, body)
+
+
+def _shell_words(line: str) -> list[str]:
+    """The words bash makes of `line` after quote removal: whitespace and the control operators
+    end a word, a quoted or escaped piece joins the word it touches, `$'...'` is decoded, and an
+    unterminated quote runs to the end of the line."""
+    words: list[str] = []
+    word: list[str] = []
+    started = False
+    for match in _SHELL_TOKEN.finditer(line):
+        kind = match.lastgroup
+        if kind == "sep":
+            if started:
+                words.append("".join(word))
+            word, started = [], False
+            continue
+        started = True
+        if kind == "plain":
+            word.append(match.group("plain"))
+        elif kind == "esc":
+            if match.group("esc") not in ("", "\n"):
+                word.append(match.group("esc"))
+        elif kind == "sq":
+            word.append(match.group("sq"))
+        elif kind in ("ansi", "ansi_tail"):
+            word.append(_ansi_c(match.group("ansi") + match.group("ansi_tail")))
+        elif kind in ("dq", "dq_tail"):
+            word.append(_double_quoted(match.group("dq")) + match.group("dq_tail"))
+        else:
+            word.append("$")
+    if started:
+        words.append("".join(word))
+    return words
+
+
+# A shell script is read whole, as bash reads it, not line by line: a quoted string runs over as
+# many lines as it spans, quoted fragments that touch are one word, an unquoted newline, `;`, `&`,
+# `|`, `(` or `)` ends a command, and a backslash-newline outside single quotes vanishes. A
+# comment, a here-document's body, a `$(...)` or backtick substitution (also inside double quotes)
+# and the script of `<shell> -c` or `eval` are read as scripts of their own.
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_SHEBANG = re.compile(r"^#![ \t]*\S*?(?:/env[ \t]+(?:-\S+[ \t]+)*)?(?:\S*/)?(?:ba|da|z|k)?sh(?=\s|$)")
+_SHELL_SUFFIXES = (".sh", ".bash")
+_HEREDOC = re.compile(r"""<<(?P<strip>-?)[ \t]*(?:'(?P<sq>[^'\n]*)'|"(?P<dq>[^"\n]*)"|\\?(?P<bare>[^\s;&|<>()'"]+))""")
+_SHELL_OPTION_C = re.compile(r"^-[a-zA-Z]*c[a-zA-Z]*$")
+_SHELL_DEPTH = 4
+
+
+def is_shell_script(rel: str, text: str) -> bool:
+    """A file bash (or another POSIX shell) runs: a `.sh`/`.bash` name, or a shell `#!` line."""
+    return rel.endswith(_SHELL_SUFFIXES) or bool(_SHEBANG.match(text))
+
+
+def _quoted_end(text: str, at: int, quote: str, escapes: bool = True) -> int:
+    """The offset of the `quote` that closes the string whose body starts at `at` (with `escapes`,
+    a backslash escapes the next character, as in a double-quoted, `$'...'` or backtick body); the
+    end of the text when the string is not closed."""
+    i = at
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and escapes:
+            i += 2
+            continue
+        if char == quote:
+            return i
+        i += 1
+    return len(text)
+
+
+def _word_start(text: str, at: int, origin: int) -> bool:
+    """Whether the character at `at` begins a word, so a `#` there starts a comment."""
+    return at == origin or text[at - 1] in " \t\n;&|()"
+
+
+def _paren_end(text: str, at: int) -> int:
+    """The offset of the `)` that closes the `$(` whose script starts at `at`, read as bash reads
+    a script: a quoted string, an escaped character, a comment and a nested substitution cannot
+    close it. The end of the text when nothing closes it."""
+    depth, i, n = 1, at, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\":
+            i += 2
+        elif char == "'":
+            i = _quoted_end(text, i + 1, "'", escapes=False) + 1
+        elif char == "$" and text.startswith("'", i + 1):
+            i = _quoted_end(text, i + 2, "'") + 1
+        elif char == '"':
+            i = _double_quoted_end(text, i + 1)[0] + 1
+        elif char == "`":
+            i = _quoted_end(text, i + 1, "`") + 1
+        elif char == "#" and _word_start(text, i, at):
+            close = text.find("\n", i)
+            i = n if close < 0 else close
+        elif char == "(":
+            depth += 1
+            i += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+            i += 1
+        else:
+            i += 1
+    return n
+
+
+def _double_quoted_end(text: str, at: int) -> tuple[int, list[tuple[str, int, int]]]:
+    """The offset of the `"` that closes the double-quoted string whose body starts at `at`, and
+    the command substitutions bash runs inside it, as (opener, script start, script end): a
+    `$(...)` or a backtick piece. An escaped dollar sign or backtick opens nothing, a `$((...))` is
+    arithmetic, and a quote inside a substitution belongs to the substitution's script."""
+    found: list[tuple[str, int, int]] = []
+    i, n = at, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\":
+            i += 2
+        elif char == '"':
+            return i, found
+        elif char == "`":
+            close = _quoted_end(text, i + 1, "`")
+            found.append(("`", i + 1, close))
+            i = close + 1
+        elif char == "$" and text.startswith("((", i + 1):
+            i = _paren_end(text, i + 2) + 1
+        elif char == "$" and text.startswith("(", i + 1):
+            close = _paren_end(text, i + 2)
+            found.append(("$(", i + 2, close))
+            i = close + 1
+        elif char == "$" and text.startswith("{", i + 1):
+            close = text.find("}", i + 2)
+            i = n if close < 0 else close + 1
+        else:
+            i += 1
+    return n, found
+
+
+_BACKTICK_ESCAPE = re.compile(r"\\([$`\\])")
+
+
+def _backtick_script(body: str) -> str:
+    """The script a backtick substitution runs: a backslash before `$`, a backtick or a backslash
+    is dropped first."""
+    return _BACKTICK_ESCAPE.sub(r"\1", body)
+
+
+_ECHO_OPTIONS = re.compile(r"^-[neE]+$")
+_PRINTF_CONVERSION = re.compile(r"(%.?)", re.DOTALL)
+
+
+def _printf_output(args: list[str]) -> str | None:
+    """What bash's `printf` prints for `args` when its format holds only `%s`, `%d`/`%i` of whole
+    numbers, `%%`, plain text and backslash escapes: the format is reused until the arguments are
+    used up. None for anything else."""
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args or (args[0].startswith("-") and args[0] != "-") or re.search(r"\\c|\\$", args[0]):
+        return None
+    pieces, rest = _PRINTF_CONVERSION.split(args[0]), args[1:]
+    out: list[str] = []
+    while True:
+        used = 0
+        for k, piece in enumerate(pieces):
+            if k % 2 == 0:
+                out.append(_ansi_c(piece))
+            elif piece == "%%":
+                out.append("%")
+            else:
+                value = rest[used] if used < len(rest) else ""
+                used += 1
+                if piece in ("%d", "%i"):
+                    if not re.fullmatch(r"[+-]?\d*", value):
+                        return None
+                    value = str(int(value or "0"))
+                elif piece != "%s":
+                    return None
+                out.append(value)
+        rest = rest[used:]
+        if not used or not rest:
+            return "".join(out)
+
+
+def _substitution_output(script: str) -> str | None:
+    """The text a command substitution yields, trailing newlines removed, when its script is one
+    `printf` or `echo` command of literal words (no expansion bash would make at run time); None
+    when only running the script would tell."""
+    if "`" in script or re.search(r"\$(?!')", script):
+        return None
+    commands = _shell_commands(script, depth=_SHELL_DEPTH)
+    if len(commands) != 1 or not commands[0][2]:
+        return None
+    head, *args = commands[0][2]
+    if head == "printf":
+        out = _printf_output(args)
+    elif head == "echo":
+        flags = 0
+        while flags < len(args) and _ECHO_OPTIONS.match(args[flags]):
+            flags += 1
+        out = None if any("e" in flag for flag in args[:flags]) and any("\\" in a for a in args[flags:]) \
+            else " ".join(args[flags:])
+    else:
+        return None
+    return None if out is None else out.rstrip("\n")
+
+
+def _shell_commands(text: str, first_line: int = 1, depth: int = 0) -> list[tuple[int, int, list[str]]]:
+    """(first line, last line, words) of every simple command bash reads from the script `text`,
+    the words after quote removal, in the order the commands start."""
+    commands: list[tuple[int, int, list[str]]] = []
+    nested: list[tuple[int, int, list[str]]] = []
+
+    def nest(script: str, line: int) -> None:
+        if depth < _SHELL_DEPTH and script.strip():
+            nested.extend(_shell_commands(script, line, depth + 1))
+
+    words: list[str] = []
+    word: list[str] = []
+    started = False
+    start = end = line = first_line
+    heredocs: list[tuple[str, bool]] = []
+    i, n = 0, len(text)
+
+    def end_word() -> None:
+        nonlocal word, started, end
+        if started:
+            words.append("".join(word))
+            end = line
+        word, started = [], False
+
+    def end_command() -> None:
+        nonlocal words
+        end_word()
+        if words:
+            commands.append((start, end, words))
+            for k, head in enumerate(words):
+                if head.rsplit("/", 1)[-1] == "eval":
+                    nest(" ".join(words[k + 1:]), start)
+                    break
+                if head.rsplit("/", 1)[-1] in _SHELLS:
+                    for j in range(k + 1, len(words) - 1):
+                        if _SHELL_OPTION_C.match(words[j]):
+                            nest(words[j + 1], start)
+                            break
+                    break
+        words = []
+
+    def begin() -> None:
+        nonlocal started, start
+        if not started:
+            started = True
+            if not words:
+                start = line
+
+    def substitute(opener: str, script_at: int, script_end: int, at_line: int) -> str | None:
+        """The text a command substitution puts in its word: the output of a script whose output
+        is known without running it, else None (the script is read as commands of its own)."""
+        script = text[script_at:script_end]
+        if opener == "`":
+            script = _backtick_script(script)
+        output = _substitution_output(script) if depth < _SHELL_DEPTH else None
+        if output is None:
+            nest(script, at_line)
+        return output
+
+    while i < n:
+        char = text[i]
+        if char == "\\":
+            if text.startswith("\n", i + 1):
+                line += 1
+                i += 2
+                continue
+            begin()
+            word.append(text[i + 1] if i + 1 < n else "\\")
+            i += 2
+        elif char == "'" or (char == "$" and text.startswith("'", i + 1)):
+            begin()
+            body_at = i + (1 if char == "'" else 2)
+            close = _quoted_end(text, body_at, "'", escapes=char != "'")
+            body = text[body_at:close]
+            word.append(body if char == "'" else _ansi_c(body))
+            line += body.count("\n")
+            i = close + 1
+        elif char == '"' or (char == "$" and text.startswith('"', i + 1)):
+            begin()
+            body_at = i + (1 if char == '"' else 2)
+            close, found = _double_quoted_end(text, body_at)
+            piece = body_at
+            for opener, script_at, script_end in found:
+                word.append(_double_quoted(text[piece:script_at - len(opener)]))
+                output = substitute(opener, script_at, script_end,
+                                    line + text.count("\n", body_at, script_at))
+                word.append(text[script_at - len(opener):script_end + 1] if output is None else output)
+                piece = min(script_end + 1, close)
+            word.append(_double_quoted(text[piece:close]))
+            line += text.count("\n", body_at, close)
+            i = close + 1
+        elif char == "`" or (char == "$" and text.startswith("(", i + 1)
+                             and not text.startswith("((", i + 1)):
+            opener = "`" if char == "`" else "$("
+            script_at = i + len(opener)
+            close = _quoted_end(text, script_at, "`") if char == "`" else _paren_end(text, script_at)
+            output = substitute(opener, script_at, close, line)
+            line += text.count("\n", i, close)
+            i = close + 1
+            if output is None:
+                begin()
+                word.append(text[script_at - len(opener):close + 1])
+            for piece in [] if output is None else re.split(r"([ \t\n]+)", output):
+                if piece and piece[0] in " \t\n":
+                    end_word()  # an unquoted substitution's output is split into words
+                elif piece:
+                    begin()
+                    word.append(piece)
+        elif char == "#" and not started:
+            close = text.find("\n", i)
+            close = n if close < 0 else close
+            nest(text[i + 1:close], line)
+            i = close
+        elif char in " \t":
+            end_word()
+            i += 1
+        elif char == "\n":
+            end_command()
+            line += 1
+            i += 1
+            for delimiter, strip in heredocs:
+                body: list[str] = []
+                body_line = line
+                while i < n:
+                    close = text.find("\n", i)
+                    close = n if close < 0 else close
+                    row = text[i:close]
+                    i = min(close + 1, n)
+                    line += 1
+                    if (row.lstrip("\t") if strip else row) == delimiter:
+                        break
+                    body.append(row)
+                nest("\n".join(body), body_line)  # a script bash runs (`bash <<EOF`) ...
+                for offset, row in enumerate(body):  # ... or text, whose quotes end with its lines
+                    nest(row, body_line + offset)
+            heredocs = []
+        elif char in ";&|()":
+            end_command()
+            i += 1
+        elif char == "<" and text.startswith("<<", i) and not text.startswith("<<<", i):
+            end_word()
+            found = _HEREDOC.match(text, i)
+            if found:
+                heredocs.append((found.group("sq") if found.group("sq") is not None
+                                 else found.group("dq") if found.group("dq") is not None
+                                 else found.group("bare"), bool(found.group("strip"))))
+                i = found.end()
+            else:
+                i += 2
+        elif char in "<>":
+            end_word()
+            i += 1
+        else:
+            begin()
+            word.append(char)
+            i += 1
+    end_command()
+    return sorted(commands + nested, key=lambda command: command[0])
+
+# A pytest mark expression (`-m`): `and`, `or`, `not`, parentheses, marker names and the matcher
+# form `name(kwarg=value, ...)`. A name is `(:?\w|:|\+|-|\.|\[|\]|\\|/)+` as pytest's own lexer reads
+# it; a quoted string is a keyword's value. Any other character ends nothing and names nothing.
+_MARK_TOKEN = re.compile(
+    r"""\s*(?:(?P<open>\()|(?P<close>\))|(?P<string>"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?)"""
+    r"""|(?P<name>(?:\w|:|\+|-|\.|\[|\]|\\|/)+)|(?P<other>.))""", re.DOTALL)
+_MARK_KEYWORDS = frozenset({"and", "or", "not"})
+
+
+def _marker_references(expr: str) -> list[tuple[str, bool]]:
+    """(name, negated) of each marker a mark expression names, in order: a name outside a matcher's
+    parentheses that is not `and`/`or`/`not`; negated when `not` stands right before it. What stands
+    inside `name(...)` is that matcher's keyword arguments, so the keywords and their values are not
+    marker references. An expression that does not parse is read as far as it goes: pytest refuses
+    it, but a retired name written in it is still a reference."""
+    tokens = [(m.lastgroup, m.group(m.lastgroup)) for m in _MARK_TOKEN.finditer(expr)
+              if m.lastgroup is not None and m.group(m.lastgroup).strip()]
+    found: list[tuple[str, bool]] = []
+    stack: list[str] = []  # "group" for a bare parenthesis, "call" for a matcher's arguments
+    previous = ""
+    for index, (kind, text) in enumerate(tokens):
+        if stack and stack[-1] == "call":
+            if kind == "open":
+                stack.append("call")
+            elif kind == "close":
+                stack.pop()
+        elif kind == "open":
+            stack.append("group")
+        elif kind == "close":
+            if stack:
+                stack.pop()
+        elif kind == "name" and text not in _MARK_KEYWORDS:
+            found.append((text, previous == "not"))
+            if index + 1 < len(tokens) and tokens[index + 1][0] == "open":
+                stack.append("call")
+                tokens[index + 1] = ("consumed", "(")
+        previous = text if kind == "name" else ""
+    return found
+
+
+def _retired_names(expr: str) -> list[str]:
+    """The retired tier names a mark expression names as markers, sorted and once each."""
+    return sorted({name for name, _ in _marker_references(expr) if name in RETIRED_TIERS})
+
+
+_MARKERS_OPTION = re.compile(r"^--markers(?:=(?P<value>.*))?$", re.DOTALL)
+
+
+def _argv_expressions(argv: list[str | None]) -> list[str]:
+    """The mark expression of each `-m` of an argv: `-m <expr>`, `-m<expr>`, `-m=<expr>`, the option
+    combined after pytest's value-less short flags (`-qm <expr>`, `-qm<expr>`), and `--markers`
+    (`--markers <expr>`, `--markers=<expr>`) read the same way. An element that is not a known
+    string (None) selects nothing."""
+    found: list[str] = []
+    for i, word in enumerate(argv):
+        if not word:
+            continue
+        word = word.lstrip("`")
+        if not word.startswith("-"):
+            continue  # an option word starts with a dash
+        long = _MARKERS_OPTION.match(word)
+        option = None if long else _SHORT_M.match(word)
+        if not (long or option):
+            continue
+        if long:
+            expr = long.group("value")
+        else:
+            expr = option.group("attached")
+            if expr.startswith("="):
+                expr = expr[1:]
+        if not expr:
+            expr = argv[i + 1] if i + 1 < len(argv) else None
+        if expr:
+            found.append(expr)
+    return found
+
+
+def _argv_selections(argv: list[str | None]) -> list[list[str]]:
+    """The retired names each `-m` of an argv selects (a mark expression read as pytest reads it)."""
+    return [names for names in (_retired_names(expr) for expr in _argv_expressions(argv)) if names]
+
+
+_LITERAL = re.compile(r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')""")
+
+
+def _literal_lists(line: str) -> list[list[str]]:
+    """The argv lists of a line in a list syntax (`["pytest", "-m", "<expr>"]`): runs of string
+    literals that commas separate, each literal with its escapes decoded. Words in such a list are
+    not bash words, so this is the decoding of that other syntax; literals that touch without a
+    comma (bash's quoted fragments of one word) are no list."""
+    lists: list[list[str]] = []
+    last = -1
+    for match in _LITERAL.finditer(line):
+        value = _ansi_c(match.group(0)[1:-1])
+        if lists and last >= 0 and _LIST_COMMA.fullmatch(line, last, match.start()):
+            lists[-1].append(value)
+        else:
+            lists.append([value])
+        last = match.end()
+    return lists
+
+
+_LIST_COMMA = re.compile(r"\s*,\s*")
+
+
+def _line_expressions(line: str, words: list[str] | None = None) -> list[str]:
+    """The mark expressions of `line`'s `-m` options, read from the words bash makes of the line
+    (`words`, when the caller has them) and from its argv lists of another syntax."""
+    if words is None:
+        words = _shell_words(line)
+    both = _argv_expressions(words)
+    for argv in _literal_lists(line):
+        both += _argv_expressions(argv)
+    return list(dict.fromkeys(both))
+
+
+_OVERRIDE_INI = re.compile(r"^(?:-o|--override-ini)(?P<value>.*)$", re.DOTALL)
+
+
+def _override_declarations(argv: list[str]) -> list[str]:
+    """The retired names an argv's `-o markers=...` / `--override-ini markers=...` registers."""
+    found: list[str] = []
+    for i, word in enumerate(argv):
+        word = word.lstrip("`")
+        option = _OVERRIDE_INI.match(word) if word.startswith("-") else None
+        if not option:
+            continue
+        value = option.group("value").lstrip("=")
+        if not value:
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+        key, _, entries = value.partition("=")
+        if key.strip() == "markers":
+            found.extend(name for name in _registered_names(entries) if name in RETIRED_TIERS)
+    return list(dict.fromkeys(found))
+
+
+# `"-m",` then, on a later line, the expression of an argv list that wraps between them. Neither
+# literal is on the line the other is, so the line readings cannot pair them.
+_WRAPPED_ARGV = re.compile(
+    r"""["']-m["']\s*,[^\S\n]*(?:\#[^\n]*)?\n\s*(?P<quote>["'])(?P<expr>(?:\\.|(?!(?P=quote))[^\n])*)(?P=quote)""")
+
+
+def _shell_selections(line: str) -> list[list[str]]:
+    """The retired names `line`'s `-m` options select, read as bash reads the line: every line is
+    decoded, whatever it looks like before decoding."""
+    return _argv_selections(_shell_words(line)) if len(line) > 1 else []  # a word of one character is no option
+
+
+def _registered_names(value: object) -> list[str]:
+    """The marker names pytest registers from a `markers` value: a list holds one entry per item,
+    a string one per non-blank line; each entry's name is what stands before `:` and `(`."""
+    if isinstance(value, str):
+        entries = [line.strip() for line in value.split("\n") if line.strip()]
+    elif isinstance(value, list):
+        entries = [item for item in value if isinstance(item, str)]
+    else:
+        return []
+    return [entry.split(":", 1)[0].split("(")[0].strip() for entry in entries]
+
+
+def _line_of(text: str, name: str, after: int) -> int:
+    """The line of the first whole-word `name` at or after offset `after` (else of `after`)."""
+    found = re.compile(rf"(?<![\w-]){name}(?![\w-])").search(text, after)
+    return text.count("\n", 0, found.start() if found else after) + 1
+
+
+def _toml_findings(text: str) -> tuple[list[tuple[int, int, list[str]]], list[tuple[int, str]]]:
+    """(selections, declarations) of a TOML file as tomllib reads it: every `markers` key, at any
+    depth (a table, a dotted key, an inline table), and every string or string array that passes
+    `-m` to pytest (`addopts`, which pytest shlex-splits when it is a string)."""
+    try:
+        document = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return [], []
+    keys = [m.start() for m in re.finditer(r"markers", text)]
+    after_key = keys[0] if keys else 0
+    first_m = text.find("-m")
+    selections: list[tuple[int, int, list[str]]] = []
+    declarations: list[tuple[int, str]] = []
+
+    def walk(value: object, key: str | None) -> None:
+        if isinstance(value, dict):
+            for sub_key, sub in value.items():
+                walk(sub, sub_key)
+            return
+        if key == "markers":
+            for name in _registered_names(value):
+                if name in RETIRED_TIERS:
+                    declarations.append((_line_of(text, name, after_key), name))
+        if isinstance(value, list):
+            if all(isinstance(item, str) for item in value):
+                for names in _argv_selections(list(value)):
+                    line = _line_of(text, names[0], max(first_m, 0))
+                    selections.append((line, line, names))
+            for item in value:
+                if isinstance(item, (dict, list, str)):
+                    walk(item, None)
+        elif isinstance(value, str):
+            for names in _shell_selections(value):
+                line = _line_of(text, names[0], max(first_m, 0))
+                selections.append((line, line, names))
+
+    walk(document, None)
+    return selections, declarations
+
+
+def _ini_findings(text: str) -> tuple[list[tuple[int, int, list[str]]], list[tuple[int, str]]]:
+    """(selections, declarations) of an ini/cfg file as an ini parser reads it: every section's
+    `markers` value, split into lines as pytest does, and its `addopts`, shlex-split."""
+    parser = configparser.RawConfigParser(strict=False, interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return [], []
+    keys = [m.start() for m in re.finditer(r"markers", text)]
+    after_key = keys[0] if keys else 0
+    first_m = max(text.find("-m"), 0)
+    selections: list[tuple[int, int, list[str]]] = []
+    declarations: list[tuple[int, str]] = []
+    for section in parser.sections():
+        for key, value in parser.items(section):
+            if key == "markers":
+                for name in _registered_names(value):
+                    if name in RETIRED_TIERS:
+                        declarations.append((_line_of(text, name, after_key), name))
+            for names in _shell_selections(value or ""):
+                line = _line_of(text, names[0], first_m)
+                selections.append((line, line, names))
+    return selections, declarations
+
+
+def _python_findings(text: str) -> tuple[list[tuple[int, int, list[str]]], list[tuple[int, str]]]:
+    """(selections, declarations) of a Python module as its parser reads it: a string literal
+    (adjacent literals joined, escapes and backslash-newlines applied) that passes `-m`, an argv
+    list or tuple of literals whose `-m` selects a retired name, and an `addinivalue_line("markers",
+    ...)` entry. A `pytest.mark.<name>` use is the line readings' (`_TIER_DECLARATIONS`)."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return [], []
+    selections: list[tuple[int, int, list[str]]] = []
+    declarations: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for names in _shell_selections(node.value):
+                selections.append((node.lineno, node.end_lineno or node.lineno, names))
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            argv = [elt.value if isinstance(elt, ast.Constant) and isinstance(elt.value, str) else None
+                    for elt in node.elts]
+            for i, word in enumerate(argv):
+                if not (word and _SHORT_M.match(word)):
+                    continue
+                names_list = _argv_selections(argv[i:i + 2] if _SHORT_M.match(word).group("attached") == ""
+                                              else [word])
+                for names in names_list:
+                    last = node.elts[min(i + 1, len(node.elts) - 1)]
+                    selections.append((node.elts[i].lineno, last.end_lineno or last.lineno, names))
+        elif isinstance(node, ast.Call) and isinstance(node.func, (ast.Attribute, ast.Name)) \
+                and getattr(node.func, "attr", getattr(node.func, "id", None)) == "addinivalue_line" \
+                and len(node.args) >= 2 and isinstance(node.args[0], ast.Constant) \
+                and node.args[0].value == "markers" and isinstance(node.args[1], ast.Constant):
+            for name in _registered_names([node.args[1].value]):
+                if name in RETIRED_TIERS:
+                    declarations.append((node.lineno, name))
+    return selections, declarations
+
+
+def _parsed_problems(rel: str, text: str, already: list[str]) -> list[str]:
+    """The problems the parsed readings of `rel` find that the line readings did not: a selection
+    is new unless a selection problem already names a line it spans, a declaration unless one
+    already names the same marker."""
+    name = rel.rsplit("/", 1)[-1]
+    if name.endswith(".toml"):
+        selections, declarations = _toml_findings(text)
+    elif name.endswith((".ini", ".cfg")):
+        selections, declarations = _ini_findings(text)
+    elif name.endswith(".py"):
+        selections, declarations = _python_findings(text)
+    else:
+        return []
+    selected = {int(p.split(":")[1]) for p in already if "selects by the retired" in p}
+    declared = {p.rsplit(" declares the retired ", 1)[1].split(" ")[0]
+                for p in already if " declares the retired " in p}
+    out: list[str] = []
+    for start, end, names in sorted(selections):
+        if selected & set(range(start, end + 1)):
+            continue
+        selected.add(start)
+        out.append(f"{rel}:{start}: selects by the retired {'/'.join(names)} tier "
+                   "(-m): select by layer, area or lane marker")
+    for line, marker in sorted(declarations):
+        if marker in declared:
+            continue
+        declared.add(marker)
+        out.append(f"{rel}:{line}: declares the retired {marker} marker")
+    return out
+
+
+def _logical_lines(text: str) -> list[tuple[int, tuple[str, ...]]]:
+    """The text's logical lines, numbered by their first physical line: a line ending in a
+    backslash continues on the next one, so a command wrapped over several physical lines is one
+    entry. Each entry carries every reading a tool gives the join, because they differ: the shell
+    (and a Python string literal) deletes the backslash-newline outright, so `fa\\` + `st` is one
+    word; a make recipe also drops the continuation line's leading tab; make variables, tox and
+    other ini readers put one space there. The first reading is the spaced one; a single physical
+    line has that reading alone."""
+    out: list[tuple[int, tuple[str, ...]]] = []
+    pending: list[str] = []
+    start = 0
+
+    def flush() -> None:
+        spaced = " ".join(part.strip() if i else part for i, part in enumerate(pending))
+        if len(pending) == 1:
+            out.append((start, (spaced,)))
+            return
+        shell = "".join(pending)
+        recipe = pending[0] + "".join(part.lstrip() for part in pending[1:])
+        out.append((start, tuple(dict.fromkeys((spaced, shell, recipe)))))
+
+    for number, line in enumerate(text.splitlines(), 1):
+        if not pending:
+            start = number
+        stripped = line.rstrip()
+        trailing = len(stripped) - len(stripped.rstrip("\\"))
+        if trailing % 2 == 1:
+            pending.append(stripped[:-1])
+            continue
+        pending.append(line)
+        flush()
+        pending = []
+    if pending:
+        flush()
+    return out
+
+
+def _array_strings(text: str, at: int) -> list[tuple[int, str]]:
+    """The string literals (with the offset each starts at) of the array whose `[` is at `at`:
+    brackets inside a string do not count, and a `#` comment runs to the end of its line."""
+    found: list[tuple[int, str]] = []
+    depth = 0
+    i = at
+    while i < len(text):
+        char = text[i]
+        if char in "\"'":
+            j = i + 1
+            while j < len(text) and text[j] != char and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            found.append((i, text[i + 1:j]))
+            i = j
+        elif char == "#":
+            i = text.find("\n", i)
+            if i < 0:
+                break
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    return found
+
+
+def _declared_marker_entries(text: str) -> list[tuple[int, str]]:
+    """(line, name) of every retired marker declared as an entry of a `markers` list, whatever its
+    position in the list and however its key is spelled (bare, quoted or dotted): a bare `<name>`
+    or a `<name>: <description>` string of an array, an indented line of an ini value, or a line
+    of a TOML string value (a `\\n` escape or a multi-line string's own line breaks)."""
+    found: list[tuple[int, str]] = []
+    for match in _MARKERS_ARRAY.finditer(text):
+        for offset, entry in _array_strings(text, match.end() - 1):
+            entered = _TIER_ENTRY.match(entry)
+            if entered:
+                found.append((text.count("\n", 0, offset) + 1, entered.group(1)))
+    lines = text.splitlines()
+    for match in _MARKERS_INI.finditer(text):
+        number = text.count("\n", 0, match.start()) + 1
+        rest = text[match.end():].split("\n", 1)[0]
+        if rest.lstrip().startswith("["):
+            continue  # an array: read above, entry by entry
+        following = [(number, rest)]
+        quote = rest.lstrip()[:3]
+        if quote in ('"""', "'''"):
+            # a TOML multi-line string: pytest splits its value into lines, indented or not
+            following = [(number, rest.lstrip()[3:])]
+            if quote not in following[0][1]:
+                for extra in range(number, len(lines)):
+                    following.append((extra + 1, lines[extra]))
+                    if quote in lines[extra]:
+                        break
+            following = [(at, entry.split(quote, 1)[0]) for at, entry in following]
+        else:
+            for extra in range(number, len(lines)):
+                if lines[extra][:1] not in (" ", "\t"):
+                    break
+                following.append((extra + 1, lines[extra]))
+        for at, value in following:
+            # a TOML basic string spells its line breaks `\n`; pytest splits the value on them
+            for entry in value.split("\\n"):
+                entered = _TIER_ENTRY.match(entry.strip().strip(",").strip("\"'"))
+                if entered:
+                    found.append((at, entered.group(1)))
+    return sorted(set(found))
 
 
 # --- the ambient marker's guard --------------------------------------------

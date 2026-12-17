@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests import event_wait, tier_layers
+from tests import event_wait, retired_tier_cases, tier_layers
 from tests.tier_layers import AREAS, LAYER_MARKERS, layout_problems
 
 pytest_plugins = ["pytester"]
@@ -445,22 +445,30 @@ def test_the_retired_names_are_not_registered_and_the_lane_markers_still_are():
     assert {"docker", "browser", "nightly"} <= registered
 
 
-@pytest.mark.parametrize("rel, text", [
+_SELECTIONS = [
     ("scripts/run.sh", f"python -m pytest -q -m {SMOKE} -n 8\n"),
     ("scripts/run.sh", f"python -m pytest -q -m '{FAST}'\n"),
     ("ci/recipe.md", f'pytest -m "not docker and {FAST}"\n'),
     ("ci/run.py", f'subprocess.run(["pytest", "-m", "{SMOKE}"])\n'),
     ("ci/run.py", f"args = ['pytest', '-m={FAST}']\n"),
     ("docs/recipe.md", f"    .venv/bin/python -m pytest -q -m {FAST} -n 8 --dist loadfile\n"),
-])
-def test_a_tracked_file_selecting_a_retired_tier_is_named(tmp_path, rel, text):
-    root = _git_repo(tmp_path, {rel: text, "README.md": "nothing to see\n"})
-    problems = tier_layers.retired_tier_problems(root)
-    assert len(problems) == 1, problems
-    assert problems[0].startswith(f"{rel}:1:") and "selects by the retired" in problems[0]
+    # `--markers` takes the expression after it, as `-m` does; an argv list of another language
+    ("scripts/run.sh", f"pytest --markers {FAST}\n"),
+    ("scripts/run.sh", f"pytest --markers=\"not {SMOKE}\"\n"),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m', '{SMOKE}']\n"),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m', \"docker(mode='x') or {FAST}\"]\n"),
+]
 
 
-@pytest.mark.parametrize("rel, text", [
+def test_a_tracked_file_selecting_a_retired_tier_is_named(tmp_path):
+    for number, (rel, text) in enumerate(_SELECTIONS):
+        root = _git_repo(tmp_path / str(number), {rel: text, "README.md": "nothing to see\n"})
+        problems = tier_layers.retired_tier_problems(root)
+        assert len(problems) == 1, (rel, text, problems)
+        assert problems[0].startswith(f"{rel}:1:") and "selects by the retired" in problems[0], (rel, problems)
+
+
+_DECLARATIONS = [
     ("tests/unit/test_x.py", f"import pytest\n\npytestmark = pytest.mark.{SMOKE}\n"),
     ("tests/unit/test_x.py", f"import pytest\n\n@pytest.mark.{FAST}\ndef test_x():\n    pass\n"),
     ("tests/unit/test_x.py", f"from pytest import mark\n\npytestmark = [mark.{FAST}]\n"),
@@ -468,16 +476,183 @@ def test_a_tracked_file_selecting_a_retired_tier_is_named(tmp_path, rel, text):
     ("pytest.ini", f"[pytest]\nmarkers =\n    {FAST}: the final-sha tier\n"),
     ("tests/conftest.py", f'config.addinivalue_line("markers", "{SMOKE}: a tier")\n'),
     ("tests/unit/test_x.py", f'ini = "[pytest]\\nmarkers =\\n    {FAST}: tier\\n"\n'),
-])
-def test_a_tracked_file_declaring_a_retired_marker_is_named(tmp_path, rel, text):
-    root = _git_repo(tmp_path, {rel: text})
+]
+
+
+def test_a_tracked_file_declaring_a_retired_marker_is_named(tmp_path):
+    for number, (rel, text) in enumerate(_DECLARATIONS):
+        root = _git_repo(tmp_path / str(number), {rel: text})
+        problems = tier_layers.retired_tier_problems(root)
+        assert len(problems) == 1, (rel, text, problems)
+        assert problems[0].startswith(f"{rel}:") and "declares the retired" in problems[0], (rel, problems)
+
+
+_WRAPPED_SELECTIONS = [
+    # a logical command wrapped by shell continuation lines is read whole, and named at its first line
+    ("scripts/run.sh", f"python -m pytest -q \\\n    -m {SMOKE} \\\n    -n 8\n", 1),
+    ("scripts/run.sh", f"echo start\npytest -q -m \\\n  '{FAST}'\n", 2),
+    ("scripts/run.sh", f'pytest -m "not docker and \\\n    {FAST}"\n', 1),
+    ("docs/recipe.md", f"    .venv/bin/python -m pytest -q \\\n        -m {SMOKE} -n 8\n", 1),
+    # the attached short option, and an argv list that wraps between the flag and its expression
+    ("scripts/run.sh", f"pytest -m{SMOKE}\n", 1),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m",\n    "{FAST}"])\n', 1),
+    ("ci/run.py", f'args = [\n    "pytest", "-m",  # the tier\n    "{SMOKE}",\n]\n', 2),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m',\n    \"docker(mode='x') or {FAST}\"]\n", 1),
+    # bash deletes a backslash-newline outright, so a word split over it is one word: the name, the
+    # flag itself, a make recipe line (make drops the continuation's leading tab first), and a
+    # Python string literal all select the retired tier
+    ("scripts/run.sh", f"pytest -m {FAST[:2]}\\\n{FAST[2:]}\n", 1),
+    ("scripts/run.sh", f"echo start\npytest -q -\\\nm {SMOKE}\n", 2),
+    ("Makefile", f"check:\n\tpytest -q -m {FAST[:2]}\\\n\t{FAST[2:]}\n", 2),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m", "{SMOKE[:3]}\\\n{SMOKE[3:]}"])\n', 1),
+    # bash removes quotes and joins the pieces of a word, so quoted halves on either side of a
+    # continuation, or touching on one line, are one word; `$'...'` is decoded; pytest's value-less
+    # short flags combine with `-m` in one word; Python joins adjacent literals; TOML decodes escapes
+    ("scripts/run.sh", f"pytest -m '{FAST[:2]}'\\\n\"{FAST[2:]}\" tests\n", 1),
+    ("scripts/run.sh", f"pytest -q -m '{FAST[:2]}'\"{FAST[2:]}\"\n", 1),
+    ("scripts/run.sh", f"pytest -qm {FAST}\n", 1),
+    ("scripts/run.sh", f"pytest -m $'{FAST[:2]}\\x73t'\n", 1),
+    ("ci/run.py", f'import subprocess\nsubprocess.run(["pytest", "-m", "{FAST[:2]}" "{FAST[2:]}"])\n', 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\naddopts = ["-q", "-m", "{FAST[:2]}\\u0073t"]\n', 2),
+    # a script is read whole: a quote spans lines, and a `<shell> -c` script, a `$(...)` inside
+    # double quotes and a here-document line are commands too; a file is a script by its `#!` line
+    ("ci/check", f"#!/bin/sh\necho start\npytest -m 'not docker\nor {FAST}'\n", 3),
+    ("scripts/run.sh", f"bash -ec 'pytest -m {SMOKE}'\n", 1),
+    ("ci/check", f"#!/usr/bin/env bash\necho \"$(pytest -m {FAST})\"\n", 2),
+    ("scripts/run.sh", f"cat <<'EOF'\ndon't\nEOF\nbash <<EOF\npytest -m {SMOKE}\nEOF\n", 5),
+]
+
+
+def test_a_wrapped_selection_of_a_retired_tier_is_named_at_its_first_line(tmp_path):
+    for number, (rel, text, line) in enumerate(_WRAPPED_SELECTIONS):
+        root = _git_repo(tmp_path / str(number), {rel: text})
+        problems = tier_layers.retired_tier_problems(root)
+        assert len(problems) == 1, (rel, text, problems)
+        assert problems[0].startswith(f"{rel}:{line}:") and "selects by the retired" in problems[0], (rel, problems)
+
+
+def test_the_recorded_cases_are_decoded_as_bash_does_and_named_as_pytest_reads_them(tmp_path):
+    """`tests/retired_tier_cases.py` records, per tracked file, the words real bash makes of its
+    line and the retired names real pytest's selection or registration depends on (the e2e node
+    `test_the_retired_tier_cases_match_real_bash_and_real_pytest` derives both again from the real
+    tools). The guard must decode every script into the recorded words, and name exactly the cases
+    that carry a name: a name used as a keyword argument or its value is not one."""
+    expand = retired_tier_cases.expand
+    for number, case in enumerate(retired_tier_cases.SHELL_CASES):
+        text = expand(case.text)
+        commands = [words for _first, _last, words in tier_layers._shell_commands(text)]
+        assert commands == [[expand(word) for word in case.argv]], (case.name, commands)
+        root = _git_repo(tmp_path / f"shell{number}", {"scripts/run.sh": text})
+        problems = tier_layers.retired_tier_problems(root)
+        names = [expand(name) for name in case.names]
+        kind = "selects by the retired" if case.option == "-m" else "declares the retired"
+        if names:
+            assert len(problems) == 1 and problems[0].startswith("scripts/run.sh:1:") \
+                and kind in problems[0] and all(name in problems[0] for name in names), (case.name, problems)
+        else:
+            assert problems == [], (case.name, problems)
+    for number, case in enumerate(retired_tier_cases.CONFIG_CASES):
+        root = _git_repo(tmp_path / f"config{number}", {case.rel: expand(case.text)})
+        problems = tier_layers.retired_tier_problems(root)
+        names = [expand(name) for name in case.names]
+        if names:
+            assert len(problems) == 1 and problems[0].startswith(f"{case.rel}:") \
+                and "declares the retired" in problems[0] and all(name in problems[0] for name in names), \
+                (case.name, problems)
+        else:
+            assert problems == [], (case.name, problems)
+
+
+_MARKER_LISTS = [
+    # a bare name, in any position of the markers list: first, middle, last, on one line or wrapped
+    ("pyproject.toml", f'markers = [\n    "docker: needs docker",\n    "{FAST}",\n]\n', 3),
+    ("pyproject.toml", f'markers = [\n    "docker: needs docker",\n    "{FAST}",\n    "browser: ui",\n]\n', 3),
+    ("pyproject.toml", f'markers = [\n    "{SMOKE}",\n    "docker: needs docker",\n]\n', 2),
+    ("pyproject.toml", f'markers = ["docker", "{FAST}"]\n', 1),
+    ("pyproject.toml", f'markers = ["docker: a [b] marker", "browser", "{SMOKE}: the tier"]\n', 1),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = [\n    # tiers\n    "docker",  # lane\n    "{FAST}"\n]\n', 5),
+    ("pytest.ini", f"[pytest]\nmarkers =\n    docker: needs docker\n    {FAST}\n", 4),
+    ("tox.ini", f"[pytest]\nmarkers = {SMOKE}\n    docker\n", 2),
+    ("tests/conftest.py", f'config.addinivalue_line("markers", "{FAST}")\n', 1),
+    # the key quoted, or as the last part of a dotted key, and a TOML string value that pytest
+    # splits into lines (a `\n` escape, or a multi-line string whose lines are not indented)
+    ("pyproject.toml", f'[tool.pytest.ini_options]\n"markers" = ["docker", "{SMOKE}", "nightly"]\n', 2),
+    ("pyproject.toml", f"[tool.pytest.ini_options]\n'markers' = ['docker', '{FAST}']\n", 2),
+    ("pyproject.toml", f'[tool.pytest]\nini_options."markers" = ["{SMOKE}: tier"]\n', 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\n"markers" = "docker\\n{SMOKE}"\n', 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = """\ndocker: x\n{FAST}\n"""\n', 4),
+    # a triple-quoted entry in the middle of the array, a literal-string entry, the signature form
+    # pytest strips at `(`, an inline table with an escaped name, a setup.cfg entry, and a conftest
+    # `addinivalue_line` of joined literals: each registers the retired marker with pytest
+    ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = [\n    "docker",\n    """\n{SMOKE}:quick\n""",\n    "nightly",\n]\n', 5),
+    ("pyproject.toml", f"[tool.pytest.ini_options]\nmarkers = ['docker', '''{FAST}''', 'nightly']\n", 2),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\nmarkers = ["docker", "{SMOKE}(level): parametrised", "nightly"]\n', 2),
+    ("pyproject.toml", f'[tool.pytest]\nini_options = {{ markers = ["docker", "{FAST[:2]}\\u0073t"] }}\n', 2),
+    ("setup.cfg", f"[tool:pytest]\nmarkers =\n    docker\n    {FAST}(x): y\n    nightly\n", 4),
+    ("tests/conftest.py", f'def pytest_configure(config):\n    config.addinivalue_line("markers", "{SMOKE[:3]}" "{SMOKE[3:]}: tier")\n', 2),
+]
+
+
+def test_a_retired_marker_in_any_position_of_a_markers_list_is_named(tmp_path):
+    for number, (rel, text, line) in enumerate(_MARKER_LISTS):
+        root = _git_repo(tmp_path / str(number), {rel: text})
+        problems = tier_layers.retired_tier_problems(root)
+        assert len(problems) == 1, (rel, text, problems)
+        assert problems[0].startswith(f"{rel}:{line}:") and "declares the retired" in problems[0], (rel, problems)
+
+
+_ACCEPTED = [
+    ("scripts/run.sh", "python -m pytest -q \\\n    -m docker \\\n    -n 8\n"),
+    ("scripts/run.sh", "pytest -m 'not docker and \\\n    not browser'\n"),
+    ("scripts/run.sh", f"echo {SMOKE} \\\n  && pytest -n 8\n"),
+    ("ci/run.py", 'subprocess.run(["pytest", "-m",\n    "nightly"])\n'),
+    ("pyproject.toml", 'markers = [\n    "docker: needs docker",\n    "browser",\n    "nightly",\n]\n'),
+    ("pyproject.toml", f'markers = ["docker"]\nkeywords = ["{FAST}"]\n'),
+    ("pytest.ini", f"[pytest]\nmarkers =\n    docker\n    browser: ui\naddopts = --{FAST}\n"),
+    ("scripts/run.sh", "pytest -m dock\\\ner\n"),
+    ("scripts/run.sh", f"echo {FAST[:2]}\\\n{FAST[2:]} && pytest -m nightly\n"),
+    ("pyproject.toml", '[tool.pytest.ini_options]\n"markers" = ["docker", "browser", "nightly"]\n'),
+    ("pyproject.toml", f'markers = """\ndocker\nnightly\n"""\nkeywords = "{FAST}"\n'),
+    ("scripts/run.sh", "pytest -qm 'not docker and not browser and not nightly'\n"),
+    ("scripts/run.sh", "pytest -m 'dock'\"er\" tests\n"),
+    ("scripts/run.sh", f"echo '{FAST[:2]}'\"{FAST[2:]}\" && pytest -m nightly\n"),
+    ("pyproject.toml", f"[tool.pytest.ini_options]\nmarkers = ['docker', '''browser: ui''', \"{SMOKE}_test: x\"]\n"),
+    ("ci/run.py", f'import subprocess\nsubprocess.run(["pytest", "-m", "docker", "tests/{FAST}_check.py"])\n'),
+    ("setup.cfg", "[tool:pytest]\nmarkers =\n    docker\n    browser(x): ui\naddopts = -q -m 'not nightly'\n"),
+    # a retired name used only as a keyword argument's name or value is no marker reference
+    ("scripts/run.sh", f"pytest -m \"docker(mode='{FAST}')\"\n"),
+    ("scripts/run.sh", f"pytest -m \\\n  \"docker({FAST}=1) and not browser({SMOKE}='{FAST}')\"\n"),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m", "docker(mode=\'{FAST}\')"])\n'),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m",\n    "browser({SMOKE}=1)"])\n'),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m', \"docker(mode='{FAST}')\"]\n"),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\naddopts = ["-m", "docker(mode=\'{FAST}\')"]\n'),
+    ("setup.cfg", f"[tool:pytest]\naddopts = -m \"docker(mode='{FAST}')\"\n"),
+    ("scripts/run.sh", f"pytest -o markers=docker -m 'not browser'\necho markers={FAST}\n"),
+    # bash's quoted fragments of one word are no argv list, in a script or in a make recipe
+    ("Makefile", f"check:\n\tpytest -m \"docker(mode='\"'-m'\\ '{FAST}'\"')\"\n"),
+    ("scripts/run.sh", f"cat <<EOF\ndon't\nEOF\npytest -m 'docker(mode=\"-m {SMOKE}\")'\n"),
+]
+
+
+def test_wrapped_active_lane_selections_and_other_lists_naming_the_words_pass(tmp_path):
+    for number, (rel, text) in enumerate(_ACCEPTED):
+        root = _git_repo(tmp_path / str(number), {rel: text})
+        assert tier_layers.retired_tier_problems(root) == [], (rel, text)
+
+
+def test_a_wrapped_outside_the_lanes_selection_that_keeps_a_lane_is_named(tmp_path):
+    root = _git_repo(tmp_path, {
+        "SPEC.md": (f"# everything {OUTSIDE}\n"
+                    "pytest -q \\\n  -m 'not docker and not browser' \\\n  -n 8\n")})
     problems = tier_layers.retired_tier_problems(root)
-    assert len(problems) == 1, problems
-    assert problems[0].startswith(f"{rel}:") and "declares the retired" in problems[0]
+    assert len(problems) == 1 and problems[0].startswith("SPEC.md:2:") and "keeps the nightly lane" in problems[0]
 
 
 def test_a_file_under_docs_prds_keeps_its_history(tmp_path):
-    root = _git_repo(tmp_path, {"docs/prds/v0.1-old.md": f"run `-m {SMOKE}` and `-m {FAST}`\n"})
+    root = _git_repo(tmp_path, {
+        "docs/prds/v0.1-old.md": (f"run `-m {SMOKE}` and `-m {FAST}`\n"
+                                  f"pytest -q \\\n  -m {SMOKE}\n"
+                                  f'markers = ["docker", "{FAST}"]\n')})
     assert tier_layers.retired_tier_problems(root) == []
 
 

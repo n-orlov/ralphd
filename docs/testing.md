@@ -130,11 +130,49 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   outside the layer directories is named by node id. A collect-only session that fails is a
   problem too, because its items cannot be judged.
 * a file outside `docs/prds/` that selects by the retired `smoke` or `fast` tier name through the
-  `-m` flag, or declares either name as a marker (a pyproject or ini entry, an `addinivalue_line`,
-  a `pytest.mark.<name>` use). `tests.tier_layers.retired_tier_problems` reads every first-party
-  text file by the listing described below and names the line; `docker`, `browser`, `nightly` and
-  the layer names are the selections that remain
-  (`tests/component/docs/test_test_layout_guard.py` plants each shape).
+  `-m` flag, or declares either name as a marker (an entry in any position of a pyproject or ini
+  `markers` list, bare or with a description, under a bare, quoted or dotted `markers` key, or a
+  line of a TOML string value that pytest splits into lines; an `addinivalue_line`; an
+  `-o markers=...` option; a `pytest.mark.<name>` use). `tests.tier_layers.retired_tier_problems`
+  reads every first-party text file by the listing described below. It decodes first and matches
+  second: no pattern is matched against the raw text of a line to decide whether it holds an
+  option. A shell script (a `.sh` or `.bash` file, or one whose `#!` line names a shell) is read
+  whole, as bash reads it: a quoted string runs over every line it spans, quoted fragments that
+  touch are one word, an unquoted newline or control operator ends a command, and a comment, a
+  here-document line and the script of `<shell> -c` or `eval` are read as commands too; a command
+  is named at the line it starts on. A command substitution (`$(...)` or backticks, unquoted or
+  inside double quotes, where an escaped `\$(` or backtick opens none and a quote or `)` inside
+  the substitution's own script does not end it) whose script is one `printf` or `echo` of literal
+  words is replaced by the output bash gives it, split into words when unquoted, so
+  `pytest $(printf %s -m) <name>` selects `<name>` and `"docker(mode='$(printf %s -m <name>)')"` is a
+  keyword value; any other substitution keeps its text in the word and its script is read as
+  commands of its own. Any other file is
+  read by logical lines: each is split into the words bash makes of it, and a command wrapped over
+  backslash continuation lines (and an argv list wrapped between `-m` and its expression) is one
+  line, named at its first. The join is read the way each tool reads it: the shell deletes a
+  backslash-newline, so a word split over one is a single word; a make recipe also drops the next
+  line's leading tab; an ini reader puts a space there. Quotes are resolved (`'fa'"st"` is one
+  word, `$'...'` is decoded, so `$'-\x6d'` is `-m`), and outside a script the comma-separated
+  quoted literals of an argv list (`["pytest", "-m", "<expr>"]`) are decoded as their own syntax;
+  literals that touch without a comma are pieces of one bash word, not a list. Only then are the
+  `-m` options looked for among the decoded words, as pytest's argument rules read them: `-m <expr>`,
+  `-m<expr>`, `-m=<expr>`, `-m` after value-less short flags (`-qm <expr>`), and `--markers`,
+  which the guard reads the same way. The value is read as the pytest mark expression it is
+  (`and`, `or`, `not`, parentheses, marker names and `name(keyword=value)` matchers), and a retired
+  name is a reference only where it names a marker: in `docker(mode='fast')` the marker is
+  `docker`, and `mode` and `'fast'` are a keyword and its value. A TOML, ini/cfg or Python file is
+  also parsed by its own parser (`tomllib`, `configparser`, `ast`), so a triple-quoted, escaped or
+  inline-table string, an argv list of joined literals or an `addinivalue_line` reads as pytest
+  receives it, and a `markers` entry names the marker pytest registers (`<name>`, `<name>: ...`,
+  `<name>(args): ...`). `docker`, `browser`, `nightly` and the layer names are the selections that
+  remain. `tests/retired_tier_cases.py` records the guard's cases as tracked files; what each
+  expects is never written by hand: the e2e node
+  `test_the_retired_tier_cases_match_real_bash_and_real_pytest` runs real bash over every recorded
+  script and real `pytest --collect-only` (or `--markers`) over items that carry or lack each
+  retired marker, and fails when a recorded word list or name list differs, and the component node
+  `test_the_recorded_cases_are_decoded_as_bash_does_and_named_as_pytest_reads_them` holds the guard
+  to the same record (`tests/component/docs/test_test_layout_guard.py` plants the remaining
+  shapes).
 * a `-m` selection annotated "everything outside the lanes", on its own line or in a comment on
   the line above, that does not exclude all three lanes (`not docker and not browser and not
   nightly`). The same function names the line and the lane it keeps.
@@ -531,9 +569,12 @@ measurement further below fails and names the area. The floor only rises. The ch
 floor file with the copy on `origin/main` and fails when a number is lowered or an area dropped, so
 a deleted or merged test that loses coverage cannot be paid for by editing the floor down. To raise
 it after a green gate build, run `ci/coverage_floor.py raise --areas <that build's areas.json>`:
-each number moves up to the measurement when that is higher and stays otherwise. In a build with
-`ONLY_STAGES` or without coverage data the measurement is skipped, and the log says so; the
-comparison with `origin/main`'s floor file still runs. The tool's own tests, and a run of the
+each number moves up to the measurement when that is higher and stays otherwise. In a build limited by
+an `ONLY_STAGES` that names a stage the measurement is skipped, and the log says so; the comparison
+with `origin/main`'s floor file still runs, so a limited build cannot lower a floor. `ONLY_STAGES` is
+read as the Jenkinsfile reads it (split on commas and whitespace, empty pieces dropped), so a value
+of separators only, such as `" , , "`, is a full gate. A full gate whose coverage step
+produced no data fails (`FAIL no measurement`) rather than passing a floor nothing measured. The tool's own tests, and a run of the
 gate's coverage step over a fixture `origin/main`, are `tests/component/docs/test_coverage_floor.py`.
 See docs/ci.md "Coverage floor".
 

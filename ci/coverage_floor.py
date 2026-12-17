@@ -4,6 +4,7 @@ source area, the lowest line and branch percentage the gate may measure, one dec
 
     ci/coverage_floor.py check [--areas coverage/areas.json] [--floor ci/coverage-floor.json]
                                [--base <floor file of origin/main>] [--only-stages <names>]
+    ci/coverage_floor.py stages [--only-stages <names>]
     ci/coverage_floor.py raise [--areas coverage/areas.json] [--floor ci/coverage-floor.json]
 
 The floor file is `{"areas": {"<area>": {"lines": 94.1, "branches": 89.3}, ...}}`. The areas are the
@@ -18,9 +19,18 @@ script's `coverage/areas.json`.
     lost an area or a kind counts as lowered). Without `--base`, or with a base that is not a floor
     file, nothing is compared and the output says so.
 
-`check` skips the measurement, reports why and exits 0 when the coverage step produced no data (no
-areas file) or `--only-stages` is non-empty (a build limited to some stages measured only some
-shards). The comparison with the base still runs.
+`check` skips the measurement, reports why, and still runs the comparison with the base, when
+`--only-stages` names at least one stage (a build limited to some stages measured only some shards).
+`--only-stages` is read the way the Jenkinsfile reads ONLY_STAGES (`splitWords`: split on runs of
+commas and whitespace, empty pieces dropped), so a value of separators only (`" , , "`) names no
+stage: the Jenkinsfile runs the full gate for it, and `check` treats it as one. A build that is not
+limited has every shard's data, so a missing areas file is a failure there: a full gate whose
+coverage step produced no data fails, naming the file, and never passes as a floor it did not
+measure.
+
+`stages` prints the stage names `--only-stages` holds and exits 0 when it names at least one (a
+limited build), 1 when it names none (a full gate): the controller's shell asks it rather than
+testing the raw string, so every part of the coverage step parses the selector one way.
 
 `raise` writes the floor file with every number at least the measured one: a number the
 measurement is higher than moves up to it, one it is lower than stays, and an area or kind the
@@ -33,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -137,6 +148,17 @@ def below(floor: dict, measured: dict, *, partial: bool = False) -> tuple[list[s
     return failures, notes
 
 
+# The Jenkinsfile's splitWords (onlyStages), `/[\s,]+/`: the separators between ONLY_STAGES' stage
+# names. Java's \s is the ASCII whitespace class, spelled out so Python's Unicode \s cannot differ.
+STAGE_SEPARATORS = re.compile(r"[ \t\n\x0b\f\r,]+")
+
+
+def stage_words(only_stages: str) -> list[str]:
+    """The stage names ONLY_STAGES holds, as the Jenkinsfile's splitWords reads them: split on runs
+    of commas and whitespace, empty pieces dropped. No name: the build is a full gate."""
+    return [word for word in STAGE_SEPARATORS.split(only_stages or "") if word]
+
+
 def check(areas: Path, floor_path: Path, base: Path | None, only_stages: str) -> int:
     try:
         floor = read_floor(floor_path)
@@ -152,11 +174,13 @@ def check(areas: Path, floor_path: Path, base: Path | None, only_stages: str) ->
                 failures += lowered(floor, base_floor)
                 print(f"coverage floor: compared with the base floor file {base}: "
                       f"{'lowers a number' if failures else 'no number lowered'}")
-        if only_stages.strip():
-            print(f"coverage floor: skipped the measurement: ONLY_STAGES ({only_stages.strip()}) "
+        limited = stage_words(only_stages)
+        if limited:
+            print(f"coverage floor: skipped the measurement: ONLY_STAGES ({' '.join(limited)}) "
                   "measured only some shards")
         elif not Path(areas).is_file():
-            print(f"coverage floor: skipped the measurement: the coverage step produced no data ({areas})")
+            failures.append(f"FAIL no measurement: the coverage step produced no data ({areas}), so the "
+                            "floor was not checked; only an ONLY_STAGES build may skip the measurement")
         else:
             bad, notes = below(floor, read_measured(areas))
             failures += bad
@@ -199,6 +223,8 @@ def raise_floor(areas: Path, floor_path: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
+    stages = sub.add_parser("stages")
+    stages.add_argument("--only-stages", default="", help="the build's ONLY_STAGES")
     for name in ("check", "raise"):
         p = sub.add_parser(name)
         p.add_argument("--areas", type=Path, default=Path("coverage/areas.json"),
@@ -206,8 +232,12 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--floor", type=Path, default=REPO_ROOT / "ci" / "coverage-floor.json")
         if name == "check":
             p.add_argument("--base", type=Path, help="the floor file of origin/main")
-            p.add_argument("--only-stages", default="", help="the build's ONLY_STAGES; non-empty skips the measurement")
+            p.add_argument("--only-stages", default="", help="the build's ONLY_STAGES; naming a stage skips the measurement")
     args = ap.parse_args(argv)
+    if args.command == "stages":
+        words = stage_words(args.only_stages)
+        print(f"ONLY_STAGES: {' '.join(words)}" if words else "ONLY_STAGES: no stage named, a full gate")
+        return 0 if words else 1
     if args.command == "check":
         return check(args.areas, args.floor, args.base, args.only_stages)
     return raise_floor(args.areas, args.floor)
