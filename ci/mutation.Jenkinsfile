@@ -41,8 +41,9 @@
 // only once the exclusions left nothing placed within RETRY_AGENT_MINUTES; every failed try, retried or not, is a
 // line of retried.tsv with its class and reason (a block outside twoTries that fails for another reason than its
 // agent is a line too, class `failed`, `refused` or `aborted`, and excludes no node), and the build page and log
-// name each excluded node. An agent lost under a block's own cleanup is the same lost agent (closedChannel); an
-// ordinary error of a cleanup is logged and the build goes on. Each shard branch first runs ci/node-health on its
+// name each excluded node. An agent lost under a helper of a block that logs its own errors (the cleanups, the
+// Docker Hub login, the dependency-cache health check) is the same lost agent, judged by Jenkins' own agent()
+// condition (lostAgentIn); an ordinary error of such a helper is logged and the build goes on. Each shard branch first runs ci/node-health on its
 // node with the disk the plan says the shard holds at its peak (NODE_EXTRA_DISK_GB): a node without it fails in
 // seconds.
 // The agents provide only the docker daemon, the docker CLI, git and a POSIX sh, as for the gate.
@@ -134,9 +135,7 @@ def withDockerAuth(Closure body) {
       }
     }
   } catch (err) {
-    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
-      throw err
-    }
+    passOnAgentOrAbort(err)
     echo 'docker hub login unavailable (' + err + '): pulls on this node are anonymous'
   }
   if (!ok) {
@@ -376,7 +375,7 @@ def placeNode(Map o, String label, Closure placed, Closure body) {
       shardNode(label, placed, body, o.clean, 0, false)
     }
   } else {
-    keptOutNode(label, placed, o.clean, body)
+    keptOutNode(label, [], placed, o.clean, body)
   }
 }
 
@@ -384,9 +383,15 @@ def placeNode(Map o, String label, Closure placed, Closure body) {
 // on a node of `label` outside the nodes the build keeps out (excludedNodes, read when it asks). With none
 // excluded it asks for the label itself. Else it asks for the label without them, and when that request was not
 // placed within RETRY_AGENT_MINUTES (withdrawn: nodeWithin), for the plain label once, so a build never waits on a
-// label its own exclusions emptied.
-def keptOutNode(String label, Closure placed, Closure clean, Closure body) {
+// label its own exclusions emptied. avoid: nodes this request alone keeps out as well (the record published again
+// keeps out the nodes the record failed on), which joins no node to the build's exclusions.
+def keptOutNode(String label, List avoid, Closure placed, Closure clean, Closure body) {
   def kept = excludedNodeNames()
+  for (int i = 0; i < avoid.size(); i++) {
+    if (avoid[i] && !kept.contains(avoid[i])) {
+      kept << avoid[i]
+    }
+  }
   if (kept) {
     def ask = labelWithout(label, kept)
     if (nodeWithin(ask, RETRY_AGENT_MINUTES, placed, clean, body)) {
@@ -406,13 +411,20 @@ def keptOutNode(String label, Closure placed, Closure clean, Closure body) {
 // when it passes there. A second lost agent is recorded too and fails the block. Any other failure of either try
 // (a failed step, a refused request, an abort or a bound that ran out) is recorded as well, with its node, its try,
 // its class (`failed`, `refused` or `aborted`) and reason, and excludes no node; it is not run again, and its error
-// goes on unchanged. body runs from the start on each try.
-def keptOutBlock(String name, Closure body) {
+// goes on unchanged. body runs from the start on each try. The second try names its node in the first try's line
+// as soon as it holds it (so the record's own file, written in that try, has it) and takes it back if it fails. avoid: nodes the block's requests keep out as well, as
+// keptOutNode's (none but for the record published again).
+def keptOutBlock(String name, List avoid, Closure body) {
   def first = null
   for (int attempt = 1; attempt <= 2; attempt++) {
     def held = [node: '']
     try {
-      keptOutNode(agentLabel(), { held.node = env.NODE_NAME }, null, body)
+      keptOutNode(agentLabel(), avoid, {
+        held.node = env.NODE_NAME
+        if (first != null) {
+          first.retry = held.node
+        }
+      }, null, body)
       if (first != null) {
         first.retry = held.node
         retriedStages << [stage: name, failed: first.node, node: held.node, error: first.cls + ': ' + first.reason]
@@ -421,6 +433,9 @@ def keptOutBlock(String name, Closure body) {
       return
     } catch (err) {
       // Every failed try is on the record before its error goes on; only a lost agent runs the block again.
+      if (first != null) {
+        first.retry = ''
+      }
       def entry = recordFailedTry([name: name], attempt, held.node, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], err)
       if (!agentLost(err) || attempt == 2) {
         throw err
@@ -475,8 +490,9 @@ def reclaimWorkspace() {
 // lane uid, so ci/jenkins-reap.sh hands it back first. It runs with the container labels cleared, so it removes
 // no container: each lane's containers are removed by the lane's own labels (mutationLane's finally, and a
 // shard's cleanShard), and a lane container an earlier build of this job left on the node by cleanShard
-// (ci/jenkins-shard-clean.sh). An error of its own never fails the build (the build goes on); the agent's closed
-// channel does: that is a lost agent, which fails the block it ends (judgedAgentLoss) and not a cleanup error.
+// (ci/jenkins-shard-clean.sh). An error of its own never fails the build (the build goes on); a lost agent does
+// (whatever Jenkins' agent() condition takes for one: lostAgentIn), which fails the block it ends
+// (judgedAgentLoss) and is not a cleanup error, and so does an abort or a timeout (passOnAgentOrAbort).
 def cleanJobWorkspace() {
   try {
     withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID=']) {
@@ -487,13 +503,7 @@ def cleanJobWorkspace() {
       deleteDir()
     }
   } catch (err) {
-    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
-      throw err  // an abort or a timeout, not a cleanup failure
-    }
-    def closed = closedChannel(err)
-    if (closed != null) {
-      throw closed  // the agent is gone, not a cleanup failure: judgedAgentLoss takes it from here
-    }
+    passOnAgentOrAbort(err)
     echo 'workspace cleanup on ' + env.NODE_NAME + ' did not finish (' + err + '); the build goes on'
   }
 }
@@ -516,18 +526,53 @@ def labelWithout(String label, List nodes) {
   return ask
 }
 
-// The closed channel (hudson.remoting.ChannelClosedException) a failure is or was caused by, null when there is
-// none: the mark of an agent that is gone, which the retry step's agent() condition takes for a lost agent only
-// when it is the failure itself, so the cleanups hand that one on, never the exception that wraps it.
-def closedChannel(err) {
+// Whether Jenkins' own retry condition agent(), the one judgedAgentLoss asks, takes the throwable t for a lost
+// agent: the interruption of a block whose node was removed, an agent gone offline (AgentOfflineException), a
+// closed channel (ChannelClosedException, ClosedChannelException, an EOFException) or a node context the block no
+// longer has (a missing FilePath, Computer, Node...). The condition is asked, never copied: the retry step runs a
+// closure that throws t once, and it runs that closure a second time (which then does nothing) only when the
+// condition took t.
+def agentTakes(t) {
+  def seen = [passes: 0]
+  try {
+    retry(count: 2, conditions: [agent()]) {
+      seen.passes++
+      if (seen.passes == 1) {
+        throw t
+      }
+    }
+  } catch (ignored) {
+    return false
+  }
+  return seen.passes > 1
+}
+
+// The lost agent in a failure: the failure itself or the first of its causes that agent() takes (agentTakes),
+// null when there is none. The cleanups hand that one on, so judgedAgentLoss, which asks the same condition of
+// the failure the node block ends with, takes it whatever the condition does with the exception that wraps it.
+def lostAgentIn(err) {
   def cause = err
   for (int depth = 0; cause != null && depth < 8; depth++) {
-    if (cause.getClass().getSimpleName() == 'ChannelClosedException') {
+    if (agentTakes(cause)) {
       return cause
     }
     cause = cause.getCause()
   }
   return null
+}
+
+// What a helper of a node block that logs its own errors and lets the build go on (cleanJobWorkspace,
+// cleanShard, the Docker Hub login, the dependency-cache health check) still hands on, by throwing it: a lost
+// agent (lostAgentIn), which is the failure of the block (judgedAgentLoss: recorded, its node excluded, the block
+// run again), and an abort or a timeout of the helper itself. It returns when err is the helper's own error.
+def passOnAgentOrAbort(err) {
+  def lost = lostAgentIn(err)
+  if (lost != null) {
+    throw lost  // the agent is gone, not the helper's error: judgedAgentLoss takes it from here
+  }
+  if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+    throw err  // an abort or a timeout, not the helper's error
+  }
 }
 
 def firstErrorLine(err) {
@@ -787,9 +832,7 @@ def decideDepsCache() {
         }
       }
     } catch (err) {
-      if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
-        throw err
-      }
+      passOnAgentOrAbort(err)
       echo 'dependency cache: the health check could not run (' + err + '); this build uses the public package indexes'
     }
   }
@@ -830,7 +873,7 @@ def parameterEnv() {
 // Validate: the parameters, resolved. Fails the build, naming the parameter, before any heavy node is asked for.
 // A Validate whose agent Jenkins lost is recorded, its node excluded, and runs again on another node (keptOutBlock).
 def validateParameters() {
-  keptOutBlock('Validate') {
+  keptOutBlock('Validate', []) {
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       def resolved = [:]
       withEnv(parameterEnv()) {
@@ -1040,13 +1083,7 @@ def cleanShard(String id) {
       sh 'sh "$SHARD_CLEAN/ci/jenkins-shard-clean.sh" ' + id
     }
   } catch (err) {
-    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
-      throw err  // an abort of the cleanup itself, not a cleanup failure
-    }
-    def closed = closedChannel(err)
-    if (closed != null) {
-      throw closed  // the agent is gone, not a cleanup failure: judgedAgentLoss takes it from here
-    }
+    passOnAgentOrAbort(err)
     echo 'ralphd shard cleanup: ' + id + ' on ' + env.NODE_NAME + ': the cleanup did not run (' + firstErrorLine(err) + '); the build goes on'
   }
 }
@@ -1072,7 +1109,7 @@ def mergeAreas() {
     return
   }
   def failedAreas = []
-  keptOutBlock('Merge') {
+  keptOutBlock('Merge', []) {
     failedAreas.clear()
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       unstash 'mutation-plan'
@@ -1112,22 +1149,22 @@ def mergeAreas() {
 // build in Shards is on the record too): retried.tsv, archived, one tab-separated line per failed try, retried or
 // not (retriedLines), and the build's log, page and description: the failed tries, the nodes the build kept out
 // of its later requests and why, and each block that passed only on its second try. The file is written first, on
-// a node outside the exclusions (keptOutBlock), so a record whose own agent Jenkins lost is a failed try of the
-// record: its node excluded, the file written on another node with that line in it, and the log, page and
-// description, which follow, name it too. It never fails the build.
+// a node outside the exclusions (keptOutBlock, publishRecord), so a record whose own agent Jenkins lost is a failed
+// try of the record: its node excluded, the file written on another node with that line in it, and the log, page
+// and description, which follow, name it too. A try of the record that failed after the file it archived was
+// written, or before any file was archived (its cleanup losing the agent after the archive, the archive itself
+// failing), leaves the archived file other than the record of every failed try (recordArchived against
+// retriedLines): the record is then published once more
+// (`record-again`), off the nodes the record failed on, and that file holds every failed try before it. It runs
+// no test and is no second try of a failed block. It never fails the build.
 def reportRetries() {
   // a build that never got past Validate without a failed try has nothing to record, and asks for no node for it
   if (failedTries || planShards) {
-    try {
-      timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
-        keptOutBlock('record') {
-          def now = retriedLines()
-          writeFile file: 'retried.tsv', text: now ? now.join('\n') + '\n' : ''
-          archiveArtifacts artifacts: 'retried.tsv', allowEmptyArchive: true
-        }
-      }
-    } catch (err) {
-      echo 'the record of the failed tries could not be archived (' + firstErrorLine(err) + '); it is in the log below'
+    publishRecord('record', [])
+    if (recordArchived != retriedLines()) {
+      echo 'ralphd record: the archived retried.tsv is not the record of every failed try; publishing it once ' +
+           'more, off the nodes the record failed on'
+      publishRecord('record-again', recordFailedNodes())
     }
   }
   def lines = retriedLines()
@@ -1164,6 +1201,39 @@ def reportRetries() {
   } catch (err) {
     echo 'the build page could not name the failed tries (' + firstErrorLine(err) + '); they are in the log above'
   }
+}
+
+// The lines of the retried.tsv this build last archived (null: none archived yet).
+@Field def recordArchived = null
+
+// retried.tsv written with every failed try so far and archived, by the node block `name` (keptOutBlock, avoiding
+// the nodes in avoid as well as the build's exclusions); recordArchived keeps its lines. A failure is
+// logged (and is a failed try of `name`, in the log, page and description): it never fails the build.
+def publishRecord(String name, List avoid) {
+  try {
+    timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
+      keptOutBlock(name, avoid) {
+        def now = retriedLines()
+        writeFile file: 'retried.tsv', text: now ? now.join('\n') + '\n' : ''
+        archiveArtifacts artifacts: 'retried.tsv', allowEmptyArchive: true
+        recordArchived = now
+      }
+    }
+  } catch (err) {
+    echo 'the record of the failed tries could not be archived (' + firstErrorLine(err) + '); it is in the log below'
+  }
+}
+
+// The nodes a try of the record failed on, each once.
+def recordFailedNodes() {
+  def nodes = []
+  for (int i = 0; i < failedTries.size(); i++) {
+    def r = failedTries[i]
+    if (r.stage == 'record' && r.node && !nodes.contains(r.node)) {
+      nodes << r.node
+    }
+  }
+  return nodes
 }
 
 // retried.tsv's lines, one per failed try: the stage, the node it failed on, the node the block then passed on

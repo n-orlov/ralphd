@@ -1146,11 +1146,15 @@ a block whose agent Jenkins lost for a failed try like a shard's (recorded as `a
 runs the block once more from the start, outside the exclusions; a second lost agent is recorded too and fails
 the block. Any other failure of either try (a failed step, a refused request, an abort or a bound that ran out) is
 recorded before its error goes on, with its node, its try, its class and its reason, and is not run again.
-An agent lost while a block's own cleanup runs (`cleanJobWorkspace`, a shard's `cleanShard`) is the same lost
-agent: both cleanups hand a closed channel (`closedChannel`, a `ChannelClosedException` the error is or was caused
-by) on as the failure of the block, where `judgedAgentLoss` takes it, so it is recorded as `agent-lost`, its node
-is excluded and the block runs again, whether the block's body passed or not. An ordinary error of a cleanup (a
-file system that cannot be emptied, a script that fails) is logged and the build goes on: it fails no block and
+An agent lost while a helper that logs its own errors runs on the block's node (the cleanups `cleanJobWorkspace`
+and a shard's `cleanShard`, the Docker Hub login, the dependency-cache health check) is the same lost agent. What
+counts as a lost agent is the `agent()` condition's to say, never a list of exception classes kept in the
+pipeline: `agentTakes` asks the condition about the error and each of its causes (`lostAgentIn`), so an agent
+gone offline, a closed channel, an end of stream, a removed node or a node context the block no longer has all
+count. `passOnAgentOrAbort` hands the one the condition took on as the failure of the block, where
+`judgedAgentLoss` takes it, so it is recorded as `agent-lost`, its node is excluded and the block runs again,
+whether the block's body passed or not. An ordinary error of such a helper (a file system that cannot be emptied,
+a script that fails, a registry that refuses the login) is logged and the build goes on: it fails no block and
 excludes no node. When the exclusions leave nothing placed within
 `RETRY_AGENT_MINUTES` (for a shard counted, as the second try's placement bound is, only while the build runs no
 other shard), the request is withdrawn (`nodeWithin` for the others) and the block asks for the plain label once,
@@ -1163,15 +1167,23 @@ whether or not the block ran again and whether or not the second try passed: the
 `refused` for a request the tools refused, or `aborted` for an abort or a bound that ran out; `keptOutBlock`
 puts every failed try of Validate, Merge or the record there the same way: a lost agent as above, and any other
 failure with class `failed` (reason `block-failed`: the block failed on its node for a reason other than its
-agent), `refused` or `aborted`, none of which excludes its node. A record whose own two tries both fail has no
-file to write: its failed tries are in the build's log, description and summary. The pipeline's `post` step
+agent), `refused` or `aborted`, none of which excludes its node. A second try names its node in the first try's
+line as soon as it holds it, and takes it back if it fails. The pipeline's `post` step
 (`reportRetries`) runs whatever stage ended the build, so a shard that fails the build in Shards is on the record
 too. It writes `retried.tsv` first, one tab-separated line per failed try (the stage, the node it failed on, the
 node the block then passed on, empty when it was not run again or failed again, the error, the class, the reason,
 the try (1 or 2) and `excluded` when that node joined the exclusion list), archives it with the build's other
 results, and then names the failed tries, each excluded node with its stage and reason, and each block that passed
 only on its second try in the build's log, description and summary. A record whose own agent was lost is a line of
-the file it then writes on another node, and of the report.
+the file it then writes on another node, and of the report. A try of the record can also fail after the file it
+archived was written (its cleanup loses the agent once the archive is done) or before any file was archived (the
+archive itself fails). The archived file then differs from the record of every failed try (`recordArchived`
+against `retriedLines`), so the record is published once more as `record-again` (`publishRecord`). That request
+keeps out the nodes the record failed on as well as the build's exclusions, joins none of them to the exclusions,
+and falls back to the plain label as the other requests do. The file it archives holds every failed try before
+it, the record's own included. It runs no test and is not a second try of a failed block. A failure of that last
+publication is in the build's log, description and summary only, because no file can hold the failure of its own
+publication.
 
 A try names its node before anything else runs on it, so a checkout that fails there (a workspace an earlier
 build left that Jenkins' own clean cannot empty, such as a directory a test made unreadable) is retried on
