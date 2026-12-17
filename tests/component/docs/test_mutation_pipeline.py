@@ -237,7 +237,7 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     assert "onNode(placed, body, clean)" in shard_node, "a shard's node is reclaimed and checked out the same way"
     two_tries = code[code.index("def twoTries("):]
     two_tries = two_tries[:two_tries.index("\n}\n")]
-    assert "placeNode(o, label, { failedNode = env.NODE_NAME })" in two_tries
+    assert "placeNode(o, label, { held1.node = env.NODE_NAME })" in two_tries
     other = code[code.index("def onOtherAgent("):]
     other = other[:other.index("\n}\n")]
     assert "authNode(ask, { placedOn = env.NODE_NAME; held.node = placedOn }, o.clean)" in other
@@ -246,7 +246,7 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
     reclaim = reclaim[:reclaim.index("\n}\n")]
     assert 'if [ -n "$(ls -A)" ]' in reclaim, "a node new to this job has nothing to reclaim and pulls nothing"
     assert "chown -R" in reclaim and "chmod -R u+rwX /reap" in reclaim and "|| true" in reclaim
-    assert "keptOutNode(agentLabel(), avoid, { held.node = env.NODE_NAME if (first != null) { first.retry = held.node } }, null, body)" \
+    assert "keptOutNode(agentLabel(), avoid, { held.node = env.NODE_NAME if (first != null) { first.retry = held.node } }, null, body) }" \
         in " ".join(_function(code, "keptOutBlock").split()), \
         "Validate's, Merge's and the record's block names its node before the checkout too"
 
@@ -262,9 +262,17 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
     # the audit trail: every failed try, run again or not, is a line of retried.tsv with its class and reason
     assert audit_trail_problems(text) == []
     for name, old, new in [
-        ("first try recorded after it is judged", "    first = recordFailedTry(o, 1, failedNode, failure, err)\n    if (!runsAgain(err)) {\n      throw err\n    }\n",
-         "    if (!runsAgain(err)) {\n      throw err\n    }\n    first = recordFailedTry(o, 1, failedNode, failure, err)\n"),
-        ("second try not recorded", "    recordFailedTry(o, 2, held.node, second, err)\n", ""),
+        ("first try outside the recording helper", "    recordedTry(o, 1, held1, failure, null) {\n      placeNode(", "    {\n      placeNode("),
+        ("second try outside the recording helper", "  def passedOn = recordedTry(o, 2, held, second, null) {\n", "  def passedOn = {\n"),
+        ("the helper rethrows before it records", "    held.entry = recordFailedTry(o, attempt, held.node, failure, err)\n    throw err\n",
+         "    throw err\n    held.entry = recordFailedTry(o, attempt, held.node, failure, err)\n"),
+        ("the helper swallows the failure", "    held.entry = recordFailedTry(o, attempt, held.node, failure, err)\n    throw err\n",
+         "    held.entry = recordFailedTry(o, attempt, held.node, failure, err)\n"),
+        ("the helper records only a lost agent", "    held.entry = recordFailedTry(",
+         "    if (!agentLost(err)) {\n      throw err\n    }\n    held.entry = recordFailedTry("),
+        ("a block asks for its node beside the helper", "      keptOutBlock(name, avoid) {\n", "      keptOutNode(agentLabel(), avoid, {}, null) {\n"),
+        ("a second recording path", "  failedTries << entry\n  return entry\n}\n",
+         "  failedTries << entry\n  return entry\n}\n\ndef recordAside(err) {\n  recordFailedTry([name: 'x'], 1, '', [cls: '', reason: '', node: ''], err)\n}\n"),
         ("retry node not named", "  first.retry = passedOn\n", ""),
         ("failed tries not kept", "  failedTries << entry\n", ""),
         ("refusal given the classifier's class", "    failure.cls = 'refused'\n", ""),
@@ -316,32 +324,42 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
     assert kept_out_block_problems(text) == []
     for name, function, old, new in [
         ("Merge's lost agent off the record", "keptOutBlock",
-         "      def entry = recordFailedTry([name: name], attempt, held.node, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], err)\n",
-         "      def entry = [node: held.node, cls: '', reason: '']\n"),
-        ("second loss off the record", "keptOutBlock", "      if (!agentLost(err) || attempt == 2) {\n        throw err\n      }\n      first = entry\n",
-         "      first = entry\n"),
+         "      recordedTry([name: name], attempt, held, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], {",
+         "      withoutRecord([name: name], attempt, held, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], {"),
+        ("second loss off the record", "keptOutBlock", "      if (!agentLost(err) || attempt == 2) {\n        throw err\n      }\n      first = held.entry\n",
+         "      first = held.entry\n"),
         ("every failure taken for a lost agent", "keptOutBlock", "      if (!agentLost(err) || attempt == 2) {\n        throw err\n      }\n",
          "      if (attempt == 2) {\n        throw err\n      }\n"),
-        ("a failure that is no lost agent judged before it is recorded", "keptOutBlock",
-         "      def entry = recordFailedTry(",
-         "      if (!agentLost(err)) {\n        throw err\n      }\n      def entry = recordFailedTry("),
+        ("a failure that is no lost agent judged before it is recorded", "recordedTry",
+         "    held.entry = recordFailedTry(",
+         "    if (!agentLost(err)) {\n      throw err\n    }\n    held.entry = recordFailedTry("),
         ("a failure that is no lost agent recorded as infrastructure", "keptOutBlock",
          "[cls: 'failed', reason: BLOCK_FAILED_REASON, node: '']", "[cls: '', reason: '', node: '']"),
         ("a failed block taken for its node's fault", "nodeFaultReason",
          "return reason.startsWith('agent-lost:')", "return reason.startsWith('block-failed:') || reason.startsWith('agent-lost:')"),
-        ("pass node not named", "keptOutBlock", "        first.retry = held.node\n", ""),
+        ("pass node not named", "keptOutBlock", "            first.retry = held.node\n", ""),
         ("Merge keeps its first try's failed areas", "mergeAreas", "    failedAreas.clear()\n", ""),
         ("written after the report", "reportRetries", "  def lines = retriedLines()\n  echo lines ?",
          "  def lines = []\n  echo lines ?"),
-        ("the record not published again", "reportRetries", "      publishRecord('record-again', recordFailedNodes())\n", ""),
-        ("a short file judged by nothing", "reportRetries", "if (recordArchived != retriedLines()) {", "if (recordArchived == null) {"),
+        ("the record not published again", "reportRetries", "      publishRecord('record-again', avoided)\n", ""),
+        ("a short file judged by nothing", "reportRetries", "while (recordArchived != retriedLines() &&", "while (recordArchived == null &&"),
+        # verify 7228: record-again archived the record's line, lost its agent in its cleanup, then failed with exit 1
+        # on its retry node; one publication again left both of its own lines out while a fourth node was free
+        ("the record published again only once", "reportRetries", "    while (recordArchived != retriedLines() && recordMayPublishAgain(avoided)) {",
+         "    if (recordArchived != retriedLines() && recordMayPublishAgain(avoided)) {"),
+        ("a failed record-again not kept out of the next", "recordFailedNodes", " || r.stage == 'record-again'", ""),
+        ("the publications never end", "recordMayPublishAgain", "    if (!avoided.contains(now[i])) {", "    if (true) {"),
+        ("the publications end after the first record-again", "recordMayPublishAgain", "  if (avoided == null) {\n    return true\n  }\n",
+         "  if (avoided != null) {\n    return false\n  }\n"),
+        ("an aborted record published again", "recordMayPublishAgain", "last.cls == 'aborted'", "last.cls == 'never'"),
         ("the archived lines not kept", "publishRecord", "        recordArchived = now\n", ""),
-        ("published again on the node the record failed on", "recordFailedNodes", "r.stage == 'record' && ", "false && "),
+        ("published again on the node the record failed on", "recordFailedNodes", "(r.stage == 'record' || r.stage == 'record-again') && ", "false && "),
         ("avoided nodes not kept out", "keptOutNode", "      kept << avoid[i]\n", ""),
         ("avoided nodes excluded build-wide", "keptOutNode", "      kept << avoid[i]\n",
          "      excludeNode(avoid[i], 'record', 'agent-lost: avoided')\n"),
-        ("the retry node named only after the pass", "keptOutBlock", "        if (first != null) {\n          first.retry = held.node\n        }\n", ""),
-        ("a failed second try keeps the retry node", "keptOutBlock", "      if (first != null) {\n        first.retry = ''\n      }\n", ""),
+        ("the retry node named only after the pass", "keptOutBlock", "          if (first != null) {\n            first.retry = held.node\n          }\n", ""),
+        ("a failed second try keeps the retry node", "keptOutBlock", "        if (first != null) {\n          first.retry = ''\n        }\n", ""),
+        ("the retry node taken back after the record", "recordedTry", "    if (beforeRecord != null) {\n      beforeRecord.call()\n    }\n", ""),
     ]:
         assert kept_out_block_problems(_planted(text, function, old, new)) != [], name
     # an agent lost under a block's own cleanup is the same lost agent; an ordinary cleanup error is not a failure
@@ -971,15 +989,16 @@ def audit_trail_problems(text: str) -> list[str]:
     code = _code_of(text)
     problems = []
     two = " ".join(_function(code, "twoTries").split())
-    first = two.find("first = recordFailedTry(o, 1, failedNode, failure, err)")
+    tried = two.find("recordedTry(o, 1, held1, failure, null) { placeNode(o, label, { held1.node = env.NODE_NAME }) {")
+    first = two.find("first = held1.entry")
     again = two.find("if (!runsAgain(err))")
     judged = two.find("failure.cls == 'test'")
-    if not -1 < first < again < judged:
+    if not -1 < tried < first < again < judged:
         problems.append("a failed first try is not recorded before it is judged: a refused request, an abort or a "
                         "test failure, which are not run again, would leave no line")
-    if "recordFailedTry(o, 2, held.node, second, err)" not in two or \
-            "onOtherAgent(o, o.label.call(2), failedNode, body, held, second)" not in two:
+    if "recordedTry(o, 2, held, second, null) { onOtherAgent(o, o.label.call(2), failedNode, body, held, second) }" not in two:
         problems.append("a failed second try is not recorded with its node and class")
+    problems += recorded_try_problems(text)
     if "first.retry = passedOn" not in two:
         problems.append("the first try's line does not name the node the block passed on")
     record = " ".join(_function(code, "recordFailedTry").split())
@@ -1006,6 +1025,50 @@ def audit_trail_problems(text: str) -> list[str]:
     merge = text[text.index("stage('Merge')"):]
     if "reportRetries" in merge.split("post {")[0]:
         problems.append("the Merge stage reports the failed tries: a build that ends before it records none")
+    return problems
+
+
+def recorded_try_problems(text: str) -> list[str]:
+    """Why a failed try of a node block could leave no line: every try runs through one helper, recordedTry, which
+    puts whatever the try failed with on the record (recordFailedTry, which also excludes the node when the reason
+    names it) before the error goes on. recordFailedTry is called nowhere else; the two retry policies (twoTries,
+    keptOutBlock) make their node requests only inside it; and no other function of the pipeline asks for a node
+    except through them and the request machinery they call."""
+    code = _code_of(text)
+    problems = []
+    helper = " ".join(_function(code, "recordedTry").split())
+    catch = helper.find("} catch (err) {")
+    recorded = helper.find("held.entry = recordFailedTry(o, attempt, held.node, failure, err) throw err }")
+    if not -1 < helper.find("try { return request.call()") < catch < recorded or "throw err" in helper[catch:recorded]:
+        problems.append("recordedTry does not record every failure of the try before its error goes on")
+    defs = _defs(code)
+    calls = sorted(name for name, body in defs.items() if name not in ("recordedTry", "recordFailedTry")
+                   and re.search(r"\brecordFailedTry\(", body))
+    if calls:
+        problems.append(f"a failed try is recorded beside recordedTry, in {calls}")
+    takes = {name for name, body in defs.items() if re.search(r"\bnode\(", body)}
+    grown = True
+    while grown:
+        grown = False
+        for name, body in defs.items():
+            if name not in takes and any(re.search(rf"\b{t}\(", body) for t in takes):
+                takes.add(name)
+                grown = True
+    machinery = {"authNode", "shardNode", "placeNode", "keptOutNode", "nodeWithin", "onOtherAgent"}
+    policies = {"twoTries", "keptOutBlock"}
+    for name in sorted(takes - machinery - policies):
+        body = defs[name]
+        direct = sorted(m for m in machinery if re.search(rf"\b{m}\(", body))
+        if direct:
+            problems.append(f"{name} asks for a node through {direct}, outside the tries recordedTry records")
+    for name in sorted(policies):
+        body = defs[name]
+        for m in machinery:
+            for call in re.finditer(rf"\b{m}\(", body):
+                inside = [s for s in re.finditer(r"recordedTry\(", body) if s.start() < call.start() and
+                          _closing(body, body.index("{", _closing(body, s.end() - 1) + 1)) > call.start()]
+                if not inside:
+                    problems.append(f"{name} calls {m} outside recordedTry: a failure there is on no record")
     return problems
 
 
@@ -1062,18 +1125,18 @@ def kept_out_block_problems(text: str) -> list[str]:
     problems = []
     kept = " ".join(_function(code, "keptOutBlock").split())
     loop = kept.find("for (int attempt = 1; attempt <= 2; attempt++) {")
-    recorded = kept.find("def entry = recordFailedTry([name: name], attempt, held.node, "
-                         "[cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], err)")
-    judged = kept.find("if (!agentLost(err) || attempt == 2) { throw err }")
+    recorded = kept.find("recordedTry([name: name], attempt, held, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], {")
+    request = kept.find("keptOutNode(agentLabel(), avoid, {")
+    judged = kept.find("if (!agentLost(err) || attempt == 2) { throw err } first = held.entry")
     catch = kept.find("} catch (err) {")
-    if not -1 < loop < catch < recorded < judged or "throw err" in kept[catch:recorded]:
+    if not -1 < loop < recorded < request < catch < judged or "throw err" in kept[catch:judged]:
         problems.append("keptOutBlock does not record every failed try, of either attempt and whatever failed it, before "
                         "it judges whether to run the block again (only a lost agent, on the first attempt, is)")
     if not re.search(r"@Field def BLOCK_FAILED_REASON = 'block-failed: [^']+'", code) or \
             not node_fault(text, "agent-lost: x") or node_fault(text, "block-failed: the block failed on its node"):
         problems.append("a failed try of a block outside twoTries that is no lost agent is not classed `failed`, "
                         "or excludes its node")
-    if "first = entry" not in kept or "first.retry = held.node" not in kept or \
+    if "first = held.entry" not in kept or "first.retry = held.node" not in kept or \
             "retriedStages << [stage: name, failed: first.node, node: held.node" not in kept:
         problems.append("keptOutBlock does not name the node a block passed on after it lost its agent")
     if "failedAreas.clear()" not in _function(code, "mergeAreas"):
@@ -1081,8 +1144,9 @@ def kept_out_block_problems(text: str) -> list[str]:
     report = " ".join(_function(code, "reportRetries").split())
     publish = " ".join(_function(code, "publishRecord").split())
     first, again, republish, lines = (report.find(s) for s in (
-        "publishRecord('record', [])", "if (recordArchived != retriedLines()) {",
-        "publishRecord('record-again', recordFailedNodes())", "def lines = retriedLines()"))
+        "publishRecord('record', [])",
+        "while (recordArchived != retriedLines() && recordMayPublishAgain(avoided)) { avoided = recordFailedNodes()",
+        "publishRecord('record-again', avoided)", "def lines = retriedLines()"))
     if not -1 < first < lines or report.find("addSummary(") < lines or \
             "keptOutBlock(name, avoid) { def now = retriedLines() writeFile file: 'retried.tsv'" not in publish:
         problems.append("the record reports before it writes retried.tsv: its own lost agent is on neither")
@@ -1091,19 +1155,34 @@ def kept_out_block_problems(text: str) -> list[str]:
         problems.append("a try of the record that failed after (or before) the file it archived leaves that file short "
                         "of it: the record is not published again when the archived lines are not every failed try's")
     failed_nodes = " ".join(_function(code, "recordFailedNodes").split())
-    if "if (r.stage == 'record' && r.node && !nodes.contains(r.node)) { nodes << r.node }" not in failed_nodes:
-        problems.append("the record published again does not keep out the nodes the record failed on")
+    if "if ((r.stage == 'record' || r.stage == 'record-again') && r.node && !nodes.contains(r.node)) { nodes << r.node }" \
+            not in failed_nodes:
+        problems.append("the record published again does not keep out every node a publication of the record failed on")
+    again_rule = " ".join(_function(code, "recordMayPublishAgain").split())
+    aborted = again_rule.find("if (last != null && (last.stage == 'record' || last.stage == 'record-again') && "
+                              "last.cls == 'aborted') { return false }")
+    first_time = again_rule.find("if (avoided == null) { return true }")
+    grew = again_rule.find("def now = recordFailedNodes() for (int i = 0; i < now.size(); i++) { "
+                           "if (!avoided.contains(now[i])) { return true } }")
+    if not -1 < aborted < first_time < grew or not again_rule.endswith("return false"):
+        problems.append("a record-again that failed in turn leaves the archived file short of its own failed tries "
+                        "while a node it never failed on is left, or the publications do not end: the record is "
+                        "published again only while the last one failed on a node none before it kept out, and "
+                        "never after an abort")
     request = " ".join(_function(code, "keptOutNode").split())
     if "for (int i = 0; i < avoid.size(); i++) { if (avoid[i] && !kept.contains(avoid[i])) { kept << avoid[i] } }" \
             not in request or "excludeNode(" in request:
         problems.append("a request's own avoided nodes are not kept out of it, or join the build's exclusions")
     named = kept.find("held.node = env.NODE_NAME if (first != null) { first.retry = held.node } }")
-    taken_back = kept.find("if (first != null) { first.retry = '' } def entry = recordFailedTry(")
-    if not -1 < named < catch < taken_back:
+    taken_back = kept.find("node: ''], { if (first != null) { first.retry = '' } }) {")
+    helper = " ".join(_function(code, "recordedTry").split())
+    if not -1 < taken_back < named < catch or \
+            not -1 < helper.find("beforeRecord.call()") < helper.find("held.entry = recordFailedTry("):
         problems.append("the second try does not name its node in the first try's line before its body runs (the "
                         "record's own file lacks it), or a failed second try keeps it there")
     if "if (failedTries || planShards) {" not in report:
         problems.append("a build that failed a try before it planned a shard writes no retried.tsv")
+    problems += recorded_try_problems(text)
     return problems
 
 

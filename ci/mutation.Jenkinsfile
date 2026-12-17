@@ -417,31 +417,33 @@ def keptOutNode(String label, List avoid, Closure placed, Closure clean, Closure
 def keptOutBlock(String name, List avoid, Closure body) {
   def first = null
   for (int attempt = 1; attempt <= 2; attempt++) {
-    def held = [node: '']
+    def held = [node: '', entry: null]
     try {
-      keptOutNode(agentLabel(), avoid, {
-        held.node = env.NODE_NAME
+      recordedTry([name: name], attempt, held, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], {
+        // a failed second try takes its node back out of the first try's line before it is recorded
         if (first != null) {
-          first.retry = held.node
+          first.retry = ''
         }
-      }, null, body)
+      }) {
+        keptOutNode(agentLabel(), avoid, {
+          held.node = env.NODE_NAME
+          if (first != null) {
+            first.retry = held.node
+          }
+        }, null, body)
+      }
       if (first != null) {
-        first.retry = held.node
         retriedStages << [stage: name, failed: first.node, node: held.node, error: first.cls + ': ' + first.reason]
         echo 'ralphd retry: ' + name + ' passed on its second try on ' + held.node + ' after losing its agent on ' + first.node
       }
       return
     } catch (err) {
-      // Every failed try is on the record before its error goes on; only a lost agent runs the block again.
-      if (first != null) {
-        first.retry = ''
-      }
-      def entry = recordFailedTry([name: name], attempt, held.node, [cls: 'failed', reason: BLOCK_FAILED_REASON, node: ''], err)
+      // recordedTry put the failed try on the record before its error came here; only a lost agent runs the block again.
       if (!agentLost(err) || attempt == 2) {
         throw err
       }
-      first = entry
-      echo 'ralphd retry: ' + name + ' lost its agent on ' + (held.node ?: 'no node') + ' (' + entry.reason + '); running it once more without that node'
+      first = held.entry
+      echo 'ralphd retry: ' + name + ' lost its agent on ' + (held.node ?: 'no node') + ' (' + first.reason + '); running it once more without that node'
     }
   }
 }
@@ -599,7 +601,7 @@ def runsAgain(err) {
 // `(<label>) && !"<failed node>"` and `&& !"<node>"` for each node the build excluded, waiting at most
 // RETRY_AGENT_MINUTES for one on top of the block's bound, then the plain label, then fails. A block that
 // passes only on its second try is listed (retriedStages), with the failed node and the reason. Every failed
-// try is recorded (failedTries, recordFailedTry) with its class and reason, run again or not, and a node that
+// try is recorded (recordedTry, recordFailedTry: failedTries) with its class and reason, run again or not, and a node that
 // failed its health check or lost its agent joins the build's exclusion list (excludeNode).
 // o.name: the name the record and messages use. o.label: { int attempt -> label }. o.minutes: the body's bound.
 // o.exclusive: a shard, placed by shardNode on a node that runs no other shard of the build (both tries).
@@ -610,13 +612,18 @@ def twoTries(Map o, Closure body) {
   def failure = [cls: '', reason: '', node: '']
   def first = null
   def label = o.label.call(1)
+  def held1 = [node: '', entry: null]
   try {
-    placeNode(o, label, { failedNode = env.NODE_NAME }) {
-      classifiedTry(o, label, body, failure)
+    recordedTry(o, 1, held1, failure, null) {
+      placeNode(o, label, { held1.node = env.NODE_NAME }) {
+        classifiedTry(o, label, body, failure)
+      }
     }
     return
   } catch (err) {
-    first = recordFailedTry(o, 1, failedNode, failure, err)
+    // recordedTry put the failed try on the record before its error came here
+    failedNode = held1.node
+    first = held1.entry
     if (!runsAgain(err)) {
       throw err
     }
@@ -630,14 +637,10 @@ def twoTries(Map o, Closure body) {
   if (!failedNode) {
     error(o.name + ': its first try got no node of ' + label + ', so no second try (' + firstError + ')')
   }
-  def held = [node: '']
+  def held = [node: '', entry: null]
   def second = [cls: '', reason: '', node: '']
-  def passedOn = ''
-  try {
-    passedOn = onOtherAgent(o, o.label.call(2), failedNode, body, held, second)
-  } catch (err) {
-    recordFailedTry(o, 2, held.node, second, err)
-    throw err
+  def passedOn = recordedTry(o, 2, held, second, null) {
+    onOtherAgent(o, o.label.call(2), failedNode, body, held, second)
   }
   first.retry = passedOn
   retriedStages << [stage: o.name, failed: failedNode, node: passedOn, error: firstError]
@@ -674,6 +677,27 @@ def excludeNode(String node, String stage, String reason) {
     echo 'ralphd: node ' + node + ' is excluded from the rest of the build (' + stage + ': ' + reason + ')'
   }
   return true
+}
+
+// The one way a try of a node block runs (twoTries' two tries of Prepare and the shards, keptOutBlock's of
+// Validate, Merge and the post step's record and record-again): request (the node request and the block on it,
+// its cleanups included) is the try, and whatever it fails with, wherever on the node or in the request, is put on
+// the record (recordFailedTry: its node, try, class and reason, and the node excluded from the rest of the build
+// when the reason names it) before the error goes on, unchanged. A helper on the node that logs its own errors
+// (cleanJobWorkspace, cleanShard, the Docker Hub login, the dependency-cache health check) hands a lost agent on
+// (passOnAgentOrAbort), so it ends the try here too. held.node: the node the try holds, named by its placed() as
+// soon as it holds one; held.entry: the try's line once it failed. beforeRecord (null: none) runs first.
+// failure: the class and reason the try's classifier gave (classifiedTry), if it ran.
+def recordedTry(Map o, int attempt, Map held, Map failure, Closure beforeRecord, Closure request) {
+  try {
+    return request.call()
+  } catch (err) {
+    if (beforeRecord != null) {
+      beforeRecord.call()
+    }
+    held.entry = recordFailedTry(o, attempt, held.node, failure, err)
+    throw err
+  }
 }
 
 // One failed try on the record (failedTries), with its class and reason: the classifier's (a try that failed
@@ -1155,16 +1179,20 @@ def mergeAreas() {
 // written, or before any file was archived (its cleanup losing the agent after the archive, the archive itself
 // failing), leaves the archived file other than the record of every failed try (recordArchived against
 // retriedLines): the record is then published once more
-// (`record-again`), off the nodes the record failed on, and that file holds every failed try before it. It runs
-// no test and is no second try of a failed block. It never fails the build.
+// (`record-again`), off the nodes the record failed on, and that file holds every failed try before it. A
+// record-again that fails in turn leaves the file short again: the record is published once more while it is short
+// and its last publication failed on a node none before it kept out (recordMayPublishAgain), so the publications
+// end. It runs no test and is no second try of a failed block. It never fails the build.
 def reportRetries() {
   // a build that never got past Validate without a failed try has nothing to record, and asks for no node for it
   if (failedTries || planShards) {
     publishRecord('record', [])
-    if (recordArchived != retriedLines()) {
+    def avoided = null
+    while (recordArchived != retriedLines() && recordMayPublishAgain(avoided)) {
+      avoided = recordFailedNodes()
       echo 'ralphd record: the archived retried.tsv is not the record of every failed try; publishing it once ' +
-           'more, off the nodes the record failed on'
-      publishRecord('record-again', recordFailedNodes())
+           'more, off the nodes the record failed on (' + (avoided ? avoided.join(', ') : 'none') + ')'
+      publishRecord('record-again', avoided)
     }
   }
   def lines = retriedLines()
@@ -1224,12 +1252,34 @@ def publishRecord(String name, List avoid) {
   }
 }
 
-// The nodes a try of the record failed on, each once.
+// Whether the record, whose archived file is short of a failed try, is published (once more): never when its last
+// try was aborted or ran past its bound (an abort is not run again); else always after the first publication
+// (avoided: null), and after a record-again that kept out `avoided` only when a try of the record failed since on a
+// node outside them. The next one keeps that node out too, so each node of the label fails it at most once (the
+// plain label is asked only once the exclusions left nothing placed within RETRY_AGENT_MINUTES), and the loop ends.
+def recordMayPublishAgain(List avoided) {
+  def last = failedTries ? failedTries[failedTries.size() - 1] : null
+  if (last != null && (last.stage == 'record' || last.stage == 'record-again') && last.cls == 'aborted') {
+    return false
+  }
+  if (avoided == null) {
+    return true
+  }
+  def now = recordFailedNodes()
+  for (int i = 0; i < now.size(); i++) {
+    if (!avoided.contains(now[i])) {
+      return true
+    }
+  }
+  return false
+}
+
+// The nodes a try of the record (record or record-again) failed on, each once.
 def recordFailedNodes() {
   def nodes = []
   for (int i = 0; i < failedTries.size(); i++) {
     def r = failedTries[i]
-    if (r.stage == 'record' && r.node && !nodes.contains(r.node)) {
+    if ((r.stage == 'record' || r.stage == 'record-again') && r.node && !nodes.contains(r.node)) {
       nodes << r.node
     }
   }

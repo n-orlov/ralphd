@@ -1161,7 +1161,13 @@ other shard), the request is withdrawn (`nodeWithin` for the others) and the blo
 so a build never waits on a label its own exclusions emptied. Other infrastructure failures (a full disk, a
 memory stall, the disk budget) keep out only the node of their own retry.
 
-**Every failed try is recorded.** `twoTries` puts each failed try in `failedTries` with its class and reason,
+**Every failed try is recorded.** Every try of a node block runs through one helper, `recordedTry`: `twoTries`'
+two tries of Prepare and the shards, and `keptOutBlock`'s of Validate, Merge and the record. Whatever a try fails
+with, in its body, on its node or in its node request, `recordedTry` records it (`recordFailedTry`) before the
+error goes on. That record holds the node, the try, the class and the reason, and the node joins the build's
+exclusions when the reason names it. A helper on the node that logs its own errors (the cleanups, the Docker Hub
+login, the dependency-cache health check) hands a lost agent on, so the lost agent ends the try there too.
+`twoTries` puts each failed try in `failedTries` with its class and reason,
 whether or not the block ran again and whether or not the second try passed: the class is the classifier's
 (`infrastructure` or `test`), `infrastructure` with reason `agent-lost` for a try whose agent Jenkins lost,
 `refused` for a request the tools refused, or `aborted` for an abort or a bound that ran out; `keptOutBlock`
@@ -1179,11 +1185,14 @@ the file it then writes on another node, and of the report. A try of the record 
 archived was written (its cleanup loses the agent once the archive is done) or before any file was archived (the
 archive itself fails). The archived file then differs from the record of every failed try (`recordArchived`
 against `retriedLines`), so the record is published once more as `record-again` (`publishRecord`). That request
-keeps out the nodes the record failed on as well as the build's exclusions, joins none of them to the exclusions,
-and falls back to the plain label as the other requests do. The file it archives holds every failed try before
-it, the record's own included. It runs no test and is not a second try of a failed block. A failure of that last
-publication is in the build's log, description and summary only, because no file can hold the failure of its own
-publication.
+keeps out every node a try of the record or of `record-again` failed on, as well as the build's exclusions. It
+joins none of them to the exclusions and falls back to the plain label as the other requests do. The file it
+archives holds every failed try before it, the record's own included. A `record-again` that fails in turn leaves
+the archived file short again, so the record is published once more for as long as the file is short and the last
+publication failed on a node no earlier one kept out (`recordMayPublishAgain`). Each node of the label fails it at
+most once, so the publications end. They also stop after an abort, or a publication that ran past its bound. A
+`record-again` runs no test and is not a second try of a failed block. The failure of the last publication is in
+the build's log, description and summary only, because no file can hold the failure of its own publication.
 
 A try names its node before anything else runs on it, so a checkout that fails there (a workspace an earlier
 build left that Jenkins' own clean cannot empty, such as a directory a test made unreadable) is retried on
