@@ -139,8 +139,14 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
   option. A shell script (a `.sh` or `.bash` file, or one whose `#!` line names a shell) is read
   whole, as bash reads it: a quoted string runs over every line it spans, quoted fragments that
   touch are one word, an unquoted newline or control operator ends a command, and a comment, a
-  here-document line, a `$(...)` (also inside double quotes) and the script of `<shell> -c` or
-  `eval` are read as commands too; a command is named at the line it starts on. Any other file is
+  here-document line and the script of `<shell> -c` or `eval` are read as commands too; a command
+  is named at the line it starts on. A command substitution (`$(...)` or backticks, unquoted or
+  inside double quotes, where an escaped `\$(` or backtick opens none and a quote or `)` inside
+  the substitution's own script does not end it) whose script is one `printf` or `echo` of literal
+  words is replaced by the output bash gives it, split into words when unquoted, so
+  `pytest $(printf %s -m) <name>` selects `<name>` and `"docker(mode='$(printf %s -m <name>)')"` is a
+  keyword value; any other substitution keeps its text in the word and its script is read as
+  commands of its own. Any other file is
   read by logical lines: each is split into the words bash makes of it, and a command wrapped over
   backslash continuation lines (and an argv list wrapped between `-m` and its expression) is one
   line, named at its first. The join is read the way each tool reads it: the shell deletes a

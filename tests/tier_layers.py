@@ -746,12 +746,141 @@ def _quoted_end(text: str, at: int, quote: str, escapes: bool = True) -> int:
     return len(text)
 
 
-def _substitutions(body: str) -> list[str]:
-    """The texts a double-quoted body runs as commands: what follows each `$(`, and each
-    backtick-quoted piece."""
-    found = [body[m.end():] for m in re.finditer(r"\$\(", body)]
-    found += re.findall(r"`([^`]*)`", body)
-    return found
+def _word_start(text: str, at: int, origin: int) -> bool:
+    """Whether the character at `at` begins a word, so a `#` there starts a comment."""
+    return at == origin or text[at - 1] in " \t\n;&|()"
+
+
+def _paren_end(text: str, at: int) -> int:
+    """The offset of the `)` that closes the `$(` whose script starts at `at`, read as bash reads
+    a script: a quoted string, an escaped character, a comment and a nested substitution cannot
+    close it. The end of the text when nothing closes it."""
+    depth, i, n = 1, at, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\":
+            i += 2
+        elif char == "'":
+            i = _quoted_end(text, i + 1, "'", escapes=False) + 1
+        elif char == "$" and text.startswith("'", i + 1):
+            i = _quoted_end(text, i + 2, "'") + 1
+        elif char == '"':
+            i = _double_quoted_end(text, i + 1)[0] + 1
+        elif char == "`":
+            i = _quoted_end(text, i + 1, "`") + 1
+        elif char == "#" and _word_start(text, i, at):
+            close = text.find("\n", i)
+            i = n if close < 0 else close
+        elif char == "(":
+            depth += 1
+            i += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+            i += 1
+        else:
+            i += 1
+    return n
+
+
+def _double_quoted_end(text: str, at: int) -> tuple[int, list[tuple[str, int, int]]]:
+    """The offset of the `"` that closes the double-quoted string whose body starts at `at`, and
+    the command substitutions bash runs inside it, as (opener, script start, script end): a
+    `$(...)` or a backtick piece. An escaped dollar sign or backtick opens nothing, a `$((...))` is
+    arithmetic, and a quote inside a substitution belongs to the substitution's script."""
+    found: list[tuple[str, int, int]] = []
+    i, n = at, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\":
+            i += 2
+        elif char == '"':
+            return i, found
+        elif char == "`":
+            close = _quoted_end(text, i + 1, "`")
+            found.append(("`", i + 1, close))
+            i = close + 1
+        elif char == "$" and text.startswith("((", i + 1):
+            i = _paren_end(text, i + 2) + 1
+        elif char == "$" and text.startswith("(", i + 1):
+            close = _paren_end(text, i + 2)
+            found.append(("$(", i + 2, close))
+            i = close + 1
+        elif char == "$" and text.startswith("{", i + 1):
+            close = text.find("}", i + 2)
+            i = n if close < 0 else close + 1
+        else:
+            i += 1
+    return n, found
+
+
+_BACKTICK_ESCAPE = re.compile(r"\\([$`\\])")
+
+
+def _backtick_script(body: str) -> str:
+    """The script a backtick substitution runs: a backslash before `$`, a backtick or a backslash
+    is dropped first."""
+    return _BACKTICK_ESCAPE.sub(r"\1", body)
+
+
+_ECHO_OPTIONS = re.compile(r"^-[neE]+$")
+_PRINTF_CONVERSION = re.compile(r"(%.?)", re.DOTALL)
+
+
+def _printf_output(args: list[str]) -> str | None:
+    """What bash's `printf` prints for `args` when its format holds only `%s`, `%d`/`%i` of whole
+    numbers, `%%`, plain text and backslash escapes: the format is reused until the arguments are
+    used up. None for anything else."""
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args or (args[0].startswith("-") and args[0] != "-") or re.search(r"\\c|\\$", args[0]):
+        return None
+    pieces, rest = _PRINTF_CONVERSION.split(args[0]), args[1:]
+    out: list[str] = []
+    while True:
+        used = 0
+        for k, piece in enumerate(pieces):
+            if k % 2 == 0:
+                out.append(_ansi_c(piece))
+            elif piece == "%%":
+                out.append("%")
+            else:
+                value = rest[used] if used < len(rest) else ""
+                used += 1
+                if piece in ("%d", "%i"):
+                    if not re.fullmatch(r"[+-]?\d*", value):
+                        return None
+                    value = str(int(value or "0"))
+                elif piece != "%s":
+                    return None
+                out.append(value)
+        rest = rest[used:]
+        if not used or not rest:
+            return "".join(out)
+
+
+def _substitution_output(script: str) -> str | None:
+    """The text a command substitution yields, trailing newlines removed, when its script is one
+    `printf` or `echo` command of literal words (no expansion bash would make at run time); None
+    when only running the script would tell."""
+    if "`" in script or re.search(r"\$(?!')", script):
+        return None
+    commands = _shell_commands(script, depth=_SHELL_DEPTH)
+    if len(commands) != 1 or not commands[0][2]:
+        return None
+    head, *args = commands[0][2]
+    if head == "printf":
+        out = _printf_output(args)
+    elif head == "echo":
+        flags = 0
+        while flags < len(args) and _ECHO_OPTIONS.match(args[flags]):
+            flags += 1
+        out = None if any("e" in flag for flag in args[:flags]) and any("\\" in a for a in args[flags:]) \
+            else " ".join(args[flags:])
+    else:
+        return None
+    return None if out is None else out.rstrip("\n")
 
 
 def _shell_commands(text: str, first_line: int = 1, depth: int = 0) -> list[tuple[int, int, list[str]]]:
@@ -802,6 +931,17 @@ def _shell_commands(text: str, first_line: int = 1, depth: int = 0) -> list[tupl
             if not words:
                 start = line
 
+    def substitute(opener: str, script_at: int, script_end: int, at_line: int) -> str | None:
+        """The text a command substitution puts in its word: the output of a script whose output
+        is known without running it, else None (the script is read as commands of its own)."""
+        script = text[script_at:script_end]
+        if opener == "`":
+            script = _backtick_script(script)
+        output = _substitution_output(script) if depth < _SHELL_DEPTH else None
+        if output is None:
+            nest(script, at_line)
+        return output
+
     while i < n:
         char = text[i]
         if char == "\\":
@@ -823,20 +963,34 @@ def _shell_commands(text: str, first_line: int = 1, depth: int = 0) -> list[tupl
         elif char == '"' or (char == "$" and text.startswith('"', i + 1)):
             begin()
             body_at = i + (1 if char == '"' else 2)
-            close = _quoted_end(text, body_at, '"')
-            body = text[body_at:close]
-            for script in _substitutions(body):
-                nest(script, line)
-            word.append(_double_quoted(body))
-            line += body.count("\n")
+            close, found = _double_quoted_end(text, body_at)
+            piece = body_at
+            for opener, script_at, script_end in found:
+                word.append(_double_quoted(text[piece:script_at - len(opener)]))
+                output = substitute(opener, script_at, script_end,
+                                    line + text.count("\n", body_at, script_at))
+                word.append(text[script_at - len(opener):script_end + 1] if output is None else output)
+                piece = min(script_end + 1, close)
+            word.append(_double_quoted(text[piece:close]))
+            line += text.count("\n", body_at, close)
             i = close + 1
-        elif char == "`":
-            begin()
-            close = _quoted_end(text, i + 1, "`")
-            nest(text[i + 1:close], line)
-            word.append(text[i:close + 1])
+        elif char == "`" or (char == "$" and text.startswith("(", i + 1)
+                             and not text.startswith("((", i + 1)):
+            opener = "`" if char == "`" else "$("
+            script_at = i + len(opener)
+            close = _quoted_end(text, script_at, "`") if char == "`" else _paren_end(text, script_at)
+            output = substitute(opener, script_at, close, line)
             line += text.count("\n", i, close)
             i = close + 1
+            if output is None:
+                begin()
+                word.append(text[script_at - len(opener):close + 1])
+            for piece in [] if output is None else re.split(r"([ \t\n]+)", output):
+                if piece and piece[0] in " \t\n":
+                    end_word()  # an unquoted substitution's output is split into words
+                elif piece:
+                    begin()
+                    word.append(piece)
         elif char == "#" and not started:
             close = text.find("\n", i)
             close = n if close < 0 else close

@@ -118,10 +118,12 @@ def _real_pytest(tmp: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def _bash_argv(text: str, tmp: Path) -> list[str]:
-    """The words real bash makes of the recipe's one command, the function it names printing them."""
+    """The words real bash makes of the recipe's one command, the function it names printing them
+    (inside a command substitution `echo` is bash's own, so the substitution yields its output)."""
     script = tmp / "recipe.sh"
     script.write_text("show() { printf '%s\\0' \"${FUNCNAME[1]}\" \"$@\"; }\n"
-                      "pytest() { show \"$@\"; }\npython() { show \"$@\"; }\necho() { show \"$@\"; }\n"
+                      "pytest() { show \"$@\"; }\npython() { show \"$@\"; }\n"
+                      "echo() { if (( BASH_SUBSHELL )); then builtin echo \"$@\"; else show \"$@\"; fi; }\n"
                       + _EXPAND(text), encoding="utf-8")
     out = subprocess.run(["bash", str(script)], cwd=tmp, capture_output=True, check=True,
                          timeout=scaled(30)).stdout
