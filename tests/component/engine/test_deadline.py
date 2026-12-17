@@ -230,13 +230,20 @@ class _FakeMonotonic:
 
 
 @pytest.mark.asyncio
-async def test_pause_credits_only_the_actually_parked_time(tmp_path):
+async def test_pause_credits_only_the_actually_parked_time(tmp_path, monkeypatch):
+    # loop.py's own clock is hand-cranked (`_FakeMonotonic` above): the
+    # parked span is exactly what the test advances, never a real sleep a
+    # loaded host can stretch past any tolerance.
+    fake_time = _FakeMonotonic(real_time, start=1_000_000.0)
+    monkeypatch.setattr(loop_mod, "time", fake_time)
+
     sup = _pause_supervisor(tmp_path, job_timeout_s=3600)
     orig_deadline, orig_epoch = sup.deadline, sup._deadline_epoch
 
     # Time that passes BEFORE the pause is even requested must not be
     # credited: nothing has parked yet, so `_gate()` has nothing to measure.
-    await asyncio.sleep(0.03)
+    fake_time.advance(0.03)
+    await asyncio.sleep(0)
     assert sup.deadline == orig_deadline
     assert sup._deadline_epoch == orig_epoch
     assert sup._paused_wait_total_s == 0.0
@@ -249,16 +256,18 @@ async def test_pause_credits_only_the_actually_parked_time(tmp_path):
     assert not task.done(), "the gate must actually be parked, not skipped"
 
     parked_for = 0.05
-    await asyncio.sleep(parked_for)
+    fake_time.advance(parked_for)
+    await asyncio.sleep(0)
+    assert not task.done(), "the gate must stay parked until resume()"
     sup.resume()
     waited_s = await asyncio.wait_for(task, timeout=5)
 
-    # The credited amount is (approximately) exactly the parked interval --
-    # not the interval since the test started, not zero.
-    assert waited_s == pytest.approx(parked_for, abs=0.05)
+    # The credited amount is exactly the parked interval -- not the interval
+    # since the test started (parked_for + 0.03), not zero.
+    assert waited_s == pytest.approx(parked_for)
     assert sup._paused_wait_total_s == pytest.approx(waited_s)
-    assert sup.deadline == pytest.approx(orig_deadline + waited_s, abs=0.05)
-    assert sup._deadline_epoch == pytest.approx(orig_epoch + waited_s, abs=0.05)
+    assert sup.deadline == pytest.approx(orig_deadline + waited_s, abs=1e-6)
+    assert sup._deadline_epoch == pytest.approx(orig_epoch + waited_s, abs=1e-6)
 
     status = json.loads((sup.run.root / "status.json").read_text())
     assert status["pausedTotalS"] == pytest.approx(sup._paused_wait_total_s, abs=1e-3)
