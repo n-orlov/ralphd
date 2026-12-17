@@ -1126,7 +1126,8 @@ def runShards() {
 // result is also compared with the before build's (ci/mutation.py finalize): the comparison is in the archived
 // file whatever the verdict, and the build fails once every area is done and archived, when any area failed
 // (exit 1: its score dropped by more than the before's threshold) or was refused (exit 2). A Merge whose agent
-// Jenkins lost is recorded, its node excluded, and runs again from the start on another node (keptOutBlock).
+// Jenkins lost is recorded, its node excluded, and runs again from the start on another node (keptOutBlock):
+// each run starts with an empty failure list (the script sandbox refuses Collection.clear, so it is reassigned).
 def mergeAreas() {
   if (!planShards) {
     echo 'nothing to merge: no area had a mutant to run'
@@ -1134,7 +1135,7 @@ def mergeAreas() {
   }
   def failedAreas = []
   keptOutBlock('Merge', []) {
-    failedAreas.clear()
+    failedAreas = []
     timeout(time: SMALL_STEP_MINUTES, unit: 'MINUTES') {
       unstash 'mutation-plan'
       for (int i = 0; i < resultStashes.size(); i++) {

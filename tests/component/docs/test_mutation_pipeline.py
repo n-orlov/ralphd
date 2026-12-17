@@ -338,7 +338,8 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
         ("a failed block taken for its node's fault", "nodeFaultReason",
          "return reason.startsWith('agent-lost:')", "return reason.startsWith('block-failed:') || reason.startsWith('agent-lost:')"),
         ("pass node not named", "keptOutBlock", "            first.retry = held.node\n", ""),
-        ("Merge keeps its first try's failed areas", "mergeAreas", "    failedAreas.clear()\n", ""),
+        ("Merge keeps its first try's failed areas", "mergeAreas", "    failedAreas = []\n", ""),
+        ("a list emptied with a method the script sandbox refuses", "mergeAreas", "    failedAreas = []\n", "    failedAreas.clear()\n"),
         ("written after the report", "reportRetries", "  def lines = retriedLines()\n  echo lines ?",
          "  def lines = []\n  echo lines ?"),
         ("the record not published again", "reportRetries", "      publishRecord('record-again', avoided)\n", ""),
@@ -1139,8 +1140,11 @@ def kept_out_block_problems(text: str) -> list[str]:
     if "first = held.entry" not in kept or "first.retry = held.node" not in kept or \
             "retriedStages << [stage: name, failed: first.node, node: held.node" not in kept:
         problems.append("keptOutBlock does not name the node a block passed on after it lost its agent")
-    if "failedAreas.clear()" not in _function(code, "mergeAreas"):
+    if "    failedAreas = []\n" not in _function(code, "mergeAreas").split("keptOutBlock('Merge', []) {", 1)[-1]:
         problems.append("a Merge run again after a lost agent keeps the areas its first try failed")
+    if re.search(r"\.clear\(\)", code):
+        # the script sandbox refuses Collection.clear: build 55 lost its Merge to it after every shard had passed
+        problems.append("the pipeline calls Collection.clear, which Jenkins' script sandbox refuses")
     report = " ".join(_function(code, "reportRetries").split())
     publish = " ".join(_function(code, "publishRecord").split())
     first, again, republish, lines = (report.find(s) for s in (
