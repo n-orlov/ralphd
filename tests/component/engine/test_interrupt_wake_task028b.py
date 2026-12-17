@@ -1,6 +1,6 @@
 """v0.25 task 028b (PRD requirement K.3/K.4, #267): `POST /interrupt` stops
-lying about an idle loop, and an abort during a deferred wait lands in under
-5s rather than at the wait's own bound.
+lying about an idle loop, and an abort during a deferred wait lands on the
+wake rather than at the wait's own bound.
 
 The pre-028b handler (`api.py`) refused with a bare `409 "no iteration
 running"` the instant `loop.interrupt()` found nothing to signal -- AFTER
@@ -20,8 +20,8 @@ Three groups here:
    keyed off the engine's own `target` field, asserted on exit code AND
    stdout wording, plus the 409 -> exit 5 case.
 3. The K.4 guard: an abort delivered while the loop is inside a deferred
-   wait winds the whole run down in well under 5s even though the wait's
-   own bound is set far larger than that -- proving the wake (task 028a's
+   wait winds the whole run down on the wake, without sitting out the
+   wait's own 30 s bound -- proving the wake (task 028a's
    `_deferred_wake`), not the timer, is what ends it.
 4. The third idle state K.3 names by name: an INFRA-BACKOFF wait. The first
    pass of this task answered `{"target": "idle", "woken": true}` for a
@@ -43,9 +43,13 @@ bug) would fail `test_a_refused_interrupt_leaves_no_steering_message_
 behind`, whose whole point is a message-bearing 409 against an already-
 finished run; and reverting the K.4 guard's own site (`_sleep_until_
 earliest_deferred`'s `asyncio.wait(..., return_when=FIRST_COMPLETED)`) back
-to a bare `asyncio.sleep(wait_s)` would make
-`test_an_abort_during_a_deferred_wait_winds_down_in_under_5s` time out
-against its own bound instead of returning promptly. Group 4's own mutation
+to a bare `asyncio.sleep(wait_s)` would let
+`test_an_abort_during_a_deferred_wait_winds_down_on_the_wake_not_the_bound`'s
+timer -- the whole 30 s bound, the only real sleep that node takes -- win
+the wait, so its record reads `boundedBy == "until"` instead of `"abort"`.
+That node reads no wall clock to pass: the abort is delivered once the loop
+is parked in the wait, so a loaded host can slow it but never fail it.
+Group 4's own mutation
 is the first pass of this very task: `_wait_out_backoff` waiting only on
 `self._retry_now` (`asyncio.wait_for(self._retry_now.wait(), ...)`) leaves
 `test_interrupt_wakes_a_loop_parked_in_an_infra_backoff_wait` and
@@ -318,8 +322,8 @@ def test_steer_now_409_exits_5_not_0(ctl: Ctl, engine):
 
 # ---------------------------------------------------------------------------
 # Group 3: K.4's own guard -- an abort delivered while the loop is inside a
-# deferred wait winds the run down in well under 5s, even though the wait's
-# own bound is far larger than 5s.
+# deferred wait winds the run down on the wake, never at the wait's own
+# (far larger) bound.
 # ---------------------------------------------------------------------------
 
 
@@ -330,7 +334,7 @@ def _task(**over) -> dict:
     return task
 
 
-_ABORT_GUARD_BOUND_S = 30.0   # far larger than the 5s this guard proves
+_ABORT_GUARD_BOUND_S = 30.0   # the wait's own bound, which the wake must beat
 
 
 def _prompt_bound(guard_bound_s: float) -> float:
@@ -347,19 +351,48 @@ def _prompt_bound(guard_bound_s: float) -> float:
     return bound
 
 
-async def _wake_after(sleep_fn, delay: float, action) -> None:
-    await sleep_fn(delay)
-    action()
+_PARK_MIN_S = 10.0   # only the deferred wait's own timer asks for this long
 
 
-async def _drive_with_waker(sleep_fn, sup, delay: float, action):
-    waker = asyncio.ensure_future(_wake_after(sleep_fn, delay, action))
+def _install_parking_timer(monkeypatch):
+    """Wraps the instant `asyncio.sleep` `make_supervisor` leaves in place.
+
+    A sleep of at least `_PARK_MIN_S` is the deferred wait's own timer: it is
+    recorded, `parked` is set (the loop is now inside the wait, after the
+    bell's clear), and it then sleeps for real for the WHOLE requested bound.
+    So the node never reads a wall clock to pass: the abort is delivered once
+    the loop is parked, and a missed wake shows up as the timer winning
+    (`boundedBy == "until"` after the full bound), never as a hang.
+    """
+    instant = asyncio.sleep
+    parked = asyncio.Event()
+    long_sleeps: list[float] = []
+
+    async def sleep(delay, result=None):
+        if delay < _PARK_MIN_S:
+            return await instant(delay, result)
+        long_sleeps.append(delay)
+        parked.set()
+        return await _real_sleep(delay, result)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return parked, long_sleeps
+
+
+async def _abort_once_parked(sup, parked: asyncio.Event, reason: str):
+    async def waker():
+        await parked.wait()
+        sup.abort(reason)
+
+    task = asyncio.ensure_future(waker())
     result = await sup._run_job_core()
-    await waker
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
     return result
 
 
-def test_an_abort_during_a_deferred_wait_winds_down_in_under_5s(tmp_path):
+def test_an_abort_during_a_deferred_wait_winds_down_on_the_wake_not_the_bound(tmp_path, monkeypatch):
     root = tmp_path / "run"
     until = utc_from_epoch(time.time() + _ABORT_GUARD_BOUND_S)
     tasks = [_task(deferredUntil=until,
@@ -377,26 +410,35 @@ def test_an_abort_during_a_deferred_wait_winds_down_in_under_5s(tmp_path):
                                 on_complete="exit",
                                 infra_outage_budget_s=1000.0)
     RunDir(root=root).update_status(state="starting")
-    sup = build(root, {"worker": [], "review": []}, job_timeout_s=3600,
-               real_sleep=True)
+    sup = build(root, {"worker": [], "review": []}, job_timeout_s=3600)
     atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
     sup.iterations_used = 1
+    parked, long_sleeps = _install_parking_timer(monkeypatch)
 
-    real_sleep_fn = asyncio.sleep
-    wake_delay = 0.2
-    prompt_s = _prompt_bound(_ABORT_GUARD_BOUND_S)
-    started = time.time()
-    final_state = asyncio.run(_drive_with_waker(
-        real_sleep_fn, sup, wake_delay,
-        lambda: sup.abort("operator asked to stop deferring")))
-    elapsed = time.time() - started
+    final_state = asyncio.run(_abort_once_parked(
+        sup, parked, "operator asked to stop deferring"))
 
     assert final_state == "aborted", sup.run.read_status()
     assert sup.run.read_status().get("state") == "aborted", sup.run.read_status()
-    assert elapsed < prompt_s, (
-        f"abort during a {_ABORT_GUARD_BOUND_S}s deferred wait took "
-        f"{elapsed:.3f}s wall clock -- the wake, not the bound, must have "
-        "ended it")
+    # The wait was aimed at the task's own 30 s `until`, with one timer for
+    # the whole bound...
+    waits = [e for e in read_events(sup.run.root)
+             if e.get("type") == "deferred_wait"]
+    assert len(waits) == 1, waits
+    assert waits[0]["sleptUntil"] == until, waits
+    # (exactly one long sleep: the wind-down after the wake sat out no other
+    # bound either)
+    assert len(long_sleeps) == 1, long_sleeps
+    assert _PARK_MIN_S < long_sleeps[0] <= _ABORT_GUARD_BOUND_S, long_sleeps
+    # ...and the abort's wake, not that timer, ended it: had the timer won,
+    # the record would say `until` and the task's deferral would be cleared.
+    assert waits[0]["boundedBy"] == "abort", waits
+    assert waits[0]["waitedS"] < long_sleeps[0], waits
+    left = sup.run.read_tasks()["tasks"][0]
+    assert left.get("deferredUntil") == until, left
+    logs = [e.get("message", "") for e in read_events(sup.run.root)
+            if e.get("type") == "log"]
+    assert any("woken by abort" in m for m in logs), logs
 
 
 # ---------------------------------------------------------------------------
