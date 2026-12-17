@@ -33,8 +33,9 @@ from `tests/test_infra_fault_retry.py` by task 020, C.9):
   * **the startup window itself** -- a hung attempt is ended by
     `infra_startup_timeout_s`, not by the (900s, configured explicitly)
     `iteration_timeout_s` it would otherwise sit in: with the explicit
-    attempt cap `RALPHD_INFRA_RETRY_MAX=1` the whole run finishes in a
-    measured wall clock 45x under that timeout
+    attempt cap `RALPHD_INFRA_RETRY_MAX=1` the run, resumed over a plan a
+    seed episode made under the default window so no healthy attempt races
+    the short one, finishes in a measured wall clock 45x under that timeout
     (`test_the_startup_watchdog_kills_a_hang_within_its_own_window`).
 
 Every backoff value and the outage budget below are named explicitly (never
@@ -200,15 +201,31 @@ def test_outage_budget_exhaustion_aborts_naming_the_duration(engine_factory):
 # iteration timeout" is a claim the wall clock itself can settle. The stub
 # hangs for 9999s producing zero stdout; only the startup watchdog can end it.
 WATCHDOG_ITERATION_TIMEOUT_S = 900
-# The watchdog window itself, and the wall-clock bound the whole run must fit
-# inside: one healthy planning iteration plus one hung worker attempt killed
-# 1s in. The window also bounds the *healthy* planning attempt's time to its
-# first LLM traffic, so it is the same 1s every other node of this module
-# uses: a sub-second window let process-spawn jitter on a loaded host kill the
-# planning attempt before it spoke. 20s leaves generous room for that jitter
-# while staying 45x below the iteration timeout above.
-WATCHDOG_WINDOW_S = 1.0
+# The watchdog window itself, and the wall-clock bound the resumed episode
+# must fit inside: one hung worker attempt killed 0.2s in. 20s leaves generous
+# room for process-spawn jitter on a loaded host while staying 45x below the
+# iteration timeout above.
+#
+# The window bounds EVERY attempt's time to first LLM traffic, a healthy one's
+# included, so this node never lets a healthy attempt run under it: the plan is
+# made by a first episode under the engine's default window (an iteration
+# budget of 2: planning a two-task plan, then one worker iteration completing
+# the first task), and only the resumed second episode -- whose sole `pi`
+# invocation is the hung worker -- runs with the 0.2s window. A healthy planning attempt that a loaded host had not yet
+# given a CPU slice used to be killed here as an infra fault (flow step [3]
+# read `infra_retry:planning:1`).
+WATCHDOG_WINDOW_S = 0.2
 WATCHDOG_WALL_CLOCK_BOUND_S = 20
+WATCHDOG_RUN_ID = "flow-infra-watchdog"
+# What the seed episode leaves on disk: a plan with one task still pending,
+# two charged iterations, and an exhausted (resumable) run.
+WATCHDOG_SEED_STEPS = [
+    "state:running",
+    "phase:planning@1",
+    "iteration:planning",
+    "iteration:worker",          # completes task 001; 002 stays pending
+    "state:exhausted",           # iterations 2/2
+]
 
 
 def test_the_startup_watchdog_kills_a_hang_within_its_own_window(engine_factory):
@@ -218,23 +235,40 @@ def test_the_startup_watchdog_kills_a_hang_within_its_own_window(engine_factory)
     a `pi` invocation that produces ZERO LLM traffic is killed after
     `infra_startup_timeout_s`, NOT after the (900s here) `iteration_timeout_s`
     a fully-hung iteration would otherwise sit in. `RALPHD_INFRA_RETRY_MAX=1`
-    caps the episode at that single attempt, so the whole run -- healthy
-    planning, one watchdog kill, abort -- finishes inside a wall clock nearly
-    two orders of magnitude below the iteration timeout it never waited out;
-    without the watchdog the same run could not finish inside it at all."""
+    caps the episode at that single attempt, so the resumed run -- one
+    watchdog kill, abort -- finishes inside a wall clock nearly two orders of
+    magnitude below the iteration timeout it never waited out; without the
+    watchdog the same run could not finish inside it at all. The plan comes
+    from a seed episode over the same run dir, so no healthy attempt ever
+    races the short window (see WATCHDOG_WINDOW_S above)."""
+    seed = engine_factory(
+        job={"run_id": WATCHDOG_RUN_ID, "on_complete": "exit",
+             "max_approaches": 1, "iterations": 2,
+             "iteration_timeout_s": WATCHDOG_ITERATION_TIMEOUT_S},
+        stub_env={"STUB_TASKS": "2"})
+    assert wait_engine_exit(seed, timeout=60) == 1, (
+        "flow infra ladder (watchdog seed): an exhausted iteration budget "
+        "must end the seed episode non-zero")
+    assert_step_sequence(flow_steps(seed), WATCHDOG_SEED_STEPS,
+                         flow="flow infra ladder (watchdog seed)")
+
+    # Same tmp dirs, so the same run dir: the engine resumes the seed's plan
+    # at `worker`, skipping planning.
     run = engine_factory(
-        job={"run_id": "flow-infra-watchdog", "on_complete": "exit",
+        job={"run_id": WATCHDOG_RUN_ID, "on_complete": "exit",
              "max_approaches": 1,
              "iteration_timeout_s": WATCHDOG_ITERATION_TIMEOUT_S},
         stub_env={
-            "STUB_TASKS": "1",
-            "STUB_INFRA_HANG_SKIP": "1",     # planning stays healthy
-            "STUB_INFRA_HANG_COUNT": "10",   # every worker attempt hangs 9999s
+            "STUB_TASKS": "2",
+            "STUB_INFRA_HANG_COUNT": "10",   # every attempt hangs 9999s
             "RALPHD_INFRA_STARTUP_TIMEOUT": str(WATCHDOG_WINDOW_S),
             "RALPHD_INFRA_RETRY_BACKOFF_S": "0.05",
             "RALPHD_INFRA_RETRY_MAX": "1",   # back-compat explicit attempt cap
             "RALPHD_INFRA_OUTAGE_BUDGET_S": "60",
         })
+    assert run.run_dir == seed.run_dir, (
+        "flow infra ladder (watchdog): the resumed episode must run over the "
+        "seed episode's run dir")
     t0 = time.monotonic()
     assert wait_engine_exit(run, timeout=WATCHDOG_WALL_CLOCK_BOUND_S + 40) == 1, (
         "flow infra ladder (watchdog): a permanently hung stub with the "
@@ -246,11 +280,10 @@ def test_the_startup_watchdog_kills_a_hang_within_its_own_window(engine_factory)
         f"-- must be what ends each hung attempt, but the run took "
         f"{elapsed:.1f}s (bound {WATCHDOG_WALL_CLOCK_BOUND_S}s)")
 
-    assert_step_sequence(flow_steps(run), [
-        "state:running",
-        "phase:planning@1",
-        "iteration:planning",
-        "iteration:worker",          # hung: killed by the startup watchdog
+    assert_step_sequence(flow_steps(run), WATCHDOG_SEED_STEPS + [
+        "state:running",             # resumed: planning is skipped
+        "iteration:worker",          # the ONLY attempt under the short
+                                     # window -- hung: killed by the watchdog
         "infra_retry:worker:1",      # the explicit attempt cap (1) is spent
         "state:aborted",             # ...so no backoff wait, straight to abort
     ], flow="flow infra ladder (watchdog)")
