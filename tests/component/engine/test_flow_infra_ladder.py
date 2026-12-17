@@ -202,9 +202,12 @@ def test_outage_budget_exhaustion_aborts_naming_the_duration(engine_factory):
 WATCHDOG_ITERATION_TIMEOUT_S = 900
 # The watchdog window itself, and the wall-clock bound the whole run must fit
 # inside: one healthy planning iteration plus one hung worker attempt killed
-# 0.2s in. 20s leaves generous room for process-spawn jitter on a loaded host
+# 1s in. The window also bounds the *healthy* planning attempt's time to its
+# first LLM traffic, so it is the same 1s every other node of this module
+# uses: a sub-second window let process-spawn jitter on a loaded host kill the
+# planning attempt before it spoke. 20s leaves generous room for that jitter
 # while staying 45x below the iteration timeout above.
-WATCHDOG_WINDOW_S = 0.2
+WATCHDOG_WINDOW_S = 1.0
 WATCHDOG_WALL_CLOCK_BOUND_S = 20
 
 
