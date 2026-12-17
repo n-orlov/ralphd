@@ -7,14 +7,26 @@ collection hook from `tests/conftest.py`, with the allure-pytest plugin writing 
 directory; the labels are read back out of those result files, one node per tier. A child
 process, not an in-process run, so the child's listener cannot write into the results of a
 parent run that itself uses `--alluredir`.
+
+The tier names the labels carry are the ones a selection uses, so this module also holds the check that
+the retired-tier guard reads a tracked recipe or pytest configuration as the real tools do:
+`test_the_retired_tier_cases_match_real_bash_and_real_pytest`.
 """
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
+import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+
+from tests import retired_tier_cases
+from tests.event_wait import scaled
 
 pytest_plugins = ["pytester"]
 pytestmark = pytest.mark.gate  # the gate runs these nodes, as it ran them below e2e
@@ -58,6 +70,8 @@ def _label(result: dict, name: str) -> list[str]:
 
 
 def test_each_tier_node_has_its_tier_as_parent_suite_and_its_module_as_suite(pytester):
+    assert sorted(t for _s, t in _CHILD_MODULES.values()) == [
+        "browser", "component", "docker", "e2e", "nightly", "unit"]  # all six tiers are exercised
     results = _run_child(pytester)
     by_module = {_label(r, "suite")[0]: r for r in results}
     assert sorted(by_module) == sorted(Path(rel).stem for rel in _CHILD_MODULES)
@@ -67,12 +81,106 @@ def test_each_tier_node_has_its_tier_as_parent_suite_and_its_module_as_suite(pyt
         assert _label(result, "suite") == [Path(rel).stem], rel
 
 
-def test_the_six_tiers_are_all_exercised():
-    assert sorted(t for _s, t in _CHILD_MODULES.values()) == [
-        "browser", "component", "docker", "e2e", "nightly", "unit"]
-
-
 def test_the_dev_extra_lists_allure_pytest():
     cfg = tomllib.loads((REPO / "pyproject.toml").read_text())
     dev = cfg["project"]["optional-dependencies"]["dev"]
     assert any(d.startswith("allure-pytest") for d in dev)
+
+
+# --- the retired-tier guard's recorded cases, against the real tools ----------------------------
+
+_LANES = ("docker", "browser", "nightly")
+_RETIRED = (retired_tier_cases.FAST, retired_tier_cases.SMOKE)
+_EXPAND = retired_tier_cases.expand
+
+
+def _items_module() -> str:
+    """Items for every combination of lanes (and one docker item whose keyword value is the first
+    retired name), each plain, with each retired marker bare, and with it carrying a keyword
+    argument. An expression names a retired marker when its presence changes what is selected."""
+    lines = ["import pytest", ""]
+    bases = [tuple(lane for bit, lane in enumerate(_LANES) if mask >> bit & 1) for mask in range(8)]
+    for index, lanes in enumerate([*bases, (f"docker(mode='{_RETIRED[0]}')",)]):
+        variants = [("plain", None)]
+        variants += [(f"{name}_{kind}", f"{name}{args}") for name in _RETIRED
+                     for kind, args in (("bare", ""), ("kw", "(x=1)"))]
+        for variant, mark in variants:
+            lines += [f"@pytest.mark.{lane}" for lane in lanes]
+            lines += [f"@pytest.mark.{mark}"] if mark else []
+            lines.append(f"def test_b{index}_{variant}():\n    pass\n")
+    return "\n".join(lines)
+
+
+def _real_pytest(tmp: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "GIT_"))}
+    return subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:xdist", *args],
+                          cwd=tmp, env=env, capture_output=True, text=True, timeout=scaled(120))
+
+
+def _bash_argv(text: str, tmp: Path) -> list[str]:
+    """The words real bash makes of the recipe's one command, the function it names printing them."""
+    script = tmp / "recipe.sh"
+    script.write_text("show() { printf '%s\\0' \"${FUNCNAME[1]}\" \"$@\"; }\n"
+                      "pytest() { show \"$@\"; }\npython() { show \"$@\"; }\necho() { show \"$@\"; }\n"
+                      + _EXPAND(text), encoding="utf-8")
+    out = subprocess.run(["bash", str(script)], cwd=tmp, capture_output=True, check=True,
+                         timeout=scaled(30)).stdout
+    return out.decode().split("\0")[:-1]
+
+
+def _registered(tmp: Path, *args: str) -> tuple[str, ...]:
+    done = _real_pytest(tmp, "--markers", *args)
+    assert done.returncode == 0, (done.stdout[-300:], done.stderr[-300:])
+    listed = set(re.findall(r"^@pytest\.mark\.(\w+)", done.stdout, re.MULTILINE))
+    return tuple(sorted(name for name in _RETIRED if name in listed))
+
+
+def _selected(argv: list[str], tmp: Path) -> tuple[str, ...]:
+    """The retired names real `pytest --collect-only` over the items depends on, for `argv`."""
+    args = argv[1:]
+    if argv[0] == "echo":
+        return ()
+    if argv[0] == "python":
+        assert args[:2] == ["-m", "pytest"], argv
+        args = args[2:]
+    registered = "".join(f"    {name}\n" for name in (*_LANES, *_RETIRED))
+    (tmp / "pytest.ini").write_text(f"[pytest]\nmarkers =\n{registered}", encoding="utf-8")
+    (tmp / "test_items.py").write_text(_items_module(), encoding="utf-8")
+    done = _real_pytest(tmp, "--collect-only", "-c", str(tmp / "pytest.ini"), "--rootdir", str(tmp),
+                        *args, "test_items.py")
+    assert done.returncode in (0, 5), (argv, done.stdout[-300:], done.stderr[-300:])
+    chosen = set(re.findall(r"\btest_(b\d+_[a-z_]+)", done.stdout))
+    return tuple(sorted({name for index in range(9) for name in _RETIRED
+                         if any((f"b{index}_{name}_{kind}" in chosen) != (f"b{index}_plain" in chosen)
+                                for kind in ("bare", "kw"))}))
+
+
+def test_the_retired_tier_cases_match_real_bash_and_real_pytest(tmp_path):
+    """Nothing the guard's cases expect is hand-written: real bash decodes each recorded line and
+    real pytest says which retired names its selection or marker registration depends on."""
+    def derive_shell(item):
+        number, case = item
+        tmp = tmp_path / f"shell{number}"
+        tmp.mkdir()
+        argv = _bash_argv(case.text, tmp)
+        if case.option == "-m":
+            return argv, _selected(argv, tmp)
+        (tmp / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        return argv, _registered(tmp, *argv[1:])
+
+    def derive_config(item):
+        number, case = item
+        tmp = tmp_path / f"config{number}"
+        tmp.mkdir()
+        (tmp / case.rel).write_text(_EXPAND(case.text), encoding="utf-8")
+        return _registered(tmp)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        shell = list(pool.map(derive_shell, enumerate(retired_tier_cases.SHELL_CASES)))
+        config = list(pool.map(derive_config, enumerate(retired_tier_cases.CONFIG_CASES)))
+    for case, (argv, names) in zip(retired_tier_cases.SHELL_CASES, shell):
+        assert (argv, names) == (list(map(_EXPAND, case.argv)), tuple(map(_EXPAND, case.names))), case.name
+    for case, names in zip(retired_tier_cases.CONFIG_CASES, config):
+        assert names == tuple(map(_EXPAND, case.names)), case.name
+    assert any(case.names for case in retired_tier_cases.SHELL_CASES)
+    assert any(not case.names for case in retired_tier_cases.SHELL_CASES)

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests import event_wait, tier_layers
+from tests import event_wait, retired_tier_cases, tier_layers
 from tests.tier_layers import AREAS, LAYER_MARKERS, layout_problems
 
 pytest_plugins = ["pytester"]
@@ -452,6 +452,11 @@ _SELECTIONS = [
     ("ci/run.py", f'subprocess.run(["pytest", "-m", "{SMOKE}"])\n'),
     ("ci/run.py", f"args = ['pytest', '-m={FAST}']\n"),
     ("docs/recipe.md", f"    .venv/bin/python -m pytest -q -m {FAST} -n 8 --dist loadfile\n"),
+    # `--markers` takes the expression after it, as `-m` does; an argv list of another language
+    ("scripts/run.sh", f"pytest --markers {FAST}\n"),
+    ("scripts/run.sh", f"pytest --markers=\"not {SMOKE}\"\n"),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m', '{SMOKE}']\n"),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m', \"docker(mode='x') or {FAST}\"]\n"),
 ]
 
 
@@ -492,6 +497,7 @@ _WRAPPED_SELECTIONS = [
     ("scripts/run.sh", f"pytest -m{SMOKE}\n", 1),
     ("ci/run.py", f'subprocess.run(["pytest", "-m",\n    "{FAST}"])\n', 1),
     ("ci/run.py", f'args = [\n    "pytest", "-m",  # the tier\n    "{SMOKE}",\n]\n', 2),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m',\n    \"docker(mode='x') or {FAST}\"]\n", 1),
     # bash deletes a backslash-newline outright, so a word split over it is one word: the name, the
     # flag itself, a make recipe line (make drops the continuation's leading tab first), and a
     # Python string literal all select the retired tier
@@ -517,6 +523,39 @@ def test_a_wrapped_selection_of_a_retired_tier_is_named_at_its_first_line(tmp_pa
         problems = tier_layers.retired_tier_problems(root)
         assert len(problems) == 1, (rel, text, problems)
         assert problems[0].startswith(f"{rel}:{line}:") and "selects by the retired" in problems[0], (rel, problems)
+
+
+def test_the_recorded_cases_are_decoded_as_bash_does_and_named_as_pytest_reads_them(tmp_path):
+    """`tests/retired_tier_cases.py` records, per tracked file, the words real bash makes of its
+    line and the retired names real pytest's selection or registration depends on (the e2e node
+    `test_the_retired_tier_cases_match_real_bash_and_real_pytest` derives both again from the real
+    tools). The guard must decode every line into the recorded words, and name exactly the cases
+    that carry a name: a name used as a keyword argument or its value is not one."""
+    expand = retired_tier_cases.expand
+    for number, case in enumerate(retired_tier_cases.SHELL_CASES):
+        text = expand(case.text)
+        readings = tier_layers._logical_lines(text)[0][1]
+        words = [tier_layers._shell_words(reading) for reading in readings]
+        assert [expand(word) for word in case.argv] in words, (case.name, words)
+        root = _git_repo(tmp_path / f"shell{number}", {"scripts/run.sh": text})
+        problems = tier_layers.retired_tier_problems(root)
+        names = [expand(name) for name in case.names]
+        kind = "selects by the retired" if case.option == "-m" else "declares the retired"
+        if names:
+            assert len(problems) == 1 and problems[0].startswith("scripts/run.sh:1:") \
+                and kind in problems[0] and all(name in problems[0] for name in names), (case.name, problems)
+        else:
+            assert problems == [], (case.name, problems)
+    for number, case in enumerate(retired_tier_cases.CONFIG_CASES):
+        root = _git_repo(tmp_path / f"config{number}", {case.rel: expand(case.text)})
+        problems = tier_layers.retired_tier_problems(root)
+        names = [expand(name) for name in case.names]
+        if names:
+            assert len(problems) == 1 and problems[0].startswith(f"{case.rel}:") \
+                and "declares the retired" in problems[0] and all(name in problems[0] for name in names), \
+                (case.name, problems)
+        else:
+            assert problems == [], (case.name, problems)
 
 
 _MARKER_LISTS = [
@@ -575,6 +614,15 @@ _ACCEPTED = [
     ("pyproject.toml", f"[tool.pytest.ini_options]\nmarkers = ['docker', '''browser: ui''', \"{SMOKE}_test: x\"]\n"),
     ("ci/run.py", f'import subprocess\nsubprocess.run(["pytest", "-m", "docker", "tests/{FAST}_check.py"])\n'),
     ("setup.cfg", "[tool:pytest]\nmarkers =\n    docker\n    browser(x): ui\naddopts = -q -m 'not nightly'\n"),
+    # a retired name used only as a keyword argument's name or value is no marker reference
+    ("scripts/run.sh", f"pytest -m \"docker(mode='{FAST}')\"\n"),
+    ("scripts/run.sh", f"pytest -m \\\n  \"docker({FAST}=1) and not browser({SMOKE}='{FAST}')\"\n"),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m", "docker(mode=\'{FAST}\')"])\n'),
+    ("ci/run.py", f'subprocess.run(["pytest", "-m",\n    "browser({SMOKE}=1)"])\n'),
+    ("ci/Jenkinsfile", f"def args = ['pytest', '-m', \"docker(mode='{FAST}')\"]\n"),
+    ("pyproject.toml", f'[tool.pytest.ini_options]\naddopts = ["-m", "docker(mode=\'{FAST}\')"]\n'),
+    ("setup.cfg", f"[tool:pytest]\naddopts = -m \"docker(mode='{FAST}')\"\n"),
+    ("scripts/run.sh", f"pytest -o markers=docker -m 'not browser'\necho markers={FAST}\n"),
 ]
 
 
@@ -582,13 +630,6 @@ def test_wrapped_active_lane_selections_and_other_lists_naming_the_words_pass(tm
     for number, (rel, text) in enumerate(_ACCEPTED):
         root = _git_repo(tmp_path / str(number), {rel: text})
         assert tier_layers.retired_tier_problems(root) == [], (rel, text)
-
-
-def test_a_wrapped_selection_and_a_marker_list_under_docs_prds_keep_their_history(tmp_path):
-    root = _git_repo(tmp_path, {
-        "docs/prds/v0.1-old.md": (f"pytest -q \\\n  -m {SMOKE}\n"
-                                  f'markers = ["docker", "{FAST}"]\n')})
-    assert tier_layers.retired_tier_problems(root) == []
 
 
 def test_a_wrapped_outside_the_lanes_selection_that_keeps_a_lane_is_named(tmp_path):
@@ -600,7 +641,10 @@ def test_a_wrapped_outside_the_lanes_selection_that_keeps_a_lane_is_named(tmp_pa
 
 
 def test_a_file_under_docs_prds_keeps_its_history(tmp_path):
-    root = _git_repo(tmp_path, {"docs/prds/v0.1-old.md": f"run `-m {SMOKE}` and `-m {FAST}`\n"})
+    root = _git_repo(tmp_path, {
+        "docs/prds/v0.1-old.md": (f"run `-m {SMOKE}` and `-m {FAST}`\n"
+                                  f"pytest -q \\\n  -m {SMOKE}\n"
+                                  f'markers = ["docker", "{FAST}"]\n')})
     assert tier_layers.retired_tier_problems(root) == []
 
 

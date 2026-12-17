@@ -452,18 +452,16 @@ def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[in
 # `-m` selection annotated "outside the lanes" (on its own line or the line above) excludes every
 # lane marker, so a recipe that calls `not docker and not browser` everything outside the lanes,
 # while it still collects the `nightly` nodes, is named.
+#
+# A selection is found by decoding first and matching second: every logical line is split into the
+# words bash makes of it (continuations joined, quotes and `$'...'` resolved), the `-m` option and
+# its value are looked for among those decoded words only, and the value is read as the pytest mark
+# expression it is, so a retired name counts only where it names a marker (`docker(mode='fast')`
+# names `docker`; `mode` and `'fast'` are a keyword and its value). No pattern is matched against
+# the raw text of a line to decide whether it holds an option.
 
 RETIRED_TIERS = ("smoke", "fast")
 _TIER_NAMES = "|".join(RETIRED_TIERS)
-# The `-m` flag as a separate word, followed by a space, an equals sign or the next element of an
-# argv list: the marker expression is the run of words, parentheses and spaces after it, and either
-# retired name as a word in that run is a selection.
-_TIER_SELECTOR = re.compile(
-    r"""(?<![\w-])-m(?:["']?\s*,\s*["']?|=|\s*)["']?(?P<expr>[\w() \t]+)""")
-# An argv list that wraps between the flag and its expression: `"-m",` then the expression on a
-# later line. The line-by-line pass cannot see across the break, so this one reads the whole text.
-_TIER_SELECTOR_WRAPPED = re.compile(
-    r"""["']-m["']\s*,[^\S\n]*(?:\#[^\n]*)?\n\s*["'](?P<expr>[\w() ]+)["']""")
 _TIER_DECLARATIONS = (
     re.compile(rf"\bmark\.({_TIER_NAMES})\b"),
     re.compile(rf"(?m)^[ \t]*[\"']?({_TIER_NAMES})[\"']?[ \t]*:[ \t]"),
@@ -523,22 +521,23 @@ def retired_tier_problems(root: Path) -> list[str]:
             lane_selection = False
             named: list[str] = []  # this logical line's problems, once each whatever reading found them
             for reading in readings:
-                for match in _TIER_SELECTOR.finditer(reading):
-                    expr = match.group("expr")
-                    names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", expr)))
+                words = _shell_words(reading)
+                for expr in _line_expressions(reading, words):
+                    names = _retired_names(expr)
                     if names:
                         named.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
                                      "(-m): select by layer, area or lane marker")
-                    if not re.search(rf"\b({'|'.join(LANE_MARKERS)})\b", expr):
+                    references = _marker_references(expr)
+                    if not any(name in LANE_MARKERS for name, _ in references):
                         continue  # `python -m pytest`, a layer or an area: not a lane selection
                     lane_selection = True
-                    kept = [lane for lane in LANE_MARKERS if not re.search(rf"\bnot\s+{lane}\b", expr)]
+                    excluded = {name for name, negated in references if negated}
+                    kept = [lane for lane in LANE_MARKERS if lane not in excluded]
                     if outside and kept:
                         named.append(f"{rel}:{number}: an 'outside the lanes' selection (-m) keeps the "
                                      f"{'/'.join(kept)} lane: exclude {' and '.join(LANE_MARKERS)}")
-                for names in _shell_selections(reading):
-                    named.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
-                                 "(-m): select by layer, area or lane marker")
+                for names in _override_declarations(words):
+                    named.append(f"{rel}:{number}: declares the retired {names} marker")
                 for declaration in _TIER_DECLARATIONS:
                     found = declaration.search(reading)
                     if found:
@@ -549,8 +548,8 @@ def retired_tier_problems(root: Path) -> list[str]:
             if any("the retired" in problem for problem in unique):
                 reported.add(number)
             problems.extend(unique)
-        for match in _TIER_SELECTOR_WRAPPED.finditer(text):
-            names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", match.group("expr"))))
+        for match in _WRAPPED_ARGV.finditer(text):
+            names = _retired_names(_ansi_c(match.group("expr")))
             number = text.count("\n", 0, match.start()) + 1
             if names and number not in reported:
                 problems.append(f"{rel}:{number}: selects by the retired {'/'.join(names)} tier "
@@ -566,7 +565,7 @@ def retired_tier_problems(root: Path) -> list[str]:
 # --- reading a file as the tool that runs it does -------------------------------
 # The line readings above find a retired name as text. A tool reads more than text: bash removes
 # quotes and joins the pieces of a word (`'fa'"st"` is one word, `fast`), pytest's short options
-# combine (`-qm fast`), TOML and ini files have string syntaxes of their own (`"""..."""`,
+# combine (`-qm <expr>`), TOML and ini files have string syntaxes of their own (`"""..."""`,
 # `'''...'''`, `\uXXXX` escapes, inline tables) and Python joins adjacent string literals. So each
 # logical line is also split into shell words, and a TOML, ini/cfg or Python file is also parsed
 # by the same parser its tool uses, and the guard asks what pytest would receive: the `-m`
@@ -613,6 +612,31 @@ def _ansi_c(body: str) -> str:
     return "".join(out)
 
 
+# One token of a shell line: the whitespace and control operators that end a word, or a piece that
+# joins the word it touches (a backslash escape, a single-quoted, `$'...'`-quoted or double-quoted
+# string, or a run of plain characters). An unterminated quote runs to the end of the line.
+_SHELL_TOKEN = re.compile(
+    r"""(?P<sep>[ \t\n;&|<>()]+)"""
+    r"""|\\(?P<esc>.?)"""
+    r"""|'(?P<sq>[^']*)'?"""
+    r"""|\$'(?P<ansi>(?:[^'\\]|\\.)*)(?P<ansi_tail>\\?)'?"""
+    r"""|\$?"(?P<dq>(?:[^"\\]|\\.)*)(?P<dq_tail>\\?)"?"""
+    r"""|(?P<plain>[^ \t\n;&|<>()\\'"$]+)"""
+    r"""|(?P<dollar>\$)""", re.DOTALL)
+_DOUBLE_QUOTE_ESCAPE = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _double_quoted(body: str) -> str:
+    """The value of a bash double-quoted string body: a backslash before `$`, a backtick, `"` or a
+    backslash is dropped, a backslash-newline vanishes, any other backslash stays."""
+    def unescape(match: re.Match[str]) -> str:
+        char = match.group(1)
+        if char in '$`"\\':
+            return char
+        return "" if char == "\n" else match.group(0)
+    return _DOUBLE_QUOTE_ESCAPE.sub(unescape, body)
+
+
 def _shell_words(line: str) -> list[str]:
     """The words bash makes of `line` after quote removal: whitespace and the control operators
     end a word, a quoted or escaped piece joins the word it touches, `$'...'` is decoded, and an
@@ -620,91 +644,163 @@ def _shell_words(line: str) -> list[str]:
     words: list[str] = []
     word: list[str] = []
     started = False
-    i = 0
-    n = len(line)
-
-    def end() -> None:
-        nonlocal word, started
-        if started:
-            words.append("".join(word))
-        word, started = [], False
-
-    while i < n:
-        char = line[i]
-        if char in " \t\n" or char in _OPERATOR_CHARS:
-            end()
-            i += 1
-        elif char == "\\":
-            if i + 1 < n and line[i + 1] != "\n":
-                word.append(line[i + 1])
-            started = True
-            i += 2
-        elif char == "'":
-            close = line.find("'", i + 1)
-            close = n if close < 0 else close
-            word.append(line[i + 1:close])
-            started = True
-            i = close + 1
-        elif char == "$" and i + 1 < n and line[i + 1] == "'":
-            j = i + 2
-            while j < n and line[j] != "'":
-                j += 2 if line[j] == "\\" else 1
-            word.append(_ansi_c(line[i + 2:min(j, n)]))
-            started = True
-            i = j + 1
-        elif char == '"' or (char == "$" and i + 1 < n and line[i + 1] == '"'):
-            j = i + (2 if char == "$" else 1)
-            while j < n and line[j] != '"':
-                if line[j] == "\\" and j + 1 < n:
-                    if line[j + 1] in '$`"\\':
-                        word.append(line[j + 1])
-                    elif line[j + 1] != "\n":
-                        word.append(line[j:j + 2])
-                    j += 2
-                    continue
-                word.append(line[j])
-                j += 1
-            started = True
-            i = j + 1
+    for match in _SHELL_TOKEN.finditer(line):
+        kind = match.lastgroup
+        if kind == "sep":
+            if started:
+                words.append("".join(word))
+            word, started = [], False
+            continue
+        started = True
+        if kind == "plain":
+            word.append(match.group("plain"))
+        elif kind == "esc":
+            if match.group("esc") not in ("", "\n"):
+                word.append(match.group("esc"))
+        elif kind == "sq":
+            word.append(match.group("sq"))
+        elif kind in ("ansi", "ansi_tail"):
+            word.append(_ansi_c(match.group("ansi") + match.group("ansi_tail")))
+        elif kind in ("dq", "dq_tail"):
+            word.append(_double_quoted(match.group("dq")) + match.group("dq_tail"))
         else:
-            word.append(char)
-            started = True
-            i += 1
-    end()
+            word.append("$")
+    if started:
+        words.append("".join(word))
     return words
 
 
-def _argv_selections(argv: list[str | None]) -> list[list[str]]:
-    """The retired names each `-m` of an argv selects: `-m <expr>`, `-m<expr>`, `-m=<expr>`, and
-    the option combined after pytest's value-less short flags (`-qm <expr>`, `-qm<expr>`). An
-    element that is not a known string (None) selects nothing."""
-    found: list[list[str]] = []
-    for i, word in enumerate(argv):
-        option = _SHORT_M.match(word) if word else None
-        if not option:
-            continue
-        expr = option.group("attached")
-        if not expr:
-            expr = argv[i + 1] if i + 1 < len(argv) else None
-        elif expr.startswith("="):
-            expr = expr[1:]
-        names = sorted(set(re.findall(rf"\b({_TIER_NAMES})\b", expr or "")))
-        if names:
-            found.append(names)
+# A pytest mark expression (`-m`): `and`, `or`, `not`, parentheses, marker names and the matcher
+# form `name(kwarg=value, ...)`. A name is `(:?\w|:|\+|-|\.|\[|\]|\\|/)+` as pytest's own lexer reads
+# it; a quoted string is a keyword's value. Any other character ends nothing and names nothing.
+_MARK_TOKEN = re.compile(
+    r"""\s*(?:(?P<open>\()|(?P<close>\))|(?P<string>"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?)"""
+    r"""|(?P<name>(?:\w|:|\+|-|\.|\[|\]|\\|/)+)|(?P<other>.))""", re.DOTALL)
+_MARK_KEYWORDS = frozenset({"and", "or", "not"})
+
+
+def _marker_references(expr: str) -> list[tuple[str, bool]]:
+    """(name, negated) of each marker a mark expression names, in order: a name outside a matcher's
+    parentheses that is not `and`/`or`/`not`; negated when `not` stands right before it. What stands
+    inside `name(...)` is that matcher's keyword arguments, so the keywords and their values are not
+    marker references. An expression that does not parse is read as far as it goes: pytest refuses
+    it, but a retired name written in it is still a reference."""
+    tokens = [(m.lastgroup, m.group(m.lastgroup)) for m in _MARK_TOKEN.finditer(expr)
+              if m.lastgroup is not None and m.group(m.lastgroup).strip()]
+    found: list[tuple[str, bool]] = []
+    stack: list[str] = []  # "group" for a bare parenthesis, "call" for a matcher's arguments
+    previous = ""
+    for index, (kind, text) in enumerate(tokens):
+        if stack and stack[-1] == "call":
+            if kind == "open":
+                stack.append("call")
+            elif kind == "close":
+                stack.pop()
+        elif kind == "open":
+            stack.append("group")
+        elif kind == "close":
+            if stack:
+                stack.pop()
+        elif kind == "name" and text not in _MARK_KEYWORDS:
+            found.append((text, previous == "not"))
+            if index + 1 < len(tokens) and tokens[index + 1][0] == "open":
+                stack.append("call")
+                tokens[index + 1] = ("consumed", "(")
+        previous = text if kind == "name" else ""
     return found
 
 
-_QUOTING = str.maketrans("", "", "'\"\\$")
-_QUOTING_AND_SPACE = str.maketrans("", "", "'\"\\$ \t\n")
-# an `-m` option word, once quotes and escapes are gone: lines without one select nothing
-_MAYBE_M = re.compile(rf"-[{_FLAG_LETTERS}]*m")
+def _retired_names(expr: str) -> list[str]:
+    """The retired tier names a mark expression names as markers, sorted and once each."""
+    return sorted({name for name, _ in _marker_references(expr) if name in RETIRED_TIERS})
+
+
+_MARKERS_OPTION = re.compile(r"^--markers(?:=(?P<value>.*))?$", re.DOTALL)
+
+
+def _argv_expressions(argv: list[str | None]) -> list[str]:
+    """The mark expression of each `-m` of an argv: `-m <expr>`, `-m<expr>`, `-m=<expr>`, the option
+    combined after pytest's value-less short flags (`-qm <expr>`, `-qm<expr>`), and `--markers`
+    (`--markers <expr>`, `--markers=<expr>`) read the same way. An element that is not a known
+    string (None) selects nothing."""
+    found: list[str] = []
+    for i, word in enumerate(argv):
+        if not word:
+            continue
+        word = word.lstrip("`")
+        if not word.startswith("-"):
+            continue  # an option word starts with a dash
+        long = _MARKERS_OPTION.match(word)
+        option = None if long else _SHORT_M.match(word)
+        if not (long or option):
+            continue
+        if long:
+            expr = long.group("value")
+        else:
+            expr = option.group("attached")
+            if expr.startswith("="):
+                expr = expr[1:]
+        if not expr:
+            expr = argv[i + 1] if i + 1 < len(argv) else None
+        if expr:
+            found.append(expr)
+    return found
+
+
+def _argv_selections(argv: list[str | None]) -> list[list[str]]:
+    """The retired names each `-m` of an argv selects (a mark expression read as pytest reads it)."""
+    return [names for names in (_retired_names(expr) for expr in _argv_expressions(argv)) if names]
+
+
+_LITERAL = re.compile(r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')""")
+
+
+def _quoted_literals(line: str) -> list[str]:
+    """The string literals of a line as a list or call argument holds them: each quoted piece, with
+    its escapes decoded. Words that sit in an argv list (`["pytest", "-m", "<expr>"]`) are not bash
+    words, so this is the decoding of that other syntax."""
+    return [_ansi_c(m.group(0)[1:-1]) for m in _LITERAL.finditer(line)]
+
+
+def _line_expressions(line: str, words: list[str] | None = None) -> list[str]:
+    """The mark expressions of `line`'s `-m` options, read from the words bash makes of the line
+    (`words`, when the caller has them) and from its quoted literals (an argv list)."""
+    if words is None:
+        words = _shell_words(line)
+    both = _argv_expressions(words) + _argv_expressions(_quoted_literals(line))
+    return list(dict.fromkeys(both))
+
+
+_OVERRIDE_INI = re.compile(r"^(?:-o|--override-ini)(?P<value>.*)$", re.DOTALL)
+
+
+def _override_declarations(argv: list[str]) -> list[str]:
+    """The retired names an argv's `-o markers=...` / `--override-ini markers=...` registers."""
+    found: list[str] = []
+    for i, word in enumerate(argv):
+        word = word.lstrip("`")
+        option = _OVERRIDE_INI.match(word) if word.startswith("-") else None
+        if not option:
+            continue
+        value = option.group("value").lstrip("=")
+        if not value:
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+        key, _, entries = value.partition("=")
+        if key.strip() == "markers":
+            found.extend(name for name in _registered_names(entries) if name in RETIRED_TIERS)
+    return list(dict.fromkeys(found))
+
+
+# `"-m",` then, on a later line, the expression of an argv list that wraps between them. Neither
+# literal is on the line the other is, so the line readings cannot pair them.
+_WRAPPED_ARGV = re.compile(
+    r"""["']-m["']\s*,[^\S\n]*(?:\#[^\n]*)?\n\s*(?P<quote>["'])(?P<expr>(?:\\.|(?!(?P=quote))[^\n])*)(?P=quote)""")
 
 
 def _shell_selections(line: str) -> list[list[str]]:
-    """The retired names `line`'s `-m` options select, read as bash reads the line."""
-    if "m" not in line or not _MAYBE_M.search(line.translate(_QUOTING)):
-        return []
-    return _argv_selections(_shell_words(line))
+    """The retired names `line`'s `-m` options select, read as bash reads the line: every line is
+    decoded, whatever it looks like before decoding."""
+    return _argv_selections(_shell_words(line)) if len(line) > 1 else []  # a word of one character is no option
 
 
 def _registered_names(value: object) -> list[str]:
@@ -795,10 +891,6 @@ def _python_findings(text: str) -> tuple[list[tuple[int, int, list[str]]], list[
     (adjacent literals joined, escapes and backslash-newlines applied) that passes `-m`, an argv
     list or tuple of literals whose `-m` selects a retired name, and an `addinivalue_line("markers",
     ...)` entry. A `pytest.mark.<name>` use is the line readings' (`_TIER_DECLARATIONS`)."""
-    # literals joined, quotes, escapes and spacing gone: a module with no `-m` option word in what
-    # is left, and no `addinivalue_line`, passes neither a selection nor an entry to pytest
-    if "addinivalue_line" not in text and not _MAYBE_M.search(text.translate(_QUOTING_AND_SPACE)):
-        return [], []
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):

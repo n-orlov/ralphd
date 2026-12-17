@@ -132,21 +132,35 @@ The **layout guard** (`tests/component/docs/test_test_layout_guard.py`,
 * a file outside `docs/prds/` that selects by the retired `smoke` or `fast` tier name through the
   `-m` flag, or declares either name as a marker (an entry in any position of a pyproject or ini
   `markers` list, bare or with a description, under a bare, quoted or dotted `markers` key, or a
-  line of a TOML string value that pytest splits into lines; an `addinivalue_line`; a
-  `pytest.mark.<name>` use). `tests.tier_layers.retired_tier_problems` reads every first-party
-  text file by the listing described below, follows a command wrapped over backslash continuation
-  lines (and an argv list wrapped between `-m` and its expression) as one selection, and names its
-  first line. It reads the join the way each tool does: the shell deletes a backslash-newline, so
-  a word split over one is a single word; a make recipe also drops the next line's leading tab;
-  an ini reader puts a space there. Each logical line is also split into words as bash splits it,
-  quotes removed (`'fa'"st"` and `$'...'` are one word each), and pytest's argument rules decide
-  the selection: `-m <expr>`, `-m<expr>`, and `-m` after value-less short flags (`-qm <expr>`). A
-  TOML, ini/cfg or Python file is also parsed by its own parser (`tomllib`, `configparser`,
-  `ast`), so a triple-quoted, escaped or inline-table string, an argv list of joined literals or
-  an `addinivalue_line` reads as pytest receives it, and a `markers` entry names the marker
-  pytest registers (`<name>`, `<name>: ...`, `<name>(args): ...`). `docker`, `browser`, `nightly`
-  and the layer names are the selections that remain
-  (`tests/component/docs/test_test_layout_guard.py` plants each shape).
+  line of a TOML string value that pytest splits into lines; an `addinivalue_line`; an
+  `-o markers=...` option; a `pytest.mark.<name>` use). `tests.tier_layers.retired_tier_problems`
+  reads every first-party text file by the listing described below. It decodes first and matches
+  second: no pattern is matched against the raw text of a line to decide whether it holds an
+  option. Each logical line is split into the words bash makes of it, and a command wrapped over
+  backslash continuation lines (and an argv list wrapped between `-m` and its expression) is one
+  line, named at its first. The join is read the way each tool reads it: the shell deletes a
+  backslash-newline, so a word split over one is a single word; a make recipe also drops the next
+  line's leading tab; an ini reader puts a space there. Quotes are resolved (`'fa'"st"` is one
+  word, `$'...'` is decoded, so `$'-\x6d'` is `-m`), and the quoted literals of an argv list
+  (`["pytest", "-m", "<expr>"]`) are decoded as their own syntax. Only then are the `-m` options
+  looked for among the decoded words, as pytest's argument rules read them: `-m <expr>`,
+  `-m<expr>`, `-m=<expr>`, `-m` after value-less short flags (`-qm <expr>`), and `--markers`,
+  which the guard reads the same way. The value is read as the pytest mark expression it is
+  (`and`, `or`, `not`, parentheses, marker names and `name(keyword=value)` matchers), and a retired
+  name is a reference only where it names a marker: in `docker(mode='fast')` the marker is
+  `docker`, and `mode` and `'fast'` are a keyword and its value. A TOML, ini/cfg or Python file is
+  also parsed by its own parser (`tomllib`, `configparser`, `ast`), so a triple-quoted, escaped or
+  inline-table string, an argv list of joined literals or an `addinivalue_line` reads as pytest
+  receives it, and a `markers` entry names the marker pytest registers (`<name>`, `<name>: ...`,
+  `<name>(args): ...`). `docker`, `browser`, `nightly` and the layer names are the selections that
+  remain. `tests/retired_tier_cases.py` records the guard's cases as tracked files; what each
+  expects is never written by hand: the e2e node
+  `test_the_retired_tier_cases_match_real_bash_and_real_pytest` runs real bash over every recorded
+  line and real `pytest --collect-only` (or `--markers`) over items that carry or lack each
+  retired marker, and fails when a recorded word list or name list differs, and the component node
+  `test_the_recorded_cases_are_decoded_as_bash_does_and_named_as_pytest_reads_them` holds the guard
+  to the same record (`tests/component/docs/test_test_layout_guard.py` plants the remaining
+  shapes).
 * a `-m` selection annotated "everything outside the lanes", on its own line or in a comment on
   the line above, that does not exclude all three lanes (`not docker and not browser and not
   nightly`). The same function names the line and the lane it keeps.
