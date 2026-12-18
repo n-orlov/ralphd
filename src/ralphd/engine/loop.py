@@ -10193,8 +10193,9 @@ class LoopSupervisor:
     def _git_timeout_warning(self, record: dict) -> None:
         """The one warning a git read that outlived its bound leaves: a
         `git.timeout` event naming the git subcommand (`subcommand`), the
-        whole `command`, the bound (`timeoutS`) and the sha or range
-        (`ref`) when the read was about one. The read itself fails open (its
+        `command` (through `commit_scan.redact_git_args`: never a URL
+        credential), the bound (`timeoutS`) and the sha or range (`ref`)
+        when the read was about one. The read itself fails open (its
         caller gets its documented read-failure value); this is only the
         disclosure, and it never raises."""
         try:
@@ -10205,7 +10206,8 @@ class LoopSupervisor:
 
     def _git_timeout_record(self, args: list[str], timeout: float,
                             ref: str | None = None) -> dict:
-        return {"subcommand": args[0], "command": ["git", *args],
+        return {"subcommand": args[0],
+                "command": ["git", *commit_scan.redact_git_args(args)],
                 "timeoutS": timeout, "ref": ref}
 
     def _workspace_head_sha(self) -> str | None:

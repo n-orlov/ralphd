@@ -1127,6 +1127,71 @@ def test_push_if_clean_reports_an_unpushed_result_on_a_push_timeout(tmp_path):
     assert [w["subcommand"] for w in warnings] == ["push"]
 
 
+# An invented credential in a credential-bearing push remote: the push
+# timeout's warning names the subcommand and the sha, never the credential.
+_REMOTE_USER = "fixture-agent"
+_REMOTE_PASSWORD = "pw-c4-not-a-real-secret-7f3a9d"
+_CREDENTIAL_REMOTE = (
+    f"https://{_REMOTE_USER}:{_REMOTE_PASSWORD}@example.invalid/repo.git")
+
+
+def test_a_push_timeout_never_records_the_remote_urls_credential(
+        tmp_path, live_synthetic_map):
+    sup, run, workspace = _sup(tmp_path, "timeout-push-cred",
+                               workspace_push_remote=_CREDENTIAL_REMOTE,
+                               workspace_push_branch="main")
+    base = _init_repo(workspace)
+    head = _commit(workspace, "clean.txt", "nothing secret here\n",
+                   "chore: clean commit")
+
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(
+                        subprocess.run, allow=frozenset({"log", "show"}))):
+        assert sup._scan_task_boundary_commits(base, head) is None
+
+    warned = _events(run, LoopSupervisor.GIT_TIMEOUT_EVENT)
+    assert len(warned) == 1
+    assert warned[0]["subcommand"] == "push"
+    assert warned[0]["ref"] == head
+    assert warned[0]["command"] == [
+        "git", "push", "https://***@example.invalid/repo.git", "main"]
+    persisted = (run.root / "events.jsonl").read_text()
+    assert _REMOTE_PASSWORD not in persisted
+    assert f"{_REMOTE_USER}:" not in persisted
+
+
+def test_push_if_clean_masks_a_url_credential_and_known_secrets_on_timeout(
+        tmp_path):
+    ws = tmp_path / "ws"
+    base = _init_repo(ws)
+    head = _commit(ws, "clean.txt", "nothing secret here\n", "chore: clean")
+    warnings: list[dict] = []
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(
+                        subprocess.run, allow=frozenset({"log", "show"}))):
+        result = commit_scan.push_if_clean(
+            ws, base, head, secrets={SYNTHETIC_VALUE: f"env:{SYNTHETIC_NAME}"},
+            remote=_CREDENTIAL_REMOTE, branch=f"br-{SYNTHETIC_VALUE}",
+            warn=warnings.append)
+    assert result == (False, None, None)
+    assert len(warnings) == 1
+    recorded = json.dumps(warnings[0])
+    assert _REMOTE_PASSWORD not in recorded
+    assert SYNTHETIC_VALUE not in recorded
+    assert warnings[0]["command"][:3] == [
+        "git", "push", "https://***@example.invalid/repo.git"]
+    assert warnings[0]["ref"] == head
+
+
+def test_redact_git_args_leaves_credential_free_arguments_unchanged():
+    args = ["push", "origin", "main", "https://example.invalid/r.git",
+            "a1b2c3..d4e5f6"]
+    assert commit_scan.redact_git_args(args) == args
+    assert commit_scan.redact_git_args(
+        ["fetch", "ssh://git@example.invalid/r.git"]) == [
+        "fetch", "ssh://***@example.invalid/r.git"]
+
+
 def test_workspace_head_sha_and_diff_paths_return_none_on_a_timeout(
         tmp_path):
     sup, run, workspace = _sup(tmp_path, "timeout-readers")

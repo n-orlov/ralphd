@@ -51,7 +51,8 @@ Fails OPEN on a read it cannot complete (no `git`, not a repository, an
 unreadable commit, or a `git` that outlives `_GIT_TIMEOUT_S` -- a
 `subprocess.TimeoutExpired` is the same read-failure path as an `OSError`,
 reported once as a warning that names the git subcommand and the sha or
-range when one is known, never an exception out of the scan) -- the same posture `loop.py`'s sibling helpers
+range when one is known -- its argument list redacted, never a remote URL's
+credential -- never an exception out of the scan) -- the same posture `loop.py`'s sibling helpers
 (`_workspace_head_sha`, `_workspace_diff_paths`) already take for an
 advisory git read: an unreadable scan is a defect to go fix, never a
 silent reason to block every push forever. It never touches the redaction
@@ -85,6 +86,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -286,15 +288,36 @@ def scan_commits_for_hashed_secrets(workspace, base_sha: str | None, head_sha: s
     return None
 
 
+# The userinfo of a URL anywhere in a git argument (`https://user:pass@host`,
+# `ssh://user@host`): replaced by `***` before an argument is ever recorded,
+# so a credential-bearing remote never reaches a warning, an event or a log.
+_URL_USERINFO_RE = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/?#\s]*@")
+
+
+def redact_git_args(args, secrets: dict[str, str] | None = None) -> list[str]:
+    """`args` as they may be recorded: every URL's userinfo replaced by
+    `***`, then every known secret value (the live redaction map plus
+    `secrets`) masked by `redact.scrub_text`. Used for the `command` field of
+    a git-timeout warning, which names the argument list, never a
+    credential."""
+    return [redact.scrub_text(_URL_USERINFO_RE.sub(r"\g<scheme>***@", str(a)),
+                              extra=secrets)
+            for a in args]
+
+
 def _report_git_timeout(warn, args: tuple, timeout: float,
-                        ref: str | None) -> None:
+                        ref: str | None, *,
+                        secrets: dict[str, str] | None = None) -> None:
     """One warning for one git read that outlived its bound: the git
-    subcommand, the full argument list, the bound, and the sha or range the
-    read was about when the caller knows it. `warn` is the caller's own sink
-    (the engine passes one that emits a `git.timeout` event); with none the
-    warning goes to the module logger. A sink that raises never turns the
-    fail-open read into a crash."""
-    record = {"subcommand": args[0] if args else "", "command": ["git", *args],
+    subcommand, the argument list as `["git", *args]` (without the `-C
+    <workspace>` and `-c safe.directory=` prefixes, and passed through
+    `redact_git_args`, so a credential in a remote URL is never recorded),
+    the bound, and the sha or range the read was about when the caller knows
+    it. `warn` is the caller's own sink (the engine passes one that emits a
+    `git.timeout` event); with none the warning goes to the module logger. A
+    sink that raises never turns the fail-open read into a crash."""
+    record = {"subcommand": args[0] if args else "",
+              "command": ["git", *redact_git_args(args, secrets)],
               "timeoutS": timeout, "ref": ref}
     try:
         if warn is not None:
@@ -912,7 +935,7 @@ def push_if_clean(workspace, base_sha: str | None, head_sha: str, *,
         # reported once, `pushed` False, never an exception out of the
         # boundary (the worker's own push is the shipped division of labour).
         _report_git_timeout(warn, ("push", remote, branch), timeout,
-                            head_sha)
+                            head_sha, secrets=secrets)
         return False, None, None
     return True, None, None
 
