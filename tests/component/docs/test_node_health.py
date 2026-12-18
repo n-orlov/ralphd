@@ -38,7 +38,8 @@ esac
 """
 
 # A virtual clock for the script's own `sleep`: each call is recorded (its seconds) and returns at
-# once, so the time the script waits is the sum of the seconds it asked for, counted and never measured.
+# once, so the time its polls wait is the sum of the seconds it asked for, counted and never measured
+# (a wait that bypasses this `sleep` is real, and _run_watching_waits finds it).
 # A call first spins (no real sleep) until the client the script polls has started and the script has
 # recorded its pid, so an instant poll cannot outrun a client that has not started yet.
 FAKE_SLEEP = """#!/bin/sh
@@ -61,9 +62,14 @@ def _write(path: Path, text: str, mode: int = 0o644) -> Path:
     return path
 
 
-def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50, root_gb: float = 50,
-               mem_gb: float = 8, cpu_max: str | None = "max 100000", script: Path = SCRIPT,
-               virtual_clock: bool = False, **env: str) -> subprocess.CompletedProcess:
+def run_health(tmp_path: Path, *args: str, **kwargs) -> subprocess.CompletedProcess:
+    command, env = _health_command(tmp_path, *args, **kwargs)
+    return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+
+
+def _health_command(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50, root_gb: float = 50,
+                    mem_gb: float = 8, cpu_max: str | None = "max 100000", script: Path = SCRIPT,
+                    virtual_clock: bool = False, **env: str) -> tuple[list[str], dict[str, str]]:
     bin_dir = tmp_path / "bin"
     if virtual_clock:
         _write(bin_dir / "sleep", FAKE_SLEEP, 0o755)
@@ -92,8 +98,7 @@ def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50
         "FAKE_ROOT_KB": str(int(root_gb * GIB_KB)),
         **env,
     }
-    return subprocess.run(["sh", str(script), *args], env=full, capture_output=True, text=True,
-                          timeout=60)
+    return ["sh", str(script), *args], full
 
 
 def failures(result: subprocess.CompletedProcess) -> list[str]:
@@ -142,25 +147,97 @@ def _requested_seconds(tmp_path: Path) -> Decimal:
     return sum((Decimal(line) for line in ledger.read_text().split()), Decimal(0)) if ledger.exists() else Decimal(0)
 
 
-def _check_bound(tmp_path: Path, result: subprocess.CompletedProcess, client: str, limit: int, pidfile: Path):
+def _session(sid: int) -> dict[int, tuple[str, int, int]]:
+    """The live processes of a session, by pid: each one's state letter, parent pid and count of the times
+    it went to sleep (/proc/<pid>/stat and voluntary_ctxt_switches of /proc/<pid>/status). An ended
+    process (a zombie) is left out."""
+    found = {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
+            status = Path(entry.path, "status").read_text()
+        except (OSError, IndexError):
+            continue
+        if int(fields[3]) == sid and fields[0] != "Z":
+            slept = re.search(r"^voluntary_ctxt_switches:\s*(\d+)", status, re.MULTILINE)
+            found[int(entry.name)] = (fields[0], int(fields[1]), int(slept.group(1)) if slept else -1)
+    return found
+
+
+def _command_line(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode().strip() or str(pid)
+    except OSError:
+        return str(pid)
+
+
+# Looks in a row that must find the script's processes quiet before it counts as a wait. The kernel shows
+# a process asleep for a moment while it ends or is woken, so a look or two can find even a script that
+# never waits quiet; a wait fills hundreds of looks, and a loaded machine only spaces them out.
+QUIET_LOOKS = 10
+
+
+def _run_watching_waits(command: list[str], env: dict[str, str], pidfile: Path):
+    """Runs the script in a session of its own and looks at its processes for as long as it runs, for a
+    wait outside the virtual clock: QUIET_LOOKS looks in a row that find the same processes (the client
+    and the wrapper that waits on it aside), every one asleep at each, and none woken in between. Nothing
+    the script does on the virtual clock is quiet like that: a poll returns at once and the script is
+    always running, ready to run or waiting on a process that is. A loaded machine only makes processes
+    wait to run, which is not asleep. So a quiet tree is a wait the virtual clock never counted (a `sleep`
+    by any path, a wait on another tool). Nothing reads a clock: the looks are counted, never timed.
+    Returns the result and the command lines of the processes found quiet, empty when there were none."""
+    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    quiet: list[str] = []
+    previous, client, looks = None, None, 0
+    while proc.poll() is None:
+        if client is None and pidfile.exists() and pidfile.read_text().strip():
+            client = int(pidfile.read_text())
+        processes = _session(proc.pid)
+        if client in processes:
+            wrapper = processes.pop(client)[1]
+            if wrapper != proc.pid:
+                processes.pop(wrapper, None)
+        asleep = processes if processes and all(state == "S" for state, _, _ in processes.values()) else None
+        looks = looks + 1 if asleep is not None and asleep == previous else 0
+        if looks >= QUIET_LOOKS and not quiet:
+            quiet = [_command_line(pid) for pid in sorted(asleep)]
+        previous = asleep
+    stdout, stderr = proc.communicate(timeout=60)
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr), quiet
+
+
+def _check_bound(tmp_path: Path, result: subprocess.CompletedProcess, client: str, limit: int, pidfile: Path,
+                 quiet: list[str]):
     """What a client that never answers must get from the script: the infrastructure exit naming the docker
-    check and the bound, the client ended, and a wait that is the configured bound and no more. The wait
-    is counted on the virtual clock, so a bound that is shortened, a poll that overruns it or a delay after
-    the client is killed changes the count, and no wall-clock limit has to be loose enough to hide it."""
+    check and the bound, the client ended, and a return at the configured bound plus one tick at most.
+    The script's own `sleep` is the virtual clock, so its polls cost no real time and are counted exactly:
+    a bound that is shortened or a poll that overruns it changes the count. Any other wait (a `command -p
+    sleep`, a sleep found on another PATH, a wait on another tool) is real time the count never sees, so
+    it must not happen at all: the script's processes are never found quiet. Then the return is the polls
+    and only the polls, and they are the bound to within a tick. The script's computing is not a wait, so
+    a slow or loaded machine cannot fail it, and nothing here reads a clock or sets a limit loose enough
+    to hide a delay."""
     assert result.returncode == INFRASTRUCTURE_STATUS
     assert failures(result) == ["docker"]
     assert f"did not answer within {limit} s" in result.stderr
     assert not _running(int(pidfile.read_text())), f"the {client} client outlived the script: it was never ended"
-    waited = _requested_seconds(tmp_path)
-    assert Decimal(limit) <= waited <= Decimal(limit) + TICK, (
-        f"the script waited {waited} s on the virtual clock for a bound of {limit} s")
+    polled = _requested_seconds(tmp_path)
+    assert Decimal(limit) <= polled <= Decimal(limit) + TICK, (
+        f"the script polled {polled} s on the virtual clock: not the bound of {limit} s to within a {TICK} s tick")
+    assert not quiet, (
+        f"the script waited outside the virtual clock ({'; '.join(quiet)} sat asleep through {QUIET_LOOKS} looks), so it returned later "
+        f"than the {polled} s it polled: past the bound of {limit} s plus a {TICK} s tick")
 
 
 def _run_never_answering(tmp_path: Path, client: str, limit: int, script: Path = SCRIPT) -> Path:
     pidfile = tmp_path / "client.pid"
-    result = run_health(tmp_path, "docker", docker=client, FAKE_DOCKER_PIDFILE=str(pidfile),
-                        NODE_DOCKER_TIMEOUT=str(limit), virtual_clock=True, script=script)
-    _check_bound(tmp_path, result, client, limit, pidfile)
+    command, env = _health_command(tmp_path, "docker", docker=client, FAKE_DOCKER_PIDFILE=str(pidfile),
+                                   NODE_DOCKER_TIMEOUT=str(limit), virtual_clock=True, script=script)
+    result, quiet = _run_watching_waits(command, env, pidfile)
+    _check_bound(tmp_path, result, client, limit, pidfile, quiet)
     return pidfile
 
 
@@ -175,7 +252,12 @@ def _planted(tmp_path: Path, old: str, new: str) -> Path:
     return _write(tmp_path / "planted" / "node-health", text.replace(old, new))
 
 
+TERM_LINE = '    kill -TERM "$wrapper" $qpid 2>/dev/null || true\n'
 KILL_LINE = '    kill -KILL "$wrapper" $qpid 2>/dev/null || true\n'
+DISK_LINE = "# --- disk ---"
+EXIT_LINE = "  exit 75\n"
+# A wait that never calls `sleep`: another tool holds the script for 0.3 s.
+TOOL_WAIT = "timeout 0.3 tail -f /dev/null || true\n"
 
 # (checkpoint, the line of the script it edits, what replaces it): each breaks the bound while the client
 # is still ended and the message still printed
@@ -183,6 +265,10 @@ PLANTED_DEFECTS = [
     ("a return delayed after the kill", KILL_LINE, KILL_LINE + "    sleep 4\n"),
     ("a bound cut in half", "ticks=$((limit * 10))", "ticks=$((limit * 5))"),
     ("a poll that overruns the bound", "ticks=$((limit * 10))", "ticks=$((limit * 10 + 5))"),
+    ("a POSIX sleep between TERM and KILL", TERM_LINE, TERM_LINE + "    command -p sleep 1.2\n"),
+    ("a sub-second POSIX sleep before the polls", "  n=0\n", "  command -p sleep 0.2\n  n=0\n"),
+    ("a wait through another tool after the docker check", DISK_LINE, TOOL_WAIT + DISK_LINE),
+    ("a sleep found on another PATH before the exit", EXIT_LINE, "  env PATH=/usr/bin:/bin sleep 0.2\n" + EXIT_LINE),
 ]
 
 
@@ -190,10 +276,13 @@ def test_a_client_that_never_answers_is_ended_at_the_configured_bound(tmp_path):
     """The bound holds whatever the client does, and it is the configured one. A hung client and one that
     ignores SIGTERM and never ends by itself (a script that waits on it never returns, one that only sends
     TERM leaves it running) are both failed, naming the docker check, once the configured bound has been
-    waited, and the client is gone when the script returns. The wait is read off the virtual clock: it is
-    the bound (NODE_DOCKER_TIMEOUT) to within a poll tick, whatever the bound is set to. The same run over
-    a copy of the script with the bound broken fails the check, though the client still dies and the
-    message is still printed (what a delayed return did to a 60 s wall-clock cap)."""
+    waited, and the client is gone when the script returns. The script waits only on the virtual clock,
+    and what it waits there is the bound (NODE_DOCKER_TIMEOUT) to within a poll tick,
+    whatever the bound is set to. The same run over a copy of the script with the bound broken fails the
+    check, though the client still dies and the message is still printed (what a delayed return did to a
+    60 s wall-clock cap): a bound cut short, an overrunning poll, and a delay before, inside or after the
+    check, whether it sleeps through the script's PATH, through POSIX's own path or another PATH, or waits
+    on another tool."""
     scenarios = [(client, limit, None) for client in ("hung", "stuck") for limit in (1, 3)]
     scenarios += [(client, 1, (old, new)) for client in ("hung", "stuck") for _, old, new in PLANTED_DEFECTS]
     for n, (client, limit, plant) in enumerate(scenarios):
@@ -204,7 +293,7 @@ def test_a_client_that_never_answers_is_ended_at_the_configured_bound(tmp_path):
             if plant is None:
                 _run_never_answering(where, client, limit, script)
             else:
-                with pytest.raises(AssertionError, match=r"virtual clock"):
+                with pytest.raises(AssertionError, match=r"the bound of 1 s"):
                     _run_never_answering(where, client, limit, script)
         finally:
             _end_leftover_client(pidfile)
