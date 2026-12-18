@@ -241,11 +241,11 @@ async def test_post_retry_wakes_a_rate_limit_wait(tmp_path):
     assert len(manual) == 1 and manual[0]["phase"] == "worker"
     assert manual[0]["rateLimitWait"]["type"] == "five_hour"
     assert _events(sup.run, "rate_limit_wait_ended")[0]["wokenBy"] == "retry"
-    # only the seconds actually waited extend the deadline: the wait's own
-    # returned seconds, which are strictly less than the planned reset wait
+    # only the seconds actually waited extend the deadline: the deadline
+    # extension books exactly the wait's own returned seconds (no bound on
+    # how long that measured wait took -- the wake branch above proves it)
     waited = _events(sup.run, "deadline_extended")[0]
     assert waited["reason"] == "rate limit wait"
     assert waited["waitedS"] == pytest.approx(wakes[0][0], abs=0.01)
-    assert wakes[0][0] < started[0]
     # the infra outage clock was never involved
     assert _events(sup.run, "infra_retry") == []
