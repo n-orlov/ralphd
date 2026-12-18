@@ -657,11 +657,12 @@ def excludedNodeNames() {
   return names
 }
 
-// Whether a failed try's reason (ci/failure_class.py) says its node is the fault: the agent was lost, the node
-// failed ci/node-health, or the node could not even run the classifier afterwards.
+// Whether a failed try's reason (ci/failure_class.py) establishes that its node is the fault: Jenkins lost the
+// agent, or the node failed ci/node-health. Nothing else does: a classifier that could not be launched after a
+// failure (its image could not be pulled, a registry answered 503, its step failed) says nothing about the node,
+// so that try is run again on another node but its node stays in the build's later requests.
 def nodeFaultReason(String reason) {
-  return reason.startsWith('agent-lost:') || reason.startsWith('health-check-failed:') ||
-         reason.startsWith('classifier-unavailable: the node could not run it')
+  return reason.startsWith('agent-lost:') || reason.startsWith('health-check-failed:')
 }
 
 // Puts the node of a failed try on the build's exclusion list when the reason names the node, once per node (the
@@ -707,8 +708,9 @@ def recordedTry(Map o, int attempt, Map held, Map failure, Closure beforeRecord,
 // outside its body (on its node, or asking for one: a checkout the upstream refused, a placement), which was never
 // classified and whose agent Jenkins did not judge lost, `node-request-failed` (infrastructure, run again): a
 // failure whose node is not shown to be at fault, so it does not keep that node out of the build's later requests.
-// The entry is returned: a second try that passes sets its retry. Only a node that failed its health check, lost
-// its agent (confirmed by Jenkins) or could not run the classifier joins the exclusion list (excludeNode).
+// The entry is returned: a second try that passes sets its retry. Only a node that failed its health check or lost
+// its agent (confirmed by Jenkins) joins the exclusion list (excludeNode); a classifier that could not run keeps its
+// own class and reason (`classifier-unavailable`, infrastructure, run again) and excludes nothing.
 def recordFailedTry(Map o, int attempt, String node, Map failure, err) {
   if (agentLost(err)) {
     failure.cls = 'infrastructure'
@@ -749,10 +751,11 @@ def classifiedTry(Map o, String label, Closure body, Map failure) {
 
 // [cls:, reason:] of the failed try that just ended on this node, from ci/failure_class.py (in a throwaway
 // container of PY_IMAGE, as the other tool steps run): the step's exit status, the log the lane kept and Jenkins'
-// own error text. A node that cannot run the classifier after a failure is itself infrastructure. The classifier is
+// own error text. A classifier that cannot run after a failure makes the try infrastructure (run again), but it
+// does not show the node at fault (the launch can fail upstream, at a registry), so it excludes nothing. The classifier is
 // not the try's body: a lost agent under it is the lost agent of the block (passOnAgentOrAbort hands it on, so it is
 // recorded as `agent-lost`), and an abort or a bound that ran out under it is the abort of the try, which is recorded
-// as `aborted` and is never taken for a node that could not run the classifier, which would keep the node out.
+// as `aborted` and is never taken for a classifier that could not run, which would run the try again.
 def classifyFailure(err) {
   try {
     def text = '' + err

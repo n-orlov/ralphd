@@ -394,14 +394,14 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
                         _function(fault_code, "recordFailedTry")).group(1)
     classes = _failure_classes()
     # what each fault leaves in the audit (class, reason's case, whether its node is kept out): a checkout the
-    # upstream refused, a placement that failed and an ordinary error before the body are infrastructure, run again,
-    # and keep their own reason; a node Jenkins lost, one that failed its health check and one that could not run
-    # the classifier are node faults
+    # upstream refused, a placement that failed, an ordinary error before the body and a classifier that could not
+    # be launched or printed no class are infrastructure, run again, and keep their own reason; only a node Jenkins
+    # lost and one that failed its health check are node faults
     outcomes = {
         "checkout refused by the upstream": (outside, False),
         "agent lost under the checkout or the classifier": (classes["lost"][1], True),
         "health check failed": (classes["health"][1], True),
-        "classifier could not run": ("classifier-unavailable: the node could not run it (x)", True),
+        "classifier could not run": ("classifier-unavailable: the node could not run it (x)", False),
         "classifier printed no class": ("classifier-unavailable: it printed no class ()", False),
         "disk full": (classes["no-space"][1], False),
         "test failure": (classes["test"][1], False),
@@ -425,6 +425,45 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
          "  def lost = lostAgentIn(err)\n  if (lost != null) {\n    throw lost  // the agent is gone, not the helper's error: judgedAgentLoss takes it from here\n  }\n", ""),
     ]:
         assert fault_class_problems(_planted(text, function, old, new)) != [], name
+    # the full try and audit path, from the body's failure on node-a through classifyFailure, recordFailedTry, the
+    # exclusion and retried.tsv to the build's next unrelated request (verify: a registry 503 while the classifier
+    # was launched made ci/jenkins-step.sh exit 125, and the healthy node it ran on was kept out of the build)
+    body = "hudson.AbortException: script returned exit code 1"
+    paths = {
+        "classifier image pull refused (exit 125)": (("threw", "hudson.AbortException: script returned exit code 125"),
+                                                     "infrastructure", "classifier-unavailable:", False, True),
+        "classifier step failed otherwise": (("threw", "java.io.IOException: Cannot run program \"docker\""),
+                                             "infrastructure", "classifier-unavailable:", False, True),
+        "classifier printed a registry error, no class": (("printed", "Error response from daemon: toomanyrequests"),
+                                                          "infrastructure", "classifier-unavailable:", False, True),
+        "image pull failed under the body": (("printed", "\t".join(classes["no-junit"])), "infrastructure", "no-junit:", False, True),
+        "disk filled under the body": (("printed", "\t".join(classes["no-space"])), "infrastructure", "no-space:", False, True),
+        "node failed its health check": (("printed", "\t".join(classes["health"])), "infrastructure", "health-check-failed:", True, True),
+        "agent lost under the classifier": (("lost", "hudson.remoting.ChannelClosedException: Channel was closed"),
+                                            "infrastructure", "agent-lost:", True, True),
+        "abort under the classifier": (("aborted", ""), "aborted", "aborted-or-bound:", False, False),
+        "test failure": (("printed", "\t".join(classes["test"])), "test", "test-failure:", False, False),
+    }
+    for fault, (classifier, cls, case, kept, again) in paths.items():
+        got = failed_try_audit(text, node="node-a", error=body, classifier=classifier)
+        assert (got["cls"], got["reason"].split(" ")[0], got["excluded"], got["runs_again"]) == (cls, case, kept, again), (fault, got)
+        assert got["row"][1] == "node-a" and got["row"][4:7] == [cls, got["reason"], "1"], (fault, got["row"])
+        assert got["row"][7] == ("excluded" if kept else ""), (fault, got["row"])
+        assert got["next_request_takes_node"] is not kept, fault
+    for name, function, old, new in [
+        ("a classifier that could not run taken for its node's fault", "nodeFaultReason",
+         "return reason.startsWith('agent-lost:')", "return reason.startsWith('classifier-unavailable:') || reason.startsWith('agent-lost:')"),
+        ("a classifier that could not be launched taken for its node's fault", "nodeFaultReason",
+         "return reason.startsWith('agent-lost:')", "return reason.startsWith('classifier-unavailable: the node') || reason.startsWith('agent-lost:')"),
+        ("every infrastructure reason taken for its node's fault", "excludeNode", "if (!node || !nodeFaultReason(reason)) {", "if (!node) {"),
+    ]:
+        launched = failed_try_audit(_planted(text, function, old, new), node="node-a", error=body,
+                                    classifier=paths["classifier image pull refused (exit 125)"][0])
+        assert launched["excluded"] and launched["row"][7] == "excluded" and not launched["next_request_takes_node"], name
+    unhanded = _planted(text, "classifyFailure", "    passOnAgentOrAbort(classifyErr)\n", "")
+    for classifier, case in ((("aborted", ""), "classifier-unavailable:"), (("lost", "Channel was closed"), "classifier-unavailable:")):
+        got = failed_try_audit(unhanded, node="node-a", error=body, classifier=classifier)
+        assert got["reason"].startswith(case) and got["runs_again"], (classifier, got)
     lost = {"stage": "hub-05", "attempt": "1", "node": "node-h", "retry": "node-i", "cls": "infrastructure",
             "error": "hudson.AbortException: ralphd agent-lost: Jenkins lost the agent of the node under the block "
                      "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)",
@@ -1008,6 +1047,78 @@ def node_fault(text: str, reason: str) -> bool:
     return any(reason.startswith(prefix) for prefix in prefixes)
 
 
+def failed_try_audit(text: str, *, node: str, error: str, classifier: tuple[str, str], later: str = CLASS_LABEL) -> dict:
+    """One failed first try of a twoTries block on `node`, walked through the Jenkinsfile's own text from the body's
+    failure to the audit and to the build's next, unrelated node request. The body failed with Jenkins' `error`;
+    classifiedTry hands it to classifyFailure on the node, whose classifier step either printed a line
+    (`("printed", line)`) or threw (`("threw", message)` for a failed step, such as ci/jenkins-step.sh's exit 125
+    when the classifier image cannot be pulled; `("lost", message)` for an agent lost under it; `("aborted", "")` for
+    an abort or a bound under it). classifyFailure's catch is evaluated from its text (passOnAgentOrAbort first hands
+    on a lost agent, which judgedAgentLoss words with AGENT_LOST_MARK, and an abort), recordFailedTry's if/else
+    chain from its text, the exclusion from nodeFaultReason, the retried.tsv row from retriedLines, and the next
+    request's label from keptOutNode and labelWithout. Returns the class, the reason, whether the node was
+    excluded, whether the block runs again, the row, and whether the next request can still be given `node`."""
+    code = _code_of(text)
+    kind, said = classifier
+    classify = _function(code, "classifyFailure")
+    caught = classify[classify.index("} catch (classifyErr) {"):]
+    handed = caught.find("passOnAgentOrAbort(classifyErr)")
+    unavailable = re.search(r"return \[cls: '(\w+)', reason: '([^']*)' \+ firstErrorLine\(classifyErr\) \+ '\)'\]", caught)
+    assert unavailable, "classifyFailure's catch returns no class and reason"
+    failure = {"cls": "", "reason": "", "node": node}
+    err = {"kind": "error", "message": error}
+    if kind == "printed":
+        cls, _, reason = said.partition("\t")
+        assert "if (cls == 'infrastructure' || cls == 'test') {" in classify
+        if cls in ("infrastructure", "test") and reason:
+            failure.update(cls=cls, reason=reason)
+        else:
+            none = re.search(r"return \[cls: '(\w+)', reason: '([^']*)' \+ firstErrorLine\(out\) \+ '\)'\]", classify)
+            failure.update(cls=none.group(1), reason=none.group(2) + said.splitlines()[0][:200] + ")")
+    elif kind in ("lost", "aborted") and -1 < handed < unavailable.start():
+        # handed on: the lost agent ends the block in judgedAgentLoss, the abort ends the try
+        mark = re.search(r"@Field def AGENT_LOST_MARK = '([^']+)'", code).group(1)
+        lost = re.search(r"error\(AGENT_LOST_MARK \+ '([^']*)' \+ seen\.error \+ '\)'\)", _function(code, "judgedAgentLoss"))
+        err = ({"kind": "error", "message": mark + lost.group(1) + said + ")"} if kind == "lost" else
+               {"kind": "aborted", "message": "org.jenkinsci.plugins.workflow.steps.FlowInterruptedException"})
+        failure = {"cls": "", "reason": "", "node": ""}
+    else:
+        failure.update(cls=unavailable.group(1), reason=unavailable.group(2) + (said or "interrupted") + ")")
+    record = _function(code, "recordFailedTry")
+    branches = re.findall(r"(?:if|else if) \((.*?)\) \{\s*failure\.cls = '(\w+)'\s*failure\.reason = ([^\n]*)\n", record)
+    assert branches, "recordFailedTry classes no failed try"
+    runs_again = err["kind"] != "aborted" and not err["message"].endswith("exit code 2")
+    holds = {"agentLost(err)": lambda: err["message"].startswith(re.search(r"AGENT_LOST_MARK = '([^']+)'", code).group(1)),
+             "err.getClass().getSimpleName() == 'FlowInterruptedException'": lambda: err["kind"] == "aborted",
+             "!runsAgain(err)": lambda: not runs_again, "!failure.cls": lambda: not failure["cls"]}
+    for condition, cls, reason in branches:
+        if holds[condition]():
+            literal = re.fullmatch(r"'([^']*)'", reason)
+            if literal:
+                failure.update(cls=cls, reason=literal.group(1))
+            else:
+                assert reason == "'agent-lost: ' + ('' + err.getMessage()).substring(AGENT_LOST_MARK.length())", reason
+                mark = re.search(r"AGENT_LOST_MARK = '([^']+)'", code).group(1)
+                failure.update(cls=cls, reason="agent-lost: " + err["message"][len(mark):])
+            break
+    entry = {"stage": "hub-03", "attempt": "1", "node": failure["node"] or node, "retry": "", "error": err["message"],
+             "cls": failure["cls"], "reason": failure["reason"]}
+    assert "entry.excluded = excludeNode(entry.node, o.name, failure.reason)" in record
+    guard = re.search(r"if \((.*?)\) \{ return false \}", " ".join(_function(code, "excludeNode").split())).group(1)
+    assert guard in ("!node || !nodeFaultReason(reason)", "!node"), guard
+    entry["excluded"] = bool(entry["node"]) and (guard == "!node" or node_fault(text, entry["reason"]))
+    excluded = [entry["node"]] if entry["excluded"] else []
+    kept = " ".join(_function(code, "keptOutNode").split())
+    assert "{ def kept = excludedNodeNames()" in kept and "if (kept) { def ask = labelWithout(label, kept)" in kept
+    assert "ask = '(' + ask + ') && !' + quotedLabelAtom(nodes[i])" in _function(code, "labelWithout")
+    ask = later
+    for name in excluded:
+        ask = f'({ask}) && !"{name}"'
+    return {"cls": entry["cls"], "reason": entry["reason"], "excluded": entry["excluded"],
+            "runs_again": runs_again and entry["cls"] != "test", "row": tsv_rows(text, [entry])[0],
+            "next_request_takes_node": label_matches(ask, {node, later})}
+
+
 def tsv_rows(text: str, tries: list[dict]) -> list[list[str]]:
     """retried.tsv's rows for `tries` (each: stage, attempt, node, retry, error, cls, reason, excluded), by
     evaluating the line expression of the Jenkinsfile's `retriedLines` (the Groovy concatenation, with each
@@ -1152,7 +1263,8 @@ def agent_loss_problems(text: str) -> list[str]:
 def fault_class_problems(text: str) -> list[str]:
     """Why a try could be classed, or its node kept out of the build, for something that is not its node's fault.
     Only a node shown to be at fault joins the exclusion list (nodeFaultReason): one whose agent Jenkins
-    confirmed lost (judgedAgentLoss), one that failed ci/node-health, one that could not run the classifier.
+    confirmed lost (judgedAgentLoss) or one that failed ci/node-health. A classifier that could not be launched or
+    printed no class (`classifier-unavailable`) is infrastructure and run again, but excludes no node.
     A try that failed outside its body without Jenkins judging its agent lost (a checkout the upstream refused, a
     placement) is `infrastructure`, run again, and keeps its own class and reason, but its node stays in the
     build's later requests. The classifier is not the try's body: an abort or a bound that ran out under it
@@ -1170,6 +1282,10 @@ def fault_class_problems(text: str) -> list[str]:
                             "though nothing shows the node at fault")
         if outside.group(1).startswith("agent-lost:"):
             problems.append("a try that failed outside its body is recorded as a lost agent Jenkins did not judge lost")
+    for reason in ("classifier-unavailable: the node could not run it (x)", "classifier-unavailable: it printed no class ()"):
+        if node_fault(text, reason):
+            problems.append(f"a classifier that could not run ({reason!r}) keeps its node out of the build, though "
+                            "nothing shows the node at fault (its image pull can fail upstream)")
     classify = _function(code, "classifyFailure")
     caught = classify.find("} catch (classifyErr) {")
     handed = classify.find("passOnAgentOrAbort(classifyErr)", caught)
