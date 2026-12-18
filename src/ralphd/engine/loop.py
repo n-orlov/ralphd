@@ -10188,6 +10188,26 @@ class LoopSupervisor:
                 "parent (task 016, PRD requirement B.1, #156)"))
         return []
 
+    GIT_TIMEOUT_EVENT = "git.timeout"
+
+    def _git_timeout_warning(self, record: dict) -> None:
+        """The one warning a git read that outlived its bound leaves: a
+        `git.timeout` event naming the git subcommand (`subcommand`), the
+        whole `command`, the bound (`timeoutS`) and the sha or range
+        (`ref`) when the read was about one. The read itself fails open (its
+        caller gets its documented read-failure value); this is only the
+        disclosure, and it never raises."""
+        try:
+            self.run.emit(self.GIT_TIMEOUT_EVENT, level="warning", **record)
+        except Exception:  # noqa: BLE001 - advisory disclosure, never fatal
+            log.warning("git %s timed out (%s)", record.get("subcommand"),
+                        record.get("ref"))
+
+    def _git_timeout_record(self, args: list[str], timeout: float,
+                            ref: str | None = None) -> dict:
+        return {"subcommand": args[0], "command": ["git", *args],
+                "timeoutS": timeout, "ref": ref}
+
     def _workspace_head_sha(self) -> str | None:
         """The workspace's current commit sha, or `None` when `git` is
         unavailable or the tree is not (yet) a git repository. Two call
@@ -10212,6 +10232,10 @@ class LoopSupervisor:
             result = subprocess.run(
                 ["git", "-C", str(self.workspace), "rev-parse", "HEAD"],
                 capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self._git_timeout_warning(
+                self._git_timeout_record(["rev-parse", "HEAD"], 10))
+            return None
         except OSError:
             return None
         if result.returncode != 0:
@@ -10339,10 +10363,12 @@ class LoopSupervisor:
             _pushed, hit, refusal = commit_scan.push_if_clean(
                 self.workspace, base_sha, head_sha, secrets=secrets,
                 remote=remote,
-                branch=getattr(self.cfg, "workspace_push_branch", "main"))
+                branch=getattr(self.cfg, "workspace_push_branch", "main"),
+                warn=self._git_timeout_warning)
         else:
             hit = commit_scan.scan_commits_for_secrets(
-                self.workspace, base_sha, head_sha, secrets=secrets)
+                self.workspace, base_sha, head_sha, secrets=secrets,
+                warn=self._git_timeout_warning)
             refusal = commit_scan.refusal_text(hit) if hit else None
         if hit is None:
             return None
@@ -10655,7 +10681,8 @@ class LoopSupervisor:
             return None
         return commit_scan.scan_commits_for_secrets(
             self.workspace, question.get("baseSha"), head,
-            secrets=redact.live_redaction_map())
+            secrets=redact.live_redaction_map(),
+            warn=self._git_timeout_warning)
 
     def _workspace_diff_paths(self, base_sha: str, head_sha: str) -> list[str] | None:
         """Task 008 (PRD requirement B.4, #221): the file paths `git diff
@@ -10717,6 +10744,11 @@ class LoopSupervisor:
                 ["git", "-C", str(self.workspace), "diff", "--name-only",
                  "--no-renames", "-z", base_sha, head_sha],
                 capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            self._git_timeout_warning(self._git_timeout_record(
+                ["diff", "--name-only", "--no-renames", "-z", base_sha,
+                 head_sha], 30, f"{base_sha}..{head_sha}"))
+            return None
         except (OSError, UnicodeDecodeError):
             return None
         if result.returncode != 0:
@@ -10875,6 +10907,11 @@ class LoopSupervisor:
                 ["git", "-C", str(self.workspace), "ls-files", "-z",
                  "--cached", "--others", "--exclude-standard"],
                 capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self._git_timeout_warning(self._git_timeout_record(
+                ["ls-files", "-z", "--cached", "--others",
+                 "--exclude-standard"], 10))
+            result = None
         except OSError:
             result = None
         if result is not None and result.returncode == 0:
@@ -21213,6 +21250,10 @@ class LoopSupervisor:
             result = subprocess.run(
                 ["git", "-C", str(self.workspace), "status", "--porcelain"],
                 capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self._git_timeout_warning(
+                self._git_timeout_record(["status", "--porcelain"], 10))
+            return False
         except OSError:
             return False
         return result.returncode == 0 and not result.stdout.strip()
@@ -21255,6 +21296,10 @@ class LoopSupervisor:
                 ["git", "-C", str(self.workspace), "commit", "-q", "-m",
                  message],
                 capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self._git_timeout_warning(
+                self._git_timeout_record(["commit", "-q"], 10))
+            return
         except (OSError, ValueError):
             return
 

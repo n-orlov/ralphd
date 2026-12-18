@@ -48,7 +48,10 @@ Three things matter to callers:
   refusal that names the variable NAME only, never the matched value.
 
 Fails OPEN on a read it cannot complete (no `git`, not a repository, an
-unreadable commit) -- the same posture `loop.py`'s sibling helpers
+unreadable commit, or a `git` that outlives `_GIT_TIMEOUT_S` -- a
+`subprocess.TimeoutExpired` is the same read-failure path as an `OSError`,
+reported once as a warning that names the git subcommand and the sha or
+range when one is known, never an exception out of the scan) -- the same posture `loop.py`'s sibling helpers
 (`_workspace_head_sha`, `_workspace_diff_paths`) already take for an
 advisory git read: an unreadable scan is a defect to go fix, never a
 silent reason to block every push forever. It never touches the redaction
@@ -80,12 +83,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 from . import redact
+
+log = logging.getLogger("ralphd.commit_scan")
 
 _GIT_TIMEOUT_S = 30
 
@@ -258,7 +264,8 @@ def _scan_text_for_hashed_secrets(text: str, pepper: bytes,
 
 def scan_commits_for_hashed_secrets(workspace, base_sha: str | None, head_sha: str,
                                     pepper: bytes | None,
-                                    digests: dict[str, dict[str, str]] | None) -> dict | None:
+                                    digests: dict[str, dict[str, str]] | None,
+                                    *, warn=None) -> dict | None:
     """`scan_commits_for_secrets`'s keyed-hash counterpart: the same
     message-then-diff, oldest-commit-first walk over `commits_between`, but
     matching against a digest table instead of literal values -- the layer
@@ -267,21 +274,47 @@ def scan_commits_for_hashed_secrets(workspace, base_sha: str | None, head_sha: s
     """
     if not pepper or not digests:
         return None
-    for sha in commits_between(workspace, base_sha, head_sha):
+    for sha in commits_between(workspace, base_sha, head_sha, warn=warn):
         label = _scan_text_for_hashed_secrets(
-            commit_message(workspace, sha), pepper, digests)
+            commit_message(workspace, sha, warn=warn), pepper, digests)
         if label is not None:
             return {"sha": sha, "part": "message", "variable": _variable_name(label)}
         label = _scan_text_for_hashed_secrets(
-            commit_diff(workspace, sha), pepper, digests)
+            commit_diff(workspace, sha, warn=warn), pepper, digests)
         if label is not None:
             return {"sha": sha, "part": "diff", "variable": _variable_name(label)}
     return None
 
 
+def _report_git_timeout(warn, args: tuple, timeout: float,
+                        ref: str | None) -> None:
+    """One warning for one git read that outlived its bound: the git
+    subcommand, the full argument list, the bound, and the sha or range the
+    read was about when the caller knows it. `warn` is the caller's own sink
+    (the engine passes one that emits a `git.timeout` event); with none the
+    warning goes to the module logger. A sink that raises never turns the
+    fail-open read into a crash."""
+    record = {"subcommand": args[0] if args else "", "command": ["git", *args],
+              "timeoutS": timeout, "ref": ref}
+    try:
+        if warn is not None:
+            warn(record)
+        else:
+            log.warning("git %s timed out after %ss (%s)", record["subcommand"],
+                        timeout, ref or "no sha or range known")
+    except Exception:  # noqa: BLE001 - advisory report, never fatal
+        log.warning("git %s timed out after %ss", record["subcommand"], timeout)
+
+
 def _run_git(workspace, *args: str, timeout: float = _GIT_TIMEOUT_S,
-            safe_directory: str | None = None):
-    """`safe_directory`, when given, adds one `-c safe.directory=<value>`
+            safe_directory: str | None = None, warn=None,
+            ref: str | None = None):
+    """A `subprocess.TimeoutExpired` returns `None` exactly as an `OSError`
+    does (the fail-open read-failure path every caller already handles),
+    after one `_report_git_timeout` warning carrying `ref`, the sha or range
+    the caller was reading, when it knows one.
+
+    `safe_directory`, when given, adds one `-c safe.directory=<value>`
     ahead of `-C` -- a per-INVOCATION exception (no file written, nothing
     persisted) to git's own "detected dubious ownership" refusal, which
     fires whenever the calling process's effective uid differs from the
@@ -303,11 +336,15 @@ def _run_git(workspace, *args: str, timeout: float = _GIT_TIMEOUT_S,
         cmd += ["-C", str(workspace), *args]
         return subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _report_git_timeout(warn, args, timeout, ref)
+        return None
     except OSError:
         return None
 
 
-def commits_between(workspace, base_sha: str | None, head_sha: str) -> list[str]:
+def commits_between(workspace, base_sha: str | None, head_sha: str, *,
+                    warn=None) -> list[str]:
     """Commit shas strictly after `base_sha` up to and including
     `head_sha`, oldest first. `base_sha=None` (no prior boundary -- the
     workspace's very first task) scans every ancestor of `head_sha`.
@@ -317,25 +354,28 @@ def commits_between(workspace, base_sha: str | None, head_sha: str) -> list[str]
     if not head_sha:
         return []
     rev_range = f"{base_sha}..{head_sha}" if base_sha else head_sha
-    result = _run_git(workspace, "log", "--format=%H", "--reverse", rev_range)
+    result = _run_git(workspace, "log", "--format=%H", "--reverse", rev_range,
+                      warn=warn, ref=rev_range)
     if result is None or result.returncode != 0:
         return []
     return [line for line in result.stdout.splitlines() if line]
 
 
-def commit_message(workspace, sha: str) -> str:
-    result = _run_git(workspace, "log", "-1", "--format=%B", sha)
+def commit_message(workspace, sha: str, *, warn=None) -> str:
+    result = _run_git(workspace, "log", "-1", "--format=%B", sha,
+                      warn=warn, ref=sha)
     if result is None or result.returncode != 0:
         return ""
     return result.stdout
 
 
-def commit_diff(workspace, sha: str) -> str:
+def commit_diff(workspace, sha: str, *, warn=None) -> str:
     """The full patch this single commit introduced -- `--no-renames` (the
     same rationale `_workspace_diff_paths` documents) so a renamed-away
     file's own old content, not only the rename pair, is still scanned."""
     result = _run_git(
-        workspace, "show", "--no-color", "--format=", "--no-renames", sha)
+        workspace, "show", "--no-color", "--format=", "--no-renames", sha,
+        warn=warn, ref=sha)
     if result is None or result.returncode != 0:
         return ""
     return result.stdout
@@ -371,7 +411,8 @@ def _variable_name(label: str) -> str:
 
 
 def scan_commits_for_secrets(workspace, base_sha: str | None, head_sha: str,
-                             secrets: dict[str, str] | None = None) -> dict | None:
+                             secrets: dict[str, str] | None = None,
+                             *, warn=None) -> dict | None:
     """Scan every commit in `commits_between(base_sha, head_sha)`, message
     THEN diff, for a VALUE match against `secrets` (defaults to
     `redact.build_redaction_map()`, memory-only, never persisted).
@@ -385,13 +426,13 @@ def scan_commits_for_secrets(workspace, base_sha: str | None, head_sha: str,
     if not secrets:
         return None
     items = sorted(secrets.items(), key=lambda kv: -len(kv[0]))
-    for sha in commits_between(workspace, base_sha, head_sha):
-        message = commit_message(workspace, sha)
+    for sha in commits_between(workspace, base_sha, head_sha, warn=warn):
+        message = commit_message(workspace, sha, warn=warn)
         for value, label in items:
             if value and value in message:
                 return {"sha": sha, "part": "message",
                         "variable": _variable_name(label)}
-        diff = commit_diff(workspace, sha)
+        diff = commit_diff(workspace, sha, warn=warn)
         for value, label in items:
             if value and value in diff:
                 return {"sha": sha, "part": "diff",
@@ -850,7 +891,7 @@ def hook_main(argv: list[str] | None = None, stdin=None) -> int:
 def push_if_clean(workspace, base_sha: str | None, head_sha: str, *,
                   secrets: dict[str, str] | None = None,
                   remote: str = "origin", branch: str = "main",
-                  timeout: float = _GIT_TIMEOUT_S):
+                  timeout: float = _GIT_TIMEOUT_S, warn=None):
     """The task-boundary gate. Scans first; a `git push` subprocess is
     started ONLY when the scan comes back clean -- on a hit, no push
     subprocess is ever started, not with a warning, not with a
@@ -858,12 +899,21 @@ def push_if_clean(workspace, base_sha: str | None, head_sha: str, *,
 
     Returns `(pushed: bool, hit: dict | None, refusal: str | None)`.
     """
-    hit = scan_commits_for_secrets(workspace, base_sha, head_sha, secrets=secrets)
+    hit = scan_commits_for_secrets(workspace, base_sha, head_sha,
+                                   secrets=secrets, warn=warn)
     if hit is not None:
         return False, hit, refusal_text(hit)
-    subprocess.run(
-        ["git", "-C", str(workspace), "push", remote, branch],
-        capture_output=True, text=True, timeout=timeout)
+    try:
+        subprocess.run(
+            ["git", "-C", str(workspace), "push", remote, branch],
+            capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # A push that outlived its bound is a push that did not complete:
+        # reported once, `pushed` False, never an exception out of the
+        # boundary (the worker's own push is the shipped division of labour).
+        _report_git_timeout(warn, ("push", remote, branch), timeout,
+                            head_sha)
+        return False, None, None
     return True, None, None
 
 
