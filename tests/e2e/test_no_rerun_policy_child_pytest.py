@@ -324,6 +324,10 @@ def _real_clean_pass(mutation, where: Path, monkeypatch, capsys, body: str,
     return status, ws
 
 
+# the junit id of a body's own failing case: tests/unit/test_fixture.py's `test_case`, as the shard's pytest names it
+CLEAN_PASS_CASE = "tests.unit.test_fixture::test_case"
+
+
 def _tests_of(body: str) -> list[str]:
     """The covering tests of a body: `test_case`, and each further test function the body defines after it."""
     return ["test_case", *re.findall(r"^def (test_\w+)\(", body, re.MULTILINE)]
@@ -452,9 +456,12 @@ def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp
             assert (retry, result["lanes"], _shard_nodes(result)) == ("", 1, ["node-a"]), context
             assert result["threw"].endswith(f"exit code {status}"), context
             n = len(_tests_of(body))
-            assert got_reason.startswith(f"test-failure: {n} of {n} test cases failed ("), context
+            # the reason names the failed case by its own junit id, the fixture's module and function, first
+            assert got_reason.startswith(f"test-failure: {n} of {n} test cases failed ({CLEAN_PASS_CASE} - "), context
             for piece in says:
-                assert piece in got_reason and html.escape(piece, quote=False) in result["summary"][0], (piece, context)
+                assert piece.startswith("test_case - "), piece
+                named = f"({CLEAN_PASS_CASE}{piece[len('test_case'):]}"
+                assert named in got_reason and html.escape(named, quote=False) in result["summary"][0], (named, context)
             assert ("[Errno" in "".join(says) or "[Errno" not in got_reason), context
         else:
             assert status == mutation.INFRASTRUCTURE_EXIT, (name, status)
