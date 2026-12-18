@@ -13,7 +13,10 @@ it runs a stage's whole session again on another agent, and a stage that passes 
 retried in the CI summary and on the build page (tests/component/docs/test_jenkinsfile_gate_guard.py).
 The mutation job does not run a failing test again either: a shard's failing clean pass (a real pytest, the shard
 command of ci/mutation.py) goes through the shipped classifier and the Jenkinsfile's own twoTries and reportRetries,
-run as Groovy (`check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it`, below). A failing clean pass
+run as Groovy (`check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it`, below), and a mutant's own
+run is read from the exceptions its real pytest raised, never from its report's words
+(`check_a_mutant_run_is_unscored_when_its_pytest_raised_the_machines_own_error_and_scored_when_a_report_only_quotes_it`,
+run with it). A failing clean pass
 is the plain unmarked row's: the pass itself is the shard's own real pytest; the Jenkinsfile's own code (everything
 before its `pipeline {`) runs as Groovy in a throwaway container of a pinned Groovy image, its `shardBranch` (so
 `twoTries`, `classifiedTry` and `classifyFailure`) with the failed lane step and `reportRetries` after it, with only
@@ -292,16 +295,19 @@ def _failure_class():
 
 
 def _real_clean_pass(mutation, where: Path, monkeypatch, capsys, body: str,
-                     covering: str | None = None) -> tuple[int, Path]:
+                     covering: str | None = None, module: str | None = None) -> tuple[int, Path]:
     """`ci/mutation.py shard` over a lane whose one covering test is `body`, in a planted module of its own root: the
     clean pass is the shard's own, a real pytest. Returns the shard's status and the node's workspace (its lane log
-    in .tries, its tree in .lanes/<lane>/src, where the Jenkinsfile's classifier finds the pass's junit)."""
+    in .tries, its tree in .lanes/<lane>/src, where the Jenkinsfile's classifier finds the pass's junit). With `module`
+    the fixture's whole test module is that source (and `covering` names its tests), not the `test_case` of `body`;
+    the shard then goes on to run its two mutants, each in a real pytest, and writes its result beside the lane's."""
     root, ws = where / "repo", where / "ws"
     (root / "tests" / "unit").mkdir(parents=True)
     (root / "tests" / "data" / "layers").mkdir(parents=True)  # the shard reads its areas from the root's table
     for name in ("area-table.json",):
         (root / "tests" / "data" / "layers" / name).write_text((REPO / "tests" / "data" / "layers" / name).read_text())
     (root / "tests" / "unit" / "test_fixture.py").write_text(
+        module if module is not None else
         "import errno, os, sys\nimport pytest\n\n\nclass ManifestMismatch(AssertionError):\n    pass\n\n\n"
         f"class ArchiveError(Exception):\n    pass\n\n\ndef test_case():\n{body}")
     out = ws / ".lanes" / "mutation-spend-01" / "src" / "mutation" / "spend"
@@ -480,6 +486,70 @@ def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp
     assert "\t".join(row) in log and " / refused / request-refused" in result["summary"][0], (log, result["summary"])
 
 
+# A mutant's own run is read like the clean pass: from the exceptions its pytest was handed, never from the words of
+# its reports. Each module below passes its clean pass (the fixture acts only when MUTANT_UNDER_TEST names a mutant)
+# and fails each of the shard's two mutant runs, a real pytest, by what the row says.
+_MUTANT_FIXTURE_HEAD = (
+    "import errno, os\nimport pytest\n\nMUTANT = bool(os.environ.get('MUTANT_UNDER_TEST'))\n\n\n"
+    "def full_device():\n    with open('/dev/full', 'wb', buffering=0) as full:\n        full.write(b'x')\n\n\n")
+_MUTANT_RUNS: dict[str, tuple[str, str]] = {
+    # the machine's own failure, however pytest groups or chains it, in setup, call or teardown: suspicious, unscored
+    "two teardown fixtures that write to a full device (pytest groups their errors)": (
+        "@pytest.fixture\ndef first():\n    yield\n    if MUTANT:\n        full_device()\n\n\n"
+        "@pytest.fixture\ndef second():\n    yield\n    if MUTANT:\n        full_device()\n\n\n"
+        "def test_case(first, second):\n    assert True\n", "suspicious"),
+    "one teardown fixture that writes to a full device": (
+        "@pytest.fixture\ndef only():\n    yield\n    if MUTANT:\n        full_device()\n\n\n"
+        "def test_case(only):\n    assert True\n", "suspicious"),
+    "a setup fixture that writes to a full device": (
+        "@pytest.fixture\ndef only():\n    if MUTANT:\n        full_device()\n\n\n"
+        "def test_case(only):\n    assert True\n", "suspicious"),
+    "an assertion that wraps the machine's own EIO (chained)": (
+        "def test_case():\n    if MUTANT:\n        try:\n"
+        "            raise OSError(errno.EIO, os.strerror(errno.EIO), 'state.json')\n"
+        "        except OSError as exc:\n            raise AssertionError('state not saved') from exc\n", "suspicious"),
+    "an exception group that holds the machine's own EROFS (grouped, in the call)": (
+        "def test_case():\n    if MUTANT:\n"
+        "        raise ExceptionGroup('saves', [ValueError('x'), OSError(errno.EROFS, os.strerror(errno.EROFS))])\n",
+        "suspicious"),
+    # what a report says is never the machine's: a kill
+    "an assertion that quotes an I/O error": (
+        f"def test_case():\n    assert not MUTANT, 'OSError: [Errno 5] {os.strerror(errno.EIO)}'\n", "killed"),
+    "a teardown assertion that quotes a full disk": (
+        "@pytest.fixture\ndef only():\n    yield\n    assert not MUTANT, "
+        f"'tar: x: Cannot write: {os.strerror(errno.ENOSPC)}'\n\n\n"
+        "def test_case(only):\n    assert True\n", "killed"),
+    "a test's own OSError with words of its own": (
+        "def test_case():\n    if MUTANT:\n        raise OSError(errno.ENOSPC, 'no room, says the test')\n", "killed"),
+}
+
+
+def check_a_mutant_run_is_unscored_when_its_pytest_raised_the_machines_own_error_and_scored_when_a_report_only_quotes_it(
+        tmp_path_factory, monkeypatch, capsys):
+    """The shard's real clean pass and two real mutant runs over each planted module of `_MUTANT_RUNS`: a run whose
+    exceptions include the machine's own `OSError` (errno ENOSPC, EIO, EROFS, ... with the C library's words), grouped
+    by pytest or chained, in setup, call or teardown, is archived `suspicious`, listed under `infrastructure` and
+    gives the merged result n=0; a run that only quotes the errno in an assertion's message is a kill."""
+    mutation = _mutation()
+    for name, (source, outcome) in _MUTANT_RUNS.items():
+        with monkeypatch.context() as patch:
+            status, ws = _real_clean_pass(mutation, tmp_path_factory.mktemp("mutant-run"), patch, capsys, "",
+                                          covering="test_case", module=_MUTANT_FIXTURE_HEAD + source)
+        assert status == 0, (name, capsys.readouterr().out)
+        shard = json.loads((ws / ".lanes" / "mutation-spend-01" / "src" / "mutation" / "shards" / "result.json")
+                           .read_text())
+        ids = [m["id"] for m in shard["mutants"]]
+        assert [m["outcome"] for m in shard["mutants"]] == [outcome] * 2, (name, shard["mutants"])
+        merged = mutation.merge_results([shard])
+        got = (merged["n"], merged["killed"], merged["suspicious"], merged["score"])
+        if outcome == "suspicious":
+            assert shard["infrastructure"] == sorted(ids), name
+            assert got == (0, 0, 2, None), (name, got)
+        else:
+            assert shard["infrastructure"] == [], name
+            assert got == (2, 2, 0, 100.0), (name, got)
+
+
 # the plain unmarked row also runs a failing clean pass through the Jenkinsfile as Groovy in a docker container: it is
 # a `docker` node (the lane's bound covers pulling the pinned image), run by the gate's e2e shards with the others
 ROWS = [pytest.param(case, child, markers, id=case,
@@ -495,3 +565,5 @@ def test_a_planted_failing_node_fails_once_and_its_flaky_markers_reach_the_plugi
     assert _flaky_markers(pytester) == markers
     if case == CLEAN_PASS_ROW:
         check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys)
+        check_a_mutant_run_is_unscored_when_its_pytest_raised_the_machines_own_error_and_scored_when_a_report_only_quotes_it(
+            tmp_path_factory, monkeypatch, capsys)
