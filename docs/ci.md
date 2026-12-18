@@ -1107,10 +1107,19 @@ what it holds:
   read-only file system, a quota, the system's file table) with its own words in the same line. The clean pass's
   output reaches the console through a pipe whose tail the shard keeps in memory, so a clean pass that died of a
   full disk before it wrote its junit is still read as infrastructure, never as a suite that is not clean. A
-  clean pass that fails with no environment error of its own is a suite that is not clean, and it is read from its
-  junit as XML (`junit_failures`): each failed case's own report is read line by line like the output, never its
-  message attribute (a flattened copy of the first line), so an assertion that quotes `No space left on device`
-  is not the node's. When the junit holds failed cases, the shard prints one line naming how many failed, the first
+  clean pass that fails with no environment error of its own is a suite that is not clean. What the failed test
+  cases raised decides, never the words of their reports: the clean pass's pytest loads
+  `ci/pytest_plugins/ralphd_failure_evidence.py`, which writes, for each failure, the type of the exception pytest
+  was handed (and of the ones it chains to: its cause, its context, an exception group's members) and, for an
+  `OSError`, its errno and `strerror`, to `clean-junit.xml.evidence.jsonl` before pytest renders anything. The
+  machine failed the pass when one of those is an `OSError` of the environment errnos with the C library's own words;
+  an assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5] Input/output error`, on one
+  line or many, is the test's failure, and so is a test's fake `OSError` with words of its own. Its junit is read as XML
+  (`junit_failures`) for the case ids and their messages only, which are never read for an errno. The evidence file
+  exists once pytest started: pytest's failure reports in the output are not read at all then (only a program's
+  diagnostic printed outside them or in a `Captured` section is), and a child that died before pytest ran has no
+  reports. A genuinely full disk is also found by the free space the pass left (below 256 MiB).
+  When the junit holds failed cases, the shard prints one line naming how many failed, the first
   three case ids and the first line of each one's message, and exits 3; a pass that failed with no failed case in
   its junit is a refused request (exit status 2, not run again).
 - a mutant run that fails (any exit status but 0, or killed) with an environment error in its output, or that
@@ -1118,8 +1127,8 @@ what it holds:
   also passed its 2 GiB or its time: this is read before the `timeout`. The error is read in the C
   library's own words (`No space left on device`, `Disk quota exceeded`, `Input/output error`, `Read-only file
   system`, `Too many open files in system`), after Python's `[Errno N]` or ending a program's own diagnostic with
-  no number (`dd: error writing '...': No space left on device`); the clean pass reads its output, and each failed
-  case's report in its junit, the same way. pytest's report of a failed test is read by its structure: in its
+  no number (`dd: error writing '...': No space left on device`); the clean pass reads its output the same way, and
+  the exceptions of its failed cases by their type and errno (above). pytest's report of a failed test is read by its structure: in its
   traceback only the first `E` line of each block, the exception the test raised, can name the machine's error, and
   what the test printed (a `Captured` section) and output outside any test's report are read line by line. The
   traceback's source lines, the later lines of an `E` block (a multi-line assertion or `pytest.fail` message, an

@@ -71,9 +71,11 @@ def test_the_per_test_bound_is_four_times_the_slowest_clean_test_clamped(slowest
     assert ["-o", "tmp_path_retention_policy=failed"] == mutation.pytest_command(["t"])[9:11] == list(mutation.RETENTION)
 
 
-def _print_and_exit(text: str, code: int):
-    return lambda tests: [sys.executable, "-c",
-                          f"import sys; sys.stdout.write({text!r}); sys.exit({code})"]
+def _print_and_exit(text: str, code: int, evidence: str | None = None):
+    """A clean pass that prints `text` and exits `code`; with `evidence` it writes that as the failure evidence file
+    the clean pass names (RALPHD_FAILURE_EVIDENCE), as pytest's plugin does once it has started."""
+    proof = "" if evidence is None else f"import os; open(os.environ['RALPHD_FAILURE_EVIDENCE'], 'w').write({evidence!r}); "
+    return lambda tests: [sys.executable, "-c", f"import sys; {proof}sys.stdout.write({text!r}); sys.exit({code})"]
 
 
 def _thread_method_expiry(monkeypatch) -> str:
@@ -791,7 +793,8 @@ def test_the_clean_pass_keeps_no_finished_tests_tmp_dir_and_writes_its_own_under
     junit = tmp_path / "junit.xml"
     junit.write_text("<testsuite><testcase classname='tests.unit.test_x' name='test_a' time='0.5'/></testsuite>")
     mutation.clean_pass(tmp_path, tmp_path, ["tests/unit/test_x.py::test_a"], junit, scratch=tmp_path / "scratch" / "clean")
-    assert ["-o", "tmp_path_retention_policy=failed"] == seen["argv"][8:10]
+    assert ["-o", "tmp_path_retention_policy=failed"] == seen["argv"][10:12]
+    assert ["-p", mutation.EVIDENCE_PLUGIN] == seen["argv"][8:10]
     assert seen["tmpdir"] == str(tmp_path / "scratch" / "clean" / "tmp")
     assert seen["discards"] is None
     assert mutation.keep_bytecode({"PYTHONDONTWRITEBYTECODE": "1", "A": "b"}) == {"A": "b"}
@@ -1065,8 +1068,14 @@ def test_the_disk_filling_under_the_shard_is_infrastructure_not_a_traceback(tmp_
     junit.write_text('<testsuite><testcase name="t"><failure message="OSError: [Errno 28] No space left on device">'
                      "</failure></testcase></testsuite>")
     monkeypatch.undo()
+    # what the failed case raised is the evidence file's (the exception's errno), not the words of its junit
+    with pytest.raises(mutation.CleanPassFailed):
+        mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, command=_print_and_exit("", 1), room=lambda path: 100 * GIB)
+    typed = json.dumps({"node": "t", "when": "call", "exceptions": [
+        {"type": "builtins.OSError", "errno": errno.ENOSPC, "strerror": os.strerror(errno.ENOSPC)}]}) + "\n"
     with pytest.raises(OSError) as full:
-        mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, command=_print_and_exit("", 1))
+        mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, command=_print_and_exit("", 1, evidence=typed),
+                            room=lambda path: 100 * GIB)
     assert full.value.errno == errno.ENOSPC
 
 
@@ -1118,6 +1127,9 @@ def test_a_clean_pass_that_died_of_a_full_disk_before_its_junit_is_infrastructur
     err = capsys.readouterr().err
     assert status == mutation.INFRASTRUCTURE_EXIT != 2, err
     assert mutation.INFRASTRUCTURE_MARKER + ": no space left on device" in err and "Traceback" not in err
+    # what the failed cases raised decides, not the words they quote (the evidence file of the clean pass's pytest plugin)
+    check_the_clean_pass_decides_from_the_exceptions_a_failure_raised_never_from_the_words_it_quotes(tmp_path / "typed", monkeypatch)
+    check_a_clean_pass_that_ran_pytest_does_not_read_its_failure_reports_as_the_machines(tmp_path / "reports")
 
 
 def test_a_planned_shards_clean_pass_runs_every_test_any_of_its_runnable_mutants_runs(tmp_path):
@@ -1164,3 +1176,99 @@ def test_a_planned_shards_clean_pass_runs_every_test_any_of_its_runnable_mutants
                 "what the planner charged"
         assert shard["covering_tests"] == len(cleaned)
         assert shard["runnable"] == sum(1 for m in result["mutants"] if m["outcome"] == "killed")
+
+
+def _plugin():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("ralphd_failure_evidence", mutation.PLUGIN_DIR / "ralphd_failure_evidence.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _failure_of(plugin, exc: BaseException, monkeypatch, path: Path, nodeid: str = "tests/unit/test_x.py::test_a") -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setenv(mutation.EVIDENCE_ENV, str(path))
+    report = SimpleNamespace(nodeid=nodeid, when="call")
+    plugin.pytest_exception_interact(None, SimpleNamespace(excinfo=SimpleNamespace(value=exc)), report)
+
+
+def _chained(outer: BaseException, cause: BaseException | None = None, context: BaseException | None = None):
+    outer.__cause__, outer.__context__ = cause, context
+    return outer
+
+
+def check_the_clean_pass_decides_from_the_exceptions_a_failure_raised_never_from_the_words_it_quotes(tmp_path, monkeypatch):
+    """The evidence file records each failure's exception by type and errno before pytest renders it, and the clean pass
+    reads the machine's failure from it: an OSError with an errno of ENVIRONMENT_ERRNOS and the C library's own words,
+    among the exception, its cause, its context or an exception group's members. What a failed test's message, report
+    or assertion quotes (any rendering of those words, one line or many) is not evidence."""
+    import errno
+
+    tmp_path.mkdir()
+    plugin = _plugin()
+    words = {number: os.strerror(number) for number in mutation.ENVIRONMENT_ERRNOS}
+    machine = {number: OSError(number, text, "state.json") for number, text in words.items()}
+    quote = "OSError: [Errno 5] " + words[errno.EIO]
+
+    class ManifestMismatch(AssertionError):
+        pass
+
+    cases = {  # what the failure raised -> the errno the clean pass reads from it (None: a test's failure)
+        "the machine's ENOSPC": (machine[errno.ENOSPC], errno.ENOSPC),
+        "the machine's EIO, EROFS, EDQUOT, ENFILE": (machine[errno.EROFS], errno.EROFS),
+        "an assertion caused by the machine's EIO": (_chained(AssertionError("not saved"), machine[errno.EIO]), errno.EIO),
+        "an assertion raised while handling the machine's ENOSPC": (
+            _chained(AssertionError("not saved"), context=machine[errno.ENOSPC]), errno.ENOSPC),
+        "an exception group holding the machine's EIO": (ExceptionGroup("many", [ValueError("x"), machine[errno.EIO]]), errno.EIO),
+        "pytest.fail quoting an I/O error": (AssertionError(quote), None),
+        "an assertion subclass quoting an I/O error": (ManifestMismatch(quote), None),
+        "an exception named for an error quoting it": (RuntimeError(f"tool said: {quote}"), None),
+        "a ValueError of the numbered words": (ValueError(f"[Errno 28] {words[errno.ENOSPC]}"), None),
+        "a test's fake OSError with words of its own": (OSError(errno.EIO, "boom, says the test"), None),
+        "an OSError of another errno": (FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT)), None),
+        "an OSError that has no errno": (OSError("only a message"), None),
+    }
+    for name, (exc, expected) in cases.items():
+        path = tmp_path / f"{len(list(tmp_path.iterdir()))}.jsonl"
+        monkeypatch.setenv(mutation.EVIDENCE_ENV, str(path))
+        plugin.pytest_sessionstart(None)
+        _failure_of(plugin, exc, monkeypatch, path)
+        assert mutation.typed_environment_error(path) == expected, name
+    # several failures: the first that is the machine's decides; a line cut short by a kill is skipped
+    path = tmp_path / "several.jsonl"
+    plugin.pytest_sessionstart(None)
+    _failure_of(plugin, ManifestMismatch(quote), monkeypatch, path)
+    _failure_of(plugin, machine[errno.ENOSPC], monkeypatch, path, "tests/unit/test_x.py::test_b")
+    with path.open("a") as out:
+        out.write('{"node": "x", "exceptions": [{"type": "builtins.OS')
+    assert mutation.typed_environment_error(path) == errno.ENOSPC
+    assert mutation.typed_environment_error(tmp_path / "never-written.jsonl") is None
+
+
+def check_a_clean_pass_that_ran_pytest_does_not_read_its_failure_reports_as_the_machines(tmp_path):
+    """With the evidence file in place (pytest ran) the output's failure reports count for nothing, their first
+    `E` line included, while a program's diagnostic printed outside them still does; without the file (the child died
+    before pytest ran) the output is read as before."""
+    import errno
+
+    tmp_path.mkdir()
+    quote = f"E   test_x.ArchiveError: OSError: [Errno 5] {os.strerror(errno.EIO)}\n"
+    report = f"=== FAILURES ===\n___ test_a ___\n\n    def test_a():\n>       raise\n{quote}\n"
+    junit = tmp_path / "junit.xml"
+    junit.write_text('<testsuite><testcase classname="tests.unit.test_x" name="test_a"><failure message="x">'
+                     "</failure></testcase></testsuite>")
+    nothing = lambda path: 100 * GIB
+    with pytest.raises(mutation.CleanPassFailed):
+        mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, room=nothing,
+                            command=_print_and_exit(report, 1, evidence=""))
+    with pytest.raises(OSError) as raised:  # no file: nothing typed, and a report is read as it was
+        mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, room=nothing, command=_print_and_exit(report, 1))
+    assert raised.value.errno == errno.EIO
+    printed = f"{report}=== 1 failed in 0.1s ===\ndd: error writing '/dev/full': {os.strerror(errno.ENOSPC)}\n"
+    with pytest.raises(OSError) as raised:  # a program's own diagnostic outside the reports: the machine's
+        mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, room=nothing,
+                            command=_print_and_exit(printed, 1, evidence=""))
+    assert raised.value.errno == errno.ENOSPC

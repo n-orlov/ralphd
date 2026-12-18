@@ -175,6 +175,30 @@ CLEAN_PASS_BODIES = {
     "pytest.fail quoting a report header, then a raised read-only file system": (
         f"    pytest.fail('log:\\n____ test_y ____\\nE   OSError: [Errno 30] {_ROFS}')\n",
         "test", "test-failure", ["test_case - Failed: log:"]),
+    # the rule the multi-line rows share holds for the whole message: a one-line message that quotes the errno is the
+    # test's own words too (pytest renders `Failed: OSError: ...`, an exception's own class in front of its message)
+    "a one-line pytest.fail quoting an I/O error": (
+        f"    pytest.fail('OSError: [Errno 5] {_EIO}')\n",
+        "test", "test-failure", ["test_case - Failed: OSError: [Errno 5] " + _EIO]),
+    "a one-line assertion subclass quoting an I/O error": (
+        f"    raise ManifestMismatch('OSError: [Errno 5] {_EIO}')\n",
+        "test", "test-failure", ["test_case - test_fixture.ManifestMismatch: OSError: [Errno 5] " + _EIO]),
+    "a one-line exception named for an error quoting a full disk": (
+        f"    raise ArchiveError('OSError: [Errno 28] {_NOSPACE}: state.json')\n",
+        "test", "test-failure", ["test_case - test_fixture.ArchiveError: OSError: [Errno 28] " + _NOSPACE]),
+    "a one-line pytest.fail quoting a program's full disk": (
+        f"    pytest.fail(\"tar: state.tar: Cannot write: {_NOSPACE}\")\n",
+        "test", "test-failure", ["test_case - Failed: tar: state.tar: Cannot write: " + _NOSPACE]),
+    "a test's own OSError with words of its own": (
+        f"    raise OSError(errno.ENOSPC, 'no room, says the test')\n",
+        "test", "test-failure", ["test_case - OSError: [Errno 28] no room, says the test"]),
+    "an assertion that wraps the machine's own EIO": (
+        "    try:\n        raise OSError(errno.EIO, os.strerror(errno.EIO), 'state.json')\n"
+        "    except OSError as exc:\n        raise AssertionError('state not saved') from exc\n",
+        "infrastructure", "environment-error", []),
+    "a real write to a full device": (
+        "    with open('/dev/full', 'w') as full:\n        full.write('x' * 100)\n        full.flush()\n",
+        "infrastructure", "no-space", []),
     "the machine's ENOSPC, raised by the test": (
         "    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), 'state.json')\n",
         "infrastructure", "no-space", []),
@@ -196,7 +220,8 @@ def _pipeline():
     return module
 
 
-def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str) -> tuple[int, Path]:
+def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str,
+                     covering: str = "test_case") -> tuple[int, Path]:
     """`ci/mutation.py shard` over a lane whose one covering test is `body`, in a planted module of its own root: the
     clean pass is the shard's own, a real pytest. Returns the shard's status and the node's workspace (its lane log
     in .tries, its tree in .lanes/<lane>/src, where the Jenkinsfile's classifier finds the pass's junit)."""
@@ -207,14 +232,15 @@ def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str) -> t
     for name in ("area-table.json",):
         (root / "tests" / "data" / "layers" / name).write_text((REPO / "tests" / "data" / "layers" / name).read_text())
     (root / "tests" / "unit" / "test_fixture.py").write_text(
-        f"import errno, os, sys\nimport pytest\n\n\ndef test_case():\n{body}")
+        "import errno, os, sys\nimport pytest\n\n\nclass ManifestMismatch(AssertionError):\n    pass\n\n\n"
+        f"class ArchiveError(Exception):\n    pass\n\n\ndef test_case():\n{body}")
     out = ws / ".lanes" / "mutation-spend-01" / "src" / "mutation" / "spend"
     (out / "mutants" / "src").mkdir(parents=True)
     mutants = [{"id": f"ralphd.engine.pricing.x_cost__mutmut_{i}", "file": "src/ralphd/engine/pricing.py",
                 "function": "x_cost", "line": i, "string_literal": False} for i in range(1, 3)]
     (out / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
     (out / "mutants" / "mutmut-stats.json").write_text(json.dumps({
-        "tests_by_mangled_function_name": {"ralphd.engine.pricing.x_cost": ["tests/unit/test_fixture.py::test_case"]},
+        "tests_by_mangled_function_name": {"ralphd.engine.pricing.x_cost": [f"tests/unit/test_fixture.py::{covering}"]},
         "duration_by_test": {}, "stats_time": 0}))
     monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * 2**30, "MemAvailable"))
     monkeypatch.setattr(mutation.shutil, "disk_usage", lambda path: type("Usage", (), {"free": 500 * 2**30})())
@@ -249,10 +275,24 @@ def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp
             assert (got["cls"], got["excluded"], got["runs_again"]) == ("test", False, False), (name, got)
             assert got["reason"].startswith("test-failure: 1 of 1 test cases failed ("), (name, got["reason"])
             assert all(piece in got["reason"] for piece in says), (name, got["reason"])
-            assert "[Errno" not in got["reason"] and got["next_request_takes_node"], (name, got)
+            assert ("[Errno" in "".join(says) or "[Errno" not in got["reason"]) and got["next_request_takes_node"], (name, got)
         else:
             assert status == pipeline.mutation.INFRASTRUCTURE_EXIT, (name, status, line)
             assert (got["cls"], got["reason"].split(":")[0], got["runs_again"]) == (cls, reason, True), (name, got)
+
+
+def check_a_clean_pass_pytest_refused_is_a_refused_request_whatever_the_body_quotes(tmp_path_factory, monkeypatch, capsys):
+    """The tool's own refusal (a covering test that does not exist: pytest's usage error, exit 4, no failed case) is
+    status 2, `refused/request-refused`, not run again: it is neither the machine's nor a failed test case."""
+    pipeline = _pipeline()
+    text = pipeline.JENKINSFILE.read_text()
+    status, ws = _real_clean_pass(pipeline, tmp_path_factory.mktemp("refused"), monkeypatch, capsys,
+                                  f"    pytest.fail('OSError: [Errno 5] {_EIO}')\n", covering="test_does_not_exist")
+    line = pipeline._classifier_line(text, ws, status, monkeypatch, capsys)
+    got = pipeline.failed_try_audit(text, node="node-a", classifier=("printed", line),
+                                    error=f"hudson.AbortException: script returned exit code {status}")
+    assert status == 2 and (got["cls"], got["reason"].split(":")[0], got["runs_again"], got["excluded"]) == (
+        "refused", "request-refused", False, False), (status, got)
 
 
 @pytest.mark.parametrize("case,child,markers", CASES, ids=[case for case, _c, _m in CASES])
@@ -263,3 +303,4 @@ def test_a_planted_failing_node_fails_once_and_its_flaky_markers_reach_the_plugi
     assert _flaky_markers(pytester) == markers
     if case == CLEAN_PASS_ROW:
         check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys)
+        check_a_clean_pass_pytest_refused_is_a_refused_request_whatever_the_body_quotes(tmp_path_factory, monkeypatch, capsys)

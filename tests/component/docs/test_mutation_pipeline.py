@@ -7,6 +7,7 @@ and the planner are called in-process.
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -2234,8 +2235,16 @@ def _diagnostic(words: str, program: str = "tar: manifest: Cannot write") -> tup
     return message, text
 
 
+def _raised(number: int | None, words: str | None = None) -> str:
+    """One line of the evidence file the clean pass's pytest plugin writes: a failure whose exception is an OSError
+    with errno `number` (None: not an OSError) and the C library's words for it unless `words` says its own."""
+    exc = {"type": "builtins.OSError" if number else "builtins.AssertionError", "errno": number,
+           "strerror": (words or os.strerror(number)) if number else None}
+    return json.dumps({"node": "tests/unit/test_fixture.py::test_a", "when": "call", "exceptions": [exc]})
+
+
 def _failing_clean_pass(tmp_path: Path, monkeypatch, capsys, cases: list[str], *, output: str = "F\n",
-                        code: int = 1) -> tuple[int, Path]:
+                        code: int = 1, evidence: list[str] | None = None) -> tuple[int, Path]:
     """The shard command of ci/mutation.py (`main(["shard", ...])`) over a lane's tree whose clean pass is a real
     process that writes `cases` as its junit, prints `output` and exits `code`: the status the lane exits with,
     and the node's workspace, where the lane's log (.tries) and its tree (.lanes/<lane>/src) are, as on the node."""
@@ -2252,7 +2261,10 @@ def _failing_clean_pass(tmp_path: Path, monkeypatch, capsys, cases: list[str], *
     real = _REAL_CLEAN_PASS
 
     def clean_pass(root, tree, tests, junit, **kwargs):
-        script = f"import sys; open({str(junit)!r}, 'w').write({xml!r}); sys.stdout.write({output!r}); sys.exit({code})"
+        proof = "" if evidence is None else (
+            f"open({str(mutation.evidence_path(junit))!r}, 'w').write({''.join(line + chr(10) for line in evidence)!r}); ")
+        script = (f"import sys; {proof}open({str(junit)!r}, 'w').write({xml!r}); "
+                  f"sys.stdout.write({output!r}); sys.exit({code})")
         return real(root, tree, tests, junit, **{**kwargs, "command": lambda t: [sys.executable, "-c", script]})
 
     monkeypatch.setattr(mutation, "clean_pass", clean_pass)
@@ -2346,7 +2358,8 @@ def check_a_clean_pass_that_ran_out_of_disk_or_a_refused_request_stays_distingui
     # a failed case that raised the machine's own ENOSPC: the node's, status 75, infrastructure, run again
     case = _case("test_writes", "failure", f"OSError: [Errno 28] {NO_SPACE_WORDS}: '/tmp/x'",
                  "def test_writes():\n>       write()\n" + raised)
-    status, ws = _failing_clean_pass(tmp_path / "disk", monkeypatch, capsys, [case], output=raised)
+    status, ws = _failing_clean_pass(tmp_path / "disk", monkeypatch, capsys, [case], output=raised,
+                                     evidence=[_raised(errno.ENOSPC)])
     assert status == mutation.INFRASTRUCTURE_EXIT
     line = _classifier_line(text, ws, status, monkeypatch, capsys)
     got = failed_try_audit(text, node="node-a", error=f"hudson.AbortException: script returned exit code {status}",
@@ -2354,8 +2367,17 @@ def check_a_clean_pass_that_ran_out_of_disk_or_a_refused_request_stays_distingui
     assert (got["cls"], got["reason"].split(":")[0], got["runs_again"]) == ("infrastructure", "no-space", True), got
     # one case that raised it is enough, among cases that only quote it
     quoting = _case("test_quotes", "failure", *_diagnostic(NO_SPACE_WORDS))
-    status, ws = _failing_clean_pass(tmp_path / "mixed", monkeypatch, capsys, [quoting, case], output="F\n")
+    status, ws = _failing_clean_pass(tmp_path / "mixed", monkeypatch, capsys, [quoting, case], output="F\n",
+                                     evidence=[_raised(None), _raised(errno.ENOSPC)])
     assert status == mutation.INFRASTRUCTURE_EXIT
+    # the words of a failed case's report are not the machine's: the same junit and report without an OSError
+    # among the failures' exceptions (a test's fake OSError has words of its own) is a test failure, not the node's
+    for name, lines in {"only assertions": [_raised(None), _raised(None)],
+                        "a fake OSError with words of its own": [_raised(errno.ENOSPC, "no room, says the test")],
+                        "an OSError of another errno": [_raised(errno.ENOENT)]}.items():
+        status, ws = _failing_clean_pass(tmp_path / name, monkeypatch, capsys, [quoting, case], output="F\n",
+                                         evidence=lines)
+        assert status == mutation.CLEAN_PASS_FAILED_EXIT, name
     # a clean pass that failed with no failed case in its junit is a refused request (2), never a test failure
     status, ws = _failing_clean_pass(tmp_path / "refused", monkeypatch, capsys, [], output="usage: pytest ...\n", code=4)
     assert status == 2
