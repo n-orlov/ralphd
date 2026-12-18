@@ -3740,8 +3740,8 @@ def cmd_resume(args):
     _bind_task_record_mount(run_id, mounts)
     if ws:
         mounts += ["-v", f"{ws}:/workspace"]
-    for name, path in ws_named.items():
-        mounts += ["-v", f"{path}:/workspace/{name}"]
+    for ws_name, path in ws_named.items():
+        mounts += ["-v", f"{path}:/workspace/{ws_name}"]
 
     env_args: list[str] = []
     # Task 003 (requirement A.5, #201): heal an older run dir (which wrote
