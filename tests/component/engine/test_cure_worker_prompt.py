@@ -121,3 +121,216 @@ def test_section_removed_would_fail_the_pinning_assertions(tmp_path):
     # is the assertion that actually catches a real removal of the branch.
     real_prompt = sup.build_prompt("worker", extra=sup._worker_assignment_extra(task))
     assert SECTION_HEADING in real_prompt
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 A.2: a task that REPLACES a cure keeps the cure's lineage.
+#
+# `state.is_review_cure` is the one predicate: a task whose `supersedes` chain
+# reaches a review-cure task of the current pass is a cure whatever its own
+# `origin`. The worker prompt, the verify prompt, the outstanding-cure guard
+# and the confirmation matching call it, and a replacement carries the root
+# cure's id, `cured_when` and probe history beside its OWN criteria.
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+from ralphd.engine import findings as findings_mod  # noqa: E402
+from ralphd.engine import resolver as resolver_mod  # noqa: E402
+from tests.conftest import make_supervisor  # noqa: E402
+
+ROOT_CURED_WHEN = ("every numeric literal token rejects a leading zero, in "
+                   "any base prefix")
+REPLACEMENT_CRITERIA = ("the lexer rejects leading zeros in decimal, octal "
+                        "and hex literals, with a test per base")
+VERIFY_HEADING = "## Checking the rule, not just the listed cases"
+
+
+def _cure_run(tmp_path, extra_tasks=(), *, rejections=("probe 0o17 still lexes",)):
+    """A supervisor on a run whose approach 1 granted one cure pass for the
+    root cure task `cure-01-01` (skipped: a replacement took over) and whose
+    verify rejected that cure `rejections` times."""
+    root = {"id": "cure-01-01", "title": "reject leading zeros",
+            "status": "skipped", "successCriteria": ROOT_CURED_WHEN,
+            "origin": state.TASK_ORIGIN_REVIEW_CURE,
+            "validationNotes": "probe 0o17 still lexes"}
+    sup = make_supervisor(Path(tmp_path), run_id="a2-lineage", approach=1,
+                          tasks=[root, *extra_tasks], cfg_defaults=False)
+    state.record_cure_pass_lineage(
+        sup.run.root, approach=1, pre_cure_head="abc",
+        findings_by_cure_task_id={"cure-01-01": {
+            "clause": "leading zero", "curedWhen": ROOT_CURED_WHEN}})
+    for i, reason in enumerate(rejections, start=1):
+        sup.run.emit(resolver_mod.REJECTED_EVENT, taskId="cure-01-01",
+                     attempt=i, reason=reason)
+    return sup
+
+
+def _resolver_replacement(**over) -> dict:
+    task = {"id": "002", "title": "lex leading zeros per base",
+            "status": "pending", "successCriteria": REPLACEMENT_CRITERIA,
+            "origin": resolver_mod.ORIGIN, "supersedes": ["cure-01-01"]}
+    task.update(over)
+    return task
+
+
+def _steer_replacement(sup) -> dict:
+    """The steer `task-insert` path, run for real: it stamps its own origin."""
+    result = state.steer_task_insert(sup.run, {
+        "id": "steer-02", "title": "lex leading zeros per base",
+        "successCriteria": REPLACEMENT_CRITERIA,
+        "supersedes": ["cure-01-01"]})
+    assert result["inserted"] is True
+    return next(t for t in sup.run.read_tasks()["tasks"]
+                if t["id"] == "steer-02")
+
+
+def _built(sup, task):
+    worker = sup.build_prompt("worker", extra=sup._worker_assignment_extra(task))
+    verify = sup.build_prompt("verify", extra=sup._verify_task_extra(task),
+                              prompt_name="task-verify")
+    return worker, verify
+
+
+@pytest.mark.parametrize("kind", ["resolver-insert", "steer-task-insert"])
+def test_a_task_that_supersedes_a_review_cure_gets_both_cure_sections(
+        tmp_path, kind):
+    if kind == "resolver-insert":
+        sup = _cure_run(tmp_path)
+        doc = sup.run.read_tasks()
+        summary, errors = resolver_mod.apply_plan_edit({"operations": [
+            {"op": "task-insert", "task": {
+                "id": "001", "title": "lex leading zeros per base",
+                "successCriteria": REPLACEMENT_CRITERIA,
+                "supersedes": ["cure-01-01"]}}]}, doc, vigilant=False)
+        assert errors == [] and summary["inserted"] == ["001"]
+        sup.run.write_tasks(doc)
+        task = next(t for t in doc["tasks"] if t["id"] == "001")
+        assert task["origin"] == resolver_mod.ORIGIN
+    else:
+        sup = _cure_run(tmp_path)
+        task = _steer_replacement(sup)
+    assert not state.is_review_cure_origin(task)
+    assert task["origin"] != state.TASK_ORIGIN_REVIEW_CURE
+    assert state.is_review_cure(sup.run.read_tasks()["tasks"], task,
+                                sup._current_pass_cure_ids())
+
+    worker, verify = _built(sup, task)
+
+    assert SECTION_HEADING in worker
+    assert "at least two" in worker
+    assert "the finding did not list" in worker
+    assert VERIFY_HEADING in verify
+    assert "NOT taken from the finding's own evidence" in verify
+
+
+def test_a_planner_task_that_supersedes_no_cure_gets_neither_section(tmp_path):
+    other = {"id": "003", "title": "other", "status": "skipped",
+             "successCriteria": "other works"}
+    sup = _cure_run(tmp_path, [other])
+    task = _planner_task(supersedes=["003"])
+
+    worker, verify = _built(sup, task)
+
+    assert SECTION_HEADING not in worker
+    assert VERIFY_HEADING not in verify
+
+
+def test_a_replacement_keeps_its_own_criteria_and_shows_the_roots_lineage(
+        tmp_path):
+    """Two hops: 003 replaces 002, which replaced the root cure. Its criteria
+    differ from the root's; they stay, and the root's id, `cured_when` and
+    probe history (its recorded rejection reasons, with `validationNotes` as
+    the fallback for a hop that has no event) are rendered beside them."""
+    hop1 = _resolver_replacement(
+        status="skipped", validationNotes="notes-only rejection of hop 1")
+    hop2 = _resolver_replacement(
+        id="003", title="lex leading zeros, per base, again",
+        successCriteria="octal literals starting 0o reject a leading zero",
+        supersedes=["002"])
+    sup = _cure_run(tmp_path, [hop1, hop2],
+                    rejections=("first probe: 0o17 still lexes",
+                                "second probe: 0x01 still lexes"))
+
+    worker, verify = _built(sup, hop2)
+
+    for prompt in (worker, verify):
+        assert "octal literals starting 0o reject a leading zero" in prompt
+        assert "`cure-01-01`" in prompt
+        assert ROOT_CURED_WHEN in prompt
+        assert "first probe: 0o17 still lexes" in prompt
+        assert "second probe: 0x01 still lexes" in prompt
+        assert "notes-only rejection of hop 1" in prompt
+    # the replacement's criteria are not overwritten by the root's
+    assert "- **successCriteria**: octal literals starting 0o reject" in worker
+    assert f"- **successCriteria**: {ROOT_CURED_WHEN}" not in worker
+
+
+def test_the_roots_review_cure_prompt_text_is_unchanged_for_the_cure_itself(
+        tmp_path):
+    sup = _cure_run(tmp_path)
+    root = sup.run.read_tasks()["tasks"][0]
+
+    worker, verify = _built(sup, root)
+
+    assert SECTION_HEADING in worker and VERIFY_HEADING in verify
+    assert "REPLACES" not in worker and "REPLACES" not in verify
+
+
+def test_a_reopens_naming_the_replacement_resolves_to_the_root_cure(tmp_path):
+    hop1 = _resolver_replacement(status="skipped")
+    hop2 = _resolver_replacement(id="003", supersedes=["002"])
+    sup = _cure_run(tmp_path, [hop1, hop2])
+    tasks = sup.run.read_tasks()["tasks"]
+    current = sup._current_pass_cure_ids()
+    finding = {"severity": "blocking", "clause": "leading zero",
+               "evidence": "0x01 lexes", "reopens": "003"}
+
+    assert state.root_cure_task_id(tasks, "003", current) == "cure-01-01"
+    assert findings_mod.reopened_root_finding_ids(
+        [finding], tasks, current) == {"cure-01-01"}
+    # linked to the listed cure through the replacement: not downgraded
+    assert findings_mod.confirmation_review_downgrade_candidates(
+        [finding], {"cure-01-01"}, tasks, current) == []
+    # the same `reopens` with no task table resolves nothing: a candidate
+    assert findings_mod.confirmation_review_downgrade_candidates(
+        [finding], {"cure-01-01"}) == [finding]
+
+
+def test_an_outstanding_replacement_is_an_outstanding_cure(tmp_path):
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+
+    outstanding = sup._review_cure_origin_outstanding()
+
+    assert [t["id"] for t in outstanding] == ["002"]
+    # once the replacement is terminal the guard is clear
+    tasks = sup.run.read_tasks()
+    for t in tasks["tasks"]:
+        if t["id"] == "002":
+            t["status"] = "validated"
+    sup.run.write_tasks(tasks)
+    assert sup._review_cure_origin_outstanding() == []
+
+
+def test_ancestry_from_an_earlier_pass_is_not_a_cure_of_the_current_pass(
+        tmp_path):
+    """Compatibility: the cure `cure-01-01` belongs to an earlier pass; a
+    later pass targets `cure-02-01` only. A task whose only cure ancestry is
+    the earlier pass's is not a cure of the current pass."""
+    stale = _resolver_replacement(id="004")
+    current_cure = {"id": "cure-02-01", "title": "new rule", "status": "pending",
+                    "successCriteria": "the new rule holds",
+                    "origin": state.TASK_ORIGIN_REVIEW_CURE}
+    sup = _cure_run(tmp_path, [stale, current_cure])
+    state.record_cure_pass_lineage(
+        sup.run.root, approach=1, pre_cure_head="def",
+        findings_by_cure_task_id={"cure-02-01": {
+            "clause": "new", "curedWhen": "the new rule holds"}})
+    tasks = sup.run.read_tasks()["tasks"]
+
+    assert sup._current_pass_cure_ids() == frozenset({"cure-02-01"})
+    assert not state.is_review_cure(tasks, stale, sup._current_pass_cure_ids())
+    assert [t["id"] for t in sup._review_cure_origin_outstanding()] == [
+        "cure-02-01"]
+    worker, verify = _built(sup, stale)
+    assert SECTION_HEADING not in worker and VERIFY_HEADING not in verify

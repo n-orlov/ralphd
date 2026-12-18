@@ -9750,16 +9750,40 @@ class LoopSupervisor:
         # Absent entirely for a planner/steering-origin task, same
         # "presence is the signal" discipline every other conditional block
         # in this method already uses.
-        if state.is_review_cure_origin(task):
+        # PRD v0.42 A.2: a task that REPLACES a cure (its `supersedes`
+        # chain reaches a review-cure task of the current pass) is a cure
+        # whatever its own `origin` -- `state.is_review_cure`, the one
+        # predicate -- and carries the root cure's lineage beside its own
+        # (authoritative) criteria.
+        cure_tasks = ((tasks_doc if isinstance(tasks_doc, dict) else None)
+                      or self.run.read_tasks()).get("tasks") or []
+        replaced = self._cure_replacement_lineage(cure_tasks, task)
+        if state.is_review_cure(cure_tasks, task, self._current_pass_cure_ids()):
+            if replaced is not None:
+                block += (
+                    "\n## Fixing a review finding\n\n"
+                    "This task REPLACES review-cure task "
+                    f"`{replaced['rootId']}` (`state.is_review_cure`): it is "
+                    "a cure whatever its own origin. Its **successCriteria** "
+                    "above stay authoritative; the root finding's own "
+                    "`cured_when` is the broken RULE review named, and its "
+                    "probe history is what verify already rejected:\n\n"
+                    + self._cure_replacement_lineage_text(replaced) +
+                    "\nFix the CAUSE `cured_when` names, not just whatever "
+                    "narrow symptom the finding's own examples happened to "
+                    "hit.\n\n")
+            else:
+                block += (
+                    "\n## Fixing a review finding\n\n"
+                    "This task is engine-inserted output from a REFUTED "
+                    "review finding (`state.is_review_cure_origin`): its "
+                    "**successCriteria** above IS the finding's own "
+                    "`cured_when` -- the broken RULE review named, not a "
+                    "checklist of the finding's own probe cases. Fix the "
+                    "CAUSE `cured_when` names, not just whatever narrow "
+                    "symptom the finding's own examples happened to hit."
+                    "\n\n")
             block += (
-                "\n## Fixing a review finding\n\n"
-                "This task is engine-inserted output from a REFUTED review "
-                "finding (`state.is_review_cure_origin`): its "
-                "**successCriteria** above IS the finding's own "
-                "`cured_when` -- the broken RULE review named, not a "
-                "checklist of the finding's own probe cases. Fix the CAUSE "
-                "`cured_when` names, not just whatever narrow symptom the "
-                "finding's own examples happened to hit.\n\n"
                 "Before you report complete: write and pass at least two "
                 "cases of the SAME rule that the finding did not list, "
                 "beside (not instead of) the finding's own examples -- a "
@@ -15473,7 +15497,9 @@ class LoopSupervisor:
             listed_ids = self._confirmation_review_listed_cure_task_ids()
             findings_list, downgraded = (
                 findings.apply_confirmation_review_downgrade(
-                    findings_list, listed_ids))
+                    findings_list, listed_ids,
+                    self.run.read_tasks().get("tasks") or [],
+                    self._current_pass_cure_ids()))
             for f in downgraded:
                 key = (self._approach, f.get("clause"), f.get("evidence"))
                 if key in self._confirmation_downgrades_announced:
@@ -17530,7 +17556,8 @@ class LoopSupervisor:
             ids = ", ".join(str(t.get("id", "?")) for t in steering)
             blockers.append(f"steering-origin task(s) ({ids}) of phase "
                             f"{pid} are not terminal")
-        cure = state.review_cure_origin_outstanding(data, phase=pid)
+        cure = state.review_cure_origin_outstanding(
+            data, phase=pid, current_pass_ids=self._current_pass_cure_ids())
         if cure:
             ids = ", ".join(str(t.get("id", "?")) for t in cure)
             blockers.append(f"review-cure-origin task(s) ({ids}) of phase "
@@ -20079,7 +20106,81 @@ class LoopSupervisor:
         """
         tasks_doc = self.run.read_tasks()
         return state.review_cure_origin_outstanding(
-            tasks_doc, settled=self._settled_petitioned_ids(tasks_doc))
+            tasks_doc, settled=self._settled_petitioned_ids(tasks_doc),
+            current_pass_ids=self._current_pass_cure_ids())
+
+    def _current_pass_cure_ids(self) -> frozenset[str]:
+        """PRD v0.42 A.2: the cure task ids of the current cure pass
+        (`state.current_pass_cure_task_ids`, read fresh from
+        `cure-lineage.json`) -- what a replacement's `supersedes` chain is
+        resolved against, so ancestry from an earlier pass is stale."""
+        return state.current_pass_cure_task_ids(
+            self.run.root, self._current_approach())
+
+    def _cure_replacement_lineage(self, tasks: list, task: dict) -> dict | None:
+        """PRD v0.42 A.2: what a task that REPLACES a cure carries from the
+        root cure -- `{"rootId", "curedWhen", "history"}` -- or `None` for a
+        task that is itself a review-cure-origin task (its own criteria ARE
+        the cure's) or no cure at all.
+
+        `curedWhen` is the root's finding `cured_when` from
+        `cure-lineage.json` (else the root task's own criteria when it
+        carries one, else `unknown`); `history` is every recorded verify
+        rejection of each task on the replacement chain and of the root, as
+        `{"taskId", "attempt", "reason"}` (`resolver.rejection_reasons`: the
+        `task.verify_rejected` events, `validationNotes` as the fallback),
+        oldest first, bounded to the last few per task."""
+        if state.is_review_cure_origin(task):
+            return None
+        current = self._current_pass_cure_ids()
+        chain = state.review_cure_supersedes_chain(tasks, task, current)
+        if not chain:
+            return None
+        root_id = state.root_cure_task_id(tasks, str(chain[-1].get("id")),
+                                          current)
+        by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+        cured_when = None
+        for p in state.read_cure_lineage(self.run.root)["passes"]:
+            payload = (p.get("findings") or {}).get(root_id) \
+                if isinstance(p, dict) else None
+            if isinstance(payload, dict):
+                cured_when = payload.get("curedWhen") or cured_when
+        root = by_id.get(root_id)
+        if not (isinstance(cured_when, str) and cured_when.strip()):
+            crit = root.get("successCriteria") if isinstance(root, dict) else None
+            cured_when = (
+                crit if isinstance(crit, str) and crit.strip()
+                and crit != state.CURE_CRITERIA_WITHOUT_CURED_WHEN
+                else "unknown")
+        events = state.read_events(self.run.root,
+                                   types=(resolver_mod.REJECTED_EVENT,))
+        trail = [t for t in chain]
+        if isinstance(root, dict) and root not in trail:
+            trail.append(root)
+        history = []
+        for t in trail:
+            for r in resolver_mod.rejection_reasons(events, t)[-3:]:
+                history.append({"taskId": t.get("id"),
+                                "attempt": r.get("attempt"),
+                                "reason": str(r.get("reason") or "")[:800]})
+        return {"rootId": root_id, "curedWhen": cured_when,
+                "history": history}
+
+    @staticmethod
+    def _cure_replacement_lineage_text(lineage: dict) -> str:
+        """The lines `_cure_replacement_lineage` renders into a worker or
+        verify prompt: root id, `cured_when`, probe history."""
+        lines = [f"- **root cure task**: `{lineage['rootId']}`\n",
+                 f"- **root `cured_when`**: {lineage['curedWhen']}\n"]
+        if lineage["history"]:
+            lines.append("- **probe history** (recorded verify rejections):\n")
+            for h in lineage["history"]:
+                lines.append(
+                    f"  - `{h['taskId']}` attempt {h['attempt']}: "
+                    f"{h['reason']}\n")
+        else:
+            lines.append("- **probe history**: none recorded\n")
+        return "".join(lines)
 
     def _unconsumed_steering_patch(self) -> dict:
         """status.json patch (task 006) applied at every terminal-state write:
@@ -23491,14 +23592,32 @@ class LoopSupervisor:
         # is the signal" discipline this method's worker-side sibling
         # already uses (`_worker_assignment_extra`'s "Fixing a review
         # finding" section).
-        if state.is_review_cure_origin(task):
+        # PRD v0.42 A.2: `state.is_review_cure`, the one predicate -- a task
+        # that replaces a cure gets this step too, with the root cure's
+        # lineage beside its own (authoritative) criteria.
+        cure_tasks = self.run.read_tasks().get("tasks") or []
+        if state.is_review_cure(cure_tasks, task, self._current_pass_cure_ids()):
+            replaced = self._cure_replacement_lineage(cure_tasks, task)
+            if replaced is not None:
+                extra += (
+                    "\n## Checking the rule, not just the listed cases\n\n"
+                    "This task REPLACES review-cure task "
+                    f"`{replaced['rootId']}` (`state.is_review_cure`): it is "
+                    "a cure whatever its own origin. Its **successCriteria** "
+                    "above stay authoritative; the root finding's own "
+                    "`cured_when` is the broken RULE review named, and its "
+                    "probe history is what an earlier verify already "
+                    "rejected:\n\n"
+                    + self._cure_replacement_lineage_text(replaced) + "\n")
+            else:
+                extra += (
+                    "\n## Checking the rule, not just the listed cases\n\n"
+                    "This task is engine-inserted output from a REFUTED "
+                    "review finding (`state.is_review_cure_origin`): its "
+                    "**successCriteria** above IS the finding's own "
+                    "`cured_when` -- the broken RULE review named, not a "
+                    "checklist of the finding's own probe cases.\n\n")
             extra += (
-                "\n## Checking the rule, not just the listed cases\n\n"
-                "This task is engine-inserted output from a REFUTED review "
-                "finding (`state.is_review_cure_origin`): its "
-                "**successCriteria** above IS the finding's own "
-                "`cured_when` -- the broken RULE review named, not a "
-                "checklist of the finding's own probe cases.\n\n"
                 "Before you validate: try at least one case of the SAME "
                 "rule that is NOT taken from the finding's own evidence and "
                 "NOT taken from any test the worker added -- construct it "
