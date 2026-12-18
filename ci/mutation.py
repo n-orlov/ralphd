@@ -276,7 +276,6 @@ import contextlib
 import errno
 import functools
 import hashlib
-import html
 import itertools
 import json
 import math
@@ -1438,13 +1437,103 @@ def native_environment_error(line: str) -> int | None:
     return _ERRNO_OF[hit.group(1)] if hit else None
 
 
-def environment_error(text: str) -> int | None:
+# pytest's report of a failed test in its output: a test's header (`____ test_x ____`, `____ ERROR at setup of
+# test_x ____`; one `_` a side when the name fills the line) starts its traceback, a `---- Captured stderr call ----`
+# header what the test printed, and any other `==== ... ====` header (the warnings, the final count) ends the
+# report. The short test summary (`==== short test summary info ====`) recaps the reports in one entry per failed
+# test, `FAILED <node> - <message>`, and on CI (pytest's `CI` or `BUILD_NUMBER`) it prints each message whole, its
+# later lines as the test wrote them: indented or not, they can read as an entry, a header or a final count. So the
+# summary is bounded from outside, from its title to pytest's own final count, the last count line of the output
+# (`2 failed in 0.15s`, or `==== 2 failed in 0.15s ====` without `-q`), and nothing in it counts: what an entry
+# says, its report already said.
+_REPORT_HEADER = re.compile(r"_+ \S.* _+$")
+_CAPTURED_HEADER = re.compile(r"-+ Captured \S.* -+$")
+_SECTION_HEADER = re.compile(r"=+ \S.* =+$")
+_SUMMARY_TITLE = "short test summary info"
+_FINAL_COUNT = re.compile(r"\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected)\b.* in [\d.]+s\b.*")
+
+
+def _pytest_e_line(text: str) -> bool:
+    return text == "E" or text.startswith(("E ", "E\t"))
+
+
+def _final_count(text: str) -> bool:
+    return bool(_FINAL_COUNT.fullmatch(text.strip("= ") if _SECTION_HEADER.match(text) else text))
+
+
+def environment_error(text: str, *, reports: bool = True) -> int | None:
     """The errno of the first environment error (ENVIRONMENT_ERRNOS) the output reports as the machine's own
-    (`native_environment_error`, line by line), or None."""
-    for line in text.splitlines():
-        found = native_environment_error(line)
+    (`native_environment_error`, line by line), or None. pytest's report of a failed test is read by its
+    structure, so what a test's own text quotes is never the machine's: in a traceback (after a test's report
+    header) only the exception lines count, the first `E` line of each block, which names the exception raised; its source lines (`>` or not),
+    its location lines and the later lines of an `E` block (a multi-line assertion message, `pytest.fail` text or
+    exception message, an assertion's diff and its explanation) are the test's. The short test summary, from its
+    title to the output's last final count line, counts for nothing: it recaps the reports, and on CI it holds each
+    message whole, whose later lines may read as anything pytest prints. What the test printed (a `Captured`
+    section) and output outside any report (a program's diagnostic, INTERNALERROR, a child that died before pytest
+    reported, what follows pytest's final count) count line by line. With `reports=False` the failure reports
+    count for nothing at all, their first `E` line too: the caller has the exceptions themselves
+    (`typed_environment_error`), and a report only says what the exception's text said."""
+    raws = text.splitlines()
+    lines = [_ANSI.sub("", raw).strip() for raw in raws]
+    in_traceback, block, skip_to = False, False, -1
+    for at, (raw, line) in enumerate(zip(raws, lines)):
+        if at <= skip_to:
+            continue  # the short test summary, its final count included
+        if _REPORT_HEADER.match(line):
+            in_traceback, block = True, False
+            continue
+        if _CAPTURED_HEADER.match(line) or _SECTION_HEADER.match(line):
+            in_traceback, block = False, False
+            if _SUMMARY_TITLE in line:
+                counts = [after for after in range(at + 1, len(lines)) if _final_count(lines[after])]
+                skip_to = counts[-1] if counts else len(lines)
+            continue
+        e_line = _pytest_e_line(line)
+        if in_traceback and not reports:
+            continue
+        first = e_line and not block
+        block = e_line
+        if e_line and not first:
+            continue  # a later line of an E block: the exception's message, an assertion's diff or explanation
+        if in_traceback and not e_line:
+            continue  # the traceback's source and location lines: the test's own code, never the machine's
+        found = native_environment_error(raw)
         if found is not None:
             return found
+    return None
+
+
+# What the clean pass's pytest records about each failure before it renders it (ci/pytest_plugins/
+# ralphd_failure_evidence.py): the exception objects of the failure, by type, errno and strerror. The machine's own
+# failure is an `OSError` whose errno is one of ENVIRONMENT_ERRNOS and whose strerror is the C library's words for it
+# (a test's fake `OSError(5, "input/output error")` has words of its own); nothing a report or a message says is.
+EVIDENCE_PLUGIN = "ralphd_failure_evidence"
+EVIDENCE_ENV = "RALPHD_FAILURE_EVIDENCE"
+PLUGIN_DIR = Path(__file__).resolve().parent / "pytest_plugins"
+
+
+def evidence_path(junit: Path) -> Path:
+    return Path(junit).with_name(Path(junit).name + ".evidence.jsonl")
+
+
+def typed_environment_error(evidence: Path) -> int | None:
+    """The errno of the first failure in the evidence file whose exception (or one it chains to) is the machine's
+    own (see above), or None. A line that cannot be read is skipped: the pass may have been killed writing it."""
+    try:
+        lines = Path(evidence).read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            record = json.loads(line)
+            for exc in record["exceptions"]:
+                number = exc.get("errno")
+                if (isinstance(number, int) and number in ENVIRONMENT_ERRNOS
+                        and exc.get("strerror") == _STRERROR[number]):
+                    return number
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
     return None
 
 
@@ -2551,6 +2640,63 @@ class OutputTee:
         return bytes(self._tail).decode("utf-8", "replace")
 
 
+CLEAN_PASS_FAILED_EXIT = 3  # a shard whose clean pass had failing test cases: a test failure, never a refused request (2)
+FAILED_SHOWN = 3  # how many failed test cases a report names
+REASON_CHARS = 160  # how much of a failed case's own message the report keeps
+
+
+class FailedCase(NamedTuple):
+    """One failed test case of a junit file: its node id, the first line of its own message (what the test said),
+    and the text of its failure element (pytest's report of it, which `environment_error` reads line by line)."""
+    node: str
+    reason: str
+    text: str
+    first_line: str = ""
+
+
+def junit_failures(junit: Path, root: Path) -> tuple[int, list[FailedCase]]:
+    """(the test cases a junit file holds, the failed ones: a `failure` or `error` element each). Read as XML, so
+    each case's text stays its own: what a failed assertion quotes is never read as the machine's output, and
+    the message attribute (a flattened copy of the case's report) is read by its first line only, the exception
+    the case raised or its `AssertionError` line, never its later lines (which an assertion fills with what it
+    quotes). A file that cannot be read holds nothing: the pass that wrote it died before it could."""
+    try:
+        cases = list(ElementTree.parse(junit).getroot().iter("testcase"))
+    except (ElementTree.ParseError, OSError):
+        return 0, []
+    exists: dict[str, bool] = {}
+    failed: list[FailedCase] = []
+    for case in cases:
+        parts = (case.get("classname") or "").split(".")
+        node = ".".join(filter(None, [case.get("classname"), case.get("name")]))
+        for cut in range(len(parts), 0, -1):
+            path = "/".join(parts[:cut]) + ".py"
+            if exists.setdefault(path, (Path(root) / path).is_file()):
+                node = "::".join([path, *parts[cut:], case.get("name") or ""])
+                break
+        for child in case:
+            if child.tag in ("failure", "error"):
+                first = (child.get("message") or "").split("\n")[0]
+                failed.append(FailedCase(node, " ".join(first.split())[:REASON_CHARS], child.text or "", first))
+                break
+    return len(cases), failed
+
+
+class CleanPassFailed(GenerateError):
+    """The shard's clean pass failed on its own test cases (none of them by an environment error): the suite is
+    not clean, a test failure the pipeline does not run again. `failed` is the structured evidence: each failed
+    case's node id and message, which the report keeps and the Jenkinsfile's classifier reads from the junit."""
+
+    def __init__(self, code: int, cases: int, failed: Sequence[FailedCase]):
+        self.code, self.cases, self.failed = code, cases, list(failed)
+        shown = "; ".join(f"{case.node}: {case.reason}" if case.reason else case.node
+                          for case in self.failed[:FAILED_SHOWN])
+        more = len(self.failed) - FAILED_SHOWN
+        super().__init__(f"the clean pass over the shard's covering tests exited {code}: "
+                         f"{len(self.failed)} of {cases} test cases failed ({shown}"
+                         f"{f'; and {more} more' if more > 0 else ''}): mutants are only run against a clean suite")
+
+
 def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
                python: str = sys.executable, *, stop: threading.Event | None = None,
                command=None, poll: float = 0.5,
@@ -2562,17 +2708,23 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     with its process group and raises CleanPassStopped. `command(tests)` builds the argv (pytest
     by default). With `scratch` the pass writes its temporary files there. Its output goes to this
     process's stdout through an OutputTee, which keeps the tail. A pass that fails with an environment
-    error (`environment_error`) in that tail or in its junit, or that leaves its filesystem with less than
+    error in that tail (`environment_error`) or one of its failures' exceptions (the evidence file ralphd_failure_evidence
+    writes, `typed_environment_error`: an exception's type and errno, never the words of its report or message), or
+    that leaves its filesystem with less than
     LOW_ROOM_BYTES free (`room(path)`), raises OSError with that errno (ENOSPC for the room): the shard
     reports it as infrastructure, not as a suite that is not clean, also when the child died before it
-    could write any junit. With `warm` the tree's sources are compiled first (`warm_bytecode`), which the pass's
+    could write any junit. A pass whose junit holds failed test cases and no environment error raises
+    CleanPassFailed (a GenerateError), which the shard reports as a test failure (CLEAN_PASS_FAILED_EXIT). With `warm` the tree's sources are compiled first (`warm_bytecode`), which the pass's
     seconds include: the clean pass runs the package's first imports, and those are what it would otherwise
     spend its per-test bound on."""
     argv = (command(list(tests)) if command else
-            [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider", *RETENTION,
-             f"--junitxml={junit}", *tests])
+            [python, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:cacheprovider", "-p", EVIDENCE_PLUGIN,
+             *RETENTION, f"--junitxml={junit}", *tests])
+    evidence = evidence_path(junit)
+    evidence.unlink(missing_ok=True)
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str((Path(tree) / "src").resolve()),
+    env[EVIDENCE_ENV] = str(evidence)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str((Path(tree) / "src").resolve()), str(PLUGIN_DIR),
                                                       env.get("PYTHONPATH", "")]))
     env.pop("MUTANT_UNDER_TEST", None)
     keep_bytecode(env)
@@ -2592,11 +2744,10 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     if stopped:
         raise CleanPassStopped("the clean pass was stopped")
     if code != 0:
-        try:
-            recorded = Path(junit).read_text(encoding="utf-8", errors="replace")
-        except OSError:  # no junit: the child died before it wrote one
-            recorded = ""
-        found = environment_error(output) or environment_error(html.unescape(recorded))
+        cases, failed = junit_failures(junit, root)  # none: the child died before it wrote a junit
+        # The evidence file exists once pytest started: then what the failures raised is typed, and the output's
+        # reports are not read. Without it (the child died before pytest ran) there are no reports in the output.
+        found = typed_environment_error(evidence) or environment_error(output, reports=not evidence.is_file())
         if found is None:
             left = room(scratch if scratch is not None else root)
             if left is not None and left < LOW_ROOM_BYTES:
@@ -2604,6 +2755,8 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
         if found is not None:
             raise OSError(found, f"the clean pass over the shard's covering tests exited {code} by an "
                                  f"environment error ({os.strerror(found)}, [Errno {found}])")
+        if failed:
+            raise CleanPassFailed(code, cases, failed)
         raise GenerateError(f"the clean pass over the shard's covering tests exited {code}: "
                             "mutants are only run against a clean suite")
     return seconds, junit_durations(junit, root)
@@ -2872,6 +3025,11 @@ def _shard_command(args) -> int:
         result = run_shard(root, args.out, args.start, args.count, timing=timing)
         args.result.parent.mkdir(parents=True, exist_ok=True)
         args.result.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    except CleanPassFailed as exc:
+        # its failed test cases are a test failure, whatever their messages quote: not a refused request (2),
+        # not the node's (75). The clean pass's junit (clean-junit.xml) is what the pipeline's classifier reads.
+        print(f"mutation.py: {exc}", file=sys.stderr)
+        return CLEAN_PASS_FAILED_EXIT
     except ShardStalled as exc:
         print(f"{INFRASTRUCTURE_MARKER}: memory stall: {exc}", file=sys.stderr)
         return INFRASTRUCTURE_EXIT

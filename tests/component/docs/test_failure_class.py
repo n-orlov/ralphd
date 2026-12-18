@@ -206,6 +206,7 @@ def test_only_jenkins_error_text_can_say_the_agent_was_lost():
     assert gate == {"contact": "agent-lost", "remote call": "agent-lost", "offline": "agent-lost",
                     "bare 75": "health-check-failed", "stall": "shard-infrastructure", "health": "health-check-failed"}
     assert all(fc.classify(junit=none, node_judged=True, **args)[0] == "infrastructure" for args in tries.values())
+    check_a_shards_own_stop_line_decides_its_case_whatever_else_the_log_quotes()
 
 
 def test_the_lint_lane_writes_no_junit_and_its_failure_is_a_test_failure():
@@ -471,3 +472,53 @@ def test_without_evidence_only_pytest_timeouts_whole_title_line_is_read_from_the
     # node-down lines past the limit in a lane without the plugin stay a test's when its timeout title is there
     assert fc.classify(status=1, junit=_junit(tmp_path, ""), log=_down(0, 1, 2) + TITLE, error="")[0] == "test"
     assert fc.classify(status=1, junit=_junit(tmp_path, ""), log=_down(0, 1, 2) + quoted, error="")[0] == "infrastructure"
+    check_a_title_line_beside_a_failed_case_that_did_not_crash_is_that_cases_own_text(tmp_path)
+
+
+def check_a_title_line_beside_a_failed_case_that_did_not_crash_is_that_cases_own_text(tmp_path):
+    # pytest-timeout's thread method takes its pytest down with it: no junit, or a worker's crash record. A failed case
+    # that is neither left the line in its own text (a transcript it compared, what it printed, its message printed
+    # whole by the short test summary on CI), so the try is that case's failure, named with its message.
+    for body in ("def test_x():\n>  pytest.fail('transcript differs')", "E  AssertionError: golden log differs"):
+        failed = _junit(tmp_path, body)
+        for log in (TITLE + "\n", "..F" + TITLE + "\n", "transcript differs:\n" + TITLE + "\nstack\n"):
+            cls, reason = fc.classify(status=3, junit=failed, log=log, error="", node_judged=True)
+            assert (cls, reason.split(":")[0]) == ("test", "test-failure"), (body, log, reason)
+            assert "tests.test_a::test_0 - failed on setup" in reason, reason
+    # beside a crash record (a worker it ended) the title is still pytest-timeout's
+    crashed = _junit(tmp_path, _crash(0, "slow"), "def test_x():\n>  assert 0")
+    assert fc.classify(status=1, junit=crashed, log=TITLE + "\n", error="")[1].startswith("test-timeout: ")
+
+
+STOP = "mutation.py: infrastructure failure: "
+SHARD_STOPS = (
+    ("input/output error: [Errno 5] the clean pass exited 1 by an environment error", "environment-error"),
+    ("no space left on device: [Errno 28] the clean pass exited 1", "no-space"),
+    ("no space left on device (disk quota exceeded): [Errno 122] Disk quota exceeded", "environment-error"),
+    ("read-only file system: [Errno 30] the clean pass exited 1", "environment-error"),
+    ("too many open files in the system: [Errno 23] the clean pass exited 1", "environment-error"),
+    ("disk budget exceeded: free 4.1 GiB", "disk-budget-exceeded"),
+    ("memory stall: MemAvailable under 5 % for 4 samples", "shard-infrastructure"),
+)
+
+
+def check_a_shards_own_stop_line_decides_its_case_whatever_else_the_log_quotes():
+    # what the pass's failed cases quote (a full disk, an I/O error, the disk budget) comes before the shard's stop,
+    # which it prints as it exits; only that last stop line names the cause
+    quotes = ("E  AssertionError: expected OSError: [Errno 28] No space left on device\n"
+              "E  AssertionError: tool said: Input/output error\nassert 'disk budget exceeded' in log\n"
+              + STOP + "no space left on device: quoted by a test\n")
+    # and before any line a test may have printed or quoted that the log is otherwise scanned for: pytest-timeout's
+    # whole title line, xdist's node-down lines past --max-worker-restart
+    printed = "transcript differs:\n" + TITLE + "\n" + _down(0, 1, 2, 3)
+    for (cause, case), log in [((c, k), log) for c, k in SHARD_STOPS
+                               for log in (quotes + STOP + c + "\n", STOP + c + "\n" + "2 failed in 0.4s\n",
+                                           printed + STOP + c + "\n", quotes + printed + STOP + c + "\n")]:
+        cls, reason = fc.classify(status=75, junit=fc.read_junit([]), log=log, error="", node_judged=True)
+        assert (cls, reason.split(":")[0]) == ("infrastructure", case), reason
+        assert cause in reason, reason
+    # without its stop line an exit 75 is read as before: ci/node-health's failed check, pytest-timeout's title
+    assert fc.classify(status=75, junit=fc.read_junit([]), log="2 failed in 0.4s\n", error="")[1].startswith(
+        "health-check-failed: ")
+    assert fc.classify(status=75, junit=fc.read_junit([]), log=TITLE + "\n", error="", node_judged=True)[1].startswith(
+        "test-timeout: ")

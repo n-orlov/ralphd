@@ -86,6 +86,12 @@ import groovy.transform.Field
 // The head of the error a shard's try fails with when its own ci/node-health step found the node unhealthy (exit
 // status 75: nodeHealthCheck). With AGENT_LOST_MARK, the only two facts that establish a node's fault (nodeFault).
 @Field def HEALTH_FAULT_MARK = 'ralphd health-check-failed: '
+// The exit status of a shard whose clean pass failed on its own test cases (ci/mutation.py CLEAN_PASS_FAILED_EXIT), and
+// where the lane left that pass's junit. The classifier reads that junit, so a failed case is a test failure whatever
+// its assertion quotes; a shard that exits with any other status is not given it (a clean pass that failed by the
+// node's disk leaves a junit too, and its status is 75).
+@Field def CLEAN_PASS_FAILED_STATUS = '3'
+@Field def CLEAN_PASS_JUNIT = '.lanes/*/src/mutation/*/clean-junit.xml'
 // The reason of a failed try of a block outside twoTries (keptOutBlock) that is neither a lost agent, a refused
 // request nor an abort: the block failed on its node, and only a lost agent runs such a block again.
 @Field def BLOCK_FAILED_REASON = 'block-failed: the block failed on its node for a reason other than its agent, and is not run again'
@@ -821,6 +827,9 @@ def classifyFailure(err) {
     def status = exitStatusOf(text)
     if (status) {
       args += ' --status ' + status
+    }
+    if (status == CLEAN_PASS_FAILED_STATUS) {
+      args += ' --junit "' + CLEAN_PASS_JUNIT + '"'
     }
     def out = sh(returnStdout: true,
                  script: 'ci/jenkins-step.sh failure-class "$PY_IMAGE" -- python ci/failure_class.py' + args +

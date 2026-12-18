@@ -801,7 +801,8 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
   ends its diagnostic, with no number (`dd: error writing '...': No space left on device`, shown in
   pytest's captured output). A run that leaves less than 256 MiB free on its scratch's file system,
   whose log may not have been written at all, is one too. A test whose assertion only quotes the words
-  (its message, its diff, its source line, a fake `OSError` with words of its own), or a mutant's own
+  (its message, the later lines of a multi-line message or of pytest's `E` block, its diff, a source line of its
+  traceback, any line of pytest's short test summary, a fake `OSError` with words of its own), or a mutant's own
   `OSError` such as a missing file, is still a kill.
 - `threshold_pp` is the drop between two runs that is more than noise: `1.96 * sqrt(2 p (1 - p) / n)`
   percentage points for this run's own kill ratio `p` and `n`, never under 1 pp. A paired comparison of
@@ -966,7 +967,13 @@ only there is listed as retried in the CI summary and on the build page
 `tests/e2e/test_no_rerun_policy_child_pytest.py` pins that through pytester: a planted failing node
 runs once and carries no `flaky` marker, whatever other markers it has, and
 `tests/component/docs/test_no_rerun_policy.py` reads the config and the shared conftest for any
-rerun setting. In Allure a node therefore has one result and none is
+rerun setting. The mutation job's failing clean pass is held to the same rule by that module's plain unmarked row,
+which is a `docker` node of the gate: the shard's real pytest fails a planted case, and the Jenkinsfile's own code
+(`shardBranch`, so `twoTries` and `classifyFailure`, then `reportRetries`) runs as Groovy in a container of the pinned
+Groovy image, with only Jenkins' steps stubbed (`tests/data/mutation_jenkinsfile/`) and the classifier step answered
+by `ci/failure_class.py` itself. A failed case is class `test` with its case and reason in `retried.tsv`, in the log
+and in the summary the build page shows, run once and keeping no node out; the machine's own failure is run again on
+the other node; the tool's refusal (status 2) is `refused` and not run again. In Allure a node therefore has one result and none is
 flaky (`tests/e2e/test_no_rerun_allure_results.py`, and its `docker` sibling
 `tests/e2e/test_no_rerun_allure_report_docker.py` over the pinned report generator).
 

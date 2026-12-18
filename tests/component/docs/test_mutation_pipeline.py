@@ -7,6 +7,7 @@ and the planner are called in-process.
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -251,7 +252,8 @@ def test_a_try_names_its_node_before_the_checkout_and_a_stale_workspace_is_recla
         "Validate's, Merge's and the record's block names its node before the checkout too"
 
 
-def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failure_is_not_run_again():
+def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failure_is_not_run_again(
+        tmp_path, monkeypatch, capsys):
     text = JENKINSFILE.read_text()
     code = _code_of(text)
     assert "endsWith('exit code 2')" in code
@@ -543,6 +545,13 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
     lost["excluded"] = node_fault(text, lost["error"][len("hudson.AbortException: "):])
     assert [(r[1], r[2], r[4], r[5].split(":")[0], r[7]) for r in tsv_rows(text, [lost])] == [
         ("node-h", "node-i", "infrastructure", "agent-lost", "excluded")]
+
+    # a clean pass that failed on its own test cases: a real shard command over it, the real classifier, this audit
+    for number, (name, cases, reason_has, reason_lacks) in enumerate(CLEAN_PASS_CASES):
+        check_a_failing_clean_pass_is_a_test_failure_with_its_cases_reason_whatever_its_assertions_quote(
+            tmp_path / f"case-{number}", monkeypatch, capsys, name, cases, reason_has, reason_lacks)
+    check_a_clean_pass_that_ran_out_of_disk_or_a_refused_request_stays_distinguishable_from_a_test_failure(
+        tmp_path / "ends", monkeypatch, capsys)
 
 
 def test_each_shard_branch_checks_its_node_for_the_plans_peak_disk_first_and_a_retry_names_the_reason():
@@ -1237,9 +1246,12 @@ def failed_try_audit(text: str, *, node: str, error: str, classifier: tuple[str,
     ask = later
     for name in excluded:
         ask = f'({ask}) && !"{name}"'
+    report = retry_report(text, [entry], [{"node": entry["node"], "stage": entry["stage"], "reason": entry["reason"]}]
+                          if entry["excluded"] else [])
     return {"cls": entry["cls"], "reason": entry["reason"], "excluded": entry["excluded"],
             "runs_again": runs_again and entry["cls"] != "test", "row": tsv_rows(text, [entry])[0],
-            "next_request_takes_node": label_matches(ask, {node, later})}
+            "next_request_takes_node": label_matches(ask, {node, later}), "log": report["log"],
+            "summary": report["summary"]}
 
 
 def tsv_rows(text: str, tries: list[dict]) -> list[list[str]]:
@@ -1255,6 +1267,42 @@ def tsv_rows(text: str, tries: list[dict]) -> list[list[str]]:
         line = eval(expression, {"r": r})  # only string concatenation and replace over the fields
         rows.append(line.split("\t"))
     return rows
+
+
+def _groovy_strings(expression: str) -> str:
+    """A Groovy string expression of reportRetries in Python: `x.join('s')` as `'s'.join(x)`, `(x ? a : '')` and
+    `x ? a : b` as Python's conditional, `xs[i].f` as the entry's field, htmlText(...) as html_text(...)."""
+    expression = " ".join(expression.split())
+    expression = re.sub(r"excludedNodes\[i\]\.(\w+)", r"e['\1']", expression)
+    expression = re.sub(r"\b(\w+)\.join\(('(?:[^'\\]|\\.)*')\)", r"\2.join(\1)", expression)
+    expression = re.sub(r"\((\w+) \? (.*) : ''\)", r"((\2) if \1 else '')", expression)
+    expression = re.sub(r"^(\w+) \? (.*) : ('[^']*')$", r"(\2) if \1 else \3", expression)
+    return expression.replace("htmlText(", "html_text(")
+
+
+def retry_report(text: str, tries: list[dict], excluded: list[dict]) -> dict:
+    """What the Jenkinsfile's reportRetries prints to the build's log for `tries` (its `failed tries` echo) and puts
+    on the build page (its addSummary text), with `excluded` its excludedNodes entries (node, stage, reason): its own
+    expressions evaluated over retriedLines' lines (tsv_rows) and htmlText's own replace chain. The page is given
+    nothing (None) when no try failed."""
+    code = _code_of(text)
+    report = _function(code, "reportRetries")
+    chain = re.search(r"return (s(?:\.replace\('[^']*', '[^']*'\))+)", _function(code, "htmlText")).group(1)
+
+    def html_text(s: str) -> str:
+        return eval(chain, {"s": s})  # only str.replace over the text
+
+    lines = ["\t".join(row) for row in tsv_rows(text, tries)]
+    names = [_groovy_strings(m) for m in re.findall(r"excluded << \((.*?)\)\n", report)]
+    assert len(names) == 1, "reportRetries names no excluded node"
+    shown = [eval(names[0], {"e": e}) for e in excluded]
+    log = re.search(r"echo (lines \? .*? : '[^']*')\n", report)
+    page = re.search(r"addSummary\(icon: '[^']*',\s*text: (.*?)\)\n", report, re.S)
+    assert log and page, "reportRetries prints no failed tries to the log or the build page"
+    assert "if (lines) {" in report[:page.start()], "the build page is not given the failed tries only when there are any"
+    scope = {"lines": lines, "excluded": shown, "html_text": html_text}
+    return {"log": eval(_groovy_strings(log.group(1)), scope),
+            "summary": eval(_groovy_strings(page.group(1)), scope) if lines else None}
 
 
 def audit_trail_problems(text: str) -> list[str]:
@@ -2203,3 +2251,176 @@ def test_every_parallel_step_call_passes_only_named_closures_and_a_boolean_fail_
     assert parallel_step_problems(refused) != []
     with pytest.raises(AssertionError, match="before its node request is queued"):
         simulate_shards(shard_placement_policy(refused), BUILD_22_NODES, [67, 116, 210])
+
+
+# --- a failing clean pass, from the shard to retried.tsv -----------------------------------------------------------
+
+_REAL_CLEAN_PASS = mutation.clean_pass
+_PYTEST_TEXT = "def test_a():\n>       assert 1 == 2\nE       assert 1 == 2\n"
+
+
+def _case(name: str, kind: str, message: str, text: str = _PYTEST_TEXT) -> str:
+    from xml.sax.saxutils import escape, quoteattr
+    return (f'<testcase classname="tests.unit.test_fixture" name="{name}" time="0.01">'
+            f"<{kind} message={quoteattr(message)}>{escape(text)}</{kind}></testcase>")
+
+
+def _diagnostic(words: str, program: str = "tar: manifest: Cannot write") -> tuple[str, str]:
+    """A failed case whose assertion message quotes a program's diagnostic: pytest's message attribute holds the
+    whole message, so the quoted line stands alone in it (the message's later lines)."""
+    message = f"AssertionError: unexpected stderr:\n{program}: {words}\nassert 1 == 2"
+    text = ("def test_a():\n>       assert 1 == 2, \"unexpected stderr:\\n...\"\n"
+            f"E       AssertionError: unexpected stderr:\nE         {program}: {words}\nE       assert 1 == 2\n")
+    return message, text
+
+
+def _raised(number: int | None, words: str | None = None) -> str:
+    """One line of the evidence file the clean pass's pytest plugin writes: a failure whose exception is an OSError
+    with errno `number` (None: not an OSError) and the C library's words for it unless `words` says its own."""
+    exc = {"type": "builtins.OSError" if number else "builtins.AssertionError", "errno": number,
+           "strerror": (words or os.strerror(number)) if number else None}
+    return json.dumps({"node": "tests/unit/test_fixture.py::test_a", "when": "call", "exceptions": [exc]})
+
+
+def _failing_clean_pass(tmp_path: Path, monkeypatch, capsys, cases: list[str], *, output: str = "F\n",
+                        code: int = 1, evidence: list[str] | None = None) -> tuple[int, Path]:
+    """The shard command of ci/mutation.py (`main(["shard", ...])`) over a lane's tree whose clean pass is a real
+    process that writes `cases` as its junit, prints `output` and exits `code`: the status the lane exits with,
+    and the node's workspace, where the lane's log (.tries) and its tree (.lanes/<lane>/src) are, as on the node."""
+    ws = tmp_path / "ws"
+    out = ws / ".lanes" / "mutation-spend-01" / "src" / "mutation" / "spend"
+    (out / "mutants").mkdir(parents=True)
+    mutants = [{"id": f"ralphd.engine.pricing.x_cost__mutmut_{i}", "file": "src/ralphd/engine/pricing.py",
+                "function": "x_cost", "line": i, "string_literal": False} for i in range(1, 4)]
+    (out / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
+    (out / "mutants" / "mutmut-stats.json").write_text(json.dumps({
+        "tests_by_mangled_function_name": {"ralphd.engine.pricing.x_cost": ["tests/unit/test_p.py::test_a"]},
+        "duration_by_test": {}, "stats_time": 0}))
+    xml = f'<?xml version="1.0"?><testsuites><testsuite name="pytest">{"".join(cases)}</testsuite></testsuites>'
+    real = _REAL_CLEAN_PASS
+
+    def clean_pass(root, tree, tests, junit, **kwargs):
+        proof = "" if evidence is None else (
+            f"open({str(mutation.evidence_path(junit))!r}, 'w').write({''.join(line + chr(10) for line in evidence)!r}); ")
+        script = (f"import sys; {proof}open({str(junit)!r}, 'w').write({xml!r}); "
+                  f"sys.stdout.write({output!r}); sys.exit({code})")
+        return real(root, tree, tests, junit, **{**kwargs, "command": lambda t: [sys.executable, "-c", script]})
+
+    monkeypatch.setattr(mutation, "clean_pass", clean_pass)
+    monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * 2**30, "MemAvailable"))
+    monkeypatch.setattr(mutation.shutil, "disk_usage", lambda path: type("Usage", (), {"free": 500 * 2**30})())
+    capsys.readouterr()
+    status = mutation.main(["shard", "--root", str(REPO), "--out", str(out), "--start", "0", "--count", "3",
+                            "--result", str(out.parent / "shards" / "result.json")])
+    seen = capsys.readouterr()
+    (ws / ".tries").mkdir()
+    (ws / ".tries" / "mutation-spend-01.log").write_text(seen.out + seen.err)
+    return status, ws
+
+
+def _classifier_line(text: str, ws: Path, status: int, monkeypatch, capsys) -> str:
+    """What the Jenkinsfile's classifyFailure prints for a shard that failed with `status` on the node `ws`: its
+    arguments are the ones the function's own text builds (the status, the junit only for CLEAN_PASS_FAILED_STATUS),
+    and the classifier is ci/failure_class.py's own `main`, in the node's workspace."""
+    code = _code_of(text)
+    body = " ".join(_function(code, "classifyFailure").split())
+    argv = ["--status", str(status)]
+    given = re.search(r"if \(status == CLEAN_PASS_FAILED_STATUS\) \{ args \+= ' --junit \"' \+ CLEAN_PASS_JUNIT \+ '\"' \}", body)
+    if given and str(status) == _field(code, "CLEAN_PASS_FAILED_STATUS"):
+        argv += ["--junit", _field(code, "CLEAN_PASS_JUNIT")]
+    (ws / ".tries" / "error.txt").write_text(f"hudson.AbortException: script returned exit code {status}")
+    argv += ["--node-judged", "--error-file", ".tries/error.txt", "--log", ".tries/*.log"]
+    assert "--node-judged --error-file .tries/error.txt --log \".tries/*.log\"" in body
+    spec = importlib.util.spec_from_file_location("failure_class_for_clean_pass", REPO / "ci" / "failure_class.py")
+    fc = importlib.util.module_from_spec(spec)
+    sys.modules["failure_class_for_clean_pass"] = fc
+    spec.loader.exec_module(fc)
+    monkeypatch.chdir(ws)
+    capsys.readouterr()
+    assert fc.main(argv) == 0
+    return capsys.readouterr().out.strip().splitlines()[-1]
+
+
+NO_SPACE_WORDS, EIO_WORDS, ROFS_WORDS = "No space left on device", "Input/output error", "Read-only file system"
+
+
+CLEAN_PASS_CASES = [
+    # the review's own two: a plain assertion, and one whose multi-line message quotes a disk diagnostic
+    ("a plain assertion", [_case("test_plain", "failure", "assert 1 == 2")], ["test_plain - assert 1 == 2"], []),
+    ("an assertion quoting a full disk", [_case("test_quotes", "failure", *_diagnostic(NO_SPACE_WORDS))],
+     ["test_quotes - AssertionError: unexpected stderr:"], ["tar: manifest"]),
+    # the same rule, other words, other element, several cases
+    ("an assertion quoting an I/O error", [_case("test_eio", "failure", *_diagnostic(EIO_WORDS, "dd: error writing 'x'"))],
+     ["test_eio - AssertionError"], ["dd: error"]),
+    ("a fixture error quoting a read-only file system", [_case("test_setup", "error", *_diagnostic(ROFS_WORDS, "touch: f"))],
+     ["test_setup - AssertionError"], ["touch: f"]),
+    ("five failures, three of them named", [_case(f"test_n{i}", "failure", *_diagnostic(NO_SPACE_WORDS)) for i in range(5)],
+     ["5 of 5 test cases failed (", "test_n0 - ", "test_n2 - ", "; and 2 more)"], ["test_n3"]),
+]
+
+
+def check_a_failing_clean_pass_is_a_test_failure_with_its_cases_reason_whatever_its_assertions_quote(
+        tmp_path, monkeypatch, capsys, name, cases, reason_has, reason_lacks):
+    """Verify (review of cure-02-01-4): a shard whose clean pass had failed test cases exited 2 (taken for a refused
+    request) or, when an assertion quoted a disk diagnostic, 75 (taken for the node's full disk, run again on
+    another node). It exits CLEAN_PASS_FAILED_EXIT with the failed cases in its junit; the classifier reads them
+    from it, the record keeps `test` with what they said, and the node stays in the build."""
+    text = JENKINSFILE.read_text()
+    status, ws = _failing_clean_pass(tmp_path, monkeypatch, capsys, cases)
+    assert status == mutation.CLEAN_PASS_FAILED_EXIT not in (2, mutation.INFRASTRUCTURE_EXIT), name
+    # the junit as XML (`junit_failures`): every case is a failed case with its own text, and none is the machine's
+    read, failed = mutation.junit_failures(ws / ".lanes/mutation-spend-01/src/mutation/spend/clean-junit.xml", REPO)
+    assert (read, len(failed)) == (len(cases), len(cases)), name
+    assert all(mutation.environment_error(f"{case.first_line}\n{case.text}") is None for case in failed), name
+    line = _classifier_line(text, ws, status, monkeypatch, capsys)
+    got = failed_try_audit(text, node="node-a", error=f"hudson.AbortException: script returned exit code {status}",
+                           classifier=("printed", line))
+    assert (got["cls"], got["excluded"], got["runs_again"]) == ("test", False, False), (name, got)
+    assert got["reason"].startswith("test-failure: ") and all(piece in got["reason"] for piece in reason_has), (name, got)
+    assert not any(piece in got["reason"] for piece in reason_lacks), (name, got)
+    assert got["row"][1:3] == ["node-a", ""] and got["row"][4:] == ["test", got["reason"], "1", ""], (name, got["row"])
+    assert got["next_request_takes_node"], name
+    assert "\n" not in got["reason"] and "\t" not in got["reason"]
+    # the pipeline gives the classifier the junit for that status alone, and without it the try is not a test failure
+    planted = _planted(text, "classifyFailure",
+                       "    if (status == CLEAN_PASS_FAILED_STATUS) {\n      args += ' --junit \"' + CLEAN_PASS_JUNIT + '\"'\n    }\n", "")
+    line = _classifier_line(planted, ws, status, monkeypatch, capsys)
+    audit = failed_try_audit(planted, node="node-a", error=f"hudson.AbortException: script returned exit code {status}",
+                             classifier=("printed", line))
+    assert (audit["cls"], audit["runs_again"]) != ("test", False), (name, audit)
+
+
+def check_a_clean_pass_that_ran_out_of_disk_or_a_refused_request_stays_distinguishable_from_a_test_failure(
+        tmp_path, monkeypatch, capsys):
+    text = JENKINSFILE.read_text()
+    raised = f"E   OSError: [Errno 28] {NO_SPACE_WORDS}: '/tmp/pytest-of-agent/x'\n"
+    # a failed case that raised the machine's own ENOSPC: the node's, status 75, infrastructure, run again
+    case = _case("test_writes", "failure", f"OSError: [Errno 28] {NO_SPACE_WORDS}: '/tmp/x'",
+                 "def test_writes():\n>       write()\n" + raised)
+    status, ws = _failing_clean_pass(tmp_path / "disk", monkeypatch, capsys, [case], output=raised,
+                                     evidence=[_raised(errno.ENOSPC)])
+    assert status == mutation.INFRASTRUCTURE_EXIT
+    line = _classifier_line(text, ws, status, monkeypatch, capsys)
+    got = failed_try_audit(text, node="node-a", error=f"hudson.AbortException: script returned exit code {status}",
+                           classifier=("printed", line))
+    assert (got["cls"], got["reason"].split(":")[0], got["runs_again"]) == ("infrastructure", "no-space", True), got
+    # one case that raised it is enough, among cases that only quote it
+    quoting = _case("test_quotes", "failure", *_diagnostic(NO_SPACE_WORDS))
+    status, ws = _failing_clean_pass(tmp_path / "mixed", monkeypatch, capsys, [quoting, case], output="F\n",
+                                     evidence=[_raised(None), _raised(errno.ENOSPC)])
+    assert status == mutation.INFRASTRUCTURE_EXIT
+    # the words of a failed case's report are not the machine's: the same junit and report without an OSError
+    # among the failures' exceptions (a test's fake OSError has words of its own) is a test failure, not the node's
+    for name, lines in {"only assertions": [_raised(None), _raised(None)],
+                        "a fake OSError with words of its own": [_raised(errno.ENOSPC, "no room, says the test")],
+                        "an OSError of another errno": [_raised(errno.ENOENT)]}.items():
+        status, ws = _failing_clean_pass(tmp_path / name, monkeypatch, capsys, [quoting, case], output="F\n",
+                                         evidence=lines)
+        assert status == mutation.CLEAN_PASS_FAILED_EXIT, name
+    # a clean pass that failed with no failed case in its junit is a refused request (2), never a test failure
+    status, ws = _failing_clean_pass(tmp_path / "refused", monkeypatch, capsys, [], output="usage: pytest ...\n", code=4)
+    assert status == 2
+    line = _classifier_line(text, ws, status, monkeypatch, capsys)
+    got = failed_try_audit(text, node="node-a", error=f"hudson.AbortException: script returned exit code {status}",
+                           classifier=("printed", line))
+    assert (got["cls"], got["reason"].split(":")[0], got["runs_again"], got["excluded"]) == ("refused", "request-refused", False, False), got
