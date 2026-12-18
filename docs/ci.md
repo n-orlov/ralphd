@@ -1118,9 +1118,13 @@ what it holds:
   also passed its 2 GiB or its time: this is read before the `timeout`. The error is read in the C
   library's own words (`No space left on device`, `Disk quota exceeded`, `Input/output error`, `Read-only file
   system`, `Too many open files in system`), after Python's `[Errno N]` or ending a program's own diagnostic with
-  no number (`dd: error writing '...': No space left on device`); the clean pass reads its output the same way. A
-  line of a test's assertion that only quotes those words (its message, its diff, pytest's source line) is not
-  read as one. Such a run is `suspicious` in the result, never killed or survived, listed under
+  no number (`dd: error writing '...': No space left on device`); the clean pass reads its output, and each failed
+  case's report in its junit, the same way. pytest's report of a failed test is read by its structure: in its
+  traceback only the first `E` line of each block, the exception the test raised, can name the machine's error, and
+  what the test printed (a `Captured` section) and output outside any test's report are read line by line. The
+  traceback's source lines, the later lines of an `E` block (a multi-line assertion or `pytest.fail` message, an
+  exception's later message lines, a diff and its explanation) and an assertion line only quote those words, and are
+  not read as one. Such a run is `suspicious` in the result, never killed or survived, listed under
   `infrastructure`, and left out of the score.
 
 `ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded`, a log with `No space left
@@ -1135,7 +1139,7 @@ unless it is a test failure, except a node block that fails because the tools re
 2), which fails the same way on every node. A shard that exits 3 (its clean pass had failed test cases) is given
 the pass's junit (`.lanes/*/src/mutation/*/clean-junit.xml`, the lane's own tree), so it is a `test` / `test-failure`
 whose reason names the failed cases and what each said (`N of M test cases failed (<case> - <message>; ...)`),
-whatever the assertions quote: it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
+whatever the assertions or their messages quote: it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
 that reason. The junit is given for that status only: a clean pass that ended by a full disk exits 75 and stays
 `infrastructure`. An abort is never retried. The `ralphd retry:` line names the node
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a

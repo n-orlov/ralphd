@@ -1437,11 +1437,45 @@ def native_environment_error(line: str) -> int | None:
     return _ERRNO_OF[hit.group(1)] if hit else None
 
 
-def environment_error(text: str) -> int | None:
+# pytest's report of a failed test in its output: a test's header (`____ test_x ____`, `____ ERROR at setup of
+# test_x ____`) starts its traceback, a `---- Captured stderr call ----` header what the test printed, and any
+# other `==== ... ====` header (the short test summary, the warnings, the final count) ends the report.
+_REPORT_HEADER = re.compile(r"_{3,} \S.* _{3,}$")
+_CAPTURED_HEADER = re.compile(r"-{3,} Captured \S.* -{3,}$")
+_SECTION_HEADER = re.compile(r"={3,} \S.* ={3,}$")
+
+
+def _pytest_e_line(text: str) -> bool:
+    return text == "E" or text.startswith(("E ", "E\t"))
+
+
+def environment_error(text: str, *, traceback: bool = False) -> int | None:
     """The errno of the first environment error (ENVIRONMENT_ERRNOS) the output reports as the machine's own
-    (`native_environment_error`, line by line), or None."""
-    for line in text.splitlines():
-        found = native_environment_error(line)
+    (`native_environment_error`, line by line), or None. pytest's report of a failed test is read by its
+    structure, so what a test's own text quotes is never the machine's: in a traceback (after a test's report
+    header, or all of `text` with `traceback`, the form a junit failure element holds) only the exception lines
+    count, the first `E` line of each block, which names the exception raised; its source lines (`>` or not),
+    its location lines and the later lines of an `E` block (a multi-line assertion message, `pytest.fail` text or
+    exception message, an assertion's diff and its explanation) are the test's. What the test printed (a
+    `Captured` section) and output outside any report (a program's diagnostic, INTERNALERROR, a child that died
+    before pytest reported) count line by line."""
+    in_traceback, block = traceback, False
+    for raw in text.splitlines():
+        line = _ANSI.sub("", raw).strip()
+        if _REPORT_HEADER.match(line):
+            in_traceback, block = True, False
+            continue
+        if _CAPTURED_HEADER.match(line) or _SECTION_HEADER.match(line):
+            in_traceback, block = False, False
+            continue
+        e_line = _pytest_e_line(line)
+        first = e_line and not block
+        block = e_line
+        if e_line and not first:
+            continue  # a later line of an E block: the exception's message, an assertion's diff or explanation
+        if in_traceback and not e_line:
+            continue  # the traceback's source and location lines: the test's own code, never the machine's
+        found = native_environment_error(raw)
         if found is not None:
             return found
     return None
@@ -2653,7 +2687,7 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
         cases, failed = junit_failures(junit, root)  # none: the child died before it wrote a junit
         found = environment_error(output)
         for case in failed:  # the first line of each case's message is what an exception said; the rest is its text
-            found = found or environment_error(case.first_line) or environment_error(case.text)
+            found = found or environment_error(case.first_line) or environment_error(case.text, traceback=True)
         if found is None:
             left = room(scratch if scratch is not None else root)
             if left is not None and left < LOW_ROOM_BYTES:

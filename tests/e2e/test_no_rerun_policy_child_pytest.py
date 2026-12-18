@@ -11,10 +11,17 @@ has it installed.
 CI's one retry of a whole node block on another agent (the Jenkinsfile's twoTries) is not a test rerun:
 it runs a stage's whole session again on another agent, and a stage that passes only there is reported as
 retried in the CI summary and on the build page (tests/component/docs/test_jenkinsfile_gate_guard.py).
+The mutation job does not run a failing test again either: the plain unmarked row also plants failing tests as a
+mutation shard's covering tests, and its real clean pass (pytest, the shard command of ci/mutation.py) goes through
+the shipped classifier and the Jenkinsfile's retry and audit path (`CLEAN_PASS_BODIES`).
 """
 from __future__ import annotations
 
+import errno
+import importlib.util
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -132,10 +139,106 @@ CASES = [
 ]
 
 
-@pytest.mark.parametrize("child,markers", [(c, m) for _case, c, m in CASES],
-                         ids=[case for case, _c, _m in CASES])
+# The mutation job's clean pass over a shard's covering tests, each body below a planted failing test of its own: what
+# the shard exits with, the class and reason ci/failure_class.py gives it on the node, and whether the try runs again.
+# A test's own report never speaks for the machine, whatever its traceback quotes (its source, a multi-line assertion
+# or pytest.fail message, an exception's later message lines, a diff); an error the test raised, or a program's
+# diagnostic in what it printed, does: the node's, run again on another node.
+_EIO, _NOSPACE, _ROFS = (os.strerror(n) for n in (errno.EIO, errno.ENOSPC, errno.EROFS))
+CLEAN_PASS_BODIES = {
+    "a plain assertion": ("    assert 1 == 2\n", "test", "test-failure", ["test_case - assert 1 == 2"]),
+    "a multi-line assertion message quoting an I/O error": (
+        f"    rendered = 'step 1 ok\\nOSError: [Errno 5] {_EIO}\\nstep 3'\n"
+        "    assert False, 'transcript:\\n' + rendered\n",
+        "test", "test-failure", ["test_case - AssertionError: transcript:"]),
+    "a diff whose context quotes a full disk": (
+        f"    got = 'header\\nOSError: [Errno 28] {_NOSPACE}\\nfooter A'\n"
+        f"    assert got == 'header\\nOSError: [Errno 28] {_NOSPACE}\\nfooter B'\n",
+        "test", "test-failure", ["test_case - AssertionError: assert "]),
+    "pytest.fail quoting a read-only file system": (
+        f"    pytest.fail('log was:\\nOSError: [Errno 30] {_ROFS}')\n",
+        "test", "test-failure", ["test_case - Failed: log was:"]),
+    "an exception's later message line quoting an I/O error": (
+        f"    raise RuntimeError('tool said:\\nOSError: [Errno 5] {_EIO}')\n",
+        "test", "test-failure", ["test_case - RuntimeError: tool said:"]),
+    "the machine's ENOSPC, raised by the test": (
+        "    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), 'state.json')\n",
+        "infrastructure", "no-space", []),
+    "a program's I/O error in the test's captured stderr": (
+        f"    sys.stderr.write(\"dd: error writing '/dev/full': {_EIO}\\n\")\n    assert 1 == 0, 'dd failed'\n",
+        "infrastructure", "environment-error", []),
+}
+CLEAN_PASS_ROW = "fail-once, unmarked"
+
+
+def _pipeline():
+    """tests/component/docs/test_mutation_pipeline.py's model of the mutation Jenkinsfile's audit (failed_try_audit)
+    and of its classifyFailure call (_classifier_line), with ci/mutation.py as that module loads it."""
+    path = REPO / "tests" / "component" / "docs" / "test_mutation_pipeline.py"
+    spec = importlib.util.spec_from_file_location("mutation_pipeline_model", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str) -> tuple[int, Path]:
+    """`ci/mutation.py shard` over a lane whose one covering test is `body`, in a planted module of its own root: the
+    clean pass is the shard's own, a real pytest. Returns the shard's status and the node's workspace (its lane log
+    in .tries, its tree in .lanes/<lane>/src, where the Jenkinsfile's classifier finds the pass's junit)."""
+    mutation = pipeline.mutation
+    root, ws = where / "repo", where / "ws"
+    (root / "tests" / "unit").mkdir(parents=True)
+    (root / "tests" / "data" / "layers").mkdir(parents=True)  # the shard reads its areas from the root's table
+    for name in ("area-table.json",):
+        (root / "tests" / "data" / "layers" / name).write_text((REPO / "tests" / "data" / "layers" / name).read_text())
+    (root / "tests" / "unit" / "test_fixture.py").write_text(
+        f"import errno, os, sys\nimport pytest\n\n\ndef test_case():\n{body}")
+    out = ws / ".lanes" / "mutation-spend-01" / "src" / "mutation" / "spend"
+    (out / "mutants" / "src").mkdir(parents=True)
+    mutants = [{"id": f"ralphd.engine.pricing.x_cost__mutmut_{i}", "file": "src/ralphd/engine/pricing.py",
+                "function": "x_cost", "line": i, "string_literal": False} for i in range(1, 3)]
+    (out / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
+    (out / "mutants" / "mutmut-stats.json").write_text(json.dumps({
+        "tests_by_mangled_function_name": {"ralphd.engine.pricing.x_cost": ["tests/unit/test_fixture.py::test_case"]},
+        "duration_by_test": {}, "stats_time": 0}))
+    monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * 2**30, "MemAvailable"))
+    monkeypatch.setattr(mutation.shutil, "disk_usage", lambda path: type("Usage", (), {"free": 500 * 2**30})())
+    capsys.readouterr()
+    status = mutation.main(["shard", "--root", str(root), "--out", str(out), "--start", "0", "--count", "2",
+                            "--result", str(out.parent / "shards" / "result.json")])
+    seen = capsys.readouterr()
+    (ws / ".tries").mkdir()
+    (ws / ".tries" / "mutation-spend-01.log").write_text(seen.out + seen.err)
+    return status, ws
+
+
+def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys):
+    pipeline = _pipeline()
+    text = pipeline.JENKINSFILE.read_text()
+    for name, (body, cls, reason, says) in CLEAN_PASS_BODIES.items():
+        with monkeypatch.context() as patch:
+            status, ws = _real_clean_pass(pipeline, tmp_path_factory.mktemp("clean-pass"), patch, capsys, body)
+            line = pipeline._classifier_line(text, ws, status, patch, capsys)
+        got = pipeline.failed_try_audit(text, node="node-a", classifier=("printed", line),
+                                        error=f"hudson.AbortException: script returned exit code {status}")
+        assert got["row"][4:6] == [got["cls"], got["reason"]], (name, got["row"])
+        if cls == "test":
+            assert status == pipeline.mutation.CLEAN_PASS_FAILED_EXIT, (name, status, line)
+            assert (got["cls"], got["excluded"], got["runs_again"]) == ("test", False, False), (name, got)
+            assert got["reason"].startswith("test-failure: 1 of 1 test cases failed ("), (name, got["reason"])
+            assert all(piece in got["reason"] for piece in says), (name, got["reason"])
+            assert "[Errno" not in got["reason"] and got["next_request_takes_node"], (name, got)
+        else:
+            assert status == pipeline.mutation.INFRASTRUCTURE_EXIT, (name, status, line)
+            assert (got["cls"], got["reason"].split(":")[0], got["runs_again"]) == (cls, reason, True), (name, got)
+
+
+@pytest.mark.parametrize("case,child,markers", CASES, ids=[case for case, _c, _m in CASES])
 def test_a_planted_failing_node_fails_once_and_its_flaky_markers_reach_the_plugin_as_written(
-        pytester, child, markers):
+        pytester, case, child, markers, tmp_path_factory, monkeypatch, capsys):
     result = _child(pytester, **child)
     _assert_failed_once_without_rerun(pytester, result)
     assert _flaky_markers(pytester) == markers
+    if case == CLEAN_PASS_ROW:
+        check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys)

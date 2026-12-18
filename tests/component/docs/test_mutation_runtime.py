@@ -938,6 +938,7 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
     # A program's own diagnostic carries the errno's words and no number: the machine's. A test's assertion that
     # only quotes the words (its message, its diff, its source line, a fake OSError with words of its own) is not.
     nospace, eio = os.strerror(errno.ENOSPC), os.strerror(errno.EIO)
+    report = "=================== FAILURES ===================\n______________ test_x ______________\n\n"
     native = {
         "dd's diagnostic in pytest's captured stderr": f"----- Captured stderr call -----\ndd: error writing '/dev/full': {nospace}\n",
         "tar's diagnostic": f"tar: state.tar: Cannot write: {nospace}\n",
@@ -947,6 +948,14 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
         "git's diagnostic of a failed disk": f"fatal: unable to write new index file: {eio}\n",
         "an exception that carries a program's diagnostic": f"E   RuntimeError: git commit failed: error: x: {nospace}\n",
         "a coloured OSError": f"\x1b[31mE   OSError: [Errno 28] {nospace}\x1b[0m\n",
+        "an OSError a test raised, in pytest's report": (
+            f"{report}>       write()\nE       OSError: [Errno 28] {nospace}\n\nt.py:3: OSError\n"),
+        "dd's diagnostic captured after an assertion's report": (
+            f"{report}>       assert rc == 0, 'dd failed'\nE       AssertionError: dd failed\n"
+            f"------- Captured stderr call -------\ndd: error writing '/dev/full': {nospace}\n"),
+        "a program's diagnostic after the report ends": (
+            f"{report}E       AssertionError: x\n==== short test summary info ====\n"
+            f"tar: state.tar: Cannot write: {nospace}\n"),
     }
     quoted = {
         "an assertion message quoting dd": f"E   AssertionError: dd: error writing 'x': {nospace}\n",
@@ -957,6 +966,21 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
         "the summary of an assertion": f"FAILED t.py::test_x - AssertionError: x: {nospace}\n",
         "a fake OSError with words of its own": "E   OSError: [Errno 5] input/output error\n",
         "a source line that holds the words in a string": f'        msg = "x: {nospace}"\n',
+        # pytest's own report, as it prints it: only an E block's first line names what the test raised
+        "a multi-line assertion message quoting an OSError": (
+            f"{report}>       assert False, 'transcript:\\n' + rendered\nE       AssertionError: transcript:\n"
+            f"E         step 1 ok\nE         OSError: [Errno 5] {eio}\nE       assert False\n\nt.py:5: AssertionError\n"),
+        "a traceback source line holding the numbered words": (
+            f'{report}        got = "OSError: [Errno 28] {nospace}"\n>       assert got == ""\n'
+            "E       AssertionError: assert 'OSEr...' == ''\n"),
+        "pytest.fail's later lines": (
+            f"{report}>       pytest.fail(log)\nE       Failed: log was:\nE       OSError: [Errno 30] "
+            f"{os.strerror(errno.EROFS)}\n"),
+        "an exception message's later lines": (
+            f"{report}>       run()\nE       RuntimeError: tool said:\nE       OSError: [Errno 5] {eio}\n"),
+        "a diff's context line": (
+            f"{report}E       AssertionError: assert 'a\\nOS...' == 'b\\nOS...'\nE         \n"
+            f"E           OSError: [Errno 28] {nospace}\nE         - b\nE         + a\n"),
     }
     for name, text in native.items():
         checkpoints[name] = (text, 1, plenty, "infrastructure")
