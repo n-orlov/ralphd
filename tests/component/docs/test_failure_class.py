@@ -508,8 +508,17 @@ def check_a_shards_own_stop_line_decides_its_case_whatever_else_the_log_quotes()
     quotes = ("E  AssertionError: expected OSError: [Errno 28] No space left on device\n"
               "E  AssertionError: tool said: Input/output error\nassert 'disk budget exceeded' in log\n"
               + STOP + "no space left on device: quoted by a test\n")
+    # and before any line a test may have printed or quoted that the log is otherwise scanned for: pytest-timeout's
+    # whole title line, xdist's node-down lines past --max-worker-restart
+    printed = "transcript differs:\n" + TITLE + "\n" + _down(0, 1, 2, 3)
     for (cause, case), log in [((c, k), log) for c, k in SHARD_STOPS
-                               for log in (quotes + STOP + c + "\n", STOP + c + "\n" + "2 failed in 0.4s\n")]:
+                               for log in (quotes + STOP + c + "\n", STOP + c + "\n" + "2 failed in 0.4s\n",
+                                           printed + STOP + c + "\n", quotes + printed + STOP + c + "\n")]:
         cls, reason = fc.classify(status=75, junit=fc.read_junit([]), log=log, error="", node_judged=True)
         assert (cls, reason.split(":")[0]) == ("infrastructure", case), reason
         assert cause in reason, reason
+    # without its stop line an exit 75 is read as before: ci/node-health's failed check, pytest-timeout's title
+    assert fc.classify(status=75, junit=fc.read_junit([]), log="2 failed in 0.4s\n", error="")[1].startswith(
+        "health-check-failed: ")
+    assert fc.classify(status=75, junit=fc.read_junit([]), log=TITLE + "\n", error="", node_judged=True)[1].startswith(
+        "test-timeout: ")

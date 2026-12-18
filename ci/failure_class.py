@@ -105,6 +105,8 @@ TEST = "test"
 
 # ci/node-health exits with this status when the node fails a check.
 HEALTH_STATUS = 75
+# ci/mutation.py's INFRASTRUCTURE_EXIT: a shard that stopped on its node, its stop line the last thing it printed.
+SHARD_STOP_STATUS = 75
 TAIL_LINES = 2000
 TAIL_BYTES = 1 << 20
 
@@ -310,6 +312,14 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     if junit.timed_out:
         return test("test-timeout", f"{len(junit.timed_out)} test(s) ran past --timeout and pytest-timeout failed them "
                     f"({', '.join(sorted(set(junit.timed_out))[:3])})")
+    # A mutation shard that exited SHARD_STOP_STATUS with its own stop line took its cause from what its pass raised
+    # (typed errors, its disk watch), never from what its tests wrote, and printed that line last, as it exits: the
+    # line decides the case before the log is scanned for any line a test may have quoted beside it (pytest-timeout's
+    # title, xdist's node-down lines, another error's words).
+    if status == SHARD_STOP_STATUS:
+        stopped = shard_stop(seen)
+        if stopped:
+            return infra(*stopped)
     # Only a try with no session evidence (no junit, or a lane that did not load the plugin) is read for the title
     # pytest-timeout's thread method writes: with evidence, the plugin's records are the whole account of timeouts.
     # A whole title line is pytest-timeout's only when it took its pytest down with it: a worker (xdist's crash record)

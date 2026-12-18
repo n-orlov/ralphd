@@ -18,6 +18,7 @@ the shipped classifier and the Jenkinsfile's retry and audit path (`CLEAN_PASS_B
 from __future__ import annotations
 
 import errno
+import html
 import importlib.util
 import json
 import os
@@ -233,6 +234,27 @@ CLEAN_PASS_BODIES = {
         "    raise OSError(errno.EROFS, os.strerror(errno.EROFS), 'state.json')\n\n\n"
         f"def test_other():\n    pytest.fail('tar: x: Cannot write: {_NOSPACE}')\n",
         "infrastructure", "environment-error", ["read-only file system"]),
+    # the shard's stop line is read before the log is scanned for a line a test quoted: a genuine disk failure beside
+    # another case's quoted pytest-timeout title or xdist node-down lines is the node's, retried, with its own cause
+    "a real unbuffered write to a full device beside another case's pytest.fail comparing a transcript that holds "
+    "pytest-timeout's title": (
+        "    with open('/dev/full', 'wb', buffering=0) as full:\n        full.write(b'x')\n\n\n"
+        f"def test_other():\n    saved = 'collected 1 item\\n{_TITLE}\\nstack of test_slow'\n"
+        "    pytest.fail('transcript differs:\\n' + saved)\n",
+        "infrastructure", "no-space", ["no space left on device"]),
+    "the machine's read-only file system beside another case that printed pytest-timeout's title": (
+        "    raise OSError(errno.EROFS, os.strerror(errno.EROFS), 'state.json')\n\n\n"
+        f"def test_other():\n    print('{_TITLE}')\n    assert 1 == 2\n",
+        "infrastructure", "environment-error", ["read-only file system"]),
+    # only the shard's own exit says its stop line is its own: a pass that failed on its cases and quoted one is theirs
+    "an assertion quoting the shard's stop line for a full disk": (
+        "    assert False, 'log:\\nmutation.py: infrastructure failure: no space left on device: [Errno 28] x'\n",
+        "test", "test-failure", ["test_case - AssertionError: log:"]),
+    "the machine's EIO beside another case that printed xdist's node-down lines": (
+        "    raise OSError(errno.EIO, os.strerror(errno.EIO), 'state.json')\n\n\n"
+        "def test_other():\n    for n in range(4):\n        print(f'[gw{n}] node down: Not properly terminated')\n"
+        "    assert 1 == 2\n",
+        "infrastructure", "environment-error", ["input/output error"]),
 }
 CLEAN_PASS_ROW = "fail-once, unmarked"
 
@@ -304,6 +326,9 @@ def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp
         got = pipeline.failed_try_audit(text, node="node-a", classifier=("printed", line),
                                         error=f"hudson.AbortException: script returned exit code {status}")
         assert got["row"][4:6] == [got["cls"], got["reason"]], (name, got["row"])
+        # reportRetries puts the same class and reason in the build's log and on its page (the build summary)
+        assert "\t".join(got["row"]) in got["log"].splitlines(), (name, got["log"])
+        assert f" / {got['cls']} / {html.escape(got['reason'], quote=False)} / 1 / " in got["summary"], (name, got)
         if cls == "test":
             assert status == pipeline.mutation.CLEAN_PASS_FAILED_EXIT, (name, status, line)
             assert (got["cls"], got["excluded"], got["runs_again"]) == ("test", False, False), (name, got)

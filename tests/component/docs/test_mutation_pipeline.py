@@ -1246,9 +1246,12 @@ def failed_try_audit(text: str, *, node: str, error: str, classifier: tuple[str,
     ask = later
     for name in excluded:
         ask = f'({ask}) && !"{name}"'
+    report = retry_report(text, [entry], [{"node": entry["node"], "stage": entry["stage"], "reason": entry["reason"]}]
+                          if entry["excluded"] else [])
     return {"cls": entry["cls"], "reason": entry["reason"], "excluded": entry["excluded"],
             "runs_again": runs_again and entry["cls"] != "test", "row": tsv_rows(text, [entry])[0],
-            "next_request_takes_node": label_matches(ask, {node, later})}
+            "next_request_takes_node": label_matches(ask, {node, later}), "log": report["log"],
+            "summary": report["summary"]}
 
 
 def tsv_rows(text: str, tries: list[dict]) -> list[list[str]]:
@@ -1264,6 +1267,42 @@ def tsv_rows(text: str, tries: list[dict]) -> list[list[str]]:
         line = eval(expression, {"r": r})  # only string concatenation and replace over the fields
         rows.append(line.split("\t"))
     return rows
+
+
+def _groovy_strings(expression: str) -> str:
+    """A Groovy string expression of reportRetries in Python: `x.join('s')` as `'s'.join(x)`, `(x ? a : '')` and
+    `x ? a : b` as Python's conditional, `xs[i].f` as the entry's field, htmlText(...) as html_text(...)."""
+    expression = " ".join(expression.split())
+    expression = re.sub(r"excludedNodes\[i\]\.(\w+)", r"e['\1']", expression)
+    expression = re.sub(r"\b(\w+)\.join\(('(?:[^'\\]|\\.)*')\)", r"\2.join(\1)", expression)
+    expression = re.sub(r"\((\w+) \? (.*) : ''\)", r"((\2) if \1 else '')", expression)
+    expression = re.sub(r"^(\w+) \? (.*) : ('[^']*')$", r"(\2) if \1 else \3", expression)
+    return expression.replace("htmlText(", "html_text(")
+
+
+def retry_report(text: str, tries: list[dict], excluded: list[dict]) -> dict:
+    """What the Jenkinsfile's reportRetries prints to the build's log for `tries` (its `failed tries` echo) and puts
+    on the build page (its addSummary text), with `excluded` its excludedNodes entries (node, stage, reason): its own
+    expressions evaluated over retriedLines' lines (tsv_rows) and htmlText's own replace chain. The page is given
+    nothing (None) when no try failed."""
+    code = _code_of(text)
+    report = _function(code, "reportRetries")
+    chain = re.search(r"return (s(?:\.replace\('[^']*', '[^']*'\))+)", _function(code, "htmlText")).group(1)
+
+    def html_text(s: str) -> str:
+        return eval(chain, {"s": s})  # only str.replace over the text
+
+    lines = ["\t".join(row) for row in tsv_rows(text, tries)]
+    names = [_groovy_strings(m) for m in re.findall(r"excluded << \((.*?)\)\n", report)]
+    assert len(names) == 1, "reportRetries names no excluded node"
+    shown = [eval(names[0], {"e": e}) for e in excluded]
+    log = re.search(r"echo (lines \? .*? : '[^']*')\n", report)
+    page = re.search(r"addSummary\(icon: '[^']*',\s*text: (.*?)\)\n", report, re.S)
+    assert log and page, "reportRetries prints no failed tries to the log or the build page"
+    assert "if (lines) {" in report[:page.start()], "the build page is not given the failed tries only when there are any"
+    scope = {"lines": lines, "excluded": shown, "html_text": html_text}
+    return {"log": eval(_groovy_strings(log.group(1)), scope),
+            "summary": eval(_groovy_strings(page.group(1)), scope) if lines else None}
 
 
 def audit_trail_problems(text: str) -> list[str]:
