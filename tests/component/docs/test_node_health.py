@@ -9,8 +9,10 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -23,14 +25,25 @@ DOCKER_ROOT = "/fake/docker-root"
 
 # `docker info`: FAKE_DOCKER says what the daemon does. A hung one is replaced by a sleep the script
 # ends at its bound; a stuck one records its pid, ignores SIGTERM and never ends by itself, so only the
-# script's KILL ends it.
+# script's KILL ends it. A client that sleeps uses the real sleep (FAKE_REAL_SLEEP) even when the
+# script's own `sleep` is the virtual clock below.
 FAKE_DOCKER = """#!/bin/sh
+real_sleep=${FAKE_REAL_SLEEP:-sleep}
 case "${FAKE_DOCKER:-ok}" in
-  hung) exec sleep 30 ;;
-  stuck) trap '' TERM; echo "$$" >"$FAKE_DOCKER_PIDFILE"; exec sleep infinity ;;
+  hung) [ -z "${FAKE_DOCKER_PIDFILE:-}" ] || echo "$$" >"$FAKE_DOCKER_PIDFILE"; exec "$real_sleep" 30 ;;
+  stuck) trap '' TERM; echo "$$" >"$FAKE_DOCKER_PIDFILE"; exec "$real_sleep" infinity ;;
   down) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
   *) echo "$FAKE_DOCKER_ROOT" ;;
 esac
+"""
+
+# A virtual clock for the script's own `sleep`: each call is recorded (its seconds) and returns at
+# once, so the time the script waits is the sum of the seconds it asked for, counted and never measured.
+# A call first spins (no real sleep) until the client the script polls has started and the script has
+# recorded its pid, so an instant poll cannot outrun a client that has not started yet.
+FAKE_SLEEP = """#!/bin/sh
+echo "$1" >>"$FAKE_SLEEP_LEDGER"
+until [ -s "$FAKE_SLEEP_AWAIT" ] && set -- "$TMPDIR"/node-health.*/qpid && [ -s "$1" ]; do :; done
 """
 
 # `df -Pk <dir>`: the docker root and the workspace report their own free kilobytes.
@@ -49,8 +62,13 @@ def _write(path: Path, text: str, mode: int = 0o644) -> Path:
 
 
 def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50, root_gb: float = 50,
-               mem_gb: float = 8, cpu_max: str | None = "max 100000", **env: str) -> subprocess.CompletedProcess:
+               mem_gb: float = 8, cpu_max: str | None = "max 100000", script: Path = SCRIPT,
+               virtual_clock: bool = False, **env: str) -> subprocess.CompletedProcess:
     bin_dir = tmp_path / "bin"
+    if virtual_clock:
+        _write(bin_dir / "sleep", FAKE_SLEEP, 0o755)
+        env = {"FAKE_REAL_SLEEP": shutil.which("sleep"), "FAKE_SLEEP_LEDGER": str(tmp_path / "sleep.ledger"),
+               "FAKE_SLEEP_AWAIT": env["FAKE_DOCKER_PIDFILE"], **env}
     _write(bin_dir / "docker", FAKE_DOCKER, 0o755)
     _write(bin_dir / "df", FAKE_DF, 0o755)
     meminfo = _write(tmp_path / "meminfo", f"MemTotal: 99999999 kB\nMemAvailable: {int(mem_gb * GIB_KB)} kB\n")
@@ -74,7 +92,7 @@ def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50
         "FAKE_ROOT_KB": str(int(root_gb * GIB_KB)),
         **env,
     }
-    return subprocess.run(["sh", str(SCRIPT), *args], env=full, capture_output=True, text=True,
+    return subprocess.run(["sh", str(script), *args], env=full, capture_output=True, text=True,
                           timeout=60)
 
 
@@ -115,21 +133,81 @@ def _running(pid: int) -> bool:
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
-def test_a_client_that_ignores_sigterm_still_fails_within_the_bound(tmp_path):
-    """The bound holds whatever the client does: one that ignores SIGTERM and never answers is failed,
-    naming the docker check, at the script's own bound. The client never ends by itself, so a script
-    that waits on it never returns, and one that only sends TERM leaves it running: the run returns
-    only because the script KILLed the client, which is gone when it does. No wall clock decides it."""
+TICK = Decimal("0.1")  # the script's poll interval: the bound is enforced to within one tick
+
+
+def _requested_seconds(tmp_path: Path) -> Decimal:
+    """The seconds the script asked its `sleep` for, summed: its whole wait on the virtual clock."""
+    ledger = tmp_path / "sleep.ledger"
+    return sum((Decimal(line) for line in ledger.read_text().split()), Decimal(0)) if ledger.exists() else Decimal(0)
+
+
+def _check_bound(tmp_path: Path, result: subprocess.CompletedProcess, client: str, limit: int, pidfile: Path):
+    """What a client that never answers must get from the script: the infrastructure exit naming the docker
+    check and the bound, the client ended, and a wait that is the configured bound and no more. The wait
+    is counted on the virtual clock, so a bound that is shortened, a poll that overruns it or a delay after
+    the client is killed changes the count, and no wall-clock limit has to be loose enough to hide it."""
+    assert result.returncode == INFRASTRUCTURE_STATUS
+    assert failures(result) == ["docker"]
+    assert f"did not answer within {limit} s" in result.stderr
+    assert not _running(int(pidfile.read_text())), f"the {client} client outlived the script: it was never ended"
+    waited = _requested_seconds(tmp_path)
+    assert Decimal(limit) <= waited <= Decimal(limit) + TICK, (
+        f"the script waited {waited} s on the virtual clock for a bound of {limit} s")
+
+
+def _run_never_answering(tmp_path: Path, client: str, limit: int, script: Path = SCRIPT) -> Path:
     pidfile = tmp_path / "client.pid"
-    try:
-        result = run_health(tmp_path, "docker", docker="stuck", FAKE_DOCKER_PIDFILE=str(pidfile))
-        assert result.returncode == INFRASTRUCTURE_STATUS
-        assert failures(result) == ["docker"]
-        assert "did not answer within 1 s" in result.stderr
-        assert not _running(int(pidfile.read_text())), "the client outlived the script: it was never KILLed"
-    finally:
-        if pidfile.exists() and _running(pid := int(pidfile.read_text())):
-            os.kill(pid, 9)
+    result = run_health(tmp_path, "docker", docker=client, FAKE_DOCKER_PIDFILE=str(pidfile),
+                        NODE_DOCKER_TIMEOUT=str(limit), virtual_clock=True, script=script)
+    _check_bound(tmp_path, result, client, limit, pidfile)
+    return pidfile
+
+
+def _end_leftover_client(pidfile: Path) -> None:
+    if pidfile.exists() and _running(pid := int(pidfile.read_text())):
+        os.kill(pid, 9)
+
+
+def _planted(tmp_path: Path, old: str, new: str) -> Path:
+    text = SCRIPT.read_text()
+    assert text.count(old) == 1, f"the script no longer holds the line this plant edits: {old!r}"
+    return _write(tmp_path / "planted" / "node-health", text.replace(old, new))
+
+
+KILL_LINE = '    kill -KILL "$wrapper" $qpid 2>/dev/null || true\n'
+
+# (checkpoint, the line of the script it edits, what replaces it): each breaks the bound while the client
+# is still ended and the message still printed
+PLANTED_DEFECTS = [
+    ("a return delayed after the kill", KILL_LINE, KILL_LINE + "    sleep 4\n"),
+    ("a bound cut in half", "ticks=$((limit * 10))", "ticks=$((limit * 5))"),
+    ("a poll that overruns the bound", "ticks=$((limit * 10))", "ticks=$((limit * 10 + 5))"),
+]
+
+
+def test_a_client_that_never_answers_is_ended_at_the_configured_bound(tmp_path):
+    """The bound holds whatever the client does, and it is the configured one. A hung client and one that
+    ignores SIGTERM and never ends by itself (a script that waits on it never returns, one that only sends
+    TERM leaves it running) are both failed, naming the docker check, once the configured bound has been
+    waited, and the client is gone when the script returns. The wait is read off the virtual clock: it is
+    the bound (NODE_DOCKER_TIMEOUT) to within a poll tick, whatever the bound is set to. The same run over
+    a copy of the script with the bound broken fails the check, though the client still dies and the
+    message is still printed (what a delayed return did to a 60 s wall-clock cap)."""
+    scenarios = [(client, limit, None) for client in ("hung", "stuck") for limit in (1, 3)]
+    scenarios += [(client, 1, (old, new)) for client in ("hung", "stuck") for _, old, new in PLANTED_DEFECTS]
+    for n, (client, limit, plant) in enumerate(scenarios):
+        where = tmp_path / str(n)
+        pidfile = where / "client.pid"
+        script = SCRIPT if plant is None else _planted(where, *plant)
+        try:
+            if plant is None:
+                _run_never_answering(where, client, limit, script)
+            else:
+                with pytest.raises(AssertionError, match=r"virtual clock"):
+                    _run_never_answering(where, client, limit, script)
+        finally:
+            _end_leftover_client(pidfile)
 
 
 def test_a_daemon_that_is_down_fails_naming_the_docker_check(tmp_path):
