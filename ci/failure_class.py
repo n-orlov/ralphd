@@ -10,8 +10,9 @@ what a failed try leaves on its node, while the node's workspace still holds it,
 
 where <class> is `infrastructure` or `test`, and <case> names why. The infrastructure cases:
 
-    agent-lost            the agent went away mid-try (Jenkins' own error text names it)
-    health-check-failed   ci/node-health failed the node (exit status 75, or its `node-health: FAIL` line)
+    agent-lost            the agent went away mid-try (Jenkins' own error text names it); never with --node-judged
+    health-check-failed   ci/node-health failed the node (exit status 75, or its `node-health: FAIL` line; with
+                          --node-judged, only that line)
     prepare-failed        Prepare's own node block failed (it runs no test)
     image-pull-failed     an image could not be pulled (a registry, a network or a rate limit)
     wheelhouse-failed     the wheelhouse could not be built, found or installed from
@@ -29,6 +30,9 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
                           under the step (a result or coverage file that could not be written)
     environment-error     the log names another environment error (`Input/output error`, `Read-only file system`,
                           `Disk quota exceeded`, `Too many open files in system`) and no test case failed
+    shard-infrastructure  a mutation shard stopped on another infrastructure failure of its node (its
+                          `mutation.py: infrastructure failure` line, such as the memory-stall watchdog's) and no
+                          test case failed
 
 Everything else is `test`: `test-timeout` (a test ran past `--timeout`: a `test-timeout` evidence record, a failed
 test case whose message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.`, or, only in a try that left
@@ -61,12 +65,16 @@ read, and the plugin's records alone say whether a test ran past `--timeout`.
 
     ci/failure_class.py [--status N] [--junit FILE_OR_GLOB]... [--log FILE_OR_GLOB]...
                         [--error-file FILE] [--kind shard|lint|prepare|images|wheelhouse] [--bound]
-                        [--max-worker-restart N]
+                        [--max-worker-restart N] [--node-judged]
 
 --status      the exit status of the step that failed (Jenkins: `script returned exit code N`)
 --junit       junit XML files the try wrote (globs are expanded here); none found is `no junit`
 --log         log files of the try; only the last TAIL_LINES lines are read
 --error-file  Jenkins' own error text for the failure (a file, so no quoting reaches a shell)
+--node-judged the pipeline judges its node's faults itself (ci/mutation.Jenkinsfile: a lost agent by Jenkins' own
+              agent() condition, an unhealthy node by its own ci/node-health step), so no error text makes a try
+              `agent-lost` and exit status 75 alone (a mutation shard's infrastructure exit too) makes none
+              `health-check-failed`: only the script's own `node-health: FAIL` line does
 --kind        shard (default: a pytest lane), lint (a lane that writes no junit, so none is expected),
               or one of Prepare's own blocks (prepare, images, wheelhouse), which run no test
 --bound       the stage bound fired
@@ -106,6 +114,8 @@ AGENT_LOST = (
     "RemovedNodeCause", "Cannot contact ", "Connection was broken", "Remote call on ",
 )
 HEALTH = ("node-health: FAIL",)
+# ci/mutation.py's own line for a shard it stopped on an infrastructure failure (its INFRASTRUCTURE_MARKER).
+SHARD_INFRASTRUCTURE = ("mutation.py: infrastructure failure",)
 # What a failed image pull and a failed wheelhouse print (docker, ci/jenkins-lane.sh, ci/wheelhouse.py, pip).
 IMAGE_PULL = (
     "pull access denied", "toomanyrequests", "error pulling image", "failed to pull image", "TLS handshake timeout",
@@ -229,8 +239,10 @@ def _hit(text: str, markers: Sequence[str]) -> str:
 
 
 def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: str = "shard",
-             bound: bool = False, max_worker_restart: int = MAX_WORKER_RESTART) -> tuple[str, str]:
-    """The class and the reason (`<case>: <detail>`) of one failed try."""
+             bound: bool = False, max_worker_restart: int = MAX_WORKER_RESTART,
+             node_judged: bool = False) -> tuple[str, str]:
+    """The class and the reason (`<case>: <detail>`) of one failed try. node_judged: the pipeline establishes a
+    lost agent and an unhealthy node itself (--node-judged), so neither is read from the error text or the status."""
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}")
     seen = error + "\n" + log
@@ -242,7 +254,7 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
         return TEST, f"{case}: {detail}"
 
     # Jenkins' own account of the node comes first: nothing a test printed can say an agent was lost.
-    hit = _hit(error, AGENT_LOST)
+    hit = "" if node_judged else _hit(error, AGENT_LOST)
     if hit:
         return infra("agent-lost", f"Jenkins reported {hit.strip()!r}")
     if kind in PREPARE_KINDS:
@@ -304,9 +316,13 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     hit = _hit(seen, ENVIRONMENT_ERROR)
     if hit:
         return infra("environment-error", f"the node's storage failed under the step ({hit.strip()!r})")
+    hit = _hit(seen, SHARD_INFRASTRUCTURE)
+    if hit:
+        stopped = next((line.strip() for line in seen.splitlines() if hit in line), hit)
+        return infra("shard-infrastructure", f"the shard stopped on an infrastructure failure of its node ({stopped!r})")
     # Before any test ran, the node's own faults are looked for.
     if not ran:
-        if status == HEALTH_STATUS or _hit(seen, HEALTH):
+        if (status == HEALTH_STATUS and not node_judged) or _hit(seen, HEALTH):
             failed = next((line.strip() for line in seen.splitlines() if _hit(line, HEALTH)), "")
             return infra("health-check-failed", f"ci/node-health failed this node (exit status {status})"
                          + (f": {failed}" if failed else ""))
@@ -348,6 +364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--kind", choices=KINDS, default="shard")
     ap.add_argument("--bound", action="store_true")
     ap.add_argument("--max-worker-restart", type=int, default=MAX_WORKER_RESTART)
+    ap.add_argument("--node-judged", action="store_true")
     args = ap.parse_args(argv)
     error = ""
     if args.error_file:
@@ -357,7 +374,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             error = ""
     log = "\n".join(tail(p) for p in _paths(args.log))
     cls, reason = classify(status=args.status, junit=read_junit(_paths(args.junit)), log=log, error=error,
-                           kind=args.kind, bound=args.bound, max_worker_restart=args.max_worker_restart)
+                           kind=args.kind, bound=args.bound, max_worker_restart=args.max_worker_restart,
+                           node_judged=args.node_judged)
     print(f"{cls}\t{' '.join(reason.split())}")
     return 0
 

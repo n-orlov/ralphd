@@ -83,6 +83,9 @@ import groovy.transform.Field
 @Field def SMALL_STEP_MINUTES = 30
 // The head of the error a node request fails with when Jenkins judged its failure a lost agent (judgedAgentLoss).
 @Field def AGENT_LOST_MARK = 'ralphd agent-lost: '
+// The head of the error a shard's try fails with when its own ci/node-health step found the node unhealthy (exit
+// status 75: nodeHealthCheck). With AGENT_LOST_MARK, the only two facts that establish a node's fault (nodeFault).
+@Field def HEALTH_FAULT_MARK = 'ralphd health-check-failed: '
 // The reason of a failed try of a block outside twoTries (keptOutBlock) that is neither a lost agent, a refused
 // request nor an abort: the block failed on its node, and only a lost agent runs such a block again.
 @Field def BLOCK_FAILED_REASON = 'block-failed: the block failed on its node for a reason other than its agent, and is not run again'
@@ -200,6 +203,37 @@ def judgedAgentLoss(Closure body) {
 // Whether a failed request's error is judgedAgentLoss's: Jenkins lost the agent of its node.
 def agentLost(err) {
   return ('' + err.getMessage()).startsWith(AGENT_LOST_MARK)
+}
+
+// A shard's check of its node (ci/node-health heavy, docs/ci.md "Node health") for the disk the plan says the shard
+// holds at its peak (NODE_EXTRA_DISK_GB). Its output is kept in .tries, where a failed try's classifier reads it,
+// and printed. Exit status 75 is the script's own finding that the node is unhealthy: the try fails with
+// HEALTH_FAULT_MARK (healthFailed), which is what keeps the node out of the build. Any other failure of the step
+// (a usage error, exit status 2) is an ordinary failed step, and a lost agent or an abort under it goes on as one.
+def nodeHealthCheck(String peakDisk) {
+  def st = 0
+  withEnv(['NODE_EXTRA_DISK_GB=' + peakDisk]) {
+    st = sh(returnStatus: true,
+            script: 'mkdir -p .tries; st=0; ci/node-health heavy >.tries/node-health.log 2>&1 || st=$?; cat .tries/node-health.log; exit $st')
+  }
+  if (st == 75) {
+    error(HEALTH_FAULT_MARK + 'ci/node-health found this node unhealthy (script returned exit code 75)')
+  }
+  if (st != 0) {
+    error('ci/node-health could not check the node: script returned exit code ' + st)
+  }
+}
+
+// Whether a failed try's error is nodeHealthCheck's: the shard's own ci/node-health step found its node unhealthy.
+def healthFailed(err) {
+  return ('' + err.getMessage()).startsWith(HEALTH_FAULT_MARK)
+}
+
+// Whether a failed try establishes that its node is at fault: Jenkins' own agent() condition took the failure for a
+// lost agent (agentLost), or the shard's own ci/node-health step found the node unhealthy (healthFailed). Nothing
+// else does, whatever words the failure's text or the classifier's reason carry.
+def nodeFault(err) {
+  return agentLost(err) || healthFailed(err)
 }
 
 // The block on its node: placed(), the workspace reclaimed, the checkout, body with the Docker Hub login. Then,
@@ -657,19 +691,20 @@ def excludedNodeNames() {
   return names
 }
 
-// Whether a failed try's reason (ci/failure_class.py) establishes that its node is the fault: Jenkins lost the
-// agent, or the node failed ci/node-health. Nothing else does: a classifier that could not be launched after a
-// failure (its image could not be pulled, a registry answered 503, its step failed) says nothing about the node,
-// so that try is run again on another node but its node stays in the build's later requests.
-def nodeFaultReason(String reason) {
-  return reason.startsWith('agent-lost:') || reason.startsWith('health-check-failed:')
-}
+// The reason prefixes that name a node's fault. A failed try carries one only when nodeFault established it
+// (recordFailedTry): any other reason that starts with one (a classifier's reading of the text) is recorded as
+// UNCONFIRMED_FAULT instead, with the classifier's words after it.
+@Field def NODE_FAULT_CASES = ['agent-lost:', 'health-check-failed:']
+@Field def UNCONFIRMED_FAULT = 'unconfirmed-node-fault: neither Jenkins nor ci/node-health found the node at fault; the classifier read '
 
-// Puts the node of a failed try on the build's exclusion list when the reason names the node, once per node (the
-// first reason stays), and tells the requests waiting in the queue to ask again without it (shardNodeChanges).
-// True when the node is on the list afterwards.
-def excludeNode(String node, String stage, String reason) {
-  if (!node || !nodeFaultReason(reason)) {
+// Puts the node of a failed try on the build's exclusion list when the try established its node's fault (fault:
+// nodeFault), once per node (the first reason stays), and tells the requests waiting in the queue to ask again
+// without it (shardNodeChanges). True when the node is on the list afterwards. A try that failed for any other
+// reason (a classifier that could not be launched, a registry that answered 503, a full disk, a memory stall, an
+// error whose text names a contact or a node) is run again on another node, and its node stays in the build's
+// later requests.
+def excludeNode(String node, String stage, String reason, boolean fault) {
+  if (!node || !fault) {
     return false
   }
   if (!excludedNodeNames().contains(node)) {
@@ -708,13 +743,21 @@ def recordedTry(Map o, int attempt, Map held, Map failure, Closure beforeRecord,
 // outside its body (on its node, or asking for one: a checkout the upstream refused, a placement), which was never
 // classified and whose agent Jenkins did not judge lost, `node-request-failed` (infrastructure, run again): a
 // failure whose node is not shown to be at fault, so it does not keep that node out of the build's later requests.
-// The entry is returned: a second try that passes sets its retry. Only a node that failed its health check or lost
-// its agent (confirmed by Jenkins) joins the exclusion list (excludeNode); a classifier that could not run keeps its
-// own class and reason (`classifier-unavailable`, infrastructure, run again) and excludes nothing.
+// The entry is returned: a second try that passes sets its retry. Only a try that established its node's fault
+// (nodeFault: Jenkins lost the agent, or the shard's ci/node-health step found the node unhealthy) is recorded as
+// `agent-lost` or `health-check-failed` and joins its node to the exclusion list (excludeNode); a classifier that
+// could not run keeps its own class and reason (`classifier-unavailable`, infrastructure, run again), and a
+// classifier's reason that names a node's fault the try did not establish is recorded as UNCONFIRMED_FAULT
+// (infrastructure, run again): neither excludes anything.
 def recordFailedTry(Map o, int attempt, String node, Map failure, err) {
   if (agentLost(err)) {
     failure.cls = 'infrastructure'
     failure.reason = 'agent-lost: ' + ('' + err.getMessage()).substring(AGENT_LOST_MARK.length())
+  } else if (healthFailed(err)) {
+    failure.cls = 'infrastructure'
+    failure.reason = 'health-check-failed: ' + (failure.reason.startsWith('health-check-failed: ') ?
+                     failure.reason.substring('health-check-failed: '.length()) :
+                     ('' + err.getMessage()).substring(HEALTH_FAULT_MARK.length()))
   } else if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
     failure.cls = 'aborted'
     failure.reason = 'aborted-or-bound: the build was aborted or the try ran past its bound, and is not run again'
@@ -725,11 +768,24 @@ def recordFailedTry(Map o, int attempt, String node, Map failure, err) {
     failure.cls = 'infrastructure'
     failure.reason = 'node-request-failed: the try failed outside its body, on its node or asking for one'
   }
+  if (!nodeFault(err) && namesNodeFault(failure.reason)) {
+    failure.reason = UNCONFIRMED_FAULT + failure.reason
+  }
   def entry = [stage: o.name, attempt: attempt, node: failure.node ?: node, retry: '', error: firstErrorLine(err),
                cls: failure.cls, reason: failure.reason]
-  entry.excluded = excludeNode(entry.node, o.name, failure.reason)
+  entry.excluded = excludeNode(entry.node, o.name, failure.reason, nodeFault(err))
   failedTries << entry
   return entry
+}
+
+// Whether a reason starts with a case that names a node's fault (NODE_FAULT_CASES).
+def namesNodeFault(String reason) {
+  for (int i = 0; i < NODE_FAULT_CASES.size(); i++) {
+    if (reason.startsWith(NODE_FAULT_CASES[i])) {
+      return true
+    }
+  }
+  return false
 }
 
 // body(label) on the node this try holds. A failure of the first try (`failure` given) is classified here, on the
@@ -751,7 +807,8 @@ def classifiedTry(Map o, String label, Closure body, Map failure) {
 
 // [cls:, reason:] of the failed try that just ended on this node, from ci/failure_class.py (in a throwaway
 // container of PY_IMAGE, as the other tool steps run): the step's exit status, the log the lane kept and Jenkins'
-// own error text. A classifier that cannot run after a failure makes the try infrastructure (run again), but it
+// own error text. It is told that the pipeline judges its node's faults here (--node-judged): no error text makes a try
+// `agent-lost`, which only judgedAgentLoss establishes (recordFailedTry). A classifier that cannot run after a failure makes the try infrastructure (run again), but it
 // does not show the node at fault (the launch can fail upstream, at a registry), so it excludes nothing. The classifier is
 // not the try's body: a lost agent under it is the lost agent of the block (passOnAgentOrAbort hands it on, so it is
 // recorded as `agent-lost`), and an abort or a bound that ran out under it is the abort of the try, which is recorded
@@ -767,7 +824,7 @@ def classifyFailure(err) {
     }
     def out = sh(returnStdout: true,
                  script: 'ci/jenkins-step.sh failure-class "$PY_IMAGE" -- python ci/failure_class.py' + args +
-                         ' --error-file .tries/error.txt --log ".tries/*.log"').trim()
+                         ' --node-judged --error-file .tries/error.txt --log ".tries/*.log"').trim()
     def line = out.substring(out.lastIndexOf('\n') + 1)
     def tab = line.indexOf('\t')
     def cls = tab > 0 ? line.substring(0, tab) : ''
@@ -1068,10 +1125,7 @@ def shardBranch(Map shard) {
         // workspace's file system and the docker root hold the plan's peak disk for this shard (NODE_EXTRA_DISK_GB)
         // on top of the site's minimum. A node that does not fails this try now, with status 75, before the
         // venv, the clean pass or any test.
-        withEnv(['NODE_EXTRA_DISK_GB=' + shard.peakDisk]) {
-          // its output is kept in .tries, where the failed try's classifier reads it, so the retry line names the check
-          sh 'mkdir -p .tries; st=0; ci/node-health heavy >.tries/node-health.log 2>&1 || st=$?; cat .tries/node-health.log; exit $st'
-        }
+        nodeHealthCheck(shard.peakDisk)
         unstash 'mutation-tree-' + shard.area
         withEnv(['WHEELHOUSE=' + wheelhouse(), 'RALPHD_TEST_WAIT_SCALE=' + SHARD_WAIT_SCALE]) {
           def input = pwd() + '/mutation-prep'

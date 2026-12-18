@@ -302,11 +302,23 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
         ("hub-04", "node-f", "node-g", "infrastructure", "1", ""),
         ("hub-04", "node-g", "", "test", "2", "")]
     assert [r[5].split(":")[0] for r in rows] == ["health-check-failed", "agent-lost", "test-failure", "no-space", "test-failure"]
-    # which classes name their node: the lost agent and the failed health check keep it out of the build, a full
-    # disk, a test failure and lost workers (the node's fault only for this block's retry) do not
-    kept = {name: node_fault(text, reason) for name, (_, reason) in classes.items()}
-    assert kept == {"health": True, "lost": True, "test": False, "no-space": False, "disk": False, "tests-ran": False,
-                    "no-junit": False}
+    # which failures establish their node's fault: the try Jenkins judged a lost agent (AGENT_LOST_MARK) and the
+    # shard whose own ci/node-health step failed (HEALTH_FAULT_MARK) keep it out of the build; a full disk, a test
+    # failure, a memory stall's exit 75 and an error whose text names a contact or an offline agent do not, whatever
+    # reason the classifier read from them
+    code = _code_of(text)
+    errors = {"health": _field(code, "HEALTH_FAULT_MARK") + "ci/node-health found this node unhealthy (x)",
+              "lost": _field(code, "AGENT_LOST_MARK") + "Jenkins lost the agent of the node under the block (x)",
+              "test": "script returned exit code 1", "no-space": "script returned exit code 1",
+              "disk": "script returned exit code 75", "memory stall": "script returned exit code 75",
+              "contact": "Cannot contact artifact storage: upstream HTTP 502",
+              "offline text": "Agent node-c was marked offline: Remote call on node-c failed"}
+    assert {name: node_fault(text, error) for name, error in errors.items()} == {
+        "health": True, "lost": True, "test": False, "no-space": False, "disk": False, "memory stall": False,
+        "contact": False, "offline text": False}
+    for name, reason in (("health", classes["health"][1]), ("lost", classes["lost"][1])):
+        # the classifier's own reading of a node fault, on a try that established none, keeps nothing out
+        assert not excluded_by_record(text, "script returned exit code 75", reason), name
     # a node Jenkins removed under a try (its interruption looks like an abort to the script): Jenkins' own agent()
     # condition judges it, and the try is an agent-lost infrastructure failure, excluded and run again, not `aborted`
     assert agent_loss_problems(text) == []
@@ -335,8 +347,7 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
          "    if (!agentLost(err)) {\n      throw err\n    }\n    held.entry = recordFailedTry("),
         ("a failure that is no lost agent recorded as infrastructure", "keptOutBlock",
          "[cls: 'failed', reason: BLOCK_FAILED_REASON, node: '']", "[cls: '', reason: '', node: '']"),
-        ("a failed block taken for its node's fault", "nodeFaultReason",
-         "return reason.startsWith('agent-lost:')", "return reason.startsWith('block-failed:') || reason.startsWith('agent-lost:')"),
+        ("a failed block taken for its node's fault", "excludeNode", "if (!node || !fault) {", "if (!node) {"),
         ("pass node not named", "keptOutBlock", "            first.retry = held.node\n", ""),
         ("Merge keeps its first try's failed areas", "mergeAreas", "    failedAreas = []\n", ""),
         ("a list emptied with a method the script sandbox refuses", "mergeAreas", "    failedAreas = []\n", "    failedAreas.clear()\n"),
@@ -397,17 +408,18 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
     # upstream refused, a placement that failed, an ordinary error before the body and a classifier that could not
     # be launched or printed no class are infrastructure, run again, and keep their own reason; only a node Jenkins
     # lost and one that failed its health check are node faults
-    outcomes = {
-        "checkout refused by the upstream": (outside, False),
-        "agent lost under the checkout or the classifier": (classes["lost"][1], True),
-        "health check failed": (classes["health"][1], True),
-        "classifier could not run": ("classifier-unavailable: the node could not run it (x)", False),
-        "classifier printed no class": ("classifier-unavailable: it printed no class ()", False),
-        "disk full": (classes["no-space"][1], False),
-        "test failure": (classes["test"][1], False),
+    lost_mark, health_mark = _field(fault_code, "AGENT_LOST_MARK"), _field(fault_code, "HEALTH_FAULT_MARK")
+    outcomes = {  # the try's error message, the reason it is recorded with, whether its node is kept out
+        "checkout refused by the upstream": ("git fetch failed: upstream returned HTTP 503", outside, False),
+        "agent lost under the checkout or the classifier": (lost_mark + "x", classes["lost"][1], True),
+        "health check failed": (health_mark + "x", classes["health"][1], True),
+        "classifier could not run": ("script returned exit code 1", "classifier-unavailable: the node could not run it (x)", False),
+        "classifier printed no class": ("script returned exit code 1", "classifier-unavailable: it printed no class ()", False),
+        "disk full": ("script returned exit code 1", classes["no-space"][1], False),
+        "test failure": ("script returned exit code 1", classes["test"][1], False),
     }
-    for fault, (reason, kept) in outcomes.items():
-        assert node_fault(text, reason) is kept, fault
+    for fault, (message, reason, kept) in outcomes.items():
+        assert excluded_by_record(text, message, reason) is kept, fault
     assert outside.startswith("node-request-failed:")
     for name, function, old, new in [
         ("a checkout the upstream refused taken for a lost agent", "recordFailedTry",
@@ -444,22 +456,81 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
         "abort under the classifier": (("aborted", ""), "aborted", "aborted-or-bound:", False, False),
         "test failure": (("printed", "\t".join(classes["test"])), "test", "test-failure:", False, False),
     }
-    for fault, (classifier, cls, case, kept, again) in paths.items():
-        got = failed_try_audit(text, node="node-a", error=body, classifier=classifier)
+    # verify (third attempt): an ordinary IOException naming a contact read as agent-lost by the classifier, and a
+    # memory stall's exit 75 after a healthy node-health read as health-check-failed, each kept alpha out of the
+    # build; only a node fault the try itself established (Jenkins' agent() judgement, the shard's own failed
+    # ci/node-health step) may. With the classifier's text readings fed in unchanged, nothing is excluded, and the
+    # reason says the fault is unconfirmed; with what ci/failure_class.py --node-judged prints, its own reason stays.
+    unconfirmed = _field(fault_code, "UNCONFIRMED_FAULT").split(":")[0] + ":"
+    stall = "mutation.py: infrastructure failure: memory stall: memory pressure `full avg10` stayed at or above 40"
+    judged = {name: fc_judged(**args) for name, args in {
+        "contact": dict(status=None, log="", error="java.io.IOException: Cannot contact artifact storage: upstream HTTP 502"),
+        "stall": dict(status=75, log="node-health: healthy node, class heavy\n" + stall + "\n", error="script returned exit code 75"),
+        "offline text": dict(status=1, log="", error="hudson.AbortException: Agent node-z was marked offline"),
+        "bare 75": dict(status=75, log="", error="script returned exit code 75"),
+    }.items()}
+    assert [judged[n][1].split(":")[0] for n in ("contact", "stall", "offline text", "bare 75")] == [
+        "no-junit", "shard-infrastructure", "no-junit", "no-junit"], judged
+    errors = {"contact": "java.io.IOException: Cannot contact artifact storage: upstream HTTP 502",
+              "stall": "hudson.AbortException: script returned exit code 75",
+              "health step": health_mark + "ci/node-health found this node unhealthy (script returned exit code 75)"}
+    paths.update({
+        "IOException naming a contact, read as agent-lost": (("printed", "infrastructure\tagent-lost: Jenkins reported 'Cannot contact'"),
+                                                             "infrastructure", unconfirmed, False, True, errors["contact"]),
+        "IOException naming a contact, --node-judged": (("printed", "\t".join(judged["contact"])),
+                                                        "infrastructure", "no-junit:", False, True, errors["contact"]),
+        "memory stall after a healthy check, read as health": (("printed", "\t".join(classes["health"])),
+                                                               "infrastructure", unconfirmed, False, True, errors["stall"]),
+        "memory stall after a healthy check, --node-judged": (("printed", "\t".join(judged["stall"])),
+                                                              "infrastructure", "shard-infrastructure:", False, True, errors["stall"]),
+        "a step's error quoting an offline agent": (("printed", "infrastructure\tagent-lost: Jenkins reported 'was marked offline'"),
+                                                    "infrastructure", unconfirmed, False, True, "hudson.AbortException: Agent node-z was marked offline"),
+        "the shard's health step failed, classifier down": (("threw", "hudson.AbortException: script returned exit code 125"),
+                                                             "infrastructure", "health-check-failed:", True, True, errors["health step"]),
+    })
+    paths["node failed its health check"] = paths["node failed its health check"][:5] + (errors["health step"],)
+    for fault, (classifier, cls, case, kept, again, *raised) in paths.items():
+        got = failed_try_audit(text, node="node-a", error=raised[0] if raised else body, classifier=classifier)
         assert (got["cls"], got["reason"].split(" ")[0], got["excluded"], got["runs_again"]) == (cls, case, kept, again), (fault, got)
         assert got["row"][1] == "node-a" and got["row"][4:7] == [cls, got["reason"], "1"], (fault, got["row"])
         assert got["row"][7] == ("excluded" if kept else ""), (fault, got["row"])
         assert got["next_request_takes_node"] is not kept, fault
-    for name, function, old, new in [
-        ("a classifier that could not run taken for its node's fault", "nodeFaultReason",
-         "return reason.startsWith('agent-lost:')", "return reason.startsWith('classifier-unavailable:') || reason.startsWith('agent-lost:')"),
-        ("a classifier that could not be launched taken for its node's fault", "nodeFaultReason",
-         "return reason.startsWith('agent-lost:')", "return reason.startsWith('classifier-unavailable: the node') || reason.startsWith('agent-lost:')"),
-        ("every infrastructure reason taken for its node's fault", "excludeNode", "if (!node || !nodeFaultReason(reason)) {", "if (!node) {"),
+    for name, function, old, new, path in [
+        ("a classifier that could not run taken for its node's fault", "recordFailedTry",
+         "failure.reason, nodeFault(err))", "failure.reason, true)", "classifier image pull refused (exit 125)"),
+        ("every infrastructure reason taken for its node's fault", "excludeNode", "if (!node || !fault) {", "if (!node) {",
+         "classifier image pull refused (exit 125)"),
+        # verify (third attempt): the classifier's reason prefixes trusted for the node's fault
+        ("a classifier's agent-lost reading taken for a lost agent", "recordFailedTry",
+         ["    failure.reason = UNCONFIRMED_FAULT + failure.reason\n", "failure.reason, nodeFault(err))"],
+         ["", "failure.reason, nodeFault(err) || namesNodeFault(failure.reason))"], "IOException naming a contact, read as agent-lost"),
+        ("a classifier's health reading taken for a failed health check", "recordFailedTry",
+         ["    failure.reason = UNCONFIRMED_FAULT + failure.reason\n", "failure.reason, nodeFault(err))"],
+         ["", "failure.reason, nodeFault(err) || namesNodeFault(failure.reason))"], "memory stall after a healthy check, read as health"),
+        ("any marked error taken for a failed health check", "healthFailed", "startsWith(HEALTH_FAULT_MARK)", "startsWith('')",
+         "memory stall after a healthy check, --node-judged"),
     ]:
-        launched = failed_try_audit(_planted(text, function, old, new), node="node-a", error=body,
-                                    classifier=paths["classifier image pull refused (exit 125)"][0])
+        classifier, *_, raised = paths[path]
+        planted = text
+        for was, now in zip(*((old, new) if isinstance(old, list) else ([old], [new]))):
+            planted = _planted(planted, function, was, now)
+        launched = failed_try_audit(planted, node="node-a",
+                                    error=raised if isinstance(raised, str) else body, classifier=classifier)
         assert launched["excluded"] and launched["row"][7] == "excluded" and not launched["next_request_takes_node"], name
+    # without the relabel, an unconfirmed classifier reading would stand in the audit as the node's fault
+    relabelled = _planted(text, "recordFailedTry", "    failure.reason = UNCONFIRMED_FAULT + failure.reason\n", "")
+    got = failed_try_audit(relabelled, node="node-a", error=errors["contact"],
+                           classifier=paths["IOException naming a contact, read as agent-lost"][0])
+    assert got["reason"].startswith("agent-lost:") and not got["excluded"], got
+    # the shard's own health step: exit 75 is the node's finding, and nothing else of the step raises the mark
+    assert health_check_step_problems(text) == []
+    for name, function, old, new in [
+        ("the health step's output not checked", "shardBranch", "        nodeHealthCheck(shard.peakDisk)\n", ""),
+        ("any failed health step taken for an unhealthy node", "nodeHealthCheck", "  if (st == 75) {", "  if (st != 0) {"),
+        ("the unhealthy node not marked", "nodeHealthCheck", "error(HEALTH_FAULT_MARK + ", "error("),
+        ("the classifier left reading agent loss from text", "classifyFailure", " --node-judged", ""),
+    ]:
+        assert health_check_step_problems(_planted(text, function, old, new)) != [], name
     unhanded = _planted(text, "classifyFailure", "    passOnAgentOrAbort(classifyErr)\n", "")
     for classifier, case in ((("aborted", ""), "classifier-unavailable:"), (("lost", "Channel was closed"), "classifier-unavailable:")):
         got = failed_try_audit(unhanded, node="node-a", error=body, classifier=classifier)
@@ -469,7 +540,7 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
                      "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)",
             "reason": "agent-lost: Jenkins lost the agent of the node under the block "
                       "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)"}
-    lost["excluded"] = node_fault(text, lost["reason"])
+    lost["excluded"] = node_fault(text, lost["error"][len("hudson.AbortException: "):])
     assert [(r[1], r[2], r[4], r[5].split(":")[0], r[7]) for r in tsv_rows(text, [lost])] == [
         ("node-h", "node-i", "infrastructure", "agent-lost", "excluded")]
 
@@ -480,9 +551,11 @@ def test_each_shard_branch_checks_its_node_for_the_plans_peak_disk_first_and_a_r
     shard = code[code.index("def shardBranch("):]
     shard = shard[:shard.index("\n}\n")]
     # ci/node-health on the node, with the disk the plan says this shard holds at its peak, before the venv and the lane
-    assert "'NODE_EXTRA_DISK_GB=' + shard.peakDisk" in shard
-    check = shard.index("ci/node-health heavy >.tries/node-health.log")  # its output is where the classifier reads it
+    check = shard.index("nodeHealthCheck(shard.peakDisk)")
     assert check < shard.index("wheelhouse()") < shard.index("mutationLane(")
+    health = _function(code, "nodeHealthCheck")
+    assert "'NODE_EXTRA_DISK_GB=' + peakDisk" in health
+    assert "ci/node-health heavy >.tries/node-health.log" in health  # its output is where the classifier reads it
     assert stage_names(text) == STAGES, "the check is a step inside a shard branch, not a stage"
     # a failed try is classified on its node (ci/failure_class.py), and the retry line names the node and the reason
     two_tries = code[code.index("def twoTries("):]
@@ -807,7 +880,7 @@ def shard_placement_policy(text: str) -> dict:
             "def kept = keepOut ? excludedNodeNames() : []" in free and "quotedLabelAtom(kept[i])" in free
             and asks_without and "(keepOut && excludedNodeNames().contains(env.NODE_NAME))" in place
             and "shardNodeChanges++" in exclusion and "excludedNodes << [node: node, stage: stage, reason: reason]" in exclusion
-            and "entry.excluded = excludeNode(entry.node, o.name, failure.reason)" in _function(code, "recordFailedTry")
+            and "entry.excluded = excludeNode(entry.node, o.name, failure.reason, nodeFault(err))" in _function(code, "recordFailedTry")
             and "shardNodeChanges != seen" in place)
         policy["fallback"] = bool(
             asks_without and "shardNode(label, placed, body, o.clean, 0, false)" in first[asks_without.end():]
@@ -1038,13 +1111,53 @@ def _failure_classes() -> dict[str, tuple[str, str]]:
     return found
 
 
-def node_fault(text: str, reason: str) -> bool:
-    """Whether the Jenkinsfile's `nodeFaultReason` takes the reason for its node's fault, read from its own text:
-    the prefixes it tests with `startsWith`, evaluated on the reason."""
-    body = _function(_code_of(text), "nodeFaultReason")
-    prefixes = re.findall(r"reason\.startsWith\('([^']+)'\)", body)
-    assert prefixes, "nodeFaultReason tests no reason prefix"
-    return any(reason.startswith(prefix) for prefix in prefixes)
+def _field(code: str, name: str) -> str:
+    """The value of a string @Field of the Jenkinsfile."""
+    return re.search(rf"@Field def {name} = '([^']*)'", code).group(1)
+
+
+def _err_predicate(code: str, name: str, message: str) -> bool:
+    """Whether the Jenkinsfile's one-line predicate `name(err)` holds for a failure whose getMessage() is `message`:
+    its body must be `return ('' + err.getMessage()).startsWith(<a string @Field>)` (agentLost, healthFailed) or a
+    disjunction of such predicates (nodeFault)."""
+    body = " ".join(_function(code, name).split())
+    marked = re.fullmatch(rf"def {name}\(err\) \{{ return \('' \+ err\.getMessage\(\)\)\.startsWith\((\w+|'[^']*')\)", body)
+    if marked:
+        head = marked.group(1)
+        return message.startswith(head[1:-1] if head.startswith("'") else _field(code, head))
+    either = re.fullmatch(rf"def {name}\(err\) \{{ return (\w+\(err\)(?: \|\| \w+\(err\))*)", body)
+    assert either, f"{name} is neither a marked-error test nor a disjunction of them: {body}"
+    return any(_err_predicate(code, call[:-len("(err)")], message) for call in either.group(1).split(" || "))
+
+
+def node_fault(text: str, message: str) -> bool:
+    """Whether the Jenkinsfile's `nodeFault` takes a failed try whose error's message is `message` for a fault of
+    its node, read from its own text: Jenkins' judgement of a lost agent (AGENT_LOST_MARK) and the shard's own
+    failed health step (HEALTH_FAULT_MARK) are the facts it may test, never a classifier's reason."""
+    return _err_predicate(_code_of(text), "nodeFault", message)
+
+
+def excluded_by_record(text: str, message: str, reason: str) -> bool:
+    """Whether recordFailedTry's call of excludeNode keeps the try's node out: its fault argument, a disjunction of
+    nodeFault/agentLost/healthFailed(err), namesNodeFault(failure.reason) and `true`, evaluated for the try's error
+    `message` and recorded `reason`, then excludeNode's own guard."""
+    code = _code_of(text)
+    call = re.search(r"entry\.excluded = excludeNode\(entry\.node, o\.name, failure\.reason, (.*)\)\n",
+                     _function(code, "recordFailedTry"))
+    assert call, "recordFailedTry does not hand excludeNode whether the try established its node's fault"
+    cases = re.findall(r"'([^']+)'", re.search(r"@Field def NODE_FAULT_CASES = \[([^\]]*)\]", code).group(1))
+    fault = False
+    for term in call.group(1).split(" || "):
+        if term == "true":
+            fault = True
+        elif term == "namesNodeFault(failure.reason)":
+            fault = fault or any(reason.startswith(case) for case in cases)
+        else:
+            assert re.fullmatch(r"\w+\(err\)", term), term
+            fault = fault or _err_predicate(code, term[:-len("(err)")], message)
+    guard = re.search(r"if \((.*?)\) \{ return false \}", " ".join(_function(code, "excludeNode").split())).group(1)
+    assert guard in ("!node || !fault", "!node"), guard
+    return guard == "!node" or fault
 
 
 def failed_try_audit(text: str, *, node: str, error: str, classifier: tuple[str, str], later: str = CLASS_LABEL) -> dict:
@@ -1055,7 +1168,7 @@ def failed_try_audit(text: str, *, node: str, error: str, classifier: tuple[str,
     when the classifier image cannot be pulled; `("lost", message)` for an agent lost under it; `("aborted", "")` for
     an abort or a bound under it). classifyFailure's catch is evaluated from its text (passOnAgentOrAbort first hands
     on a lost agent, which judgedAgentLoss words with AGENT_LOST_MARK, and an abort), recordFailedTry's if/else
-    chain from its text, the exclusion from nodeFaultReason, the retried.tsv row from retriedLines, and the next
+    chain from its text, the exclusion from recordFailedTry's excludeNode call (nodeFault), the retried.tsv row from retriedLines, and the next
     request's label from keptOutNode and labelWithout. Returns the class, the reason, whether the node was
     excluded, whether the block runs again, the row, and whether the next request can still be given `node`."""
     code = _code_of(text)
@@ -1089,6 +1202,7 @@ def failed_try_audit(text: str, *, node: str, error: str, classifier: tuple[str,
     assert branches, "recordFailedTry classes no failed try"
     runs_again = err["kind"] != "aborted" and not err["message"].endswith("exit code 2")
     holds = {"agentLost(err)": lambda: err["message"].startswith(re.search(r"AGENT_LOST_MARK = '([^']+)'", code).group(1)),
+             "healthFailed(err)": lambda: _err_predicate(code, "healthFailed", err["message"]),
              "err.getClass().getSimpleName() == 'FlowInterruptedException'": lambda: err["kind"] == "aborted",
              "!runsAgain(err)": lambda: not runs_again, "!failure.cls": lambda: not failure["cls"]}
     for condition, cls, reason in branches:
@@ -1096,17 +1210,26 @@ def failed_try_audit(text: str, *, node: str, error: str, classifier: tuple[str,
             literal = re.fullmatch(r"'([^']*)'", reason)
             if literal:
                 failure.update(cls=cls, reason=literal.group(1))
+            elif condition == "healthFailed(err)":
+                assert reason == "'health-check-failed: ' + (failure.reason.startsWith('health-check-failed: ') ?", reason
+                said_health = failure["reason"].startswith("health-check-failed: ")
+                failure.update(cls=cls, reason="health-check-failed: " + (
+                    failure["reason"][len("health-check-failed: "):] if said_health
+                    else err["message"][len(_field(code, "HEALTH_FAULT_MARK")):]))
             else:
                 assert reason == "'agent-lost: ' + ('' + err.getMessage()).substring(AGENT_LOST_MARK.length())", reason
                 mark = re.search(r"AGENT_LOST_MARK = '([^']+)'", code).group(1)
                 failure.update(cls=cls, reason="agent-lost: " + err["message"][len(mark):])
             break
+    # a classifier's reason that names a node's fault the try did not establish is recorded as unconfirmed
+    relabel = re.search(r"if \(!nodeFault\(err\) && namesNodeFault\(failure\.reason\)\) \{\s*"
+                        r"failure\.reason = UNCONFIRMED_FAULT \+ failure\.reason\s*\}", record)
+    cases = re.findall(r"'([^']+)'", re.search(r"@Field def NODE_FAULT_CASES = \[([^\]]*)\]", code).group(1))
+    if relabel and not node_fault(text, err["message"]) and any(failure["reason"].startswith(c) for c in cases):
+        failure["reason"] = _field(code, "UNCONFIRMED_FAULT") + failure["reason"]
     entry = {"stage": "hub-03", "attempt": "1", "node": failure["node"] or node, "retry": "", "error": err["message"],
              "cls": failure["cls"], "reason": failure["reason"]}
-    assert "entry.excluded = excludeNode(entry.node, o.name, failure.reason)" in record
-    guard = re.search(r"if \((.*?)\) \{ return false \}", " ".join(_function(code, "excludeNode").split())).group(1)
-    assert guard in ("!node || !nodeFaultReason(reason)", "!node"), guard
-    entry["excluded"] = bool(entry["node"]) and (guard == "!node" or node_fault(text, entry["reason"]))
+    entry["excluded"] = bool(entry["node"]) and excluded_by_record(text, err["message"], entry["reason"])
     excluded = [entry["node"]] if entry["excluded"] else []
     kept = " ".join(_function(code, "keptOutNode").split())
     assert "{ def kept = excludedNodeNames()" in kept and "if (kept) { def ask = labelWithout(label, kept)" in kept
@@ -1153,7 +1276,7 @@ def audit_trail_problems(text: str) -> list[str]:
         problems.append("the first try's line does not name the node the block passed on")
     record = " ".join(_function(code, "recordFailedTry").split())
     for want in ("failure.cls = 'aborted'", "failure.cls = 'refused'", "failure.cls = 'infrastructure'", "failedTries << entry",
-                 "entry.excluded = excludeNode(entry.node, o.name, failure.reason)", "cls: failure.cls, reason: failure.reason",
+                 "entry.excluded = excludeNode(entry.node, o.name, failure.reason, nodeFault(err))", "cls: failure.cls, reason: failure.reason",
                  "node: failure.node ?: node"):
         if want not in record:
             problems.append(f"recordFailedTry lacks {want!r}")
@@ -1251,7 +1374,7 @@ def agent_loss_problems(text: str) -> list[str]:
     lost = re.search(r"if \(agentLost\(err\)\) \{\s*failure\.cls = 'infrastructure'\s*failure\.reason = 'agent-lost: '", record)
     if not lost or lost.start() > record.find("FlowInterruptedException"):
         problems.append("recordFailedTry does not take a lost agent for an agent-lost infrastructure failure first")
-    elif not node_fault(text, "agent-lost: Jenkins lost the agent of the node under the block (x)"):
+    elif not node_fault(text, _field(code, "AGENT_LOST_MARK") + "Jenkins lost the agent of the node under the block (x)"):
         problems.append("an agent-lost reason does not exclude its node")
     # the failure is the error step's (not an interruption) and does not end in exit status 2: it runs again
     if "FlowInterruptedException" not in _function(code, "runsAgain") or \
@@ -1260,10 +1383,43 @@ def agent_loss_problems(text: str) -> list[str]:
     return problems
 
 
+def fc_judged(**args) -> tuple[str, str]:
+    """ci/failure_class.py's class and reason for a failed shard try with no junit, as the mutation pipeline runs
+    it (--node-judged)."""
+    spec = importlib.util.spec_from_file_location("failure_class_judged", REPO / "ci" / "failure_class.py")
+    fc = importlib.util.module_from_spec(spec)
+    sys.modules["failure_class_judged"] = fc
+    spec.loader.exec_module(fc)
+    return fc.classify(junit=fc.Junit(files=0, unreadable=0, cases=0, failed=0, messages=()), node_judged=True, **args)
+
+
+def health_check_step_problems(text: str) -> list[str]:
+    """Why a shard's node could be kept out for a health check it did not fail: each shard branch checks its node
+    through nodeHealthCheck before anything else, which fails the try with HEALTH_FAULT_MARK only for the script's
+    own finding (exit status 75) and an ordinary error for any other failed status; and the classifier is told the
+    pipeline judges its node's faults (--node-judged), so neither error text nor exit 75 alone reads as one."""
+    code = _code_of(text)
+    problems = []
+    shard = _function(code, "shardBranch")
+    check = shard.find("nodeHealthCheck(shard.peakDisk)")
+    if not -1 < shard.find("timeout(time: shardBound()") < check < shard.find("unstash 'mutation-tree-'"):
+        problems.append("a shard branch does not check its node (nodeHealthCheck) before it unstashes and runs")
+    step = " ".join(_function(code, "nodeHealthCheck").split())
+    if not re.search(r"st = sh\(returnStatus: true, script: '[^']*ci/node-health heavy >\.tries/node-health\.log", step):
+        problems.append("nodeHealthCheck does not run ci/node-health with its status and its log kept in .tries")
+    marked = re.findall(r"if \(st (==|!=) (\d+)\) \{ error\((HEALTH_FAULT_MARK \+ )?'", step)
+    if marked[:1] != [("==", "75", "HEALTH_FAULT_MARK + ")] or ("!=", "0", "") not in marked:
+        problems.append("nodeHealthCheck does not mark exit status 75 alone as the node's fault, every other failed "
+                        "status as an ordinary error")
+    if " --node-judged " not in _function(code, "classifyFailure"):
+        problems.append("the classifier is not told the pipeline judges its node's faults (--node-judged)")
+    return problems
+
+
 def fault_class_problems(text: str) -> list[str]:
     """Why a try could be classed, or its node kept out of the build, for something that is not its node's fault.
-    Only a node shown to be at fault joins the exclusion list (nodeFaultReason): one whose agent Jenkins
-    confirmed lost (judgedAgentLoss) or one that failed ci/node-health. A classifier that could not be launched or
+    Only a node shown to be at fault joins the exclusion list (nodeFault, on the try's error, never its reason):
+    one whose agent Jenkins confirmed lost (judgedAgentLoss) or one whose own ci/node-health step failed. A classifier that could not be launched or
     printed no class (`classifier-unavailable`) is infrastructure and run again, but excludes no node.
     A try that failed outside its body without Jenkins judging its agent lost (a checkout the upstream refused, a
     placement) is `infrastructure`, run again, and keeps its own class and reason, but its node stays in the
@@ -1277,13 +1433,15 @@ def fault_class_problems(text: str) -> list[str]:
     if not outside:
         problems.append("recordFailedTry does not class a try that failed outside its body as infrastructure")
     else:
-        if node_fault(text, outside.group(1)):
+        if excluded_by_record(text, "git fetch failed: upstream returned HTTP 503", outside.group(1)):
             problems.append(f"a try that failed outside its body ({outside.group(1)!r}) keeps its node out of the build, "
                             "though nothing shows the node at fault")
-        if outside.group(1).startswith("agent-lost:"):
-            problems.append("a try that failed outside its body is recorded as a lost agent Jenkins did not judge lost")
-    for reason in ("classifier-unavailable: the node could not run it (x)", "classifier-unavailable: it printed no class ()"):
-        if node_fault(text, reason):
+        if outside.group(1).startswith(("agent-lost:", "health-check-failed:")):
+            problems.append("a try that failed outside its body is recorded as a node fault (a lost agent, a failed "
+                            "health check) it did not establish")
+    for reason in ("classifier-unavailable: the node could not run it (x)", "classifier-unavailable: it printed no class ()",
+                   "agent-lost: Jenkins reported 'Cannot contact'", "health-check-failed: ci/node-health failed this node (exit status 75)"):
+        if excluded_by_record(text, "script returned exit code 75", reason):
             problems.append(f"a classifier that could not run ({reason!r}) keeps its node out of the build, though "
                             "nothing shows the node at fault (its image pull can fail upstream)")
     classify = _function(code, "classifyFailure")
@@ -1325,7 +1483,8 @@ def kept_out_block_problems(text: str) -> list[str]:
         problems.append("keptOutBlock does not record every failed try, of either attempt and whatever failed it, before "
                         "it judges whether to run the block again (only a lost agent, on the first attempt, is)")
     if not re.search(r"@Field def BLOCK_FAILED_REASON = 'block-failed: [^']+'", code) or \
-            not node_fault(text, "agent-lost: x") or node_fault(text, "block-failed: the block failed on its node"):
+            not node_fault(text, _field(code, "AGENT_LOST_MARK") + "x") or \
+            excluded_by_record(text, "script returned exit code 1", "block-failed: the block failed on its node"):
         problems.append("a failed try of a block outside twoTries that is no lost agent is not classed `failed`, "
                         "or excludes its node")
     if "first = held.entry" not in kept or "first.retry = held.node" not in kept or \
@@ -1616,7 +1775,7 @@ def test_no_node_runs_two_shards_at_once_and_a_faulty_node_stays_out_of_every_la
         ("no exclusion in the request", "  def kept = keepOut ? excludedNodeNames() : []\n", "  def kept = []\n"),
         ("first ask not without the excluded nodes", "if (!shardNode(label, placed, body, o.clean, 0, true)) {",
          "if (!shardNode(label, placed, body, o.clean, 0, false)) {"),
-        ("node never excluded", "  entry.excluded = excludeNode(entry.node, o.name, failure.reason)\n", "  entry.excluded = false\n"),
+        ("node never excluded", "  entry.excluded = excludeNode(entry.node, o.name, failure.reason, nodeFault(err))\n", "  entry.excluded = false\n"),
         ("waiting requests not told", "    shardNodeChanges++\n    echo 'ralphd: node ' + node", "    echo 'ralphd: node ' + node"),
         ("an excluded node kept when given", " ||\n                (keepOut && excludedNodeNames().contains(env.NODE_NAME))", ""),
     ]:
