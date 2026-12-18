@@ -688,15 +688,18 @@ def confirmation_review_exempt(finding: dict) -> bool:
 def _reopens_resolves_to_listed(reopens: str, listed, tasks: list,
                                 by_id: dict, current_pass_ids) -> bool:
     """PRD v0.42 A.2: a `reopens` value links when it names a listed cure
-    task, or a task that REPLACES one (`state.review_cure_supersedes_chain`,
-    resolved against `current_pass_ids` -- the current pass) -- the finding
-    reopened is still the cure's, though the task carrying it moved."""
+    task, or a task that is a cure by `state.is_review_cure` -- the one
+    predicate, resolved against `current_pass_ids`, the current pass --
+    whose lineage (`state.review_cure_lineage_ids`) reaches a listed one:
+    the finding reopened is still the cure's, though the task carrying it
+    moved."""
     if reopens in listed:
         return True
     task = by_id.get(reopens)
-    chain = state.review_cure_supersedes_chain(
-        tasks, task, current_pass_ids) if task is not None else None
-    return bool(chain) and str(chain[-1].get("id")) in listed
+    if task is None or not state.is_review_cure(tasks, task, current_pass_ids):
+        return False
+    return any(i in listed for i in state.review_cure_lineage_ids(
+        tasks, reopens, current_pass_ids)[1:])
 
 
 def confirmation_review_downgrade_candidates(

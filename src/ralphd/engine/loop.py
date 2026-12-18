@@ -20126,18 +20126,21 @@ class LoopSupervisor:
         `curedWhen` is the root's finding `cured_when` from
         `cure-lineage.json` (else the root task's own criteria when it
         carries one, else `unknown`); `history` is every recorded verify
-        rejection of each task on the replacement chain and of the root, as
+        rejection of each task on its lineage (`state.review_cure_lineage_
+        ids`: the replacements, any later pass's cure that reopened the
+        finding, the root), as
         `{"taskId", "attempt", "reason"}` (`resolver.rejection_reasons`: the
         `task.verify_rejected` events, `validationNotes` as the fallback),
         oldest first, bounded to the last few per task."""
-        if state.is_review_cure_origin(task):
-            return None
         current = self._current_pass_cure_ids()
-        chain = state.review_cure_supersedes_chain(tasks, task, current)
-        if not chain:
+        if state.is_review_cure_origin(task) or not state.is_review_cure(
+                tasks, task, current):
             return None
-        root_id = state.root_cure_task_id(tasks, str(chain[-1].get("id")),
-                                          current)
+        lineage = state.review_cure_lineage_ids(
+            tasks if any(isinstance(t, dict) and t.get("id") == task.get("id")
+                         for t in tasks) else [*tasks, task],
+            str(task.get("id")), current)
+        root_id = lineage[-1]
         by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
         cured_when = None
         for p in state.read_cure_lineage(self.run.root)["passes"]:
@@ -20154,9 +20157,14 @@ class LoopSupervisor:
                 else "unknown")
         events = state.read_events(self.run.root,
                                    types=(resolver_mod.REJECTED_EVENT,))
-        trail = [t for t in chain]
-        if isinstance(root, dict) and root not in trail:
-            trail.append(root)
+        # every task on the lineage after this one -- replacements, the
+        # cures of later passes that reopened the finding, the root -- in
+        # walk order
+        trail = []
+        for tid in lineage[1:]:
+            t = by_id.get(tid)
+            if isinstance(t, dict) and t not in trail:
+                trail.append(t)
         history = []
         for t in trail:
             for r in resolver_mod.rejection_reasons(events, t)[-3:]:

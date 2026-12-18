@@ -5750,32 +5750,88 @@ def review_cure_supersedes_chain(tasks: list, task: dict,
     return None
 
 
+def is_review_cure(tasks: list, task: dict, current_pass_ids=None) -> bool:
+    """PRD v0.42 A.2, THE ONE predicate: a task is a cure when its own
+    `origin` is `review-cure`, or -- whatever its origin -- when its
+    `supersedes` chain reaches a review-cure task of the current pass
+    (`review_cure_supersedes_chain`, resolved against `current_pass_ids`;
+    `None` restricts nothing). The worker prompt, the verify prompt, the
+    outstanding-cure guard, the confirmation matching and the root walk
+    (`review_cure_lineage_ids`, so `root_cure_task_id` and every `reopens`
+    resolution) all call it, in place of the origin-only
+    `is_review_cure_origin`."""
+    if is_review_cure_origin(task):
+        return True
+    return review_cure_supersedes_chain(tasks, task, current_pass_ids) is not None
+
+
+def review_cure_lineage_ids(tasks: list, task_id: str,
+                            current_pass_ids=None) -> list[str]:
+    """PRD v0.42 A.2: the ids from `task_id` (first) to the root cure task
+    it descends from (last), every task passed on the way in between.
+
+    Two links are followed. `reopensCureTaskId` (a cure that reopens an
+    earlier pass's finding) as ever; and, on a task carrying none that is
+    not itself review-cure-origin but IS a cure (`is_review_cure`), its
+    `supersedes` chain to the cure it replaces. Only the FIRST link -- from
+    `task_id` itself -- is resolved against `current_pass_ids`, the current
+    pass; every later link is history (a reopen naming an earlier pass's
+    replacement, that replacement's own ancestry) and is followed
+    unrestricted, so the root is the original cure however many passes
+    and replacements lie between.
+
+    An id the walk cannot resolve is its own root; the walk is capped and
+    stops the moment an id repeats."""
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    path: list[str] = []
+    seen: set = set()
+    current = task_id
+    first = True
+    for _ in range(len(tasks) + 2):
+        if current in seen:
+            break
+        seen.add(current)
+        path.append(current)
+        task = by_id.get(current)
+        if not isinstance(task, dict):
+            break
+        parent = task.get("reopensCureTaskId")
+        if isinstance(parent, str) and parent.strip():
+            hop = [parent.strip()]
+        else:
+            if is_review_cure_origin(task):
+                break
+            ids = current_pass_ids if first else None
+            if not is_review_cure(tasks, task, ids):
+                break
+            chain = review_cure_supersedes_chain(tasks, task, ids)
+            if not chain:
+                break
+            hop = [str(t.get("id")) for t in chain]
+        first = False
+        for mid in hop[:-1]:
+            if mid not in seen:
+                path.append(mid)
+        current = hop[-1]
+    if path[-1] != current:
+        # the cyclic/capped case: the id the walk stopped on is the root,
+        # as `root_cure_task_id` has always answered.
+        path.append(current)
+    return path
+
+
 def review_cure_root_id(tasks: list, task: dict,
                         current_pass_ids=None) -> str | None:
-    """PRD v0.42 A.2, the ONE predicate: the root cure task id `task`
-    descends from when it IS a cure, else `None`. A task is a cure when its
-    own `origin` is `review-cure`, or -- whatever its origin -- when its
-    `supersedes` chain reaches a review-cure task of the current pass
-    (`review_cure_supersedes_chain`). The id is that cure task followed to
-    its ultimate ancestor through `reopensCureTaskId` (`root_cure_task_id`).
-    """
-    if not isinstance(task, dict):
+    """PRD v0.42 A.2: the root cure task id `task` descends from when it IS
+    a cure (`is_review_cure`), else `None` -- the last id of
+    `review_cure_lineage_ids`."""
+    if not isinstance(task, dict) or not is_review_cure(
+            tasks, task, current_pass_ids):
         return None
-    if is_review_cure_origin(task):
-        return root_cure_task_id(tasks, str(task.get("id")),
-                                 current_pass_ids)
-    chain = review_cure_supersedes_chain(tasks, task, current_pass_ids)
-    if not chain:
-        return None
-    return root_cure_task_id(tasks, str(chain[-1].get("id")), current_pass_ids)
-
-
-def is_review_cure(tasks: list, task: dict, current_pass_ids=None) -> bool:
-    """PRD v0.42 A.2: `review_cure_root_id(...) is not None` -- the predicate
-    the worker prompt, the verify prompt, the outstanding-cure guard and the
-    confirmation matching all call, in place of the origin-only
-    `is_review_cure_origin`."""
-    return review_cure_root_id(tasks, task, current_pass_ids) is not None
+    tid = str(task.get("id"))
+    if not any(isinstance(t, dict) and t.get("id") == tid for t in tasks):
+        tasks = [*tasks, task]
+    return root_cure_task_id(tasks, tid, current_pass_ids)
 
 
 # A cure task built from a finding that carries no `cured_when` (a
@@ -8731,32 +8787,14 @@ def root_cure_task_id(tasks: list, task_id: str,
     only backward to an EARLIER pass's own task) can never spin forever;
     it stops the moment an id repeats.
 
-    PRD v0.42 A.2: a task that is not itself review-cure-origin but
-    replaces one (`review_cure_supersedes_chain`) has the cure it replaces as
-    its parent, resolved against `current_pass_ids` (`None` restricts
-    nothing) -- so a `reopens` naming a replacement reaches the root cure,
-    not a task that no longer carries the finding.
+    PRD v0.42 A.2: the walk is `review_cure_lineage_ids` -- a task that is
+    not itself review-cure-origin but is a cure (`is_review_cure`) has the
+    cure it replaces as its parent, the first link resolved against
+    `current_pass_ids` (`None` restricts nothing) and every later one
+    followed unrestricted -- so a `reopens` naming a replacement reaches
+    the root cure, not a task that no longer carries the finding.
     """
-    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
-    seen: set = set()
-    current = task_id
-    for _ in range(len(tasks) + 1):
-        if current in seen:
-            break
-        seen.add(current)
-        task = by_id.get(current)
-        if not isinstance(task, dict):
-            break
-        parent = task.get("reopensCureTaskId")
-        if not isinstance(parent, str) or not parent.strip():
-            if is_review_cure_origin(task):
-                break
-            chain = review_cure_supersedes_chain(tasks, task, current_pass_ids)
-            if not chain:
-                break
-            parent = str(chain[-1].get("id"))
-        current = parent.strip()
-    return current
+    return review_cure_lineage_ids(tasks, task_id, current_pass_ids)[-1]
 
 
 def review_early_verdict_path(run_root: Path) -> Path:

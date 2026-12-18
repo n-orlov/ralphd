@@ -334,3 +334,67 @@ def test_ancestry_from_an_earlier_pass_is_not_a_cure_of_the_current_pass(
         "cure-02-01"]
     worker, verify = _built(sup, stale)
     assert SECTION_HEADING not in worker and VERIFY_HEADING not in verify
+
+
+def _two_pass_run(tmp_path):
+    """Pass 1 granted cure `cure-01-01`; resolver insert 002 replaced it
+    (skipped, verify rejected it). Pass 2's confirmation review reopened the
+    finding naming 002, so pass 2's cure `cure-02-01` carries
+    `reopensCureTaskId: "002"`; resolver insert 003 replaced THAT, with
+    criteria of its own. Pass 2 is the current pass."""
+    hop1 = _resolver_replacement(
+        status="skipped", validationNotes="002 notes: 0x01 still lexes")
+    cure2 = {"id": "cure-02-01", "title": "reject leading zeros, reopened",
+             "status": "skipped",
+             "successCriteria": "pass-2 cured_when of the reopened finding",
+             "origin": state.TASK_ORIGIN_REVIEW_CURE,
+             "reopensCureTaskId": "002"}
+    hop2 = _resolver_replacement(
+        id="003", title="lex leading zeros once more",
+        successCriteria="binary literals starting 0b reject a leading zero",
+        supersedes=["cure-02-01"])
+    sup = _cure_run(tmp_path, [hop1, cure2, hop2],
+                    rejections=("pass-1 probe: 0o17 still lexes",))
+    state.record_cure_pass_lineage(
+        sup.run.root, approach=1, pre_cure_head="def",
+        findings_by_cure_task_id={"cure-02-01": {
+            "clause": "leading zero",
+            "curedWhen": "pass-2 cured_when of the reopened finding"}})
+    sup.run.emit(resolver_mod.REJECTED_EVENT, taskId="cure-02-01",
+                 attempt=1, reason="pass-2 probe: 0b01 still lexes")
+    return sup, hop2
+
+
+def test_a_replacement_of_a_later_pass_resolves_through_history_to_the_root(
+        tmp_path):
+    """The current-pass filter resolves only the first link (003 -> the
+    current pass's `cure-02-01`); the historical links after it
+    (`reopensCureTaskId` 002, 002's own `supersedes`) are followed
+    unrestricted, so the root is the original `cure-01-01`, not 002."""
+    sup, hop2 = _two_pass_run(tmp_path)
+    tasks = sup.run.read_tasks()["tasks"]
+    current = sup._current_pass_cure_ids()
+    assert current == frozenset({"cure-02-01"})
+
+    assert state.root_cure_task_id(tasks, "003", current) == "cure-01-01"
+    assert state.review_cure_lineage_ids(tasks, "003", current) == [
+        "003", "cure-02-01", "002", "cure-01-01"]
+    finding = {"severity": "blocking", "clause": "leading zero",
+               "evidence": "0b01 lexes", "reopens": "003"}
+    assert findings_mod.reopened_root_finding_ids(
+        [finding], tasks, current) == {"cure-01-01"}
+    assert findings_mod.confirmation_review_downgrade_candidates(
+        [finding], {"cure-02-01"}, tasks, current) == []
+
+    worker, verify = _built(sup, hop2)
+    for prompt in (worker, verify):
+        assert "binary literals starting 0b reject a leading zero" in prompt
+        assert "root cure task**: `cure-01-01`" in prompt
+        assert f"root `cured_when`**: {ROOT_CURED_WHEN}" in prompt
+        assert "root `cured_when`**: lex" not in prompt
+        # the probe history of the whole lineage, the root's included
+        assert "pass-1 probe: 0o17 still lexes" in prompt
+        assert "002 notes: 0x01 still lexes" in prompt
+        assert "pass-2 probe: 0b01 still lexes" in prompt
+    assert ("- **successCriteria**: binary literals starting 0b reject"
+            in worker)
