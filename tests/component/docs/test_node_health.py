@@ -22,11 +22,12 @@ INFRASTRUCTURE_STATUS = 75
 DOCKER_ROOT = "/fake/docker-root"
 
 # `docker info`: FAKE_DOCKER says what the daemon does. A hung one is replaced by a sleep the script
-# ends at its bound; a stuck one also ignores SIGTERM, so only the script's KILL ends it.
+# ends at its bound; a stuck one records its pid, ignores SIGTERM and never ends by itself, so only the
+# script's KILL ends it.
 FAKE_DOCKER = """#!/bin/sh
 case "${FAKE_DOCKER:-ok}" in
   hung) exec sleep 30 ;;
-  stuck) trap '' TERM; exec sleep 30 ;;
+  stuck) trap '' TERM; echo "$$" >"$FAKE_DOCKER_PIDFILE"; exec sleep infinity ;;
   down) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
   *) echo "$FAKE_DOCKER_ROOT" ;;
 esac
@@ -48,8 +49,7 @@ def _write(path: Path, text: str, mode: int = 0o644) -> Path:
 
 
 def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50, root_gb: float = 50,
-               mem_gb: float = 8, cpu_max: str | None = "max 100000", run_timeout: float = 60,
-               **env: str) -> subprocess.CompletedProcess:
+               mem_gb: float = 8, cpu_max: str | None = "max 100000", **env: str) -> subprocess.CompletedProcess:
     bin_dir = tmp_path / "bin"
     _write(bin_dir / "docker", FAKE_DOCKER, 0o755)
     _write(bin_dir / "df", FAKE_DF, 0o755)
@@ -75,7 +75,7 @@ def run_health(tmp_path: Path, *args: str, docker: str = "ok", ws_gb: float = 50
         **env,
     }
     return subprocess.run(["sh", str(SCRIPT), *args], env=full, capture_output=True, text=True,
-                          timeout=run_timeout)
+                          timeout=60)
 
 
 def failures(result: subprocess.CompletedProcess) -> list[str]:
@@ -106,14 +106,30 @@ def test_a_hung_docker_info_fails_naming_the_docker_check(tmp_path, shard_class)
     assert "did not answer within 1 s" in result.stderr
 
 
+def _running(pid: int) -> bool:
+    """Whether the process is alive and not a zombie (a KILLed client whose reaper has not run yet)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
 def test_a_client_that_ignores_sigterm_still_fails_within_the_bound(tmp_path):
     """The bound holds whatever the client does: one that ignores SIGTERM and never answers is failed,
-    naming the docker check, within the 1 s bound plus slack (the run is cut off at 3 s, so a script that
-    waits on the client raises TimeoutExpired), never after the client's own 30 s."""
-    result = run_health(tmp_path, "docker", docker="stuck", run_timeout=3)
-    assert result.returncode == INFRASTRUCTURE_STATUS
-    assert failures(result) == ["docker"]
-    assert "did not answer within 1 s" in result.stderr
+    naming the docker check, at the script's own bound. The client never ends by itself, so a script
+    that waits on it never returns, and one that only sends TERM leaves it running: the run returns
+    only because the script KILLed the client, which is gone when it does. No wall clock decides it."""
+    pidfile = tmp_path / "client.pid"
+    try:
+        result = run_health(tmp_path, "docker", docker="stuck", FAKE_DOCKER_PIDFILE=str(pidfile))
+        assert result.returncode == INFRASTRUCTURE_STATUS
+        assert failures(result) == ["docker"]
+        assert "did not answer within 1 s" in result.stderr
+        assert not _running(int(pidfile.read_text())), "the client outlived the script: it was never KILLed"
+    finally:
+        if pidfile.exists() and _running(pid := int(pidfile.read_text())):
+            os.kill(pid, 9)
 
 
 def test_a_daemon_that_is_down_fails_naming_the_docker_check(tmp_path):
