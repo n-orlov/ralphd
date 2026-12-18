@@ -451,8 +451,9 @@ ran are the markers of a node that failed before the tests (the health check, an
 missing junit, the bound) read, so a failing test that prints "pull access denied" stays a `test`. The lint lane
 writes no junit and is told so (`--kind lint`), so a lint finding is a `test`. When the node cannot run the
 classifier after a failure (the agent, its docker or its checkout is gone) the try is classed `infrastructure`
-with the case `classifier-unavailable`. A try that failed outside its block's body (on its node, or asking for
-one) is `infrastructure` with the case `agent-lost`.
+with the case `classifier-unavailable`. In the gate, a try that failed outside its block's body (on its node, or
+asking for one) is `infrastructure` with the case `agent-lost`; the mutation build tells such a try from a lost
+agent Jenkins confirmed (see "A node the mutation build keeps out").
 
 **Lost workers are classed from the evidence, never from the log's words.** For each test a dead worker was
 running, xdist writes a junit error whose whole text is `worker 'gwN' crashed while running '<nodeid>'`; a test's
@@ -1128,8 +1129,14 @@ that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a mem
 block that passes only on its second try is listed in the build's log with them.
 
 **A node the mutation build keeps out.** A node whose try failed `ci/node-health` (reason `health-check-failed`),
-whose agent was lost (`agent-lost`) or that could not even run the classifier afterwards joins the build's
-exclusion list (`excludedNodes`, `excludeNode`), once, with the stage and the first reason. Whether an agent was
+whose agent Jenkins confirmed lost (`agent-lost`) or that could not even run the classifier afterwards joins the
+build's exclusion list (`excludedNodes`, `excludeNode`), once, with the stage and the first reason. Only a node
+shown to be at fault is kept out. A try that failed outside its block's body (a checkout the upstream refused, a
+failed placement) without Jenkins judging its agent lost is `infrastructure` with reason `node-request-failed`: it
+runs again on another node, and its record names its own class and reason, but its node stays in the build's later
+requests. The classifier is not the try's body: an abort or a bound that ran out under it stays the abort of the try
+(recorded as `aborted`, never run again, no node excluded), and an agent lost under it is the lost agent of the
+block (`agent-lost`), not a node that could not run the classifier. Whether an agent was
 lost is Jenkins' own judgement: a node removed under a running block interrupts it the way an abort does, with a
 cause a sandboxed pipeline cannot read, so every node request runs inside `judgedAgentLoss`, where the `retry`
 step's `agent()` condition tells a removed node, an agent gone offline or a closed channel from an abort, a
@@ -1170,6 +1177,8 @@ login, the dependency-cache health check) hands a lost agent on, so the lost age
 `twoTries` puts each failed try in `failedTries` with its class and reason,
 whether or not the block ran again and whether or not the second try passed: the class is the classifier's
 (`infrastructure` or `test`), `infrastructure` with reason `agent-lost` for a try whose agent Jenkins lost,
+`infrastructure` with reason `node-request-failed` for a try that failed outside its body without a lost agent
+(its node stays in the build),
 `refused` for a request the tools refused, or `aborted` for an abort or a bound that ran out; `keptOutBlock`
 puts every failed try of Validate, Merge or the record there the same way: a lost agent as above, and any other
 failure with class `failed` (reason `block-failed`: the block failed on its node for a reason other than its

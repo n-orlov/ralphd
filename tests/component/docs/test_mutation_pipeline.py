@@ -387,6 +387,44 @@ def test_every_failed_try_is_recorded_with_its_class_and_a_refused_or_test_failu
         ("the cleanup not last", "onNode", "      cleanJobWorkspace()\n", ""),
     ]:
         assert cleanup_problems(_planted(text, function, old, new)) != [], name
+    # only a node shown to be at fault is kept out; an abort under the classifier stays an abort
+    assert fault_class_problems(text) == []
+    fault_code = _code_of(text)
+    outside = re.search(r"else if \(!failure\.cls\) \{\s*failure\.cls = 'infrastructure'\s*failure\.reason = '([^']+)'",
+                        _function(fault_code, "recordFailedTry")).group(1)
+    classes = _failure_classes()
+    # what each fault leaves in the audit (class, reason's case, whether its node is kept out): a checkout the
+    # upstream refused, a placement that failed and an ordinary error before the body are infrastructure, run again,
+    # and keep their own reason; a node Jenkins lost, one that failed its health check and one that could not run
+    # the classifier are node faults
+    outcomes = {
+        "checkout refused by the upstream": (outside, False),
+        "agent lost under the checkout or the classifier": (classes["lost"][1], True),
+        "health check failed": (classes["health"][1], True),
+        "classifier could not run": ("classifier-unavailable: the node could not run it (x)", True),
+        "classifier printed no class": ("classifier-unavailable: it printed no class ()", False),
+        "disk full": (classes["no-space"][1], False),
+        "test failure": (classes["test"][1], False),
+    }
+    for fault, (reason, kept) in outcomes.items():
+        assert node_fault(text, reason) is kept, fault
+    assert outside.startswith("node-request-failed:")
+    for name, function, old, new in [
+        ("a checkout the upstream refused taken for a lost agent", "recordFailedTry",
+         "failure.reason = 'node-request-failed: ", "failure.reason = 'agent-lost: "),
+        ("a checkout the upstream refused taken for a node's fault", "recordFailedTry",
+         "failure.reason = 'node-request-failed: ", "failure.reason = 'health-check-failed: "),
+        ("an abort under the classifier taken for a node that could not run it", "classifyFailure",
+         "    passOnAgentOrAbort(classifyErr)\n", ""),
+        ("the classifier's failures judged after the node was blamed", "classifyFailure",
+         "    passOnAgentOrAbort(classifyErr)\n    return [cls: 'infrastructure', reason: 'classifier-unavailable: the node could not run it ('",
+         "    return [cls: 'infrastructure', reason: 'classifier-unavailable: the node could not run it ('"),
+        ("an aborted try classified as a failure of its node", "classifiedTry",
+         "err.getClass().getSimpleName() != 'FlowInterruptedException'", "true"),
+        ("a lost agent under a helper judged after an abort", "passOnAgentOrAbort",
+         "  def lost = lostAgentIn(err)\n  if (lost != null) {\n    throw lost  // the agent is gone, not the helper's error: judgedAgentLoss takes it from here\n  }\n", ""),
+    ]:
+        assert fault_class_problems(_planted(text, function, old, new)) != [], name
     lost = {"stage": "hub-05", "attempt": "1", "node": "node-h", "retry": "node-i", "cls": "infrastructure",
             "error": "hudson.AbortException: ralphd agent-lost: Jenkins lost the agent of the node under the block "
                      "(org.jenkinsci.plugins.workflow.steps.FlowInterruptedException)",
@@ -1108,6 +1146,43 @@ def agent_loss_problems(text: str) -> list[str]:
     if "FlowInterruptedException" not in _function(code, "runsAgain") or \
             not re.search(r"error\(AGENT_LOST_MARK \+ [^\n]*'\)'\)", judged):
         problems.append("a lost agent is not run again on another node")
+    return problems
+
+
+def fault_class_problems(text: str) -> list[str]:
+    """Why a try could be classed, or its node kept out of the build, for something that is not its node's fault.
+    Only a node shown to be at fault joins the exclusion list (nodeFaultReason): one whose agent Jenkins
+    confirmed lost (judgedAgentLoss), one that failed ci/node-health, one that could not run the classifier.
+    A try that failed outside its body without Jenkins judging its agent lost (a checkout the upstream refused, a
+    placement) is `infrastructure`, run again, and keeps its own class and reason, but its node stays in the
+    build's later requests. The classifier is not the try's body: an abort or a bound that ran out under it
+    stays the abort of the try (recorded as `aborted`, never run again, no node excluded), and a lost agent under
+    it is the lost agent of the block (passOnAgentOrAbort), not a node that could not run the classifier."""
+    code = _code_of(text)
+    problems = []
+    record = _function(code, "recordFailedTry")
+    outside = re.search(r"else if \(!failure\.cls\) \{\s*failure\.cls = 'infrastructure'\s*failure\.reason = '([^']+)'", record)
+    if not outside:
+        problems.append("recordFailedTry does not class a try that failed outside its body as infrastructure")
+    else:
+        if node_fault(text, outside.group(1)):
+            problems.append(f"a try that failed outside its body ({outside.group(1)!r}) keeps its node out of the build, "
+                            "though nothing shows the node at fault")
+        if outside.group(1).startswith("agent-lost:"):
+            problems.append("a try that failed outside its body is recorded as a lost agent Jenkins did not judge lost")
+    classify = _function(code, "classifyFailure")
+    caught = classify.find("} catch (classifyErr) {")
+    handed = classify.find("passOnAgentOrAbort(classifyErr)", caught)
+    unavailable = classify.find("'classifier-unavailable: the node could not run it (", caught)
+    if not -1 < caught < handed < unavailable:
+        problems.append("classifyFailure takes a lost agent or an abort under the classifier for a node that could not "
+                        "run it: passOnAgentOrAbort(classifyErr) must come first in its catch")
+    tried = _function(code, "classifiedTry")
+    if "err.getClass().getSimpleName() != 'FlowInterruptedException'" not in tried:
+        problems.append("classifiedTry classifies an abort or a bound that ran out as a failure of the node")
+    handing = " ".join(_function(code, "passOnAgentOrAbort").split())
+    if not -1 < handing.find("lostAgentIn(err)") < handing.find("FlowInterruptedException") or "throw err" not in handing:
+        problems.append("passOnAgentOrAbort does not hand on a lost agent first and an abort or a bound second")
     return problems
 
 

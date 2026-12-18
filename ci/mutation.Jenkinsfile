@@ -700,13 +700,15 @@ def recordedTry(Map o, int attempt, Map held, Map failure, Closure beforeRecord,
   }
 }
 
-// One failed try on the record (failedTries), with its class and reason: the classifier's (a try that failed
-// outside its body, on its node or asking for one, was never classified: the node or the request failed, which
-// is infrastructure), `agent-lost` (infrastructure, run again) for a try whose agent Jenkins lost (judgedAgentLoss:
-// a node removed under it is interrupted, which would otherwise look like an abort), `refused` for a request the
-// tools refused (exit status 2) and `aborted` for an abort or a bound that ran out, neither of which is run again.
-// The entry is returned: a second try that passes sets its retry. A node that failed its health check or lost its
-// agent joins the exclusion list.
+// One failed try on the record (failedTries), with its class and reason: the classifier's, `agent-lost`
+// (infrastructure, run again) for a try whose agent Jenkins lost (judgedAgentLoss: a node removed under it is
+// interrupted, which would otherwise look like an abort), `refused` for a request the tools refused (exit status 2)
+// and `aborted` for an abort or a bound that ran out, neither of which is run again, and, for a try that failed
+// outside its body (on its node, or asking for one: a checkout the upstream refused, a placement), which was never
+// classified and whose agent Jenkins did not judge lost, `node-request-failed` (infrastructure, run again): a
+// failure whose node is not shown to be at fault, so it does not keep that node out of the build's later requests.
+// The entry is returned: a second try that passes sets its retry. Only a node that failed its health check, lost
+// its agent (confirmed by Jenkins) or could not run the classifier joins the exclusion list (excludeNode).
 def recordFailedTry(Map o, int attempt, String node, Map failure, err) {
   if (agentLost(err)) {
     failure.cls = 'infrastructure'
@@ -719,7 +721,7 @@ def recordFailedTry(Map o, int attempt, String node, Map failure, err) {
     failure.reason = 'request-refused: the tools refused the request (exit status 2), which fails the same way on every node'
   } else if (!failure.cls) {
     failure.cls = 'infrastructure'
-    failure.reason = 'agent-lost: the try failed outside its body, on its node or asking for one'
+    failure.reason = 'node-request-failed: the try failed outside its body, on its node or asking for one'
   }
   def entry = [stage: o.name, attempt: attempt, node: failure.node ?: node, retry: '', error: firstErrorLine(err),
                cls: failure.cls, reason: failure.reason]
@@ -747,7 +749,10 @@ def classifiedTry(Map o, String label, Closure body, Map failure) {
 
 // [cls:, reason:] of the failed try that just ended on this node, from ci/failure_class.py (in a throwaway
 // container of PY_IMAGE, as the other tool steps run): the step's exit status, the log the lane kept and Jenkins'
-// own error text. A node that cannot run the classifier after a failure is itself infrastructure.
+// own error text. A node that cannot run the classifier after a failure is itself infrastructure. The classifier is
+// not the try's body: a lost agent under it is the lost agent of the block (passOnAgentOrAbort hands it on, so it is
+// recorded as `agent-lost`), and an abort or a bound that ran out under it is the abort of the try, which is recorded
+// as `aborted` and is never taken for a node that could not run the classifier, which would keep the node out.
 def classifyFailure(err) {
   try {
     def text = '' + err
@@ -768,6 +773,7 @@ def classifyFailure(err) {
     }
     return [cls: 'infrastructure', reason: 'classifier-unavailable: it printed no class (' + firstErrorLine(out) + ')']
   } catch (classifyErr) {
+    passOnAgentOrAbort(classifyErr)
     return [cls: 'infrastructure', reason: 'classifier-unavailable: the node could not run it (' + firstErrorLine(classifyErr) + ')']
   }
 }
