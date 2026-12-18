@@ -34,9 +34,14 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
                           `mutation.py: infrastructure failure` line, such as the memory-stall watchdog's) and no
                           test case failed
 
+When no test case failed and the log holds a shard's stop line, the last one (the shard prints it as it exits) names
+the cause, and that cause alone decides between disk-budget-exceeded, no-space, environment-error and
+shard-infrastructure (`shard_stop`): a failed case's assertion that quotes a different error never changes it.
+
 Everything else is `test`: `test-timeout` (a test ran past `--timeout`: a `test-timeout` evidence record, a failed
 test case whose message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.`, or, only in a try that left
-no session evidence, the whole `+++ Timeout +++` line pytest-timeout's thread method writes around its stack dump), `test-crash` (an xdist
+no session evidence and no failed case other than an xdist crash record, the whole `+++ Timeout +++` line
+pytest-timeout's thread method writes around its stack dump: beside an ordinary failed case it is that case's text), `test-crash` (an xdist
 worker died while running a test and nothing says the node lost it), `test-failure` (any other failure, including a
 test failure whose output happens to mention a pull, a wheelhouse or a crashed worker, a collection error, which
 pytest writes to the junit as a failed case, and a failing lint lane, which writes no junit by design). The order below is the rule: a
@@ -245,6 +250,33 @@ def _hit(text: str, markers: Sequence[str]) -> str:
     return next((m for m in markers if m in text), "")
 
 
+# The cause a mutation shard's own stop line names right after its marker (ci/mutation.py: its disk stop, then the
+# words of ENVIRONMENT_ERRNOS), longest first, and the case each one is. Any other cause (a memory stall) is
+# `shard-infrastructure`.
+SHARD_CAUSES = (
+    ("disk budget exceeded", "disk-budget-exceeded", "the shard stopped for its disk"),
+    ("no space left on device (disk quota exceeded)", "environment-error", "the node's storage failed under the step"),
+    ("no space left on device", "no-space", "the node's disk filled under the step"),
+    ("input/output error", "environment-error", "the node's storage failed under the step"),
+    ("read-only file system", "environment-error", "the node's storage failed under the step"),
+    ("too many open files in the system", "environment-error", "the node's storage failed under the step"),
+)
+
+
+def shard_stop(text: str) -> tuple[str, str] | None:
+    """(case, detail) of the last `mutation.py: infrastructure failure: <cause>` line in the text, or None. The shard
+    prints it once, as it exits, so the last one is its own; the case comes from the cause that line names."""
+    marker = SHARD_INFRASTRUCTURE[0]
+    line = next((line.strip() for line in reversed(text.splitlines()) if marker in line), "")
+    if not line:
+        return None
+    cause = line.split(marker, 1)[1].lstrip(" :").lower()
+    for words, case, detail in SHARD_CAUSES:
+        if cause.startswith(words):
+            return case, f"{detail} ({line!r})"
+    return "shard-infrastructure", f"the shard stopped on an infrastructure failure of its node ({line!r})"
+
+
 def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: str = "shard",
              bound: bool = False, max_worker_restart: int = MAX_WORKER_RESTART,
              node_judged: bool = False) -> tuple[str, str]:
@@ -280,7 +312,10 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
                     f"({', '.join(sorted(set(junit.timed_out))[:3])})")
     # Only a try with no session evidence (no junit, or a lane that did not load the plugin) is read for the title
     # pytest-timeout's thread method writes: with evidence, the plugin's records are the whole account of timeouts.
-    if evidence is None:
+    # A whole title line is pytest-timeout's only when it took its pytest down with it: a worker (xdist's crash record)
+    # or the process (no junit, or none with a failed case). Beside a failed case that is neither, it is the case's
+    # own text (a fixture, a diff the test printed), and the case is reported as what it is, below.
+    if evidence is None and (junit.crashed or not junit.failed):
         title = TIMEOUT_TITLE.search(log)
         if title:
             return test("test-timeout", f"a test ran past --timeout (pytest-timeout's line {title[0].strip()!r})")
@@ -317,8 +352,15 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     if down > max_worker_restart:
         return infra("xdist-worker-crash", f"{down} xdist workers went down running no test, more than "
                      f"--max-worker-restart={max_worker_restart} allows")
-    # No test case failed: the node's disk running out is the node's fault (a test case that failed with the same
-    # words in its message was a test failure above, and never reaches here).
+    # No test case failed. A mutation shard that stopped on its node names the cause itself, in its own last line
+    # (`mutation.py: infrastructure failure: <cause>: ...`, printed as it exits, after everything its tests wrote): that
+    # line decides the case, never another line of the log that quotes a different error (a test's assertion text).
+    stopped = shard_stop(seen)
+    if stopped:
+        case, detail = stopped
+        return infra(case, detail)
+    # Otherwise the node's disk running out is the node's fault (a test case that failed with the same words in its
+    # message was a test failure above, and never reaches here).
     hit = _hit(seen, DISK_BUDGET)
     if hit:
         return infra("disk-budget-exceeded", f"the shard stopped for its disk ({hit.strip()!r})")
@@ -328,10 +370,6 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
     hit = _hit(seen, ENVIRONMENT_ERROR)
     if hit:
         return infra("environment-error", f"the node's storage failed under the step ({hit.strip()!r})")
-    hit = _hit(seen, SHARD_INFRASTRUCTURE)
-    if hit:
-        stopped = next((line.strip() for line in seen.splitlines() if hit in line), hit)
-        return infra("shard-infrastructure", f"the shard stopped on an infrastructure failure of its node ({stopped!r})")
     # Before any test ran, the node's own faults are looked for.
     if not ran:
         if (status == HEALTH_STATUS and not node_judged) or _hit(seen, HEALTH):

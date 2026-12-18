@@ -401,11 +401,11 @@ tool steps do. The cases:
 | `infrastructure` | `xdist-worker-crash` | more xdist workers were lost than `--max-worker-restart` allows (2 in every lane), from more independent causes than the limit, and no test ran past `--timeout`: each different test a worker died under counts once and each worker lost holding no test counts once, and no `test-timeout` record was left. Read from the plugin's `summary` record in the junit (see below) |
 | `infrastructure` | `no-junit` | the try ended with no junit at all, or none that parses, or none with a test case, whatever its log says: pytest that never started (a conftest that does not import, an option it refuses, an internal error) writes no junit either, so that try runs once more on another node and fails there again |
 | `infrastructure` | `bound-before-tests` | the stage bound fired and no test case had run |
-| `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (its `disk budget exceeded` line, see "The mutation job"), or its disk check failed before it started, and no test case failed |
+| `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (the cause its own stop line names: `disk budget exceeded`, see "The mutation job"), or its disk check failed before it started, and no test case failed |
 | `infrastructure` | `no-space` | the log says `No space left on device` and no test case failed: the node's disk filled under the step (a result or coverage file that could not be written). A test case that failed with those words in its message (an assertion that quotes them) is a `test-failure`, whatever the log says |
 | `infrastructure` | `environment-error` | the log names another environment error (`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no test case failed: the node's storage failed under the step. A test case that failed with those words in its message is a `test-failure` |
-| `infrastructure` | `shard-infrastructure` | a mutation shard stopped on another infrastructure failure of its node (its `mutation.py: infrastructure failure` line, such as the memory-stall watchdog's) and no test case failed |
-| `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or a failed test case whose junit message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.` (its `signal` method), or, only when the try left no session evidence (no junit, as when a thread-method timeout ends a run without xdist, or a lane that did not load the plugin), a log line that is wholly pytest-timeout's `+++ Timeout +++` title around its stack dump. Where the junit holds the session's evidence the log is not read for timeouts at all: a warning or a test's output that quotes `+ Timeout +` or `from pytest-timeout` never keeps workers the node lost past the limit from being `infrastructure` |
+| `infrastructure` | `shard-infrastructure` | a mutation shard stopped on another infrastructure failure of its node (its `mutation.py: infrastructure failure` line, such as the memory-stall watchdog's) and no test case failed. When no test case failed and the log holds that stop line, the last one (the shard prints it as it exits, after everything its tests wrote) decides the case from the cause it names first: `disk budget exceeded` is `disk-budget-exceeded`, `no space left on device` is `no-space`, the other environment errors' words are `environment-error`, anything else `shard-infrastructure`; another line of the log that quotes a different error (a failed case's assertion) never changes it |
+| `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or a failed test case whose junit message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.` (its `signal` method), or, only when the try left no session evidence (no junit, as when a thread-method timeout ends a run without xdist, or a lane that did not load the plugin), a log line that is wholly pytest-timeout's `+++ Timeout +++` title around its stack dump, unless the junit holds a failed test case that is not an xdist crash record: the title is pytest-timeout's only where it took its pytest down (no junit) or its worker (a crash record), so beside an ordinary failed case it is that case's own text (a transcript it compared, what it printed, its message printed whole by the short test summary on CI) and the try is that case's `test-failure`. Where the junit holds the session's evidence the log is not read for timeouts at all: a warning or a test's output that quotes `+ Timeout +` or `from pytest-timeout` never keeps workers the node lost past the limit from being `infrastructure` |
 | `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
 | `test` | `test-failure` | everything else: a failed assertion, a collection error (pytest writes it to the junit as a failed case), a failing lint lane, a step that failed after the tests ran |
 
@@ -1114,7 +1114,7 @@ what it holds:
   `OSError`, its errno and `strerror`, to `clean-junit.xml.evidence.jsonl` before pytest renders anything. The
   machine failed the pass when one of those is an `OSError` of the environment errnos with the C library's own words;
   an assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5] Input/output error`, on one
-  line or many, is the test's failure, and so is a test's fake `OSError` with words of its own. Its junit is read as XML
+  line or many, is the test's failure, and so is a test's fake `OSError` with words of its own. One residual is accepted: a forged machine-error line in a failed test's own assertion or message text may still be read as infrastructure evidence. Its junit is read as XML
   (`junit_failures`) for the case ids and their messages only, which are never read for an errno. The evidence file
   exists once pytest started: pytest's failure reports in the output are not read at all then (only a program's
   diagnostic printed outside them or in a `Captured` section is), and a child that died before pytest ran has no
@@ -1143,7 +1143,10 @@ what it holds:
 on device` and no failed test case as `infrastructure` / `no-space`, and a log with another environment error
 (`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no
 failed test case as `infrastructure` / `environment-error`; a test case that failed with those words in its
-message is still a `test-failure`.
+message is still a `test-failure`. A shard that stopped prints one stop line as it exits, after everything its
+tests wrote, and the last such line decides the case by the cause it names (`input/output error` is
+`environment-error` and `no space left on device` is `no-space`), so the audit reason of a clean pass the machine's
+I/O error stopped is `environment-error` even when another failed case's assertion quotes a full disk.
 
 The mutation job classifies a failed try on its node, as the gate does (`ci/failure_class.py`, through
 `ci/jenkins-step.sh`; the lane's log is in `.tries`), and runs a failed first try once more on another agent
@@ -1151,8 +1154,9 @@ unless it is a test failure, except a node block that fails because the tools re
 2), which fails the same way on every node. A shard that exits 3 (its clean pass had failed test cases) is given
 the pass's junit (`.lanes/*/src/mutation/*/clean-junit.xml`, the lane's own tree), so it is a `test` / `test-failure`
 whose reason names the failed cases and what each said (`N of M test cases failed (<case> - <message>; ...)`),
-whatever the assertions or their messages quote: it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
-that reason. The junit is given for that status only: a clean pass that ended by a full disk exits 75 and stays
+whatever the assertions or their messages quote (a whole `+++ Timeout +++` line in a case's own text included, which
+is that case's, not pytest-timeout's): it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
+that reason. One residual is accepted: a forged machine-error line in a failed test's own assertion or message text may still be read as infrastructure evidence. The junit is given for that status only: a clean pass that ended by a full disk exits 75 and stays
 `infrastructure`. An abort is never retried. The `ralphd retry:` line names the node
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
 block that passes only on its second try is listed in the build's log with them.

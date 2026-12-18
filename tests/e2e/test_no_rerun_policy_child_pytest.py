@@ -21,6 +21,7 @@ import errno
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -145,6 +146,7 @@ CASES = [
 # or pytest.fail message, an exception's later message lines, a diff); an error the test raised, or a program's
 # diagnostic in what it printed, does: the node's, run again on another node.
 _EIO, _NOSPACE, _ROFS = (os.strerror(n) for n in (errno.EIO, errno.ENOSPC, errno.EROFS))
+_TITLE = "+" * 35 + " Timeout " + "+" * 35  # pytest-timeout's thread-method title line
 CLEAN_PASS_BODIES = {
     "a plain assertion": ("    assert 1 == 2\n", "test", "test-failure", ["test_case - assert 1 == 2"]),
     "a multi-line assertion message quoting an I/O error": (
@@ -205,6 +207,32 @@ CLEAN_PASS_BODIES = {
     "a program's I/O error in the test's captured stderr": (
         f"    sys.stderr.write(\"dd: error writing '/dev/full': {_EIO}\\n\")\n    assert 1 == 0, 'dd failed'\n",
         "infrastructure", "environment-error", []),
+    # a whole `+++ Timeout +++` line in a failed case's own text (its message, printed whole by pytest's short test
+    # summary on CI, or what it printed) is the case's, not pytest-timeout's: the reason names the case and its message
+    "pytest.fail comparing a transcript that holds pytest-timeout's title": (
+        f"    transcript = 'collected 1 item\\n{_TITLE}\\nstack of test_slow'\n"
+        "    pytest.fail('transcript differs:\\n' + transcript)\n",
+        "test", "test-failure", ["test_case - Failed: transcript differs:"]),
+    "an assertion subclass whose message holds pytest-timeout's title": (
+        f"    raise ManifestMismatch('golden log differs:\\n{_TITLE}')\n",
+        "test", "test-failure", ["test_case - test_fixture.ManifestMismatch: golden log differs:"]),
+    "an assertion after the test printed pytest-timeout's title": (
+        f"    print('{_TITLE}')\n    assert 1 == 2\n",
+        "test", "test-failure", ["test_case - assert 1 == 2"]),
+    # the shard's own stop line names the cause it found in what the pass raised: another failed case quoting a
+    # different error in its assertion never changes the audit reason
+    "the machine's EIO beside another case's assertion quoting a full disk": (
+        "    raise OSError(errno.EIO, os.strerror(errno.EIO), 'state.json')\n\n\n"
+        f"def test_other():\n    assert False, 'expected OSError: [Errno 28] {_NOSPACE}'\n",
+        "infrastructure", "environment-error", ["input/output error"]),
+    "the machine's ENOSPC beside another case's assertion quoting an I/O error": (
+        "    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), 'state.json')\n\n\n"
+        f"def test_other():\n    assert False, 'tool said: {_EIO}'\n",
+        "infrastructure", "no-space", ["no space left on device"]),
+    "the machine's read-only file system beside another case's pytest.fail quoting a full disk": (
+        "    raise OSError(errno.EROFS, os.strerror(errno.EROFS), 'state.json')\n\n\n"
+        f"def test_other():\n    pytest.fail('tar: x: Cannot write: {_NOSPACE}')\n",
+        "infrastructure", "environment-error", ["read-only file system"]),
 }
 CLEAN_PASS_ROW = "fail-once, unmarked"
 
@@ -221,7 +249,7 @@ def _pipeline():
 
 
 def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str,
-                     covering: str = "test_case") -> tuple[int, Path]:
+                     covering: str | None = None) -> tuple[int, Path]:
     """`ci/mutation.py shard` over a lane whose one covering test is `body`, in a planted module of its own root: the
     clean pass is the shard's own, a real pytest. Returns the shard's status and the node's workspace (its lane log
     in .tries, its tree in .lanes/<lane>/src, where the Jenkinsfile's classifier finds the pass's junit)."""
@@ -240,7 +268,8 @@ def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str,
                 "function": "x_cost", "line": i, "string_literal": False} for i in range(1, 3)]
     (out / "manifest.json").write_text(json.dumps({"area": "spend", "mutants": mutants}))
     (out / "mutants" / "mutmut-stats.json").write_text(json.dumps({
-        "tests_by_mangled_function_name": {"ralphd.engine.pricing.x_cost": [f"tests/unit/test_fixture.py::{covering}"]},
+        "tests_by_mangled_function_name": {"ralphd.engine.pricing.x_cost": [
+            f"tests/unit/test_fixture.py::{name}" for name in ([covering] if covering else _tests_of(body))]},
         "duration_by_test": {}, "stats_time": 0}))
     monkeypatch.setattr(mutation, "shard_memory", lambda: (8 * 2**30, "MemAvailable"))
     monkeypatch.setattr(mutation.shutil, "disk_usage", lambda path: type("Usage", (), {"free": 500 * 2**30})())
@@ -251,6 +280,11 @@ def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str,
     (ws / ".tries").mkdir()
     (ws / ".tries" / "mutation-spend-01.log").write_text(seen.out + seen.err)
     return status, ws
+
+
+def _tests_of(body: str) -> list[str]:
+    """The covering tests of a body: `test_case`, and each further test function the body defines after it."""
+    return ["test_case", *re.findall(r"^def (test_\w+)\(", body, re.MULTILINE)]
 
 
 def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys):
@@ -273,12 +307,14 @@ def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp
         if cls == "test":
             assert status == pipeline.mutation.CLEAN_PASS_FAILED_EXIT, (name, status, line)
             assert (got["cls"], got["excluded"], got["runs_again"]) == ("test", False, False), (name, got)
-            assert got["reason"].startswith("test-failure: 1 of 1 test cases failed ("), (name, got["reason"])
+            n = len(_tests_of(body))
+            assert got["reason"].startswith(f"test-failure: {n} of {n} test cases failed ("), (name, got["reason"])
             assert all(piece in got["reason"] for piece in says), (name, got["reason"])
             assert ("[Errno" in "".join(says) or "[Errno" not in got["reason"]) and got["next_request_takes_node"], (name, got)
         else:
             assert status == pipeline.mutation.INFRASTRUCTURE_EXIT, (name, status, line)
             assert (got["cls"], got["reason"].split(":")[0], got["runs_again"]) == (cls, reason, True), (name, got)
+            assert all(piece in got["reason"].lower() for piece in says), (name, got["reason"])
 
 
 def check_a_clean_pass_pytest_refused_is_a_refused_request_whatever_the_body_quotes(tmp_path_factory, monkeypatch, capsys):
