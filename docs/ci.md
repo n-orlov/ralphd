@@ -1148,9 +1148,13 @@ tests wrote, and the last such line decides the case by the cause it names (`inp
 `environment-error` and `no space left on device` is `no-space`), so the audit reason of a clean pass the machine's
 I/O error stopped is `environment-error` even when another failed case's assertion quotes a full disk. A shard
 that exits 75 with that line is classed by it before its log is read for anything else, so a whole `+++ Timeout
-+++` title or xdist's `[gwN] node down` lines that another case printed, compared or quoted never make the stop a
-`test-timeout` or an `xdist-worker-crash`: a genuinely full disk beside them is `infrastructure` / `no-space`, run
-again on another node, with that reason in `retried.tsv` and in the build's summary alike.
++++` title or xdist's `[gwN] node down` lines that another case printed or compared are not read ahead of it: a
+genuinely full disk beside them is `infrastructure` / `no-space`, run again on another node, with that reason in
+`retried.tsv` and in the build's summary alike. Two residuals are accepted: (a) a failed case's own quoted text (a
+`+++ Timeout +++` banner, an errno line, a `FAILED` line, a saved transcript) may change the subclass inside `test`
+(`test-timeout` or `test-failure`), while the try stays `test`, is not run again and keeps no node out; (b) in a pass
+that genuinely stops on infrastructure (its own stop line, exit 75), a quoted test banner in another failed case may
+win over the stop line.
 
 The mutation job classifies a failed try on its node, as the gate does (`ci/failure_class.py`, through
 `ci/jenkins-step.sh`; the lane's log is in `.tries`), and runs a failed first try once more on another agent
@@ -1158,10 +1162,9 @@ unless it is a test failure, except a node block that fails because the tools re
 2), which fails the same way on every node. A shard that exits 3 (its clean pass had failed test cases) is given
 the pass's junit (`.lanes/*/src/mutation/*/clean-junit.xml`, the lane's own tree), so it is a `test` / `test-failure`
 whose reason names the failed cases and what each said (`N of M test cases failed (<case> - <message>; ...)`),
-whatever the assertions or their messages quote (a whole `+++ Timeout +++` line in a case's own text included, which
-is that case's, not pytest-timeout's): it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
+from the failed cases' own results, not from what their messages quote (the accepted residuals are named above): it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
 that reason. One residual is accepted: a forged machine-error line in a failed test's own assertion or message text may still be read as infrastructure evidence. The junit is given for that status only: a clean pass that ended by a full disk exits 75 and stays
-`infrastructure`, with the case its own stop line names, whatever a test printed or quoted beside it. An abort is never retried. The `ralphd retry:` line names the node
+`infrastructure`, with the case its own stop line names (residual (b) above is the one exception). An abort is never retried. The `ralphd retry:` line names the node
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
 block that passes only on its second try is listed in the build's log with them.
 

@@ -967,7 +967,13 @@ only there is listed as retried in the CI summary and on the build page
 `tests/e2e/test_no_rerun_policy_child_pytest.py` pins that through pytester: a planted failing node
 runs once and carries no `flaky` marker, whatever other markers it has, and
 `tests/component/docs/test_no_rerun_policy.py` reads the config and the shared conftest for any
-rerun setting. In Allure a node therefore has one result and none is
+rerun setting. The mutation job's failing clean pass is held to the same rule by that module's plain unmarked row,
+which is a `docker` node of the gate: the shard's real pytest fails a planted case, and the Jenkinsfile's own code
+(`shardBranch`, so `twoTries` and `classifyFailure`, then `reportRetries`) runs as Groovy in a container of the pinned
+Groovy image, with only Jenkins' steps stubbed (`tests/data/mutation_jenkinsfile/`) and the classifier step answered
+by `ci/failure_class.py` itself. A failed case is class `test` with its case and reason in `retried.tsv`, in the log
+and in the summary the build page shows, run once and keeping no node out; the machine's own failure is run again on
+the other node; the tool's refusal (status 2) is `refused` and not run again. In Allure a node therefore has one result and none is
 flaky (`tests/e2e/test_no_rerun_allure_results.py`, and its `docker` sibling
 `tests/e2e/test_no_rerun_allure_report_docker.py` over the pinned report generator).
 

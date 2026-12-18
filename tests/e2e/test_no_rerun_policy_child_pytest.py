@@ -11,9 +11,16 @@ has it installed.
 CI's one retry of a whole node block on another agent (the Jenkinsfile's twoTries) is not a test rerun:
 it runs a stage's whole session again on another agent, and a stage that passes only there is reported as
 retried in the CI summary and on the build page (tests/component/docs/test_jenkinsfile_gate_guard.py).
-The mutation job does not run a failing test again either: the plain unmarked row also plants failing tests as a
-mutation shard's covering tests, and its real clean pass (pytest, the shard command of ci/mutation.py) goes through
-the shipped classifier and the Jenkinsfile's retry and audit path (`CLEAN_PASS_BODIES`).
+The mutation job does not run a failing test again either: a shard's failing clean pass (a real pytest, the shard
+command of ci/mutation.py) goes through the shipped classifier and the Jenkinsfile's own twoTries and reportRetries,
+run as Groovy (`check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it`, below). A failing clean pass
+is the plain unmarked row's: the pass itself is the shard's own real pytest; the Jenkinsfile's own code (everything
+before its `pipeline {`) runs as Groovy in a throwaway container of a pinned Groovy image, its `shardBranch` (so
+`twoTries`, `classifiedTry` and `classifyFailure`) with the failed lane step and `reportRetries` after it, with only
+Jenkins' steps stubbed (`tests/data/mutation_jenkinsfile/stubs.groovy`: node placement, a shell step, a file written,
+a summary added). The shell step of the classifier goes to this module, which runs `ci/failure_class.py` with the
+arguments the Jenkinsfile built, in the workspace of the pass. What is asserted is what the Groovy put on record:
+retried.tsv, the build's log and the summary the build page shows, the nodes it asked for, the nodes it excluded.
 """
 from __future__ import annotations
 
@@ -23,16 +30,22 @@ import importlib.util
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from tests.event_wait import scaled
 
 pytest_plugins = ["pytester"]
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = pytest.mark.gate
 
 REPO = Path(__file__).resolve().parent.parent.parent
+GROOVY_DIR = REPO / "tests" / "data" / "mutation_jenkinsfile"
+# the Groovy runtime of the harness, by digest (an index of both architectures the agents run)
+GROOVY_IMAGE = "groovy:4.0-jdk17@sha256:ce82753885385c54319fb6375a278e5740c3c15de13fc0102e304afaa0daca79"
 
 _TRACKED_BODY = (
     "    marker = Path('attempts.txt')\n"
@@ -139,6 +152,9 @@ CASES = [
     ("a plain unmarked node in a class is never rerun",
      dict(needed=1, in_class=True), []),
 ]
+
+
+CLEAN_PASS_ROW = "fail-once, unmarked"
 
 
 # The mutation job's clean pass over a shard's covering tests, each body below a planted failing test of its own: what
@@ -256,26 +272,30 @@ CLEAN_PASS_BODIES = {
         "    assert 1 == 2\n",
         "infrastructure", "environment-error", ["input/output error"]),
 }
-CLEAN_PASS_ROW = "fail-once, unmarked"
 
 
-def _pipeline():
-    """tests/component/docs/test_mutation_pipeline.py's model of the mutation Jenkinsfile's audit (failed_try_audit)
-    and of its classifyFailure call (_classifier_line), with ci/mutation.py as that module loads it."""
-    path = REPO / "tests" / "component" / "docs" / "test_mutation_pipeline.py"
-    spec = importlib.util.spec_from_file_location("mutation_pipeline_model", path)
+def _mutation():
+    """ci/mutation.py, as the shard's own `main`."""
+    spec = importlib.util.spec_from_file_location("mutation_for_clean_pass", REPO / "ci" / "mutation.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str,
+def _failure_class():
+    spec = importlib.util.spec_from_file_location("failure_class_for_clean_pass", REPO / "ci" / "failure_class.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _real_clean_pass(mutation, where: Path, monkeypatch, capsys, body: str,
                      covering: str | None = None) -> tuple[int, Path]:
     """`ci/mutation.py shard` over a lane whose one covering test is `body`, in a planted module of its own root: the
     clean pass is the shard's own, a real pytest. Returns the shard's status and the node's workspace (its lane log
     in .tries, its tree in .lanes/<lane>/src, where the Jenkinsfile's classifier finds the pass's junit)."""
-    mutation = pipeline.mutation
     root, ws = where / "repo", where / "ws"
     (root / "tests" / "unit").mkdir(parents=True)
     (root / "tests" / "data" / "layers").mkdir(parents=True)  # the shard reads its areas from the root's table
@@ -309,54 +329,158 @@ def _tests_of(body: str) -> list[str]:
     return ["test_case", *re.findall(r"^def (test_\w+)\(", body, re.MULTILINE)]
 
 
+def _classifier_argv(script: str) -> list[str]:
+    """The arguments of `ci/failure_class.py` in the shell step the Jenkinsfile's classifyFailure ran."""
+    words = shlex.split(script)
+    at = words.index("ci/failure_class.py")
+    return words[at + 1:]
+
+
+def _run_groovy(scenarios: list[dict], workspaces: dict[str, Path], tmp_path: Path, monkeypatch, capsys) -> dict[str, dict]:
+    """The Jenkinsfile's code over each scenario, in one container of the Groovy image: its results by scenario id.
+    The container gets the files by `docker cp` (a path of this process is no path of the daemon's host), and asks
+    this process, one line each way, to run the classifier of every shell step that names it."""
+    work = tmp_path / "groovy"
+    work.mkdir()
+    jenkinsfile = (REPO / "ci" / "mutation.Jenkinsfile").read_text()
+    (work / "Jenkinsfile").write_text(jenkinsfile)
+    for name in ("stubs.groovy", "run.groovy"):
+        (work / name).write_text((GROOVY_DIR / name).read_text())
+    (work / "scenarios.json").write_text(json.dumps(scenarios))
+    labels = ["--label", "ralphd.role=sibling"]
+    if os.environ.get("RALPHD_RUN_ID"):
+        labels += ["--label", f"ralphd.run={os.environ['RALPHD_RUN_ID']}"]
+    made = subprocess.run(
+        ["docker", "create", "-i", "--network", "none", "-e", "HOME=/tmp", *labels, GROOVY_IMAGE,
+         "groovy", "/p/run.groovy", "/p/Jenkinsfile", "/p/stubs.groovy", "/p/scenarios.json"],
+        capture_output=True, text=True, timeout=scaled(900))
+    assert made.returncode == 0, made.stderr
+    container = made.stdout.strip().splitlines()[-1]
+    fc = _failure_class()
+    results: dict[str, dict] = {}
+    seen: list[str] = []
+    try:
+        copied = subprocess.run(["docker", "cp", str(work), f"{container}:/p"], capture_output=True, text=True,
+                                timeout=scaled(120))
+        assert copied.returncode == 0, copied.stderr
+        proc = subprocess.Popen(["docker", "start", "-a", "-i", container], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        for line in proc.stdout:
+            kind, _, payload = line.rstrip("\n").partition("\t")
+            if kind == "CLASSIFY":
+                ask = json.loads(payload)
+                ws = workspaces[ask["id"]]
+                for path, text in ask["files"].items():
+                    if path.startswith(".tries/"):
+                        (ws / path).write_text(text)
+                monkeypatch.chdir(ws)
+                capsys.readouterr()
+                assert fc.main(_classifier_argv(ask["script"])) == 0, ask
+                proc.stdin.write(json.dumps(capsys.readouterr().out) + "\n")
+                proc.stdin.flush()
+            elif kind == "RESULT":
+                found = json.loads(payload)
+                results[found["id"]] = found
+            else:
+                seen.append(line.rstrip("\n"))
+        assert proc.wait() == 0, "\n".join(seen[-40:])
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True, text=True, timeout=scaled(60))
+    assert seen[-1:] == ["DONE"], "\n".join(seen[-40:])
+    assert sorted(results) == sorted(s["id"] for s in scenarios), seen
+    return results
+
+
+def _shard_nodes(result: dict) -> list[str]:
+    """The nodes the shard's own requests were placed on, in order (the record's node requests ask for the agent label)."""
+    return [p["node"] for p in result["placed"] if "mutation-class" in p["label"]]
+
+
+def _record(result: dict) -> tuple[list[str], list[str]]:
+    """The failed try on the record of one scenario: its retried.tsv row's fields, and the log's lines."""
+    rows = [line.split("\t") for line in result["tsv"].splitlines()]
+    assert len(rows) == 1, (result["id"], result["tsv"])
+    log = [line for entry in result["log"] for line in entry.splitlines()]
+    return rows[0], log
+
+
 def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys):
-    pipeline = _pipeline()
-    text = pipeline.JENKINSFILE.read_text()
+    """Run through the Jenkinsfile's own twoTries and reportRetries (see the module's docstring): a pass that failed
+    on its cases is class `test` with its case and reason in retried.tsv, the build's log and the build page's
+    summary, run once and no node kept out; a pass the machine failed is run again on the other node; the tool's
+    refusal (a request pytest cannot serve, status 2) is `refused`, not run again."""
+    mutation = _mutation()
     # pytest prints a failure's whole message in its short test summary on CI (`CI` or `BUILD_NUMBER` set), where the
     # job runs, and only its first line elsewhere: each body runs both ways
-    for (name, (body, cls, reason, says)), on_ci in [(row, ci) for row in CLEAN_PASS_BODIES.items() for ci in (0, 1)]:
-        name = f"{name}, {'on' if on_ci else 'off'} CI"
+    rows = [(f"{name}, {'on' if on_ci else 'off'} CI", spec, on_ci)
+            for name, spec in CLEAN_PASS_BODIES.items() for on_ci in (0, 1)]
+    scenarios, workspaces, passes = [], {}, {}
+    for name, (body, cls, reason, says), on_ci in rows:
         with monkeypatch.context() as patch:
             for variable in ("CI", "BUILD_NUMBER"):
                 patch.delenv(variable, raising=False)
             if on_ci:
                 patch.setenv("CI", "true")
-            status, ws = _real_clean_pass(pipeline, tmp_path_factory.mktemp("clean-pass"), patch, capsys, body)
-            line = pipeline._classifier_line(text, ws, status, patch, capsys)
-        got = pipeline.failed_try_audit(text, node="node-a", classifier=("printed", line),
-                                        error=f"hudson.AbortException: script returned exit code {status}")
-        assert got["row"][4:6] == [got["cls"], got["reason"]], (name, got["row"])
-        # reportRetries puts the same class and reason in the build's log and on its page (the build summary)
-        assert "\t".join(got["row"]) in got["log"].splitlines(), (name, got["log"])
-        assert f" / {got['cls']} / {html.escape(got['reason'], quote=False)} / 1 / " in got["summary"], (name, got)
+            status, ws = _real_clean_pass(mutation, tmp_path_factory.mktemp("clean-pass"), patch, capsys, body)
+        workspaces[name] = ws
+        passes[name] = status
+        scenarios.append({"id": name, "status": status, "secondPasses": cls != "test"})
+    refused = "the tool's own refusal"
+    with monkeypatch.context() as patch:
+        status, ws = _real_clean_pass(mutation, tmp_path_factory.mktemp("refused"), patch, capsys,
+                                      f"    pytest.fail('OSError: [Errno 5] {_EIO}')\n", covering="test_does_not_exist")
+    workspaces[refused], passes[refused] = ws, status
+    scenarios.append({"id": refused, "status": status, "secondPasses": False})
+
+    results = _run_groovy(scenarios, workspaces, tmp_path_factory.mktemp("groovy-run"), monkeypatch, capsys)
+
+    for name, (body, cls, reason, says), _on_ci in rows:
+        result, status = results[name], passes[name]
+        row, log = _record(result)
+        stage, node, retry, error, got_cls, got_reason, attempt, excluded = row
+        context = (name, row, result["summary"])
+        assert (stage, node, got_cls, attempt, excluded) == ("spend-01", "node-a", cls, "1", ""), context
+        assert error.endswith(f"script returned exit code {status}"), context
+        # reportRetries puts the same row in the build's log, and the same class and reason on the build's page
+        assert "\t".join(row) in log, (name, log)
+        assert len(result["summary"]) == 1, context
+        assert f" / {cls} / {html.escape(got_reason, quote=False)} / 1 / " in result["summary"][0], context
+        assert result["excluded"] == [], context
         if cls == "test":
-            assert status == pipeline.mutation.CLEAN_PASS_FAILED_EXIT, (name, status, line)
-            assert (got["cls"], got["excluded"], got["runs_again"]) == ("test", False, False), (name, got)
+            assert status == mutation.CLEAN_PASS_FAILED_EXIT, (name, status)
+            # run once, on the one node it asked for, and not run again
+            assert (retry, result["lanes"], _shard_nodes(result)) == ("", 1, ["node-a"]), context
+            assert result["threw"].endswith(f"exit code {status}"), context
             n = len(_tests_of(body))
-            assert got["reason"].startswith(f"test-failure: {n} of {n} test cases failed ("), (name, got["reason"])
-            assert all(piece in got["reason"] for piece in says), (name, got["reason"])
-            assert ("[Errno" in "".join(says) or "[Errno" not in got["reason"]) and got["next_request_takes_node"], (name, got)
+            assert got_reason.startswith(f"test-failure: {n} of {n} test cases failed ("), context
+            for piece in says:
+                assert piece in got_reason and html.escape(piece, quote=False) in result["summary"][0], (piece, context)
+            assert ("[Errno" in "".join(says) or "[Errno" not in got_reason), context
         else:
-            assert status == pipeline.mutation.INFRASTRUCTURE_EXIT, (name, status, line)
-            assert (got["cls"], got["reason"].split(":")[0], got["runs_again"]) == (cls, reason, True), (name, got)
-            assert all(piece in got["reason"].lower() for piece in says), (name, got["reason"])
+            assert status == mutation.INFRASTRUCTURE_EXIT, (name, status)
+            assert got_reason.split(":")[0] == reason, context
+            for piece in says:
+                assert piece in got_reason.lower() and piece in result["summary"][0].lower(), (piece, context)
+            # run again on the other node, which passed
+            assert (retry, result["lanes"], _shard_nodes(result)) == ("node-b", 2, ["node-a", "node-b"]), context
+            assert result["threw"] is None, context
+
+    result, status = results[refused], passes[refused]
+    row, log = _record(result)
+    assert status == 2, status
+    assert (row[4], row[5].split(":")[0], row[2], row[7]) == ("refused", "request-refused", "", ""), row
+    assert (result["lanes"], _shard_nodes(result), result["excluded"]) == (1, ["node-a"], []), result
+    assert "\t".join(row) in log and " / refused / request-refused" in result["summary"][0], (log, result["summary"])
 
 
-def check_a_clean_pass_pytest_refused_is_a_refused_request_whatever_the_body_quotes(tmp_path_factory, monkeypatch, capsys):
-    """The tool's own refusal (a covering test that does not exist: pytest's usage error, exit 4, no failed case) is
-    status 2, `refused/request-refused`, not run again: it is neither the machine's nor a failed test case."""
-    pipeline = _pipeline()
-    text = pipeline.JENKINSFILE.read_text()
-    status, ws = _real_clean_pass(pipeline, tmp_path_factory.mktemp("refused"), monkeypatch, capsys,
-                                  f"    pytest.fail('OSError: [Errno 5] {_EIO}')\n", covering="test_does_not_exist")
-    line = pipeline._classifier_line(text, ws, status, monkeypatch, capsys)
-    got = pipeline.failed_try_audit(text, node="node-a", classifier=("printed", line),
-                                    error=f"hudson.AbortException: script returned exit code {status}")
-    assert status == 2 and (got["cls"], got["reason"].split(":")[0], got["runs_again"], got["excluded"]) == (
-        "refused", "request-refused", False, False), (status, got)
+# the plain unmarked row also runs a failing clean pass through the Jenkinsfile as Groovy in a docker container: it is
+# a `docker` node (the lane's bound covers pulling the pinned image), run by the gate's e2e shards with the others
+ROWS = [pytest.param(case, child, markers, id=case,
+                     marks=pytest.mark.docker if case == CLEAN_PASS_ROW else ())
+        for case, child, markers in CASES]
 
 
-@pytest.mark.parametrize("case,child,markers", CASES, ids=[case for case, _c, _m in CASES])
+@pytest.mark.parametrize("case,child,markers", ROWS)
 def test_a_planted_failing_node_fails_once_and_its_flaky_markers_reach_the_plugin_as_written(
         pytester, case, child, markers, tmp_path_factory, monkeypatch, capsys):
     result = _child(pytester, **child)
@@ -364,4 +488,3 @@ def test_a_planted_failing_node_fails_once_and_its_flaky_markers_reach_the_plugi
     assert _flaky_markers(pytester) == markers
     if case == CLEAN_PASS_ROW:
         check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys)
-        check_a_clean_pass_pytest_refused_is_a_refused_request_whatever_the_body_quotes(tmp_path_factory, monkeypatch, capsys)
