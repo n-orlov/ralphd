@@ -1145,7 +1145,9 @@ what it holds:
   output by structure, as the clean pass reads a child that died before pytest ran: in a failure's traceback only the
   first `E` line of each block (the exception raised) can name the machine's error, the short test summary (from its
   `short test summary info` title to the last final count line) is not read, and a `Captured` section and output outside
-  any report are read line by line. An assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5]
+  any report are read line by line (the `FAILURES` and `ERRORS` sections are the reports, so under `--tb=line`, which prints
+  no per-test header, the later lines of a message are the test's too; under `--tb=no` nothing is printed to read). An
+  assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5]
   Input/output error` or a full disk (its message, a later line of a multi-line message, a diff, a traceback's source
   line, pytest's short test summary), a test's fake `OSError` with words of its own and a mutant's own `OSError` such as
   a missing file are the test's failure: a kill. The same residual as the clean pass's is accepted: a forged

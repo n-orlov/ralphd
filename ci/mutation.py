@@ -1452,6 +1452,9 @@ _REPORT_HEADER = re.compile(r"_+ \S.* _+$")
 _CAPTURED_HEADER = re.compile(r"-+ Captured \S.* -+$")
 _SECTION_HEADER = re.compile(r"=+ \S.* =+$")
 _SUMMARY_TITLE = "short test summary info"
+# the section that holds the failure reports (`==== FAILURES ====`, `==== ERRORS ====`). `--tb=line` prints no
+# per-test header in it: an `E` line, a message's later lines as the test wrote them, then `<path>:<line>: ...`.
+_REPORTS_TITLES = ("FAILURES", "ERRORS")
 _FINAL_COUNT = re.compile(r"\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected)\b.* in [\d.]+s\b.*")
 
 
@@ -1486,7 +1489,7 @@ def environment_error(text: str, *, reports: bool = True) -> int | None:
             in_traceback, block = True, False
             continue
         if _CAPTURED_HEADER.match(line) or _SECTION_HEADER.match(line):
-            in_traceback, block = False, False
+            in_traceback, block = line.strip("= ") in _REPORTS_TITLES, False
             if _SUMMARY_TITLE in line:
                 counts = [after for after in range(at + 1, len(lines)) if _final_count(lines[after])]
                 skip_to = counts[-1] if counts else len(lines)
