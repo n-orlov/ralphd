@@ -27,8 +27,9 @@
 #            Everything the shard writes is under its scratch (ms-<hash> in the system's temp dir), which the shard bounds and
 #            removes (ci/mutation.py, docs/ci.md "The mutation job"). It exits 75 when the node stalled
 #            on memory or its disk ran out (`disk budget exceeded`, or `no space left on device`: an
-#            infrastructure failure the pipeline retries on another node) and 2 when the request is
-#            refused.
+#            infrastructure failure the pipeline retries on another node), 3 when its clean pass failed on
+#            test cases of its own (a test failure: the pipeline classifies it from the pass's junit and does not
+#            run it again) and 2 when the request is refused.
 set -euo pipefail
 
 step=${1:?"usage: ci/jenkins-mutation.sh prepare | shard <area> <start> <count> <id>"}

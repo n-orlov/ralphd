@@ -276,7 +276,6 @@ import contextlib
 import errno
 import functools
 import hashlib
-import html
 import itertools
 import json
 import math
@@ -2551,6 +2550,63 @@ class OutputTee:
         return bytes(self._tail).decode("utf-8", "replace")
 
 
+CLEAN_PASS_FAILED_EXIT = 3  # a shard whose clean pass had failing test cases: a test failure, never a refused request (2)
+FAILED_SHOWN = 3  # how many failed test cases a report names
+REASON_CHARS = 160  # how much of a failed case's own message the report keeps
+
+
+class FailedCase(NamedTuple):
+    """One failed test case of a junit file: its node id, the first line of its own message (what the test said),
+    and the text of its failure element (pytest's report of it, which `environment_error` reads line by line)."""
+    node: str
+    reason: str
+    text: str
+    first_line: str = ""
+
+
+def junit_failures(junit: Path, root: Path) -> tuple[int, list[FailedCase]]:
+    """(the test cases a junit file holds, the failed ones: a `failure` or `error` element each). Read as XML, so
+    each case's text stays its own: what a failed assertion quotes is never read as the machine's output, and
+    the message attribute (a flattened copy of the case's report) is read by its first line only, the exception
+    the case raised or its `AssertionError` line, never its later lines (which an assertion fills with what it
+    quotes). A file that cannot be read holds nothing: the pass that wrote it died before it could."""
+    try:
+        cases = list(ElementTree.parse(junit).getroot().iter("testcase"))
+    except (ElementTree.ParseError, OSError):
+        return 0, []
+    exists: dict[str, bool] = {}
+    failed: list[FailedCase] = []
+    for case in cases:
+        parts = (case.get("classname") or "").split(".")
+        node = ".".join(filter(None, [case.get("classname"), case.get("name")]))
+        for cut in range(len(parts), 0, -1):
+            path = "/".join(parts[:cut]) + ".py"
+            if exists.setdefault(path, (Path(root) / path).is_file()):
+                node = "::".join([path, *parts[cut:], case.get("name") or ""])
+                break
+        for child in case:
+            if child.tag in ("failure", "error"):
+                first = (child.get("message") or "").split("\n")[0]
+                failed.append(FailedCase(node, " ".join(first.split())[:REASON_CHARS], child.text or "", first))
+                break
+    return len(cases), failed
+
+
+class CleanPassFailed(GenerateError):
+    """The shard's clean pass failed on its own test cases (none of them by an environment error): the suite is
+    not clean, a test failure the pipeline does not run again. `failed` is the structured evidence: each failed
+    case's node id and message, which the report keeps and the Jenkinsfile's classifier reads from the junit."""
+
+    def __init__(self, code: int, cases: int, failed: Sequence[FailedCase]):
+        self.code, self.cases, self.failed = code, cases, list(failed)
+        shown = "; ".join(f"{case.node}: {case.reason}" if case.reason else case.node
+                          for case in self.failed[:FAILED_SHOWN])
+        more = len(self.failed) - FAILED_SHOWN
+        super().__init__(f"the clean pass over the shard's covering tests exited {code}: "
+                         f"{len(self.failed)} of {cases} test cases failed ({shown}"
+                         f"{f'; and {more} more' if more > 0 else ''}): mutants are only run against a clean suite")
+
+
 def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
                python: str = sys.executable, *, stop: threading.Event | None = None,
                command=None, poll: float = 0.5,
@@ -2562,10 +2618,12 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     with its process group and raises CleanPassStopped. `command(tests)` builds the argv (pytest
     by default). With `scratch` the pass writes its temporary files there. Its output goes to this
     process's stdout through an OutputTee, which keeps the tail. A pass that fails with an environment
-    error (`environment_error`) in that tail or in its junit, or that leaves its filesystem with less than
+    error (`environment_error`) in that tail or in a failed case's own report in its junit (`junit_failures`), or
+    that leaves its filesystem with less than
     LOW_ROOM_BYTES free (`room(path)`), raises OSError with that errno (ENOSPC for the room): the shard
     reports it as infrastructure, not as a suite that is not clean, also when the child died before it
-    could write any junit. With `warm` the tree's sources are compiled first (`warm_bytecode`), which the pass's
+    could write any junit. A pass whose junit holds failed test cases and no environment error raises
+    CleanPassFailed (a GenerateError), which the shard reports as a test failure (CLEAN_PASS_FAILED_EXIT). With `warm` the tree's sources are compiled first (`warm_bytecode`), which the pass's
     seconds include: the clean pass runs the package's first imports, and those are what it would otherwise
     spend its per-test bound on."""
     argv = (command(list(tests)) if command else
@@ -2592,11 +2650,10 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     if stopped:
         raise CleanPassStopped("the clean pass was stopped")
     if code != 0:
-        try:
-            recorded = Path(junit).read_text(encoding="utf-8", errors="replace")
-        except OSError:  # no junit: the child died before it wrote one
-            recorded = ""
-        found = environment_error(output) or environment_error(html.unescape(recorded))
+        cases, failed = junit_failures(junit, root)  # none: the child died before it wrote a junit
+        found = environment_error(output)
+        for case in failed:  # the first line of each case's message is what an exception said; the rest is its text
+            found = found or environment_error(case.first_line) or environment_error(case.text)
         if found is None:
             left = room(scratch if scratch is not None else root)
             if left is not None and left < LOW_ROOM_BYTES:
@@ -2604,6 +2661,8 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
         if found is not None:
             raise OSError(found, f"the clean pass over the shard's covering tests exited {code} by an "
                                  f"environment error ({os.strerror(found)}, [Errno {found}])")
+        if failed:
+            raise CleanPassFailed(code, cases, failed)
         raise GenerateError(f"the clean pass over the shard's covering tests exited {code}: "
                             "mutants are only run against a clean suite")
     return seconds, junit_durations(junit, root)
@@ -2872,6 +2931,11 @@ def _shard_command(args) -> int:
         result = run_shard(root, args.out, args.start, args.count, timing=timing)
         args.result.parent.mkdir(parents=True, exist_ok=True)
         args.result.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    except CleanPassFailed as exc:
+        # its failed test cases are a test failure, whatever their messages quote: not a refused request (2),
+        # not the node's (75). The clean pass's junit (clean-junit.xml) is what the pipeline's classifier reads.
+        print(f"mutation.py: {exc}", file=sys.stderr)
+        return CLEAN_PASS_FAILED_EXIT
     except ShardStalled as exc:
         print(f"{INFRASTRUCTURE_MARKER}: memory stall: {exc}", file=sys.stderr)
         return INFRASTRUCTURE_EXIT

@@ -147,6 +147,8 @@ EVIDENCE_SESSION = "ralphd.evidence.session"
 # characters of the line it interrupts). The title is read from the log only when the try left no session evidence
 # (ci/xdist_evidence.py records every thread-method timeout), so text in a warning or a test's output never counts.
 TIMEOUT_FAILURE = re.compile(r"Timeout \(>[0-9.]+s\) from pytest-timeout\.")
+FAILURES_SHOWN = 3  # how many failed test cases a reason names
+FAILURE_CHARS = 160  # how much of a failed case's own message the reason keeps
 TIMEOUT_TITLE = re.compile(r"^[.FEsxXp]*\++ Timeout \++[ \t]*$", re.MULTILINE)
 
 
@@ -162,6 +164,7 @@ class Junit:
     timeouts: tuple[tuple[str, str], ...] = ()  # (worker, node id) of each `test-timeout` evidence record of the session
     summary: dict | None = None  # the session's `summary` evidence record (down, limit, exceeded, timeouts), when it left one
     timed_out: tuple[str, ...] = ()  # each failed test case (not a crash record) whose message is pytest-timeout's own
+    failures: tuple[str, ...] = ()  # each failed test case: `classname::name`, then the first line of its own message
 
 
 def read_evidence(root: ET.Element) -> list[dict]:
@@ -194,6 +197,7 @@ def read_junit(files: Iterable[Path]) -> Junit:
     timeouts: list[tuple[str, str]] = []
     summary: dict | None = None
     timed_out: list[str] = []
+    failures: list[str] = []
     for path in files:
         n += 1
         try:
@@ -211,6 +215,8 @@ def read_junit(files: Iterable[Path]) -> Junit:
             for child in case:
                 if child.tag in ("failure", "error"):
                     failed += 1
+                    first = " ".join((child.get("message") or "").split("\n")[0].split())[:FAILURE_CHARS]
+                    failures.append(f"{case.get('classname')}::{case.get('name')}" + (f" - {first}" if first else ""))
                     messages.append((child.get("message") or "") + " " + (child.text or "")[:400])
                     record = CRASH_RECORD.fullmatch((child.text or "").strip())
                     if record:
@@ -218,7 +224,8 @@ def read_junit(files: Iterable[Path]) -> Junit:
                     elif TIMEOUT_FAILURE.search(child.get("message") or ""):
                         timed_out.append(f"{case.get('classname')}::{case.get('name')}")
                     break
-    return Junit(n, bad, cases, failed, tuple(messages), tuple(crashed), tuple(timeouts), summary, tuple(timed_out))
+    return Junit(n, bad, cases, failed, tuple(messages), tuple(crashed), tuple(timeouts), summary, tuple(timed_out),
+                 tuple(failures))
 
 
 def tail(path: Path) -> str:
@@ -294,7 +301,12 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
         return test("test-crash", f"{len(junit.crashed)} xdist worker(s) died running {len(tests)} test(s), "
                     f"{nodeid!r} on {runs} run(s)")
     if junit.failed:
-        return test("test-failure", f"{junit.failed} of {junit.cases} test cases failed")
+        # What the failed cases said is their own report, never read for the node's faults: only the junit's count of
+        # failed cases decides this, so a case that quotes a disk diagnostic in its assertion is still a test failure.
+        shown = "; ".join(junit.failures[:FAILURES_SHOWN])
+        more = junit.failed - min(junit.failed, FAILURES_SHOWN)
+        return test("test-failure", f"{junit.failed} of {junit.cases} test cases failed"
+                    + (f" ({shown}{f'; and {more} more' if more else ''})" if shown else ""))
     # No test case failed: a worker that went down held no test, so only the node can have taken it.
     if evidence:
         down, max_worker_restart = int(evidence.get("down") or 0), evidence.get("limit")

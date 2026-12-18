@@ -1100,13 +1100,19 @@ what it holds:
   workspace's or the scratch's file system falls under 5 GiB, or when what it holds passes the plan's peak. When the look at a
   run's end finds this, that run is not scored either. On a stop it ends its children, removes their scratch, writes no result, prints one line
   `mutation.py: infrastructure failure: disk budget exceeded: ...` with the free space, the floor, what it holds
-  and the budget, and exits 75, the status of the memory stall: a test failure is 1 and a refused request 2.
+  and the budget, and exits 75, the status of the memory stall: a clean pass whose own test cases failed is 3 and a
+  refused request 2.
   A full disk found anywhere else (the result, the clean pass) ends the same way with
   `mutation.py: infrastructure failure: no space left on device`, and another environment error (an I/O error, a
   read-only file system, a quota, the system's file table) with its own words in the same line. The clean pass's
   output reaches the console through a pipe whose tail the shard keeps in memory, so a clean pass that died of a
-  full disk before it wrote its junit is still read as infrastructure, never as a suite that is not clean (that is
-  exit status 2, which is not run again).
+  full disk before it wrote its junit is still read as infrastructure, never as a suite that is not clean. A
+  clean pass that fails with no environment error of its own is a suite that is not clean, and it is read from its
+  junit as XML (`junit_failures`): each failed case's own report is read line by line like the output, never its
+  message attribute (a flattened copy of the first line), so an assertion that quotes `No space left on device`
+  is not the node's. When the junit holds failed cases, the shard prints one line naming how many failed, the first
+  three case ids and the first line of each one's message, and exits 3; a pass that failed with no failed case in
+  its junit is a refused request (exit status 2, not run again).
 - a mutant run that fails (any exit status but 0, or killed) with an environment error in its output, or that
   leaves less than 256 MiB free on its scratch's file system, says nothing about its mutant, whether or not it
   also passed its 2 GiB or its time: this is read before the `timeout`. The error is read in the C
@@ -1126,7 +1132,12 @@ message is still a `test-failure`.
 The mutation job classifies a failed try on its node, as the gate does (`ci/failure_class.py`, through
 `ci/jenkins-step.sh`; the lane's log is in `.tries`), and runs a failed first try once more on another agent
 unless it is a test failure, except a node block that fails because the tools refused the request (exit status
-2), which fails the same way on every node. An abort is never retried. The `ralphd retry:` line names the node
+2), which fails the same way on every node. A shard that exits 3 (its clean pass had failed test cases) is given
+the pass's junit (`.lanes/*/src/mutation/*/clean-junit.xml`, the lane's own tree), so it is a `test` / `test-failure`
+whose reason names the failed cases and what each said (`N of M test cases failed (<case> - <message>; ...)`),
+whatever the assertions quote: it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
+that reason. The junit is given for that status only: a clean pass that ended by a full disk exits 75 and stays
+`infrastructure`. An abort is never retried. The `ralphd retry:` line names the node
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
 block that passes only on its second try is listed in the build's log with them.
 
