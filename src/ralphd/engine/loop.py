@@ -10246,6 +10246,58 @@ class LoopSupervisor:
                 "command": ["git", *commit_scan.redact_git_args(args)],
                 "timeoutS": timeout, "ref": ref}
 
+    def _workspace_repo_heads(self) -> dict[str, str | None]:
+        """PRD v0.42 A.3: the current commit of every git checkout the
+        workspace holds, keyed by the checkout's path relative to the
+        workspace -- `{".": sha}` when the root is itself a checkout,
+        otherwise one entry per directory DIRECTLY under the root that is a
+        checkout (`.git` present), in name order. A checkout whose head does
+        not resolve (an empty repository, a git failure, a timeout) keeps
+        its key with `None`, so a reader can tell "no head" from "no
+        checkout"; a workspace with no checkout at all is `{}`. `git`
+        failing or timing out degrades exactly as `_workspace_head_sha`
+        does, never an exception."""
+        root = Path(self.workspace)
+        try:
+            if (root / ".git").exists():
+                candidates = [(".", root)]
+            else:
+                candidates = [(d.name, d) for d in sorted(root.iterdir())
+                              if d.is_dir() and not d.is_symlink()
+                              and (d / ".git").exists()]
+        except OSError:
+            return {}
+        heads: dict[str, str | None] = {}
+        for key, path in candidates:
+            heads[key] = self._git_head_of(path)
+        return heads
+
+    def _git_head_of(self, path: Path) -> str | None:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(path), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self._git_timeout_warning(
+                self._git_timeout_record(["rev-parse", "HEAD"], 10))
+            return None
+        except OSError:
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip() or None
+
+    def _pre_cure_repo_heads(self) -> dict[str, str | None] | None:
+        """The per-repository map `record_cure_pass_lineage` stores as its
+        optional `preCureRepoHeads`: `None` (nothing recorded, the record
+        stays as it was) unless the workspace root is not a checkout and
+        holds at least one -- a single-checkout root is already described by
+        the singular `preCureHead`."""
+        heads = self._workspace_repo_heads()
+        if not heads or set(heads) == {"."}:
+            return None
+        return heads
+
     def _workspace_head_sha(self) -> str | None:
         """The workspace's current commit sha, or `None` when `git` is
         unavailable or the tree is not (yet) a git repository. Two call
@@ -12341,7 +12393,8 @@ class LoopSupervisor:
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         inserted = state.insert_cure_tasks(
             self.run, approach, self._unwaived(blocking),
-            pre_cure_head=self._workspace_head_sha())
+            pre_cure_head=self._workspace_head_sha(),
+            pre_cure_repo_heads=self._pre_cure_repo_heads())
         status = self.run.read_status()
         cure_passes = dict(status.get("gateCurePasses") or {})
         new_count = self._gate_cure_passes_for_approach(approach) + 1
@@ -17506,7 +17559,8 @@ class LoopSupervisor:
         approach = self._approach
         inserted = state.insert_cure_tasks(
             self.run, approach, self._unwaived(blocking),
-            pre_cure_head=self._workspace_head_sha(), phase=pid)
+            pre_cure_head=self._workspace_head_sha(), phase=pid,
+            pre_cure_repo_heads=self._pre_cure_repo_heads())
         key = "curePasses" if judge == "review" else "gateCurePasses"
         status = self.run.read_status()
         counter = dict(status.get(key) or {})
@@ -18965,7 +19019,8 @@ class LoopSupervisor:
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         inserted = state.insert_cure_tasks(
             self.run, approach, self._unwaived(blocking),
-            pre_cure_head=self._workspace_head_sha())
+            pre_cure_head=self._workspace_head_sha(),
+            pre_cure_repo_heads=self._pre_cure_repo_heads())
         status = self.run.read_status()
         cure_passes = dict(status.get("curePasses") or {})
         new_count = self._cure_passes_for_approach(approach) + 1
@@ -21338,7 +21393,8 @@ class LoopSupervisor:
             return []
         inserted = state.insert_cure_tasks(
             self.run, self._approach, remedy_findings,
-            pre_cure_head=self._workspace_head_sha(), pass_kind="remedy")
+            pre_cure_head=self._workspace_head_sha(), pass_kind="remedy",
+            pre_cure_repo_heads=self._pre_cure_repo_heads())
         # `zip` is exact: `insert_cure_tasks` returns one id per finding in
         # finding order, and the extra re-take/re-opened ids it can also
         # return come only from `invalidates`, which these synthesized

@@ -235,3 +235,139 @@ def test_a_finding_with_no_reopens_leaves_the_field_absent(tmp_path):
 
     tasks_by_id = {t["id"]: t for t in run.read_tasks()["tasks"]}
     assert "reopensCureTaskId" not in tasks_by_id[inserted[0]]
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 A.3 part 1: pre-cure heads per repository.
+# ---------------------------------------------------------------------------
+
+
+def _git(cwd: Path, *args: str) -> str:
+    import subprocess
+    return subprocess.run(["git", *args], cwd=cwd, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _checkout(path: Path) -> str:
+    """A real one-commit git checkout at `path`; returns its HEAD sha."""
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    _git(path, "config", "user.email", "t@example.invalid")
+    _git(path, "config", "user.name", "t")
+    (path / "seed.txt").write_text(path.name)
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "-m", "seed")
+    return _git(path, "rev-parse", "HEAD")
+
+
+def _pass_over(workspace: Path, tmp_path: Path):
+    sup = _supervisor(tmp_path / "run", workspace=workspace)
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    findings.write_findings_json(
+        sup.run.findings_json_file,
+        [_finding("requirement A.3", "no range", "a range per repository")])
+    assert sup._take_cure_pass(1)
+    return sup, read_cure_lineage(sup.run.root)["passes"][0]
+
+
+def test_a_workspace_of_two_checkouts_records_a_head_for_each(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    api = _checkout(workspace / "api")
+    web = _checkout(workspace / "web")
+    (workspace / "notes").mkdir()           # not a checkout: never recorded
+
+    sup, entry = _pass_over(workspace, tmp_path)
+
+    assert entry["preCureRepoHeads"] == {"api": api, "web": web}
+    # the root is not a checkout, so the singular head is still unresolved
+    assert entry["preCureHead"] is None
+    assert sup._workspace_repo_heads() == {"api": api, "web": web}
+
+
+def test_the_current_heads_follow_each_checkout_independently(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _checkout(workspace / "api")
+    web = _checkout(workspace / "web")
+    sup, entry = _pass_over(workspace, tmp_path)
+
+    (workspace / "api" / "more.txt").write_text("x")
+    _git(workspace / "api", "add", "-A")
+    _git(workspace / "api", "commit", "-q", "-m", "later")
+    current = sup._workspace_repo_heads()
+
+    assert current["web"] == web == entry["preCureRepoHeads"]["web"]
+    assert current["api"] != entry["preCureRepoHeads"]["api"]
+    assert current["api"] == _git(workspace / "api", "rev-parse", "HEAD")
+
+
+def test_a_checkout_whose_head_does_not_resolve_keeps_its_key_as_null(
+        tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    api = _checkout(workspace / "api")
+    (workspace / "empty").mkdir()
+    _git(workspace / "empty", "init", "-q")          # no commit: no HEAD
+
+    _sup, entry = _pass_over(workspace, tmp_path)
+
+    assert entry["preCureRepoHeads"] == {"api": api, "empty": None}
+
+
+def test_a_single_checkout_root_records_exactly_as_before(tmp_path):
+    workspace = tmp_path / "ws"
+    head = _checkout(workspace)
+    _checkout(workspace / "vendored")     # nested: the root wins, as before
+
+    sup, entry = _pass_over(workspace, tmp_path)
+
+    assert entry["preCureHead"] == head
+    assert "preCureRepoHeads" not in entry
+    assert set(entry) == {"approach", "preCureHead", "findings", "kind",
+                          "recordedAt"}
+    assert sup._workspace_repo_heads() == {".": head}
+
+
+def test_a_workspace_with_no_checkout_records_no_per_repository_heads(
+        tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    sup, entry = _pass_over(workspace, tmp_path)
+
+    assert entry["preCureHead"] is None
+    assert "preCureRepoHeads" not in entry
+    assert sup._workspace_repo_heads() == {}
+
+
+def test_a_041_shaped_run_dir_loads_and_resumes_without_error(tmp_path):
+    """0.41 wrote one sha under `preCureHead` and nothing else per pass; a
+    supervisor built over such a run dir reads it, renders its confirmation
+    section and takes a further pass that appends beside it."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    root = tmp_path / "run"
+    first = _supervisor(root, workspace=workspace)
+    first._approach = 1
+    atomic_write_json(first.run.tasks_file, {"version": 1, "tasks": []})
+    atomic_write_json(first.run.root / "cure-lineage.json", {"passes": [{
+        "approach": 1, "preCureHead": "0123abc", "kind": "granted",
+        "findings": {"cure-01-01": {"clause": "requirement C.1",
+                                    "curedWhen": "the rule holds"}},
+        "recordedAt": "2026-01-01T00:00:00Z"}]})
+
+    resumed = _supervisor(root, workspace=workspace)
+    resumed._approach = 1
+    assert read_cure_lineage(resumed.run.root)["passes"][0][
+        "preCureHead"] == "0123abc"
+    assert resumed._confirmation_source(1)["preCureHead"] == "0123abc"
+    assert resumed._confirmation_review_context()
+
+    findings.write_findings_json(
+        resumed.run.findings_json_file,
+        [_finding("requirement C.2", "e", "c", regression=True)])
+    assert resumed._take_cure_pass(1)
+    passes = read_cure_lineage(resumed.run.root)["passes"]
+    assert len(passes) == 2 and "preCureRepoHeads" not in passes[0]

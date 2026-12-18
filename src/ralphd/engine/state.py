@@ -6644,7 +6644,8 @@ def cure_pass_preview(tasks: list, blocking: list[dict]) -> dict:
 def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                       pre_cure_head: str | None = None,
                       pass_kind: str = "granted",
-                      phase: str | None = None) -> list:
+                      phase: str | None = None,
+                      pre_cure_repo_heads: dict | None = None) -> list:
     """Task 009 (PRD requirement C.1, #141; cured under task 006, C.1
     finding 4): append exactly one cure task per entry of `blocking` (in
     finding order) to `tasks.json` and return exactly one id per entry.
@@ -7265,7 +7266,8 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         record_cure_pass_lineage(run.root, approach=approach,
                                  pre_cure_head=pre_cure_head,
                                  findings_by_cure_task_id=pass_findings,
-                                 kind=pass_kind, plan_phase=lineage_phase)
+                                 kind=pass_kind, plan_phase=lineage_phase,
+                                 pre_cure_repo_heads=pre_cure_repo_heads)
     return inserted
 
 
@@ -8711,7 +8713,8 @@ def record_cure_pass_lineage(run_root: Path, *, approach: int,
                              pre_cure_head: str | None,
                              findings_by_cure_task_id: dict,
                              kind: str = "granted",
-                             plan_phase: str | None = None) -> dict:
+                             plan_phase: str | None = None,
+                             pre_cure_repo_heads: dict | None = None) -> dict:
     """Append one pass entry -- `{"approach", "preCureHead", "findings",
     "kind", "recordedAt"}` -- to the lineage document and persist it.
     `findings` is `findings_by_cure_task_id` verbatim: one `{"clause",
@@ -8761,6 +8764,15 @@ def record_cure_pass_lineage(run_root: Path, *, approach: int,
         # plan's phase-gate pass or petition remedy carries the key, so a
         # no-phase plan's lineage stays byte-for-byte what it was.
         entry["planPhase"] = plan_phase
+    if pre_cure_repo_heads:
+        # PRD v0.42 A.3: an OPTIONAL addition beside the singular
+        # `preCureHead` -- `{<checkout path relative to the workspace>:
+        # <sha or null>}`, one per git checkout directly under a workspace
+        # whose root is not itself a checkout. Absent on a single-checkout
+        # workspace (the singular head already says it, so that record is
+        # byte-for-byte what it was) and on every run dir 0.41 wrote; a
+        # reader treats a missing key as "no per-repository heads".
+        entry["preCureRepoHeads"] = dict(pre_cure_repo_heads)
     passes.append(entry)
     atomic_write_json(cure_lineage_path(run_root), {**doc, "passes": passes})
     return entry
