@@ -185,8 +185,9 @@ below already runs during that pass. Then:
   budget, and exits 75: the infrastructure status of the memory stall (a test failure is 1, a refused
   request 2). A full disk found anywhere else (`ENOSPC` while the result is written, or in the clean
   pass) is the same exit with `mutation.py: infrastructure failure: no space left on device`. A mutant
-  run that fails by running out of room (`No space left on device` in a failing run's output, after
-  `[Errno 28]` or ending a program's own diagnostic, not quoted by an assertion) says nothing about
+  run that fails by a machine error (an `OSError` of ENVIRONMENT_ERRNOS among the exceptions its pytest was handed,
+  grouped or chained, in setup, call or teardown, as the clean pass reads its own; or a program's diagnostic in its
+  output; never the words of a report an assertion quotes) says nothing about
   its mutant: it is `suspicious`, never a kill, a survivor or a timeout (even past its 2 GiB), listed
   under `infrastructure` in the result, and the shard prints a line for it. The result's `measured.peak_disk_gb` is the larger of
   the most the shard held at any look and its worst case (the prepared tree and every child on a run as
@@ -1378,6 +1379,7 @@ class MutantRun(NamedTuple):
     returncode: int | None
     output: str  # the tail of the run's output
     scratch_bytes: int = 0  # the most the run's own scratch held while it ran
+    environment: int | None = None  # the errno (ENVIRONMENT_ERRNOS) of the machine's failure, for `infrastructure`
 
 
 # A test run that failed because the machine failed it, not because the mutant changed what the test
@@ -1649,9 +1651,11 @@ RETENTION = ("-o", "tmp_path_retention_policy=failed")
 
 def pytest_command(tests: Sequence[str], python: str = sys.executable,
                    per_test_timeout: int | None = None) -> list[str]:
-    """The command that runs the mapped tests of one mutant: stop at the first failure."""
+    """The command that runs the mapped tests of one mutant: stop at the first failure. It loads the failure-evidence
+    plugin (`run_mutant` puts it on the run's PYTHONPATH and names the file it writes), so what a failed run raised is
+    recorded as exceptions before pytest renders it."""
     argv = [python, "-m", "pytest", "-x", "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
-            *RETENTION]
+            *RETENTION, "-p", EVIDENCE_PLUGIN]
     if per_test_timeout:
         argv.append(f"--timeout={per_test_timeout:g}")
     return argv + list(tests)
@@ -1735,7 +1739,14 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     `[Errno 28] No space left on device`, a program's `...: No space left on device`, ...), or that
     leaves the filesystem of its scratch (`room(path)`, the free bytes) with less than LOW_ROOM_BYTES
     free, is `infrastructure`, never a kill, a survivor or a timeout: the machine failed it, whatever
-    pytest's exit status then says and whether or not it also went over its scratch limit."""
+    pytest's exit status then says and whether or not it also went over its scratch limit. What failed is
+    read from the exceptions, as the clean pass reads it (`typed_environment_error`): pytest's own plugin
+    (ralphd_failure_evidence) writes, for each failure in setup, call or teardown, the exception it was handed and
+    every exception that one chains to or groups, and an `OSError` of the machine's (an errno in ENVIRONMENT_ERRNOS
+    with the C library's words) anywhere in them makes the run `infrastructure`, however pytest renders it (a
+    grouped teardown error is `| OSError:` lines). When the run wrote that file the rendered reports are not read, so
+    a test's assertion that quotes an errno is never the machine's; a run that wrote none (a command that is not
+    pytest, or a child that died before pytest ran) is read from its output as before."""
     if not tests:
         return MutantRun("no tests", None, "")
     limit = RUN_SCRATCH_LIMIT if scratch_limit is None else scratch_limit
@@ -1746,6 +1757,7 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
         return peak[0] > limit
 
     environment = mutant_env(tree, mutant_id, env)
+    environment["PYTHONPATH"] = os.pathsep.join(filter(None, [environment["PYTHONPATH"], str(PLUGIN_DIR)]))
     if scratch is not None:
         (Path(scratch) / "tmp").mkdir(parents=True, exist_ok=True)
         environment["TMPDIR"] = str(Path(scratch) / "tmp")
@@ -1756,13 +1768,21 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     with contextlib.ExitStack() as files:
         if scratch is not None:
             log = files.enter_context(open(Path(scratch) / "log", "w+b"))
+            evidence = evidence_path(Path(scratch) / "log")
         else:
             log = files.enter_context(tempfile.NamedTemporaryFile("w+b", prefix="log-"))
+            evidence = evidence_path(Path(log.name))
+            files.callback(evidence.unlink, missing_ok=True)
+        evidence.unlink(missing_ok=True)
+        environment[EVIDENCE_ENV] = str(evidence)
         code, aborted = _run_until(command(list(tests)), cwd=root, env=environment, log=log,
                                    timeout=timeout, stop=stop, poll=poll,
                                    over=over if scratch is not None else None)
         log.flush()
         text = _read_tail(log)
+        # read here, while the evidence is still on disk: without a scratch it goes as the stack closes
+        typed = typed_environment_error(evidence) if code != 0 else None
+        wrote_evidence = evidence.is_file()
     if scratch is not None:
         peak[0] = max(peak[0], tree_bytes(scratch))  # the run's TMPDIR and its log, both still in place
     tail = text[-4000:]
@@ -1771,14 +1791,17 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     # The machine's failure is read first: a run that failed by an environment error, or that left its disk
     # without room, says nothing about its mutant whether it then went over its scratch limit, was killed for it
     # or ran out of time, so it is `infrastructure`, never a `timeout` it would share with a mutant's own hang.
-    if code != 0 and environment_error(text) is not None:
-        return MutantRun("infrastructure", code, tail, peak[0])
     if code != 0:
+        # the exceptions the run raised, when pytest wrote them; else (a command that is not pytest, a child that
+        # died before pytest ran) the output's own lines, a failure's report counting only when no evidence exists
+        found = typed or environment_error(text, reports=not wrote_evidence)
+        if found is not None:
+            return MutantRun("infrastructure", code, tail, peak[0], found)
         left = room(scratch if scratch is not None else root)
         if left is not None and left < LOW_ROOM_BYTES:
             return MutantRun("infrastructure", code,
                              (tail + f"\nmutation.py: {left} bytes left on the run's filesystem "
-                              "([Errno 28] No space left on device)")[-4000:], peak[0])
+                              "([Errno 28] No space left on device)")[-4000:], peak[0], errno.ENOSPC)
     if code is None or peak[0] > limit:  # killed, or over its scratch limit by the look at its exit
         return MutantRun("timeout", code, tail, peak[0])
     if code in (1, 3) and failed_by_bound(text):
@@ -2960,7 +2983,7 @@ def run_shard(root: Path, out: Path, start: int, count: int, *, timing: AreaTimi
             outcomes[mutant["id"]] = result.status
             progress.record(result.status)
             if result.status == "infrastructure":
-                why = ENVIRONMENT_ERRNOS.get(environment_error(result.output) or errno.ENOSPC)
+                why = ENVIRONMENT_ERRNOS.get(result.environment or environment_error(result.output) or errno.ENOSPC)
                 print(f"mutation.py: infrastructure: {mutant['id']} failed by an environment error ({why}), "
                       "so it says nothing about the mutant: left out of the score", flush=True)
 

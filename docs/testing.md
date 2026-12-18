@@ -794,16 +794,21 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
 - `score` is the percentage killed over `n` = killed + survived. `uncovered`, `timeout`,
   `string_literal` and `suspicious` are the counts left out of it. A mutant run that failed only by
   an environment error says nothing about its mutant: it is `suspicious`, never killed or survived, and
-  its shard prints a `mutation.py: infrastructure:` line for it. That is a run that exits with any
-  status but 0 and reports, in the C library's own words, no space (`No space left on device`), a quota
-  (`Disk quota exceeded`), an I/O error (`Input/output error`), a read-only file system or a full system
-  file table: either as Python prints it (`OSError: [Errno 28] No space left on device`) or as a program
-  ends its diagnostic, with no number (`dd: error writing '...': No space left on device`, shown in
-  pytest's captured output). A run that leaves less than 256 MiB free on its scratch's file system,
-  whose log may not have been written at all, is one too. A test whose assertion only quotes the words
-  (its message, the later lines of a multi-line message or of pytest's `E` block, its diff, a source line of its
-  traceback, any line of pytest's short test summary, a fake `OSError` with words of its own), or a mutant's own
-  `OSError` such as a missing file, is still a kill.
+  its shard prints a `mutation.py: infrastructure:` line for it. The machine's failure is read from the
+  exceptions the run's pytest was handed, as the clean pass reads its own: an `OSError` whose errno is no space
+  (`ENOSPC`), a quota (`EDQUOT`), an I/O error (`EIO`), a read-only file system (`EROFS`) or a full system file table
+  (`ENFILE`) and whose `strerror` is the C library's own words, anywhere in a failure's exception or in the
+  exceptions it chains to or groups, in setup, call or teardown. Two teardown fixtures that both write to a full
+  device are one grouped error (pytest renders it as `| OSError:` lines), and a test that raises an
+  `AssertionError` from the machine's own `OSError` is chained: both are the machine's, whatever the report
+  says. So is a teardown fixture's own error raised from the machine's `OSError` when that error has a field
+  named `exceptions` (`None`, a list of words): only an exception group's members are read as grouped, and the
+  error's cause and context are followed either way. A program's diagnostic in pytest's captured output (`dd: error writing '...': No space left on device`)
+  and a run that leaves less than 256 MiB free on its scratch's file system, whose log may not have been written
+  at all, are the machine's too. A test whose assertion only quotes the words (its message, the later lines of a
+  multi-line message or of pytest's `E` block, its diff, a source line of its traceback, any line of pytest's short
+  test summary, a fake `OSError` with words of its own), or a mutant's own `OSError` such as a missing file, is
+  still a kill: rendered report text is never the deciding evidence.
 - `threshold_pp` is the drop between two runs that is more than noise: `1.96 * sqrt(2 p (1 - p) / n)`
   percentage points for this run's own kill ratio `p` and `n`, never under 1 pp. A paired comparison of
   an area at two commits (`ci/mutation.py compare BEFORE AFTER`) fails only when the score of the

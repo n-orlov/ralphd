@@ -1122,22 +1122,32 @@ what it holds:
   When the junit holds failed cases, the shard prints one line naming how many failed, the first
   three case ids and the first line of each one's message, and exits 3; a pass that failed with no failed case in
   its junit is a refused request (exit status 2, not run again).
-- a mutant run that fails (any exit status but 0, or killed) with an environment error in its output, or that
+- a mutant run that fails (any exit status but 0, or killed) by an environment error, or that
   leaves less than 256 MiB free on its scratch's file system, says nothing about its mutant, whether or not it
-  also passed its 2 GiB or its time: this is read before the `timeout`. The error is read in the C
-  library's own words (`No space left on device`, `Disk quota exceeded`, `Input/output error`, `Read-only file
-  system`, `Too many open files in system`), after Python's `[Errno N]` or ending a program's own diagnostic with
-  no number (`dd: error writing '...': No space left on device`); the clean pass reads its output the same way, and
-  the exceptions of its failed cases by their type and errno (above). pytest's report of a failed test is read by its structure: in its
-  traceback only the first `E` line of each block, the exception the test raised, can name the machine's error, and
-  what the test printed (a `Captured` section) and output outside any test's report are read line by line. The
-  traceback's source lines, the later lines of an `E` block (a multi-line assertion or `pytest.fail` message, an
-  exception's later message lines, a diff and its explanation) and an assertion line only quote those words, and are
-  not read as one. pytest's short test summary is not read at all: it only recaps the reports above it, and on CI
-  it prints each message whole, as the test wrote it, so a later line may look like an entry, a header or a final
-  count. It runs from its `short test summary info` title to the last final count line of the output (`2 failed in
-  0.15s`); what follows that line is read line by line again. Such a run is `suspicious` in the result, never killed or survived, listed under
-  `infrastructure`, and left out of the score.
+  also passed its 2 GiB or its time: this is read before the `timeout`. What failed it is read the way the clean pass
+  reads its own (above), from the exceptions, never from the words of a report: each mutant run's pytest loads
+  `ci/pytest_plugins/ralphd_failure_evidence.py` and writes, for each failure in setup, call or teardown, the
+  exception pytest was handed and every exception it chains to (its cause, its context) or groups (the members of an
+  exception group, which is how pytest reports two teardown fixtures that both failed: the `| OSError:` lines; a
+  test's own error that merely has a field named `exceptions`, `None` or anything else, is not a group, and its cause
+  and context are still followed), by
+  type and, for an `OSError`, errno and `strerror`, to `log.evidence.jsonl` in the run's scratch (`ci/mutation.py run`,
+  one mutant with no scratch, writes it beside its temporary log and reads it before both are removed, so it decides the
+  run the same way). `typed_environment_error` reads
+  it: an `OSError` of the environment errnos (`ENOSPC`, `EDQUOT`, `EIO`, `EROFS`, `ENFILE`) with the C library's own words
+  anywhere in those exceptions is the machine's own failure, so a kill the run would otherwise have been is not one.
+  When the evidence file exists, pytest's failure reports in the output are not read at all (only a program's diagnostic
+  printed outside them or in a `Captured` section is, line by line, as `dd: error writing '...': No space left on
+  device`); a run that wrote none (a child that died before pytest ran, a command that is not pytest) is read from its
+  output by structure, as the clean pass reads a child that died before pytest ran: in a failure's traceback only the
+  first `E` line of each block (the exception raised) can name the machine's error, the short test summary (from its
+  `short test summary info` title to the last final count line) is not read, and a `Captured` section and output outside
+  any report are read line by line. An assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5]
+  Input/output error` or a full disk (its message, a later line of a multi-line message, a diff, a traceback's source
+  line, pytest's short test summary), a test's fake `OSError` with words of its own and a mutant's own `OSError` such as
+  a missing file are the test's failure: a kill. The same residual as the clean pass's is accepted: a forged
+  machine-error line printed by the test itself may still be read as evidence. Such a run is `suspicious` in the
+  result, never killed or survived, listed under `infrastructure`, and left out of the score.
 
 `ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded`, a log with `No space left
 on device` and no failed test case as `infrastructure` / `no-space`, and a log with another environment error

@@ -1216,7 +1216,26 @@ def check_the_clean_pass_decides_from_the_exceptions_a_failure_raised_never_from
     class ManifestMismatch(AssertionError):
         pass
 
+    class SnapshotPublishError(Exception):  # an error of a test's own with an optional field named like a group's
+        def __init__(self, message, exceptions=None):
+            super().__init__(message)
+            self.exceptions = exceptions
+
+    class Unreadable(Exception):
+        @property
+        def exceptions(self):
+            raise RuntimeError("not a group")
+
     cases = {  # what the failure raised -> the errno the clean pass reads from it (None: a test's failure)
+        "an error with an `exceptions=None` field caused by the machine's ENOSPC": (
+            _chained(SnapshotPublishError("publish failed"), machine[errno.ENOSPC]), errno.ENOSPC),
+        "an error whose `exceptions` field is words, raised while handling the machine's EIO": (
+            _chained(SnapshotPublishError("publish failed", ["disk", "full"]), context=machine[errno.EIO]), errno.EIO),
+        "an error whose `exceptions` cannot be read, caused by the machine's EROFS": (
+            _chained(Unreadable("store"), machine[errno.EROFS]), errno.EROFS),
+        "an exception group holding such an error caused by the machine's EDQUOT": (
+            ExceptionGroup("teardown", [_chained(SnapshotPublishError("x", 3), machine[errno.EDQUOT])]), errno.EDQUOT),
+        "an error with an `exceptions=None` field quoting an I/O error": (SnapshotPublishError(quote), None),
         "the machine's ENOSPC": (machine[errno.ENOSPC], errno.ENOSPC),
         "the machine's EIO, EROFS, EDQUOT, ENFILE": (machine[errno.EROFS], errno.EROFS),
         "an assertion caused by the machine's EIO": (_chained(AssertionError("not saved"), machine[errno.EIO]), errno.EIO),
