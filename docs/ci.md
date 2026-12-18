@@ -1111,7 +1111,10 @@ what it holds:
   cases raised decides, never the words of their reports: the clean pass's pytest loads
   `ci/pytest_plugins/ralphd_failure_evidence.py`, which writes, for each failure, the type of the exception pytest
   was handed (and of the ones it chains to: its cause, its context, an exception group's members) and, for an
-  `OSError`, its errno and `strerror`, to `clean-junit.xml.evidence.jsonl` before pytest renders anything. The
+  `OSError`, its errno and `strerror`, to `clean-junit.xml.evidence.jsonl` before pytest renders anything. A failure
+  an `xfail` marker matches is recorded too, though pytest then exits 0: the machine's own error under a domain
+  exception the marker names is read from that file whatever the exit status says, so a clean pass that exits 0 with
+  one in it is infrastructure (exit status 75), and a mutant run that does is `infrastructure`, never a survivor. The
   machine failed the pass when one of those is an `OSError` of the environment errnos with the C library's own words;
   an assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5] Input/output error`, on one
   line or many, is the test's failure, and so is a test's fake `OSError` with words of its own. One residual is accepted: a forged machine-error line in a failed test's own assertion or message text may still be read as infrastructure evidence. Its junit is read as XML

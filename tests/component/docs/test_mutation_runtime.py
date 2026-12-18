@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ["pytester"]
+
 REPO = Path(__file__).resolve().parents[3]
 GIB = 2**30
 
@@ -1291,3 +1293,105 @@ def check_a_clean_pass_that_ran_pytest_does_not_read_its_failure_reports_as_the_
         mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, room=nothing,
                             command=_print_and_exit(printed, 1, evidence=""))
     assert raised.value.errno == errno.ENOSPC
+
+
+# --- C.3 stage 1: a real ENOSPC is read from the exceptions pytest was handed, under every shape and exit status ---
+
+_FULL_DISK = '''\
+import errno
+import os
+
+import pytest
+
+
+def _full():
+    return OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "state.json")
+
+
+class SnapshotPublishError(Exception):
+    pass
+
+
+def _published_over_a_full_disk():
+    try:
+        raise _full()
+    except OSError as exc:
+        raise SnapshotPublishError("publish failed") from exc
+'''
+_ENOSPC_SHAPES = {
+    "direct": ("def test_t():\n    raise _full()\n", 1),
+    "chained": ("def test_t():\n    _published_over_a_full_disk()\n", 1),
+    "grouped": ("def test_t():\n    raise ExceptionGroup('teardown', [ValueError('x'), _full()])\n", 1),
+    # the marker names the domain exception, so pytest reports the test as expected to fail and exits 0
+    "xfail-chained": ("@pytest.mark.xfail(raises=SnapshotPublishError)\n"
+                      "def test_t():\n    _published_over_a_full_disk()\n", 0),
+}
+
+
+def _pytest_run(pytester, monkeypatch, body: str) -> tuple[int, str]:
+    """(pytest's exit status, the evidence file its failure-evidence plugin wrote) for a planted test module, run
+    in-process as the mutation job runs its tests (the plugin the clean pass and a mutant run load)."""
+    evidence = pytester.path / "evidence.jsonl"
+    monkeypatch.setenv(mutation.EVIDENCE_ENV, str(evidence))
+    pytester.syspathinsert(mutation.PLUGIN_DIR)
+    pytester.makepyfile(test_planted=_FULL_DISK + "\n\n" + body)
+    result = pytester.runpytest_inprocess("-p", mutation.EVIDENCE_PLUGIN, "-p", "no:cacheprovider", "-p", "no:randomly",
+                                          "-p", "no:xdist")
+    monkeypatch.delenv(mutation.EVIDENCE_ENV)
+    return int(result.ret), evidence.read_text()
+
+
+@pytest.mark.parametrize("path", ["run_mutant", "clean_pass"])
+@pytest.mark.parametrize("shape", sorted(_ENOSPC_SHAPES))
+def test_a_real_enospc_is_infrastructure_whatever_its_shape_or_pytests_exit_status(
+        shape, path, pytester, monkeypatch, tmp_path):
+    """The machine's ENOSPC, raised directly, chained under a domain exception, inside an exception group, and under a
+    domain exception an xfail marker names (pytest exits 0), is infrastructure through the mutant run and through the
+    clean pass: never a survivor or a kill of the mutant, and never a suite that is not clean."""
+    import errno
+
+    body, expected_exit = _ENOSPC_SHAPES[shape]
+    code, evidence = _pytest_run(pytester, monkeypatch, body)
+    assert code == expected_exit  # the xfail case is the one whose exit status says nothing is wrong
+    assert mutation.typed_environment_error(Path(pytester.path) / "evidence.jsonl") == errno.ENOSPC
+    command = _print_and_exit("", code, evidence=evidence)
+    work = tmp_path / "work"
+    work.mkdir()
+    if path == "run_mutant":
+        run = mutation.run_mutant(work, work, "m.x_f__mutmut_1", ["t"], command=command, room=lambda where: 100 * GIB)
+        assert (run.status, run.environment) == ("infrastructure", errno.ENOSPC)
+        assert run.status not in ("survived", "killed")
+    else:
+        with pytest.raises(OSError) as raised:
+            mutation.clean_pass(work, work, ["t"], work / "junit.xml", command=command, room=lambda where: 100 * GIB)
+        assert raised.value.errno == errno.ENOSPC
+
+
+def test_the_infrastructure_exit_and_the_assertion_exit_of_a_clean_pass_stay_distinct(pytester, monkeypatch, tmp_path):
+    """A clean pass over a real ENOSPC raises an OSError (the shard exits 75); one over a failing assertion that only
+    quotes the words raises CleanPassFailed (exit 3), which is no OSError; an xfail-matched assertion is neither."""
+    import errno
+
+    quote = f"def test_t():\n    assert False, 'OSError: [Errno 28] {os.strerror(errno.ENOSPC)}'\n"
+    code, evidence = _pytest_run(pytester, monkeypatch, quote)
+    assert code == 1
+    assert mutation.INFRASTRUCTURE_EXIT == 75 and mutation.CLEAN_PASS_FAILED_EXIT == 3
+    assert not issubclass(mutation.CleanPassFailed, OSError)
+    work = tmp_path / "work"
+    work.mkdir()
+    junit = work / "junit.xml"
+    junit.write_text('<testsuite><testcase classname="t" name="test_t"><failure message="AssertionError: quoted">'
+                     "</failure></testcase></testsuite>")
+    with pytest.raises(mutation.CleanPassFailed):
+        mutation.clean_pass(work, work, ["t"], junit, command=_print_and_exit("", code, evidence=evidence),
+                            room=lambda where: 100 * GIB)
+    run = mutation.run_mutant(work, work, "m.x_f__mutmut_1", ["t"], command=_print_and_exit("", code, evidence=evidence),
+                              room=lambda where: 100 * GIB)
+    assert run.status == "killed"
+    # the same quote under an xfail marker that matches it: pytest exits 0 and the mutant survives, as before
+    marked = ("@pytest.mark.xfail(raises=AssertionError)\n" + quote)
+    code, evidence = _pytest_run(pytester, monkeypatch, marked)
+    assert code == 0
+    run = mutation.run_mutant(work, work, "m.x_f__mutmut_1", ["t"], command=_print_and_exit("", code, evidence=evidence),
+                              room=lambda where: 100 * GIB)
+    assert run.status == "survived"
