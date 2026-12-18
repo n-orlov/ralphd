@@ -802,7 +802,7 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
   pytest's captured output). A run that leaves less than 256 MiB free on its scratch's file system,
   whose log may not have been written at all, is one too. A test whose assertion only quotes the words
   (its message, the later lines of a multi-line message or of pytest's `E` block, its diff, a source line of its
-  traceback, a fake `OSError` with words of its own), or a mutant's own
+  traceback, any line of pytest's short test summary, a fake `OSError` with words of its own), or a mutant's own
   `OSError` such as a missing file, is still a kill.
 - `threshold_pp` is the drop between two runs that is more than noise: `1.96 * sqrt(2 p (1 - p) / n)`
   percentage points for this run's own kill ratio `p` and `n`, never under 1 pp. A paired comparison of

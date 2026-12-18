@@ -161,6 +161,20 @@ CLEAN_PASS_BODIES = {
     "an exception's later message line quoting an I/O error": (
         f"    raise RuntimeError('tool said:\\nOSError: [Errno 5] {_EIO}')\n",
         "test", "test-failure", ["test_case - RuntimeError: tool said:"]),
+    # on CI the short test summary prints a message whole, as the test wrote it: its later lines read as anything
+    "an assertion message quoting an indented summary entry with an I/O error": (
+        f"    report = 'summary:\\n    FAILED test_archive.py::test_backup - OSError: [Errno 5] {_EIO}'\n"
+        "    assert report == '', f'aggregated report differs:\\n{report}'\n",
+        "test", "test-failure", ["test_case - AssertionError: aggregated report differs:"]),
+    "an exception message whose later line reads as an unindented summary entry": (
+        f"    raise RuntimeError('tool said:\\nERROR test_disk.py::t - OSError: [Errno 28] {_NOSPACE}')\n",
+        "test", "test-failure", ["test_case - RuntimeError: tool said:"]),
+    "an assertion message quoting a final count, then a program's full disk": (
+        f"    assert False, 'log:\\n1 failed in 0.1s\\ntar: state.tar: Cannot write: {_NOSPACE}'\n",
+        "test", "test-failure", ["test_case - AssertionError: log:"]),
+    "pytest.fail quoting a report header, then a raised read-only file system": (
+        f"    pytest.fail('log:\\n____ test_y ____\\nE   OSError: [Errno 30] {_ROFS}')\n",
+        "test", "test-failure", ["test_case - Failed: log:"]),
     "the machine's ENOSPC, raised by the test": (
         "    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), 'state.json')\n",
         "infrastructure", "no-space", []),

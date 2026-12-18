@@ -1440,18 +1440,25 @@ def native_environment_error(line: str) -> int | None:
 # pytest's report of a failed test in its output: a test's header (`____ test_x ____`, `____ ERROR at setup of
 # test_x ____`; one `_` a side when the name fills the line) starts its traceback, a `---- Captured stderr call ----`
 # header what the test printed, and any other `==== ... ====` header (the warnings, the final count) ends the
-# report. In the short test summary each entry is one `FAILED <node> - <message>` (or ERROR, ...) line, and on CI
-# (pytest's `CI` or `BUILD_NUMBER`) the later lines of a multi-line message follow it.
+# report. The short test summary (`==== short test summary info ====`) recaps the reports in one entry per failed
+# test, `FAILED <node> - <message>`, and on CI (pytest's `CI` or `BUILD_NUMBER`) it prints each message whole, its
+# later lines as the test wrote them: indented or not, they can read as an entry, a header or a final count. So the
+# summary is bounded from outside, from its title to pytest's own final count, the last count line of the output
+# (`2 failed in 0.15s`, or `==== 2 failed in 0.15s ====` without `-q`), and nothing in it counts: what an entry
+# says, its report already said.
 _REPORT_HEADER = re.compile(r"_+ \S.* _+$")
 _CAPTURED_HEADER = re.compile(r"-+ Captured \S.* -+$")
 _SECTION_HEADER = re.compile(r"=+ \S.* =+$")
 _SUMMARY_TITLE = "short test summary info"
-_SUMMARY_ENTRY = re.compile(r"(?:FAILED|ERROR|XFAIL|XPASS|SKIPPED|PASSED) ")
 _FINAL_COUNT = re.compile(r"\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected)\b.* in [\d.]+s\b.*")
 
 
 def _pytest_e_line(text: str) -> bool:
     return text == "E" or text.startswith(("E ", "E\t"))
+
+
+def _final_count(text: str) -> bool:
+    return bool(_FINAL_COUNT.fullmatch(text.strip("= ") if _SECTION_HEADER.match(text) else text))
 
 
 def environment_error(text: str, *, traceback: bool = False) -> int | None:
@@ -1461,24 +1468,26 @@ def environment_error(text: str, *, traceback: bool = False) -> int | None:
     header, or all of `text` with `traceback`, the form a junit failure element holds) only the exception lines
     count, the first `E` line of each block, which names the exception raised; its source lines (`>` or not),
     its location lines and the later lines of an `E` block (a multi-line assertion message, `pytest.fail` text or
-    exception message, an assertion's diff and its explanation) are the test's. In the short test summary only an
-    entry's own line (`FAILED <node> - <first line>`) counts, never the later lines of its message. What the test
-    printed (a `Captured` section) and output outside any report (a program's diagnostic, INTERNALERROR, a child
-    that died before pytest reported) count line by line."""
-    in_traceback, in_summary, block = traceback, False, False
-    for raw in text.splitlines():
-        line = _ANSI.sub("", raw).strip()
+    exception message, an assertion's diff and its explanation) are the test's. The short test summary, from its
+    title to the output's last final count line, counts for nothing: it recaps the reports, and on CI it holds each
+    message whole, whose later lines may read as anything pytest prints. What the test printed (a `Captured`
+    section) and output outside any report (a program's diagnostic, INTERNALERROR, a child that died before pytest
+    reported, what follows pytest's final count) count line by line."""
+    raws = text.splitlines()
+    lines = [_ANSI.sub("", raw).strip() for raw in raws]
+    in_traceback, block, skip_to = traceback, False, -1
+    for at, (raw, line) in enumerate(zip(raws, lines)):
+        if at <= skip_to:
+            continue  # the short test summary, its final count included
         if _REPORT_HEADER.match(line):
-            in_traceback, in_summary, block = True, False, False
+            in_traceback, block = True, False
             continue
         if _CAPTURED_HEADER.match(line) or _SECTION_HEADER.match(line):
-            in_traceback, in_summary, block = False, _SUMMARY_TITLE in line, False
+            in_traceback, block = False, False
+            if _SUMMARY_TITLE in line:
+                counts = [after for after in range(at + 1, len(lines)) if _final_count(lines[after])]
+                skip_to = counts[-1] if counts else len(lines)
             continue
-        if in_summary and _FINAL_COUNT.fullmatch(line):
-            in_summary = False  # `-q`'s final count, a plain line, ends the summary
-            continue
-        if in_summary and not _SUMMARY_ENTRY.match(line):
-            continue  # a later line of a summary entry's message (pytest prints them whole on CI)
         e_line = _pytest_e_line(line)
         first = e_line and not block
         block = e_line

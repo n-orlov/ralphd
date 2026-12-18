@@ -956,6 +956,10 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
         "a program's diagnostic after the report ends": (
             f"{report}E       AssertionError: x\n==== short test summary info ====\n"
             f"FAILED t.py::test_x - AssertionError: x\n1 failed in 0.10s\ntar: state.tar: Cannot write: {nospace}\n"),
+        "a program's diagnostic after pytest's final count, past a summary message quoting one": (
+            f"{report}E       AssertionError: log:\n==== short test summary info ====\n"
+            f"FAILED t.py::test_x - AssertionError: log:\n1 failed in 0.1s\n1 failed in 0.12s\n"
+            f"dd: error writing '/dev/full': {nospace}\n"),
     }
     quoted = {
         "an assertion message quoting dd": f"E   AssertionError: dd: error writing 'x': {nospace}\n",
@@ -982,6 +986,15 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
             f"{report}E       AssertionError: transcript:\n==== short test summary info ====\n"
             f"FAILED t.py::test_x - AssertionError: transcript:\n  step 1 ok\n  OSError: [Errno 5] {eio}\n"
             f"FAILED t.py::test_y - Failed: log was:\nOSError: [Errno 28] {nospace}\n2 failed in 0.1s\n"),
+        "a summary entry's message quoting an indented entry, as pytest prints it on CI": (
+            f"{report}E       AssertionError: aggregated report differs:\n==== short test summary info ====\n"
+            f"FAILED t.py::test_x - AssertionError: aggregated report differs:\n  summary:\n"
+            f"      FAILED test_archive.py::test_backup - OSError: [Errno 5] {eio}\nassert 'x' == ''\n1 failed in 0.1s\n"),
+        "a summary entry's message whose later lines read as an entry, a header and a final count": (
+            f"{report}E       RuntimeError: tool said:\n==== short test summary info ====\n"
+            f"FAILED t.py::test_x - RuntimeError: tool said:\nERROR t.py::t - OSError: [Errno 28] {nospace}\n"
+            f"____ test_y ____\nE   OSError: [Errno 30] {os.strerror(errno.EROFS)}\n==== warnings summary ====\n"
+            f"1 failed in 0.1s\ntar: state.tar: Cannot write: {nospace}\n1 failed in 0.12s\n"),
         "the source line under a long test's one-underscore header": (
             f"=== FAILURES ===\n_ test_{'x' * 90} _\n\n"
             f'        got = "OSError: [Errno 28] {nospace}"\n>       assert got == ""\n'),
