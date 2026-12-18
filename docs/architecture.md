@@ -1782,7 +1782,7 @@ container and lets the CLI read state even when the container is dead.
 ├── review-findings.json # the same findings, structured (severity/curable/clause/evidence, task 001, #110)
 ├── review-verdict-early.json # review's own early-verdict checkpoint (task 025, requirement H.1/H.4, #264): {approach, verdict, reason (capped), findingsPath, recordedAt}, written atomically the moment review calls the `record-verdict` tool, replaced (never appended) on refinement
 ├── verdict-gate-findings.md # the peer verdict gate's own free-markdown findings, when it rejects (task 019, requirement D.4, #125)
-├── verdict-gate-findings.json # the same findings, structured, the sidecar `verdict_gate_findings_json_file` points at
+├── verdict-gate-findings.json # the same findings, structured, the sidecar `verdict_gate_findings_json_file` points at; every curable blocking finding carries `cured_when` (v0.42 A.1)
 ├── petition-adjudications.json # run-scope CONFIRMED impossibility-petition adjudications, survives _archive_approach (task 011, #112)
 ├── petitions.md        # RUN-scope impossibility-petition filings/adjudications, never the workspace tree (task 065, requirement N.6, #150)
 ├── approach-metadata.json # engine-owned per-approach judge verdicts (review/verdictGate, explicit blocking+residual arrays), written when the judge runs, survives _archive_approach (task 035, requirement B.1)
@@ -4959,6 +4959,15 @@ suite never mistakes one for behavioral coverage of the thing it describes.
   those prompts describe (verdict derived from blocking findings only) is
   pinned separately by `tests/component/judges/test_structured_findings.py` and
   `tests/component/judges/test_review_verdict_findings.py`.
+  `verdict_gate.md` also asks for `cured_when` on every curable blocking
+  finding in `review.md`'s words, and a gate sidecar whose curable blocking
+  finding lacks a usable one is refused and re-asked on the gate's contract
+  ladder (`LoopSupervisor._verdict_gate_read_reply`,
+  `_ask_gate_findings_fix`): the re-ask returns the corrected findings, the
+  engine writes the sidecar and re-reads it, and a spent ladder inserts no
+  cure and charges no cure pass (v0.42 A.1; pinned in
+  `tests/component/engine/test_contract_ladder.py` and
+  `tests/component/judges/test_peer_verdict_gate.py`).
 - **No-paperwork prompt rules** — `planning.md` must plan no task whose
   deliverable is a tracked report or record, name a behaviour-failing test
   in every implementation task, prove a closure by issue comment and commit

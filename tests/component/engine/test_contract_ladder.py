@@ -1308,3 +1308,241 @@ def test_ladder_exhaustion_on_a_prose_reply_keeps_todays_safe_default(tmp_path):
     # today's ordinary archive-with-safe-default consequences, unchanged.
     assert (root / "approaches" / "01").exists()
     assert sup.run.composite_prd_file.exists()
+
+
+# ===========================================================================
+# A.1 part 1: a curable gate finding without a usable `cured_when` is refused
+# and re-asked, for the final peer gate and the phase-scoped one. The gate's
+# findings live in a sidecar the verdict reply does not carry, so the re-ask
+# returns the corrected findings and the engine re-reads them.
+# ===========================================================================
+
+
+def _gate_finding(**over) -> dict:
+    item = {"severity": "blocking", "curable": True, "clause": "requirement A",
+            "evidence": "requirement A is not met", "author": "verdict_gate",
+            "cured_when": "requirement A is met"}
+    item.update(over)
+    return item
+
+
+def _without_cured_when() -> dict:
+    item = _gate_finding()
+    del item["cured_when"]
+    return item
+
+
+_REJECTED = json.dumps({"verdict": "rejected", "reason": "A is not met"})
+
+
+class _GateSidecarRunner:
+    """The runner of a gate whose first reply writes the findings sidecar as a
+    side effect, the way the hat's own workspace work does. Every later call
+    is a re-ask, answered from `reasks`."""
+
+    def __init__(self, sup, sidecar, reasks=()):
+        self.sup, self.sidecar = sup, sidecar
+        self.reasks = list(reasks)
+        self.calls = 0
+        self.prompts: list[str] = []
+        self.running = False
+
+    def interrupt(self) -> bool:
+        return self.running
+
+    async def run(self, prompt, transcript, **kw):
+        self.prompts.append(prompt)
+        self.calls += 1
+        if self.calls == 1:
+            atomic_write_json(
+                self.sup.run.verdict_gate_findings_json_file, self.sidecar)
+            return _ok(_REJECTED)
+        reply = self.reasks[min(self.calls - 2, len(self.reasks) - 1)]
+        return _ok(reply)
+
+
+def _final_gate_sup(tmp_path, sidecar, reasks=(), **over):
+    sup = _supervisor_verdict_gate_ladder(
+        tmp_path, [_ok(_REJECTED)], **{"max_approaches": 1, **over})
+    sup.runner = _GateSidecarRunner(sup, sidecar, reasks)
+    return sup
+
+
+def _faults(root: Path) -> list[dict]:
+    return [e for e in _events(root) if e.get("type") == "contract.agent_fault"]
+
+
+def test_a_final_gate_findings_sidecar_missing_cured_when_is_refused_and_re_asked(tmp_path):
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()], [corrected])
+    sup.cfg.cure_pass_ceiling = 3
+
+    asyncio.run(sup._step_verdict_gate())
+
+    # the refused sidecar was re-asked over, with the rule named, and the
+    # re-ask did not charge an iteration
+    assert sup.runner.calls == 2
+    assert "cured_when" in sup.runner.prompts[1]
+    assert "requirement A" in sup.runner.prompts[1]
+    assert sup.iterations_used == 1
+    violations = [e for e in _events(sup.run.root)
+                  if e.get("type") == "contract.violation"]
+    assert violations and any("cured_when" in str(v["errors"])
+                              for v in violations)
+    assert _faults(sup.run.root) == []
+    # the engine re-read the corrected sidecar: the cure pass is taken, with
+    # the finding's own `cured_when` as the cure's criteria
+    assert sup._gate_findings()[0]["cured_when"] == "requirement A is met"
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup._gate_cure_passes_for_approach(1) == 1
+
+
+def _exhaustion_outcome(sup):
+    outcome = asyncio.run(sup._step_verdict_gate())
+    root = sup.run.root
+    return {
+        "outcome": outcome,
+        "faults": [(e["hat"], e.get("attempts")) for e in _faults(root)],
+        "archived": (root / "approaches" / "01").exists(),
+        "composite": sup.run.composite_prd_file.exists(),
+        "gateCurePasses": sup.run.read_status().get("gateCurePasses"),
+        "cures": [t["id"] for t in sup.run.read_tasks().get("tasks", [])
+                  if t.get("origin") == "review-cure"],
+    }
+
+
+def test_a_final_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as_an_unrepaired_payload_does(tmp_path):
+    reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                        "findings": [_without_cured_when()]})
+    unusable = _final_gate_sup(tmp_path / "unusable", [_without_cured_when()],
+                               [reply])
+    baseline = _supervisor_verdict_gate_ladder(
+        tmp_path / "baseline", [_ok("hard to say, would need another look")],
+        max_approaches=1)
+
+    got = _exhaustion_outcome(unusable)
+    existing = _exhaustion_outcome(baseline)
+
+    # every attempt the ladder grants was made
+    assert unusable.runner.calls == 1 + unusable.cfg.contract_retry_max
+    # the existing exhaustion outcome of this gate's ladder, field for field:
+    # the same next step, the same agent fault, the same archive
+    assert got["outcome"] == existing["outcome"] == ("tail",)
+    assert got["faults"] == existing["faults"] and len(got["faults"]) == 1
+    assert got["archived"] is existing["archived"] is True
+    assert got["composite"] is existing["composite"] is True
+    # and no cure task, no cure pass
+    assert got["cures"] == [] and got["gateCurePasses"] in (None, {})
+    assert not _events_of(unusable, "approach.gate_cure_pass")
+
+
+def _events_of(sup, kind):
+    return [e for e in _events(sup.run.root) if e.get("type") == kind]
+
+
+def test_a_blank_cured_when_is_refused_like_a_missing_one(tmp_path):
+    sup = _final_gate_sup(tmp_path, [_gate_finding(cured_when="   ")], [
+        json.dumps({"verdict": "rejected", "reason": "x",
+                    "findings": [_gate_finding()]})])
+    asyncio.run(sup._step_verdict_gate())
+    assert sup.runner.calls == 2
+    assert _faults(sup.run.root) == []
+    assert sup._gate_findings()[0]["cured_when"] == "requirement A is met"
+
+
+def test_a_verified_gate_is_never_held_to_the_cured_when_rule(tmp_path):
+    sup = _supervisor_verdict_gate_ladder(
+        tmp_path, [_ok(json.dumps({"verdict": "verified"}))])
+    atomic_write_json(sup.run.verdict_gate_findings_json_file,
+                      [_without_cured_when()])
+    assert asyncio.run(sup._step_verdict_gate()) == ("done", "succeeded")
+    assert sup.runner.calls == 1
+
+
+# -- the phase-scoped gate ------------------------------------------------------
+
+
+def _phase_gate_sup(tmp_path, sidecar, reasks):
+    from tests.component.judges.test_phase_gate_cure import (
+        _seeded_sup, _verified)
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "run" / "prd.md").write_text("# PRD\n")
+
+    def reject(sup, prompt=""):
+        atomic_write_json(sup.run.verdict_gate_findings_json_file, sidecar)
+        return _ok(_REJECTED)
+
+    sup = _seeded_sup(tmp_path, {"review": [_verified],
+                                 "verdict_gate": [reject]},
+                      peer_verdict_gate=True, infra_outage_budget_s=0.0,
+                      contract_retry_max=2)
+    asked: list[str] = []
+    answers = list(reasks)
+
+    async def side_call(spend_phase, model_hat, prompt, transcript, **kw):
+        asked.append(prompt)
+        return answers[min(len(asked) - 1, len(answers) - 1)], {}
+
+    sup._run_side_call = side_call
+    return sup, asked
+
+
+def test_a_phase_gate_findings_sidecar_missing_cured_when_is_refused_and_re_asked(tmp_path):
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()],
+                                 [corrected])
+
+    asyncio.run(sup._run_phase_review("one"))
+
+    assert len(asked) == 1 and "cured_when" in asked[0]
+    assert _phase_events(sup, "contract.agent_fault") == []
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+def test_a_phase_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as_an_unparseable_reply_does(tmp_path):
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                        "findings": [_without_cured_when()]})
+    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()], [reply])
+    parked = []
+    real = sup._park_judge_no_verdict
+
+    async def spy(hat, approach, reason):
+        parked.append((hat, reason))
+        return await real(hat, approach, reason)
+
+    sup._park_judge_no_verdict = spy
+
+    outcome = asyncio.run(sup._run_phase_review("one"))
+
+    # the same outcome the gate's unrepaired payload gets in phase scope
+    # (tests/component/judges/test_phase_gate_ladder.py, `_no_verdict`)
+    assert outcome == ("tail",)
+    assert parked == [("verdict_gate", "unparseable_reply")]
+    assert len(asked) == sup.cfg.contract_retry_max
+    (fault,) = _phase_events(sup, "contract.agent_fault")
+    assert fault["hat"] == "verdict_gate"
+    (no_verdict,) = _phase_events(sup, "verdict_gate.no_verdict")
+    assert no_verdict["reason"] == "unparseable_reply"
+    assert (sup.run.read_status()["gateRejectionEnding"]
+            == state.GATE_REJECTION_ENDING_NO_VERDICT)
+    # no cure task, no cure pass
+    assert [t for t in sup.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure"] == []
+    assert _phase_events(sup, "approach.gate_cure_pass") == []
+    assert sup.run.read_status().get("gateCurePasses") in (None, {})
+
+
+def test_the_finding_schema_required_list_is_unchanged_by_the_cured_when_rule():
+    assert findings.FINDING_SCHEMA["required"] == [
+        "severity", "curable", "clause", "evidence"]

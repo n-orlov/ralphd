@@ -12004,6 +12004,20 @@ class LoopSupervisor:
         through to the ordinary archive/replan-or-finish edges below,
         never a cure pass over findings the engine cannot itself parse.
         """
+        items = self._gate_findings_readable()
+        if items is None or transitions.review_cured_when_errors(items):
+            # A curable blocking finding with no usable `cured_when` is a
+            # contract violation (`_verdict_gate_read_reply` re-asks over
+            # it); a sidecar still carrying one after the ladder is spent
+            # is as unusable as an unreadable one: no cure is built from it
+            # and no cure pass is charged for it.
+            return None
+        return items
+
+    def _gate_findings_readable(self) -> list[dict] | None:
+        """The gate's structured sidecar exactly as it stands on disk: the
+        valid findings list, or `None` for an absent or unreadable file.
+        `_gate_findings` adds the `cured_when` business rule on top."""
         path = self.run.verdict_gate_findings_json_file
         if not path.exists():
             return None
@@ -12011,6 +12025,77 @@ class LoopSupervisor:
             return findings.read_findings_json(path)
         except ValueError:
             return None
+
+    def _gate_findings_cured_when_errors(self) -> list[str]:
+        """The gate sidecar's `cured_when` contract errors, read fresh from
+        disk: the same business rule (`transitions.review_cured_when_errors`)
+        review's ladder holds its own curable findings to."""
+        return transitions.review_cured_when_errors(
+            self._gate_findings_readable())
+
+    async def _ask_gate_findings_fix(
+        self, errors: list[str], final_text: str | None
+    ) -> tuple[str, dict]:
+        """The verdict gate's contract re-ask when its findings SIDECAR is
+        what is wrong. `_ask_contract_fix` forbids workspace work, so a
+        corrected verdict line alone cannot repair a file; this re-ask asks
+        for the corrected verdict payload with the complete corrected
+        findings list under a `findings` key. The engine writes that list to
+        the gate's own sidecar (`write_findings_json` validates every
+        finding first; an invalid list is never written) and hands the
+        payload, without `findings`, back to the ladder, which re-reads the
+        sidecar on the next validation. Uncounted, like every re-ask."""
+        path = self.run.verdict_gate_findings_json_file
+        try:
+            current = path.read_text()
+        except OSError:
+            current = ""
+        contract_dir = self.run.artifacts_dir / "contract"
+        contract_dir.mkdir(parents=True, exist_ok=True)
+        self._contract_calls += 1
+        transcript = contract_dir / f"{self._contract_calls:04d}.jsonl"
+        excerpt = (final_text or "")[-CONTRACT_REASK_FINAL_TEXT_MAX_CHARS:]
+        prompt = (
+            "Your previous response for the 'verdict_gate' step did not "
+            "satisfy its required response contract:\n\n"
+            + "\n".join(f"- {e}" for e in errors)
+            + "\n\nYour findings sidecar (verdict-gate-findings.json) "
+            "currently reads:\n\n"
+            + current[-CONTRACT_REASK_FINAL_TEXT_MAX_CHARS:]
+            + (
+                "\n\nYour previous response for this step was (verbatim, "
+                "possibly truncated to its last "
+                f"{CONTRACT_REASK_FINAL_TEXT_MAX_CHARS} characters):\n\n"
+                + excerpt
+                if excerpt else ""
+            )
+            + "\n\nEvery curable blocking finding carries `cured_when`: "
+            "the end state that will be true once the finding is cured, "
+            "written as a checkable criterion (at most about five "
+            "checkable clauses), not a complaint. Reply with ONLY one JSON "
+            "object: your corrected verdict payload (`verdict`, `reason`, "
+            "...) plus a `findings` key holding the COMPLETE corrected "
+            "findings list (every finding, with all of its fields and "
+            "`author` \"verdict_gate\"). The engine writes that list to the "
+            "sidecar for you. Do not perform any workspace work and do not "
+            "include anything other than that JSON object."
+        )
+        raw, usage = await self._run_side_call(
+            "verdict_gate", "verdict_gate", prompt, transcript,
+            usage_phase="contract")
+        line = last_nonblank_line(raw)
+        try:
+            corrected = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            return raw, usage
+        if not isinstance(corrected, dict) or "findings" not in corrected:
+            return raw, usage
+        items = corrected.pop("findings")
+        try:
+            findings.write_findings_json(path, items)
+        except (ValueError, OSError, TypeError) as exc:
+            log.warning("verdict_gate re-ask findings not written: %s", exc)
+        return json.dumps(corrected), usage
 
     def _gate_rejection_signature(
         self, findings_list: list[dict] | None
@@ -12671,7 +12756,8 @@ class LoopSupervisor:
         except (json.JSONDecodeError, TypeError, AttributeError):
             parsed = None
         if isinstance(parsed, dict) and not contracts.validate_payload("verdict_gate", parsed):
-            if not transitions.verdict_gate_report_errors(parsed):
+            if not (transitions.verdict_gate_report_errors(parsed)
+                    or self._gate_sidecar_errors(parsed)):
                 approved = parsed.get("verdict") == "verified"
                 return approved, parsed, None
 
@@ -12683,10 +12769,15 @@ class LoopSupervisor:
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
+            if self._gate_findings_cured_when_errors():
+                coro = self._ask_gate_findings_fix(
+                    prior_errors or [], result.final_text)
+            else:
+                coro = self._ask_contract_fix(
+                    "verdict_gate", prior_errors or [],
+                    final_text=result.final_text)
             raw, _usage = asyncio.run_coroutine_threadsafe(
-                self._ask_contract_fix("verdict_gate", prior_errors or [],
-                                       final_text=result.final_text),
-                event_loop).result()
+                coro, event_loop).result()
             replies.append(raw or "")
             return last_nonblank_line(raw)
 
@@ -12695,7 +12786,9 @@ class LoopSupervisor:
             "verdict_gate", respond,
             max_retries=self.cfg.contract_retry_max,
             state=self.run,
-            extra_validate=transitions.verdict_gate_report_errors,
+            extra_validate=lambda payload: (
+                transitions.verdict_gate_report_errors(payload)
+                or self._gate_sidecar_errors(payload)),
         )
         if not enforcement.ok:
             all_empty = all(not r.strip() for r in replies)
@@ -12703,6 +12796,16 @@ class LoopSupervisor:
         payload = enforcement.payload
         approved = payload.get("verdict") == "verified"
         return approved, payload, None
+
+    def _gate_sidecar_errors(self, payload: dict) -> list[str]:
+        """A `rejected` gate claim whose findings sidecar carries a curable
+        blocking finding with a missing or unusable `cured_when` is a
+        contract violation: the sidecar is read fresh on every attempt, so a
+        corrected file is what ends the re-ask. A `verified` claim writes no
+        findings and is never held to the rule."""
+        if payload.get("verdict") != "rejected":
+            return []
+        return self._gate_findings_cured_when_errors()
 
     def _record_gate_approach_verdict(self, approach: int, approved: bool,
                                       payload: dict | None) -> None:

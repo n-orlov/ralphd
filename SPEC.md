@@ -591,7 +591,7 @@ out of scope (#319 item 2).
 | `src/ralphd/prompts/steer.md` | v0.14 requirement G (#98, task 009): the `steer` hat's prompt. Reshapes state (inserts/updates/deletes tasks, amends the standing rules) in response to unsettled operator steering; writes no code, holds absolute top priority over any pending/validation-failed task, and reports `{"settled": ..., "notes": ...}` -- never a claim about whether the tasks it touched will pass. Builtin-only, like `reflect.md`. |
 | `src/ralphd/prompts/prd_brief.md` | v0.40.2 (§4.8): the `brief` hat's summariser prompt. Compresses the run's PRD (the composite PRD after a replan, whose "Previous attempt history" earns a lessons section) into a 600-1200 word orientation brief with fixed sections; uses no tools and writes no file. Builtin-only (mount-overridable, not in `PROMPT_NAMES`), like `reflect.md`. |
 | `src/ralphd/prompts/plan_review.md` | v0.14 requirement K (#101, task 018): the opt-in (`peer_plan_review: false` by default) peer plan-review gate's prompt -- runs once after planning, before the worker touches a task, and either approves the fresh plan or objects with findings that route back into a bounded planning revision (`peer_plan_review_max_revisions`, default `2`). Its objection grounds include a paperwork task (a tracked report or record as the deliverable) and an implementation task with no behaviour-failing test. Builtin-only. |
-| `src/ralphd/prompts/verdict_gate.md` | v0.14 requirement L (#101, task 020): the opt-in (`peer_verdict_gate: false` by default), genuinely BLIND peer verdict gate's prompt -- runs once per approach after review's own `verified` verdict, handed only the finished work and the PRD, never the reviewer's reasoning or verdict, and either approves the run's exit or rejects it back into a new approach. Builtin-only. The blindness is an HONOR-SYSTEM limit, not a technical wall: nothing stops the agent subprocess from reading `iterations/`, `events.jsonl` or `output.jsonl` anyway, and nothing in the harness prevents that read before it happens -- so v0.17 requirement D.5 (#125 A) adds a post-hoc check instead (`state.detect_verdict_gate_peek`, called from `LoopSupervisor._record_verdict_gate_peek` at both call sites) that flags a tool call whose arguments mention any of those three paths as a `verdict_gate_peek` event plus a `verdictGatePeeks` entry on the run's status document: a peek is DETECTED after the fact, never PREVENTED, and the flag is a RECORDED OBSERVATION, never a verdict override; see `test_verdict_gate_peek_task020.py`. |
+| `src/ralphd/prompts/verdict_gate.md` | v0.14 requirement L (#101, task 020): the opt-in (`peer_verdict_gate: false` by default), genuinely BLIND peer verdict gate's prompt -- runs once per approach after review's own `verified` verdict, handed only the finished work and the PRD, never the reviewer's reasoning or verdict, and either approves the run's exit or rejects it back into a new approach. Builtin-only. The blindness is an HONOR-SYSTEM limit, not a technical wall: nothing stops the agent subprocess from reading `iterations/`, `events.jsonl` or `output.jsonl` anyway, and nothing in the harness prevents that read before it happens -- so v0.17 requirement D.5 (#125 A) adds a post-hoc check instead (`state.detect_verdict_gate_peek`, called from `LoopSupervisor._record_verdict_gate_peek` at both call sites) that flags a tool call whose arguments mention any of those three paths as a `verdict_gate_peek` event plus a `verdictGatePeeks` entry on the run's status document: a peek is DETECTED after the fact, never PREVENTED, and the flag is a RECORDED OBSERVATION, never a verdict override; see `test_verdict_gate_peek_task020.py`. The prompt asks for `cured_when` on every curable blocking finding in review's own words and examples (v0.42 A.1): a gate cure task's `successCriteria` is that text, never a rewrite of the finding's clause and evidence. |
 | `src/ralphd/prompts/judge_retry.md` | The bounded-budget wording appended to a judging hat's retry prompt (`LoopSupervisor._dispatch_verdict_gate`): the previous attempt ran out of output budget, so the hat must emit its verdict payload within a bounded investigation. Never part of a first attempt's prompt. |
 | `src/ralphd/engine/main.py` | Entrypoint and startup order: argparse-only `--help`/`--version`, run-dir `flock`, `schemaVersion` check, creds/skills placement, redaction-set build, PRD copy, then `LoopSupervisor.run_job()` + `uvicorn` in one event loop. Owns the `on_complete_cmd` hook and the process exit codes. |
 | `src/ralphd/engine/config.py` | `JobConfig` (every budget, flag, timeout and retry knob, with its default and `RALPHD_*` override) and its `effective()` view for `GET /config`; the container path constants; the overlay → `/config` → builtin resolution order (`overlay_or_config`, `overlay_write_path`); per-hat model resolution (`model_for`, `MODEL_HATS`) and the retired-knob migration (`_migrate_legacy_model_config`, task 006). |
@@ -1411,6 +1411,24 @@ declared unusable-findings edge to `finishing`, ending the run
 through to the ordinary rejection ladder, so none archives the approach or
 writes a composite PRD off a findings channel the engine itself cannot
 read.
+**The peer verdict gate's findings sidecar is held to the same rule (v0.42
+A.1).** A `rejected` gate claim whose `verdict-gate-findings.json` carries a
+curable blocking finding with a missing, blank or unusable `cured_when`
+(`findings.curable_findings_missing_cured_when`,
+`transitions.review_cured_when_errors`, the checks review's ladder makes) is
+refused on the gate's contract ladder (`LoopSupervisor._verdict_gate_read_reply`)
+and re-asked. The sidecar is a file, and a re-ask forbids workspace work, so
+the re-ask (`_ask_gate_findings_fix`) asks for the corrected verdict payload
+with the complete corrected findings list under a `findings` key; the engine
+writes that list to the sidecar (only after every finding validates) and
+re-reads the file on the next attempt, never the reply. The same ladder runs
+for the final peer gate and the phase-scoped one, and `FINDING_SCHEMA`'s
+`required` list is unchanged. When the ladder is spent with the field still
+missing, `_gate_findings` reads the sidecar as unusable: no cure task is
+inserted, no cure pass is charged, and the outcome is the gate ladder's
+existing exhaustion outcome for an unrepaired payload (the approach is
+archived and a composite PRD written on the final gate; the no-verdict park of
+`unparseable_reply` in phase scope), with the same `contract.agent_fault`.
 `contract.agent_fault` (already emitted by
 `contract_enforcement.enforce_contract`) is the witness; no new event is
 added. Three existing bounds stop a permanently-broken reviewer spinning:
@@ -3347,7 +3365,7 @@ strictly append-only.
 ├── debt.json                # the debt ledger: verifier notes on a form-met-substance-missed clause, appended by `RunDir.record_debt` (task 006, requirement A.3, #155)
 ├── debt.md                  # the same ledger, rendered for a human, open then resolved (task 006, requirement A.3, #155)
 ├── verdict-gate-findings.md # verdict_gate's own free-markdown findings, when it rejects (task 019, requirement D.4, #125)
-├── verdict-gate-findings.json # the same findings, structured with per-finding authorship (task 019, requirement D.4, #125)
+├── verdict-gate-findings.json # the same findings, structured with per-finding authorship, plus cured_when on every curable blocking finding (task 019, requirement D.4, #125; v0.42 A.1)
 ├── petition-adjudications.json # run-scope CONFIRMED impossibility-petition adjudications, survives approach archiving (task 011, requirement C.3, #112)
 ├── petitions.md             # RUN-scope impossibility-petition filings/adjudications, never a workspace file (task 065, requirement N.6, #150)
 ├── approach-metadata.json   # engine-owned per-approach judge verdicts: review/verdictGate, each with explicit blocking+residual arrays, written as the judge runs, survives approach archiving (task 035, requirement B.1)
