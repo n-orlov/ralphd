@@ -2525,9 +2525,9 @@ def record_refuted_adjudications(run, adjudications) -> list[str]:
 
 # #209 defect 4: the clause boundary and the clause bound a REFUTED remedy's
 # own `cured_when` is folded to below -- `plan_ingestion`'s `_CLAUSE_SPLIT_
-# RE`/`_MAX_CHECKABLE_CLAUSES` and `state._CURE_CLAUSE_SPLIT_RE`, character
-# for character. Duplicated rather than imported, for a harder reason than
-# the one state.py gives for the same duplication: `plan_ingestion` reaches
+# RE`/`_MAX_CHECKABLE_CLAUSES`, character for
+# character. Duplicated rather than imported, for a hard reason:
+# `plan_ingestion` reaches
 # `contract_enforcement` -> `contracts` -> `transitions`, and `transitions`
 # imports THIS module at module level, so an import here would close a
 # genuine cycle. `tests/test_petitions.py` pins a produced `cured_when`

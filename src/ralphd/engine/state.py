@@ -5684,36 +5684,13 @@ def is_review_cure_origin(task: dict) -> bool:
     return isinstance(task, dict) and task.get("origin") == TASK_ORIGIN_REVIEW_CURE
 
 
-# The same clause boundary `plan_ingestion._CLAUSE_SPLIT_RE` uses --
-# duplicated here (not imported) for the same reason `_WORKER_SPLIT_
-# PASSTHROUGH_FIELDS` above is duplicated rather than imported: this
-# module must not depend on `plan_ingestion` (the reverse dependency
-# already exists).
-_CURE_CLAUSE_SPLIT_RE = re.compile(r"[.!?;]+(?=\s|$)")
-
-
-def _cure_task_success_criteria(finding: dict) -> str:
-    """Task 009 (requirement C.1, #141): build a cure task's
-    `successCriteria` from a single blocking finding's own `clause` and
-    `evidence`, split at the same sentence/clause boundary a planner's
-    own criteria are held to and bounded to at most 5 clauses -- so an
-    engine-generated cure task's criteria stays inside the same shape a
-    planner-authored one must, never an unbounded dump of a verbose
-    finding's full prose.
-    """
-    clause = str(finding.get("clause") or "").strip()
-    evidence = str(finding.get("evidence") or "").strip()
-    parts: list[str] = []
-    for text in (clause, evidence):
-        if not text:
-            continue
-        for piece in _CURE_CLAUSE_SPLIT_RE.split(text):
-            piece = piece.strip()
-            if piece:
-                parts.append(piece)
-    if not parts:
-        parts = ["resolve the review finding"]
-    return "; ".join(parts[:5])
+# A cure task built from a finding that carries no `cured_when` (a
+# hand-built fixture, or a finding recorded before `cured_when` existed)
+# still needs a non-empty criterion. It is this fixed sentence, never text
+# derived from the finding's `clause` or `evidence`: those go to the task's
+# `description`, and a criterion cut from them could stop mid-sentence.
+CURE_CRITERIA_WITHOUT_CURED_WHEN = (
+    "resolve the review finding this task's title and description name")
 
 
 def _cure_task_description(finding: dict) -> str:
@@ -5721,13 +5698,13 @@ def _cure_task_description(finding: dict) -> str:
     `description` field -- distinct from `successCriteria`, which this
     same task now sources from the finding's own `cured_when` when it
     carries one (`cure_task_from_finding` below) -- built from the SAME
-    `clause` + `evidence` pair `_cure_task_success_criteria` used to fold
-    into `successCriteria` alone before `cured_when` existed. Plain
+    `clause` + `evidence` pair that, before `cured_when` existed, was folded
+    into `successCriteria` (it no longer is, for any finding). Plain
     concatenation, no clause-count bound: this field is not itself a
     criterion a worker is scored against, only the human-readable context
     a worker or reader sees beside the specification (`cured_when`, or on
-    a legacy finding missing it, the same fallback text `_cure_task_
-    success_criteria` still builds) that IS the criterion.
+    a finding missing it `CURE_CRITERIA_WITHOUT_CURED_WHEN`) that IS the
+    criterion.
     """
     clause = str(finding.get("clause") or "").strip()
     evidence = str(finding.get("evidence") or "").strip()
@@ -5738,9 +5715,8 @@ def _cure_task_description(finding: dict) -> str:
 def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     """Task 009 (PRD requirement C.1, #141): the one cure task built from
     a single BLOCKING, curable finding a `rejected` review just returned
-    -- `title` from the finding's own `clause`, `successCriteria` built
-    from that same `clause` plus its `evidence` (`_cure_task_success_
-    criteria` above), `origin: "review-cure"` always. `id` is
+    -- `title` from the finding's own `clause`, `successCriteria` the
+    finding's own `cured_when` (below), `origin: "review-cure"` always. `id` is
     deterministic from `(approach, index)` -- `f"cure-{approach:02d}-
     {index:02d}"` -- so every cure task this run ever creates has a
     unique, human-legible id without reading the rest of `tasks.json`
@@ -5761,9 +5737,11 @@ def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     ladder above sees only the residue -- an overrun no legal rewrite can
     fix. This function itself is unaffected and still copies `cured_when`
     VERBATIM. A finding with no `cured_when` -- a hand-built
-    fixture, or a finding from before this task existed -- falls back to
-    `_cure_task_success_criteria`'s own clause+evidence derivation,
-    unchanged. Either way, `description` (new) is always built from
+    fixture, or a finding from before this task existed -- gets the fixed
+    `CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence: the clause-and-evidence
+    derivation (cut at five clauses, which could stop mid-sentence) is gone
+    for every finding source, and the evidence reaches the task only through
+    `description`. Either way, `description` (new) is always built from
     `clause` + `evidence` alone (`_cure_task_description` above) -- the
     human-readable context beside whichever text is actually the
     criterion.
@@ -5790,7 +5768,7 @@ def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     if isinstance(cured_when, str) and cured_when.strip():
         success_criteria = cured_when.strip()
     else:
-        success_criteria = _cure_task_success_criteria(finding)
+        success_criteria = CURE_CRITERIA_WITHOUT_CURED_WHEN
     task = {
         "id": f"cure-{approach:02d}-{index:02d}",
         "title": clause,

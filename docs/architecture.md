@@ -3349,8 +3349,17 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   set a new `description` field from `clause` + `evidence`
   (the specification and its human-readable context, kept separate); a
   finding with no `cured_when` (a fixture predating this task, or a direct
-  `insert_cure_tasks` caller that supplies none) falls back to the
-  pre-existing clause+evidence derivation unchanged. Tests:
+  `insert_cure_tasks` caller that supplies none) no longer gets criteria
+  derived from its clause and evidence (PRD v0.42 A.1: that derivation was
+  cut at five clauses, could stop mid-sentence and spent the budget on
+  clone-identity evidence): it gets the fixed
+  `state.CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence, and the evidence
+  reaches the task through `description` alone. The peer verdict gate's
+  curable findings carry `cured_when` too (its prompt asks for it and its
+  contract ladder re-asks a finding without one), so a gate cure's
+  `successCriteria` is the gate finding's own text. A confirmation
+  review's cure section renders a recorded cure that has no `cured_when`
+  (a cure from before this wave) as `unknown`, never `None`. Tests:
   `tests/component/engine/test_cured_when.py` (task 031's own module: the schema/business-
   rule layer, the ladder re-ask and its recovery, and the criteria
   substitution itself).

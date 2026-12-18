@@ -27,9 +27,11 @@ Four groups of nodes:
 * `state.cure_task_from_finding`/`insert_cure_tasks` -- the criteria
   SUBSTITUTION itself: `cured_when` becomes `successCriteria` verbatim,
   `clause`/`evidence` become `description`, and a finding with no
-  `cured_when` still falls back to the pre-existing clause+evidence
-  derivation (backward compatible with every fixture task 009 already
-  pinned).
+  `cured_when` gets no criteria derived from its clause or evidence
+  (the pre-existing clause+evidence derivation is gone): since A.1
+  (v0.42) it gets the fixed `state.CURE_CRITERIA_WITHOUT_CURED_WHEN`
+  sentence instead, for every finding source, and the evidence reaches
+  the task's `description` only.
 
 #209 defect 1 narrows two of those nodes, in place. The bound itself is
 unchanged, but an overrun `cured_when` with a lossless, lint-clean fold is
@@ -48,7 +50,7 @@ import json
 
 import pytest
 
-from ralphd.engine import findings, plan_ingestion, transitions
+from ralphd.engine import findings, plan_ingestion, state, transitions
 from ralphd.engine.state import cure_task_from_finding, insert_cure_tasks
 
 from tests.conftest import supervisor_factory
@@ -62,6 +64,13 @@ def _curable_blocking(clause: str, evidence: str, **overrides) -> dict:
                "evidence": evidence}
     payload.update(overrides)
     return payload
+
+
+def _gate_supervisor(root):
+    root.mkdir(parents=True)
+    sup = _supervisor(root)
+    sup._approach = 1
+    return sup
 
 
 def _write_findings(sup, findings_list: list[dict]) -> None:
@@ -270,12 +279,58 @@ def test_cure_task_from_finding_uses_cured_when_as_success_criteria():
         "requirement E.2 (#171) -- the notify tool is missing")
 
 
-def test_cure_task_from_finding_falls_back_without_cured_when():
-    finding = _curable_blocking("requirement E.2 (#171)", "concrete gap")
+def test_a_cure_without_cured_when_gets_no_criteria_derived_from_clause_or_evidence():
+    """Replaces `test_cure_task_from_finding_falls_back_without_cured_when`
+    (it pinned the clause-and-evidence fallback A.1 removes): a finding with
+    no `cured_when`, from any source, yields the fixed engine sentence as
+    its criteria and the clause and evidence go to the description only."""
+    evidence = ("clone identity: alpha. beta. gamma. delta. epsilon. zeta. "
+                "eta. theta. the real gap")
+    finding = _curable_blocking("requirement E.2 (#171)", evidence)
     task = cure_task_from_finding(1, 1, finding)
-    assert "requirement E.2 (#171)" in task["successCriteria"]
-    assert "concrete gap" in task["successCriteria"]
-    assert task["description"] == "requirement E.2 (#171) -- concrete gap"
+    assert task["successCriteria"] == state.CURE_CRITERIA_WITHOUT_CURED_WHEN
+    for text in ("requirement E.2", "clone identity", "the real gap"):
+        assert text not in task["successCriteria"]
+    assert task["description"] == f"requirement E.2 (#171) -- {evidence}"
+    assert not hasattr(state, "_cure_task_success_criteria")
+
+
+def test_a_gate_cure_inserted_from_a_cured_when_has_exactly_that_text_as_criteria(
+        tmp_path):
+    """A.1.3 for the peer verdict gate, final and phase: `_take_gate_cure_pass`
+    and `_take_phase_cure_pass(..., "verdict_gate", ...)` insert the gate
+    finding's own `cured_when` whole as `successCriteria`, the evidence only in
+    `description`."""
+    cured_when = ("every clone of the repository resolves its own head. "
+                  "the range renders for each of them")
+    finding = _curable_blocking(
+        "requirement A.3 (#9)", "clone identity: " + "x. " * 9 + "end",
+        cured_when=cured_when)
+
+    sup = _gate_supervisor(tmp_path / "final")
+    sup.run.write_tasks({"version": 1, "tasks": []})
+    findings.write_findings_json(sup.run.verdict_gate_findings_json_file,
+                                 [finding])
+    sup._take_gate_cure_pass(1)
+    (final_cure,) = sup.run.read_tasks()["tasks"]
+
+    sup = _gate_supervisor(tmp_path / "phase")
+    sup.run.write_tasks({
+        "version": 1,
+        "phases": [{"id": "one", "title": "P1", "reviewFocus": "f",
+                    "gate": "closed", "rounds": 0, "records": []}],
+        "tasks": [{"id": "001", "title": "t", "phase": "one",
+                   "status": "completed", "successCriteria": "c",
+                   "dependsOn": []}]})
+    sup._take_phase_cure_pass("one", "verdict_gate", 1, [finding])
+    (phase_cure,) = [t for t in sup.run.read_tasks()["tasks"]
+                     if t.get("origin") == "review-cure"]
+
+    for cure in (final_cure, phase_cure):
+        assert cure["successCriteria"] == cured_when
+        assert cure["description"].startswith("requirement A.3 (#9) -- ")
+        assert "clone identity" in cure["description"]
+        assert "clone identity" not in cure["successCriteria"]
 
 
 def test_insert_cure_tasks_persists_cured_when_as_success_criteria(tmp_path):

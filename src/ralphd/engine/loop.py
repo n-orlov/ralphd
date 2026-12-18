@@ -318,6 +318,18 @@ def _read_workspace_version(workspace: Path) -> str | None:
 _SCOPE_PHASE = object()
 
 
+def _confirmation_cured_when(payload: dict) -> str:
+    """The `cured_when` text a confirmation review's cure section shows for
+    one recorded cure entry: the finding's own text as `repr` (so the
+    quoting matches the clause beside it), or the word `unknown` for a cure
+    recorded with none (a pre-wave cure, or a hand-built finding) -- never
+    the string `None`."""
+    value = payload.get("curedWhen") if isinstance(payload, dict) else None
+    if isinstance(value, str) and value.strip():
+        return repr(value)
+    return "unknown"
+
+
 class LoopSupervisor:
     def __init__(self, cfg: JobConfig, run: RunDir, workspace: Path):
         self.cfg = cfg
@@ -23192,10 +23204,9 @@ class LoopSupervisor:
                 "pass\n\n")
         for cure_task_id, payload in findings_by_id.items():
             clause = payload.get("clause", "")
-            cured_when = payload.get("curedWhen", "")
             lines.append(
                 f"- `{cure_task_id}` -- clause: {clause!r}, "
-                f"`cured_when`: {cured_when!r}\n")
+                f"`cured_when`: {_confirmation_cured_when(payload)}\n")
         if remedy_by_id:
             lines.append(
                 "\n### Petition remedy task(s) inserted since the last "
@@ -23204,7 +23215,7 @@ class LoopSupervisor:
                 lines.append(
                     f"- `{cure_task_id}` -- clause: "
                     f"{payload.get('clause', '')!r}, `cured_when`: "
-                    f"{payload.get('curedWhen', '')!r}\n")
+                    f"{_confirmation_cured_when(payload)}\n")
         lines.append(
             f"\n### Diff range\n\n`{pre_cure_head}..{current_head}`\n\n")
         lines.append(

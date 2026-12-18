@@ -60,7 +60,8 @@ from ralphd.engine import findings, transitions
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import (
-    DEPENDENCY_REPOINTED_EVENT, RunDir, atomic_write_json, insert_cure_tasks,
+    CURE_CRITERIA_WITHOUT_CURED_WHEN, DEPENDENCY_REPOINTED_EVENT, RunDir,
+    atomic_write_json, insert_cure_tasks,
 )
 
 from tests.component.engine.test_steer import TASK_1, _ok, _run_resumed
@@ -244,7 +245,7 @@ def test_all_curable_blocking_findings_take_the_cure_pass_edge(tmp_path):
     assert status.get("curePasses") == {"1": 1}
 
     # one cure task per blocking finding, in finding order, `origin:
-    # "review-cure"`, title from the clause, criteria from clause+evidence.
+    # "review-cure", title from the clause, criteria from the finding's `cured_when`.
     tasks = sup.run.read_tasks()["tasks"]
     cure_tasks = [t for t in tasks if t.get("origin") == "review-cure"]
     assert len(cure_tasks) == 2
@@ -906,8 +907,11 @@ def test_a_colliding_deterministic_id_gets_a_fresh_id_instead_of_being_skipped(t
 
     new_task = next(t for t in tasks if t["id"] == new_id)
     assert new_task["title"] == finding["clause"]
-    assert finding["clause"] in new_task["successCriteria"]
-    assert finding["evidence"] in new_task["successCriteria"]
+    # A.1 (v0.42): no `cured_when`, so no criteria derived from clause or
+    # evidence; both reach the task through `description`.
+    assert new_task["successCriteria"] == CURE_CRITERIA_WITHOUT_CURED_WHEN
+    assert finding["clause"] in new_task["description"]
+    assert finding["evidence"] in new_task["description"]
     assert new_task["origin"] == "review-cure"
 
 
