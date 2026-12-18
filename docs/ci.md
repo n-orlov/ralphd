@@ -1129,7 +1129,9 @@ what it holds:
   `ci/pytest_plugins/ralphd_failure_evidence.py` and writes, for each failure in setup, call or teardown, the
   exception pytest was handed and every exception it chains to (its cause, its context) or groups (the members of an
   exception group, which is how pytest reports two teardown fixtures that both failed: the `| OSError:` lines), by
-  type and, for an `OSError`, errno and `strerror`, to `log.evidence.jsonl` in the run's scratch. `typed_environment_error` reads
+  type and, for an `OSError`, errno and `strerror`, to `log.evidence.jsonl` in the run's scratch (`ci/mutation.py run`,
+  one mutant with no scratch, writes it beside its temporary log and reads it before both are removed, so it decides the
+  run the same way). `typed_environment_error` reads
   it: an `OSError` of the environment errnos (`ENOSPC`, `EDQUOT`, `EIO`, `EROFS`, `ENFILE`) with the C library's own words
   anywhere in those exceptions is the machine's own failure, so a kill the run would otherwise have been is not one.
   When the evidence file exists, pytest's failure reports in the output are not read at all (only a program's diagnostic

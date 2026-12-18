@@ -1780,6 +1780,9 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
                                    over=over if scratch is not None else None)
         log.flush()
         text = _read_tail(log)
+        # read here, while the evidence is still on disk: without a scratch it goes as the stack closes
+        typed = typed_environment_error(evidence) if code != 0 else None
+        wrote_evidence = evidence.is_file()
     if scratch is not None:
         peak[0] = max(peak[0], tree_bytes(scratch))  # the run's TMPDIR and its log, both still in place
     tail = text[-4000:]
@@ -1791,7 +1794,7 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     if code != 0:
         # the exceptions the run raised, when pytest wrote them; else (a command that is not pytest, a child that
         # died before pytest ran) the output's own lines, a failure's report counting only when no evidence exists
-        found = typed_environment_error(evidence) or environment_error(text, reports=not evidence.is_file())
+        found = typed or environment_error(text, reports=not wrote_evidence)
         if found is not None:
             return MutantRun("infrastructure", code, tail, peak[0], found)
         left = room(scratch if scratch is not None else root)

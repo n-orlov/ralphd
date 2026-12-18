@@ -512,6 +512,10 @@ _MUTANT_RUNS: dict[str, tuple[str, str]] = {
         "def test_case():\n    if MUTANT:\n"
         "        raise ExceptionGroup('saves', [ValueError('x'), OSError(errno.EROFS, os.strerror(errno.EROFS))])\n",
         "suspicious"),
+    "a setup fixture that turns the machine's own ENOSPC into an error of its own (from None)": (
+        "@pytest.fixture\ndef only():\n    if MUTANT:\n        try:\n            full_device()\n"
+        "        except OSError:\n            raise RuntimeError('could not prepare the store') from None\n\n\n"
+        "def test_case(only):\n    assert True\n", "suspicious"),
     # what a report says is never the machine's: a kill
     "an assertion that quotes an I/O error": (
         f"def test_case():\n    assert not MUTANT, 'OSError: [Errno 5] {os.strerror(errno.EIO)}'\n", "killed"),
@@ -519,6 +523,10 @@ _MUTANT_RUNS: dict[str, tuple[str, str]] = {
         "@pytest.fixture\ndef only():\n    yield\n    assert not MUTANT, "
         f"'tar: x: Cannot write: {os.strerror(errno.ENOSPC)}'\n\n\n"
         "def test_case(only):\n    assert True\n", "killed"),
+    "an AssertionError of the test's own whose message quotes an I/O error": (
+        "class ArchiveError(AssertionError):\n    pass\n\n\n"
+        f"def test_case():\n    if MUTANT:\n        raise ArchiveError('OSError: [Errno 5] {os.strerror(errno.EIO)}')\n",
+        "killed"),
     "a test's own OSError with words of its own": (
         "def test_case():\n    if MUTANT:\n        raise OSError(errno.ENOSPC, 'no room, says the test')\n", "killed"),
 }
@@ -529,7 +537,8 @@ def check_a_mutant_run_is_unscored_when_its_pytest_raised_the_machines_own_error
     """The shard's real clean pass and two real mutant runs over each planted module of `_MUTANT_RUNS`: a run whose
     exceptions include the machine's own `OSError` (errno ENOSPC, EIO, EROFS, ... with the C library's words), grouped
     by pytest or chained, in setup, call or teardown, is archived `suspicious`, listed under `infrastructure` and
-    gives the merged result n=0; a run that only quotes the errno in an assertion's message is a kill."""
+    gives the merged result n=0; a run that only quotes the errno in an assertion's message is a kill. `ci/mutation.py
+    run`, one mutant with no scratch, reads each the same way."""
     mutation = _mutation()
     for name, (source, outcome) in _MUTANT_RUNS.items():
         with monkeypatch.context() as patch:
@@ -548,6 +557,14 @@ def check_a_mutant_run_is_unscored_when_its_pytest_raised_the_machines_own_error
         else:
             assert shard["infrastructure"] == [], name
             assert got == (2, 2, 0, 100.0), (name, got)
+        # the same mutant through `ci/mutation.py run`, which has no scratch: its log and evidence are temporary
+        # files, and the evidence is read before they go, so it decides the run exactly as it does in the shard
+        out = ws / ".lanes" / "mutation-spend-01" / "src" / "mutation" / "spend"
+        capsys.readouterr()
+        assert mutation.main(["run", "--root", str(ws.parent / "repo"), "--out", str(out), "--mutant", ids[0]]) == 0
+        printed = capsys.readouterr().out
+        expected = "infrastructure" if outcome == "suspicious" else "killed"
+        assert f"{ids[0]}: {expected}" in printed, (name, printed)
 
 
 # the plain unmarked row also runs a failing clean pass through the Jenkinsfile as Groovy in a docker container: it is
