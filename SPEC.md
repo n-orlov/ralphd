@@ -1417,7 +1417,11 @@ curable blocking finding with a missing, blank or unusable `cured_when`
 (`findings.curable_findings_missing_cured_when`,
 `transitions.review_cured_when_errors`, the checks review's ladder makes) is
 refused on the gate's contract ladder (`LoopSupervisor._verdict_gate_read_reply`)
-and re-asked. The sidecar is a file, and a re-ask forbids workspace work, so
+and re-asked. A `cured_when` that is not a string at all (`null`, a number, a
+list) also fails `FINDING_SCHEMA`, so where the schema read refuses the
+sidecar the engine applies the same rule to the file's raw entries
+(`_gate_findings_cured_when_errors`): the schema refusal never hides the
+finding from the re-ask. The sidecar is a file, and a re-ask forbids workspace work, so
 the re-ask (`_ask_gate_findings_fix`) asks for the corrected verdict payload
 with the complete corrected findings list under a `findings` key; the engine
 writes that list to the sidecar (only after every finding validates) and

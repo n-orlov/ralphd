@@ -4961,7 +4961,8 @@ suite never mistakes one for behavioral coverage of the thing it describes.
   `tests/component/judges/test_review_verdict_findings.py`.
   `verdict_gate.md` also asks for `cured_when` on every curable blocking
   finding in `review.md`'s words, and a gate sidecar whose curable blocking
-  finding lacks a usable one is refused and re-asked on the gate's contract
+  finding lacks a usable one (missing, blank, or not a string at all, which
+  `FINDING_SCHEMA` also refuses) is refused and re-asked on the gate's contract
   ladder (`LoopSupervisor._verdict_gate_read_reply`,
   `_ask_gate_findings_fix`): the re-ask returns the corrected findings, the
   engine writes the sidecar and re-reads it, and a spent ladder inserts no

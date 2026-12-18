@@ -12029,9 +12029,31 @@ class LoopSupervisor:
     def _gate_findings_cured_when_errors(self) -> list[str]:
         """The gate sidecar's `cured_when` contract errors, read fresh from
         disk: the same business rule (`transitions.review_cured_when_errors`)
-        review's ladder holds its own curable findings to."""
-        return transitions.review_cured_when_errors(
-            self._gate_findings_readable())
+        review's ladder holds its own curable findings to.
+
+        A `cured_when` that is not a string at all (`null`, a number) also
+        fails `FINDING_SCHEMA`, so the schema-validated read reports no
+        list and the rule would never see that finding. When that read
+        fails, the rule is applied to the sidecar's raw entries instead: a
+        curable blocking finding whose `cured_when` is unusable in any form
+        is refused and re-asked, never silently dropped with its file."""
+        items = self._gate_findings_readable()
+        if items is None:
+            items = self._gate_findings_raw_entries()
+        return transitions.review_cured_when_errors(items)
+
+    def _gate_findings_raw_entries(self) -> list[dict] | None:
+        """The gate sidecar's object entries as JSON, without schema
+        validation, or `None` when the file is absent, unreadable or not a
+        JSON list. Only the `cured_when` rule reads this."""
+        path = self.run.verdict_gate_findings_json_file
+        try:
+            parsed = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(parsed, list):
+            return None
+        return [f for f in parsed if isinstance(f, dict)]
 
     async def _ask_gate_findings_fix(
         self, errors: list[str], final_text: str | None

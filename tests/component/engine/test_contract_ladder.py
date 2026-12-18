@@ -51,6 +51,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import findings, petitions, state, transitions
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
@@ -1332,6 +1334,23 @@ def _without_cured_when() -> dict:
     return item
 
 
+_MISSING = object()
+
+
+def _unusable_cured_when(value) -> dict:
+    """A curable blocking finding whose `cured_when` is absent (`_MISSING`)
+    or not a string at all. A non-string value also fails `FINDING_SCHEMA`,
+    so the schema read alone would drop the whole sidecar unseen."""
+    return _without_cured_when() if value is _MISSING else _gate_finding(
+        cured_when=value)
+
+
+# Every form of an unusable `cured_when` the gate must refuse and re-ask over.
+UNUSABLE_CURED_WHEN = pytest.mark.parametrize(
+    "bad", [_MISSING, None, 42, ["requirement A is met"]],
+    ids=["missing", "null", "number", "list"])
+
+
 _REJECTED = json.dumps({"verdict": "rejected", "reason": "A is not met"})
 
 
@@ -1372,10 +1391,11 @@ def _faults(root: Path) -> list[dict]:
     return [e for e in _events(root) if e.get("type") == "contract.agent_fault"]
 
 
-def test_a_final_gate_findings_sidecar_missing_cured_when_is_refused_and_re_asked(tmp_path):
+@UNUSABLE_CURED_WHEN
+def test_a_final_gate_findings_sidecar_missing_cured_when_is_refused_and_re_asked(tmp_path, bad):
     corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
                             "findings": [_gate_finding()]})
-    sup = _final_gate_sup(tmp_path, [_without_cured_when()], [corrected])
+    sup = _final_gate_sup(tmp_path, [_unusable_cured_when(bad)], [corrected])
     sup.cfg.cure_pass_ceiling = 3
 
     asyncio.run(sup._step_verdict_gate())
@@ -1414,11 +1434,12 @@ def _exhaustion_outcome(sup):
     }
 
 
-def test_a_final_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as_an_unrepaired_payload_does(tmp_path):
+@UNUSABLE_CURED_WHEN
+def test_a_final_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as_an_unrepaired_payload_does(tmp_path, bad):
     reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
-                        "findings": [_without_cured_when()]})
-    unusable = _final_gate_sup(tmp_path / "unusable", [_without_cured_when()],
-                               [reply])
+                        "findings": [_unusable_cured_when(bad)]})
+    unusable = _final_gate_sup(tmp_path / "unusable",
+                               [_unusable_cured_when(bad)], [reply])
     baseline = _supervisor_verdict_gate_ladder(
         tmp_path / "baseline", [_ok("hard to say, would need another look")],
         max_approaches=1)
@@ -1426,8 +1447,11 @@ def test_a_final_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as
     got = _exhaustion_outcome(unusable)
     existing = _exhaustion_outcome(baseline)
 
-    # every attempt the ladder grants was made
+    # every attempt the ladder grants was made, each refused over the rule
     assert unusable.runner.calls == 1 + unusable.cfg.contract_retry_max
+    violations = _events_of(unusable, "contract.violation")
+    assert len(violations) == 1 + unusable.cfg.contract_retry_max
+    assert all("cured_when" in str(v["errors"]) for v in violations)
     # the existing exhaustion outcome of this gate's ladder, field for field:
     # the same next step, the same agent fault, the same archive
     assert got["outcome"] == existing["outcome"] == ("tail",)
@@ -1490,17 +1514,21 @@ def _phase_gate_sup(tmp_path, sidecar, reasks):
     return sup, asked
 
 
-def test_a_phase_gate_findings_sidecar_missing_cured_when_is_refused_and_re_asked(tmp_path):
+@UNUSABLE_CURED_WHEN
+def test_a_phase_gate_findings_sidecar_missing_cured_when_is_refused_and_re_asked(tmp_path, bad):
     from tests.component.judges.test_phase_review_dispatch import (
         _events as _phase_events)
     corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
                             "findings": [_gate_finding()]})
-    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()],
+    sup, asked = _phase_gate_sup(tmp_path, [_unusable_cured_when(bad)],
                                  [corrected])
 
     asyncio.run(sup._run_phase_review("one"))
 
     assert len(asked) == 1 and "cured_when" in asked[0]
+    violations = _phase_events(sup, "contract.violation")
+    assert violations and all("cured_when" in str(v["errors"])
+                              for v in violations)
     assert _phase_events(sup, "contract.agent_fault") == []
     cures = [t for t in sup.run.read_tasks()["tasks"]
              if t.get("origin") == "review-cure"]
@@ -1508,12 +1536,14 @@ def test_a_phase_gate_findings_sidecar_missing_cured_when_is_refused_and_re_aske
     assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
 
 
-def test_a_phase_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as_an_unparseable_reply_does(tmp_path):
+@UNUSABLE_CURED_WHEN
+def test_a_phase_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as_an_unparseable_reply_does(tmp_path, bad):
     from tests.component.judges.test_phase_review_dispatch import (
         _events as _phase_events)
     reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
-                        "findings": [_without_cured_when()]})
-    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()], [reply])
+                        "findings": [_unusable_cured_when(bad)]})
+    sup, asked = _phase_gate_sup(tmp_path, [_unusable_cured_when(bad)],
+                                 [reply])
     parked = []
     real = sup._park_judge_no_verdict
 
@@ -1530,6 +1560,9 @@ def test_a_phase_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as
     assert outcome == ("tail",)
     assert parked == [("verdict_gate", "unparseable_reply")]
     assert len(asked) == sup.cfg.contract_retry_max
+    violations = _phase_events(sup, "contract.violation")
+    assert violations and all("cured_when" in str(v["errors"])
+                              for v in violations)
     (fault,) = _phase_events(sup, "contract.agent_fault")
     assert fault["hat"] == "verdict_gate"
     (no_verdict,) = _phase_events(sup, "verdict_gate.no_verdict")
