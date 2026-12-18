@@ -492,6 +492,10 @@ def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp
 _MUTANT_FIXTURE_HEAD = (
     "import errno, os\nimport pytest\n\nMUTANT = bool(os.environ.get('MUTANT_UNDER_TEST'))\n\n\n"
     "def full_device():\n    with open('/dev/full', 'wb', buffering=0) as full:\n        full.write(b'x')\n\n\n")
+# an error of the test's own with an optional field named like an exception group's `exceptions`: not a group
+_PUBLISH_ERROR = (
+    "class SnapshotPublishError(Exception):\n    def __init__(self, message, exceptions=None):\n"
+    "        super().__init__(message)\n        self.exceptions = exceptions\n\n\n")
 _MUTANT_RUNS: dict[str, tuple[str, str]] = {
     # the machine's own failure, however pytest groups or chains it, in setup, call or teardown: suspicious, unscored
     "two teardown fixtures that write to a full device (pytest groups their errors)": (
@@ -516,7 +520,23 @@ _MUTANT_RUNS: dict[str, tuple[str, str]] = {
         "@pytest.fixture\ndef only():\n    if MUTANT:\n        try:\n            full_device()\n"
         "        except OSError:\n            raise RuntimeError('could not prepare the store') from None\n\n\n"
         "def test_case(only):\n    assert True\n", "suspicious"),
+    "a teardown fixture that turns the machine's own ENOSPC into an error with an `exceptions=None` field (chained)": (
+        _PUBLISH_ERROR + "@pytest.fixture\ndef only():\n    yield\n    if MUTANT:\n        try:\n            full_device()\n"
+        "        except OSError as exc:\n            raise SnapshotPublishError('publish failed') from exc\n\n\n"
+        "def test_case(only):\n    assert True\n", "suspicious"),
+    "two teardown fixtures that each wrap the machine's own ENOSPC that way (grouped, then chained)": (
+        _PUBLISH_ERROR + "def publish():\n    try:\n        full_device()\n    except OSError as exc:\n"
+        "        raise SnapshotPublishError('publish failed', exceptions=['disk']) from exc\n\n\n"
+        "@pytest.fixture\ndef first():\n    yield\n    if MUTANT:\n        publish()\n\n\n"
+        "@pytest.fixture\ndef second():\n    yield\n    if MUTANT:\n        publish()\n\n\n"
+        "def test_case(first, second):\n    assert True\n", "suspicious"),
+    "a call that raises such an error while handling the machine's own ENOSPC (its context)": (
+        _PUBLISH_ERROR + "def test_case():\n    if MUTANT:\n        try:\n            full_device()\n"
+        "        except OSError:\n            raise SnapshotPublishError('publish failed', exceptions=3)\n", "suspicious"),
     # what a report says is never the machine's: a kill
+    "an error with an `exceptions=None` field whose message only quotes a full disk": (
+        _PUBLISH_ERROR + "def test_case():\n    if MUTANT:\n"
+        f"        raise SnapshotPublishError('OSError: [Errno 28] {os.strerror(errno.ENOSPC)}')\n", "killed"),
     "an assertion that quotes an I/O error": (
         f"def test_case():\n    assert not MUTANT, 'OSError: [Errno 5] {os.strerror(errno.EIO)}'\n", "killed"),
     "a teardown assertion that quotes a full disk": (

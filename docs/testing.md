@@ -801,7 +801,9 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
   exceptions it chains to or groups, in setup, call or teardown. Two teardown fixtures that both write to a full
   device are one grouped error (pytest renders it as `| OSError:` lines), and a test that raises an
   `AssertionError` from the machine's own `OSError` is chained: both are the machine's, whatever the report
-  says. A program's diagnostic in pytest's captured output (`dd: error writing '...': No space left on device`)
+  says. So is a teardown fixture's own error raised from the machine's `OSError` when that error has a field
+  named `exceptions` (`None`, a list of words): only an exception group's members are read as grouped, and the
+  error's cause and context are followed either way. A program's diagnostic in pytest's captured output (`dd: error writing '...': No space left on device`)
   and a run that leaves less than 256 MiB free on its scratch's file system, whose log may not have been written
   at all, are the machine's too. A test whose assertion only quotes the words (its message, the later lines of a
   multi-line message or of pytest's `E` block, its diff, a source line of its traceback, any line of pytest's short

@@ -14,22 +14,34 @@ import json
 import os
 
 
+def _members(exc):
+    """The exceptions an exception group holds. Only a group's `exceptions` are members: any other exception may
+    carry an attribute of that name holding anything (None, a count, a message), which says nothing, and reading
+    it never stops the walk to what the exception chains to."""
+    try:
+        members = exc.exceptions if isinstance(exc, BaseExceptionGroup) else ()
+        return [member for member in members if isinstance(member, BaseException)]
+    except Exception:
+        return []
+
+
 def _chain(exc):
     seen, stack = set(), [exc]
     while stack:
         exc = stack.pop()
-        if exc is None or id(exc) in seen:
+        if not isinstance(exc, BaseException) or id(exc) in seen:
             continue
         seen.add(id(exc))
         yield exc
-        stack += [exc.__cause__, exc.__context__, *getattr(exc, "exceptions", ())]
+        stack += [exc.__cause__, exc.__context__, *_members(exc)]
 
 
 def _describe(exc):
     kind = type(exc)
     machine = isinstance(exc, OSError)
-    return {"type": f"{kind.__module__}.{kind.__qualname__}",
-            "errno": exc.errno if machine else None, "strerror": exc.strerror if machine else None}
+    return {"type": f"{getattr(kind, '__module__', '?')}.{getattr(kind, '__qualname__', '?')}",
+            "errno": getattr(exc, "errno", None) if machine else None,
+            "strerror": getattr(exc, "strerror", None) if machine else None}
 
 
 def _path():
