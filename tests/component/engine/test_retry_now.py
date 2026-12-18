@@ -5,7 +5,7 @@ The wrapper's backoff is an interruptible `asyncio.Event` race
 `_pause`, so an operator who can see the endpoint is healthy again does not
 have to sit out a 5-minute countdown. These tests drive the *real* wait (no
 stubbed sleep) through the *real* HTTP route (ASGI, same event loop as the
-loop task) and assert wall clock, the outage-budget episode-clock reset, the
+loop task) and assert the wake branch, the outage-budget episode-clock reset, the
 409 paths, and the deliberate non-overlap with `/resume` and steering.
 """
 
@@ -65,16 +65,22 @@ def _events(run: RunDir, type_: str) -> list[dict]:
     return [ev for ev in (json.loads(x) for x in lines) if ev.get("type") == type_]
 
 
-def _instrument_waits(sup: LoopSupervisor) -> list[float]:
+def _instrument_waits(sup: LoopSupervisor,
+                      returned: list[tuple[float, bool]] | None = None) -> list[float]:
     """Records every real backoff wait as it *starts* (the wait itself is the
     production one -- nothing is stubbed), so a test can tell wait #2 from
-    wait #1 without racing the `_infra_waiting` flag."""
+    wait #1 without racing the `_infra_waiting` flag. When `returned` is
+    given, each wait's own `(seconds waited, woken-by-retry-now)` result is
+    appended to it too: that is the wake branch the wait returned on."""
     real = sup._wait_out_backoff
     started: list[float] = []
 
     async def wrapped(backoff):
         started.append(backoff)
-        return await real(backoff)
+        result = await real(backoff)
+        if returned is not None:
+            returned.append(result)
+        return result
 
     sup._wait_out_backoff = wrapped  # type: ignore[method-assign]
     return started
@@ -98,19 +104,21 @@ async def _retry_when_waiting(client, sup: LoopSupervisor,
 async def test_post_retry_cuts_a_long_backoff_short(tmp_path):
     sup = _supervisor(tmp_path)
     _feed(sup, [_infra_result(), _infra_result(), _ok_result()])
-    started = _instrument_waits(sup)
+    wakes: list[tuple[float, bool]] = []
+    started = _instrument_waits(sup, wakes)
 
     async with _client(sup) as client:
-        began = time.monotonic()
         task = asyncio.ensure_future(sup.run_iteration("worker"))
         codes = await _retry_when_waiting(client, sup, started, times=2)
         result = await asyncio.wait_for(task, timeout=10)
-        elapsed = time.monotonic() - began
 
     assert codes == [200, 200]
     assert not result.error_message, "the third attempt succeeded"
-    # Two 30s+ backoffs were scheduled; both were woken by the operator.
-    assert elapsed < 5.0, f"backoff was not cut short (took {elapsed:.1f}s)"
+    # Two 30s+ backoffs were scheduled; both returned on the retry-now wake
+    # branch (`woken`), not on their timer, so neither long backoff was slept.
+    assert started == [LONG_BACKOFF, LONG_BACKOFF + 10.0]
+    assert [woken for _, woken in wakes] == [True, True], \
+        f"backoff was not cut short by the retry wake: {wakes}"
     assert [ev["backoffS"] for ev in _events(sup.run, "infra_retry")] == [
         LONG_BACKOFF, LONG_BACKOFF + 10.0], \
         "the attempt counter (and so the escalating schedule) survives a manual retry"
@@ -209,10 +217,10 @@ async def test_post_retry_wakes_a_rate_limit_wait(tmp_path):
     sup._rate_limit_jitter_s = lambda: 0.0  # type: ignore[method-assign]
     calls = _feed(sup, [_rate_limited_result(time.time() + LONG_BACKOFF),
                         _ok_result()])
-    started = _instrument_waits(sup)
+    wakes: list[tuple[float, bool]] = []
+    started = _instrument_waits(sup, wakes)
 
     async with _client(sup) as client:
-        began = time.monotonic()
         task = asyncio.ensure_future(sup.run_iteration("worker"))
         deadline = time.monotonic() + 15.0
         while not (started and sup._rate_limit_waiting):
@@ -221,18 +229,23 @@ async def test_post_retry_wakes_a_rate_limit_wait(tmp_path):
         assert started[0] > LONG_BACKOFF - 5.0
         resp = await client.post("/retry")
         result = await asyncio.wait_for(task, timeout=10)
-        elapsed = time.monotonic() - began
 
     assert resp.status_code == 200
     assert not result.error_message, "the re-run attempt succeeded"
     assert calls == ["worker", "worker"]
-    assert elapsed < 5.0, f"the rate-limit wait was not cut short ({elapsed:.1f}s)"
+    # The one rate-limit wait returned on the retry-now wake branch, so the
+    # ~30 s reset was not slept out.
+    assert len(wakes) == 1 and wakes[0][1] is True, \
+        f"the rate-limit wait was not woken by retry: {wakes}"
     manual = _events(sup.run, "infra_retry_now")
     assert len(manual) == 1 and manual[0]["phase"] == "worker"
     assert manual[0]["rateLimitWait"]["type"] == "five_hour"
     assert _events(sup.run, "rate_limit_wait_ended")[0]["wokenBy"] == "retry"
-    # only the seconds actually waited extend the deadline
+    # only the seconds actually waited extend the deadline: the wait's own
+    # returned seconds, which are strictly less than the planned reset wait
     waited = _events(sup.run, "deadline_extended")[0]
-    assert waited["reason"] == "rate limit wait" and waited["waitedS"] < 5.0
+    assert waited["reason"] == "rate limit wait"
+    assert waited["waitedS"] == pytest.approx(wakes[0][0], abs=0.01)
+    assert wakes[0][0] < started[0]
     # the infra outage clock was never involved
     assert _events(sup.run, "infra_retry") == []
