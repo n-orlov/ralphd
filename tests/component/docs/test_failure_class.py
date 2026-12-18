@@ -185,6 +185,27 @@ def test_only_jenkins_error_text_can_say_the_agent_was_lost():
     ran = fc.Junit(files=1, unreadable=0, cases=3, failed=1, messages=("x",))
     assert fc.classify(status=1, junit=ran, log="Cannot contact agent-1", error="")[0] == "test"
     assert fc.classify(status=None, junit=ran, log="", error="agent-1 was marked offline")[0] == "infrastructure"
+    # ci/mutation.Jenkinsfile runs the classifier with --node-judged: Jenkins' agent() condition says whether an agent
+    # was lost and the shard's own ci/node-health step whether the node is unhealthy. Error text that only names a
+    # contact or an offline agent, and exit status 75 alone (a memory stall's too), then read as no node fault; the
+    # gate, which runs without it, reads them as before.
+    none = fc.Junit(files=0, unreadable=0, cases=0, failed=0, messages=())
+    stall = "node-health: healthy node, class heavy\nmutation.py: infrastructure failure: memory stall: pressure 40\n"
+    tries = {
+        "contact": dict(status=None, log="", error="java.io.IOException: Cannot contact artifact storage: upstream HTTP 502"),
+        "remote call": dict(status=1, log="", error="java.io.IOException: Remote call on registry failed"),
+        "offline": dict(status=None, log="", error="Agent node-z was marked offline"),
+        "bare 75": dict(status=75, log="", error="script returned exit code 75"),
+        "stall": dict(status=75, log=stall, error="script returned exit code 75"),
+        "health": dict(status=75, log="node-health: FAIL disk: 1 GB free\n", error="ralphd health-check-failed: x"),
+    }
+    judged = {name: fc.classify(junit=none, node_judged=True, **args)[1].split(":")[0] for name, args in tries.items()}
+    assert judged == {"contact": "no-junit", "remote call": "no-junit", "offline": "no-junit", "bare 75": "no-junit",
+                      "stall": "shard-infrastructure", "health": "health-check-failed"}
+    gate = {name: fc.classify(junit=none, **args)[1].split(":")[0] for name, args in tries.items()}
+    assert gate == {"contact": "agent-lost", "remote call": "agent-lost", "offline": "agent-lost",
+                    "bare 75": "health-check-failed", "stall": "shard-infrastructure", "health": "health-check-failed"}
+    assert all(fc.classify(junit=none, node_judged=True, **args)[0] == "infrastructure" for args in tries.values())
 
 
 def test_the_lint_lane_writes_no_junit_and_its_failure_is_a_test_failure():

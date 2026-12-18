@@ -393,8 +393,8 @@ tool steps do. The cases:
 
 | class | case | the evidence |
 |---|---|---|
-| `infrastructure` | `agent-lost` | Jenkins' error text says the node went offline, was removed, or its channel closed |
-| `infrastructure` | `health-check-failed` | exit status 75, or `node-health: FAIL` (`ci/node-health`) before any test ran |
+| `infrastructure` | `agent-lost` | Jenkins' error text says the node went offline, was removed, or its channel closed (never with `--node-judged`) |
+| `infrastructure` | `health-check-failed` | exit status 75, or `node-health: FAIL` (`ci/node-health`) before any test ran; with `--node-judged`, only that line |
 | `infrastructure` | `prepare-failed` | Prepare's own node block failed (it runs no test) |
 | `infrastructure` | `image-pull-failed` | an image could not be pulled (that block of Prepare, or the pull's own error before any test ran) |
 | `infrastructure` | `wheelhouse-failed` | the wheelhouse could not be built, found or installed from (that block of Prepare, or its error before any test ran) |
@@ -404,6 +404,7 @@ tool steps do. The cases:
 | `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (its `disk budget exceeded` line, see "The mutation job"), or its disk check failed before it started, and no test case failed |
 | `infrastructure` | `no-space` | the log says `No space left on device` and no test case failed: the node's disk filled under the step (a result or coverage file that could not be written). A test case that failed with those words in its message (an assertion that quotes them) is a `test-failure`, whatever the log says |
 | `infrastructure` | `environment-error` | the log names another environment error (`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no test case failed: the node's storage failed under the step. A test case that failed with those words in its message is a `test-failure` |
+| `infrastructure` | `shard-infrastructure` | a mutation shard stopped on another infrastructure failure of its node (its `mutation.py: infrastructure failure` line, such as the memory-stall watchdog's) and no test case failed |
 | `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or a failed test case whose junit message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.` (its `signal` method), or, only when the try left no session evidence (no junit, as when a thread-method timeout ends a run without xdist, or a lane that did not load the plugin), a log line that is wholly pytest-timeout's `+++ Timeout +++` title around its stack dump. Where the junit holds the session's evidence the log is not read for timeouts at all: a warning or a test's output that quotes `+ Timeout +` or `from pytest-timeout` never keeps workers the node lost past the limit from being `infrastructure` |
 | `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
 | `test` | `test-failure` | everything else: a failed assertion, a collection error (pytest writes it to the junit as a failed case), a failing lint lane, a step that failed after the tests ran |
@@ -451,8 +452,10 @@ ran are the markers of a node that failed before the tests (the health check, an
 missing junit, the bound) read, so a failing test that prints "pull access denied" stays a `test`. The lint lane
 writes no junit and is told so (`--kind lint`), so a lint finding is a `test`. When the node cannot run the
 classifier after a failure (the agent, its docker or its checkout is gone) the try is classed `infrastructure`
-with the case `classifier-unavailable`. A try that failed outside its block's body (on its node, or asking for
-one) is `infrastructure` with the case `agent-lost`.
+with the case `classifier-unavailable`. In the gate, a try that failed outside its block's body (on its node, or
+asking for one) is `infrastructure` with the case `agent-lost`, and the gate keeps a node out on either case; the
+mutation build tells both from a lost agent Jenkins confirmed and keeps neither node out, and keeps a node out only
+for a fault the try established, never for a classifier reason (see "A node the mutation build keeps out").
 
 **Lost workers are classed from the evidence, never from the log's words.** For each test a dead worker was
 running, xdist writes a junit error whose whole text is `worker 'gwN' crashed while running '<nodeid>'`; a test's
@@ -1127,9 +1130,24 @@ unless it is a test failure, except a node block that fails because the tools re
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
 block that passes only on its second try is listed in the build's log with them.
 
-**A node the mutation build keeps out.** A node whose try failed `ci/node-health` (reason `health-check-failed`),
-whose agent was lost (`agent-lost`) or that could not even run the classifier afterwards joins the build's
-exclusion list (`excludedNodes`, `excludeNode`), once, with the stage and the first reason. Whether an agent was
+**A node the mutation build keeps out.** Only an established node fault keeps a node out, and the try itself
+establishes it, never the classifier's reading of its text (`nodeFault`): a shard whose own `ci/node-health` step
+found the node unhealthy (exit status 75 of that step, which fails the try with `ralphd health-check-failed:`;
+reason `health-check-failed`) or a try whose agent Jenkins judged lost (`ralphd agent-lost:`, reason `agent-lost`)
+puts its node on the build's exclusion list (`excludedNodes`, `excludeNode`), once, with the stage and the first
+reason. The classifier is run with `--node-judged`, so no error text makes a try `agent-lost` and exit status 75
+alone (a memory stall's too) makes none `health-check-failed`. Every other retryable failure is run again on
+another node and keeps its own class and reason on the record, but its node stays in the build's later requests:
+an ordinary error whose text names a contact or an offline agent (`Cannot contact artifact storage`), a shard that
+stopped on a memory stall after its health check passed (`shard-infrastructure`), a try that failed outside its
+block's body (a checkout the upstream refused, a failed placement) without Jenkins judging its agent lost
+(`infrastructure`, reason `node-request-failed`), and a try whose classifier could not be launched afterwards (its
+image pull refused, a registry answering 503, the step failing) or printed no class (`infrastructure`, reason
+`classifier-unavailable`), since none of them shows the node at fault. A classifier reason that names a node fault
+the try did not establish is recorded as `unconfirmed-node-fault:` followed by the classifier's words, and
+excludes nothing. The classifier is not the try's body: an abort or a bound that ran out under it stays the
+abort of the try (recorded as `aborted`, never run again, no node excluded), and an agent lost under it is the
+lost agent of the block (`agent-lost`, its node excluded), not a classifier that could not run. Whether an agent was
 lost is Jenkins' own judgement: a node removed under a running block interrupts it the way an abort does, with a
 cause a sandboxed pipeline cannot read, so every node request runs inside `judgedAgentLoss`, where the `retry`
 step's `agent()` condition tells a removed node, an agent gone offline or a closed channel from an abort, a
@@ -1165,11 +1183,15 @@ memory stall, the disk budget) keep out only the node of their own retry.
 two tries of Prepare and the shards, and `keptOutBlock`'s of Validate, Merge and the record. Whatever a try fails
 with, in its body, on its node or in its node request, `recordedTry` records it (`recordFailedTry`) before the
 error goes on. That record holds the node, the try, the class and the reason, and the node joins the build's
-exclusions when the reason names it. A helper on the node that logs its own errors (the cleanups, the Docker Hub
+exclusions when the try established its fault (a lost agent Jenkins judged, the shard's failed health step). A helper on the node that logs its own errors (the cleanups, the Docker Hub
 login, the dependency-cache health check) hands a lost agent on, so the lost agent ends the try there too.
 `twoTries` puts each failed try in `failedTries` with its class and reason,
 whether or not the block ran again and whether or not the second try passed: the class is the classifier's
 (`infrastructure` or `test`), `infrastructure` with reason `agent-lost` for a try whose agent Jenkins lost,
+`infrastructure` with reason `health-check-failed` for a shard whose own `ci/node-health` step failed,
+`unconfirmed-node-fault:` before a classifier reason that names a node fault the try did not establish,
+`infrastructure` with reason `node-request-failed` for a try that failed outside its body without a lost agent
+(its node stays in the build),
 `refused` for a request the tools refused, or `aborted` for an abort or a bound that ran out; `keptOutBlock`
 puts every failed try of Validate, Merge or the record there the same way: a lost agent as above, and any other
 failure with class `failed` (reason `block-failed`: the block failed on its node for a reason other than its
