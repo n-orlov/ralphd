@@ -1410,8 +1410,11 @@ _TRACEBACK_FORMATS = ("line", "short", "no")
 
 def _quoting_run(pytester, monkeypatch, place: str, tb: str) -> tuple[int, str, str]:
     """(pytest's exit status, its printed output, the evidence its plugin wrote) for a planted test whose assertion
-    only quotes the ENOSPC line, run in-process under PYTEST_ADDOPTS=--tb=<tb> as a CI job sets it."""
+    only quotes the ENOSPC line, run in-process under PYTEST_ADDOPTS=--tb=<tb> as a CI job sets it. The run is in
+    pytest's CI mode (as on Jenkins, where BUILD_NUMBER is set), whatever host runs this test: its short test summary
+    then prints the whole assertion message, so even --tb=no quotes the line there."""
     monkeypatch.setenv("PYTEST_ADDOPTS", f"--tb={tb}")
+    monkeypatch.setenv("CI", "true")
     evidence = pytester.path / "evidence.jsonl"
     monkeypatch.setenv(mutation.EVIDENCE_ENV, str(evidence))
     pytester.syspathinsert(mutation.PLUGIN_DIR)
@@ -1427,12 +1430,15 @@ def _quoting_run(pytester, monkeypatch, place: str, tb: str) -> tuple[int, str, 
 @pytest.mark.parametrize("place", sorted(_QUOTE_PLACES))
 def test_an_assertion_that_only_quotes_the_enospc_line_is_a_test_failure_under_every_traceback_format(
         place, tb, path, pytester, monkeypatch, tmp_path):
-    """The quoted line is in the printed report (the first line, indented, across several lines) or absent from it
-    (--tb=no). Either way the run failed by an assertion: a kill of the mutant, a clean pass that is not clean
-    (CleanPassFailed, the shard's exit 3), never infrastructure (an OSError, the shard's exit 75)."""
+    """The quoted line is in the printed report (the first line, indented, across several lines): in the failure's
+    traceback under --tb=line and --tb=short, and under --tb=no only in the short test summary. Either way the run
+    failed by an assertion: a kill of the mutant, a clean pass that is not clean (CleanPassFailed, the shard's
+    exit 3), never infrastructure (an OSError, the shard's exit 75)."""
     code, printed, evidence = _quoting_run(pytester, monkeypatch, place, tb)
     assert code == 1
-    assert (_QUOTED in printed) == (tb != "no")  # the report really quotes the line wherever pytest prints one
+    report, _, summary = printed.partition("short test summary info")
+    assert _QUOTED in summary  # pytest's CI-mode summary quotes the whole message, whatever --tb says
+    assert (_QUOTED in report) == (tb != "no")  # and the traceback quotes it wherever pytest prints one
     assert mutation.typed_environment_error(Path(pytester.path) / "evidence.jsonl") is None
     command = _print_and_exit(printed, code, evidence=evidence)
     work = tmp_path / "work"
