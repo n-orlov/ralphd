@@ -216,8 +216,15 @@ def _real_clean_pass(pipeline, where: Path, monkeypatch, capsys, body: str) -> t
 def check_a_failing_clean_pass_is_not_run_again_unless_the_machine_failed_it(tmp_path_factory, monkeypatch, capsys):
     pipeline = _pipeline()
     text = pipeline.JENKINSFILE.read_text()
-    for name, (body, cls, reason, says) in CLEAN_PASS_BODIES.items():
+    # pytest prints a failure's whole message in its short test summary on CI (`CI` or `BUILD_NUMBER` set), where the
+    # job runs, and only its first line elsewhere: each body runs both ways
+    for (name, (body, cls, reason, says)), on_ci in [(row, ci) for row in CLEAN_PASS_BODIES.items() for ci in (0, 1)]:
+        name = f"{name}, {'on' if on_ci else 'off'} CI"
         with monkeypatch.context() as patch:
+            for variable in ("CI", "BUILD_NUMBER"):
+                patch.delenv(variable, raising=False)
+            if on_ci:
+                patch.setenv("CI", "true")
             status, ws = _real_clean_pass(pipeline, tmp_path_factory.mktemp("clean-pass"), patch, capsys, body)
             line = pipeline._classifier_line(text, ws, status, patch, capsys)
         got = pipeline.failed_try_audit(text, node="node-a", classifier=("printed", line),

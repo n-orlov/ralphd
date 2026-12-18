@@ -1124,7 +1124,8 @@ what it holds:
   what the test printed (a `Captured` section) and output outside any test's report are read line by line. The
   traceback's source lines, the later lines of an `E` block (a multi-line assertion or `pytest.fail` message, an
   exception's later message lines, a diff and its explanation) and an assertion line only quote those words, and are
-  not read as one. Such a run is `suspicious` in the result, never killed or survived, listed under
+  not read as one; neither are the later lines of a message that pytest's short test summary prints whole on CI
+  (only the entry's own `FAILED <node> - <first line>` line is read). Such a run is `suspicious` in the result, never killed or survived, listed under
   `infrastructure`, and left out of the score.
 
 `ci/failure_class.py` classes the stop as `infrastructure` / `disk-budget-exceeded`, a log with `No space left

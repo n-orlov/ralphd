@@ -955,7 +955,7 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
             f"------- Captured stderr call -------\ndd: error writing '/dev/full': {nospace}\n"),
         "a program's diagnostic after the report ends": (
             f"{report}E       AssertionError: x\n==== short test summary info ====\n"
-            f"tar: state.tar: Cannot write: {nospace}\n"),
+            f"FAILED t.py::test_x - AssertionError: x\n1 failed in 0.10s\ntar: state.tar: Cannot write: {nospace}\n"),
     }
     quoted = {
         "an assertion message quoting dd": f"E   AssertionError: dd: error writing 'x': {nospace}\n",
@@ -978,6 +978,13 @@ def test_a_run_that_failed_only_by_an_environment_error_is_infrastructure_and_ne
             f"{os.strerror(errno.EROFS)}\n"),
         "an exception message's later lines": (
             f"{report}>       run()\nE       RuntimeError: tool said:\nE       OSError: [Errno 5] {eio}\n"),
+        "the later lines of a summary entry's message, as pytest prints them on CI": (
+            f"{report}E       AssertionError: transcript:\n==== short test summary info ====\n"
+            f"FAILED t.py::test_x - AssertionError: transcript:\n  step 1 ok\n  OSError: [Errno 5] {eio}\n"
+            f"FAILED t.py::test_y - Failed: log was:\nOSError: [Errno 28] {nospace}\n2 failed in 0.1s\n"),
+        "the source line under a long test's one-underscore header": (
+            f"=== FAILURES ===\n_ test_{'x' * 90} _\n\n"
+            f'        got = "OSError: [Errno 28] {nospace}"\n>       assert got == ""\n'),
         "a diff's context line": (
             f"{report}E       AssertionError: assert 'a\\nOS...' == 'b\\nOS...'\nE         \n"
             f"E           OSError: [Errno 28] {nospace}\nE         - b\nE         + a\n"),

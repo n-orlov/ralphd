@@ -1438,11 +1438,16 @@ def native_environment_error(line: str) -> int | None:
 
 
 # pytest's report of a failed test in its output: a test's header (`____ test_x ____`, `____ ERROR at setup of
-# test_x ____`) starts its traceback, a `---- Captured stderr call ----` header what the test printed, and any
-# other `==== ... ====` header (the short test summary, the warnings, the final count) ends the report.
-_REPORT_HEADER = re.compile(r"_{3,} \S.* _{3,}$")
-_CAPTURED_HEADER = re.compile(r"-{3,} Captured \S.* -{3,}$")
-_SECTION_HEADER = re.compile(r"={3,} \S.* ={3,}$")
+# test_x ____`; one `_` a side when the name fills the line) starts its traceback, a `---- Captured stderr call ----`
+# header what the test printed, and any other `==== ... ====` header (the warnings, the final count) ends the
+# report. In the short test summary each entry is one `FAILED <node> - <message>` (or ERROR, ...) line, and on CI
+# (pytest's `CI` or `BUILD_NUMBER`) the later lines of a multi-line message follow it.
+_REPORT_HEADER = re.compile(r"_+ \S.* _+$")
+_CAPTURED_HEADER = re.compile(r"-+ Captured \S.* -+$")
+_SECTION_HEADER = re.compile(r"=+ \S.* =+$")
+_SUMMARY_TITLE = "short test summary info"
+_SUMMARY_ENTRY = re.compile(r"(?:FAILED|ERROR|XFAIL|XPASS|SKIPPED|PASSED) ")
+_FINAL_COUNT = re.compile(r"\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected)\b.* in [\d.]+s\b.*")
 
 
 def _pytest_e_line(text: str) -> bool:
@@ -1456,18 +1461,24 @@ def environment_error(text: str, *, traceback: bool = False) -> int | None:
     header, or all of `text` with `traceback`, the form a junit failure element holds) only the exception lines
     count, the first `E` line of each block, which names the exception raised; its source lines (`>` or not),
     its location lines and the later lines of an `E` block (a multi-line assertion message, `pytest.fail` text or
-    exception message, an assertion's diff and its explanation) are the test's. What the test printed (a
-    `Captured` section) and output outside any report (a program's diagnostic, INTERNALERROR, a child that died
-    before pytest reported) count line by line."""
-    in_traceback, block = traceback, False
+    exception message, an assertion's diff and its explanation) are the test's. In the short test summary only an
+    entry's own line (`FAILED <node> - <first line>`) counts, never the later lines of its message. What the test
+    printed (a `Captured` section) and output outside any report (a program's diagnostic, INTERNALERROR, a child
+    that died before pytest reported) count line by line."""
+    in_traceback, in_summary, block = traceback, False, False
     for raw in text.splitlines():
         line = _ANSI.sub("", raw).strip()
         if _REPORT_HEADER.match(line):
-            in_traceback, block = True, False
+            in_traceback, in_summary, block = True, False, False
             continue
         if _CAPTURED_HEADER.match(line) or _SECTION_HEADER.match(line):
-            in_traceback, block = False, False
+            in_traceback, in_summary, block = False, _SUMMARY_TITLE in line, False
             continue
+        if in_summary and _FINAL_COUNT.fullmatch(line):
+            in_summary = False  # `-q`'s final count, a plain line, ends the summary
+            continue
+        if in_summary and not _SUMMARY_ENTRY.match(line):
+            continue  # a later line of a summary entry's message (pytest prints them whole on CI)
         e_line = _pytest_e_line(line)
         first = e_line and not block
         block = e_line
