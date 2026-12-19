@@ -2433,7 +2433,9 @@ is told to follow.
 
 On-disk shape: `config_root(run_id)/amendments/NNN-<task-id>.md`, `NNN`
 assigned monotonically by `ralphctl amend` itself (never supplied by the
-caller), each file a small `task:`/`mode:`/`ts:` header followed by a blank
+caller), each file a small `task:`/`mode:`/`ts:` header (since v0.42 also
+`tsEpoch:`, the same instant to the sub-second, which the dead-end resolver uses to
+order a ruling against a failure in the same second) followed by a blank
 line and the ruling text verbatim (`engine.state.write_amendment`/
 `amendment_entries`, the ONE reader/writer pair, mirroring the `steering/`
 convention). `engine.loop`'s `_operator_amendment_review_context()` reads this

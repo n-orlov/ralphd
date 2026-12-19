@@ -160,12 +160,8 @@ def failure_ts(events: Iterable[dict], task_id: str) -> str | None:
     """When the task last moved to `failed` (the `ts` of its latest `task`
     event naming that status), or None when no such event is recorded (a 0.41
     run dir, or a task that has not failed)."""
-    found = None
-    for ev in events:
-        if (ev.get("type") == TASK_EVENT and ev.get("taskId") == task_id
-                and ev.get("newStatus") == "failed" and ev.get("ts")):
-            found = str(ev["ts"])
-    return found
+    ev = _failure_event(events, task_id)
+    return None if ev is None else str(ev["ts"])
 
 
 def _ts_epoch(ts: Any) -> float | None:
@@ -173,6 +169,31 @@ def _ts_epoch(ts: Any) -> float | None:
         return state.parse_utc(str(ts))
     except (ValueError, TypeError):
         return None
+
+
+def _failure_event(events: Iterable[dict], task_id: str) -> dict | None:
+    """The task's latest `task` event moving it to `failed` (see `failure_ts`)."""
+    found = None
+    for ev in events:
+        if (ev.get("type") == TASK_EVENT and ev.get("taskId") == task_id
+                and ev.get("newStatus") == "failed" and ev.get("ts")):
+            found = ev
+    return found
+
+
+def recorded_after(entry: dict, failure: dict) -> bool:
+    """Whether a ruling was recorded strictly AFTER the failure event. Both
+    stamps are second-resolution `ts`, so when each also carries a usable
+    sub-second `tsEpoch` (`state.precise_epoch`) those decide; otherwise the
+    ruling must fall in a LATER second, because inside one second the order
+    cannot be shown and a ruling that may predate the failure is never
+    carried as authority over it."""
+    fine_rec = state.precise_epoch(entry.get("ts"), entry.get("tsEpoch"))
+    fine_fail = state.precise_epoch(failure.get("ts"), failure.get("tsEpoch"))
+    if fine_rec is not None and fine_fail is not None:
+        return fine_rec > fine_fail
+    rec, failed = _ts_epoch(entry.get("ts")), _ts_epoch(failure.get("ts"))
+    return rec is not None and failed is not None and rec > failed
 
 
 def covering_amendment(task_id: str, events: Iterable[dict],
@@ -183,10 +204,10 @@ def covering_amendment(task_id: str, events: Iterable[dict],
     mode is a replacement (`replace`, or a `reopen` the engine applied), that was
     recorded in this approach (an entry stamped with another approach never
     covers; one with no stamp is read as this approach, like review does) and
-    at or after the task's failure. A task with no recorded failure has nothing
-    a ruling could post-date, so nothing covers it."""
-    failed = _ts_epoch(failure_ts(list(events), task_id))
-    if failed is None:
+    after the task's failure (`recorded_after`). A task with no recorded
+    failure has nothing a ruling could post-date, so nothing covers it."""
+    failure = _failure_event(events, task_id)
+    if failure is None or _ts_epoch(failure.get("ts")) is None:
         return None
     applied = set(applied_reopens)
     chosen = None
@@ -201,8 +222,7 @@ def covering_amendment(task_id: str, events: Iterable[dict],
             continue
         if entry.get("approach") is not None and entry["approach"] != approach:
             continue
-        recorded = _ts_epoch(entry.get("ts"))
-        if recorded is None or recorded < failed:
+        if not recorded_after(entry, failure):
             continue
         chosen = entry
     return chosen

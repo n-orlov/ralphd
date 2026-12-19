@@ -540,7 +540,7 @@ def _scrub(value, replacements: list[tuple[str, str]]):
 def _normalised(sup, workspace: Path) -> tuple[list, list]:
     """Events (type and payload, minus time and per-run identifiers) and the
     task table of a finished flow."""
-    drop = {"ts", "t", "time", "timestamp", "seq", "id", "runId", "iteration",
+    drop = {"ts", "tsEpoch", "t", "time", "timestamp", "seq", "id", "runId", "iteration",
             "iterationId", "durationS", "duration_s", "usage", "path"}
     replace = [(str(workspace), "<workspace>"), (str(sup.run.root), "<run>")]
     events = [_scrub({k: v for k, v in e.items() if k not in drop}, replace)

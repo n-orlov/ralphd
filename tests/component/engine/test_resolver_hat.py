@@ -697,6 +697,97 @@ def test_an_unruled_dead_end_prompt_is_unchanged(tmp_path, config_dir):
     assert "operator ruling covering" not in direct
 
 
+class _SubSecondClock:
+    """A fake wall clock that drives both of `state`'s readers: `utcnow` (the
+    second-resolution `ts`) and `epoch_now` (the sub-second `tsEpoch`)."""
+
+    def __init__(self, start: str):
+        self.base = self.now = state.parse_utc(start)
+
+    def at(self, offset: float) -> None:
+        self.now = self.base + offset
+
+    def utcnow(self) -> str:
+        return state.utc_from_epoch(self.now)
+
+    def epoch_now(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def sub_second_clock(monkeypatch):
+    clock = _SubSecondClock("2026-01-01T10:00:00Z")
+    monkeypatch.setattr("ralphd.engine.state.utcnow", clock.utcnow)
+    monkeypatch.setattr("ralphd.engine.state.epoch_now", clock.epoch_now)
+    return clock
+
+
+def _validation_failed_plan() -> list[dict]:
+    plan = _plan()
+    plan[1]["status"] = "validation-failed"
+    return plan
+
+
+def _same_second_stamps(sup, name: str) -> tuple[dict, dict]:
+    from ralphd.engine import loop as loop_mod
+    entry = next(e for e in state.amendment_entries(loop_mod.CONFIG_DIR)
+                 if e["file"] == name)
+    failure = [e for e in state.read_events(sup.run.root, types=("task",))
+               if e.get("newStatus") == "failed"][-1]
+    assert entry["ts"] == failure["ts"] == "2026-01-01T10:00:00Z"   # one second
+    return entry, failure
+
+
+def test_an_amendment_recorded_earlier_in_the_failure_second_is_not_carried(
+        tmp_path, config_dir, sub_second_clock):
+    """The verify probe: the ruling is written at +0.1 s while the task is still
+    validation-failed, the task fails at +0.9 s, and both persisted `ts` read
+    the same second. The ruling predates the failure, so it is not authority."""
+    from ralphd.engine import loop as loop_mod
+    sup = _supervisor(tmp_path, tasks=_validation_failed_plan())
+    sub_second_clock.at(0.1)
+    name = state.write_amendment(loop_mod.CONFIG_DIR, "002",
+                                 "ruled while still validation-failed", approach=1)
+    sub_second_clock.at(0.9)
+    sup._emit_task_status("002", "validation-failed", "failed")
+    entry, failure = _same_second_stamps(sup, name)
+    assert entry["tsEpoch"] < failure["tsEpoch"]
+    task = _covered(sup)
+    assert "ruled while still validation-failed" not in task
+    assert "operator ruling covering" not in task
+
+
+def test_an_amendment_recorded_later_in_the_failure_second_is_carried(
+        tmp_path, config_dir, sub_second_clock):
+    from ralphd.engine import loop as loop_mod
+    sup = _supervisor(tmp_path, tasks=_validation_failed_plan())
+    sub_second_clock.at(0.1)
+    sup._emit_task_status("002", "validation-failed", "failed")
+    sub_second_clock.at(0.9)
+    name = state.write_amendment(loop_mod.CONFIG_DIR, "002",
+                                 "ruled just after the failure", approach=1)
+    _same_second_stamps(sup, name)
+    task = _covered(sup)
+    assert "ruled just after the failure" in task and name in task
+    assert "is authority, not a question" in task
+
+
+def test_a_same_second_ruling_without_sub_second_stamps_is_not_carried(
+        tmp_path, config_dir):
+    """A 0.41 event and a header with no usable `tsEpoch` (none at all, or one
+    from another clock than its own `ts`) cannot show which came first inside
+    one second, so the ruling is not carried; a later second still is."""
+    sup = _supervisor(tmp_path, tasks=_plan())
+    _failure_at(sup, "2026-01-01T10:00:00Z")                 # no tsEpoch
+    _stamp_amendment(sup, "002", "same-second ruling", ts="2026-01-01T10:00:00Z")
+    from ralphd.engine import loop as loop_mod
+    entry = state.amendment_entries(loop_mod.CONFIG_DIR)[0]
+    assert entry["tsEpoch"] is None          # the real-clock stamp disagrees with ts
+    assert "same-second ruling" not in _covered(sup)
+    _stamp_amendment(sup, "002", "next-second ruling", ts="2026-01-01T10:00:01Z")
+    assert "next-second ruling" in _covered(sup)
+
+
 def test_the_resolver_prompt_text_says_a_ruling_is_authority():
     text = _prompt_text()
     assert "operator ruling is authority, not a question" in text.lower()

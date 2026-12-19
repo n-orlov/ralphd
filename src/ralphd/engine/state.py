@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -82,6 +83,31 @@ CURRENT_SCHEMA_VERSION = 1
 
 def utcnow() -> str:
     return utc_from_epoch(time.time())
+
+
+def epoch_now() -> float:
+    """The wall clock in epoch seconds at full precision -- the sub-second
+    companion of `utcnow()` (whose second-resolution stamp cannot order two
+    writes made in the same second). A fake clock patches it beside `utcnow`.
+    v0.42 B.6: it stamps `tsEpoch` on a `task` event and an amendment header,
+    so a ruling and a failure in one second still order (`precise_epoch`)."""
+    return time.time()
+
+
+def precise_epoch(ts: Any, epoch: Any) -> float | None:
+    """`epoch` (a `tsEpoch` value) when it is a finite number inside the very
+    second its own `ts` names, else None: a stamp from another clock (a fake
+    `utcnow` beside a real `epoch_now`), a hand-edited `ts`, or a record
+    written before `tsEpoch` existed carries no usable precision, and its
+    reader falls back to `ts` alone."""
+    try:
+        whole = parse_utc(str(ts))
+        value = float(epoch)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(value) or not whole <= value < whole + 1:
+        return None
+    return value
 
 
 def utc_from_epoch(epoch: float) -> str:
@@ -2701,6 +2727,12 @@ AMENDMENT_MODE_REOPEN = "reopen"
 AMENDMENT_WAVE_TARGET = "WAVE"
 
 
+# v0.42 B.6: event types `RunDir.emit` stamps with a sub-second `tsEpoch`
+# beside `ts` (additive): a task's move to `failed` must order against an
+# operator ruling recorded in the same second.
+PRECISE_TS_EVENT_TYPES = frozenset({"task"})
+
+
 def amendments_dir(config_root: Path) -> Path:
     return Path(config_root) / AMENDMENT_DIRNAME
 
@@ -2758,7 +2790,7 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
         header += f"status: {status}\n"
     if approach is not None:
         header += f"approach: {approach}\n"
-    header += f"ts: {utcnow()}\n\n"
+    header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n\n"
     atomic_write(adir / fname, header + text.rstrip() + "\n")
     return fname
 
@@ -2873,6 +2905,9 @@ def amendment_entries(config_root: Path) -> list[dict]:
             "status": fields.get("status") if mode == AMENDMENT_MODE_STATUS else None,
             "approach": approach,
             "ts": ts,
+            # v0.42 B.6: the sub-second stamp beside `ts`, None when the header
+            # has none or it disagrees with `ts` (`precise_epoch`).
+            "tsEpoch": precise_epoch(ts, fields.get("tsEpoch")),
             "text": body.strip(),
         })
     return out
@@ -12626,6 +12661,8 @@ class RunDir:
         with self._events_lock:
             self._event_id += 1
             event = {"id": self._event_id, "ts": utcnow(), "type": type_, **data}
+            if type_ in PRECISE_TS_EVENT_TYPES and "tsEpoch" not in event:
+                event["tsEpoch"] = epoch_now()
             # Mechanical secret redaction (task 060): scrub the persisted
             # line -- never the in-memory dict returned to the caller, which
             # isn't written anywhere else.
