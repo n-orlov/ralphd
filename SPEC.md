@@ -1698,6 +1698,13 @@ unwaived rejection. An operator `answer` that waives every blocking finding of
 a final review (outcome `verified`) is refused, with the park left held, while
 a petition is outstanding: a waiver of a finding is not a ruling on a petition
 (`amend --waive|--status|--reopen` on the petitioned task settles it first).
+"Outstanding" there means every petition the parked review was put and gave no
+CONFIRMED/REFUTED entry, whatever its verdict said, as well as any outstanding
+now. The park records them on `inputQuestion.unruledPetitions` (additive; absent
+when the review ruled on all of them, and on a 0.41 park). Each one keeps holding
+the answer while its task is still an unsettled `petitioned` task. A REFUTED
+ruling on one petition fails that task, so the plan no longer reads as finished
+but for petitions. The petitions the review left unruled still hold the answer.
 Any other outstanding task (pending, in-progress, validation-failed, `failed`)
 keeps the old refusal.
 

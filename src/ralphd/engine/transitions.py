@@ -2918,15 +2918,6 @@ def review_petition_disposition_errors(
                    and f.get("severity") == "blocking"], waivers))
     if verdict != "verified" and not recomputed and not waived:
         return []
-    adjudicated: set[str] = set()
-    entries = payload.get("petition_adjudications")
-    for item in entries if isinstance(entries, list) else []:
-        if (isinstance(item, dict)
-                and item.get("adjudication") in ("CONFIRMED", "REFUTED")
-                and isinstance(item.get("obligation"), str)):
-            norm = petitions._normalize_obligation(item["obligation"])
-            if norm:
-                adjudicated.add(norm)
     return [
         f"petition {obligation!r}: a verified verdict needs a CONFIRMED or "
         "REFUTED entry for every outstanding petition in "
@@ -2939,8 +2930,34 @@ def review_petition_disposition_errors(
            "stored waiver is taken as verified, so it needs the same ruling "
            "(a waiver of a finding does not dispose of a petition)"
            if waived else "")
-        for obligation in outstanding_obligations
-        if not petitions._obligation_confirmed(obligation, adjudicated)]
+        for obligation in unruled_petition_obligations(
+            payload, outstanding_obligations)]
+
+
+def unruled_petition_obligations(
+        payload: Any, outstanding_obligations: Any) -> list[str]:
+    """PRD v0.42 requirement B.1: the obligations of `outstanding_obligations`
+    (the petitions put to a run-ending review) that `payload` gives no
+    `CONFIRMED` or `REFUTED` entry in `petition_adjudications`, in their own
+    order, whatever the verdict says. A non-dict payload rules on none of
+    them. The same fuzzy match `review_petition_disposition_errors` and the
+    settling code use decides whether an entry names an obligation."""
+    obligations = [o for o in (outstanding_obligations or [])
+                   if isinstance(o, str)]
+    if not obligations:
+        return []
+    adjudicated: set[str] = set()
+    entries = (payload.get("petition_adjudications")
+               if isinstance(payload, dict) else None)
+    for item in entries if isinstance(entries, list) else []:
+        if (isinstance(item, dict)
+                and item.get("adjudication") in ("CONFIRMED", "REFUTED")
+                and isinstance(item.get("obligation"), str)):
+            norm = petitions._normalize_obligation(item["obligation"])
+            if norm:
+                adjudicated.add(norm)
+    return [o for o in obligations
+            if not petitions._obligation_confirmed(o, adjudicated)]
 
 
 # ---------------------------------------------------------------------------

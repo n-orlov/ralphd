@@ -834,6 +834,11 @@ class LoopSupervisor:
         self._review_findings_unusable: bool = False
         # PRD v0.42 B.1: petitions the last review verdict left undisposed.
         self._review_undisposed_petitions: list[str] = []
+        # PRD v0.42 B.1: petitions put to the last run-ending review that its
+        # verdict gave no CONFIRMED/REFUTED entry, whatever the verdict said.
+        # A park on that verdict carries them (`inputQuestion.unruledPetitions`)
+        # so an answer cannot conclude VERIFIED past them.
+        self._review_unruled_petitions: list[str] = []
         # Task 006 (PRD requirement B.3, v0.27, #274): the (approach,
         # clause, evidence) keys `_review_findings_channel` has already
         # announced as `review.finding_downgraded` during THIS review pass
@@ -1911,6 +1916,7 @@ class LoopSupervisor:
     def _park_for_input(
         self, *, reason: str, judge: str, trigger: str,
         blocking: list[dict], approach: int, plan_phase: str | None = None,
+        unruled_petitions: list[str] | None = None,
     ) -> None:
         """v0.36 requirement B/C: hold the run on a findings question. The
         engine's ONE way to ask -- `state: "awaiting_input"` with the
@@ -1941,6 +1947,11 @@ class LoopSupervisor:
             parked_at_epoch=self._now_epoch(),
             timeout_min=getattr(self.cfg, "input_timeout_min", None),
             plan_phase=plan_phase)
+        if unruled_petitions:
+            # PRD v0.42 B.1 (additive key): the petitions the parked final
+            # review was asked to rule on and did not; `answer()` refuses a
+            # VERIFIED outcome while any of them is still unsettled.
+            question["unruledPetitions"] = list(unruled_petitions)
         self.run.update_status(state=AWAITING_INPUT_STATE, pauseReason=reason,
                                pauseDetail=None, inputQuestion=question)
         self._emit_run_paused(reason)
@@ -2044,8 +2055,12 @@ class LoopSupervisor:
             # PRD v0.42 requirement B.1: waiving every blocking finding
             # concludes the final review VERIFIED, and a waiver of a FINDING
             # is no disposition of a PETITION. Refused before anything is
-            # written, so the park stays held.
-            outstanding = self._review_outstanding_petition_obligations()
+            # written, so the park stays held. The set is the one the parked
+            # review was asked to rule on, not only what the plan shows now:
+            # a REFUTED ruling on one petition fails its task, and a plan
+            # with a `failed` task no longer reads as "finished but for
+            # petitions" -- recomputing alone would forget the others.
+            outstanding = self._answer_outstanding_petitions(question)
             if outstanding:
                 raise answering.AnswerRefused(
                     "waiving every blocking finding would conclude the final "
@@ -16093,6 +16108,9 @@ class LoopSupervisor:
         outstanding_petitions = self._review_outstanding_petition_obligations(
             mid_run)
         self._review_undisposed_petitions = []
+        self._review_unruled_petitions = (
+            transitions.unruled_petition_obligations(
+                parsed, outstanding_petitions))
         if isinstance(parsed, dict):
             petitions.record_confirmed_adjudications(
                 self.run, parsed.get("petition_adjudications"))
@@ -20073,7 +20091,8 @@ class LoopSupervisor:
             reason="operator_input_needed", judge="review",
             trigger=trigger or self._input_trigger(
                 blocking, reviewer_escalation=reviewer_escalation),
-            blocking=blocking, approach=approach)
+            blocking=blocking, approach=approach,
+            unruled_petitions=self._review_unruled_petitions)
         if self.notifier is not None:
             self._notify_escalation_delivery(self._operator_escalation_digest_text(
                 "operator_input_needed", approach, findings_list,
@@ -21631,6 +21650,36 @@ class LoopSupervisor:
             return []
         return [petitions.task_petition_obligation(t)
                 for t in self._leftover_petitions(self.run.read_tasks())]
+
+    def _answer_outstanding_petitions(self, question: object) -> list[str]:
+        """PRD v0.42 requirement B.1: the petitions an answer to a final
+        review's park must not conclude VERIFIED past -- those outstanding
+        for a review now (`_review_outstanding_petition_obligations`), plus
+        every one the parked review was put and gave no ruling
+        (`inputQuestion.unruledPetitions`) whose task is still an unsettled
+        `petitioned` one. An operator's `amend --waive`, `--status` or
+        `--reopen` on that task settles or moves it, and then it no longer
+        holds the answer. A question with no such key (a 0.41 park) adds
+        nothing."""
+        outstanding = list(self._review_outstanding_petition_obligations())
+        recorded = (question.get("unruledPetitions")
+                    if isinstance(question, dict) else None)
+        if not isinstance(recorded, list) or not recorded:
+            return outstanding
+        tasks_doc = self.run.read_tasks()
+        settled = self._settled_petitioned_ids(tasks_doc)
+        still = {
+            petitions.task_petition_obligation(t)
+            for t in tasks_doc.get("tasks") or []
+            if isinstance(t, dict)
+            and t.get("status") == state.TASK_STATUS_PETITIONED
+            and not state.task_dependency_satisfied(
+                t.get("id"), state.TASK_STATUS_PETITIONED, settled)}
+        for obligation in recorded:
+            if (isinstance(obligation, str) and obligation in still
+                    and obligation not in outstanding):
+                outstanding.append(obligation)
+        return outstanding
 
     def _leftover_petitions_review_context(self) -> str:
         """PRD v0.42 requirement B.1: the review prompt's list of every
