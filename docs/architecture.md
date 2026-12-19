@@ -4983,7 +4983,10 @@ stuck with a path forward:
   predicate less the unsettled `petitioned` tasks, so a `plan_complete` claim, a `complete` report and the
   stagnation guard send a plan blocked only by leftover petitions to the final review. A plan with a task blocked
   behind a dead one is an `unreachable` dead end instead. The final review cannot
-  conclude VERIFIED until each petition has a CONFIRMED or REFUTED ruling. The engine skips a
+  conclude VERIFIED until each petition has a CONFIRMED or REFUTED ruling. A waiver covers findings, never a
+  petition: a rejection whose blocking findings are all waived is not taken as verified while a petition is
+  unruled (the rejection ladder withholds the stored waivers, `rejection.waiver_withheld`), and an `answer` that
+  waives every blocking finding of a final review is refused with the park held. The engine skips a
   `petitioned` task itself only when a `validated` task names it in `supersedes`
   (`state.apply_petition_supersession`), recording `supersededBy` and re-pointing its dependents.
 - **B.2 a refuted remedy cure does not park the run.** A matched `substance` remedy inserts exactly
@@ -4993,8 +4996,8 @@ stuck with a path forward:
   bare `answer`.
 - **B.3 `amend --reopen --file`.** A `failed` or `petitioned` task goes back to `pending` with the
   file as its criteria and its attempts reset; the park it caused is released by the reopen itself. Any
-  other status is refused naming it. A host edit of `tasks.json` is reported
-  (`plan.external_edit_refused`) and the engine's own record restored.
+  other status is refused naming it. A host edit of the `tasks.json` view is reported
+  (`plan.external_edit_refused`) and overwritten from the engine's own (authoritative) record.
 - **B.4 `abort` ends a parked or paused run.** One abort sets `aborted`, no boundary parks again and
   nothing dispatches; the engine exits normally and `resume` stays eligible.
 - **B.5 `answer --note-file` is never dropped.** Every special park handler (`petition_hold`,

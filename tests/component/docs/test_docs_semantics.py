@@ -2291,3 +2291,51 @@ def test_park_docs_scope_the_ruling_rule_the_abort_phase_and_name_the_phase_gate
     assert ("The one ruling that releases a park by itself is `ralphctl amend <run-id> <task-id> --reopen --file "
             "<ruling>` of a `failed` or `petitioned` task that a `petition_hold` or `dead_end` park names "
             "(v0.42 B.3)") in cli
+
+
+# Task 027 (the whole-set documentation pass, enumerated by term): the operator control table of SPEC 10.4
+# carries `amend --reopen`, the bare `answer` and the abort exits; docs/api.md names the identity record the
+# resolver's `dead_end.resolved` event carries beside a covering amendment (the record the engine builds in
+# `resolver.amendment_backing`) and the exits the petition-held notice names; the architecture note says a
+# waiver is never a ruling on a petition.
+
+def test_operator_control_table_names_reopen_bare_answer_and_the_abort_exits():
+    spec = _doc("SPEC.md")
+    assert ("| `amend <id> <task> --reopen --file <f>` | reopen a `failed` or `petitioned` task: the file is its "
+            "replacement criteria, attempts reset, back to `pending`; a `dead_end` or `petition_hold` park that "
+            "names the task is released by the reopen with no separate `answer` (v0.42 B.3) |") in spec
+    assert ("| `answer <id> [--note-file <f>]` | release a `petition_hold`, `dead_end` or `verified_unchanged` park "
+            "once the plan or the state was changed") in spec
+    assert ("| `abort <id>` | terminate the job, state `aborted`; one abort also ends an `awaiting_input` park or a "
+            "`paused` hold with no answer and no further dispatch, and `resume` stays available (v0.42 B.4) |"
+            ) in spec
+
+
+def test_api_resolved_event_row_names_the_amendment_identity_the_engine_records():
+    from ralphd.engine import resolver
+
+    backed, errors = resolver.amendment_backing(
+        {"operations": [{"op": "task-insert", "task": {
+            "id": "t2", "supersedes": ["t1"], "successCriteria": "ruled text"}}]},
+        {"t1": {"text": "ruled text", "file": "001-t1.md", "mode": "replace", "ts": "2026-01-01T00:00:00Z"}},
+        {"tasks": [{"id": "t1"}]})
+    assert errors == [] and len(backed) == 1
+    identity = "`{" + ", ".join(backed[0]) + "}`"
+    row = next(line for line in (REPO_ROOT / "docs/api.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("| `dead_end.resolved` |"))
+    assert "`amendments` (one " + identity in " ".join(row.split())
+    assert "`amendments`" in _doc("SPEC.md")
+
+
+def test_petition_notice_exits_and_the_waiver_is_not_a_ruling_in_the_api_and_architecture_docs():
+    api = _doc("docs/api.md")
+    assert ("`ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or `amend <run> "
+            "<task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`") in api
+    assert ("`ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or `amend <run> "
+            "<task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`") in _doc("SPEC.md")
+    arch = _doc("docs/architecture.md")
+    assert ("A waiver covers findings, never a petition: a rejection whose blocking findings are all waived is not "
+            "taken as verified while a petition is unruled (the rejection ladder withholds the stored waivers, "
+            "`rejection.waiver_withheld`), and an `answer` that waives every blocking finding of a final review is "
+            "refused with the park held") in arch
+    assert "A host edit of the `tasks.json` view is reported (`plan.external_edit_refused`)" in arch

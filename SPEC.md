@@ -3032,8 +3032,9 @@ to the LIVE engine and clears `pauseReason` -- and, wherever the pause waits
 on an operator ruling (the petition-held notice and the `pause()`
 message), `ralphctl rule <run> --file <ruling.md> --name <slug>` to answer;
 the petition-held notice, sent once before the adjudication episode (v0.38
-A.4), also names `ralphctl amend <run> --waive <task>` then `ralphctl answer
-<run>`, the exit from the `petition_hold` park an unsettled episode raises.
+A.4), also names `ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or
+`amend <run> <task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`, the exit from the
+`petition_hold` park an unsettled episode raises.
 The two ladder parks (`awaiting_input`) name `ralphctl answer <run>` instead
 and no `unpause`: a ruling there is recorded but answers nothing. None of
 them names `ralphctl resume`, which starts a fresh container over an
@@ -7411,17 +7412,19 @@ piped follow never touches stdin.
 | `steer <id> --list` | show what has been queued and what the loop has applied | before steering again |
 | `amend <id> <task> <text>` | record an operator ruling review must honour (waiver/replacement of a task's criteria) | a PRD requirement is impossible, or a scope call only you can make |
 | `amend <id> --list` | show what rulings have been recorded | before ruling again |
+| `amend <id> <task> --reopen --file <f>` | reopen a `failed` or `petitioned` task: the file is its replacement criteria, attempts reset, back to `pending`; a `dead_end` or `petition_hold` park that names the task is released by the reopen with no separate `answer` (v0.42 B.3) | a repaired plan or a scope call lets a dead task run again |
 | `rule <id> --file <f>` | record an operator ruling; it reaches both judges and planning and releases nothing | you want a call on record, parked or not |
 | `answer <id> --secret-handled` | answer the `secret` question a commit-scan hit parked; refused while the commit scan of the offending range still hits, and once clean the run continues at the worker | you removed the secret from the history |
 | `resume <id> --rate-limit-wait +N` | resume a run that ended `failed` at the rate-limit ceiling with a raised ceiling (seconds, job.yaml `rate_limit_max_wait_s`) | the window has not reset and you accept more waiting |
 | `answer <id> [--waive F1...] [--accept F2...] [--cure-rounds K] [--approaches +N] [--note-file <f>]` | answer the findings question an `awaiting_input` run is parked on | the run asks, and you decide |
+| `answer <id> [--note-file <f>]` | release a `petition_hold`, `dead_end` or `verified_unchanged` park once the plan or the state was changed (`amend --waive`, `--status` or `--reopen`, a repair, a commit); any findings option is refused with the park held | the change is made and the run should re-read the plan |
 | `interrupt <id>` | SIGINT the current iteration, no guidance | the agent is stuck in one long call |
 | `pause <id> [--note <text>]` | hold the loop at the next iteration boundary; `status.json` records `state: paused`, `pausedBy: operator` and the note | you need to look before it continues |
 | `unpause <id>` | release an operator pause; refused on an `awaiting_input` run (it is answered: `answer <id>`) and on an `exhausted` run (`resume <id> --<budget> +N`) | after looking |
 | `retry <id>` | wake a pending infra backoff wait now | you know the endpoint is back |
 | `undefer <id> <task>` | release a deferred task now | the gate it was waiting on has opened |
 | `budget <id> +N\|N` | change the iteration budget in flight | it is nearly there and nearly out |
-| `abort <id>` | terminate the job, state `aborted` | the job is wrong, not just stuck |
+| `abort <id>` | terminate the job, state `aborted`; one abort also ends an `awaiting_input` park or a `paused` hold with no answer and no further dispatch, and `resume` stays available (v0.42 B.4) | the job is wrong, not just stuck |
 | `stop <id>` | shut down and remove an idle finished container | reclaiming resources |
 
 **Three things that look similar are not.** `pause` stops the loop between
