@@ -705,8 +705,10 @@ Because the verified-task record survives the crash (it's just a file in the run
 dir, read fresh on every check) and is checked against every currently-`completed`
 task -- not only ones that changed status inside this process -- a resumed engine
 always still catches and runs the pending verify iteration for such a task before
-the job can reach a terminal verdict. The record is purely a derived cache, never
-edited by the agent (unlike `tasks.json`) and rebuildable in principle by rescanning
+the job can reach a terminal verdict. The record is purely a derived cache that only the engine
+writes -- as with `tasks.json`, whose protected record and view `RunDir.write_tasks`
+owns and whose hand-edited view is reported (`plan.external_edit_refused`) and
+overwritten -- and rebuildable in principle by rescanning
 iteration `meta.json` files for `verifyOutcome: "pass"`.
 
 **The quiet gate is a warning (task 026, #29's carried-forward suggestion).** The
@@ -1841,8 +1843,11 @@ container and lets the CLI read state even when the container is dead.
 `dependsOn` (list of task ids) and `priority` (number, higher = more
 important) are OPTIONAL per task, added by the planner only when the plan
 genuinely needs cross-task ordering or prioritisation (see
-`prompts/planning.md`). The worker's pick rule (`prompts/worker.md`): among
-`pending` tasks whose `dependsOn` are all `completed`, pick the highest
+`prompts/planning.md`). The pick rule, applied by the harness before each worker
+iteration (`engine.scheduler.select_next_task`; `prompts/worker.md` names the
+assigned task): `validation-failed` first, then `in-progress`, then among
+`pending` tasks whose `dependsOn` are all satisfied (`completed`, `validated`,
+`superseded`, or a settled `petitioned` task), pick the highest
 `priority` (missing = 0), ties broken by list order; a task blocked by a
 `failed`/`skipped` dependency (directly or transitively, through another
 merely-blocked task) is never silently ground against, but the worker does
@@ -1852,16 +1857,14 @@ dependent `blocked` on every surface (`ralphctl tasks`, the hub, and
 `GET /tasks`'/`GET /status`'s own `taskBlockedBy` map / `blocked` count)
 the moment the dependency reaches `failed`/`skipped`. With no
 `dependsOn`/`priority` fields anywhere in the plan this is identical to
-plain sequential list-order picking. This pick rule lives entirely in the
-phase prompts (the engine does not parse or enforce it in code) — it is the
-agent reading `tasks.json` and the prompt's instructions, same as task
-selection always has been; the `blocked` DERIVATION, unlike the pick rule
-itself, is engine code (`engine/state.py`), not prompt text.
+plain sequential list-order picking. Both the pick rule and the `blocked`
+derivation are engine code (`engine/scheduler.py`, `engine/state.py`), not
+prompt text: the worker never picks a task from `tasks.json` itself.
 
 A task may also carry `orderingOnly` (GH #209 defect 3), a planner-declared
 subset of its own `dependsOn` ids that are pure ORDERING edges -- sequencing
 alone, producing none of the evidence that task's `successCriteria` reports
-on. It changes no scheduling whatsoever, but unlike the pick rule above it
+on. It changes no scheduling whatsoever, but, like the pick rule above, it
 IS engine-read, at both ends: refused at ingestion when it is not an array
 or when an entry names an id the task does not depend on
 (`plan_ingestion.validate_proposal_shape`/`lint_proposal` — a bad entry
@@ -1918,13 +1921,15 @@ server and `ralphctl tasks`:
 **Why this is a fallback and not a mirror.** The last-good payload lives in
 process memory; the on-disk copy (`<run-dir>/.tasks-last-good.json`) is written
 **only at the moment a read actually fails**, never on the happy path. So the
-engine never maintains a second copy of the plan that could drift from
-`tasks.json` or be mistaken for it — the cache exists purely so the fallback
-survives an engine restart, and everything in it was read verbatim out of
-`tasks.json`. Read-only viewers of somebody else's run dir pass `persist=False`
-and write nothing at all. The two alternatives were considered and rejected: an
-engine-maintained atomic mirror is a second source of truth, and telling an LLM
-to write atomically is unenforceable (readers would still have to cope).
+cache never becomes another copy of the plan that could drift from the record or
+be mistaken for it — it exists purely so the fallback survives an engine restart,
+and everything in it was read verbatim off disk. The plan itself has one source
+of truth, the protected record; the run dir's `tasks.json` is its view, written
+by the same `RunDir.write_tasks` call and never read back as authority by the
+engine. Read-only viewers of somebody else's run dir pass `persist=False`
+and write nothing at all. Telling an LLM to write atomically was rejected as
+unenforceable (readers would still have to cope), and today no agent writes the
+plan at all.
 
 The **workspace** (`/workspace`) is separate from `/run/ralphd`: it is the repo checkout the
 agent edits. Two modes, chosen per job:

@@ -1183,7 +1183,7 @@ new approach starts at zero, whatever an earlier approach spent.
 `ralphctl budget <run> --cure-passes +N` adds N rounds to the current approach's
 allowance only (`cureRoundTopUps`), while the run is live. The run-wide totals of
 both counters stay readable for display and gate nothing. Each granted pass is appended to
-`cure-lineage.json` with its findings keyed by cure task id and its `preCureHead`.
+`cure-lineage.json` with its findings keyed by cure task id and its `preCureHead` (plus `preCureRepoHeads`, one head per checkout, on a workspace whose root is not itself a checkout).
 Remedy insertions are tagged `remedy` and never count as a pass.
 
 Any all-curable rejection is granted a pass while the approach has rounds left.

@@ -2475,7 +2475,7 @@ all — a status ruling is not a claim the criteria were met and must not be
 able to read like one.
 
 `--list` has no live half at all: `ralphctl amend --list` never talks to the
-engine (only a `--status` ruling asks it, read-only, below), so there is nothing for a live container to answer differently than the file
+engine (unlike `--status`, which asks it read-only, below, and `--reopen`, which rings it once with `POST /reopen`, above), so there is nothing for a live container to answer differently than the file
 on disk — it always reads `config_root(run_id)/amendments/` directly, live or
 dead run, with a `(no operator rulings recorded)` notice when there are none.
 Unknown run id is exit `3`; combining `--list` with a task id, text, `--file`,

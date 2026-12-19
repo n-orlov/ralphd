@@ -2187,3 +2187,27 @@ def test_task_record_docs_say_the_engine_writes_the_record_and_the_view_and_name
     for path in ("SPEC.md", "docs/api.md", "docs/architecture.md", "docs/cli.md"):
         text = _doc(path)
         assert "`ralphctl amend --reopen`" in text and "plan.external_edit_refused" in text, path
+
+
+# The engine contact, confirmation-range and plan-ownership passages the second 026 verify found
+# stale: `amend --reopen` rings the engine with `POST /reopen` (`test_cli_rule.py`); a multi-checkout
+# confirmation range comes from the lineage's per-checkout `preCureRepoHeads`; and the engine, not
+# the agent, owns `tasks.json` and picks each worker's task (`scheduler.select_next_task`).
+
+def test_docs_name_the_reopen_engine_ring_the_per_checkout_cure_heads_and_the_engine_owned_plan():
+    stale = ("only a `--status` ruling asks it", "never edited by the agent (unlike `tasks.json`)",
+             "This pick rule lives entirely in the phase prompts", "The worker picks the first",
+             "the engine never maintains a second copy of the plan")
+    for path in ("SPEC.md", "docs/architecture.md", "docs/cli.md", "docs/solution-tech-spec.md"):
+        text = _doc(path)
+        for phrase in stale:
+            assert phrase not in text, (path, phrase)
+    assert "`--reopen`, which rings it once with `POST /reopen`" in _doc("docs/cli.md")
+    assert ("or one range per checkout from its `preCureRepoHeads` on a workspace whose root is not itself a"
+            " checkout") in _doc("SPEC.md")
+    assert "plus `preCureRepoHeads`, one head per checkout" in _doc("docs/solution-tech-spec.md")
+    arch = _doc("docs/architecture.md")
+    assert "The record is purely a derived cache that only the engine writes" in arch
+    assert "Both the pick rule and the `blocked` derivation are engine code" in arch
+    assert "The harness picks the task before each worker iteration (`engine.scheduler.select_next_task`)" in _doc(
+        "SPEC.md")
