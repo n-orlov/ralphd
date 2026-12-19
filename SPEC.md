@@ -779,12 +779,15 @@ gone -- and it never writes `paused`. `inputQuestion.expiresAt` is the park time
 then: `cure_now` (a reviewer escalation with cure rounds left on the approach
 cures from the remaining allowance), `next_approach` (archive and replan) or
 `exhausted_approaches` (no approach left). The `awaiting_input` hold is left by
-an **answer**, nothing else: `ralphctl answer`, the hub panel and `POST /answer`
+an **answer** (or by `abort`, which ends the run, §4.6): `ralphctl answer`, the
+hub panel and `POST /answer`
 reach one writer, `LoopSupervisor.answer` (§10.4). The operator waives or
 accepts each finding (a finding not named is accepted; each waiver goes to the
 clause-bound store, §5.1) and chooses cure rounds K (default 1). Every blocking
 finding waived is `verified` on that judge's verdict and goes on to the peer
-gate or finish; `K >= 1` adds K rounds to the current approach's allowance and
+gate or finish -- except that a final review's waive-everything answer is
+refused, with the park left held, while a petition put to it is unruled (§4.3);
+`K >= 1` adds K rounds to the current approach's allowance and
 cures the accepted findings at once -- the answer is that round's
 authorisation, so the run does not park again on the same findings; `K = 0`
 archives the approach and replans on approach + 1 over the current workspace
@@ -795,7 +798,7 @@ fix it. A ruling (`ralphctl rule`) is recorded but never releases the park, and 
 bare `unpause` of an `awaiting_input` run is refused naming `ralphctl answer`.
 `answer()` persists the outcome as `inputAnswer` and emits `input.answered`; the
 parked step (`_step_paused`) carries it out from the judge's own position over
-the same unarchived approach. Three `awaiting_input` parks carry no findings and
+the same unarchived approach. Four `awaiting_input` parks carry no findings and
 never expire: the commit-secret park (`kind: secret`, §4.6), the petition hold
 (`kind: petition_hold`, §4.6), which `worker` raises when a held petitioned task
 the prompt adjudication did not settle is all that remains actionable, and the
@@ -803,7 +806,8 @@ unchanged-review park (`kind: verified_unchanged`, §4.6), which `review` raises
 instead of dispatching the final review a second time on the state a deferred
 VERIFIED already judged, and which `verdict_gate` raises (`judge: verdict_gate`)
 instead of dispatching the final peer gate a second time on the state its own
-earlier verdict judged.
+earlier verdict judged, and the dead-end park (`kind: dead_end`, §4.6), which a
+dead end parks on under `dead_end: pause`. Each one also ends on `ralphctl abort`.
 
 Prompt text resolves in one order: runtime overlay (written through the config
 API) over the mounted `/config/prompts/<name>.md` over the built-in
@@ -2676,7 +2680,8 @@ fault, a usable verdict ends the episode) that ends `failed` with verdict
 `unreviewed` once spent; the rate-limit ceiling and a refusal each end `failed` with an `ending`
 of their own (§5.2's identifier table names both), each
 resumable through `ralphctl resume` at the point `_resume_point` computes (the
-ceiling with `--rate-limit-wait +N`). There are three non-findings parks. One is a
+ceiling with `--rate-limit-wait +N`). There are four non-findings parks (the fourth, the dead-end park, is described
+below with the dead end). One is a
 secret found in a commit: `LoopSupervisor._park_for_commit_secret` faults the
 assigned task and writes `state: awaiting_input`, `pauseReason: commit_secret`
 and `inputQuestion` with `kind: secret`, `trigger: commit_secret`, `judge:
@@ -2701,7 +2706,8 @@ the hold covers every actionable task that waits on an unsettled `petitioned`
 task directly or through a chain of dependents (`state.task_blocked_by_chain`),
 a pending task of a phase behind the open phase's closed gate included.
 `ralphctl answer <run>` releases it once an `amend` waiver or status ruling is
-recorded.
+recorded; an applied `amend --reopen` of a task `inputQuestion.heldTasks` names releases
+it with no answer, and `ralphctl abort <run>` ends the run `aborted`.
 
 The third is the unchanged-review park (v0.38 B.1/B.2). Every final-review
 dispatch, and every retry attempt inside one (an attempt the engine cut short, a
@@ -3224,7 +3230,7 @@ and `pausedBy: "operator"` and writes no `pauseReason`; an engine park persists 
 state and `pauseReason` on status.json immediately, always as `state:
 "awaiting_input"` with `inputQuestion`: `_park_for_input` for the ladder's findings
 edges, and `_park_for_commit_secret`, `_park_for_petition_hold` and
-`_park_for_verified_unchanged` for the three non-findings parks. `resume()` clears that pair back to
+`_park_for_verified_unchanged` (and `_park_for_dead_end`) for the four non-findings parks. `resume()` clears that pair back to
 `running`/`null` (and `inputQuestion` to `null`) while leaving `approach`
 and `phase` alone — nobody typed that pause, so the host has to be able to read
 it (§5.2). Interrupt is `SIGINT` to the agent's process group —
@@ -3680,7 +3686,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `pausedBy` | string \| null | v0.36 requirement A.3 -- who holds a `paused` run: always `"operator"`, written with `state: "paused"` by `LoopSupervisor.pause` the moment the pause is taken (before the loop waits on it) and cleared to `null` by `unpause`. `null` on every other state. Not a hat-contract field |
 | `pauseNote` | string \| null | v0.36 requirement A.3 -- the operator's note given to `ralphctl pause --note` / `POST /pause {"note"}`, written beside `pausedBy`; `null` when none was given or the run is not `paused` |
 | `pauseDetail` | object \| null | always `null` on a v0.36 engine: the provider refusal, the judge no-verdict and the rate-limit ceiling it used to describe no longer stop the run on a pause (v0.36 requirement F; a refusal and the ceiling end `failed` with an `ending`, a judge no-verdict retries under the outage budget, §8.4). A 0.35 run directory can still carry an object here, which `ralphctl status` still renders as its `paused:` line |
-| `inputQuestion` | object \| null | present while `state` is `awaiting_input` (v0.36 requirement C.1), `null` otherwise; written in the same status write as `state`, before the engine waits, and cleared by `resume()`. `kind` (`"findings"` \| `"secret"` \| `"petition_hold"` \| `"verified_unchanged"`; the three non-findings kinds have `trigger` equal to `"commit_secret"`, `"petition_hold"` and `"verified_unchanged"`, an empty `findings`, `expiresAt` `null` and `onTimeout` `"never"`; the secret park carries `judge: null` and the hit's `sha`, `part`, `variable`, `baseSha` and `headSha`; the petition hold carries `judge: null`, `heldTasks` -- each held task with its petition and dependents -- and the question `text`; the unchanged-review park carries `judge` `"review"` or `"verdict_gate"` (the judge that would have been dispatched), `heldTasks` -- each non-terminal task with what blocks it --, `reviewStateKey` (the unchanged key, the `reviewStateKeys` shape) and `text`), `trigger` (on a findings park `"incurable"` \| `"reviewer_escalation"` \| `"cure_rounds_spent"`), `judge` (`"review"` \| `"verdict_gate"` \| `null`), `findings` (one `{id, clause, severity, curable, text}` per blocking finding, `id` = `F<n>` in the judge's finding order, `text` = the finding's evidence), `cureRoundsUsed` / `cureRoundsAllowed` (this approach's cure passes taken -- review's plus the gate's -- and `cure_pass_ceiling`), `approach` / `maxApproaches`, `parkedAt`, `expiresAt` (park time plus the input timeout, 60 minutes by default; `null` when the timeout is `0` and on every non-findings kind), `onTimeout` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`, what the engine does when `expiresAt` passes unanswered, or `"never"` on a non-findings kind) and, only on a park a plan phase's gate raised (PRD v0.37 requirement D.3, §4.2), `planPhase` (the phase's id; `judge` then names the phase review or the phase peer gate, and the answer is carried out inside that phase). A park from the final review or the final peer gate has no `planPhase` key |
+| `inputQuestion` | object \| null | present while `state` is `awaiting_input` (v0.36 requirement C.1), `null` otherwise; written in the same status write as `state`, before the engine waits, and cleared by `resume()`. `kind` (`"findings"` \| `"secret"` \| `"petition_hold"` \| `"verified_unchanged"` \| `"dead_end"`; the four non-findings kinds have `trigger` equal to `"commit_secret"`, `"petition_hold"`, `"verified_unchanged"` and `"dead_end"`, an empty `findings`, `expiresAt` `null` and `onTimeout` `"never"`; the secret park carries `judge: null` and the hit's `sha`, `part`, `variable`, `baseSha` and `headSha`; the petition hold carries `judge: null`, `heldTasks` -- each held task with its petition and dependents -- and the question `text`; the unchanged-review park carries `judge` `"review"` or `"verdict_gate"` (the judge that would have been dispatched), `heldTasks` -- each non-terminal task with what blocks it --, `reviewStateKey` (the unchanged key, the `reviewStateKeys` shape) and `text`), `trigger` (on a findings park `"incurable"` \| `"reviewer_escalation"` \| `"cure_rounds_spent"`), `judge` (`"review"` \| `"verdict_gate"` \| `null`), `findings` (one `{id, clause, severity, curable, text}` per blocking finding, `id` = `F<n>` in the judge's finding order, `text` = the finding's evidence), `cureRoundsUsed` / `cureRoundsAllowed` (this approach's cure passes taken -- review's plus the gate's -- and `cure_pass_ceiling`), `approach` / `maxApproaches`, `parkedAt`, `expiresAt` (park time plus the input timeout, 60 minutes by default; `null` when the timeout is `0` and on every non-findings kind), `onTimeout` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`, what the engine does when `expiresAt` passes unanswered, or `"never"` on a non-findings kind) and, only on a park a plan phase's gate raised (PRD v0.37 requirement D.3, §4.2), `planPhase` (the phase's id; `judge` then names the phase review or the phase peer gate, and the answer is carried out inside that phase). A park from the final review or the final peer gate has no `planPhase` key |
 | `deadEnd` | object | v0.41 A -- present only while a detected dead end is being handled or is parked: `{kind, tasks, approach, state}` with `kind` one of `unreachable`, `no_selectable`, `stagnation`, `validation_exhausted` and `state` `resolving` \| `escalated`; absent when there is none (§4.6) |
 | `planPhase` | object \| null | PRD v0.37 requirement F.2/F.3 (#313): the active plan phase, `{id, title, index, count, gate}` -- `id`/`title` of the earliest `phases[]` entry whose gate is not `passed` (the last phase once every earlier gate has passed), `index` its 1-based position of `count` phases, `gate` its gate state (`closed`, `reviewing` or `passed`, §4.2) -- and `null` while the plan has no `phases`. Every `status.json` the engine publishes carries the key: `RunDir.update_status`, the one writer of the file, derives it from the persisted plan on each write, so it is present as an explicit `null` from the first write of initial planning (no `tasks.json` yet) and on a resumed run dir with no phases, never merely missing, and `RunDir.write_tasks` republishes it on every plan write (the new plan, every gate move), so it never disagrees with `tasks.json`; `GET /status` and `ralphctl status --json` carry the same object, and `ralphctl status` prints it as `plan:      phase <index>/<count> <title> · gate <state>` on a phased plan only. The `phase_gate.due`, `phase_gate.passed` and `phase_gate.rejected` events (§5.4) each carry `planPhase`, `approach` and `round`, and `phase_gate.rejected` also the blocking-finding count |
 | `inputAnswer` | object \| null | the answer `LoopSupervisor.answer` accepted (v0.36 requirement C.3) -- `outcome`, `judge`, `approach`, `waived`, `accepted`, `cureRounds`, `approachesGranted` -- written before the park is released and cleared by `_step_paused` as it carries the outcome out; `null` otherwise |
@@ -7439,7 +7445,10 @@ adds K cure rounds to the current approach and cures the accepted findings now;
 `0` archives the approach and replans the next one over the current tree.
 `--approaches +N` with `--cure-rounds 0` grants N approaches first, for a run
 with none left. `--note-file <f>` is recorded as a ruling (`write_ruling`) that
-reaches both judges and planning. Exit `0` once the engine accepts the answer;
+reaches both judges and planning, at every kind of park (the findings parks and the
+four that carry no findings: `secret`, `petition_hold`, `dead_end`,
+`verified_unchanged`); the output names the file (`rulingFile`) and a note that cannot
+be recorded is refused with the park held, never dropped (v0.42 B.5). Exit `0` once the engine accepts the answer;
 `5` with the engine's message on a `409` -- the run is not `awaiting_input`,
 `K = 0` with no approach left (the message names `--cure-rounds K>=1` and
 `--approaches +N`), or `K >= 1` with an accepted `curable: false` finding

@@ -2124,3 +2124,42 @@ def test_dead_end_park_exits_name_abort_and_the_budget_edge_park_holds_until_any
     assert "a reopen of any other task leaves the run parked. `POST /abort` ends the run `aborted` with no answer." in _doc("docs/api.md")
     assert "a reopen of any other task is applied but leaves the run parked. `ralphctl abort <run>` ends the run `aborted` with no answer." in _doc("docs/cli.md")
     assert "(or `ralphctl abort` it, which needs no answer)" in _doc("skills/ralphd/SKILL.md")
+
+
+# Whole-set pass over the 0.42 passages: the findings park is left by an answer or by
+# abort (never "an answer, nothing else"), a waive-everything answer is refused while a
+# petition is unruled, `dead_end` is the fourth non-findings park and a valid
+# `inputQuestion.kind`, `answer --note-file` is recorded at all four of them, and a typed
+# ENOSPC under a matching xfail fails a mutant run though pytest exits 0.
+
+def test_the_findings_park_is_left_by_an_answer_or_abort_and_a_waive_all_answer_keeps_the_petition_guard():
+    spec = _doc("SPEC.md")
+    assert "an **answer**, nothing else" not in spec
+    assert "an **answer** (or by `abort`, which ends the run, §4.6)" in spec
+    assert ("gate or finish -- except that a final review's waive-everything answer is refused, with the "
+            "park left held, while a petition put to it is unruled (§4.3)") in spec
+    assert ("cleared when the park is answered, released by an applied reopen of a task it names, "
+            "or the run is aborted") in _doc("docs/api.md")
+    assert "escapable only by an operator hand-editing `tasks.json`" not in _doc("docs/architecture.md")
+
+
+def test_dead_end_is_the_fourth_non_findings_park_and_its_note_is_recorded_like_the_others():
+    spec = _doc("SPEC.md")
+    api = _doc("docs/api.md")
+    assert "Three `awaiting_input` parks carry no findings" not in spec
+    assert "There are three non-findings parks" not in spec
+    assert "Four `awaiting_input` parks carry no findings and never expire" in spec
+    assert "There are four non-findings parks" in spec
+    assert "`\"verified_unchanged\"` \\| `\"dead_end\"`; the four non-findings kinds" in spec
+    assert "`\"verified_unchanged\"` or `\"dead_end\"` (v0.41 A;" in api
+    assert "The four non-findings kinds never expire" in api
+    assert "releases it with no answer, and `ralphctl abort <run>` ends the run `aborted`" in spec
+    assert ("at every kind of park (the findings parks and the four that carry no findings: `secret`, "
+            "`petition_hold`, `dead_end`, `verified_unchanged`)") in spec
+
+
+def test_mutant_scoring_docs_name_the_xfail_exit_zero_case_where_they_describe_the_exit_status():
+    assert "any exit status but 0, or killed" not in _doc("docs/ci.md")
+    assert "fails it even when pytest exits 0" in _doc("docs/ci.md")
+    assert "fails the run though pytest exits 0" in _doc("docs/testing.md")
+    assert "a failure an `xfail` marker matches included, though pytest then exits 0" in _doc("docs/architecture.md")

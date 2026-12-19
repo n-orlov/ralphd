@@ -793,7 +793,8 @@ Each build archives `mutation/<area>.json` per area that had a mutant (an area w
 
 - `score` is the percentage killed over `n` = killed + survived. `uncovered`, `timeout`,
   `string_literal` and `suspicious` are the counts left out of it. A mutant run that failed only by
-  an environment error says nothing about its mutant: it is `suspicious`, never killed or survived, and
+  an environment error (pytest's exit status included: a typed `ENOSPC` in a failure an `xfail` marker matches
+  fails the run though pytest exits 0) says nothing about its mutant: it is `suspicious`, never killed or survived, and
   its shard prints a `mutation.py: infrastructure:` line for it. The machine's failure is read from the
   exceptions the run's pytest was handed, as the clean pass reads its own: an `OSError` whose errno is no space
   (`ENOSPC`), a quota (`EDQUOT`), an I/O error (`EIO`), a read-only file system (`EROFS`) or a full system file table

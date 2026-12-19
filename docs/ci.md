@@ -1126,7 +1126,7 @@ what it holds:
   When the junit holds failed cases, the shard prints one line naming how many failed, the first
   three case ids and the first line of each one's message, and exits 3; a pass that failed with no failed case in
   its junit is a refused request (exit status 2, not run again).
-- a mutant run that fails (any exit status but 0, or killed) by an environment error, or that
+- a mutant run that fails (any exit status, or killed; a typed environment `OSError` in a failure an `xfail` marker matches fails it even when pytest exits 0) by an environment error, or that
   leaves less than 256 MiB free on its scratch's file system, says nothing about its mutant, whether or not it
   also passed its 2 GiB or its time: this is read before the `timeout`. What failed it is read the way the clean pass
   reads its own (above), from the exceptions, never from the words of a report: each mutant run's pytest loads

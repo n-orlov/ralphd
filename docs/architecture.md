@@ -827,7 +827,9 @@ The vocabulary matters because of what a `failed` task used to do to a run:
 `worker.md`'s completion signal recognises only `completed` and `skipped`, so no
 whole-plan completion claim was ever legitimate again, the run never reached
 review, and the stagnation guard eventually replanned the wave against a
-finished repo -- escapable only by an operator hand-editing `tasks.json`. The
+finished repo -- with no supported way out for the operator (a hand edit of
+`tasks.json` is refused and restored (`plan.external_edit_refused`, §12a);
+`amend --reopen`, `--status` and `--waive` are the supported exits). The
 worker gets exactly one iteration to apply one of its two honest resolutions
 (carve the residual gap into a new task, or relabel `skipped` without claiming
 the criteria were met -- both change `tasks.json`, so both reset the stagnation
@@ -4982,7 +4984,8 @@ The C-series fixes four independent defects. `cmd_resume` iterates named workspa
 shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` and the matching
 `RALPHD_SELF_CONTAINER_ID`. The retry-now test asserts the wake branch `_wait_out_backoff` returned on (woken, with the long backoff
 not slept, the neighbouring rate-limit wait included) instead of a five-second wall-clock bound (§10.4). The mutation runner scores a real
-`ENOSPC` from the typed exception chain and groups its pytest was handed, on both scoring paths,
+`ENOSPC` from the typed exception chain and groups its pytest was handed, on both scoring paths
+(a failure an `xfail` marker matches included, though pytest then exits 0),
 and still scores a quoted `ENOSPC` as a test failure. A git read that times out in the commit scan
 or a workspace reader takes the same fail-open path as an `OSError`, with one `git.timeout`
 warning naming the command and the sha or range, under each read's own unchanged bound: 30 seconds
