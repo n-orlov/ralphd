@@ -2805,7 +2805,7 @@ included); uses an operation outside `task-insert`,
 plan's numbering (Decision 8: the highest numeric id plus one, then the ids after it,
 zero-padded like the plan's ids and compared as numbers, so `999` and `1000` follow `998`); or breaks a dependency it touches (an id the plan does
 not hold, a self-edge, a cycle). The same lint runs again against the plan as it stands
-when the edit is applied. *`petition`* is filed with `petitions.file_worker_petition`
+when the edit is applied. *The ruling check (v0.42 B.6)*: for each task of the dead end a covering replacement ruling applies to (above), an inserted task that names it in `supersedes` is its successor, and at least one such successor must carry the ruling's text in full in its own `successCriteria` (compared with whitespace collapsed; `resolver.amendment_backing`). An edit whose successors all drop it is refused through the contract ladder naming the ruling file, at the lint and again when the edit is applied (a refusal then is a `contract` escalation); it is not amendment-backed. A covered task the edit inserts no successor for is neither refused nor backed. The resolver's reply schema is unchanged: the check is the engine's, and decides no task's status (the successor is validated like any task, and its dependents, re-pointed by the same edit, become selectable when it is `completed` or `validated`). *`petition`* is filed with `petitions.file_worker_petition`
 (the engine's own writer; an obligation already filed is refused by the ladder) and the
 mid-run adjudication episode is dispatched exactly as for a worker's petition (the review
 hat rules, `_review_verdict` applies the ruling: CONFIRMED is recorded at run scope and
@@ -2815,7 +2815,7 @@ exempts the obligation, REFUTED is recorded and exempts nothing); the dead end r
 kind: dead_end`, `text` leading with the resolver's question and followed by the dead-end
 question's own text); `ralphctl answer` (the dead-end release above) resumes the worker
 loop. *Events*: `dead_end.resolved` (`kind`, `action`, `taskIds`, `approach`; for
-`plan_edit` `inserted`, `updated`, `skipped` and the optional `reason`; for `petition`
+`plan_edit` `inserted`, `updated`, `skipped`, the optional `reason` and, only when a ruling backed a successor, `amendments` (one `{taskId, file, mode, ts, successor}` per covered task: the ruling's identity and the successor that carries it); for `petition`
 `petition`, the obligation that identifies it, and `petitionType`) and
 `dead_end.escalated` (`kind`, `taskIds`, `approach`, `reason`: `resolver` when the
 resolver escalated, with its `question`; `budget` when a budget was spent; `contract` when

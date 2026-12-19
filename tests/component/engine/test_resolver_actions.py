@@ -805,3 +805,131 @@ def test_a_refuted_resolver_petition_is_applied_as_a_worker_petition_s_is(
     assert outcome is None
     assert sorted(_tasks(sup)) == ["001", "002"]
     assert _events(sup, resolver_mod.RESOLVED_EVENT)[0]["action"] == "petition"
+
+
+# -- v0.42 B.6: a successor for a ruled task must carry the ruling ----------
+
+RULING = "001 delivers the hard thing under load,\nstaged in two steps"
+
+
+@pytest.fixture
+def config_dir(tmp_path, monkeypatch):
+    from ralphd.engine import loop as loop_mod
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", cfg)
+    return cfg
+
+
+def _ruled_supervisor(tmp_path: Path, text: str = RULING):
+    """The failed task 001 with a replacement ruling recorded after its failure
+    (stamped by hand: no wall clock decides which side of the failure it is)."""
+    import re
+    from ralphd.engine import loop as loop_mod, state
+    sup = _supervisor(tmp_path)
+    sup._emit_task_changes()        # the plan's baseline events, before the failure
+    with open(sup.run.root / "events.jsonl", "a") as f:
+        f.write(json.dumps({"id": 9000, "ts": "2026-01-01T10:00:00Z",
+                            "type": "task", "taskId": "001",
+                            "oldStatus": "validation-failed",
+                            "newStatus": "failed"}) + "\n")
+    name = state.write_amendment(loop_mod.CONFIG_DIR, "001", text, approach=1)
+    path = state.amendments_dir(loop_mod.CONFIG_DIR) / name
+    path.write_text(re.sub(r"^ts: .*$", "ts: 2026-01-01T10:05:00Z",
+                           path.read_text(), flags=re.MULTILINE))
+    return sup, name
+
+
+def _carrying_edit(criteria: str) -> dict:
+    return _edit(_insert(criteria=criteria), _repoint(), _skip())
+
+
+def test_an_amendment_backed_successor_carries_the_identity_on_dead_end_resolved(
+        tmp_path, config_dir):
+    sup, name = _ruled_supervisor(tmp_path)
+    # the ruling's words reflowed onto one line: carried in full all the same
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(_carrying_edit(
+        "Done when: " + RULING.replace("\n", " ") + "; and the log is clean"))]}))
+
+    assert _dispatch(sup, "validation_exhausted", ("001",)) == "edited"
+
+    [ev] = _events(sup, "dead_end.resolved")
+    [identity] = ev["amendments"]
+    assert identity["taskId"] == "001" and identity["file"] == name
+    assert identity["mode"] == "replace" and identity["successor"] == "003"
+    assert identity["ts"] == "2026-01-01T10:05:00Z"
+    assert (ev["inserted"], ev["skipped"]) == (["003"], ["001"])
+
+
+def test_a_successor_that_drops_the_ruling_is_not_accepted_as_amendment_backed(
+        tmp_path, config_dir):
+    sup, name = _ruled_supervisor(tmp_path)
+    before = sup.run.tasks_file.read_bytes()
+    seen: dict = {}
+
+    def carrying_after_a_look(s, prompt):
+        seen["bytes"] = s.run.tasks_file.read_bytes()
+        seen["asked"] = prompt
+        return _ok(_carrying_edit(f"Done when: {RULING}"))
+
+    runner = attach_runner(sup, ScriptedRunner({"resolver": [
+        _reply(_carrying_edit("Done when: 001 works, roughly")),
+        carrying_after_a_look]}))
+
+    assert _dispatch(sup, "validation_exhausted", ("001",)) == "edited"
+
+    assert seen["bytes"] == before, "the dropping edit was written"
+    [violation] = _events(sup, "contract.violation")
+    assert name in "; ".join(violation["errors"])
+    assert "carry that ruling's text in full" in seen["asked"]
+    assert runner.calls["resolver"] == 2
+    [ev] = _events(sup, "dead_end.resolved")
+    assert [a["successor"] for a in ev["amendments"]] == ["003"]
+    assert "roughly" not in _tasks(sup)["003"]["successCriteria"]
+
+
+def test_a_ladder_that_only_ever_drops_the_ruling_records_no_amendment_identity(
+        tmp_path, config_dir):
+    sup, _name = _ruled_supervisor(tmp_path)
+    sup.cfg.contract_retry_max = 1
+    before = sup.run.tasks_file.read_bytes()
+    attach_runner(sup, ScriptedRunner({"resolver": [
+        _reply(_carrying_edit("Done when: something weaker"))]}))
+
+    assert _dispatch(sup, "validation_exhausted", ("001",)) is None
+
+    assert sup.run.tasks_file.read_bytes() == before
+    assert _events(sup, "dead_end.resolved") == []
+    [esc] = _events(sup, resolver_mod.ESCALATED_EVENT)
+    assert esc["reason"] == "contract"
+
+
+def test_a_dead_end_with_no_covering_ruling_records_no_amendment_key(tmp_path):
+    sup = _supervisor(tmp_path)
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(_good_edit())]}))
+
+    _dispatch(sup, "unreachable", ("001", "002"))
+
+    [ev] = _events(sup, "dead_end.resolved")
+    assert "amendments" not in ev
+
+
+def test_once_the_backed_successor_is_validated_the_dependents_are_selectable(
+        tmp_path, config_dir):
+    sup, name = _ruled_supervisor(tmp_path)
+    attach_runner(sup, ScriptedRunner({
+        "resolver": [_reply(_carrying_edit(f"Done when: {RULING}"))],
+        "worker": [_worker_completing]}))
+
+    outcome = asyncio.run(sup._step_worker())
+
+    assert outcome[1] == "review"
+    [ev] = _events(sup, "dead_end.resolved")
+    assert ev["amendments"][0]["file"] == name
+    by_id = _tasks(sup)
+    assert by_id["001"]["status"] == "skipped"
+    assert by_id["003"]["status"] == "completed"
+    assert by_id["002"]["status"] == "completed", "the dependent ran"
+    done = [e["taskId"] for e in _events(sup, "task")
+            if e.get("newStatus") == "completed"]
+    assert done.index("003") < done.index("002")

@@ -228,6 +228,24 @@ def covering_amendment(task_id: str, events: Iterable[dict],
     return chosen
 
 
+def covering_amendments(task_ids: Iterable[str], events: Iterable[dict],
+                        amendments: Iterable[dict] | None, approach: Any,
+                        applied_reopens: Iterable[str] = ()
+                        ) -> dict[str, dict]:
+    """`covering_amendment` for every task of a dead end that has one, keyed by
+    task id."""
+    events = list(events)
+    amendments = list(amendments or [])
+    applied = list(applied_reopens)
+    out: dict[str, dict] = {}
+    for tid in task_ids:
+        entry = covering_amendment(str(tid), events, amendments, approach,
+                                   applied)
+        if entry is not None:
+            out[str(tid)] = entry
+    return out
+
+
 def _ruling_section(entry: dict) -> list[str]:
     return [
         f"- operator ruling covering this task: `{entry.get('file')}` "
@@ -753,6 +771,53 @@ def apply_through_steer(run: Any, plan_edit: dict, *, vigilant: bool
     return doc, summary, staged.events, []
 
 
+def _squash(text: Any) -> str:
+    return " ".join(str(text or "").split())
+
+
+def amendment_backing(plan_edit: dict, covering: dict[str, dict]
+                      ) -> tuple[list[dict], list[str]]:
+    """v0.42 B.6: the engine's check of what a plan edit says about the
+    operator rulings that cover the dead-end tasks (`covering`, task id ->
+    `covering_amendment` entry). For each covered task the edit inserts a
+    successor for (a `task-insert` naming it in `supersedes`), at least one such
+    successor must carry the ruling's text in full (whitespace-insensitive), in
+    its own `successCriteria`: a successor that drops it is not
+    amendment-backed, and the edit is refused (the second element, one message
+    per such task). Returns `(backed, errors)`; `backed` lists one identity
+    record per covered task whose successor carries the ruling: `taskId`,
+    `file`, `mode`, `ts`, `successor` (the carrying successor's id). A covered
+    task the edit inserts no successor for is neither backed nor refused. Never
+    mutates its arguments and decides no task status."""
+    inserts = [op["task"] for op in plan_edit.get("operations") or []
+               if isinstance(op, dict) and op.get("op") == "task-insert"
+               and isinstance(op.get("task"), dict)]
+    backed: list[dict] = []
+    errors: list[str] = []
+    for tid in sorted(covering):
+        entry = covering[tid]
+        wanted = _squash(entry.get("text"))
+        successors = [t for t in inserts
+                      if tid in [str(s) for s in t.get("supersedes") or []]]
+        if not successors:
+            continue
+        carrier = next((t for t in successors
+                        if wanted in _squash(t.get("successCriteria"))), None)
+        if carrier is None or not wanted:
+            errors.append(
+                f"task {tid} is covered by the operator ruling "
+                f"{entry.get('file')}, which is authority: a successor that "
+                "supersedes it must carry that ruling's text in full in its "
+                "successCriteria; "
+                f"{', '.join(str(t.get('id')) for t in successors)} "
+                "does not")
+            continue
+        backed.append({"taskId": tid, "file": entry.get("file"),
+                       "mode": entry.get("mode"), "ts": entry.get("ts"),
+                       "successor": str(carrier.get("id"))})
+    return backed, errors
+
+
 def lint_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                    vigilant: bool) -> list[str]:
     """Decision 7's errors for `plan_edit` against `tasks_doc`; empty when the
@@ -764,6 +829,6 @@ def lint_plan_edit(plan_edit: dict, tasks_doc: dict, *,
 __all__ = ["HAT", "PROMPT_NAME", "REJECTED_EVENT", "BUDGET_STATUS_KEY",
            "next_task_id", "highest_numeric_id", "budget_counters",
            "budgets_left", "parse_reply", "apply_plan_edit", "lint_plan_edit",
-           "apply_through_steer",
+           "apply_through_steer", "amendment_backing", "covering_amendments",
            "ORIGIN", "RESOLVED_EVENT", "ESCALATED_EVENT", "action_of", "dependents_of",
            "status_history", "rejection_reasons", "build_context"]

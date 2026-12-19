@@ -21071,6 +21071,18 @@ class LoopSupervisor:
             amendments=state.amendment_entries(CONFIG_DIR),
             applied_reopens=state.reopen_applied_files(self.run.root))
 
+    def _covering_amendments(self, task_ids) -> dict[str, dict]:
+        """v0.42 B.6: the replacement ruling covering each named dead-end task
+        (`resolver.covering_amendments`), the same read the prompt's task
+        sections use, so the check below judges against what the resolver was
+        shown."""
+        events = state.read_events(
+            self.run.root,
+            types=(resolver_mod.TASK_EVENT, resolver_mod.REJECTED_EVENT))
+        return resolver_mod.covering_amendments(
+            task_ids, events, state.amendment_entries(CONFIG_DIR),
+            self._approach, state.reopen_applied_files(self.run.root))
+
     def _resolver_prompt(self, kind: str, task_ids,
                          detail: dict | None = None) -> str:
         """v0.41 B: the resolver's whole prompt for a dead end -- `prompts/
@@ -21102,18 +21114,26 @@ class LoopSupervisor:
         self.run.update_status(**{resolver_mod.BUDGET_STATUS_KEY: {
             "run": used_run + 1, "tasks": per_task}})
 
-    def _resolver_semantic_errors(self, payload: dict) -> list[str]:
+    def _resolver_semantic_errors(self, payload: dict,
+                                  task_ids=()) -> list[str]:
         """The half of the resolver's contract the schema cannot express:
         exactly one well-formed action (`transitions.resolver_report_errors`),
-        then Decision 7's lint of a `plan_edit` against the plan as it stands, a
-        `petition` against an obligation already filed. Never writes."""
+        then Decision 7's lint of a `plan_edit` against the plan as it stands
+        and, for a task of this dead end an operator ruling covers, the check
+        that a successor carries the ruling's criteria (`resolver.
+        amendment_backing`); a `petition` against an obligation already filed.
+        Never writes."""
         shape = transitions.resolver_report_errors(payload)
         if shape:
             return shape
         edit = payload.get(transitions.RESOLVER_ACTION_PLAN_EDIT)
         if isinstance(edit, dict):
-            return resolver_mod.lint_plan_edit(
+            errors = resolver_mod.lint_plan_edit(
                 edit, self.run.read_tasks(), vigilant=bool(self.cfg.vigilant))
+            if errors:
+                return errors
+            return resolver_mod.amendment_backing(
+                edit, self._covering_amendments(task_ids))[1]
         filed = payload.get(transitions.RESOLVER_ACTION_PETITION)
         if isinstance(filed, dict):
             already = petitions.filed_petition_for_obligation(
@@ -21202,7 +21222,7 @@ class LoopSupervisor:
         enforcement = await asyncio.to_thread(
             contract_enforcement.enforce_contract, resolver_mod.HAT, respond,
             max_retries=self.cfg.contract_retry_max, state=self.run,
-            extra_validate=self._resolver_semantic_errors,
+            extra_validate=lambda p: self._resolver_semantic_errors(p, ids),
             schema=transitions.RESOLVER_SCHEMA)
         if not enforcement.ok or enforcement.payload is None:
             await self._escalate_dead_end(kind, ids, "contract")
@@ -21236,6 +21256,13 @@ class LoopSupervisor:
                           errors=errors)
             await self._escalate_dead_end(kind, ids, "contract")
             return None
+        backed, backing_errors = resolver_mod.amendment_backing(
+            plan_edit, self._covering_amendments(ids))
+        if backing_errors:
+            self.run.emit("contract.violation", hat=resolver_mod.HAT,
+                          errors=backing_errors)
+            await self._escalate_dead_end(kind, ids, "contract")
+            return None
         self.run.write_tasks(doc)
         for event_type, fields in events:
             self.run.emit(event_type, **fields)
@@ -21246,7 +21273,8 @@ class LoopSupervisor:
                       inserted=summary["inserted"],
                       updated=summary["updated"], skipped=summary["skipped"],
                       **({"reason": plan_edit["reason"]}
-                         if plan_edit.get("reason") else {}))
+                         if plan_edit.get("reason") else {}),
+                      **({"amendments": backed} if backed else {}))
         return "edited"
 
     async def _resolver_petition(self, kind: str, ids: list[str],

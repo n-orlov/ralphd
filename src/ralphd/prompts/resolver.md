@@ -48,7 +48,7 @@ operator's replacement criteria for it, recorded after the task failed in this
 approach. It is authority. Do not escalate or petition what it already decides;
 insert a successor whose `successCriteria` carry the ruling's text in full, name
 the failed task in its `supersedes`, and re-point and skip as usual. A task
-whose block carries no ruling is judged on its own facts alone.
+whose block carries no ruling is judged on its own facts alone. The engine checks a successor against the ruling: an edit whose successor for that task does not carry the ruling's text in full is refused and you are asked again.
 
 ## The four kinds, and the action that fits each
 
