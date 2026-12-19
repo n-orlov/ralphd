@@ -12,7 +12,8 @@ engine produced it (the same scenario, run on the 0.40.3 tree). The run on
 0.41 must reproduce it exactly:
 
 * the same hats in the same order;
-* identical events, with nothing filtered out: the time-only deferral is
+* identical events (a `task` event's additive v0.42 `approach` stamp aside,
+  like `tsEpoch`), with nothing filtered out: the time-only deferral is
   released as on 0.40, with no `task.deferral_released`;
 * identical `status.json` publications, and a final status that carries no
   `deadEnd` key (the one additive check), no `dead_end.*` event, and no
@@ -71,6 +72,8 @@ def _normalise(event: dict, root: Path) -> dict:
     for key, value in event.items():
         if key in VOLATILE:
             continue
+        if key == "approach" and event.get("type") == "task":
+            continue            # v0.42, additive: which approach recorded the move
         if key in STAMPS and value is not None:
             value = "<timestamp>"
         if isinstance(value, str):

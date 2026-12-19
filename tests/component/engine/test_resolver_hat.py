@@ -675,6 +675,126 @@ def test_an_amendment_recorded_before_the_failure_is_not_carried(
     assert "operator ruling covering" not in task
 
 
+def _event_line(sup, ts: str, task_id: str, old, new: str, **kw) -> None:
+    sup.run.emit("task", ts=ts, taskId=task_id, oldStatus=old, newStatus=new, **kw)
+
+
+def _reused_id_supervisor(tmp_path):
+    """Approach 2 plans a NEW pending task 002 behind the failed prerequisite
+    001, under an id that failed in the prior approach (the review probe)."""
+    sup = _supervisor(tmp_path, tasks=[
+        {"id": "001", "title": "failed prerequisite", "successCriteria": "one",
+         "status": "failed", "dependsOn": []},
+        {"id": "002", "title": "new dependent", "successCriteria": "two",
+         "status": "pending", "dependsOn": ["001"]}])
+    sup._approach = 2
+    sup.run.update_status(approach=2)
+    return sup
+
+
+def _authority_and_prompt(sup, config_dir_):
+    blocked, dead = sup._unreachable_task_ids(sup.run.read_tasks())
+    assert blocked == ["002"] and dead == ["001"], (blocked, dead)
+    prompt = sup._resolver_prompt("unreachable", blocked + dead)
+    return (_section(prompt, "### Task 002"),
+            sorted(sup._covering_amendments(blocked + dead)))
+
+
+def test_amendment_does_not_inherit_failure_of_reused_id(tmp_path, config_dir):
+    """A prior plan's failure of the same id gives a ruling no authority: task
+    002 of this plan never failed, so a ruling recorded after the old failure
+    (and after this instance was created) covers nothing, in the prompt and in
+    the engine's own check."""
+    sup = _reused_id_supervisor(tmp_path)
+    _event_line(sup, "2026-01-01T10:00:00Z", "002", "validation-failed", "failed")
+    _event_line(sup, "2026-01-01T11:00:00Z", "002", None, "pending")
+    _stamp_amendment(sup, "002", "Draft replacement, provided before it failed.",
+                     approach=2, ts="2026-01-01T11:10:00Z")
+    text, authority = _authority_and_prompt(sup, config_dir)
+    assert "Draft replacement" not in text and "operator ruling covering" not in text
+    assert authority == []
+
+
+def test_task_events_are_stamped_with_the_approach_that_recorded_them(tmp_path):
+    sup = _reused_id_supervisor(tmp_path)
+    sup._emit_task_status("002", "pending", "in-progress")
+    sup._emit_task_changes()
+    stamps = [e.get("approach") for e in
+              state.read_events(sup.run.root, types=("task",))]
+    assert stamps and set(stamps) == {2}
+
+
+def test_a_prior_approachs_stamped_failure_gives_no_authority(tmp_path, config_dir):
+    """The same rule when the old failure is told apart by its approach stamp
+    and not by a creation event: the failure is approach 1's, this is 2."""
+    sup = _reused_id_supervisor(tmp_path)
+    _event_line(sup, "2026-01-01T10:00:00Z", "002", "validation-failed", "failed",
+                approach=1)
+    _stamp_amendment(sup, "002", "ruling after a prior approach's failure",
+                     approach=2, ts="2026-01-01T11:10:00Z")
+    text, authority = _authority_and_prompt(sup, config_dir)
+    assert "ruling after a prior approach" not in text
+    assert authority == []
+    assert resolver.failure_ts(
+        state.read_events(sup.run.root, types=("task",)), "002", 2) is None
+    assert resolver.failure_ts(
+        state.read_events(sup.run.root, types=("task",)), "002", 1) \
+        == "2026-01-01T10:00:00Z"
+
+
+def test_a_current_approach_failure_of_a_reused_id_still_covers(tmp_path, config_dir):
+    """Positive control: the id failed in approach 1, was planned again in
+    approach 2 and failed there; the LATEST ruling recorded after THAT failure
+    covers it, in the prompt and in the engine's check, while a ruling that
+    sits between the two failures does not."""
+    sup = _reused_id_supervisor(tmp_path)
+    _event_line(sup, "2026-01-01T10:00:00Z", "002", "validation-failed", "failed",
+                approach=1)
+    _event_line(sup, "2026-01-01T11:00:00Z", "002", None, "pending", approach=2)
+    _stamp_amendment(sup, "002", "ruled before the current failure", approach=2,
+                     ts="2026-01-01T11:05:00Z")
+    _event_line(sup, "2026-01-01T12:00:00Z", "002", "validation-failed", "failed",
+                approach=2)
+    _stamp_amendment(sup, "002", "older ruling after the failure", approach=2,
+                     ts="2026-01-01T12:05:00Z")
+    name = _stamp_amendment(sup, "002", "latest ruling after the failure",
+                            approach=2, ts="2026-01-01T12:10:00Z")
+    sup.run.write_tasks({"tasks": [
+        {"id": "001", "title": "p", "successCriteria": "one", "status": "failed"},
+        {"id": "002", "title": "d", "successCriteria": "two", "status": "failed",
+         "dependsOn": ["001"]}]})
+    prompt = sup._resolver_prompt("unreachable", ["001", "002"])
+    text = _section(prompt, "### Task 002")
+    assert "latest ruling after the failure" in text and name in text
+    assert "older ruling" not in text and "ruled before the current failure" not in text
+    covering = sup._covering_amendments(["001", "002"])
+    assert sorted(covering) == ["002"] and covering["002"]["file"] == name
+
+
+def test_a_successor_is_held_to_a_covering_ruling_only_for_this_instance(
+        tmp_path, config_dir):
+    """The engine's check is only as wide as authority: a successor that drops
+    the ruling is refused when the ruling covers the failed instance, and
+    nothing is demanded of it when the ruling only post-dates a prior plan's
+    failure of the id."""
+    edit = {"operations": [{"op": "task-insert", "task": {
+        "id": "002b", "title": "successor", "successCriteria": "my own words",
+        "supersedes": ["002"]}}]}
+    sup = _reused_id_supervisor(tmp_path)
+    _event_line(sup, "2026-01-01T10:00:00Z", "002", "validation-failed", "failed")
+    _event_line(sup, "2026-01-01T11:00:00Z", "002", None, "pending")
+    _stamp_amendment(sup, "002", "ruled text for the new dependent", approach=2,
+                     ts="2026-01-01T11:10:00Z")
+    assert resolver.amendment_backing(
+        edit, sup._covering_amendments(["001", "002"]), sup.run.read_tasks())[1] == []
+    _event_line(sup, "2026-01-01T12:00:00Z", "002", "validation-failed", "failed")
+    _stamp_amendment(sup, "002", "ruled text after this failure", approach=2,
+                     ts="2026-01-01T12:10:00Z")
+    covering = sup._covering_amendments(["001", "002"])
+    errors = resolver.amendment_backing(edit, covering, sup.run.read_tasks())[1]
+    assert errors and "002" in errors[0]
+
+
 def test_a_ruling_on_another_task_or_a_waiver_does_not_cover(tmp_path, config_dir):
     sup = _supervisor(tmp_path, tasks=_plan())
     _failure_at(sup, "2026-01-01T10:00:00Z")

@@ -699,7 +699,7 @@ restructures and never relaxes: it may not change a `successCriteria`, set a tas
 `supersedes`, or leave a skipped task's dependent un-re-pointed.
 
 The resolver is also shown, per task of the dead end, the latest operator replacement
-amendment (`amend --reopen`, `--file`) recorded after that task's failure in the same approach,
+amendment (`amend --reopen`, `--file`) recorded after that task's failure in the same approach (a same id's failure in a prior approach or plan is another task's and confers no authority),
 and its prompt says a ruling is authority, not a question (v0.42 B.6). The engine checks that every
 successor that names such a task in `supersedes` carries the ruling's text in full in its own
 `successCriteria` (one carrier does not excuse a sibling successor that drops it), and that every

@@ -2873,7 +2873,9 @@ that event existed shows the task's latest `validationNotes`); for a task the op
 has ruled on, the latest replacement ruling covering it (v0.42 B.6: the newest
 `state.amendment_entries` entry for that `taskId`, mode `replace` or an applied
 `reopen`, stamped with this approach or with none, recorded after the task's latest
-move to `failed`; an entry from another approach or from before the failure is not
+move to `failed` in this approach (a `failed` move stamped with another approach, or one
+that predates the latest event that created the id anew, is another task instance's
+failure and confers no authority); an entry from another approach or from before the failure is not
 carried. "After" is decided by the sub-second `tsEpoch` both the amendment header and
 the `task` event carry, when each agrees with its own `ts`; without both, the ruling
 must fall in a later second than the failure, so one whose order inside a single
@@ -4554,7 +4556,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `iteration.start` | `number`, `phase`, `model` | an iteration's agent process is about to start |
 | `iteration.attempt_archived` | `number`, `attempt`, `path`, `files` | a reused slot's earlier (crashed) attempt was moved to `iterations/NNNN/attempts/NN/` before the new one wrote (§5.5) |
 | `iteration.end` | `number`, `phase`, `exitCode`, `interrupted`, `sawComplete`, `sawVerified`, `error`, `faultClass` | that iteration finished |
-| `task` | `taskId`, `oldStatus`, `newStatus`, `tsEpoch` (v0.42, additive: the same instant as `ts` in sub-second epoch seconds, absent in older run dirs) | a task's status changed in `tasks.json` (polled while the agent runs, so it lands mid-iteration) |
+| `task` | `taskId`, `oldStatus`, `newStatus`, `tsEpoch` (v0.42, additive: the same instant as `ts` in sub-second epoch seconds, absent in older run dirs), `approach` (v0.42, additive: the approach that recorded the move, absent in older run dirs) | a task's status changed in `tasks.json` (polled while the agent runs, so it lands mid-iteration) |
 | `signal` | `signal` (`COMPLETE` \| `VERIFIED` \| `taskVerified`), `taskId` | a sentinel was accepted |
 | `progress_claim` | `taskId`, `corroborated`, `deltaSize` | a worker's `progress` block (§4.5) was accepted alongside `no_verdict` -- `corroborated` iff `commit`/`file` evidence lined up with a nonzero workspace-fingerprint delta, or `external` evidence was the first of a consecutive run of tree-delta-free claims on that task; `deltaSize` is `_progress_claim_delta_size()`'s own count of changed paths (task 012, PRD requirement A.2, #156) |
 | `task.repoll_backoff` | `taskId`, `consecutiveCount`, `backoffSeconds`, `deferredUntil` | the SECOND or later consecutive re-poll on this task (PRD v0.29 requirement A.1-A.4, #279, task 001; §4.5's re-poll definition) -- `LoopSupervisor._apply_engine_repoll_backoff` deferred the task back to `pending` instead of letting the ordinary no-progress witness formula see this pass; `consecutiveCount` is the ladder position (`2`, `3`, `4`, ...), `backoffSeconds` is `min(600 * 2 ** (consecutiveCount - 2), 1800)` |

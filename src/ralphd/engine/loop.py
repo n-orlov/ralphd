@@ -4762,7 +4762,8 @@ class LoopSupervisor:
         for tid, status in tasks.items():
             old = self._last_task_snapshot.get(tid)
             if old != status:
-                self.run.emit("task", taskId=tid, oldStatus=old, newStatus=status)
+                self.run.emit("task", taskId=tid, oldStatus=old, newStatus=status,
+                              approach=self._approach)
         self._last_task_snapshot = tasks
 
     def _emit_task_status(self, task_id: str, old_status, new_status: str,
@@ -4783,6 +4784,7 @@ class LoopSupervisor:
         saw both the pre-spawn in-progress claim and the applied-completion
         move emitted a second time, one iteration after each really
         happened)."""
+        extra.setdefault("approach", self._approach)
         self.run.emit("task", taskId=task_id, oldStatus=old_status,
                       newStatus=new_status, **extra)
         self._last_task_snapshot[task_id] = new_status
