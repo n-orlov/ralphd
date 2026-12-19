@@ -81,9 +81,12 @@ Design invariants:
   anywhere else is logged as "mentioned but did not end with it".
   And a `"plan_complete"` verdict, valid only when no task was assigned this
   iteration, is honoured only after the engine has cross-checked the plan it
-  just re-read: any task not `completed`/`skipped` refuses it and the worker loop
-  keeps going (SPEC §4.3), except that a plan whose only blockers are
-  unsettled `petitioned` tasks goes to final review for a ruling (the
+  just re-read: any task not `completed`/`validated`/`skipped` refuses it and
+  the worker loop keeps going (SPEC §4.3). An `awaiting-validation` task or a
+  `superseded` forced-split parent (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`)
+  does not count as done but does not refuse the claim either, and a plan
+  whose only blockers are unsettled `petitioned` tasks goes to final review
+  for a ruling (the
   stagnation guard hands it over the same way, and review cannot say VERIFIED
   without a disposition of every one). Narration never decides; the record does.
 - **One task per worker iteration.** Checkpointing, steering application, and

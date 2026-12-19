@@ -1628,9 +1628,16 @@ a worker handed real work this iteration has no business claiming the
 whole plan is done in the same breath; that claim belongs to `"complete"`
 alone. `_apply_worker_plan_complete_report()` then cross-checks it against
 `_outstanding_for_completion(tasks_doc)`, the IDENTICAL helper the retired
-marker's own `honoured_complete` cross-check used (below): any task not
-`completed`/`skipped`/`validated` refuses the claim, naming the outstanding
-tasks. The structural refusal (a task WAS assigned this iteration) still
+marker's own `honoured_complete` cross-check used (below), less the unsettled
+`petitioned` tasks (`_review_ready_blockers`, PRD v0.42 requirement B.1,
+below): any task not `completed`/`skipped`/`validated` refuses the claim,
+naming the outstanding tasks, except a task in
+`state.TASK_COMPLETION_NONBLOCKING_STATUSES` (`awaiting-validation`, and a
+`superseded` forced-split parent), which `task_blocks_completion()` never
+counts, and an unsettled `petitioned` task, which sends the plan to final
+review instead. The claim is also refused while the gate of a plan phase
+before the last is open (below). The worker prompt's completion passage names
+the same three exceptions. The structural refusal (a task WAS assigned this iteration) still
 reaches `enforce_contract`'s re-ask ladder like every other malformed claim,
 so a badly-formed attempt is recoverable rather than reading as silent
 no-progress; the retired marker's equivalent miss only ever logged a warning

@@ -9970,7 +9970,12 @@ class LoopSupervisor:
            completion(tasks_doc)`, the identical helper `honoured_
            complete` already consulted for the marker: any task not
            `completed`/`skipped`/`validated` refuses the claim, naming
-           the outstanding tasks so the reviewer/operator can see why.
+           the outstanding tasks so the reviewer/operator can see why --
+           except a task in `state.TASK_COMPLETION_NONBLOCKING_STATUSES`
+           (`awaiting-validation`, `superseded`) and, PRD v0.42
+           requirement B.1, an unsettled `petitioned` task
+           (`_review_ready_blockers`). worker.md's completion passage
+           names the same three exceptions.
 
         A payload failing either check returns here rather than applying
         anything -- `_step_worker`'s caller treats a non-empty return

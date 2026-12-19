@@ -475,9 +475,9 @@ plan. `verdict: "plan_complete"` is a separate, narrower claim for the one
 situation `"complete"` cannot cover — an iteration with NOTHING assigned
 (`## Task assigned this iteration` said nothing was selectable) because every
 task in the plan has ALREADY reached a terminal status — `completed`,
-`validated`, or `skipped` with justification in the notes — before this
-iteration even started; there is no completion the harness has not already
-recorded. Do not try to use it to declare your OWN just-finished task done: at
+`validated`, or `skipped` with justification in the notes — or sits in one of
+the statuses below that do not block completion, before this iteration even
+started; there is no completion the harness has not already recorded. Do not try to use it to declare your OWN just-finished task done: at
 the moment you write this reply, `tasks.json` still shows that task
 `in-progress` (the harness applies your step-5 report only after this
 subprocess exits), so checking "every task is terminal" yourself would always
@@ -485,18 +485,25 @@ be one task short of true for exactly the iteration that finishes the last
 one — report `verdict: "complete"` for that task instead, on its own.
 
 When, and ONLY when, `## Task assigned this iteration` said nothing was
-selectable AND every task in `tasks.json` already holds a terminal status,
-end your reply's last non-blank line with exactly this JSON object:
+selectable AND every task in `tasks.json` already holds a terminal status
+or one of the nonblocking statuses below, end your reply's last non-blank line
+with exactly this JSON object:
 
 {"verdict": "plan_complete"}
 
 The harness cross-checks the claim against `tasks.json` itself before
 honouring it, exactly as it cross-checks every other verdict here — a claim
 reported while a task WAS in fact assigned this iteration, or while any task
-is not `completed`/`validated`/`skipped` (an unsettled `petitioned` task
-alone excepted, see below), is refused rather than silently accepted, and
-does not end the run. Report it only when the check genuinely
-holds; a false claim wastes the budget on a refusal instead of ending the run.
+is not `completed`/`validated`/`skipped`, is refused rather than silently
+accepted, and does not end the run. Three statuses are the exceptions: they
+are not completion, but they do not refuse the claim either. A task at
+`awaiting-validation` (its verification has not run yet) does not block it,
+and neither does a `superseded` task (the parent of an accepted forced split, whose
+work moved to the tasks it was split into). An unsettled `petitioned` task
+does not block it either (see below). On a plan with phases, the claim is
+also refused while the gate of a phase before the last has not passed. Report
+it only when the check genuinely holds; a false claim wastes the budget on a
+refusal instead of ending the run.
 
 **Leftover petitions go to final review.** A plan whose ONLY remaining
 blockers are petitioned tasks nobody has ruled on yet (status `petitioned`, no

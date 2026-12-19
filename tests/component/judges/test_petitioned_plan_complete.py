@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import petitions
 from ralphd.engine import state
 from ralphd.engine.config import JobConfig
@@ -284,3 +286,47 @@ def test_the_built_worker_prompt_says_a_superseded_petition_is_skipped_by_the_en
     for exit_ in ("amend --waive", "amend --status validated|skipped",
                   "amend --reopen"):
         assert exit_ in passage
+
+
+def _plan_complete_passage(sup: LoopSupervisor) -> str:
+    prompt = " ".join(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(None)).split())
+    assert "No task is currently selectable" in prompt
+    passage = prompt.split("## Completion signal", 1)[1]
+    return passage.split("**A refused `plan_complete` is work", 1)[0]
+
+
+@pytest.mark.parametrize("status", state.TASK_COMPLETION_NONBLOCKING_STATUSES)
+def test_the_built_worker_prompt_says_a_nonblocking_status_does_not_refuse_plan_complete(
+        tmp_path, status):
+    """The prompt built for an iteration with nothing assigned tells the
+    worker the same thing the engine does: a task in a nonblocking status
+    (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`) does not refuse a
+    `plan_complete` claim, alone or beside a leftover petition. The engine
+    half is checked on the same plan, so the prompt can never again tell a
+    worker to withhold a claim the engine accepts."""
+    sup = _supervisor(tmp_path / "run")
+    passage = _plan_complete_passage(sup)
+
+    assert f"A task at `{status}`" in passage or f"a `{status}` task" in passage
+    assert "do not refuse the claim either" in passage
+    assert "or one of the nonblocking statuses below" in passage
+    assert "(an unsettled `petitioned` task alone excepted" not in passage
+    assert "An unsettled `petitioned` task does not block it either" in passage
+
+    done = {"id": "001", "title": "done", "status": "validated",
+            "successCriteria": "x"}
+    waiting = {"id": "003", "title": "nonblocking", "status": status,
+               "successCriteria": "x"}
+    assert sup._apply_worker_plan_complete_report(
+        None, None, {"version": 1, "tasks": [done, waiting]}) == []
+    petitioned = _task(id_="002")
+    assert sup._apply_worker_plan_complete_report(
+        None, None, {"version": 1, "tasks": [done, petitioned, waiting]}) == []
+    # control: a pending task still refuses the claim, as the passage says
+    pending = {"id": "004", "title": "to do", "status": "pending",
+               "successCriteria": "x"}
+    errors = sup._apply_worker_plan_complete_report(
+        None, None, {"version": 1, "tasks": [done, petitioned, waiting, pending]})
+    assert errors and "004" in errors[0]
+    assert "is not `completed`/`validated`/`skipped`, is refused" in passage

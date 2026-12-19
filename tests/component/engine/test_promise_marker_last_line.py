@@ -618,8 +618,17 @@ def test_the_worker_prompt_still_warns_the_plan_complete_claim_is_refused_not_si
         "count **only as the final non-blank line**",
         'mentioning one anywhere else is logged as "mentioned but did not end '
         'with it".',
-        "any task not `completed`/`skipped` refuses it and the worker loop "
-        "keeps going (SPEC §4.3)",
+        "any task not `completed`/`validated`/`skipped` refuses it and the "
+        "worker loop keeps going (SPEC §4.3)",
+        "An `awaiting-validation` task or a `superseded` forced-split parent "
+        "(`state.TASK_COMPLETION_NONBLOCKING_STATUSES`) does not count as done "
+        "but does not refuse the claim either",
+    ]),
+    ("SPEC.md", [
+        "any task not `completed`/`skipped`/`validated` refuses the claim, "
+        "naming the outstanding tasks, except a task in "
+        "`state.TASK_COMPLETION_NONBLOCKING_STATUSES` (`awaiting-validation`, "
+        "and a `superseded` forced-split parent)",
     ]),
 ])
 def test_the_docs_state_the_two_rules(path, needles):
