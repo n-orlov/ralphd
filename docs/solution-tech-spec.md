@@ -677,8 +677,10 @@ the verify that exhausted the task (ending that verify batch), before the schedu
 another; `no_selectable` before the graph-fault replan; the no-progress guard once per
 episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
 same approach (after the guard, in a new episode; at `no_selectable` only when the
-scheduler then has a task to select); whatever else comes back, a spent budget included,
-follows the kind's 0.40 fallback, and an `unreachable` plan parks.
+scheduler then has a task to select); an `escalate` reply parks the run on the dead-end
+park whatever the kind (`inputQuestion.deadEndKind` names it, `stagnation` included);
+whatever else comes back, a spent budget included, follows the kind's 0.40 fallback, and
+an `unreachable` plan parks.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
@@ -1023,7 +1025,7 @@ flowchart TD
     Repair -->|all replies empty| Retry["Retry review; if still none, infra backoff and ask again"]
     Repair -->|channel unusable| FaultF["Infra backoff, ask review again: unusable findings"]
     Ladder -->|yes| Blocking{"Blocking findings after downgrades?"}
-    Blocking -->|none| Pending{"Steering, steering-origin or cure-origin task open?"}
+    Blocking -->|none| Pending{"Steering, steering-origin or cure task open?"}
     Pending -->|yes| Work["Return to worker"]
     Pending -->|no| Gate{"Peer verdict gate enabled?"}
     Gate -->|no| Finish["Succeeded"]
@@ -1046,8 +1048,10 @@ flowchart TD
 A verified verdict is deferred back to the worker, through a named guard, while
 any of three blockers is outstanding: an unsettled steering message, a non-terminal
 steering-origin task (`steering_pending_at_verified`), or a non-terminal
-review-cure-origin task, such as a remedy inserted for a REFUTED petition
-(`review_cure_pending_at_verified`). Only an empty blocker list reaches the success
+cure task, such as a remedy inserted for a REFUTED petition
+(`review_cure_pending_at_verified`). A cure task is a review-cure-origin task or,
+whatever its own origin, a replacement whose `supersedes` chain reaches a
+review-cure task of the current cure pass (`state.is_review_cure`, PRD v0.42 A.2). Only an empty blocker list reaches the success
 edge.
 
 ### Rejection ladder
@@ -1828,8 +1832,9 @@ least one non-steer iteration, and an exhausted message is marked
 settled-by-exhaustion with a warning. Every hat's prompt carries a read-only echo
 of recent operator messages and the steering ledger, which states that a steer
 is not a waiver. Review success is held back while steering is unsettled, while a
-steering-origin task is unfinished, or while an engine-inserted `review-cure`
-task is unfinished (`_terminal_success_blockers`). The run then defers once to
+steering-origin task is unfinished, or while a cure task is unfinished (an
+engine-inserted `review-cure` task, or a task of any origin that replaces a
+current-pass cure through `supersedes`) (`_terminal_success_blockers`). The run then defers once to
 `worker` through `steering_pending_at_verified` or
 `review_cure_pending_at_verified`.
 
@@ -2004,7 +2009,8 @@ A worker completion claim does not directly succeed the job. Whole-result review
 the optional peer verdict gate, and the terminal-success blockers must clear
 first ([`_terminal_success_blockers`](../src/ralphd/engine/loop.py)). A steering
 file not yet processed, a steering-origin task not yet terminal, or a
-`review-cure`-origin task not yet terminal discards a `verified` verdict and
+cure task not yet terminal (`review-cure` origin, or a replacement whose
+`supersedes` chain reaches a current-pass cure) discards a `verified` verdict and
 routes the run back to `worker` (`steering_pending_at_verified` and its sibling
 guard in [`transitions.py`](../src/ralphd/engine/transitions.py)).
 A curable rejection can take a bounded cure pass over the same approach. Review and

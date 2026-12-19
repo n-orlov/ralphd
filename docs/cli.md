@@ -2073,10 +2073,11 @@ ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-ro
 
 A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 `pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on under
-`--dead-end pause` (`unreachable`, `validation_exhausted`), and on `resolve` when an
-`unreachable` plan is left unresolved. `inputQuestion.deadEndKind` and `.tasks` name the
-kind and the tasks, `.text` repeats them, and it never expires. An `unreachable` plan is
-never reviewed. Repair the plan through a supported path (`ralphctl steer <run> ...`, or
+`--dead-end pause` (`unreachable`, `validation_exhausted`), on `resolve` when an
+`unreachable` plan is left unresolved, and on `resolve` for any of the four kinds
+(`stagnation` and `no_selectable` included) when the resolver's `escalate` reply asks
+you. `inputQuestion.deadEndKind` and `.tasks` name the kind and the tasks, `.text`
+repeats them, and it never expires. An `unreachable` plan is never reviewed. Repair the plan through a supported path (`ralphctl steer <run> ...`, or
 `ralphctl amend <run> <task> --reopen --file <ruling>` for a `failed` or `petitioned`
 task); an edit of the run dir's `tasks.json` is ignored and restored, never a repair.
 A reopen releases the park itself only when the reopened task is one

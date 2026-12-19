@@ -1128,7 +1128,7 @@ itself.
 verdict (and a passing peer verdict) is honoured only when `_phase_pass_blockers`
 is empty, the phase's analogue of `_terminal_success_blockers`: an unsettled
 steering file (or one on the deferred-redelivery queue), a non-terminal
-steering-origin task, or a non-terminal review-cure-origin task. The last two
+steering-origin task, or a non-terminal cure task (`state.is_review_cure`: a review-cure-origin task, or, whatever its own origin, a replacement whose `supersedes` chain reaches a review-cure task of the current cure pass, PRD v0.42 A.2). The last two
 count only the tasks of the phase being passed (`state.steering_origin_
 outstanding` / `state.review_cure_origin_outstanding` take a `phase`), so an
 open later-phase task of either origin never holds this gate. When a blocker
@@ -1194,7 +1194,8 @@ the verdict's own facts and `ladder.decide` names the rung:
    `verified` (`rejection.waived`, carrying `planPhase`). The pass goes on
    through the same preconditions as any pass: a phase review's waived
    rejection is followed by the peer gate when it is on, and a pass still waits
-   for the phase's steering-origin and review-cure-origin tasks.
+   for the phase's steering-origin tasks and its cure tasks (`state.is_review_cure`,
+   replacements of a current-pass cure included).
 3. **Park** -> `awaiting_input`, when a blocking finding is `curable: false`
    (or the rejection carries no structured findings to cure), the reviewer set
    `raise_operator_gate` (an optional field of both the `review` and the
@@ -2634,14 +2635,16 @@ is pending.
   `_step_review` asks -- v0.24 task 015/E.1 retired the off-budget grace
   review's own second call site) names anything: an **unsettled**
   steering file, a **non-terminal steering-origin task** (task 013,
-  requirement I, #98 — `settled` is not `done`), or a **non-terminal
-  `review-cure`-origin task** (v0.23 requirement D.1, #220 — engine-inserted
-  cure/remedy work, including the REFUTED petition remedy a run-ending review
-  inserts under requirement D.2). The verdict is discarded and
+  requirement I, #98 — `settled` is not `done`), or a **non-terminal cure
+  task** (v0.23 requirement D.1, #220 — engine-inserted cure/remedy work,
+  including the REFUTED petition remedy a run-ending review inserts under
+  requirement D.2; since PRD v0.42 A.2 the one predicate `state.is_review_cure`,
+  so a task of any origin whose `supersedes` chain reaches a review-cure task of
+  the current cure pass counts too). The verdict is discarded and
   the run defers ONCE back to `worker` through the declared edge that names
   the blocker being acted on — `steering_pending_at_verified` while anything
   on the steering side is outstanding, `review_cure_pending_at_verified` when
-  the non-terminal `review-cure`-origin task is all that is left
+  the non-terminal cure task is all that is left
   (`LoopSupervisor._pending_at_verified_guard`, the one choice site);
   the dispatch loop then routes to the `steer` hat (unsettled message)
   or lets the worker's own scheduler finish the outstanding task, and review
@@ -2800,7 +2803,9 @@ cure pass. `job.yaml` `dead_end` (`resolve`, the default, or `pause`; `ralphctl
 start --dead-end`, recorded with `dead_end_source`: `default`, `template`,
 `flag` or `resume`; changeable by `ralphctl resume --dead-end`; shown by
 `ralphctl status`) picks who handles it. With `resolve` the dead end goes to the
-resolver (`LoopSupervisor._dispatch_dead_end_resolver`, below); when nothing
+resolver (`LoopSupervisor._dispatch_dead_end_resolver`, below); a resolver
+`escalate` reply parks the run on the dead-end park below whatever the kind
+(`deadEndKind` names it, `stagnation` and `no_selectable` included); when nothing
 resolves it, `unreachable` parks, `validation_exhausted` carries on as on 0.40,
 and `no_selectable` and `stagnation` follow their 0.40 fallbacks (the uncharged
 graph-fault replan; archive and replan). With `pause`, `unreachable` and

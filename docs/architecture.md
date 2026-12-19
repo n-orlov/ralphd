@@ -2931,16 +2931,18 @@ steering file nothing has settled yet (`Run.pending_steering()`), a
 steering-origin task that is not terminal (`state.steering_origin_
 outstanding`, task 013 of v0.14 -- `settled` is not `done`, a message can be
 `consumed` with most of the work it asked for still undone), and a
-non-terminal `review-cure`-origin task (`state.review_cure_origin_
+non-terminal cure task (`state.review_cure_origin_
 outstanding`, v0.23 requirement D.1 -- engine-inserted cure/remedy work,
 including the REFUTED petition remedy a run-ending review inserts under
 requirement D.2, gets the same "settled is not done" protection one level
-over). When it names
+over; since PRD v0.42 A.2 the test is `state.is_review_cure`, so a task of any
+origin whose `supersedes` chain reaches a review-cure task of the current cure
+pass is outstanding too). When it names
 anything, the verdict is discarded and the run defers exactly once back to
 `worker` through whichever of the two declared deferral edges names the
 blocker being acted on -- `steering_pending_at_verified` while anything on
 the steering side is outstanding, `review_cure_pending_at_verified` when a
-non-terminal `review-cure`-origin task is the whole of what is left
+non-terminal cure task is the whole of what is left
 (`LoopSupervisor._pending_at_verified_guard` is the single choice site, so
 the event log never records one blocker under the other's name); the
 ordinary dispatch loop then routes an unsettled message to the `steer` hat

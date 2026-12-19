@@ -1120,8 +1120,11 @@ and writes the ruling), and a `note` that is not a non-empty string refuses the
 answer with the park held.
 
 A `dead_end` question (`inputQuestion.kind: "dead_end"`, v0.41 A: `pauseReason`
-is the findings park's key; `inputQuestion.deadEndKind` is `unreachable` or
-`validation_exhausted`, `inputQuestion.tasks` the task ids involved and
+is the findings park's key; `inputQuestion.deadEndKind` is the dead end's kind:
+`unreachable` or `validation_exhausted` when `pause` parks it or an unresolved
+`unreachable` plan parks, and any of the four kinds (`stagnation` and
+`no_selectable` included) when the resolver's `escalate` reply parks it;
+`inputQuestion.tasks` the task ids involved and
 `inputQuestion.text` names both) never expires (`expiresAt: null`, `onTimeout:
 never`). `POST /answer` with no option releases it (`input.answered`, `outcome:
 "dead_end_released"`) after the plan was repaired; the worker loop re-reads the

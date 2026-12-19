@@ -2339,3 +2339,46 @@ def test_petition_notice_exits_and_the_waiver_is_not_a_ruling_in_the_api_and_arc
             "`rejection.waiver_withheld`), and an `answer` that waives every blocking finding of a final review is "
             "refused with the park held") in arch
     assert "A host edit of the `tasks.json` view is reported (`plan.external_edit_refused`)" in arch
+
+
+# Task 027 (retry): a resolver `escalate` parks the run on the dead-end park whatever the kind
+# (`LoopSupervisor.RESOLVER_DISPATCH_KINDS` is every kind, and `_escalate_dead_end` parks on reason
+# `resolver`), so `inputQuestion.deadEndKind` is not limited to the two kinds `pause` parks; and the
+# outstanding-cure blocker is `state.is_review_cure` (a replacement of a current-pass cure counts, PRD
+# v0.42 A.2), not a review-cure origin alone.
+
+def test_dead_end_kind_docs_cover_every_kind_a_resolver_escalation_parks():
+    from ralphd.engine import dead_end
+    from ralphd.engine.loop import LoopSupervisor
+
+    assert set(LoopSupervisor.RESOLVER_DISPATCH_KINDS) == set(dead_end.DEAD_END_KINDS)
+    api = _doc("docs/api.md")
+    assert "`inputQuestion.deadEndKind` is `unreachable` or `validation_exhausted`," not in api
+    assert ("and any of the four kinds (`stagnation` and `no_selectable` included) when the resolver's "
+            "`escalate` reply parks it") in api
+    assert ("on `resolve` for any of the four kinds (`stagnation` and `no_selectable` included) when the "
+            "resolver's `escalate` reply asks you") in _doc("docs/cli.md")
+    assert "a resolver `escalate` reply parks the run on the dead-end park below whatever the kind" in _doc("SPEC.md")
+    assert ("an `escalate` reply parks the run on the dead-end park whatever the kind "
+            "(`inputQuestion.deadEndKind` names it, `stagnation` included)") in _doc("docs/solution-tech-spec.md")
+
+
+def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cure():
+    from ralphd.engine import state
+
+    tasks = [{"id": "c1", "origin": "review-cure", "status": "skipped"},
+             {"id": "r1", "origin": "resolver", "status": "pending", "supersedes": ["c1"]}]
+    assert [t["id"] for t in state.review_cure_origin_outstanding(
+        tasks, current_pass_ids=frozenset({"c1"}))] == ["r1"]
+    spec = _doc("SPEC.md")
+    assert "steering-origin task, or a non-terminal review-cure-origin task. The last two" not in spec
+    assert ("a non-terminal cure task (`state.is_review_cure`: a review-cure-origin task, or, whatever its own "
+            "origin, a replacement whose `supersedes` chain reaches a review-cure task of the current cure pass, "
+            "PRD v0.42 A.2)") in spec
+    assert "so a task of any origin whose `supersedes` chain reaches a review-cure task of the current cure pass counts too" in spec
+    tech = _doc("docs/solution-tech-spec.md")
+    assert ("whatever its own origin, a replacement whose `supersedes` chain reaches a review-cure task of the "
+            "current cure pass (`state.is_review_cure`, PRD v0.42 A.2)") in tech
+    assert "or while a cure task is unfinished" in tech
+    assert ("so a task of any origin whose `supersedes` chain reaches a review-cure task of the current cure "
+            "pass is outstanding too") in _doc("docs/architecture.md")
