@@ -245,6 +245,10 @@ PREVIOUS_ENDINGS_MAX = 50
 _FENCED_JSON_BLOCK_RE = re.compile(
     r"```(?:json)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 CONTRACT_REASK_FINAL_TEXT_MAX_CHARS = 4000
+# PRD v0.42 A.4: bound of the worker's final-message excerpt a verify prompt
+# carries, and how many of the newest iteration dirs are searched for it.
+WORKER_FINAL_EXCERPT_MAX_CHARS = 3000
+WORKER_FINAL_LOOKBACK_ITERATIONS = 60
 
 # Task 030 (PRD requirement E.1, #167): the hard ceiling on how many cure
 # passes a single approach may ever take, whatever its blocking clause sets
@@ -9793,7 +9797,13 @@ class LoopSupervisor:
                 "conflict with something else, petition (see 'Declaring a "
                 "structured impossibility petition on a single obligation' "
                 "above) rather than shipping a narrower fix that quietly "
-                "dodges the conflict.\n")
+                "dodges the conflict.\n\n"
+                "A cure is not complete while you know of a case "
+                "`cured_when` rejects: if your own closing message would "
+                "say \"Known gap: ...\" about a case the rule covers, do "
+                "NOT report complete -- fix that case, split the task, or "
+                "petition. The verifier rejects such a completion at once "
+                "on your own disclosure.\n")
         if isinstance(spent_budget, dict):
             block += (
                 "\n## Progress budget exhausted (PRD requirement B.1, #156)\n\n"
@@ -11191,7 +11201,8 @@ class LoopSupervisor:
 
     def _record_worker_iteration_verdict(self, iteration_number: int,
                                           verdict: str,
-                                          task_id: str | None) -> None:
+                                          task_id: str | None,
+                                          final_text: str | None = None) -> None:
         """Task 123 (#60): task 116 moved the worker's per-task completion
         signal off the bare `<promise>COMPLETE</promise>` line onto a JSON
         verdict whose last line is never that literal sentinel, so
@@ -11220,7 +11231,51 @@ class LoopSupervisor:
             meta = {}
         meta["appliedVerdict"] = verdict
         meta["appliedTaskId"] = task_id
+        if verdict == "complete" and final_text:
+            # PRD v0.42 A.4: the verifier is shown what the worker said last
+            # (a bounded tail), so a completion that discloses a failing
+            # case is read, not rediscovered. Recorded verbatim, never
+            # interpreted by the engine.
+            meta["workerFinalExcerpt"] = redact.scrub_text(
+                final_text[-WORKER_FINAL_EXCERPT_MAX_CHARS:])
         atomic_write_json(meta_path, meta)
+
+    def _worker_final_message_context(self, task_id: str) -> str:
+        """PRD v0.42 A.4: the verify prompt's "The worker's final message"
+        section -- the bounded excerpt recorded in the meta.json of the
+        newest worker iteration whose `complete` was applied to `task_id`,
+        plus the readable transcript it came from. The engine only carries
+        the text; deciding whether it discloses a failing case is the
+        verifier's job (task-verify.md), never a phrase match here."""
+        root = self.run.root / "iterations"
+        try:
+            names = sorted((d.name for d in root.iterdir()
+                            if d.is_dir() and d.name.isdigit()), reverse=True)
+        except OSError:
+            return ""
+        for name in names[:WORKER_FINAL_LOOKBACK_ITERATIONS]:
+            try:
+                meta = json.loads((root / name / "meta.json").read_text())
+            except (OSError, ValueError):
+                continue
+            if (not isinstance(meta, dict)
+                    or meta.get("appliedVerdict") != "complete"
+                    or meta.get("appliedTaskId") != task_id):
+                continue
+            excerpt = meta.get("workerFinalExcerpt")
+            if not isinstance(excerpt, str) or not excerpt.strip():
+                return ""
+            return (
+                "\n## The worker's final message\n\n"
+                f"The worker's last message when it reported `complete` "
+                f"(iteration {name}; last {WORKER_FINAL_EXCERPT_MAX_CHARS} "
+                f"characters at most; full transcript: "
+                f"`iterations/{name}/output.jsonl` in the run directory). "
+                "Read it before anything else: a case it discloses that "
+                "the criteria reject rejects this task at once (see the "
+                "rule on disclosed failing cases).\n\n"
+                "```text\n" + excerpt.replace("```", "'" * 3) + "\n```\n")
+        return ""
 
     async def _run_side_call(self, spend_phase: str, model_hat: str,
                              prompt: str, transcript, *,
@@ -14586,7 +14641,8 @@ class LoopSupervisor:
                     )
                     if enforcement.ok:
                         self._record_worker_iteration_verdict(
-                            worker_iter_n, "complete", assigned_id)
+                            worker_iter_n, "complete", assigned_id,
+                            final_text=result.final_text)
                         tasks_after = self.run.read_tasks()
                         stagnant = 0
                         contract_progress = True
@@ -23694,6 +23750,8 @@ class LoopSupervisor:
             f"- **successCriteria**: {criteria}\n"
             f"- **validationAttempts**: {attempts} of {VALIDATION_ATTEMPT_LIMIT}\n"
         ))
+        # PRD v0.42 A.4: what the worker said last, carried as text only.
+        extra += self._worker_final_message_context(tid)
         # Task 003 (PRD requirement A.3): a `review-cure`-origin task
         # (`state.is_review_cure_origin`) has a `successCriteria` that IS a
         # review finding's own `cured_when` verbatim -- the broken RULE

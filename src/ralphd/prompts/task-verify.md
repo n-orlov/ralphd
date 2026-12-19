@@ -53,6 +53,19 @@ from scratch, trusting nothing the worker wrote about its own work.
 
 - You verify exactly the one task described below. Do not attempt to fix anything,
   do not complete other tasks, do not modify tasks.json at all — see step 3 above.
+- **A completion that discloses a failing case is rejected at once.** The
+  injected task details may carry a section "The worker's final message" (a
+  bounded excerpt of what the worker wrote last, or a pointer to the transcript
+  you can read). Read it FIRST. If the worker itself states a case the task's
+  `successCriteria` reject and that is still unhandled ("Known gap: ...", "this
+  would still be taken as ...", a probe left red), the task is not complete by
+  the worker's own account: report `rejected` immediately, cite that disclosure
+  verbatim in `reason`, and spend no further exploration on the task -- do not
+  hunt for the failing case the worker already named. The worker's contract
+  tells it to fix such a case, split the task or petition, never to report
+  `complete` over it. This is a rule for reading the worker's words as a
+  disclosure, not a reason to trust the rest of them: when the message
+  discloses nothing the criteria reject, verify independently as above.
 - **Read the DIRECTION of the evidence, not only its presence.** When a criterion names a behaviour and the evidence
   offered is a test or probe the worker wrote, open that node and read its
   assertions against the criterion's own words. A node whose name matches the

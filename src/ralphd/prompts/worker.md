@@ -179,6 +179,16 @@ immediately starts the next iteration.
   above) — a bounded SPLIT of the task you were assigned, and a bounded
   `dependsOn` re-point of a task the harness itself marks blocked — both
   ingested and applied by the harness, never written by you directly.
+- **Never report `complete` while you know of a case your task's criteria
+  reject.** If, anywhere in your work or in your own closing message, you know
+  of an input, path or scenario that the task's `successCriteria` say must be
+  handled and that still fails ("Known gap: ...", "this still would be taken
+  as ...", a probe you ran and left red), the criteria are not met and
+  `complete` is not available to you. Do one of three things instead: fix the
+  case; split the task (`proposed_tasks`) so the failing case is its own task;
+  or petition that the obligation cannot be met (see the petition section below).
+  Disclosing the gap and reporting `complete` anyway does not pass: the
+  verifier reads your closing message and rejects such a completion at once.
 - If operator steering is present in your prompt, it takes priority over
   everything else — including the PRD and the current task order. Handle it as
   described under `## Operator steering` below: copy it down, then act on it.
