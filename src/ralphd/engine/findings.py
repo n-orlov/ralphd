@@ -248,6 +248,27 @@ def validate_findings(payloads: Any) -> list[str]:
     return errors
 
 
+def same_json_value(left: Any, right: Any) -> bool:
+    """True when two decoded JSON values are the same value of the same JSON
+    type, all the way down. Python's `==` is the wrong test for "is this the
+    list that was written": it calls `True == 1`, `False == 0` and `1 == 1.0`
+    equal, so a read-back whose boolean became a number (or the other way)
+    would pass as unchanged. A JSON boolean is never a number here, and a
+    list or object compares element by element with the same rule."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return (isinstance(left, bool) and isinstance(right, bool)
+                and left is right)
+    if isinstance(left, dict) and isinstance(right, dict):
+        return (left.keys() == right.keys()
+                and all(same_json_value(left[k], right[k]) for k in left))
+    if isinstance(left, list) and isinstance(right, list):
+        return (len(left) == len(right)
+                and all(same_json_value(a, b) for a, b in zip(left, right)))
+    if type(left) is not type(right):
+        return False
+    return left == right
+
+
 def write_findings_json(path: Path, findings: list[dict]) -> None:
     """Write `findings` to `path` as the machine-readable sidecar, after
     validating every finding through the one schema engine. Raises

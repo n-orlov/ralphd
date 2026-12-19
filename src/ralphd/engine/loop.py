@@ -13307,7 +13307,8 @@ class LoopSupervisor:
             errors.append(
                 "the findings sidecar (verdict-gate-findings.json) is "
                 "absent or unreadable")
-        elif channel.get("received") and readback != channel["received"][-1]:
+        elif channel.get("received") and not findings.same_json_value(
+                readback, channel["received"][-1]):
             # The file reads back valid but is not the list the repair reply
             # supplied (something replaced it after the engine wrote it):
             # only the received list can repair the channel.

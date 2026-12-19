@@ -2522,3 +2522,112 @@ def test_an_unchanged_repair_under_an_invalid_verdict_line_still_repairs_the_cha
     if scope == "final":
         assert _gate_cures(sup) == [_REPAIRED]
         assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+# -- A.1.2 (cure-01-01-9): the read-back comparison tells a JSON boolean from a
+# number, anywhere in the complete findings list ------------------------------
+# Python's `==` calls True and 1 (False and 0) equal, so a sidecar whose
+# boolean became a number, or the other way, read back as "the list the reply
+# carried". It is not: the channel stays unrepaired, the existing re-ask and
+# exhaustion outcomes apply, and only a later matching reply supplies a cure.
+
+def _typed_finding(**over) -> dict:
+    return _gate_finding(cured_when=_REPAIRED, **over)
+
+
+_TYPE_SWAPS = pytest.mark.parametrize("sent, read_back", [
+    ([_typed_finding(weight=True)], [_typed_finding(weight=1)]),
+    ([_typed_finding(weight=0)], [_typed_finding(weight=False)]),
+    ([_typed_finding(), _typed_finding(clause="requirement B", severity="residual",
+                                      curable=False, flags=[{"ok": False}])],
+     [_typed_finding(), _typed_finding(clause="requirement B", severity="residual",
+                                      curable=False, flags=[{"ok": 0}])]),
+    ([_typed_finding(), _typed_finding(clause="requirement B", severity="residual",
+                                      curable=False, flags=[1, 2])],
+     [_typed_finding(), _typed_finding(clause="requirement B", severity="residual",
+                                      curable=False, flags=[True, 2])]),
+], ids=["true-became-one", "zero-became-false", "nested-false-became-zero",
+        "later-number-became-boolean"])
+
+
+def _gate_reply(items) -> str:
+    return json.dumps({"verdict": "rejected", "reason": "A is not met",
+                       "findings": items})
+
+
+def _replace_the_first_writes(monkeypatch, sup, substitute, count):
+    # the sidecar the engine writes for the first `count` repairs reads back
+    # as `substitute`; later writes are left as written
+    path = sup.run.verdict_gate_findings_json_file
+    write = findings.write_findings_json
+    writes: list[int] = []
+
+    def write_then_replace(target, items):
+        write(target, items)
+        if target == path:
+            writes.append(1)
+            if len(writes) <= count:
+                write(target, substitute)
+
+    monkeypatch.setattr(findings, "write_findings_json", write_then_replace)
+    return writes
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_TYPE_SWAPS
+def test_a_gate_readback_that_turns_a_boolean_into_a_number_exhausts_without_a_cure(
+        tmp_path, monkeypatch, scope, sent, read_back):
+    sup, asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_gate_reply(sent)])
+    writes = _replace_the_first_writes(monkeypatch, sup, read_back, 99)
+
+    outcome = asyncio.run(execute())
+
+    assert len(writes) == sup.cfg.contract_retry_max
+    _assert_unrepaired_exhaustion(sup, scope, outcome)
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_TYPE_SWAPS
+def test_a_later_matching_reply_repairs_a_channel_whose_first_readback_changed_a_type(
+        tmp_path, monkeypatch, scope, sent, read_back):
+    sup, asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_gate_reply(sent)])
+    writes = _replace_the_first_writes(monkeypatch, sup, read_back, 1)
+
+    asyncio.run(execute())
+
+    assert len(writes) == 2
+    assert _faults(sup.run.root) == []
+    assert sup._gate_channel_unrepaired is False
+    assert _gate_cures(sup) == [_REPAIRED]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_TYPE_SWAPS
+def test_a_gate_readback_with_the_same_types_still_repairs_the_channel(
+        tmp_path, scope, sent, read_back):
+    # control: nothing replaced the file, so every boolean and number reads
+    # back as it was sent
+    sup, asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_gate_reply(sent)])
+
+    asyncio.run(execute())
+
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == [_REPAIRED]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("left, right, same", [
+    (True, 1, False), (False, 0, False), (1, True, False), (0, False, False),
+    ([{"a": [True]}], [{"a": [1]}], False),
+    ({"a": 1, "b": [False]}, {"b": [False], "a": 1}, True),
+    ({"a": 1}, {"a": 1, "b": 2}, False),
+    ([1, 2], [1, 2, 3], False),
+    (True, True, True), ("x", "x", True), (None, None, True), (2, 2, True),
+    ("1", 1, False),
+])
+def test_same_json_value_never_equates_a_boolean_with_a_number(left, right, same):
+    assert findings.same_json_value(left, right) is same
