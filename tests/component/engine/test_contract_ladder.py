@@ -1689,6 +1689,175 @@ def test_a_phase_gate_verified_reask_after_a_verdict_only_miss_is_still_repaired
     assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
 
 
+# -- A.1.2: the channel is repaired only by a received, validated findings list -
+# The sidecar is a file the engine re-reads, so anything can happen to it while
+# a re-ask reply is outstanding. Only a complete corrected list carried by the
+# reply, validated and written by the engine, repairs the channel; an absent,
+# truncated or hand-replaced file never does.
+
+def _tamper(sup, how):
+    path = sup.run.verdict_gate_findings_json_file
+    if how == "missing":
+        path.unlink(missing_ok=True)
+    elif how == "truncated":
+        path.write_text(path.read_text()[:20])
+    elif how == "replaced":
+        # a valid, curable file the re-ask reply never carried
+        atomic_write_json(path, [_gate_finding()])
+
+
+TAMPERED = pytest.mark.parametrize(
+    "how", ["missing", "truncated", "replaced"])
+
+
+class _TamperingGateRunner(_GateSidecarRunner):
+    """`_GateSidecarRunner` whose sidecar is tampered with (`_tamper`) while
+    the re-ask reply on each call number in `on` is outstanding."""
+
+    def __init__(self, sup, sidecar, reasks, how, on=None):
+        super().__init__(sup, sidecar, reasks)
+        self.how, self.on = how, on
+
+    async def run(self, prompt, transcript, **kw):
+        if self.calls >= 1 and (self.on is None or self.calls + 1 in self.on):
+            _tamper(self.sup, self.how)
+        return await super().run(prompt, transcript, **kw)
+
+
+def _tampered_final_gate_sup(tmp_path, reasks, how, on=None):
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()])
+    sup.runner = _TamperingGateRunner(
+        sup, [_without_cured_when()], reasks, how, on)
+    sup.cfg.cure_pass_ceiling = 3
+    return sup
+
+
+def _tampered_phase_gate_sup(tmp_path, reasks, how, on=None):
+    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()], reasks)
+    answer = sup._run_side_call
+
+    async def side_call(spend_phase, model_hat, prompt, transcript, **kw):
+        if on is None or len(asked) + 1 in on:
+            _tamper(sup, how)
+        return await answer(spend_phase, model_hat, prompt, transcript, **kw)
+
+    sup._run_side_call = side_call
+    return sup, asked
+
+
+@TAMPERED
+def test_a_final_gate_verified_reask_over_a_tampered_sidecar_cannot_approve(tmp_path, how):
+    sup = _tampered_final_gate_sup(tmp_path / "t", [_VERIFIED], how)
+    baseline = _supervisor_verdict_gate_ladder(
+        tmp_path / "baseline", [_ok(_PROSE)], max_approaches=1)
+
+    got = _exhaustion_outcome(sup)
+    existing = _exhaustion_outcome(baseline)
+
+    # not ('done', 'succeeded'): the existing gate exhaustion outcome
+    assert got["outcome"] == existing["outcome"] == ("tail",)
+    assert got["faults"] == existing["faults"] and len(got["faults"]) == 1
+    assert got["archived"] is existing["archived"] is True
+    assert sup.runner.calls == 1 + sup.cfg.contract_retry_max
+    # every re-ask asked for the corrected findings list, and every refusal
+    # named the unrepaired channel
+    assert all("`findings` key" in p for p in sup.runner.prompts[1:])
+    violations = _events_of(sup, "contract.violation")
+    assert len(violations) == 1 + sup.cfg.contract_retry_max
+    assert all("no complete corrected findings list" in str(v["errors"])
+               for v in violations[1:])
+    # and no cure or pass came of the unrepaired channel
+    assert got["cures"] == [] and got["gateCurePasses"] in (None, {})
+    assert not _events_of(sup, "approach.gate_cure_pass")
+    assert not (sup.run.read_status().get("status") == "succeeded")
+
+
+@TAMPERED
+def test_a_phase_gate_verified_reask_over_a_tampered_sidecar_cannot_pass(tmp_path, how):
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    sup, asked = _tampered_phase_gate_sup(tmp_path, [_VERIFIED], how)
+
+    outcome = asyncio.run(sup._run_phase_review("one"))
+
+    assert outcome == ("tail",)
+    assert _passed_phase_events(sup) == []
+    assert len(asked) == sup.cfg.contract_retry_max
+    assert all("`findings` key" in p for p in asked)
+    (fault,) = _phase_events(sup, "contract.agent_fault")
+    assert fault["hat"] == "verdict_gate"
+    assert [t for t in sup.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure"] == []
+    assert _phase_events(sup, "approach.gate_cure_pass") == []
+    assert sup.run.read_status().get("gateCurePasses") in (None, {})
+
+
+def test_a_final_gate_rejected_reask_without_findings_over_a_missing_sidecar_cannot_conclude(tmp_path):
+    sup = _tampered_final_gate_sup(tmp_path, [_REJECTED], "missing")
+    got = _exhaustion_outcome(sup)
+    assert got["outcome"] == ("tail",)
+    assert len(got["faults"]) == 1
+    assert got["cures"] == [] and got["gateCurePasses"] in (None, {})
+
+
+def test_a_final_gate_reask_whose_findings_list_fails_the_schema_does_not_repair_the_channel(tmp_path):
+    invalid = json.dumps({"verdict": "verified", "findings": [
+        _gate_finding(severity="catastrophic")]})
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()], [invalid])
+    got = _exhaustion_outcome(sup)
+    assert got["outcome"] == ("tail",)
+    assert len(got["faults"]) == 1
+    # the invalid list was never written over the sidecar
+    assert json.loads(sup.run.verdict_gate_findings_json_file.read_text()) \
+        == [_without_cured_when()]
+    assert got["cures"] == []
+
+
+def test_a_final_gate_sidecar_deleted_under_one_reask_is_repaired_by_the_next_corrected_one(tmp_path):
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    sup = _tampered_final_gate_sup(
+        tmp_path, [_VERIFIED, corrected], "missing", on={2})
+
+    asyncio.run(sup._step_verdict_gate())
+
+    assert sup.runner.calls == 3
+    assert "(absent or empty)" in sup.runner.prompts[2]
+    assert _faults(sup.run.root) == []
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup._gate_cure_passes_for_approach(1) == 1
+
+
+def test_a_phase_gate_sidecar_truncated_under_one_reask_is_repaired_by_the_next_corrected_one(tmp_path):
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    sup, asked = _tampered_phase_gate_sup(
+        tmp_path, [_VERIFIED, corrected], "truncated", on={1})
+
+    asyncio.run(sup._run_phase_review("one"))
+
+    assert len(asked) == 2
+    assert _passed_phase_events(sup) == []
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+def test_a_phase_gate_verified_reask_that_carries_a_corrected_channel_passes(tmp_path):
+    sup, asked = _tampered_phase_gate_sup(
+        tmp_path, [json.dumps({"verdict": "verified", "findings": []})],
+        "missing")
+    asyncio.run(sup._run_phase_review("one"))
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    assert len(asked) == 1
+    assert len(_passed_phase_events(sup)) == 1
+    assert _phase_events(sup, "contract.agent_fault") == []
+
+
 def test_the_finding_schema_required_list_is_unchanged_by_the_cured_when_rule():
     assert findings.FINDING_SCHEMA["required"] == [
         "severity", "curable", "clause", "evidence"]
