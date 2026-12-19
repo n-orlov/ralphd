@@ -13088,12 +13088,17 @@ class LoopSupervisor:
         first_attempt_text = last_nonblank_line(result.final_text)
         event_loop = asyncio.get_running_loop()
         replies: list[str] = []
+        # PRD A.1.2: once the findings sidecar has been re-asked over, the
+        # channel stays open until a corrected one is on disk, whatever
+        # verdict a later reply claims.
+        channel_open = [False]
 
         def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
             if self._gate_findings_cured_when_errors():
+                channel_open[0] = True
                 coro = self._ask_gate_findings_fix(
                     prior_errors or [], result.final_text)
             else:
@@ -13112,7 +13117,8 @@ class LoopSupervisor:
             state=self.run,
             extra_validate=lambda payload: (
                 transitions.verdict_gate_report_errors(payload)
-                or self._gate_sidecar_errors(payload)),
+                or self._gate_sidecar_errors(
+                    payload, channel_open=channel_open[0])),
         )
         if not enforcement.ok:
             all_empty = all(not r.strip() for r in replies)
@@ -13121,13 +13127,17 @@ class LoopSupervisor:
         approved = payload.get("verdict") == "verified"
         return approved, payload, None
 
-    def _gate_sidecar_errors(self, payload: dict) -> list[str]:
+    def _gate_sidecar_errors(self, payload: dict, *,
+                             channel_open: bool = False) -> list[str]:
         """A `rejected` gate claim whose findings sidecar carries a curable
         blocking finding with a missing or unusable `cured_when` is a
         contract violation: the sidecar is read fresh on every attempt, so a
         corrected file is what ends the re-ask. A `verified` claim writes no
-        findings and is never held to the rule."""
-        if payload.get("verdict") != "rejected":
+        findings and is never held to the rule -- unless the ladder has
+        already re-asked over the sidecar (`channel_open`): a verdict-only
+        retry then cannot approve over the unrepaired channel, so the
+        contract stays unsatisfied until the corrected channel is on disk."""
+        if payload.get("verdict") != "rejected" and not channel_open:
             return []
         return self._gate_findings_cured_when_errors()
 

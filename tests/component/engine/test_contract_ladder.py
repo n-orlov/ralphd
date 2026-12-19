@@ -1576,6 +1576,119 @@ def test_a_phase_gate_that_never_supplies_cured_when_inserts_no_cure_and_ends_as
     assert sup.run.read_status().get("gateCurePasses") in (None, {})
 
 
+# -- A.1.2: a verdict-only retry cannot approve over an unrepaired sidecar ------
+
+_VERIFIED = json.dumps({"verdict": "verified"})
+_PROSE = "hard to say, would need another look"
+
+
+def _passed_phase_events(sup):
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    return _phase_events(sup, "phase_gate.passed")
+
+
+@UNUSABLE_CURED_WHEN
+def test_a_final_gate_verdict_only_reask_cannot_approve_over_an_unrepaired_sidecar(tmp_path, bad):
+    unusable = [_unusable_cured_when(bad)]
+    sup = _final_gate_sup(tmp_path / "unusable", unusable, [_VERIFIED])
+    baseline = _supervisor_verdict_gate_ladder(
+        tmp_path / "baseline", [_ok(_PROSE)], max_approaches=1)
+
+    got = _exhaustion_outcome(sup)
+    existing = _exhaustion_outcome(baseline)
+
+    # never approved: the existing exhaustion outcome of the gate ladder
+    assert got["outcome"] == existing["outcome"] == ("tail",)
+    assert got["faults"] == existing["faults"] and len(got["faults"]) == 1
+    assert got["archived"] is existing["archived"] is True
+    assert sup.runner.calls == 1 + sup.cfg.contract_retry_max
+    # the channel was never repaired, and no cure or pass came of it
+    on_disk = json.loads(
+        sup.run.verdict_gate_findings_json_file.read_text())
+    assert on_disk == unusable
+    assert got["cures"] == [] and got["gateCurePasses"] in (None, {})
+    assert not _events_of(sup, "approach.gate_cure_pass")
+    assert all("cured_when" in str(v["errors"])
+               for v in _events_of(sup, "contract.violation"))
+
+
+@UNUSABLE_CURED_WHEN
+def test_a_phase_gate_verdict_only_reask_cannot_approve_over_an_unrepaired_sidecar(tmp_path, bad):
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    unusable = [_unusable_cured_when(bad)]
+    sup, asked = _phase_gate_sup(tmp_path, unusable, [_VERIFIED])
+
+    outcome = asyncio.run(sup._run_phase_review("one"))
+
+    assert outcome == ("tail",)
+    assert _passed_phase_events(sup) == []
+    assert len(asked) == sup.cfg.contract_retry_max
+    (fault,) = _phase_events(sup, "contract.agent_fault")
+    assert fault["hat"] == "verdict_gate"
+    assert json.loads(
+        sup.run.verdict_gate_findings_json_file.read_text()) == unusable
+    assert [t for t in sup.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure"] == []
+    assert _phase_events(sup, "approach.gate_cure_pass") == []
+    assert sup.run.read_status().get("gateCurePasses") in (None, {})
+
+
+def test_a_final_gate_prose_then_verified_reask_still_cannot_approve_over_an_unrepaired_sidecar(tmp_path):
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()],
+                          [_PROSE, _VERIFIED])
+    got = _exhaustion_outcome(sup)
+    assert got["outcome"] == ("tail",)
+    assert len(got["faults"]) == 1 and got["cures"] == []
+
+
+def test_a_final_gate_verified_reask_after_a_verdict_only_miss_is_still_repaired_by_a_later_corrected_one(tmp_path):
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()],
+                          [_VERIFIED, corrected])
+    sup.cfg.cure_pass_ceiling = 3
+
+    asyncio.run(sup._step_verdict_gate())
+
+    assert sup.runner.calls == 3
+    assert _faults(sup.run.root) == []
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup._gate_cure_passes_for_approach(1) == 1
+
+
+def test_a_final_gate_verified_reask_that_carries_a_corrected_channel_is_accepted(tmp_path):
+    # a complete corrected findings channel (here: no findings at all) that
+    # the engine writes and validates satisfies the contract, so the verdict
+    # that came with it stands
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()],
+                          [json.dumps({"verdict": "verified",
+                                       "findings": []})])
+    assert asyncio.run(sup._step_verdict_gate()) == ("done", "succeeded")
+    assert _faults(sup.run.root) == []
+    assert json.loads(
+        sup.run.verdict_gate_findings_json_file.read_text()) == []
+
+
+def test_a_phase_gate_verified_reask_after_a_verdict_only_miss_is_still_repaired_by_a_later_corrected_one(tmp_path):
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()],
+                                 [_VERIFIED, corrected])
+
+    asyncio.run(sup._run_phase_review("one"))
+
+    assert len(asked) == 2
+    assert _passed_phase_events(sup) == []
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
 def test_the_finding_schema_required_list_is_unchanged_by_the_cured_when_rule():
     assert findings.FINDING_SCHEMA["required"] == [
         "severity", "curable", "clause", "evidence"]

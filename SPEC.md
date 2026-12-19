@@ -1448,7 +1448,10 @@ finding from the re-ask. The sidecar is a file, and a re-ask forbids workspace w
 the re-ask (`_ask_gate_findings_fix`) asks for the corrected verdict payload
 with the complete corrected findings list under a `findings` key; the engine
 writes that list to the sidecar (only after every finding validates) and
-re-reads the file on the next attempt, never the reply. The same ladder runs
+re-reads the file on the next attempt, never the reply. Once that re-ask
+has been made the contract stays unsatisfied until a corrected sidecar is on
+disk, whichever verdict a later reply claims: a verdict-only retry (even a
+`verified` one) cannot approve over the unrepaired channel. The same ladder runs
 for the final peer gate and the phase-scoped one, and `FINDING_SCHEMA`'s
 `required` list is unchanged. When the ladder is spent with the field still
 missing, `_gate_findings` reads the sidecar as unusable: no cure task is
