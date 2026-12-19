@@ -16029,7 +16029,7 @@ class LoopSupervisor:
                 or transitions.review_cured_when_errors(findings_list)
                 or transitions.review_remedy_errors(payload)
                 or transitions.review_petition_disposition_errors(
-                    payload, outstanding_petitions))
+                    payload, outstanding_petitions, findings_list))
         else:
             payload = None
             contract_errors = [
@@ -16421,7 +16421,7 @@ class LoopSupervisor:
                     or transitions.review_cured_when_errors(findings_list)
                     or transitions.review_remedy_errors(parsed)
                     or transitions.review_petition_disposition_errors(
-                        parsed, outstanding_petitions)):
+                        parsed, outstanding_petitions, findings_list)):
                 return result
 
         def extra_validate(payload: dict) -> list[str]:
@@ -16438,7 +16438,7 @@ class LoopSupervisor:
                     or transitions.review_cured_when_errors(fresh)
                     or transitions.review_remedy_errors(payload)
                     or transitions.review_petition_disposition_errors(
-                        payload, outstanding_petitions))
+                        payload, outstanding_petitions, fresh))
 
         first_attempt_text = last_nonblank_line(result.final_text)
         event_loop = asyncio.get_running_loop()
@@ -21446,7 +21446,9 @@ class LoopSupervisor:
              "`CONFIRMED` or `REFUTED`. " + petitions.REMEDY_SHAPE_RULE
              + " A `verified` verdict that leaves any of them without a "
              "CONFIRMED or REFUTED entry is refused and you are asked "
-             "again.\n")]
+             "again -- and so is a `rejected` one whose findings hold "
+             "nothing blocking, since the engine records that as "
+             "verified.\n")]
         for obligation in obligations:
             task = by_obligation.get(obligation) or {}
             notes = str(task.get("validationNotes") or "").strip()

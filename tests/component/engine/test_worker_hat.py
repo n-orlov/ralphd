@@ -3686,3 +3686,62 @@ def test_a_plan_claim_with_a_pending_task_beside_the_petition_is_still_refused(
     assert [t["id"] for t in sup._leftover_petitions(only_petition)] == [
         _PETITION_TASK]
     assert sup._leftover_petitions(doc) == []
+
+
+def _rejecting_review_with_empty_findings(adjudications, seen: list):
+    """A review that says `rejected` but files a valid, EMPTY findings
+    sidecar: the engine recomputes such a verdict to `verified`."""
+    from ralphd.engine import findings as _findings
+
+    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
+        seen.append(prompt)
+        _findings.write_findings_json(sup.run.findings_json_file, [])
+        payload = {"verdict": "rejected", "reason": "not sure about 002",
+                   "findings_path": str(sup.run.findings_json_file)}
+        if adjudications is not None:
+            payload["petition_adjudications"] = adjudications
+        return _fv_ok("ruling given\n" + json.dumps(payload))
+    return review
+
+
+@pytest.mark.parametrize("adjudications, outcome", [
+    (None, "unverified"),
+    (_CONFIRMED, "verified"),
+], ids=["omitted", "confirmed"])
+def test_a_rejected_review_recomputed_to_verified_still_needs_every_petition_ruled(
+        tmp_path, adjudications, outcome):
+    """B.1: the disposition rule binds the verdict the engine RECORDS, not
+    only the word the reviewer wrote. A `rejected` review whose findings
+    sidecar holds nothing blocking is recomputed to VERIFIED
+    (`review.verdict_recomputed`); with a petition outstanding and no ruling
+    on it, that recomputation is refused (the review is re-asked and the run
+    is not VERIFIED, the petition still `petitioned`). With the ruling, the
+    recomputation stands."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    sup, state = _fv_run_resumed(
+        root, {"worker": _claim_plan_complete,
+               "review": _rejecting_review_with_empty_findings(
+                   adjudications, seen)},
+        _leftover_petition_plan())
+    status = sup.run.read_status()
+    assert seen and _PETITION_OBLIGATION in seen[0]
+    assert status["verdict"] == outcome, status
+    events = _fv_events(root)
+    recomputed = [ev for ev in events
+                  if ev.get("type") == "review.verdict_recomputed"]
+    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
+    assert task["status"] == "petitioned"
+    if adjudications is None:
+        assert state != "succeeded"
+        assert not recomputed, recomputed
+        refusals = [ev for ev in events if ev.get("type") == "contract.violation"
+                    and ev.get("hat") == "review"]
+        assert refusals, "the omission was refused on the review ladder"
+        assert all(_PETITION_OBLIGATION in "".join(ev["errors"])
+                   and "recomputed to verified" in "".join(ev["errors"])
+                   for ev in refusals)
+    else:
+        assert state == "succeeded"
+        assert [(ev["claimed_verdict"], ev["computed_verdict"])
+                for ev in recomputed] == [("rejected", "verified")]

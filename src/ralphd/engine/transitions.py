@@ -2855,7 +2855,8 @@ def review_remedy_errors(payload: Any) -> list[str]:
 
 
 def review_petition_disposition_errors(
-        payload: Any, outstanding_obligations: Any) -> list[str]:
+        payload: Any, outstanding_obligations: Any,
+        findings_list: Any = None) -> list[str]:
     """PRD v0.42 requirement B.1: a `verified` review verdict is earned only
     with a disposition of EVERY outstanding petition. `outstanding_obligations`
     is the obligation text of each petitioned task still unsettled when the
@@ -2866,12 +2867,24 @@ def review_petition_disposition_errors(
     refused on review's own contract ladder with one error per such
     obligation.
 
-    A `rejected` verdict, a non-dict payload and an empty obligation list
-    are never in violation: the rule only gates a claim of VERIFIED, and
-    the ladder (not this function) decides whether the reviewer is asked
-    again."""
-    if (not isinstance(payload, dict) or payload.get("verdict") != "verified"
-            or not outstanding_obligations):
+    The rule gates the verdict the ENGINE would record, not only the word
+    the reviewer wrote: a `rejected` verdict whose structured findings
+    (`findings_list`, the review's own validated sidecar) hold no blocking
+    finding is recomputed to `verified` (`findings.compute_verdict`,
+    `review.verdict_recomputed`), so it is held to the same rule -- pass
+    `findings_list` from every caller, or that recomputation would be a way
+    round it. A `rejected` verdict with a blocking finding (or with no
+    readable findings channel), a non-dict payload and an empty obligation
+    list are never in violation, and the ladder (not this function) decides
+    whether the reviewer is asked again."""
+    if not isinstance(payload, dict) or not outstanding_obligations:
+        return []
+    # Local: `findings` imports `state`, which imports this module.
+    from ralphd.engine import findings
+    verdict = payload.get("verdict")
+    recomputed = (verdict == "rejected" and isinstance(findings_list, list)
+                  and findings.compute_verdict(findings_list) == "verified")
+    if verdict != "verified" and not recomputed:
         return []
     adjudicated: set[str] = set()
     entries = payload.get("petition_adjudications")
@@ -2887,6 +2900,9 @@ def review_petition_disposition_errors(
         "REFUTED entry for every outstanding petition in "
         "`petition_adjudications`; this one has none (PRD v0.42 requirement "
         "B.1)"
+        + (" -- a rejected verdict whose findings hold nothing blocking is "
+           "recomputed to verified, so it needs the same ruling"
+           if recomputed else "")
         for obligation in outstanding_obligations
         if not petitions._obligation_confirmed(obligation, adjudicated)]
 

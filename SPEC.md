@@ -1672,8 +1672,13 @@ approach, provided no task is blocked behind a dead one (such a plan is an
 review's own contract ladder unless `petition_adjudications` carries a
 `CONFIRMED` or `REFUTED` entry for every one
 (`transitions.review_petition_disposition_errors`, measured against the plan as
-it stood before the verdict's own adjudications applied); a `rejected` verdict,
-the mid-run adjudication episode and a phase-scoped review are not gated.
+it stood before the verdict's own adjudications applied). The rule binds the
+verdict the engine records, not only the reviewer's word: a `rejected` verdict
+whose validated findings sidecar holds nothing blocking, which the engine would
+otherwise recompute to `verified` (`review.verdict_recomputed`), is refused the
+same way until every petition is ruled on, and an exhausted ladder leaves it
+not VERIFIED. A `rejected` verdict with a blocking finding, the mid-run
+adjudication episode and a phase-scoped review are not gated.
 Any other outstanding task (pending, in-progress, validation-failed, `failed`)
 keeps the old refusal.
 
