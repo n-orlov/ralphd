@@ -21067,7 +21067,9 @@ class LoopSupervisor:
             open_petitions=open_petitions, approach=self._approach,
             run_limit=self.cfg.dead_end_resolutions,
             task_limit=self.cfg.dead_end_resolutions_per_task,
-            status=self.run.read_status(), detail=detail)
+            status=self.run.read_status(), detail=detail,
+            amendments=state.amendment_entries(CONFIG_DIR),
+            applied_reopens=state.reopen_applied_files(self.run.root))
 
     def _resolver_prompt(self, kind: str, task_ids,
                          detail: dict | None = None) -> str:

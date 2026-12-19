@@ -602,3 +602,101 @@ def test_an_exhausted_ladder_is_an_agent_fault():
         max_retries=1, extra_validate=transitions.resolver_report_errors,
         schema=transitions.RESOLVER_SCHEMA)
     assert not result.ok and result.agent_fault and result.attempts == 2
+
+
+# -- v0.42 B.6: the amendment that covers a dead-end task -----------------------
+
+def _stamp_amendment(sup, task_id: str, text: str, *, ts: str,
+                     approach: int | None = 1, **kw) -> str:
+    """Record one ruling under the run's config dir with a fixed header `ts`
+    (the fake clock: no real time decides which side of the failure it falls)."""
+    from ralphd.engine import loop as loop_mod
+    name = state.write_amendment(loop_mod.CONFIG_DIR, task_id, text,
+                                 approach=approach, **kw)
+    path = state.amendments_dir(loop_mod.CONFIG_DIR) / name
+    path.write_text(re.sub(r"^ts: .*$", f"ts: {ts}", path.read_text(),
+                           flags=re.MULTILINE))
+    return name
+
+
+def _failure_at(sup, ts: str, task_id: str = "002") -> None:
+    line = {"id": 9000, "ts": ts, "type": "task", "taskId": task_id,
+            "oldStatus": "validation-failed", "newStatus": "failed"}
+    with open(sup.run.root / "events.jsonl", "a") as f:
+        f.write(json.dumps(line) + "\n")
+
+
+@pytest.fixture
+def config_dir(tmp_path, monkeypatch):
+    from ralphd.engine import loop as loop_mod
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", cfg)
+    return cfg
+
+
+def _covered(sup) -> str:
+    return _section(sup._resolver_prompt("validation_exhausted", ["002"]),
+                    "### Task 002")
+
+
+def test_the_prompt_carries_the_replacement_ruling_recorded_after_the_failure(
+        tmp_path, config_dir):
+    sup = _supervisor(tmp_path, tasks=_plan())
+    _failure_at(sup, "2026-01-01T10:00:00Z")
+    _stamp_amendment(sup, "002", "OLD ruling text", ts="2026-01-01T10:05:00Z")
+    name = _stamp_amendment(sup, "002", "the hard thing works under load, staged",
+                            ts="2026-01-01T10:10:00Z")
+    task = _covered(sup)
+    assert "operator ruling covering this task" in task
+    assert name in task
+    assert "the hard thing works under load, staged" in task       # the latest
+    assert "OLD ruling text" not in task
+    assert "is authority, not a question" in task
+
+
+def test_an_amendment_of_another_approach_is_not_carried(tmp_path, config_dir):
+    sup = _supervisor(tmp_path, tasks=_plan())
+    _failure_at(sup, "2026-01-01T10:00:00Z")
+    _stamp_amendment(sup, "002", "ruling of approach two", approach=2,
+                     ts="2026-01-01T10:10:00Z")
+    task = _covered(sup)
+    assert "ruling of approach two" not in task
+    assert "operator ruling covering" not in task
+
+
+def test_an_amendment_recorded_before_the_failure_is_not_carried(
+        tmp_path, config_dir):
+    sup = _supervisor(tmp_path, tasks=_plan())
+    _stamp_amendment(sup, "002", "ruling from before", ts="2026-01-01T09:59:59Z")
+    _failure_at(sup, "2026-01-01T10:00:00Z")
+    task = _covered(sup)
+    assert "ruling from before" not in task
+    assert "operator ruling covering" not in task
+
+
+def test_a_ruling_on_another_task_or_a_waiver_does_not_cover(tmp_path, config_dir):
+    sup = _supervisor(tmp_path, tasks=_plan())
+    _failure_at(sup, "2026-01-01T10:00:00Z")
+    _stamp_amendment(sup, "014", "ruling on fourteen", ts="2026-01-01T10:10:00Z")
+    _stamp_amendment(sup, "002", "a waiver text", waive=True,
+                     ts="2026-01-01T10:11:00Z")
+    task = _covered(sup)
+    assert "ruling on fourteen" not in task and "a waiver text" not in task
+    assert "operator ruling covering" not in task
+
+
+def test_an_unruled_dead_end_prompt_is_unchanged(tmp_path, config_dir):
+    sup = _exhausted_supervisor(tmp_path)
+    with_dir = sup._resolver_prompt("validation_exhausted", ["002"])
+    assert "operator ruling covering" not in _section(with_dir, "### Task 002")
+    direct = resolver.build_context(
+        kind="validation_exhausted", task_ids=["002"], tasks_doc=sup.run.read_tasks(),
+        events=state.read_events(sup.run.root, types=("task", resolver.REJECTED_EVENT)),
+        open_petitions=[], approach=sup._approach, run_limit=6, task_limit=2)
+    assert "operator ruling covering" not in direct
+
+
+def test_the_resolver_prompt_text_says_a_ruling_is_authority():
+    text = _prompt_text()
+    assert "operator ruling is authority, not a question" in text.lower()

@@ -2743,8 +2743,14 @@ workspace with no repository): the kind and the approach; for each task involved
 `successCriteria`, `dependsOn`, dependents, `failureKind`, `validationAttempts`,
 `tierLadderExhausted`, status history (the `task` events) and every verify rejection
 `reason` in order (the `task.verify_rejected` events, below; a run dir recorded before
-that event existed shows the task's latest `validationNotes`); the open petitions; the
-plan's numbering (the highest numeric task id, and the id the first inserted task takes,
+that event existed shows the task's latest `validationNotes`); for a task the operator
+has ruled on, the latest replacement ruling covering it (v0.42 B.6: the newest
+`state.amendment_entries` entry for that `taskId`, mode `replace` or an applied
+`reopen`, stamped with this approach or with none, recorded at or after the task's
+latest move to `failed`; an entry from another approach or from before the failure is
+not carried), with the prompt telling the resolver a recorded ruling is authority, not
+a question, so a task with no covering ruling reads exactly as before; the open
+petitions; the plan's numbering (the highest numeric task id, and the id the first inserted task takes,
 the highest plus one, zero-padded like the plan's ids); and the budgets left
 (`dead_end_resolutions` per run, default 6, and `dead_end_resolutions_per_task` per
 task, default 2, less what `status.json` `deadEndResolutions` records). The resolver's

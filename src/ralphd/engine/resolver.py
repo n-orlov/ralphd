@@ -156,6 +156,68 @@ def rejection_reasons(events: Iterable[dict], task: dict) -> list[dict]:
     return out
 
 
+def failure_ts(events: Iterable[dict], task_id: str) -> str | None:
+    """When the task last moved to `failed` (the `ts` of its latest `task`
+    event naming that status), or None when no such event is recorded (a 0.41
+    run dir, or a task that has not failed)."""
+    found = None
+    for ev in events:
+        if (ev.get("type") == TASK_EVENT and ev.get("taskId") == task_id
+                and ev.get("newStatus") == "failed" and ev.get("ts")):
+            found = str(ev["ts"])
+    return found
+
+
+def _ts_epoch(ts: Any) -> float | None:
+    try:
+        return state.parse_utc(str(ts))
+    except (ValueError, TypeError):
+        return None
+
+
+def covering_amendment(task_id: str, events: Iterable[dict],
+                       amendments: Iterable[dict] | None, approach: Any,
+                       applied_reopens: Iterable[str] = ()) -> dict | None:
+    """The operator's replacement ruling that covers a dead-end task: the
+    LATEST `amendment_entries` entry whose structured `taskId` is the task, whose
+    mode is a replacement (`replace`, or a `reopen` the engine applied), that was
+    recorded in this approach (an entry stamped with another approach never
+    covers; one with no stamp is read as this approach, like review does) and
+    at or after the task's failure. A task with no recorded failure has nothing
+    a ruling could post-date, so nothing covers it."""
+    failed = _ts_epoch(failure_ts(list(events), task_id))
+    if failed is None:
+        return None
+    applied = set(applied_reopens)
+    chosen = None
+    for entry in amendments or []:
+        if str(entry.get("taskId")) != task_id:
+            continue
+        mode = entry.get("mode")
+        if mode == state.AMENDMENT_MODE_REOPEN:
+            if str(entry.get("file")) not in applied:
+                continue
+        elif mode != state.AMENDMENT_MODE_REPLACE:
+            continue
+        if entry.get("approach") is not None and entry["approach"] != approach:
+            continue
+        recorded = _ts_epoch(entry.get("ts"))
+        if recorded is None or recorded < failed:
+            continue
+        chosen = entry
+    return chosen
+
+
+def _ruling_section(entry: dict) -> list[str]:
+    return [
+        f"- operator ruling covering this task: `{entry.get('file')}` "
+        f"(mode {entry.get('mode')}, recorded {entry.get('ts')}). A recorded "
+        "ruling is authority, not a question: do not escalate or petition "
+        "what it already decides. The text below is the criteria the operator "
+        "ruled for this task; a successor you insert carries all of it:",
+        _fenced(str(entry.get("text") or ""))]
+
+
 def _fenced(text: str) -> str:
     fence = "```"
     while fence in text:
@@ -168,7 +230,8 @@ def _list(items: Iterable[Any]) -> str:
     return ", ".join(items) if items else "(none)"
 
 
-def _task_section(task: dict, tasks: list[dict], events: list[dict]) -> str:
+def _task_section(task: dict, tasks: list[dict], events: list[dict],
+                  ruling: dict | None = None) -> str:
     tid = str(task.get("id"))
     lines = [f"\n### Task {tid}: {task.get('title') or '(untitled)'}\n",
              f"- status: {task.get('status')}",
@@ -194,6 +257,8 @@ def _task_section(task: dict, tasks: list[dict], events: list[dict]) -> str:
             lines.append(_fenced(r["reason"]))
     else:
         lines.append("  - (none recorded)")
+    if ruling is not None:
+        lines.extend(_ruling_section(ruling))
     return "\n".join(lines) + "\n"
 
 
@@ -212,14 +277,18 @@ def build_context(*, kind: str, task_ids: Iterable[str], tasks_doc: dict,
                   events: list[dict], open_petitions: list[dict],
                   approach: Any, run_limit: int, task_limit: int,
                   status: dict | None = None,
-                  detail: dict | None = None) -> str:
+                  detail: dict | None = None,
+                  amendments: list[dict] | None = None,
+                  applied_reopens: Iterable[str] = ()) -> str:
     """The `## Dead end` block of the resolver's prompt, as Markdown.
 
     `kind` is one of `dead_end.DEAD_END_KINDS`; `task_ids` the tasks the
     dead end names; `tasks_doc` the parsed tasks.json; `events` the run's
     event log; `open_petitions` the petitions nobody has adjudicated;
     `status` the parsed status.json (the budgets' counters); `detail` any
-    extra engine facts for the kind (rendered as `key: value` lines).
+    extra engine facts for the kind (rendered as `key: value` lines);
+    `amendments` the operator's recorded rulings (`state.amendment_entries`),
+    of which each task carries the one that covers it (`covering_amendment`).
     """
     if kind not in dead_end.DEAD_END_KINDS:
         raise ValueError(f"unknown dead-end kind {kind!r}")
@@ -236,7 +305,10 @@ def build_context(*, kind: str, task_ids: Iterable[str], tasks_doc: dict,
     for key, value in sorted((detail or {}).items()):
         parts.append(f"- {key}: {value}")
     parts.append("\n### Tasks involved\n")
-    parts.extend(_task_section(by_id[i], tasks, events) if i in by_id else
+    parts.extend(_task_section(
+        by_id[i], tasks, events,
+        covering_amendment(i, events, amendments, approach, applied_reopens))
+        if i in by_id else
                  f"\n### Task {i}\n\n(not in the plan)\n" for i in ids)
     parts.append(_petition_section(open_petitions))
     parts.append(
