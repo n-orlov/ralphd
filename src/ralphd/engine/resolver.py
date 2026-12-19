@@ -39,6 +39,15 @@ PROMPT_NAME = "resolver"
 # record keeps only the latest `validationNotes`, the resolver is shown all.
 REJECTED_EVENT = "task.verify_rejected"
 TASK_EVENT = "task"
+# The `phase` event `_step_planning` emits as each planning pass starts
+# (`phase: planning`), the uncharged same-approach replan of a graph fault
+# included: the boundary between one plan and the next (`_failure_event`).
+PHASE_EVENT = "phase"
+PLANNING_PHASE = "planning"
+# What the resolver reads from the event log: the prompt's task sections and
+# the engine's own amendment check read the same types, so they judge the
+# same failure.
+CONTEXT_EVENT_TYPES = (TASK_EVENT, REJECTED_EVENT, PHASE_EVENT)
 
 # The `origin` a task a resolver edit inserted carries (the sibling of
 # `state.TASK_ORIGIN_STEER`), and the `source` / `origin` its audit events name.
@@ -176,20 +185,31 @@ def _failure_event(events: Iterable[dict], task_id: str,
                    approach: Any = None) -> dict | None:
     """The latest `task` event moving this INSTANCE of the task to `failed`
     (see `failure_ts`). A task id is not an identity across plans: a later
-    approach may plan a different task under the same id, and an id's failure
-    in a prior approach or plan is not this task's failure. So a failure
+    plan -- another approach's, or the same approach's own uncharged replan
+    after a graph fault -- may plan a different task under the same id, and
+    an id's failure in a prior plan is not this task's failure. So a failure
     counts only when it
 
     - is stamped with the `approach` asked about (an event with no stamp, as
       a 0.41 run dir wrote them, is read as this approach, like an amendment
-      is), and
+      is),
+    - comes after the latest planning pass (`phase: planning`, emitted before
+      the pass installs its plan, so every task of the plan in force was
+      planned after it), whatever its approach: the engine records a reused
+      id's move into the new plan as an ordinary `failed -> pending`, never
+      as a creation, so the planning pass is what ends the old instance, and
     - comes after the latest event that created the id (`oldStatus` absent: a
-      new task), since an id created again starts a new instance whose
-      history begins there; the creation event itself may be the failure.
+      new task, such as a mid-plan insert), since an id created again starts
+      a new instance whose history begins there; the creation event itself
+      may be the failure.
 
     Events are read in log order, which is the order they happened in."""
     found = None
     for ev in events:
+        if (ev.get("type") == PHASE_EVENT
+                and ev.get("phase") == PLANNING_PHASE):
+            found = None                       # a new plan: a new instance
+            continue
         if ev.get("type") != TASK_EVENT or ev.get("taskId") != task_id:
             continue
         if not ev.get("oldStatus"):

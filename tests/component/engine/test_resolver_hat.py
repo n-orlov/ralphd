@@ -911,3 +911,189 @@ def test_a_same_second_ruling_without_sub_second_stamps_is_not_carried(
 def test_the_resolver_prompt_text_says_a_ruling_is_authority():
     text = _prompt_text()
     assert "operator ruling is authority, not a question" in text.lower()
+
+
+# -- B.6: a same-approach replan starts new task instances ----------------------
+#
+# The uncharged graph-fault replan keeps the approach number, and the engine's
+# own diff logs a reused id's move into the new plan as `failed -> pending`,
+# never as a creation. These nodes drive that real path -- the engine's task
+# diff, `_step_replan` and `_step_planning` with a scripted planning hat --
+# on a fake clock, so the events read are the ones the engine writes.
+
+def _plan_ok(text: str) -> IterationResult:
+    r = IterationResult(exit_code=0)
+    r.final_text = text
+    r.duration_s = 5.0
+    r.usage = {"input": 10, "output": 5, "totalTokens": 15}
+    return r
+
+
+def _replanning_hat(sup, prompt=""):
+    """The replacement plan: 001 again, and a DIFFERENT task under the reused
+    id 003, which waits on 001."""
+    state.atomic_write_json(sup.run.root / "plan-proposal.json", {
+        "version": 1, "tasks": [
+            {"id": "001", "title": "prerequisite, replanned",
+             "successCriteria": "the prerequisite holds"},
+            {"id": "003", "title": "a different task under a reused id",
+             "successCriteria": "the new dependent works",
+             "dependsOn": ["001"]}]})
+    return _plan_ok("planned\n" + json.dumps(
+        {"proposal_path": "plan-proposal.json", "summary": "replanned"}))
+
+
+def _set_statuses(sup, **statuses) -> None:
+    """Move tasks the way any writer does -- write the plan -- and let the
+    engine's own end-of-iteration diff log the moves."""
+    doc = sup.run.read_tasks()
+    for task in doc["tasks"]:
+        if task["id"] in statuses:
+            task["status"] = statuses[task["id"]]
+    sup.run.write_tasks(doc)
+    sup._emit_task_changes()
+
+
+def _replanned_supervisor(tmp_path, clock):
+    """Approach 1's first plan fails 003, then a graph fault replans approach 1
+    uncharged and the new plan reuses id 003 for a task that is pending behind
+    a failed 001 (the verify probe)."""
+    sup = make_supervisor(
+        tmp_path / "run", run_id="resolver-hat", workspace="workspace",
+        approach=1, iterations_used=1, iterations=40, vigilant=False,
+        status={"state": "running"},
+        tasks=[{"id": "001", "title": "prerequisite", "status": "pending",
+                "successCriteria": "the prerequisite holds"},
+               {"id": "003", "title": "the first plan's 003", "status": "pending",
+                "successCriteria": "the old task works"},
+               {"id": "004", "title": "broken edge", "status": "pending",
+                "successCriteria": "x", "dependsOn": ["ghost"]}])
+    attach_runner(sup, ScriptedRunner({"planning": [_replanning_hat]}))
+    clock.at(0)
+    sup._emit_task_changes()
+    clock.at(60)
+    _set_statuses(sup, **{"003": "failed"})          # the OLD instance fails
+    return sup
+
+
+def _replan_same_approach(sup, clock) -> None:
+    clock.at(600)
+    sup._advance("worker", "replan", "unschedulable_task_graph")
+    assert sup._step_replan() == (
+        "advance", "planning", "graph_fault_excluded_from_charge")
+    asyncio.run(sup._step_planning(skip_planning=False))
+    assert sup._approach == 1
+    clock.at(660)
+    sup._emit_task_changes()                         # the next finalisation's diff
+    moves = [(e.get("oldStatus"), e.get("newStatus"), e.get("approach"))
+             for e in state.read_events(sup.run.root, types=("task",))
+             if e.get("taskId") == "003"]
+    # the engine's own record of the reused id: no creation event, one approach
+    assert moves[-1] == ("failed", "pending", 1), moves
+
+
+def _ruling(clock, at: float, task_id: str, text: str) -> str:
+    from ralphd.engine import loop as loop_mod
+    clock.at(at)
+    return state.write_amendment(loop_mod.CONFIG_DIR, task_id, text, approach=1)
+
+
+_SUCCESSOR_EDIT = {"operations": [{"op": "task-insert", "task": {
+    "id": "003b", "title": "successor", "successCriteria": "my own words",
+    "supersedes": ["003"]}}]}
+
+
+def test_a_same_approach_replan_gives_a_reused_ids_old_failure_no_authority(
+        tmp_path, config_dir, sub_second_clock):
+    """The verify probe, on the engine's own events: the new 003 never failed,
+    so neither a ruling recorded after the old 003's failure before the replan
+    nor one recorded after the replan is authority -- not in the prompt and
+    not in the engine's check, which demands nothing of a successor."""
+    clock = sub_second_clock
+    sup = _replanned_supervisor(tmp_path, clock)
+    _ruling(clock, 120, "003", "ruled on the old 003, before the replan")
+    _replan_same_approach(sup, clock)
+    clock.at(700)
+    _set_statuses(sup, **{"001": "failed"})
+    _ruling(clock, 760, "003", "ruled after the replan, nothing failed since")
+    blocked, dead = sup._unreachable_task_ids(sup.run.read_tasks())
+    assert (blocked, dead) == (["003"], ["001"])
+    events = state.read_events(sup.run.root, types=resolver.CONTEXT_EVENT_TYPES)
+    assert resolver.failure_ts(events, "003", 1) is None
+    prompt = sup._resolver_prompt("unreachable", blocked + dead)
+    text = _section(prompt, "### Task 003")
+    assert "operator ruling covering" not in text
+    assert "ruled on the old 003" not in text and "ruled after the replan" not in text
+    covering = sup._covering_amendments(blocked + dead)
+    assert covering == {}
+    assert resolver.amendment_backing(
+        _SUCCESSOR_EDIT, covering, sup.run.read_tasks())[1] == []
+
+
+def test_a_resumed_process_reads_the_same_plan_boundary_from_the_log(
+        tmp_path, config_dir, sub_second_clock):
+    """The boundary is the logged planning pass, not process memory: a fresh
+    supervisor over the same run dir gives the stale ruling no authority."""
+    clock = sub_second_clock
+    sup = _replanned_supervisor(tmp_path, clock)
+    _ruling(clock, 120, "003", "ruled on the old 003")
+    _replan_same_approach(sup, clock)
+    _set_statuses(sup, **{"001": "failed"})
+    again = make_supervisor(sup.run.root, run_id="resolver-hat",
+                            workspace="workspace", approach=1)
+    assert again._covering_amendments(["001", "003"]) == {}
+    text = _section(again._resolver_prompt("unreachable", ["001", "003"]),
+                    "### Task 003")
+    assert "ruled on the old 003" not in text
+
+
+def test_a_reused_id_that_fails_after_the_replan_is_covered_by_the_latest_later_ruling(
+        tmp_path, config_dir, sub_second_clock):
+    """Positive control in the same approach: the new 003 fails after the
+    replan; of the rulings on it, only those recorded after THAT failure are
+    eligible, the latest of them is the one shown and enforced, and the ones
+    recorded after the old instance's failure (before and after the replan)
+    are not."""
+    clock = sub_second_clock
+    sup = _replanned_supervisor(tmp_path, clock)
+    _ruling(clock, 120, "003", "ruled on the old 003, before the replan")
+    _replan_same_approach(sup, clock)
+    _ruling(clock, 700, "003", "ruled after the replan, before the failure")
+    clock.at(800)
+    _set_statuses(sup, **{"001": "failed", "003": "failed"})
+    _ruling(clock, 860, "003", "older ruling after the new failure")
+    latest = _ruling(clock, 900, "003", "latest ruling after the new failure")
+    prompt = sup._resolver_prompt("validation_exhausted", ["001", "003"])
+    text = _section(prompt, "### Task 003")
+    assert "latest ruling after the new failure" in text and latest in text
+    for stale in ("ruled on the old 003", "before the failure", "older ruling"):
+        assert stale not in text
+    covering = sup._covering_amendments(["001", "003"])
+    assert sorted(covering) == ["003"] and covering["003"]["file"] == latest
+    errors = resolver.amendment_backing(
+        _SUCCESSOR_EDIT, covering, sup.run.read_tasks())[1]
+    assert errors and "003" in errors[0]
+    carried = {"operations": [{"op": "task-insert", "task": {
+        **_SUCCESSOR_EDIT["operations"][0]["task"],
+        "successCriteria": "latest ruling after the new failure"}}]}
+    assert resolver.amendment_backing(
+        carried, covering, sup.run.read_tasks())[1] == []
+
+
+def test_an_unstamped_log_still_ends_an_instance_at_the_planning_pass():
+    """A 0.41 log carries no approach stamp on its `task` events; the planning
+    pass between the two plans still ends the old instance, and a failure
+    after it is still found."""
+    events = [
+        {"type": "task", "taskId": "003", "oldStatus": "pending",
+         "newStatus": "failed", "ts": "2026-01-01T10:00:00Z"},
+        {"type": "phase", "phase": "planning", "approach": 1,
+         "ts": "2026-01-01T10:05:00Z"},
+        {"type": "task", "taskId": "003", "oldStatus": "failed",
+         "newStatus": "pending", "ts": "2026-01-01T10:06:00Z"}]
+    assert resolver.failure_ts(events, "003", 1) is None
+    events.append({"type": "phase", "phase": "worker", "approach": 1,
+                   "ts": "2026-01-01T10:07:00Z"})
+    events.append({"type": "task", "taskId": "003", "oldStatus": "pending",
+                   "newStatus": "failed", "ts": "2026-01-01T10:08:00Z"})
+    assert resolver.failure_ts(events, "003", 1) == "2026-01-01T10:08:00Z"

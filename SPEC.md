@@ -2873,7 +2873,9 @@ that event existed shows the task's latest `validationNotes`); for a task the op
 has ruled on, the latest replacement ruling covering it (v0.42 B.6: the newest
 `state.amendment_entries` entry for that `taskId`, mode `replace` or an applied
 `reopen`, stamped with this approach or with none, recorded after the task's latest
-move to `failed` in this approach (a `failed` move stamped with another approach, or one
+move to `failed` in this approach (a `failed` move stamped with another approach, one
+that predates the latest planning pass (`phase: planning`, the same approach's uncharged
+graph-fault replan included, whose plan logs a reused id as `failed -> pending`), or one
 that predates the latest event that created the id anew, is another task instance's
 failure and confers no authority); an entry from another approach or from before the failure is not
 carried. "After" is decided by the sub-second `tsEpoch` both the amendment header and

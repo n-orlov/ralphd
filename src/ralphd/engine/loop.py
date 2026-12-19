@@ -21210,8 +21210,7 @@ class LoopSupervisor:
         tasks_doc = self.run.read_tasks()
         tasks = tasks_doc.get("tasks") or []
         events = state.read_events(
-            self.run.root,
-            types=(resolver_mod.TASK_EVENT, resolver_mod.REJECTED_EVENT))
+            self.run.root, types=resolver_mod.CONTEXT_EVENT_TYPES)
         open_petitions = petitions.open_unconfirmed_petitions(
             self.workspace, self.run, contract_text=self._contract_text(),
             tasks=tasks)
@@ -21230,8 +21229,7 @@ class LoopSupervisor:
         sections use, so the check below judges against what the resolver was
         shown."""
         events = state.read_events(
-            self.run.root,
-            types=(resolver_mod.TASK_EVENT, resolver_mod.REJECTED_EVENT))
+            self.run.root, types=resolver_mod.CONTEXT_EVENT_TYPES)
         return resolver_mod.covering_amendments(
             task_ids, events, state.amendment_entries(CONFIG_DIR),
             self._approach, state.reopen_applied_files(self.run.root))
