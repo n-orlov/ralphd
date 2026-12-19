@@ -220,13 +220,20 @@ async def test_manual_retry_now_during_real_backoff_still_dispatches_a_second_ch
     sup = _supervisor(tmp_path, infra_retry_backoff_s=[_BACKOFF_BOUND_S],
                       infra_outage_budget_s=1000.0)
     calls = _rig_real_backoff(sup, [_infra_result(), _infra_result()])
+    wakes: list[tuple[float, bool]] = []
+    real_wait = sup._wait_out_backoff
+
+    async def _recording_wait(backoff):
+        result = await real_wait(backoff)
+        wakes.append(result)
+        return result
+    sup._wait_out_backoff = _recording_wait  # type: ignore[method-assign]
 
     async def _retry_soon():
         await _wait_until_parked(sup)
         assert sup.retry_now() is True
 
-    started = time.monotonic()
-    # `run_iteration` itself does NOT return within 5s here -- the second
+    # `run_iteration` itself does NOT return here -- the second
     # attempt is infra-classified too, so the wrapper sits out a fresh 30s
     # backoff after it, unwoken this time. Only the SECOND DISPATCH itself
     # (the thing this contrast is proving `retry_now` still does) is bounded.
@@ -236,9 +243,10 @@ async def test_manual_retry_now_during_real_backoff_still_dispatches_a_second_ch
         if len(calls) >= 2:
             break
         await asyncio.sleep(0.005)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 5.0
+    # The first wait ended on the retry-now wake branch (not its 30s timer):
+    # that, not a wall-time cutoff, is the proof the long backoff was cut short.
+    assert wakes and wakes[0][1] is True and wakes[0][0] < _BACKOFF_BOUND_S, wakes
     assert calls == ["worker", "worker"], (
         "a manual retry must still dispatch a fresh attempt: "
         f"{calls}")

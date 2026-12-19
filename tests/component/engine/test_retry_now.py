@@ -19,6 +19,7 @@ import httpx
 import pytest
 from tests.component.engine.test_infra_retry_schedule import INFRA_ERROR, _infra_result, _ok_result
 
+from ralphd.engine import loop as loop_module
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
@@ -39,6 +40,29 @@ _supervisor = supervisor_factory(run_id="unit", status={"state": "running", "hea
                                  "infraWait": None}, infra_retry_backoff_s=[LONG_BACKOFF,
                                  LONG_BACKOFF + 10.0], infra_retry_backoff_max_s=300.0,
                                  infra_outage_budget_s=1000.0, no_backoff=False, real_sleep=True)
+
+
+class SkewedClock:
+    """A deterministic `time` stand-in for the supervisor module: the real
+    clock plus an explicit skew the test advances. `asyncio` keeps its own
+    clock, so the wait is still the production race; only the seconds the
+    supervisor *measures* are made exact -- no test bound depends on how
+    fast the host ran."""
+
+    def __init__(self) -> None:
+        self.skew = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.skew
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def _skewed_clock(monkeypatch) -> SkewedClock:
+    clock = SkewedClock()
+    monkeypatch.setattr(loop_module, "time", clock)
+    return clock
 
 
 def _feed(sup: LoopSupervisor, results: list[IterationResult]) -> list[str]:
@@ -130,26 +154,45 @@ async def test_post_retry_cuts_a_long_backoff_short(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_post_retry_resets_the_outage_budget_episode_clock(tmp_path):
+@pytest.mark.parametrize("measured_s", [0.0, 3.0, 7.5])
+async def test_post_retry_resets_the_outage_budget_episode_clock(tmp_path, monkeypatch,
+                                                                 measured_s):
+    """The episode clock restarts on a manual retry whatever the wait measured;
+    the seconds booked are the wait's own returned seconds (an exact fake-clock
+    figure), never judged against a wall-time cutoff."""
     sup = _supervisor(tmp_path)
     _feed(sup, [_infra_result(), _infra_result(), _ok_result()])
-    started = _instrument_waits(sup)
+    clock = _skewed_clock(monkeypatch)
+    wakes: list[tuple[float, bool]] = []
+    started = _instrument_waits(sup, wakes)
 
     async with _client(sup) as client:
         task = asyncio.ensure_future(sup.run_iteration("worker"))
-        await _retry_when_waiting(client, sup, started, times=2)
+        for n in (1, 2):
+            while not (len(started) >= n and sup._infra_waiting):
+                await asyncio.sleep(0.01)
+            clock.skew += measured_s  # the fake clock moves while the wait is parked
+            assert (await client.post("/retry")).status_code == 200
         await asyncio.wait_for(task, timeout=10)
 
+    # Both waits returned on the retry wake branch: neither long backoff was slept.
+    assert [woken for _, woken in wakes] == [True, True], wakes
     # Attempt 2 opened with a *zeroed* cumulative wait even though attempt 1
     # really did wait: the manual retry restarted the outage budget.
     assert [ev["waitedS"] for ev in _events(sup.run, "infra_retry")] == [0.0, 0.0]
-    # ... while the seconds actually waited are still booked honestly, and
-    # only those seconds (not the 30s backoff that was cut short).
+    # The seconds booked are exactly the observed waits (each at least the
+    # fake-clock advance, never the 30s backoff that was cut short) ...
+    observed = [waited for waited, _ in wakes]
+    assert all(measured_s <= w < LONG_BACKOFF for w in observed), observed
     total = json.loads((sup.run.root / "status.json").read_text())["infraWaitTotalS"]
-    assert 0.0 < total < 5.0, total
     waits = [ev["waitedS"] for ev in _events(sup.run, "deadline_extended")]
-    assert len(waits) == 2 and all(0.0 <= w < 5.0 for w in waits), waits
-    assert abs(sum(waits) - total) < 0.01
+    assert waits == pytest.approx(observed, abs=0.001)
+    assert total == pytest.approx(sum(observed), abs=0.002)
+    assert total >= 2 * measured_s
+    if measured_s * 2 > 5.0:
+        # correctly woken waits may add up to more than five seconds
+        assert total > 5.0
+    assert sup._infra_wait_total_s == pytest.approx(sum(observed), abs=0.002)
 
 
 @pytest.mark.asyncio
@@ -209,12 +252,13 @@ def _rate_limited_result(resets_at: float) -> IterationResult:
 
 
 @pytest.mark.asyncio
-async def test_post_retry_wakes_a_rate_limit_wait(tmp_path):
+async def test_post_retry_wakes_a_rate_limit_wait(tmp_path, monkeypatch):
     """v0.30 F.2: `retry_now()` accepts a rate-limit wait too. A real 30 s
     wait (reset 30 s away, no jitter) ends at once on POST /retry, the same
     work re-runs, and the event names the rate-limit wait."""
     sup = _supervisor(tmp_path)
     sup._rate_limit_jitter_s = lambda: 0.0  # type: ignore[method-assign]
+    clock = _skewed_clock(monkeypatch)
     calls = _feed(sup, [_rate_limited_result(time.time() + LONG_BACKOFF),
                         _ok_result()])
     wakes: list[tuple[float, bool]] = []
@@ -227,6 +271,7 @@ async def test_post_retry_wakes_a_rate_limit_wait(tmp_path):
             assert time.monotonic() < deadline, "the rate-limit wait never started"
             await asyncio.sleep(0.01)
         assert started[0] > LONG_BACKOFF - 5.0
+        clock.skew += 6.0  # a correctly woken wait of more than five seconds
         resp = await client.post("/retry")
         result = await asyncio.wait_for(task, timeout=10)
 
@@ -247,5 +292,7 @@ async def test_post_retry_wakes_a_rate_limit_wait(tmp_path):
     waited = _events(sup.run, "deadline_extended")[0]
     assert waited["reason"] == "rate limit wait"
     assert waited["waitedS"] == pytest.approx(wakes[0][0], abs=0.01)
+    assert 6.0 <= wakes[0][0] < started[0], \
+        "the wake booked the observed (fake-clock) seconds, not the full reset"
     # the infra outage clock was never involved
     assert _events(sup.run, "infra_retry") == []
