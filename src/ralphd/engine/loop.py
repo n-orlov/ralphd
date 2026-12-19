@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import dataclasses
 import hashlib
 import json
@@ -12332,7 +12331,7 @@ class LoopSupervisor:
         if self._gate_validated_findings is _GATE_READBACK_UNSET:
             items = self._gate_findings_readable()
         else:
-            items = copy.deepcopy(self._gate_validated_findings)
+            items = findings.copy_json_value(self._gate_validated_findings)
         if items is None or transitions.review_cured_when_errors(items):
             # A curable blocking finding with no usable `cured_when` is a
             # contract violation (`_verdict_gate_read_reply` re-asks over
@@ -12477,7 +12476,7 @@ class LoopSupervisor:
             log.warning("verdict_gate re-ask findings not written: %s", exc)
         else:
             if received is not None:
-                received.append(copy.deepcopy(items))
+                received.append(findings.copy_json_value(items))
         return json.dumps(corrected), usage
 
     def _gate_rejection_signature(
@@ -13166,7 +13165,7 @@ class LoopSupervisor:
         def judge(readback: object) -> None:
             channel["judged"] = (
                 None if self._gate_channel_errors(channel, readback=readback)
-                else copy.deepcopy(readback))
+                else findings.copy_json_value(readback))
 
         def validate(payload: dict) -> list[str]:
             validated["items"] = _GATE_READBACK_UNSET
@@ -13187,7 +13186,7 @@ class LoopSupervisor:
                 channel["open"] = True
                 channel["judged"] = None
             else:
-                validated["items"] = copy.deepcopy(readback)
+                validated["items"] = findings.copy_json_value(readback)
             return errors
 
         if isinstance(parsed, dict) and not contracts.validate_payload("verdict_gate", parsed):
@@ -13247,7 +13246,7 @@ class LoopSupervisor:
                 if judged is not None:
                     # repaired, though no verdict line was: the list judged
                     # repaired is the one any later reading gets
-                    self._gate_validated_findings = copy.deepcopy(judged)
+                    self._gate_validated_findings = findings.copy_json_value(judged)
             all_empty = all(not r.strip() for r in replies)
             return False, None, "empty_reply" if all_empty else None
         payload = enforcement.payload

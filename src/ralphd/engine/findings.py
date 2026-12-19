@@ -254,19 +254,51 @@ def same_json_value(left: Any, right: Any) -> bool:
     list that was written": it calls `True == 1`, `False == 0` and `1 == 1.0`
     equal, so a read-back whose boolean became a number (or the other way)
     would pass as unchanged. A JSON boolean is never a number here, and a
-    list or object compares element by element with the same rule."""
-    if isinstance(left, bool) or isinstance(right, bool):
-        return (isinstance(left, bool) and isinstance(right, bool)
-                and left is right)
-    if isinstance(left, dict) and isinstance(right, dict):
-        return (left.keys() == right.keys()
-                and all(same_json_value(left[k], right[k]) for k in left))
-    if isinstance(left, list) and isinstance(right, list):
-        return (len(left) == len(right)
-                and all(same_json_value(a, b) for a, b in zip(left, right)))
-    if type(left) is not type(right):
-        return False
-    return left == right
+    list or object compares element by element with the same rule.
+
+    Walked with an explicit stack, never by recursion: a value the JSON
+    sidecar reader and writer accept (nested lists up to the interpreter's
+    own parser limit) must also be comparable, so the comparison imposes no
+    lower nesting limit of its own."""
+    stack: list[tuple[Any, Any]] = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        if isinstance(a, bool) or isinstance(b, bool):
+            if not (isinstance(a, bool) and isinstance(b, bool) and a is b):
+                return False
+        elif isinstance(a, dict) and isinstance(b, dict):
+            if a.keys() != b.keys():
+                return False
+            stack.extend((a[k], b[k]) for k in a)
+        elif isinstance(a, list) and isinstance(b, list):
+            if len(a) != len(b):
+                return False
+            stack.extend(zip(a, b))
+        elif type(a) is not type(b) or a != b:
+            return False
+    return True
+
+
+def copy_json_value(value: Any) -> Any:
+    """A deep copy of a decoded JSON value (dicts, lists, scalars). Built
+    with an explicit stack, never by recursion, so it handles every nesting
+    depth the JSON sidecar reader and writer accept -- `copy.deepcopy`
+    recurses in Python frames and gives up well before they do."""
+    holder: list[Any] = [None]
+    stack: list[tuple[Any, Any, Any]] = [(value, holder, 0)]
+    while stack:
+        src, dest, key = stack.pop()
+        if isinstance(src, dict):
+            clone: Any = {}
+            dest[key] = clone
+            stack.extend((v, clone, k) for k, v in src.items())
+        elif isinstance(src, list):
+            clone = [None] * len(src)
+            dest[key] = clone
+            stack.extend((v, clone, i) for i, v in enumerate(src))
+        else:
+            dest[key] = src
+    return holder[0]
 
 
 def write_findings_json(path: Path, findings: list[dict]) -> None:
