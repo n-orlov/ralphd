@@ -82,7 +82,10 @@ Design invariants:
   And a `"plan_complete"` verdict, valid only when no task was assigned this
   iteration, is honoured only after the engine has cross-checked the plan it
   just re-read: any task not `completed`/`skipped` refuses it and the worker loop
-  keeps going (SPEC §4.3). Narration never decides; the record does.
+  keeps going (SPEC §4.3), except that a plan whose only blockers are
+  unsettled `petitioned` tasks goes to final review for a ruling (the
+  stagnation guard hands it over the same way, and review cannot say VERIFIED
+  without a disposition of every one). Narration never decides; the record does.
 - **One task per worker iteration.** Checkpointing, steering application, and
   vigilant verification all key off iteration boundaries; a worker that batches
   several tasks into one iteration silently bypasses all three. The worker

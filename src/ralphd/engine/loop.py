@@ -9882,7 +9882,9 @@ class LoopSupervisor:
             return [f"verdict 'plan_complete' is only valid when no task "
                     f"was assigned this iteration; task {assigned_task_id!r} "
                     "was assigned"]
-        outstanding = self._outstanding_for_completion(tasks_doc)
+        # PRD v0.42 requirement B.1: an unsettled petition alone does not
+        # refuse the claim -- the plan goes to final review for a ruling.
+        outstanding = self._review_ready_blockers(tasks_doc)
         if outstanding:
             names = ", ".join(
                 f"{t.get('id', '?')} ({t.get('status', 'unknown')})"
@@ -15076,7 +15078,7 @@ class LoopSupervisor:
                 # same check that branch cross-checks its own claim
                 # against; here it is the sole decision, made directly
                 # from state.
-                if not self._outstanding_for_completion(tasks_after):
+                if not self._review_ready_blockers(tasks_after):
                     verdict_ready = True
                     guard_ready = "verdict_ready"
                     self.run.emit("signal", signal="COMPLETE")
@@ -15334,6 +15336,25 @@ class LoopSupervisor:
                         f"and {len(blocked)} failed: {names}; routing to "
                         "review for a verdict rather than stagnating "
                         "(task 024, #33)"))
+                verdict_ready = True
+                guard_ready = "blocked_with_failures"
+                break
+            leftover = self._leftover_petitions(tasks_after) if stagnant else []
+            if leftover:
+                # PRD v0.42 requirement B.1: a plan finished but for
+                # unsettled petitions has nothing a worker iteration can
+                # do -- only review can rule on a petition -- so a
+                # no-progress streak on it hands the plan to review instead
+                # of failing the approach and replanning finished work.
+                names = ", ".join(
+                    f"{t['id']} ({t.get('status')})" for t in leftover)
+                self.run.emit(
+                    "log", level="warning",
+                    message=(
+                        "no task left for a worker iteration to act on and "
+                        f"{len(leftover)} petition(s) unsettled: {names}; "
+                        "routing to review for a ruling rather than "
+                        "stagnating (PRD v0.42 requirement B.1)"))
                 verdict_ready = True
                 guard_ready = "blocked_with_failures"
                 break
@@ -15971,6 +15992,10 @@ class LoopSupervisor:
             parsed = json.loads(last_nonblank_line(result.final_text))
         except (json.JSONDecodeError, TypeError):
             parsed = None
+        # PRD v0.42 requirement B.1: taken BEFORE this verdict's own
+        # adjudications settle or fail the petitioned tasks they name.
+        outstanding_petitions = self._review_outstanding_petition_obligations(
+            mid_run)
         if isinstance(parsed, dict):
             petitions.record_confirmed_adjudications(
                 self.run, parsed.get("petition_adjudications"))
@@ -16002,7 +16027,9 @@ class LoopSupervisor:
                 or transitions.review_verdict_findings_errors(
                     payload, findings_list)
                 or transitions.review_cured_when_errors(findings_list)
-                or transitions.review_remedy_errors(payload))
+                or transitions.review_remedy_errors(payload)
+                or transitions.review_petition_disposition_errors(
+                    payload, outstanding_petitions))
         else:
             payload = None
             contract_errors = [
@@ -16251,6 +16278,8 @@ class LoopSupervisor:
         # rule downgrades never enters (or exhausts) this ladder.
         findings_list, channel_errors = self._review_findings_channel(
             mid_run=mid_run)
+        outstanding_petitions = self._review_outstanding_petition_obligations(
+            mid_run)
         try:
             parsed = json.loads(last_nonblank_line(result.final_text))
         except (json.JSONDecodeError, TypeError):
@@ -16390,7 +16419,9 @@ class LoopSupervisor:
             if not (channel_errors or transitions.review_verdict_findings_errors(
                     parsed, findings_list)
                     or transitions.review_cured_when_errors(findings_list)
-                    or transitions.review_remedy_errors(parsed)):
+                    or transitions.review_remedy_errors(parsed)
+                    or transitions.review_petition_disposition_errors(
+                        parsed, outstanding_petitions)):
                 return result
 
         def extra_validate(payload: dict) -> list[str]:
@@ -16405,7 +16436,9 @@ class LoopSupervisor:
                     or transitions.review_verdict_findings_errors(
                         payload, fresh)
                     or transitions.review_cured_when_errors(fresh)
-                    or transitions.review_remedy_errors(payload))
+                    or transitions.review_remedy_errors(payload)
+                    or transitions.review_petition_disposition_errors(
+                        payload, outstanding_petitions))
 
         first_attempt_text = last_nonblank_line(result.final_text)
         event_loop = asyncio.get_running_loop()
@@ -16962,7 +16995,7 @@ class LoopSupervisor:
         site that positively knows review itself never rendered a verdict.
         """
         tasks_doc = self.run.read_tasks()
-        if self._outstanding_for_completion(tasks_doc):
+        if self._review_ready_blockers(tasks_doc):
             return {}
         complete_events = [
             ev for ev in state.read_events(self.run.root, types={"signal"})
@@ -21345,6 +21378,84 @@ class LoopSupervisor:
                 outstanding.append(t)
         return outstanding
 
+    def _review_ready_blockers(self, tasks_doc: dict) -> list[dict]:
+        """PRD v0.42 requirement B.1: what stands between a plan and the
+        final review, in plan order -- `_outstanding_for_completion` less
+        the unsettled `petitioned` tasks. A leftover petition is not a
+        reason to withhold review: review rules on it (`CONFIRMED` or
+        `REFUTED`) and cannot VERIFY the run without disposing of every
+        one (`transitions.review_petition_disposition_errors`). Anything
+        else outstanding (a pending, in-progress, validation-failed or
+        `failed` task) still keeps the plan from being ready."""
+        return [t for t in self._outstanding_for_completion(tasks_doc)
+                if t.get("status") != state.TASK_STATUS_PETITIONED]
+
+    def _leftover_petitions(self, tasks_doc: dict) -> list[dict]:
+        """PRD v0.42 requirement B.1: the unsettled `petitioned` tasks of a
+        plan that is otherwise ready for review -- nothing actionable, no
+        `failed` task, no earlier plan phase's gate still open -- in plan
+        order. Empty in every other case (including a plan with no
+        petitioned task at all), so a caller can use the list itself as the
+        'finished but for petitions' test."""
+        tasks = tasks_doc.get("tasks") or []
+        if not tasks or any(task_is_actionable(t) for t in tasks):
+            return []
+        if self._review_ready_blockers(tasks_doc):
+            return []
+        gate = state.earliest_open_phase_id(tasks_doc)
+        if gate is not None and gate != state.last_phase_id(tasks_doc):
+            return []
+        return [t for t in self._outstanding_for_completion(tasks_doc)
+                if t.get("status") == state.TASK_STATUS_PETITIONED]
+
+    def _review_outstanding_petition_obligations(
+            self, mid_run: bool = False) -> list[str]:
+        """The obligation of every unsettled `petitioned` task a run-ending
+        review must dispose of before it may say VERIFIED (PRD v0.42
+        requirement B.1): those of a plan whose only blockers are petitions
+        (`_leftover_petitions`) -- a petition-held plan with work still
+        pending behind it is the hold's business, not this gate's. Empty for
+        the mid-run adjudication episode (its verdict has no terminal
+        effect) and for a phase-scoped review (the plan is not finished). Read
+        from the plan as it stands NOW, so a caller must take it before
+        applying the verdict's own adjudications."""
+        if mid_run or self._phase_review_scope is not None:
+            return []
+        return [petitions.task_petition_obligation(t)
+                for t in self._leftover_petitions(self.run.read_tasks())]
+
+    def _leftover_petitions_review_context(self) -> str:
+        """PRD v0.42 requirement B.1: the review prompt's list of every
+        outstanding petition of a run-ending review, one entry per unsettled
+        `petitioned` task, with the instruction to rule on each. '' when none
+        is outstanding (the common case) and for a phase-scoped review."""
+        obligations = self._review_outstanding_petition_obligations()
+        if not obligations:
+            return ""
+        by_obligation = {
+            petitions.task_petition_obligation(t): t
+            for t in self.run.read_tasks().get("tasks") or []
+            if isinstance(t, dict)}
+        lines = [
+            "\n## Outstanding petitions awaiting your ruling (PRD v0.42 "
+            "requirement B.1)\n",
+            ("Every other task of this plan is settled; the petitioned "
+             "task(s) below are the only thing left. Rule on EACH one in "
+             "your verdict's `petition_adjudications` field -- one entry per "
+             "task naming its obligation exactly as written here, with "
+             "`CONFIRMED` or `REFUTED`. " + petitions.REMEDY_SHAPE_RULE
+             + " A `verified` verdict that leaves any of them without a "
+             "CONFIRMED or REFUTED entry is refused and you are asked "
+             "again.\n")]
+        for obligation in obligations:
+            task = by_obligation.get(obligation) or {}
+            notes = str(task.get("validationNotes") or "").strip()
+            lines.append(
+                f"\n- **Obligation**: {obligation}\n"
+                f"  **Task**: {task.get('id', '?')}\n"
+                f"  **Last verifier notes**: {notes or '(none recorded)'}\n")
+        return "".join(lines)
+
     def _apply_refuted_petition_adjudications(self, adjudications) -> list[str]:
         """Task 010 (requirement C.2, #114): the write-back half of
         `engine.petitions.apply_refuted_petition_adjudications` -- read
@@ -23553,6 +23664,7 @@ class LoopSupervisor:
                 self._operator_amendment_review_context() +
                 self._operator_ruling_review_context() +
                 self._petitions_review_context() +
+                self._leftover_petitions_review_context() +
                 self._adjudicated_petitions_review_context() +
                 self._duplicate_petitions_review_context() +
                 self._petition_adjudications_tamper_context() +

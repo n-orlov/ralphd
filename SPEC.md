@@ -1656,6 +1656,27 @@ this iteration's `assigned_task_id` under `scheduler.select_next_task()`'s
 own priority order, making the claim structurally invalid instead) reaches
 the ordinary ladder exactly as before this task.
 
+**Leftover petitions go to final review (PRD v0.42 requirement B.1).** An
+unsettled `petitioned` task alone does not refuse a `plan_complete` claim: the
+check uses `LoopSupervisor._review_ready_blockers(tasks_doc)`, which is
+`_outstanding_for_completion` less the unsettled petitioned tasks, so the
+claim is honoured (`verdict_ready`) and the plan goes to final review, the one
+hat that can rule on a petition. The same predicate decides the `complete`
+path and the stagnation guard: `_leftover_petitions(tasks_doc)` (nothing
+actionable, no `failed` task, no earlier phase gate open, at least one
+unsettled petitioned task) makes the first no-progress pass route to `review`
+with `blocked_with_failures` instead of running the streak out and failing the
+approach, provided no task is blocked behind a dead one (such a plan is an
+`unreachable` dead end, §4.6, never reviewed). The review prompt lists each outstanding petition
+(`_leftover_petitions_review_context`) and a `verified` verdict is refused on
+review's own contract ladder unless `petition_adjudications` carries a
+`CONFIRMED` or `REFUTED` entry for every one
+(`transitions.review_petition_disposition_errors`, measured against the plan as
+it stood before the verdict's own adjudications applied); a `rejected` verdict,
+the mid-run adjudication episode and a phase-scoped review are not gated.
+Any other outstanding task (pending, in-progress, validation-failed, `failed`)
+keeps the old refusal.
+
 **A closed gate before the last phase refuses `plan_complete` (PRD v0.37
 requirement B.6, #313).** On a plan with `phases`, `_apply_worker_plan_complete_report()`
 also refuses the claim while the open phase (`state.earliest_open_phase_id`) is a

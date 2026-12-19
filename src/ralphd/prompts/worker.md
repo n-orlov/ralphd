@@ -493,9 +493,21 @@ end your reply's last non-blank line with exactly this JSON object:
 The harness cross-checks the claim against `tasks.json` itself before
 honouring it, exactly as it cross-checks every other verdict here — a claim
 reported while a task WAS in fact assigned this iteration, or while any task
-is not `completed`/`validated`/`skipped`, is refused rather than silently
-accepted, and does not end the run. Report it only when the check genuinely
+is not `completed`/`validated`/`skipped` (an unsettled `petitioned` task
+alone excepted, see below), is refused rather than silently accepted, and
+does not end the run. Report it only when the check genuinely
 holds; a false claim wastes the budget on a refusal instead of ending the run.
+
+**Leftover petitions go to final review.** A plan whose ONLY remaining
+blockers are petitioned tasks nobody has ruled on yet (status `petitioned`, no
+CONFIRMED adjudication) is not a plan you can finish and not one to fail: the
+`plan_complete` claim is accepted and the plan goes to final review for a
+ruling, because only review can adjudicate a petition (`CONFIRMED` or
+`REFUTED`), and review cannot say VERIFIED without ruling on every one. The
+stagnation guard does the same for you: a plan whose only blockers are
+leftover petitions is handed to final review when an iteration changes
+nothing, it is never failed as a stalled approach and replanned. Do not edit
+a petitioned task's status yourself to make the plan look finished.
 
 **A refused `plan_complete` is work, not formatting.** If the refusal names
 a task that is not `completed`/`validated`/`skipped`, resolving THAT task

@@ -186,15 +186,24 @@ def test_a_refuted_then_failed_task_still_blocks_plan_complete(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_an_unadjudicated_petitioned_task_blocks_plan_complete(tmp_path):
+def test_an_unadjudicated_petitioned_task_alone_sends_the_plan_to_review(tmp_path):
+    """PRD v0.42 requirement B.1 replaces the old completion refusal (the
+    former `test_an_unadjudicated_petitioned_task_blocks_plan_complete`): a
+    claim on a plan whose only blocker is an unruled petition is accepted and
+    the plan goes to final review, where the petition is ruled on. Any OTHER
+    outstanding task still refuses it, and the petition stays outstanding for
+    completion until a ruling settles it."""
     sup = _supervisor(tmp_path / "run")
     doc = {"version": 1, "tasks": [_task()]}
 
-    errors = sup._apply_worker_plan_complete_report(None, None, doc)
+    assert sup._apply_worker_plan_complete_report(None, None, doc) == []
+    assert [t["id"] for t in sup._leftover_petitions(doc)] == [TASK_ID]
 
-    assert errors
-    assert TASK_ID in errors[0]
-    assert "petitioned" in errors[0]
+    doc["tasks"].append({"id": "009", "title": "still to do",
+                         "status": "pending", "successCriteria": "x"})
+    errors = sup._apply_worker_plan_complete_report(None, None, doc)
+    assert errors and "009" in errors[0]
+    assert TASK_ID not in errors[0]
 
 
 def test_an_unadjudicated_petitioned_task_is_outstanding(tmp_path):
@@ -228,3 +237,29 @@ def test_a_tampered_adjudication_record_is_treated_as_no_confirmation(tmp_path):
     doc = sup.run.read_tasks()
     outstanding = sup._outstanding_for_completion(doc)
     assert [t["id"] for t in outstanding] == [TASK_ID]
+
+
+# ---------------------------------------------------------------------------
+# 4. the built worker prompt states the rule (PRD v0.42 requirement B.1)
+# ---------------------------------------------------------------------------
+
+
+def test_the_built_worker_prompt_says_leftover_petitions_go_to_final_review(tmp_path):
+    """The prompt built for an iteration with NOTHING assigned (the case
+    `plan_complete` is claimed in) says, in its `plan_complete` passage, that a
+    plan whose only blockers are leftover petitions goes to final review for a
+    ruling and is not failed by the stagnation guard."""
+    sup = _supervisor(tmp_path / "run")
+    prompt = " ".join(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(None)).split())
+
+    assert "No task is currently selectable" in prompt
+    passage = prompt.split("**Leftover petitions go to final review.**", 1)[1]
+    passage = passage.split("**A refused `plan_complete` is work", 1)[0]
+    assert "ONLY remaining blockers are petitioned tasks" in passage
+    assert "goes to final review for a ruling" in passage
+    assert "never failed as a stalled approach" in passage
+    assert "stagnation guard" in passage
+    # the passage sits in the completion-signal section, after `plan_complete`
+    head = prompt.split("**Leftover petitions go to final review.**", 1)[0]
+    assert '{"verdict": "plan_complete"}' in head

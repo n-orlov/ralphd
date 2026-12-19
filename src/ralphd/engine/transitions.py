@@ -2854,6 +2854,43 @@ def review_remedy_errors(payload: Any) -> list[str]:
     return errors
 
 
+def review_petition_disposition_errors(
+        payload: Any, outstanding_obligations: Any) -> list[str]:
+    """PRD v0.42 requirement B.1: a `verified` review verdict is earned only
+    with a disposition of EVERY outstanding petition. `outstanding_obligations`
+    is the obligation text of each petitioned task still unsettled when the
+    review was asked (`petitions.task_petition_obligation`); an entry of
+    `payload['petition_adjudications']` that names it with `CONFIRMED` or
+    `REFUTED` disposes of it (the same fuzzy substring match the settling
+    code uses), anything else leaves it undisposed and the verdict is
+    refused on review's own contract ladder with one error per such
+    obligation.
+
+    A `rejected` verdict, a non-dict payload and an empty obligation list
+    are never in violation: the rule only gates a claim of VERIFIED, and
+    the ladder (not this function) decides whether the reviewer is asked
+    again."""
+    if (not isinstance(payload, dict) or payload.get("verdict") != "verified"
+            or not outstanding_obligations):
+        return []
+    adjudicated: set[str] = set()
+    entries = payload.get("petition_adjudications")
+    for item in entries if isinstance(entries, list) else []:
+        if (isinstance(item, dict)
+                and item.get("adjudication") in ("CONFIRMED", "REFUTED")
+                and isinstance(item.get("obligation"), str)):
+            norm = petitions._normalize_obligation(item["obligation"])
+            if norm:
+                adjudicated.add(norm)
+    return [
+        f"petition {obligation!r}: a verified verdict needs a CONFIRMED or "
+        "REFUTED entry for every outstanding petition in "
+        "`petition_adjudications`; this one has none (PRD v0.42 requirement "
+        "B.1)"
+        for obligation in outstanding_obligations
+        if not petitions._obligation_confirmed(obligation, adjudicated)]
+
+
 # ---------------------------------------------------------------------------
 # Task 018 (requirement K, #101): the peer plan-review hat's sibling to
 # `review_report_errors` just above -- a `verdict: "objected"` claim with
