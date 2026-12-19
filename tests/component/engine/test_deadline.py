@@ -1820,16 +1820,30 @@ def test_operator_input_gate_pause_still_parks_normally_in_budget(tmp_path):
     attach_runner(sup, ScriptedRunner({
         "worker": [worker], "review": [review_rejects, review_verifies]}))
 
+    # The pause announces itself: `_emit_run_paused` runs right after the
+    # engine persisted `pauseReason` and cleared the gate, on the loop
+    # thread. Waiting on that announcement replaces a spin on status.json
+    # under the instant sleep, which starved the engine's executor-thread
+    # record writes of the GIL on a busy node (the 10 s guard below fired
+    # at a fixture that takes a tenth of a second).
+    parked = {}
+    emit_paused = sup._emit_run_paused
+
+    def announce_pause(reason):
+        emit_paused(reason)
+        if reason == "operator_input_needed" and "event" in parked:
+            parked["event"].set()
+
+    sup._emit_run_paused = announce_pause
+
     async def _resume_once_paused():
-        for i in range(2000):
-            st = sup.run.read_status()
-            if st.get("pauseReason") == "operator_input_needed":
-                sup.resume()
-                return
-            await asyncio.sleep(0.001)
-        raise AssertionError("the run never reached the operator_input_needed pause")
+        await parked["event"].wait()
+        st = sup.run.read_status()
+        assert st.get("pauseReason") == "operator_input_needed", st
+        sup.resume()
 
     async def _drive():
+        parked["event"] = asyncio.Event()
         results = await asyncio.gather(sup.run_job(), _resume_once_paused())
         return results[0]
 
