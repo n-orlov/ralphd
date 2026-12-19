@@ -3216,6 +3216,120 @@ def apply_task_status_change(run: "RunDir", task_id: str, target_status: str,
     return record
 
 
+PETITION_SUPERSEDED_EVENT = "task.petition_superseded"
+PETITION_SUPERSESSION_SOURCE = "engine-supersession"
+
+
+def validated_successor_of(tasks: list, task_id: str) -> str | None:
+    """v0.42 B.1: the id of the first task, in plan order, that is
+    `validated` and names `task_id` in its own `supersedes` list; `None`
+    when there is none (a successor still pending, in progress or failed
+    does not count, and neither does a task that merely depends on it)."""
+    for t in tasks or []:
+        if (isinstance(t, dict) and t.get("status") == "validated"
+                and t.get("id") not in (None, "", task_id)
+                and isinstance(t.get("supersedes"), list)
+                and task_id in [str(s) for s in t["supersedes"]]):
+            return str(t["id"])
+    return None
+
+
+def petition_supersession_refusal(tasks: list, task_id: str,
+                                  vigilant: bool) -> str | None:
+    """v0.42 B.1: why the engine may not move `task_id` from `petitioned` to
+    `skipped` on its own authority, `None` when it may: the task must exist
+    and be `petitioned`, and a `validated` task must name it in `supersedes`.
+    Without such a successor only the operator exits
+    (`transitions.OPERATOR_TASK_STATUS_EXITS`: `amend --waive`,
+    `--status validated|skipped`, `--reopen`) apply."""
+    task = next((t for t in tasks or [] if isinstance(t, dict)
+                 and t.get("id") == task_id), None)
+    if task is None:
+        return "no matching task"
+    current = task.get("status", "pending")
+    if not transitions.is_legal_task_status_transition(
+            current, "skipped", vigilant, engine_supersession=True) \
+            or current != TASK_STATUS_PETITIONED:
+        return (f"only a petitioned task is skipped by supersession; this "
+                f"task is {current!r}")
+    if validated_successor_of(tasks, task_id) is None:
+        return ("no validated task names it in `supersedes`; only the "
+                "operator exits (`amend --waive`, `--status`, `--reopen`) "
+                "apply")
+    return None
+
+
+def apply_petition_supersession(run: "RunDir", task_id: str,
+                                vigilant: bool) -> dict:
+    """v0.42 B.1: the engine moves the `petitioned` task `task_id` to
+    `skipped` when a `validated` task names it in `supersedes`. The skipped
+    task records that successor (`supersededBy`, and a `notes` line), and
+    every other task whose `dependsOn` names it is re-pointed at the
+    successor (the successor itself just drops the edge), so a dependent is
+    held by neither a dead nor a petitioned task. Emits
+    `task.petition_superseded` (`taskId`, `successor`, `redirected`: the
+    re-pointed task ids). Refused (nothing written, `applied: False`, the
+    reason from `petition_supersession_refusal`) without such a successor.
+    Returns `{"taskId", "applied", "reason", "successor", "redirected"}`."""
+    data = run.read_tasks()
+    tasks = data.get("tasks", [])
+    record = {"taskId": task_id, "applied": False, "reason": "",
+              "successor": None, "redirected": []}
+    refusal = petition_supersession_refusal(tasks, task_id, vigilant)
+    if refusal:
+        record["reason"] = refusal
+        return record
+    successor = validated_successor_of(tasks, task_id)
+    redirected: list[str] = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        deps = t.get("dependsOn")
+        if t.get("id") == task_id or not isinstance(deps, list):
+            continue
+        if task_id not in deps:
+            continue
+        if t.get("id") == successor:
+            new_deps = [d for d in deps if d != task_id]
+        else:
+            new_deps = []
+            for d in deps:
+                swapped = successor if d == task_id else d
+                if swapped not in new_deps:
+                    new_deps.append(swapped)
+        t["dependsOn"] = new_deps
+        redirected.append(str(t.get("id")))
+    task = next(t for t in tasks
+                if isinstance(t, dict) and t.get("id") == task_id)
+    task["status"] = "skipped"
+    task["supersededBy"] = successor
+    task["notes"] = (f"Skipped by the engine: validated task {successor} "
+                     f"supersedes this petitioned task.")
+    run.write_tasks(data)
+    run.emit(PETITION_SUPERSEDED_EVENT, taskId=task_id, successor=successor,
+             redirected=redirected, source=PETITION_SUPERSESSION_SOURCE)
+    record.update(applied=True, successor=successor, redirected=redirected)
+    return record
+
+
+def apply_petition_supersessions(run: "RunDir", vigilant: bool) -> list[dict]:
+    """v0.42 B.1: `apply_petition_supersession` for every `petitioned` task
+    that has a `validated` successor, in plan order. A petitioned task with
+    no successor is left alone and not reported (this runs at every step
+    boundary). Returns the applied records."""
+    tasks = run.read_tasks().get("tasks", [])
+    out = []
+    for t in tasks:
+        if (isinstance(t, dict) and t.get("status") == TASK_STATUS_PETITIONED
+                and t.get("id") not in (None, "")
+                and validated_successor_of(tasks, t["id"]) is not None):
+            record = apply_petition_supersession(run, t["id"], vigilant)
+            if record["applied"]:
+                out.append(record)
+            tasks = run.read_tasks().get("tasks", [])
+    return out
+
+
 def apply_amendment_status_rulings(run: "RunDir", config_root: Path,
                                    vigilant: bool) -> list[dict]:
     """Task 029 (#26, requirement E): the single engine-side applier for an

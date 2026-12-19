@@ -766,3 +766,107 @@ def test_unmatched_form_and_no_remedy_refutations_insert_no_cure(
             for e in read_debt_entries(sup.run.root)]
     assert debt == ([("001", "Say it in the commit message.", "open")]
                     if how == "form" else []), debt
+
+
+# ---------------------------------------------------------------------------
+# v0.42 B.1: the engine skips a petitioned task a validated task supersedes
+# ---------------------------------------------------------------------------
+
+
+def _petition_plan(successor_status: str | None = "validated") -> list[dict]:
+    tasks = [
+        _task("001", "petitioned"),
+        _task("002", "pending", dependsOn=["001"]),
+        _task("004", "pending", dependsOn=["001", "003"]),
+    ]
+    if successor_status is not None:
+        tasks.append(_task("003", successor_status, supersedes=["001"]))
+    return tasks
+
+
+def test_the_engine_skips_a_petition_a_validated_task_supersedes(tmp_path):
+    """`petitioned -> skipped` is taken by the engine itself when a
+    `validated` task names the petitioned one in `supersedes`: the skip
+    records that task, its dependents are re-pointed at it (no duplicate
+    edge) and nothing is left blocked on the petition."""
+    from ralphd.engine import state
+    sup = _supervisor(tmp_path, _petition_plan("validated"))
+
+    applied = sup._apply_petition_supersessions()
+
+    assert [(r["taskId"], r["successor"], r["redirected"])
+            for r in applied] == [("001", "003", ["002", "004"])]
+    tasks = _tasks(sup)
+    assert tasks["001"]["status"] == "skipped"
+    assert tasks["001"]["supersededBy"] == "003"
+    assert tasks["002"]["dependsOn"] == ["003"]
+    assert tasks["004"]["dependsOn"] == ["003"]
+    assert "supersededBy" not in tasks["003"]
+    assert state.task_blocked_by(list(tasks.values())) == {}
+    event, = _events(sup, "task.petition_superseded")
+    assert (event["taskId"], event["successor"], event["redirected"]) == (
+        "001", "003", ["002", "004"])
+    # idempotent: a second boundary changes and emits nothing
+    assert sup._apply_petition_supersessions() == []
+    assert len(_events(sup, "task.petition_superseded")) == 1
+
+
+def test_the_step_boundary_applies_the_petition_supersession(tmp_path,
+                                                             monkeypatch):
+    """The skip rides the boundary every operator ruling rides
+    (`_apply_operator_status_rulings`), so a plan whose successor just
+    validated is unblocked before the scheduler picks."""
+    from ralphd.engine import loop as loop_mod
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", tmp_path / "config")
+    sup = _supervisor(tmp_path, _petition_plan("validated"))
+
+    sup._apply_operator_status_rulings()
+
+    assert _tasks(sup)["001"]["status"] == "skipped"
+    assert _tasks(sup)["002"]["dependsOn"] == ["003"]
+
+
+@pytest.mark.parametrize("successor", [None, "pending", "in-progress",
+                                       "failed", "awaiting-validation"])
+def test_the_engine_skip_is_refused_without_a_validated_successor(
+        tmp_path, successor):
+    """No `validated` task naming the petitioned one: the engine skip is
+    refused with its reason, nothing is written and the dependents stay held
+    by the petition -- only the operator exits apply."""
+    from ralphd.engine import state
+    sup = _supervisor(tmp_path, _petition_plan(successor))
+    before = json.dumps(sup.run.read_tasks(), sort_keys=True)
+
+    record = state.apply_petition_supersession(sup.run, "001", False)
+
+    assert record["applied"] is False
+    assert "operator exits" in record["reason"]
+    assert sup._apply_petition_supersessions() == []
+    assert json.dumps(sup.run.read_tasks(), sort_keys=True) == before
+    assert _tasks(sup)["001"]["status"] == "petitioned"
+    assert not _events(sup, "task.petition_superseded")
+
+
+def test_only_a_petitioned_task_takes_the_engine_skip(tmp_path):
+    """A validated task naming a task that is not `petitioned` in
+    `supersedes` moves nothing (a `failed` donor is the resolver's business),
+    and a hat's own report of `petitioned -> skipped` stays illegal."""
+    from ralphd.engine import state, transitions
+    tasks = _petition_plan("validated")
+    tasks[0]["status"] = "failed"
+    sup = _supervisor(tmp_path, tasks)
+
+    record = state.apply_petition_supersession(sup.run, "001", False)
+
+    assert record["applied"] is False and "'failed'" in record["reason"]
+    assert sup._apply_petition_supersessions() == []
+    assert _tasks(sup)["001"]["status"] == "failed"
+    for vigilant in (False, True):
+        assert not transitions.is_legal_task_status_transition(
+            "petitioned", "skipped", vigilant)
+        assert transitions.is_legal_task_status_transition(
+            "petitioned", "skipped", vigilant, engine_supersession=True)
+        assert not transitions.is_legal_task_status_transition(
+            "petitioned", "validated", vigilant, engine_supersession=True)
+        assert not transitions.is_legal_task_status_transition(
+            "petitioned", "pending", vigilant, engine_supersession=True)

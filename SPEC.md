@@ -1718,6 +1718,22 @@ recorded.
 Any other outstanding task (pending, in-progress, validation-failed, `failed`)
 keeps the old refusal.
 
+**A petition a validated task supersedes is skipped by the engine (PRD v0.42
+requirement B.1).** The engine itself takes the one exit out of `petitioned`
+that needs no operator ruling: `petitioned -> skipped`
+(`transitions.ENGINE_SUPERSESSION_EXITS`, legal only for the engine's own
+`state.apply_petition_supersession`; a hat's report of the move stays refused)
+when a `validated` task names the petitioned task in its `supersedes`. The
+skipped task records that successor (`supersededBy`, and a `notes` line), every
+other task whose `dependsOn` names it is re-pointed at the successor (the
+successor itself just drops the edge), and the event
+`task.petition_superseded` (`taskId`, `successor`, `redirected`) is emitted.
+`LoopSupervisor._apply_petition_supersessions` runs it at the step boundaries
+where operator rulings apply, so it is idempotent. Without a `validated`
+successor (a pending, in-progress or failed one does not count) the skip is
+refused (`state.petition_supersession_refusal`) and only the operator exits
+apply: `amend --waive`, `amend --status validated|skipped`, `amend --reopen`.
+
 **A closed gate before the last phase refuses `plan_complete` (PRD v0.37
 requirement B.6, #313).** On a plan with `phases`, `_apply_worker_plan_complete_report()`
 also refuses the claim while the open phase (`state.earliest_open_phase_id`) is a
@@ -4505,6 +4521,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `amendment.refused` | `file`, `taskId`, `previous`, `status`, `reason` | v0.38 C.2 (#306): the engine refused an operator status ruling (`ralphctl amend <run> <task> --status <s>`) when it applied it -- the task's status moved after the ruling was recorded, so `state.task_status_change_refusal` (the check `ralphctl amend` runs at record time, C.1) now refuses it; `reason` is that check's own text. Emitted once per distinct `(file, previous, status, reason)` (alongside the existing `log` line), and not at all once a ruling for the same task recorded after it has taken effect. `ralphctl amend <run> --list` shows the ruling as `refused: <reason>`, and `ralphctl status` prints one line naming it (`refusedRulings` in `--json`) until a later ruling (by ruling file order) for that task is applied (`amendment_status_applied` or `task.un_reopened` with `source: "operator"`) |
 | `task.reopened` | `taskId`, `previous` (`"failed"` or `"petitioned"`), `status` (`"pending"`), `source` (`"operator"`), `file` (the `--reopen` ruling), `approach`, `oldCriteria`, `newCriteria` | v0.42 B.3: an operator `ralphctl amend <run> <task> --reopen --file <ruling>` took effect; emitted once per ruling file. A reopen of a task in another status is an `amendment.refused` event with `mode: "reopen"` instead |
 | `plan.external_edit_refused` | `message` (names `steer` and `amend --reopen`), `taskIds` (up to 20 ids whose entry differed), `viewReadable` | v0.42 B.3.2: immediately before a plan write refreshed the `tasks.json` view, the view differed from the previous authoritative plan (a host edit); the refresh restored it. Any differing view is reported, whatever its shape (unparseable, `"tasks": null`, unusable ids: `viewReadable` false unless the view is a JSON object; `taskIds` names only what it can). Nothing is emitted for an ordinary refresh. The operator is also notified, best-effort |
+| `task.petition_superseded` | `taskId`, `successor`, `redirected` (ids of the tasks re-pointed from `taskId` to `successor`), `source` (`"engine-supersession"`) | v0.42 B.1: the engine moved the `petitioned` task `taskId` to `skipped` because the `validated` task `successor` names it in `supersedes` (`state.apply_petition_supersession`); the skipped task records `supersededBy`. Emitted once per task; never emitted without a validated successor |
 
 **A run's terminal `state` event is appended before the status.json write
 that makes `state` itself read as terminal (task 006, #169).**

@@ -509,6 +509,13 @@ leftover petitions is handed to final review when an iteration changes
 nothing, it is never failed as a stalled approach and replanned. Do not edit
 a petitioned task's status yourself to make the plan look finished.
 
+A petition that a `validated` task supersedes (the task names it in its
+`supersedes`) is skipped by the engine, which records that task as the
+successor and re-points the petitioned task's dependents at it: you do not
+edit anything for that. Without such a validated successor, only the operator
+exits apply (`amend --waive`, `amend --status validated|skipped`,
+`amend --reopen`): your own report cannot move a petitioned task.
+
 **A refused `plan_complete` is work, not formatting.** If the refusal names
 a task that is not `completed`/`validated`/`skipped`, resolving THAT task
 (through `task_status`, or by finishing it as an ordinary assigned task) is

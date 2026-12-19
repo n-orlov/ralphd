@@ -263,3 +263,24 @@ def test_the_built_worker_prompt_says_leftover_petitions_go_to_final_review(tmp_
     # the passage sits in the completion-signal section, after `plan_complete`
     head = prompt.split("**Leftover petitions go to final review.**", 1)[0]
     assert '{"verdict": "plan_complete"}' in head
+
+
+def test_the_built_worker_prompt_says_a_superseded_petition_is_skipped_by_the_engine(
+        tmp_path):
+    """The `plan_complete` passage of the prompt built for an iteration with
+    nothing assigned says the engine skips a petition a validated task
+    supersedes (recording that task, re-pointing the dependents) and that
+    otherwise only the operator exits apply."""
+    sup = _supervisor(tmp_path / "run")
+    prompt = " ".join(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(None)).split())
+
+    passage = prompt.split("**Leftover petitions go to final review.**", 1)[1]
+    passage = passage.split("**A refused `plan_complete` is work", 1)[0]
+    assert "A petition that a `validated` task supersedes" in passage
+    assert "is skipped by the engine" in passage
+    assert "re-points the petitioned task's dependents" in passage
+    assert "Without such a validated successor, only the operator exits apply" in passage
+    for exit_ in ("amend --waive", "amend --status validated|skipped",
+                  "amend --reopen"):
+        assert exit_ in passage

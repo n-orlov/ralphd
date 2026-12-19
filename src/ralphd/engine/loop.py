@@ -22633,6 +22633,24 @@ class LoopSupervisor:
             f"{', '.join(sorted(ids))}; no `answer` needed"))
         return released
 
+    def _apply_petition_supersessions(self) -> list[dict]:
+        """v0.42 B.1: skip every `petitioned` task that a `validated` task
+        supersedes (`state.apply_petition_supersessions`), recording the
+        successor and re-pointing the dependents, at the same boundaries as
+        the operator rulings. Idempotent: a skipped task is no longer
+        `petitioned`. A task with no such successor is untouched."""
+        try:
+            applied = state.apply_petition_supersessions(
+                self.run, self.cfg.vigilant)
+        except (OSError, json.JSONDecodeError) as exc:
+            self.run.emit("log", message=(
+                "petition supersessions could not be applied: "
+                f"{type(exc).__name__}: {exc}"))
+            return []
+        if applied:
+            self._emit_task_changes()
+        return applied
+
     def _apply_operator_status_rulings(self) -> None:
         """Task 005 (requirement E, #99): the call site of the single
         engine-side task-status applier,
@@ -22746,6 +22764,7 @@ class LoopSupervisor:
         `pending` and releases the park it caused).
         """
         self.apply_operator_reopen_rulings()
+        self._apply_petition_supersessions()
         try:
             results = state.apply_amendment_status_rulings(
                 self.run, CONFIG_DIR, self.cfg.vigilant)
