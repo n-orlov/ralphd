@@ -2382,3 +2382,36 @@ def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cur
     assert "or while a cure task is unfinished" in tech
     assert ("so a task of any origin whose `supersedes` chain reaches a review-cure task of the current cure "
             "pass is outstanding too") in _doc("docs/architecture.md")
+
+
+# Task 027 (retry 2): the no-progress guard is a dead end like the others. Under `dead_end: resolve` the
+# resolver sees it first and its `escalate` reply parks the run (`_handle_dead_end` returns "parked" for
+# any kind), `pause` does not park it (`dead_end.PAUSE_PARKED_KINDS`), and a plan finished but for
+# unsettled petitions goes to final review on its first no-progress pass (`_leftover_petitions`, PRD v0.42
+# B.1), so no routing passage may say the guard never parks or always archives and replans.
+
+def test_no_progress_routing_docs_name_the_resolver_park_and_the_leftover_petition_review():
+    from ralphd.engine import dead_end, transitions
+    from ralphd.engine.loop import LoopSupervisor
+
+    assert dead_end.KIND_STAGNATION not in dead_end.PAUSE_PARKED_KINDS
+    assert callable(LoopSupervisor._leftover_petitions)
+    spec = _doc("SPEC.md")
+    assert "A stagnating approach or a broken task graph never parks the run" not in spec
+    assert ("The run parks only when the resolver's `escalate` reply asks the operator -- the dead-end park "
+            "(`inputQuestion.kind: \"dead_end\"`, `deadEndKind` naming the kind, `no_selectable` and "
+            "`stagnation` included)") in spec
+    assert "| **No progress on a plan finished but for unsettled petitions** (v0.42 B.1)" in spec
+    assert "A resolver `escalate` reply parks instead (above), with nothing archived" in spec
+    tech = _doc("docs/solution-tech-spec.md")
+    assert '"no progress on any approach: archive, approach + 1; none left: exhausted"' not in tech
+    assert ('DeadEnd -->|"the resolver escalates (any kind), nothing resolves an unreachable plan, or pause is '
+            'set (unreachable, validation_exhausted)"| DeadPark') in tech
+    assert ("the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass "
+            "(v0.42 B.1)\"| Review") in tech
+    cli = _doc("docs/cli.md")
+    assert "The no-progress guard never stops a run for an operator" not in cli
+    assert "The no-progress guard stops a run for you only when the resolver's `escalate` reply parks it" in cli
+    note = transitions.guard_condition_note("stagnation_exhausted")
+    assert "neither repaired the plan nor escalated it to the dead-end park" in note
+    assert " ".join(note.split()) in _doc("docs/architecture.md")

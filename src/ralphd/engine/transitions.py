@@ -1072,7 +1072,11 @@ def fallback_guard(state: str) -> str | None:
 GUARD_CONDITION_NOTES: dict[str, str] = {
     "stagnation_exhausted": (
         "fires on EVERY approach that stalls three iterations running, "
-        "progressed or silent, and on a `superseded` parent's split child "
+        "progressed or silent, once the dead-end resolver (v0.41 C, "
+        "`dead_end: resolve`, once per episode) neither repaired the plan "
+        "nor escalated it to the dead-end park, or at once under `pause`; "
+        "never on a plan finished but for unsettled petitions, whose first "
+        "no-progress pass goes to final review instead (v0.42 B.1); and on a `superseded` parent's split child "
         "spending its own `progressBudget` a second time (v0.36 "
         "requirement F.1), and -- from any hat-bearing step, through "
         "`ENGINE_EDGES` where the step declares no edge of its own -- on a "
@@ -1083,7 +1087,9 @@ GUARD_CONDITION_NOTES: dict[str, str] = {
         "approaches`)."),
     "unschedulable_task_graph": (
         "a `dependsOn` cycle or an edge to an id that is not in the plan "
-        "(v0.36 requirement F.2): the first one on an approach replans "
+        "(v0.36 requirement F.2), once the dead-end resolver (v0.41 C, "
+        "`dead_end: resolve`) made no task selectable and did not escalate "
+        "it to the dead-end park: the first one on an approach replans "
         "the SAME approach, uncharged, with the offending edges named in "
         "the planning prompt; a second one on the same approach ends the "
         "run `failed` with `ending: unschedulable_task_graph`."),

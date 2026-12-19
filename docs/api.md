@@ -1559,7 +1559,8 @@ end (v0.41 A) and `flags.deadEndSource` (`default`, `template`, `flag` or
 `stagnation` behave as on 0.40 (the graph-fault replan; archive and replan).
 With `resolve`, every kind goes to the resolver first: a plan edit that makes a
 task selectable (`no_selectable`) or repairs the plan (`stagnation`, once per
-episode) continues the same approach, and only when nothing resolves it do
+episode) continues the same approach, an `escalate` reply parks the run on the
+`dead_end` question above, and only when nothing resolves or escalates it do
 `no_selectable` and `stagnation` take those 0.40 fallbacks. `flags.deadEndResolutions` and
 `flags.deadEndResolutionsPerTask` (`job.yaml` keys `dead_end_resolutions`,
 default 6, and `dead_end_resolutions_per_task`, default 2) are how many times the

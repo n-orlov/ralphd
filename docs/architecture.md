@@ -248,8 +248,8 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 
 Guards whose declared condition is wider than their name (`transitions.GUARD_CONDITION_NOTES`, rendered here so the table states it instead of a reader inferring it):
 
-- `stagnation_exhausted` — fires on EVERY approach that stalls three iterations running, progressed or silent, and on a `superseded` parent's split child spending its own `progressBudget` a second time (v0.36 requirement F.1), and -- from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own -- on a per-approach spend cap spent on an approach that is not the last (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree; with no approach left `replan` holds `exhausted` (`exhaustedBudget: approaches`).
-- `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2): the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one on the same approach ends the run `failed` with `ending: unschedulable_task_graph`.
+- `stagnation_exhausted` — fires on EVERY approach that stalls three iterations running, progressed or silent, once the dead-end resolver (v0.41 C, `dead_end: resolve`, once per episode) neither repaired the plan nor escalated it to the dead-end park, or at once under `pause`; never on a plan finished but for unsettled petitions, whose first no-progress pass goes to final review instead (v0.42 B.1); and on a `superseded` parent's split child spending its own `progressBudget` a second time (v0.36 requirement F.1), and -- from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own -- on a per-approach spend cap spent on an approach that is not the last (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree; with no approach left `replan` holds `exhausted` (`exhaustedBudget: approaches`).
+- `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2), once the dead-end resolver (v0.41 C, `dead_end: resolve`) made no task selectable and did not escalate it to the dead-end park: the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one on the same approach ends the run `failed` with `ending: unschedulable_task_graph`.
 
 <!-- END GENERATED TRANSITION TABLE -->
 
@@ -525,7 +525,12 @@ stateDiagram-v2
 **Stagnation replans on every approach through one declared edge (v0.36
 requirement F.1).** `worker --> replan : stagnation_exhausted` in the
 step-state table and diagram above is the only stagnation edge: a stalled
-approach is archived and replanned on approach + 1 whether or not it
+approach whose no-progress guard the resolver did not resume (no productive
+plan edit under `dead_end: resolve`, once per episode) and did not escalate to
+the dead-end park (`inputQuestion.kind: "dead_end"`, nothing archived), or any
+stalled approach under `pause`, is archived and replanned on approach + 1. A plan finished but for unsettled petitions
+never takes it: its first no-progress pass routes to final review for a ruling
+on the same approach (v0.42 B.1). The edge is taken whether or not the approach
 progressed (a workspace commit somewhere in the approach, or a `superseded`
 task left behind by a forced split), and a `superseded` parent's own split
 child spending its `progressBudget` a second time takes the same edge instead

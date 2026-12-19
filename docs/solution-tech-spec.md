@@ -446,15 +446,16 @@ flowchart TD
     Steer --> Work
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
-    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one"| Review["Whole-result review"]
-    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass)"| DeadEnd["Dead-end handling: resolver, or park under pause"]
+    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one; the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass (v0.42 B.1)"| Review["Whole-result review"]
+    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); under resolve also the no-progress guard firing, a graph fault with nothing blocked, or a validation-exhausted task"| DeadEnd["Dead-end handling: resolver, or park under pause"]
     Review -->|"entered with a task blocked behind a dead one, e.g. after a status ruling applied while parked (never reviewed)"| DeadEnd
     DeadEnd -->|"productive plan edit, or an answered park"| Work
-    DeadEnd -->|"nothing resolves an unreachable plan, or pause is set"| DeadPark["awaiting_input: dead-end question"]
+    DeadEnd -->|"the resolver escalates (any kind), nothing resolves an unreachable plan, or pause is set (unreachable, validation_exhausted)"| DeadPark["awaiting_input: dead-end question"]
+    DeadEnd -->|"no progress and the resolver neither edited nor escalated: archive, approach + 1; none left: exhausted"| Replan
     DeadPark -->|"answer: the worker loop re-reads the plan"| Work
     DeadPark -->|"amend --reopen of a failed or petitioned task it names (v0.42 B.3)"| Work
-    Work -->|"no progress on any approach: archive, approach + 1; none left: exhausted"| Replan
-    Work -->|"first dependency cycle or dangling edge on this approach: same-approach replan, uncharged"| Plan
+    Work -->|"no progress under pause, or a split child spending its budget again: archive, approach + 1; none left: exhausted"| Replan
+    Work -->|"first dependency cycle or dangling edge on this approach, once the resolver (under resolve) made no task selectable and did not escalate: same-approach replan, uncharged"| Plan
     Work -->|"second graph fault on the same approach"| Failed["failed, ending unschedulable_task_graph"]
     Review -->|curable and cure pass available| Cure["Insert cure and retake tasks"]
     Cure --> Work
