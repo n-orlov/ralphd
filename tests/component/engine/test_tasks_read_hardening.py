@@ -282,3 +282,69 @@ def test_rundir_read_tasks_on_a_run_dir_with_no_plan(tmp_path):
     run = RunDir(root=tmp_path)
     assert run.read_tasks() == {}
     assert run.read_tasks_result().source == "absent"
+
+
+# -- PRD v0.42 B.3.2: an out-of-band edit of the tasks.json view ------------
+
+def _external_edit_events(run: RunDir) -> list[dict]:
+    lines = (run.root / "events.jsonl").read_text().splitlines() \
+        if (run.root / "events.jsonl").exists() else []
+    return [e for e in map(json.loads, lines)
+            if e["type"] == "plan.external_edit_refused"]
+
+
+def test_an_out_of_band_write_to_tasks_json_is_reported_and_undone(tmp_path):
+    _forget_process_cache()
+    run = RunDir(root=tmp_path)
+    run.write_tasks(PLAN)
+    forged = json.loads(json.dumps(PLAN))
+    forged["tasks"][1]["status"] = "completed"
+    run.tasks_file.write_text(json.dumps(forged))   # a host edit of the view
+    assert run.read_tasks() == PLAN                 # the engine never reads it
+
+    advanced = json.loads(json.dumps(PLAN))
+    advanced["tasks"][2]["status"] = "in-progress"
+    run.write_tasks(advanced)                       # the next plan write
+
+    events = _external_edit_events(run)
+    assert len(events) == 1
+    message = events[0]["message"]
+    assert "steer" in message and "amend --reopen" in message
+    assert events[0]["taskIds"] == ["002"]
+    assert run.read_tasks() == advanced             # the engine's plan stands
+    assert json.loads(run.tasks_file.read_text()) == advanced   # view restored
+
+
+def test_an_unparseable_view_is_reported_too(tmp_path):
+    _forget_process_cache()
+    run = RunDir(root=tmp_path)
+    run.write_tasks(PLAN)
+    run.tasks_file.write_text('{"version": 1, "tas')
+    run.write_tasks(PLAN)
+    events = _external_edit_events(run)
+    assert [e["viewReadable"] for e in events] == [False]
+    assert json.loads(run.tasks_file.read_text()) == PLAN
+
+
+def test_an_ordinary_refresh_reports_nothing(tmp_path):
+    _forget_process_cache()
+    run = RunDir(root=tmp_path)
+    told: list[str] = []
+    run.set_external_edit_hook(told.append)
+    run.write_tasks(PLAN)                    # first write: no view yet
+    step = json.loads(json.dumps(PLAN))
+    step["tasks"][1]["status"] = "completed"
+    run.write_tasks(step)                    # ordinary refresh
+    run.write_tasks(step)                    # and an identical one
+    assert _external_edit_events(run) == []
+    assert told == []
+
+
+def test_a_plan_seeded_straight_onto_the_view_is_not_an_external_edit(tmp_path):
+    """A run dir (or fixture) whose only record IS the view file, before any
+    `write_tasks`, has no protected plan to differ from."""
+    _forget_process_cache()
+    run = RunDir(root=tmp_path)
+    run.tasks_file.write_text(json.dumps(PLAN))
+    run.write_tasks(PLAN)
+    assert _external_edit_events(run) == []

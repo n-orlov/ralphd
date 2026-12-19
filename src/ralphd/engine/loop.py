@@ -464,6 +464,10 @@ class LoopSupervisor:
         # satisfied, on every tasks.json write, so the first trigger met wins
         # whenever the loop gets round to observing it.
         self.run.set_tasks_write_hook(self._stamp_deferral_satisfaction)
+        # PRD v0.42 B.3.2: a refused external edit of tasks.json also tells
+        # the operator, best-effort (the event is the record).
+        self.run.set_external_edit_hook(
+            lambda text: self._notify(text, max_attempts=1))
         # #292: task ids an operator asked to release from a deferral
         # (`POST /tasks/{id}/undefer`). The API handler only appends here and
         # rings the bell above; the loop applies them (`_apply_undefer_

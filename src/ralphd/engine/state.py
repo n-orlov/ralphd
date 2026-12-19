@@ -11706,6 +11706,12 @@ class RunDir:
     # loop registers itself (`set_tasks_write_hook`).
     _tasks_write_hook: object | None = field(default=None, repr=False,
                                              compare=False)
+    # PRD v0.42 B.3.2: called with the operator-facing message whenever
+    # `write_tasks` finds the `tasks.json` view edited out of band (see
+    # `_report_external_edit`). Best-effort; `None` until the loop registers
+    # its notifier (`set_external_edit_hook`).
+    _external_edit_hook: object | None = field(default=None, repr=False,
+                                               compare=False)
 
     def __post_init__(self) -> None:
         for sub in ("steering", "iterations", "approaches", "artifacts"):
@@ -12108,6 +12114,7 @@ class RunDir:
         reader that is not the engine (`privsep.write_protected_tasks_json`).
         `read_tasks`/`read_tasks_result` below read only the protected copy.
         """
+        self._report_external_edit()
         at_commit = (self._tasks_write_hook(data)
                      if self._tasks_write_hook is not None else None)
         clock = getattr(at_commit, "now", None)
@@ -12149,6 +12156,64 @@ class RunDir:
             phase = plan_phase_status(data)
             if self.read_status().get("planPhase", _MISSING) != phase:
                 self.update_status()
+
+    def _report_external_edit(self) -> None:
+        """PRD v0.42 B.3.2: immediately before `write_tasks` refreshes an
+        existing `tasks.json` VIEW, compare it with the previous protected
+        plan. A host (or agent) edit of the view never reaches the engine --
+        it reads only the protected record -- so the refresh that follows
+        silently restored the plan. A mismatch is now said out loud: one
+        `plan.external_edit_refused` event naming `steer` and `amend
+        --reopen` (the two supported ways to change the plan), plus a
+        best-effort operator notification; the refresh then restores the
+        authoritative view. No edit, no view yet, or no previous protected
+        plan (the first write; a pre-protected-record fixture whose view IS
+        the record) emits nothing. Never raises: reporting must not stop the
+        write it precedes."""
+        try:
+            if not self.tasks_file.is_file():
+                return
+            previous = self.read_tasks_result(persist=False)
+            if previous.source != "file" or previous.stale:
+                return
+            try:
+                view = json.loads(self.tasks_file.read_bytes().decode("utf-8"))
+            except (OSError, ValueError):
+                view = None
+            if view == previous.doc:
+                return
+            changed: list[str] = []
+            if isinstance(view, dict):
+                old = {t.get("id"): t for t in previous.doc.get("tasks", [])
+                       if isinstance(t, dict)}
+                new = {t.get("id"): t for t in view.get("tasks", [])
+                       if isinstance(t, dict)}
+                changed = sorted(str(i) for i in old.keys() | new.keys()
+                                 if old.get(i) != new.get(i))[:20]
+            message = (
+                "tasks.json was edited outside the engine; the edit is "
+                "ignored and the authoritative plan restored. To change the "
+                "plan use `steer` (a steering note) or `amend --reopen` (to "
+                "move a failed or petitioned task back to pending)."
+                + (f" Differing tasks: {', '.join(changed)}." if changed
+                   else ""))
+            self.emit("plan.external_edit_refused", message=message,
+                      taskIds=changed,
+                      viewReadable=isinstance(view, dict))
+            hook = self._external_edit_hook
+            if callable(hook):
+                try:
+                    hook(message)
+                except Exception as exc:  # best effort, never the write's
+                    log.warning("external-edit notification failed: %r", exc)
+        except Exception as exc:
+            log.warning("could not check tasks.json for an external edit: "
+                        "%r", exc)
+
+    def set_external_edit_hook(self, hook) -> None:
+        """Register the best-effort operator notification `write_tasks` calls
+        when it reports an external `tasks.json` edit."""
+        self._external_edit_hook = hook
 
     def read_tasks(self) -> dict:
         """The tasks.json payload, via the hardened read path (task 002/#15):

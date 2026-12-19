@@ -2298,6 +2298,16 @@ when it applies it (the status changed in between) is an `amendment.refused`
 event with `mode: reopen`; a refused ruling changes nothing, so no judge is
 shown it and it does not withdraw an earlier ruling on the task.
 
+An edit of the run dir's `tasks.json` by hand is not a fifth way to change the
+plan. That file is a read-only view of the engine's own record, and the engine
+never reads it back. Immediately before it next refreshes the view (every plan
+write), it compares the view with the previous authoritative plan; on a
+mismatch it emits one `plan.external_edit_refused` event whose message names
+`steer` and `amend --reopen` (and lists the task ids that differed), tells the
+operator through the configured notifier best-effort, then restores the view
+from the authoritative plan. An ordinary refresh with no edit emits nothing.
+The event is on the run's `events.jsonl` (and `ralphctl logs`'s event stream).
+
 #### `ralphctl amend <run-id> <task-id> --status <status> [reason]`
 
 A THIRD ruling kind (task 006/029, #26 requirement E), alongside the
