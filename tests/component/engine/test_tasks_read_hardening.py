@@ -15,6 +15,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import privsep
 from ralphd.engine import state as state_mod
 from ralphd.engine.state import (
@@ -348,3 +350,34 @@ def test_a_plan_seeded_straight_onto_the_view_is_not_an_external_edit(tmp_path):
     run.tasks_file.write_text(json.dumps(PLAN))
     run.write_tasks(PLAN)
     assert _external_edit_events(run) == []
+
+
+@pytest.mark.parametrize("view", [
+    {"version": 1, "tasks": None},
+    {"version": 1, "tasks": 7},
+    {"version": 1, "tasks": "001"},
+    {"version": 1, "tasks": [1, None, "x"]},
+    {"version": 1, "tasks": [{"id": ["001"]}, {"id": {"k": 1}}, {"id": 2}]},
+    {"version": 1},
+    [],
+    "tasks",
+    None,
+], ids=["tasks-null", "tasks-int", "tasks-str", "tasks-non-dicts",
+        "unhashable-ids", "no-tasks", "list-doc", "str-doc", "null-doc"])
+def test_a_valid_json_view_of_any_shape_is_still_reported(tmp_path, view):
+    """Retry of task 015: a view that parses but is not a plan (`"tasks":
+    null`, unhashable ids, ...) once made naming the changed tasks raise, so
+    the restore went ahead with no `plan.external_edit_refused` at all."""
+    _forget_process_cache()
+    run = RunDir(root=tmp_path)
+    run.write_tasks(PLAN)
+    run.tasks_file.write_text(json.dumps(view))
+    run.write_tasks(PLAN)
+    events = _external_edit_events(run)
+    assert len(events) == 1
+    assert "steer" in events[0]["message"]
+    assert "amend --reopen" in events[0]["message"]
+    assert events[0]["viewReadable"] is isinstance(view, dict)
+    assert all(isinstance(i, str) for i in events[0]["taskIds"])
+    assert run.read_tasks() == PLAN
+    assert json.loads(run.tasks_file.read_text()) == PLAN

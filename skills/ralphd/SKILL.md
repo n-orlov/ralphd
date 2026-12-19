@@ -178,7 +178,8 @@ status, for any other status. Edit the plan through `steer` or `amend --reopen`,
 never by hand in `tasks.json`: the engine's own record is authoritative and
 overwrites a host edit. The overwrite is not silent: the engine's next plan
 write emits a `plan.external_edit_refused` event (in the run's `events.jsonl`)
-naming `steer` and `amend --reopen`, then restores the file.
+naming `steer` and `amend --reopen`, then restores the file -- whatever the
+edit left in it, including text that does not parse or is not shaped like a plan.
 
 A steer that lands well is written like a report, not a wish:
 

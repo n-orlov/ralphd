@@ -2305,7 +2305,11 @@ write), it compares the view with the previous authoritative plan; on a
 mismatch it emits one `plan.external_edit_refused` event whose message names
 `steer` and `amend --reopen` (and lists the task ids that differed), tells the
 operator through the configured notifier best-effort, then restores the view
-from the authoritative plan. An ordinary refresh with no edit emits nothing.
+from the authoritative plan. The edit is reported whatever the view holds: a
+view that does not parse, or parses to something that is not a plan (`"tasks":
+null`, a bare list, entries without a usable `id`), still produces the event,
+with `viewReadable` false when the view is not a JSON object and only the task
+ids that can be named. An ordinary refresh with no edit emits nothing.
 The event is on the run's `events.jsonl` (and `ralphctl logs`'s event stream).
 
 #### `ralphctl amend <run-id> <task-id> --status <status> [reason]`

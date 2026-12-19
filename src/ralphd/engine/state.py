@@ -11678,6 +11678,36 @@ def with_effective_spend(status: Any, run_root: Path, *,
     return out
 
 
+def _external_edit_task_ids(previous: object, view: object) -> list[str]:
+    """The ids of the tasks a `tasks.json` view edit changed, for the
+    `plan.external_edit_refused` report (PRD v0.42 B.3.2). Total over ANY
+    view: a view is whatever a host wrote, so `"tasks": null`, a non-list,
+    non-dict entries or an unhashable `id` yield what can be named (often
+    nothing) and never raise -- naming the tasks is a courtesy, the event
+    itself must always go out."""
+    def by_id(doc: object) -> dict[str, object]:
+        tasks = doc.get("tasks") if isinstance(doc, dict) else None
+        out: dict[str, object] = {}
+        for t in tasks if isinstance(tasks, list) else []:
+            if not isinstance(t, dict):
+                continue
+            tid = t.get("id")
+            if not isinstance(tid, str):
+                try:
+                    tid = json.dumps(tid, sort_keys=True, default=repr)
+                except (TypeError, ValueError, RecursionError):
+                    tid = repr(tid)
+            out[tid] = t
+        return out
+
+    try:
+        old, new = by_id(previous), by_id(view)
+        return sorted(i for i in old.keys() | new.keys()
+                      if old.get(i) != new.get(i))[:20]
+    except Exception:  # never the report's reason not to go out
+        return []
+
+
 @dataclass
 class RunDir:
     """Layout of /run and helpers over it. Engine-owned."""
@@ -12178,18 +12208,11 @@ class RunDir:
                 return
             try:
                 view = json.loads(self.tasks_file.read_bytes().decode("utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 view = None
             if view == previous.doc:
                 return
-            changed: list[str] = []
-            if isinstance(view, dict):
-                old = {t.get("id"): t for t in previous.doc.get("tasks", [])
-                       if isinstance(t, dict)}
-                new = {t.get("id"): t for t in view.get("tasks", [])
-                       if isinstance(t, dict)}
-                changed = sorted(str(i) for i in old.keys() | new.keys()
-                                 if old.get(i) != new.get(i))[:20]
+            changed = _external_edit_task_ids(previous.doc, view)
             message = (
                 "tasks.json was edited outside the engine; the edit is "
                 "ignored and the authoritative plan restored. To change the "
