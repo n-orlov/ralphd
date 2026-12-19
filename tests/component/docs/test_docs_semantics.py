@@ -2360,7 +2360,7 @@ def test_dead_end_kind_docs_cover_every_kind_a_resolver_escalation_parks():
             "resolver's `escalate` reply asks you") in _doc("docs/cli.md")
     assert "a resolver `escalate` reply parks the run on the dead-end park below whatever the kind" in _doc("SPEC.md")
     assert ("an `escalate` reply parks the run on the dead-end park whatever the kind "
-            "(`inputQuestion.deadEndKind` names it, `stagnation` included)") in _doc("docs/solution-tech-spec.md")
+            "(`inputQuestion.deadEndKind` names it, `stagnation` and `no_selectable` included)") in _doc("docs/solution-tech-spec.md")
 
 
 def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cure():

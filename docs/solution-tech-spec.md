@@ -678,9 +678,9 @@ another; `no_selectable` before the graph-fault replan; the no-progress guard on
 episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
 same approach (after the guard, in a new episode; at `no_selectable` only when the
 scheduler then has a task to select); an `escalate` reply parks the run on the dead-end
-park whatever the kind (`inputQuestion.deadEndKind` names it, `stagnation` included);
-whatever else comes back, a spent budget included, follows the kind's 0.40 fallback, and
-an `unreachable` plan parks.
+park whatever the kind (`inputQuestion.deadEndKind` names it, `stagnation` and
+`no_selectable` included); whatever else comes back, a spent budget included, follows the
+kind's 0.40 fallback, and an `unreachable` plan parks.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
