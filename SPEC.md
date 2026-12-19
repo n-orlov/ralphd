@@ -1457,9 +1457,10 @@ usable `cured_when` on every curable blocking finding
 approve over the unrepaired channel, and neither can an absent, truncated or
 otherwise replaced sidecar that no reply carried. No sidecar content or
 reply content stops the ladder before that outcome: a sidecar that is not
-UTF-8, a directory, or JSON nested past the parser's limit is quoted or named
-in the next re-ask and reads as unrepaired, and a reply nested past that limit
-is an ordinary malformed reply. The same ladder runs
+UTF-8, a directory, JSON nested past the parser's limit, or an integer past
+the interpreter's digit limit is quoted or named in the next re-ask and reads
+as unrepaired, and a reply nested past that limit or holding such an integer
+is an ordinary malformed reply (the interpreter's limit is not raised). The same ladder runs
 for the final peer gate and the phase-scoped one, and `FINDING_SCHEMA`'s
 `required` list is unchanged. When the ladder is spent with the field still
 missing or the channel unrepaired, `_gate_findings` reads the sidecar as unusable: no cure task is

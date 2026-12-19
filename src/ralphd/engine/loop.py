@@ -12443,8 +12443,10 @@ class LoopSupervisor:
         line = last_nonblank_line(raw)
         try:
             corrected = json.loads(line)
-        except (json.JSONDecodeError, TypeError, RecursionError):
-            # not a payload the engine can read; the ladder judges `raw`
+        except (ValueError, TypeError, RecursionError):
+            # not a payload the engine can read (not JSON, an integer past
+            # the interpreter's digit limit, nesting past its recursion
+            # limit); the ladder judges `raw` and re-asks
             return raw, usage
         if not isinstance(corrected, dict) or "findings" not in corrected:
             return raw, usage
@@ -13116,7 +13118,10 @@ class LoopSupervisor:
             return False, None, "output_truncated"
         try:
             parsed = json.loads(last_nonblank_line(result.final_text))
-        except (json.JSONDecodeError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            # not JSON, or JSON the parser cannot convert (an integer past
+            # the interpreter's digit limit, nesting past its recursion
+            # limit): an invalid reply, which the ladder below re-asks
             parsed = None
         if isinstance(parsed, dict) and not contracts.validate_payload("verdict_gate", parsed):
             if not (transitions.verdict_gate_report_errors(parsed)

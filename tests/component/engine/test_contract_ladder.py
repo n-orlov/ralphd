@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -1715,11 +1716,17 @@ def _tamper(sup, how):
     elif how == "too_deep":
         # well-formed JSON nested past the parser's recursion limit
         path.write_text("[" * 200_000 + "]" * 200_000)
+    elif how == "huge_int":
+        # well-formed JSON holding an integer past the interpreter's
+        # integer-string digit limit: the parser raises a bare ValueError
+        path.write_text('[{"severity": "blocking", "clause": ' + _HUGE_INT + "}]")
 
+
+_HUGE_INT = "9" * (sys.get_int_max_str_digits() + 1000)
 
 TAMPERED = pytest.mark.parametrize(
     "how", ["missing", "truncated", "replaced", "undecodable", "directory",
-            "too_deep"])
+            "too_deep", "huge_int"])
 
 
 class _TamperingGateRunner(_GateSidecarRunner):
@@ -1835,6 +1842,130 @@ def test_a_phase_gate_reask_reply_nested_too_deeply_reaches_the_gate_exhaustion_
     assert [t for t in sup.run.read_tasks()["tasks"]
             if t.get("origin") == "review-cure"] == []
     assert sup.run.read_status().get("gateCurePasses") in (None, {})
+
+
+# -- A.1.2: an integer the parser will not convert is an invalid reply --------
+# `json.loads` raises a bare `ValueError` (not a JSONDecodeError) for an
+# integer past the interpreter's digit limit. It is as invalid a reply as
+# malformed JSON: it must reach the re-ask ladder, never escape it.
+
+_HUGE_FINDING = '{"severity": "blocking", "curable": true, "clause": ' \
+    + _HUGE_INT + "}"
+HUGE_INT_REPLIES = pytest.mark.parametrize("reply", [
+    '{"verdict": "rejected", "reason": ' + _HUGE_INT + "}",
+    '{"verdict": "verified", "findings": [' + _HUGE_FINDING + "]}",
+    '{"verdict": "verified", "findings": []}\n{"verdict": "x", "n": '
+    + _HUGE_INT + "}",
+    _HUGE_INT,
+], ids=["verdict_field", "in_finding", "last_line", "bare_integer"])
+
+
+@HUGE_INT_REPLIES
+def test_a_final_gate_reask_reply_holding_a_huge_integer_reaches_the_gate_exhaustion_outcome(tmp_path, reply):
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()], [reply])
+    got = _exhaustion_outcome(sup)
+    assert got["outcome"] == ("tail",)
+    assert len(got["faults"]) == 1 and got["archived"] is True
+    # every configured re-ask was used
+    assert sup.runner.calls == 1 + sup.cfg.contract_retry_max
+    assert got["cures"] == [] and got["gateCurePasses"] in (None, {})
+    assert not _events_of(sup, "approach.gate_cure_pass")
+
+
+@HUGE_INT_REPLIES
+def test_a_phase_gate_reask_reply_holding_a_huge_integer_reaches_the_gate_exhaustion_outcome(tmp_path, reply):
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()], [reply])
+
+    assert asyncio.run(sup._run_phase_review("one")) == ("tail",)
+    assert len(asked) == sup.cfg.contract_retry_max
+    (fault,) = _phase_events(sup, "contract.agent_fault")
+    assert fault["hat"] == "verdict_gate"
+    assert _passed_phase_events(sup) == []
+    assert [t for t in sup.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure"] == []
+    assert _phase_events(sup, "approach.gate_cure_pass") == []
+    assert sup.run.read_status().get("gateCurePasses") in (None, {})
+
+
+def test_a_final_gate_huge_integer_reply_is_repaired_by_the_next_corrected_one(tmp_path):
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    reply = '{"verdict": "verified", "findings": [' + _HUGE_FINDING + "]}"
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()],
+                          [reply, corrected])
+    sup.cfg.cure_pass_ceiling = 3
+
+    asyncio.run(sup._step_verdict_gate())
+
+    assert sup.runner.calls == 3
+    # the invalid reply left the sidecar as it was, and the later complete
+    # correction was written and re-read before it made the cure
+    assert _faults(sup.run.root) == []
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup._gate_cure_passes_for_approach(1) == 1
+
+
+def test_a_phase_gate_huge_integer_reply_is_repaired_by_the_next_corrected_one(tmp_path):
+    corrected = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                            "findings": [_gate_finding()]})
+    reply = '{"verdict": "rejected", "reason": ' + _HUGE_INT + "}"
+    sup, asked = _phase_gate_sup(
+        tmp_path, [_without_cured_when()], [reply, corrected])
+
+    asyncio.run(sup._run_phase_review("one"))
+
+    assert len(asked) == 2
+    assert _passed_phase_events(sup) == []
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert [t["successCriteria"] for t in cures] == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["final", "phase"])
+def test_a_huge_integer_verified_reply_cannot_approve_over_an_unrepaired_sidecar(tmp_path, scope):
+    # control: the verdict-only retry is still refused when the integer reply
+    # is followed by a plain verified one that carries no corrected list
+    replies = ['{"verdict": "verified", "findings": [' + _HUGE_FINDING + "]}",
+               _VERIFIED]
+    if scope == "final":
+        sup = _final_gate_sup(tmp_path, [_without_cured_when()], replies)
+        got = _exhaustion_outcome(sup)
+        assert got["outcome"] == ("tail",)
+        assert got["cures"] == [] and got["archived"] is True
+    else:
+        sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()], replies)
+        assert asyncio.run(sup._run_phase_review("one")) == ("tail",)
+        assert _passed_phase_events(sup) == []
+
+
+def test_a_gate_first_reply_holding_a_huge_integer_is_re_asked_not_raised(tmp_path):
+    first = '{"verdict": "verified", "reason": ' + _HUGE_INT + "}"
+    sup = _supervisor_verdict_gate_ladder(
+        tmp_path, [_ok(first), _ok(_VERIFIED)], max_approaches=1)
+    asyncio.run(sup._step_verdict_gate())
+    assert len(_events_of(sup, "contract.violation")) >= 1
+    assert _faults(sup.run.root) == []
+
+
+def test_the_shared_response_parse_calls_a_huge_integer_malformed_for_every_hat():
+    from ralphd.engine import contract_enforcement
+    for hat in ("worker", "verdict_gate", "review"):
+        payload, errors = contract_enforcement.parse_response(
+            hat, '{"verdict": "complete", "n": ' + _HUGE_INT + "}")
+        assert payload is None
+        assert errors and "malformed JSON" in errors[0]
+
+
+def test_the_findings_reader_calls_a_sidecar_holding_a_huge_integer_unreadable(tmp_path):
+    path = tmp_path / "findings.json"
+    path.write_text("[" + _HUGE_INT + "]")
+    with pytest.raises(ValueError, match="too large"):
+        findings.read_findings_json(path)
 
 
 def test_a_final_gate_rejected_reask_without_findings_over_a_missing_sidecar_cannot_conclude(tmp_path):

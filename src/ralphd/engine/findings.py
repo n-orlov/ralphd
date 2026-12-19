@@ -806,7 +806,8 @@ def read_findings_json(path: Path) -> list[dict]:
     besides the `FileNotFoundError` it already treats as "missing").
 
     JSON nested past the parser's recursion limit (`RecursionError`) is
-    converted to `ValueError` the same way.
+    converted to `ValueError` the same way, as is an integer past the
+    interpreter's digit limit.
 
     `state.read_json` only ever swallows `FileNotFoundError` and
     `json.JSONDecodeError` -- deliberately, since it backs dozens of
@@ -830,6 +831,12 @@ def read_findings_json(path: Path) -> list[dict]:
         raise ValueError(
             f"findings channel at {path} is nested too deeply to "
             "parse") from exc
+    except ValueError as exc:
+        # a JSON integer past the interpreter's digit limit (malformed JSON
+        # was already defaulted to missing by `read_json`)
+        raise ValueError(
+            f"findings channel at {path} holds an integer too large to "
+            "convert") from exc
     if parsed is _MISSING:
         raise ValueError(f"no findings channel at {path}")
     errors = validate_findings(parsed)
