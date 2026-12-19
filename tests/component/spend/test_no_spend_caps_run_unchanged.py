@@ -160,9 +160,14 @@ def _drive_costed(tmp_path, monkeypatch, caps):
     return sup, final, order
 
 
+# `ts` and its v0.42 sub-second companion `tsEpoch` (SPEC.md, `task` event
+# row: the same instant, additive) differ between two runs of one script
+_TIMESTAMPS = frozenset({"ts", "tsEpoch"})
+
+
 def _normal(events):
     """An event without what differs between two runs of the same script."""
-    return [{k: v for k, v in e.items() if k != "ts" and not k.endswith("Path")}
+    return [{k: v for k, v in e.items() if k not in _TIMESTAMPS and not k.endswith("Path")}
             for e in events]
 
 
@@ -233,7 +238,7 @@ def test_a_run_with_only_hat_caps_emits_the_events_0_39_emitted(
     for event in rest:
         if event["type"] == "petitions_paths_read":
             continue
-        assert tuple(sorted(set(event) - {"ts", "resumed"})) == KEYS_0_39[event["type"]], event
+        assert tuple(sorted(set(event) - _TIMESTAMPS - {"resumed"})) == KEYS_0_39[event["type"]], event
     warning = next(e for e in events if e["type"] == "spend.warning")
     assert "kind" not in warning and "provider" not in warning
     assert (warning["hat"], warning["level"], warning["cap"]) == (
@@ -390,7 +395,7 @@ def _mask(value, root: str, version: str):
                     else "<n>" if k in _SECONDS
                     else _mask(v, root, version))
                 for k, v in value.items()
-                if k != "ts" and not k.endswith("Path")}
+                if k not in _TIMESTAMPS and not k.endswith("Path")}
     if isinstance(value, list):
         return [_mask(v, root, version) for v in value]
     if isinstance(value, str):
