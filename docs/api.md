@@ -1092,13 +1092,19 @@ a proxy to this route) and this route reach the same writer,
 "note": "<markdown>", "name": "optional-slug"}`.
 
 A `secret` question (`inputQuestion.kind: "secret"`, a secret found in a commit,
-v0.36 C.5) takes `{"secretHandled": true}` alone: `409` while the commit scan of
-the question's `baseSha`..current HEAD still hits (the message names the commit,
-part and variable, never the value) or when any other key is sent; once clean the
-park is released, `input.answered` is emitted with `kind: "secret"` and the
-worker continues. The response is `{"outcome": "secret_handled", "kind":
-"secret", "approach", "baseSha"}` (plus `rulingFile` when a `note` was sent,
-below).
+v0.36 C.5) takes `{"secretHandled": true}`, optionally with `note` and `name`
+(v0.42 B.5, below): `409` (nothing written, the park stays held) when
+`secretHandled` is absent or `false`, when `waive`, `accept`, `cureRounds` or
+`approaches` is sent with any value other than `null` or `[]`, and while the
+commit scan of the question's `baseSha`..current HEAD still hits (the message
+names the commit, part and variable, never the value). Once the range scans
+clean the park is released, `input.answered` is emitted with `kind: "secret"`
+and the worker continues. The response is `{"outcome": "secret_handled",
+"kind": "secret", "approach", "baseSha"}`, plus `rulingFile` when the body
+carried a `note`: that note is recorded as a ruling under `<run-root>/rulings/`
+(so `{"secretHandled": true, "note": "...", "name": "rotated"}` answers `200`
+and writes the ruling), and a `note` that is not a non-empty string refuses the
+answer with the park held.
 
 A `dead_end` question (`inputQuestion.kind: "dead_end"`, v0.41 A: `pauseReason`
 is the findings park's key; `inputQuestion.deadEndKind` is `unreachable` or

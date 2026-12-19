@@ -1025,7 +1025,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         # three reach `LoopSupervisor.answer`. Body (all optional):
         # `{"waive": ["F1"], "accept": ["F2"], "cureRounds": 1,
         #   "approaches": 1, "note": "...", "name": "slug"}`; a `secret`
-        # question takes `{"secretHandled": true}` alone (C.5).
+        # question takes `{"secretHandled": true}` (C.5), optionally with
+        # `note`/`name`, recorded as a ruling (v0.42 B.5).
         if finished():
             raise problem(409, "job finished", "there is nothing to answer")
         body = body or {}

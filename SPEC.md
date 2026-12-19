@@ -2598,7 +2598,10 @@ Its one answer is `ralphctl answer <run> --secret-handled` (`POST /answer
 up to the workspace's CURRENT HEAD with the live redaction map and refuses
 (`409`, naming the commit, part and variable) while it still hits; once the
 range scans clean it clears `commitSecretScanHit`, emits `input.answered` and
-the run continues at the worker.
+the run continues at the worker. A `note` (`--note-file`, with `name`) on that
+answer is recorded as a ruling under `rulings/` once the scan is clean, and the
+response and `input.answered` carry its file name as `rulingFile` (v0.42 B.5); a
+note that is not a non-empty string refuses the answer with the park held.
 The second is the petition hold (v0.38 A.5):
 `LoopSupervisor._park_for_petition_hold` writes `pauseReason: petition_hold`
 and `inputQuestion` with `kind: petition_hold`, `trigger: petition_hold`,
@@ -2659,7 +2662,7 @@ reviewed.
 `outcome: "verified_unchanged_released"`); the run re-enters `review`, which
 first checks for a blocked task (a plan that holds one is the `unreachable` dead
 end, never reviewed) and then compares the key again, so a release with nothing
-changed parks again without a review dispatch. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver, ruling or `inputAnswer`. A bare `ralphctl unpause` is refused.
+changed parks again without a review dispatch. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver or `inputAnswer`, and with `rulingFile` exactly when the answer carried a `note`. A bare `ralphctl unpause` is refused.
 
 **Dead ends (v0.41 A).** The engine, never a hat, detects exactly four kinds of
 dead end. A *dead task* is `failed` or `skipped` and never satisfies a
@@ -4086,7 +4089,7 @@ the ruling at its next boundary. A `--reopen` ruling is the one exception: the
 engine applies it itself (`POST /reopen`, which `amend --reopen` rings, or the
 next step boundary or engine start), and an applied reopen of a held task
 releases the park on its own, with the same `input.answered` event and no
-`answer` needed (v0.42 B.3, below). Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver, ruling or `inputAnswer`. A bare `ralphctl
+`answer` needed (v0.42 B.3, below). Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver or `inputAnswer`, and with `rulingFile` exactly when the answer carried a `note`. A bare `ralphctl
 unpause` is refused with the same three rulings named, and a hold the ruling did
 not move parks again without a second adjudication. A restarted engine over the
 park resumes at `worker` (`paused -> worker`, guard `paused_resumed_petition_hold`).

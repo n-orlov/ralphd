@@ -2062,8 +2062,12 @@ A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 kind and the tasks, `.text` repeats them, and it never expires. An `unreachable` plan is
 never reviewed. Repair the plan (`ralphctl steer <run> ...`, or an edit of the tasks it
 names), then run `ralphctl answer <run>` with no options: the park is released and the
-worker re-reads the plan (a plan that is still stuck parks again). `--waive`, `--accept`,
-`--cure-rounds`, `--approaches` and `--secret-handled` are refused. `ralphctl status`
+worker re-reads the plan (a plan that is still stuck parks again). On `answer`, `--waive`,
+`--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are
+refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling
+under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the
+same key in `--json`); a note that cannot be recorded is refused with the park still held,
+never dropped. `ralphctl status`
 shows the setting (`dead end:  pause (source flag)`) and the dead end in progress.
 
 A **`verified_unchanged` question** (`inputQuestion.kind: verified_unchanged`,
