@@ -74,6 +74,13 @@ DEAD_END_KIND_NEIGHBOURS = re.compile(
     r"`(?:unreachable|no_selectable|validation_exhausted)`")
 
 
+# v0.41 A also reuses `operator_input_needed` as a live thing: the dead-end park records the
+# findings park's key as its `pauseReason`, told apart only by `inputQuestion.kind: "dead_end"`.
+# That use is exempt, and only that use: the token sits within 120 characters of that exact
+# `inputQuestion.kind` spelling. Every other occurrence stays a finding.
+DEAD_END_PARK_KIND = re.compile(r'inputQuestion\.kind:\s*"dead_end"')
+
+
 def _name(n: str) -> str:
     """The bare token, any case: `input.timed_out` and
     `rate_limit_ceiling_reached` are other identifiers (an event name each)
@@ -91,12 +98,20 @@ def _is_the_dead_end_kind(m: re.Match) -> bool:
         text[max(0, m.start() - 60):m.end() + 60]))
 
 
+def _is_the_dead_end_park_key(m: re.Match) -> bool:
+    if m.group(0).lower() != "operator_input_needed":
+        return False
+    text = m.string
+    return bool(DEAD_END_PARK_KIND.search(
+        text[max(0, m.start() - 120):m.end() + 120]))
+
+
 def retired_wording(text: str) -> list[str]:
     """Every occurrence of a retired name in `text`, as "<name>: <context>"."""
     found = []
     for name in RETIRED:
         for m in re.finditer(_name(name), text):
-            if _is_the_dead_end_kind(m):
+            if _is_the_dead_end_kind(m) or _is_the_dead_end_park_key(m):
                 continue
             ctx = " ".join(text[max(0, m.start() - 60):m.end() + 40].split())
             found.append(f"{name}: ...{ctx}...")
@@ -284,6 +299,12 @@ CHECKER_CASES = [
     ("A dead end is one of `unreachable`, `no_selectable`, `stagnation` or "
      "`validation_exhausted`.", False),
     ("`no_selectable` and `stagnation` behave as on 0.40 either way.", False),
+    # `operator_input_needed` as the dead-end park's own `pauseReason` is exempt, and only that use
+    ("A dead-end park records `pauseReason: \"operator_input_needed\"` with "
+     "`inputQuestion.kind: \"dead_end\"`.", False),
+    ("The findings park records `pauseReason: \"operator_input_needed\"` and waits.", True),
+    ("`inputQuestion.kind: \"dead_end\"` is far from the token." + " " * 200
+     + "The run is `awaiting_input` with `pauseReason: operator_input_needed`.", True),
     ("The dead end handler: the run stops on `stagnation` and waits.", True),
     ("`stagnation` alone, in a list of one.", True),
 ]

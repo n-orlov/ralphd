@@ -62,13 +62,19 @@ Design invariants:
 - **Fresh context per iteration.** Each iteration is a new `pi` process; continuity
   flows exclusively through state files (below). This bounds context growth and makes
   every iteration resumable and interruptible.
-- **`tasks.json` is the source of truth.** The engine's own writes to it
-  (fingerprints, validation notes, approach archiving) are atomic (write-temp +
-  rename), so killing an iteration mid-flight loses at most that iteration's
-  uncommitted reasoning, never task state. The *agent* writes it too, and its
-  writes are not atomic — which is why every reader goes through one hardened
-  read path (§3, "Reading `tasks.json`: unknown is not zero") instead of
-  assuming it can never catch a half-written file.
+- **The engine-owned protected plan is the source of truth; `tasks.json` is its
+  view.** The plan's authoritative record is the protected, root-owned copy
+  (SPEC.md §5.1.1) and the run directory's `tasks.json` is the view the engine
+  generates from it. The engine is the only writer: `RunDir.write_tasks`
+  replaces the record and then the view atomically (write-temp + rename), so
+  killing an iteration mid-flight loses at most that iteration's uncommitted
+  reasoning, never task state. No agent writes the plan. A direct edit of the
+  view is reported as `plan.external_edit_refused` and the view is restored
+  from the record on the next plan write; `ralphctl steer` and
+  `ralphctl amend --reopen` are the supported ways to change a plan. Readers of
+  the view still go through one hardened read path (§3, "Reading `tasks.json`:
+  unknown is not zero") instead of assuming it can never catch a half-written
+  file.
 - **The whole-plan claim is a contract verdict, not a bare sentinel** (v0.14
   requirement O, #100 -- the retired `<promise>COMPLETE</promise>` marker's
   successor). `worker`'s reply is parsed the same JSON-contract way `verify`
@@ -1784,7 +1790,7 @@ container and lets the CLI read state even when the container is dead.
 │                       #   workspace path(s), network, resolved image
 ├── prd.md              # original PRD
 ├── composite-prd.md    # approach ≥2 only
-├── tasks.json          # task state (source of truth)
+├── tasks.json          # task state: the engine-generated view of the protected plan record (the record is authoritative; an external edit is reported and restored)
 ├── .tasks-last-good.json # fallback copy, written ONLY when a read of tasks.json fails
 ├── notes.md            # agent handoff notes, ≤50 lines enforced by prompt
 ├── standing-rules.md   # harness-pinned copy of notes.md's "## Standing rules" block (task 107)

@@ -2211,3 +2211,48 @@ def test_docs_name_the_reopen_engine_ring_the_per_checkout_cure_heads_and_the_en
     assert "Both the pick rule and the `blocked` derivation are engine code" in arch
     assert "The harness picks the task before each worker iteration (`engine.scheduler.select_next_task`)" in _doc(
         "SPEC.md")
+
+
+# The design invariant, the state tree and the `pauseReason` rows the third 026 petition found stale:
+# the protected record is authoritative and `tasks.json` its generated view; abort leaves every park
+# without an answer; a matching `amend --reopen` releases a `petition_hold` or `dead_end` by itself
+# (`loop._release_park_for_reopened`); and the dead-end park shares `operator_input_needed`.
+
+def _pause_reason_row(rel: str) -> str:
+    prefix = "| `pauseReason` |"
+    return next(line for line in (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
+                if line.startswith(prefix))
+
+
+def test_architecture_invariant_and_state_tree_name_the_protected_plan_as_authoritative():
+    import re
+
+    text = (REPO_ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+    invariant = " ".join(text.split("Design invariants:\n", 1)[1].split("**The whole-plan claim", 1)[0].split())
+    assert "The engine-owned protected plan is the source of truth; `tasks.json` is its view." in invariant
+    assert "No agent writes the plan." in invariant
+    assert "`plan.external_edit_refused`" in invariant and "restored from the record" in invariant
+    assert "The *agent* writes it too" not in invariant
+    entry = next(line for line in text.splitlines() if line.startswith("├── tasks.json"))
+    assert "engine-generated view of the protected plan record" in entry
+    assert "source of truth" not in entry
+    assert re.search(r"reported and restored", entry)
+
+
+def test_pause_reason_rows_describe_abort_reopen_release_and_the_dead_end_park():
+    import re
+
+    for rel in ("SPEC.md", "docs/api.md"):
+        row = " ".join(_pause_reason_row(rel).split())
+        assert "(then a bare `answer`)" not in row, rel
+        assert "`amend <task> --reopen --file <ruling>` ruling, continuing at `worker`" in row, rel
+        assert "releases the park by itself, with no separate answer" in row, rel
+        assert "`ralphctl abort <run>`" in row, rel
+        assert "`ralphctl answer <run> --secret-handled` alone" not in row, rel
+        assert "`ralphctl answer <run>` alone" not in row, rel
+        assert re.search(r"operator_input_needed.{0,200}inputQuestion\.kind: \"dead_end\"", row), rel
+        assert "a reopen of" in row and "leaves it held" in row, rel
+    secret = " ".join(_pause_reason_row("SPEC.md").split())
+    assert "(or ended by `ralphctl abort <run>`, which needs no answer)" in secret
+    assert "`ralphctl abort <run>` (`POST /abort`), which needs no answer, ends the run from it" in " ".join(
+        _pause_reason_row("docs/api.md").split())
