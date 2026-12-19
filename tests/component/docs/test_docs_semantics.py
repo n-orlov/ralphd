@@ -2003,8 +2003,8 @@ def test_spec_4_3_names_review_ready_blockers_as_the_current_plan_complete_predi
 # ---------------------------------------------------------------------------
 # PRD v0.42 D: park instructions, waiver diagrams and the mutation ENOSPC rule
 # read against the live behaviour (a stored waiver is withheld while a
-# petition is unruled; abort ends a park with no answer; a matching reopen
-# releases its own park; all four special parks take --note-file; typed ENOSPC
+# petition is unruled; abort ends a park with no answer; a reopen releases
+# only a park that names the task; all four special parks take --note-file; typed ENOSPC
 # under a matching xfail is infrastructure whatever pytest's exit status).
 
 def _doc(rel: str) -> str:
@@ -2036,11 +2036,15 @@ def test_park_docs_describe_abort_reopen_and_the_refused_tasks_json_edit():
     # a direct tasks.json edit is never the repair
     assert "an edit of the run dir's `tasks.json` is ignored and restored, never a repair" in cli
     assert "or an edit of the tasks it names" not in cli
-    # a matching reopen releases the park itself; a ruling needs a separate answer
-    assert "a matching reopen releases the park itself, with no `answer`" in cli
-    for rel in ("SPEC.md", "docs/api.md"):
-        text = _doc(rel)
-        assert "matching reopen releases the park itself" in text or "releases the park itself and needs no `answer`" in text, rel
+    # a reopen of a held task releases the park itself; a ruling needs a separate answer
+    assert ("a reopen of a held task, one `inputQuestion.heldTasks` names, releases the park itself, "
+            "with no `answer`, while a reopen of any other task leaves the run parked") in cli
+    spec = _doc("SPEC.md")
+    assert ("a reopen of a held task (one `inputQuestion.heldTasks` names) releases the park itself, "
+            "a reopen of any other task leaves it parked") in spec
+    api = _doc("docs/api.md")
+    assert ("its `POST /reopen` releases the park itself and needs no `answer`; "
+            "a reopen of any other task leaves the park held") in api
     spec = _doc("SPEC.md")
     assert "`ralphctl abort <run>` ends the run `aborted` without any answer" in spec
     assert "the first two only record a ruling" in spec
@@ -2071,3 +2075,52 @@ def test_ci_docs_state_typed_enospc_under_a_matching_xfail_is_infrastructure_wit
     assert "infrastructure (exit status 75)" in ci
     assert "typed `ENOSPC` there makes the run `infrastructure` even though pytest exits 0, for the clean pass and for mutant scoring alike" in ci
     assert "under a domain exception the marker names" not in ci
+
+
+# A reopen releases only the park that names the reopened task
+# (`LoopSupervisor._release_park_for_reopened`: `inputQuestion.tasks` on a
+# `dead_end` park, `inputQuestion.heldTasks` on a `petition_hold` park); any
+# other reopen is applied and the run stays parked. Every document that says a
+# reopen releases a park says which park, and none says "matching" unqualified.
+
+_REOPEN_DOCS = ("SPEC.md", "docs/cli.md", "docs/api.md", "docs/solution-tech-spec.md",
+                "skills/ralphd/SKILL.md", "README.md")
+
+
+def test_every_reopen_release_passage_names_the_park_the_task_must_be_named_by():
+    for rel in _REOPEN_DOCS:
+        text = _doc(rel)
+        assert "matching reopen" not in text, rel
+        assert "a matching `amend --reopen`" not in text, rel
+        assert "A matching `--reopen`" not in text, rel
+        assert "the park it caused is released by the reopen itself" not in text, rel
+        assert "releases a dead-end or petition-hold park it caused" not in text, rel
+        assert "which releases the park itself)" not in text, rel
+    cli = _doc("docs/cli.md")
+    assert ("A reopen releases the park itself only when the reopened task is one `inputQuestion.tasks` "
+            "names; a reopen of any other task is applied but leaves the run parked.") in cli
+    spec = _doc("SPEC.md")
+    assert ("releases the park itself, with the same `input.answered` event and no answer, only when the "
+            "reopened task is one `inputQuestion.tasks` names; a reopen of any other task is applied but "
+            "leaves the run parked") in spec
+    api = _doc("docs/api.md")
+    assert ("A `POST /reopen` that applies a reopen of a task `inputQuestion.tasks` names releases the park "
+            "itself and needs no `answer`; a reopen of any other task leaves the run parked.") in api
+    skill = _doc("skills/ralphd/SKILL.md")
+    assert "reopening a task the park does not name leaves the run parked" in skill
+    assert ("a park that names it in `inputQuestion.heldTasks` is released by the reopen itself, while a "
+            "reopen of a task the park does not name leaves it held") in _doc("docs/solution-tech-spec.md")
+    assert ("releases a dead-end or petition-hold park that names it (a park that does not name it stays "
+            "parked)") in _doc("README.md")
+
+
+def test_dead_end_park_exits_name_abort_and_the_budget_edge_park_holds_until_any_exit():
+    spec = _doc("SPEC.md")
+    assert "a dead-end park reached there holds until it is answered" not in spec
+    assert ("a dead-end park reached there is taken and holds in `awaiting_input` like any other: it is left "
+            "by `ralphctl answer <run>`, by an applied `amend --reopen` of a task the park names, or by "
+            "`ralphctl abort <run>`, which ends the run `aborted` with no answer") in spec
+    assert "leaves the run parked, so an answer still follows it. `ralphctl abort <run>` ends the run `aborted` without an answer." in spec
+    assert "a reopen of any other task leaves the run parked. `POST /abort` ends the run `aborted` with no answer." in _doc("docs/api.md")
+    assert "a reopen of any other task is applied but leaves the run parked. `ralphctl abort <run>` ends the run `aborted` with no answer." in _doc("docs/cli.md")
+    assert "(or `ralphctl abort` it, which needs no answer)" in _doc("skills/ralphd/SKILL.md")

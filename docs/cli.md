@@ -1994,8 +1994,9 @@ finished.
 A ruling is recorded at any time and reaches both judges and planning, but it
 **never releases a park** (v0.36 requirement D.1): a run `awaiting_input` stays
 there until `ralphctl answer` (or the input timeout) leaves it, `ralphctl amend
-<run> <task> --reopen --file <ruling>` reopens the `failed` or `petitioned` task
-that caused a `dead_end` or `petition_hold` park (v0.42 B.3), or `ralphctl abort`
+<run> <task> --reopen --file <ruling>` reopens a `failed` or `petitioned` task
+that a `dead_end` or `petition_hold` park names (v0.42 B.3; a reopen of a task the park
+does not name leaves it parked), or `ralphctl abort`
 ends the run `aborted` (v0.42 B.4).
 
 ### `ralphctl answer <run-id> [--waive <fid>...] [--accept <fid>...] [--cure-rounds K] [--approaches +N] [--note-file <path>] [--name <slug>] | --secret-handled`
@@ -2055,8 +2056,9 @@ while a task of that phase is held, is listed too). It never expires, and its `i
 task, its petition, its dependents and the three rulings, in this order: `ralphctl amend <run>
 --waive <task> <reason>` or `ralphctl amend <run> <task> --status
 validated|skipped <reason>`, or `ralphctl amend <run> <task> --reopen --file
-<ruling>` (the ruling is the task's replacement criteria; a matching reopen
-releases the park itself, with no `answer`). `amend --waive`/`--status` write the
+<ruling>` (the ruling is the task's replacement criteria; a reopen of a held task,
+one `inputQuestion.heldTasks` names, releases the park itself, with no `answer`,
+while a reopen of any other task leaves the run parked). `amend --waive`/`--status` write the
 ruling file on the host and never apply it (their only engine call is the
 read-only legality check a `--status` ruling makes while the record is
 unreadable, below), so record it first and then run `ralphctl answer <run>` with
@@ -2070,8 +2072,10 @@ A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 kind and the tasks, `.text` repeats them, and it never expires. An `unreachable` plan is
 never reviewed. Repair the plan through a supported path (`ralphctl steer <run> ...`, or
 `ralphctl amend <run> <task> --reopen --file <ruling>` for a `failed` or `petitioned`
-task, which releases the park itself); an edit of the run dir's `tasks.json` is
-ignored and restored, never a repair. After a repair that does not release the park itself, run `ralphctl answer <run>` with no options: the park is released and the
+task); an edit of the run dir's `tasks.json` is ignored and restored, never a repair.
+A reopen releases the park itself only when the reopened task is one
+`inputQuestion.tasks` names; a reopen of any other task is applied but leaves the
+run parked. `ralphctl abort <run>` ends the run `aborted` with no answer. After a repair that does not release the park itself, run `ralphctl answer <run>` with no options: the park is released and the
 worker re-reads the plan (a plan that is still stuck parks again). On `answer`, `--waive`,
 `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are
 refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling
@@ -2289,9 +2293,9 @@ its `validationAttempts` to `0` (the spent count stays on the record as
 `priorValidationAttempts`), and drops `failureKind` and `tierLadderExhausted`.
 A second exhaustion after the reopen is a new dead end and is detected again.
 
-A matching `--reopen` wakes the parked run itself: a `dead_end` or
+A `--reopen` of a task the park names wakes the parked run itself: a `dead_end` or
 `petition_hold` park that names the reopened task is released, and no bare
-`answer` follows. `ralphctl` records the ruling on the host as `mode: reopen`
+`answer` follows; a park that does not name it stays parked. `ralphctl` records the ruling on the host as `mode: reopen`
 (the same writer and `--list` listing as every other ruling) and then rings
 `POST /reopen` once, best effort; an engine that cannot be reached applies the
 ruling at its next step boundary or on its next start. A ruling applied on that

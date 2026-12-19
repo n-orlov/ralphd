@@ -114,7 +114,8 @@ Run states are `starting`, `running`, `paused`, `awaiting_input`, `finishing` an
 budget it spent -- iterations, time or approaches -- and resumes with a top-up of it),
 then `succeeded`, `failed` or `aborted`. `ralphctl abort` ends a paused or parked run
 `aborted`, and `ralphctl amend <run> <task> --reopen --file <ruling>` reopens a `failed` or
-`petitioned` task and releases a dead-end or petition-hold park it caused. Optional gates:
+`petitioned` task and releases a dead-end or petition-hold park that names it (a park that
+does not name it stays parked). Optional gates:
 `--peer-plan-review`, `--peer-verdict-gate`, `--mid-plan-review`, and `--reflect` for a
 post-mortem iteration. By default a rejection that would archive the approach parks the run
 in `awaiting_input` for an operator answer (`ralphctl answer`; a bare `unpause` is refused

@@ -890,7 +890,7 @@ _B4_JOB = {
 
 
 def _engine_entrypoint(tmp_path: Path, monkeypatch, tasks: list[dict],
-                       script: dict, built: list):
+                       script: dict, built: list, job: dict | None = None):
     """Wire `amain()` onto a run dir holding `tasks` and one spent iteration
     (so the run resumes straight into the worker loop). Each supervisor
     `amain()` builds gets the scripted `script` hats, the fake clock and a
@@ -905,12 +905,13 @@ def _engine_entrypoint(tmp_path: Path, monkeypatch, tasks: list[dict],
     from ralphd.engine.loop import LoopSupervisor
     from tests.conftest import _no_backoff
 
+    job = dict(_B4_JOB if job is None else job)
     seed = _supervisor(tmp_path, tasks, **{
-        k: v for k, v in _B4_JOB.items() if k != "run_id"})
+        k: v for k, v in job.items() if k != "run_id"})
     cfg_dir, ws = tmp_path / "cfg", tmp_path / "run"
     cfg_dir.mkdir(exist_ok=True)
     (cfg_dir / "prd.md").write_text("# PRD\n\nDo the thing.\n")
-    (cfg_dir / "job.yaml").write_text(json.dumps(_B4_JOB))
+    (cfg_dir / "job.yaml").write_text(json.dumps(job))
     for mod in (config_mod, main_mod, skills_mod):
         monkeypatch.setattr(mod, "CONFIG_DIR", cfg_dir)
     monkeypatch.setenv("RALPHD_RUN_DIR", str(seed.run.root))
@@ -1058,6 +1059,45 @@ def test_abort_of_a_dead_end_park_ends_the_run_aborted_with_one_request(
     assert seen["inputQuestion"]["kind"] == "dead_end"
     _assert_ended_aborted_and_resumable(sup, seen)
     assert sup._abort_reason == "aborted by operator"
+    assert len(built) == 1
+
+
+def test_a_dead_end_park_on_the_budgets_last_iteration_holds_until_abort(
+        tmp_path, monkeypatch):
+    """SPEC's dead-end text: a `validation_exhausted` park reached on the
+    budget's last iteration is taken and holds in `awaiting_input` (never the
+    `exhausted` hold), and `POST /abort` ends it `aborted` with no answer."""
+    built: list = []
+    entry = _engine_entrypoint(
+        tmp_path, monkeypatch, _sweep_behind_a_last_attempt(),
+        {"worker": [_completing_worker_vigilant] * 2,
+         "verify": [_rejecting_verify] * 2, "review": [], "planner": []},
+        built, job={**_B4_JOB, "vigilant": True, "iterations": 3})
+
+    sup, seen = asyncio.run(_abort_a_parked_engine(entry, built))
+
+    assert seen["state"] == "awaiting_input"
+    assert seen["inputQuestion"]["kind"] == "dead_end"
+    assert seen["inputQuestion"]["deadEndKind"] == "validation_exhausted"
+    assert seen["inputQuestion"]["tasks"] == ["001"]
+    # the park was reached with the iteration budget spent
+    assert sup.iterations_used == 3
+    assert seen["lock_held_while_parked"] is True
+    assert seen["abort_status"] == 200
+    assert seen["exit_code"] == 1
+    assert seen["port_open_after_exit"] is False
+    assert seen["lock_held_after_exit"] is False
+    status = _status(sup)
+    assert status["state"] == "aborted"
+    assert status["termination"]["class"] == "operator"
+    assert status["termination"]["action"] == "abort"
+    # no answer, and nothing dispatched once the abort landed (vigilant: the
+    # worker and its verify each started an iteration before the park)
+    assert _events(sup, "input.answered") == []
+    assert seen["worker_calls"] == 1
+    assert sup.scripted.calls.get("worker", 0) == 1
+    assert sup.scripted.calls.get("verify", 0) == 1
+    assert len(_events(sup, "iteration.start")) == seen["iteration_starts"] == 2
     assert len(built) == 1
 
 

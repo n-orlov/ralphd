@@ -1599,7 +1599,7 @@ the run; the run goes on by itself, or ends with a named cause.
 | **Rate-limit ceiling** (a rate-limit wait that would take the run's rate-limit waiting past `rate_limit_max_wait_s`) | The wait does not start; `rate_limit_ceiling_reached` is emitted and the notifier names the window's reset | `failed`, with the rate-limit-ceiling `ending` (§5.2's identifier table); `ralphctl resume <run> --rate-limit-wait +N` raises the ceiling and resumes |
 | **Provider refusal** (a refused iteration, §8.2) | Not retried, the outage budget untouched; the provider-refusal event is emitted with the scrubbed provider message | `failed`, with the refusal `ending` (§5.2's identifier table); the `reason` names `PUT /config/llm` (fix the LLM profile or credentials) and `ralphctl resume` |
 | **A secret in a commit** (the task-boundary or hook commit scan hits) | The assigned task is faulted and the run parks (§4.6) | `awaiting_input`, `inputQuestion.kind: secret` -- a non-findings park (the petition hold and the unchanged-review park, below, are the other two); `ralphctl answer <run> --secret-handled` |
-| **A held petitioned task the prompt adjudication did not settle** (every actionable task waits only on unsettled `petitioned` tasks, directly or through a chain of dependents; the one episode returned no adjudication or left the hold unchanged, or there was no open petition to adjudicate) | The run parks; it does not route to the final review | `awaiting_input`, `inputQuestion.kind: petition_hold`, never expires; `ralphctl amend <run> --waive <task>`, `ralphctl amend <run> <task> --status validated\|skipped` or `ralphctl amend <run> <task> --reopen --file <ruling>`; the first two only record a ruling, so a bare `ralphctl answer <run>` follows them, while a matching reopen releases the park itself and needs no `answer`; `ralphctl abort <run>` ends the run `aborted` without any answer |
+| **A held petitioned task the prompt adjudication did not settle** (every actionable task waits only on unsettled `petitioned` tasks, directly or through a chain of dependents; the one episode returned no adjudication or left the hold unchanged, or there was no open petition to adjudicate) | The run parks; it does not route to the final review | `awaiting_input`, `inputQuestion.kind: petition_hold`, never expires; `ralphctl amend <run> --waive <task>`, `ralphctl amend <run> <task> --status validated\|skipped` or `ralphctl amend <run> <task> --reopen --file <ruling>`; the first two only record a ruling, so a bare `ralphctl answer <run>` follows them, while a reopen of a task the park holds releases the park itself and needs no `answer` (a reopen of any other task leaves it parked); `ralphctl abort <run>` ends the run `aborted` without any answer |
 | **A final review that would judge a state a deferred VERIFIED already judged** (the review state key -- workspace HEAD plus the sorted `(task id, status, settled)` triples -- equals the one stored with the earlier VERIFIED that deferred to the worker), whatever blocks terminal success now: the key alone decides, and a blocker that went away outside the key (a steering message since consumed, a deferred redelivery drained, an origin marker cleared) is no exception | The review hat is not dispatched and the remembered VERIFIED is never taken in its place; the run parks | `awaiting_input`, `pauseReason: verified_unchanged`, `inputQuestion.kind: verified_unchanged`, never expires; change something (an `amend` ruling, a commit), then `ralphctl answer <run>`; an answer with nothing changed parks again |
 | **A final peer verdict gate that would judge a state its own earlier usable verdict already judged** (the review state key equals the `gateJudged` key stored with that verdict), whatever the budget now allows: the key alone decides, and it is compared before the budget, so a cure-round top-up, an iteration budget lowered to what is already used or a passed deadline is no exception | The gate hat is not dispatched and no `exhausted` hold is taken; the run parks (an operator abort still ends the run) | `awaiting_input`, `pauseReason: verified_unchanged`, `inputQuestion.judge: verdict_gate`, never expires; change something (an `amend` ruling, a commit), then `ralphctl answer <run>`, which resumes at `verdict_gate`; an answer with nothing changed parks again |
 
@@ -2779,8 +2779,10 @@ attempt, and again when the worker loop ends, before its budget check), before
 the scheduler picks the next task, whether or not anything depends on it, once
 per task and approach. `stagnation` and `validation_exhausted` are both
 detected before the worker loop's budget check, so one reached on the budget's
-last iteration is still recorded, and a dead-end park reached there holds until
-it is answered. Each detection emits
+last iteration is still recorded, and a dead-end park reached there is taken and
+holds in `awaiting_input` like any other: it is left by `ralphctl answer <run>`,
+by an applied `amend --reopen` of a task the park names, or by `ralphctl abort
+<run>`, which ends the run `aborted` with no answer. Each detection emits
 `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json`
 `deadEnd` (`kind`, `tasks`, `approach`, `state`: `resolving` while the resolver
 works, `escalated` once the dead end is with the operator or follows its
@@ -2803,7 +2805,11 @@ dead_end`, `deadEndKind`, `tasks`, a `text` naming the kind and the tasks,
 behave exactly as on 0.40 under `pause`. `ralphctl answer <run>` with no option
 releases the park (`input.answered`, `outcome: "dead_end_released"`) after the
 operator repaired the plan; the worker loop re-reads it from the top, and a plan
-that is still stuck parks again.
+that is still stuck parks again. An applied `ralphctl amend <run> <task> --reopen
+--file <ruling>` releases the park itself, with the same `input.answered` event
+and no answer, only when the reopened task is one `inputQuestion.tasks` names; a
+reopen of any other task is applied but leaves the run parked, so an answer still
+follows it. `ralphctl abort <run>` ends the run `aborted` without an answer.
 
 **The resolver hat (v0.41 B).** `resolver` is the eleventh `MODEL_HATS` entry.
 It resolves through the lineup like any hat (`model_overrides`/`models`,
@@ -4177,8 +4183,9 @@ task, its petition, its dependents and the three operator rulings, in this
 order (v0.42 B.2), followed by a bare `answer`: `ralphctl amend <run> --waive
 <task> <reason>`, `ralphctl amend <run> <task> --status validated|skipped
 <reason>` and `ralphctl amend <run> <task> --reopen --file <ruling>`. The first two
-only record a ruling, so a bare `ralphctl answer <run>` follows them; a matching
-reopen releases the park itself, and `ralphctl abort <run>` ends the run without an
+only record a ruling, so a bare `ralphctl answer <run>` follows them; a reopen of a
+held task (one `inputQuestion.heldTasks` names) releases the park itself, a reopen of
+any other task leaves it parked, and `ralphctl abort <run>` ends the run without an
 answer. The park's log line, the held-plan notification and the
 refusal of a bare `unpause` name the same forms in the same order. `amend
 --waive`/`--status` write the ruling file on the host and never apply it (their
@@ -7484,8 +7491,7 @@ consulted only around that write, never in place of it: `--status` and
 `--reopen` ask `GET /tasks/<task>/status-ruling` for the task's authoritative
 status when the host cannot read the task record (a live run holds it), and
 `--reopen` then posts `POST /reopen` so a parked run applies the ruling at
-once -- a matching reopen releases the `dead_end` or `petition_hold` park its
-task caused without a separate `answer`. An engine that cannot be reached
+once -- a reopen releases a `dead_end` or `petition_hold` park that names its task without a separate `answer` (a park that does not name it stays parked). An engine that cannot be reached
 leaves the ruling recorded; it is applied at the next step boundary or start.
 
 `retry` targets a **degraded** run — `health: degraded` with a populated

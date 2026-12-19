@@ -1061,8 +1061,8 @@ exactly the replan an amendment does not.
 A ruling never releases anything (v0.36 requirement D.1): filing one records
 it and it reaches both judges and planning, whatever state the run is in. A
 run parked in `awaiting_input` stays parked until `POST /answer` (or the input
-timeout) leaves it, a `POST /reopen` applying a reopen of the `failed` or
-`petitioned` task that caused a `dead_end` or `petition_hold` park releases it
+timeout) leaves it, a `POST /reopen` applying a reopen of a `failed` or `petitioned` task
+that a `dead_end` or `petition_hold` park names releases it
 (v0.42 B.3, below), or `POST /abort` ends the run `aborted` (v0.42 B.4); an
 operator `paused` hold stays as it was until `POST /resume` (`ralphctl unpause`) or `POST /abort`.
 
@@ -1120,7 +1120,10 @@ never`). `POST /answer` with no option releases it (`input.answered`, `outcome:
 "dead_end_released"`) after the plan was repaired; the worker loop re-reads the
 plan and parks again if it is still stuck. Any option is refused, as for a
 `petition_hold` question, except `note`/`name`, which are recorded as a
-ruling (below).
+ruling (below). A `POST /reopen` that applies a reopen of a task
+`inputQuestion.tasks` names releases the park itself and needs no `answer`; a
+reopen of any other task leaves the run parked. `POST /abort` ends the run
+`aborted` with no answer.
 
 A `petition_hold` question (`inputQuestion.kind: "petition_hold"`, v0.38 A.5: the
 one prompt adjudication of a held petitioned task found no adjudication or left
@@ -1131,8 +1134,9 @@ already judged) share one answer contract. Their answer is the host-side
 `ralphctl amend --waive|--status` ruling (or, for `verified_unchanged`, any other
 change such as a commit) made beforehand; the `POST /answer` that follows only
 releases the park (a `note` it carries is recorded as a ruling, below). A
-matching `amend --reopen` of the task that caused a `petition_hold` park is the
-exception: its `POST /reopen` releases the park itself and needs no `answer`.
+`amend --reopen` of a task the `petition_hold` park holds (one
+`inputQuestion.heldTasks` names) is the exception: its `POST /reopen` releases the
+park itself and needs no `answer`; a reopen of any other task leaves the park held.
 `POST /abort` ends a parked run `aborted` with no answer and no input timeout.
 
 - **Values that refuse the release** (`409`, nothing written, the run stays
