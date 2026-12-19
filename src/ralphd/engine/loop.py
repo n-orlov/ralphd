@@ -4913,6 +4913,12 @@ class LoopSupervisor:
         """
         if self._pause.is_set():
             return 0.0
+        if self._abort_reason is not None:
+            # v0.42 B.4: an abort ends the run, so no boundary parks on it:
+            # whatever re-cleared `_pause` after `POST /abort` released it (a
+            # dead-end park the unwinding worker loop raised again) must not
+            # hold the run `awaiting_input` with nobody left to answer.
+            return 0.0
         waited_s = await self._park_until_resumed()
         self._account_paused_wait(waited_s)
         return waited_s
@@ -13328,6 +13334,10 @@ class LoopSupervisor:
         stagnation_fired = False
         while self.budget_left():
             await self._gate()
+            if self._abort_reason is not None:
+                # v0.42 B.4: the abort that released a park or a pause lands
+                # here: nothing is dispatched, the run takes the tail.
+                return ("tail",)
             # GH #209 defect 6: re-read the read-only amendments mount and
             # apply any `mode: status` ruling recorded since this episode
             # started. Before this the applier ran exactly once per engine
@@ -18672,6 +18682,11 @@ class LoopSupervisor:
                 return self._carry_out_input_timeout()
         else:
             await self._gate()
+        if self._abort_reason is not None:
+            # v0.42 B.4: `POST /abort` woke this park (or pause): the run
+            # ends `aborted`. Nothing the park was waiting on is carried out
+            # -- no answer, no timeout outcome, no dispatch.
+            return ("tail",)
         answered = self._take_input_answer()
         if answered is not None:
             if answered.get("planPhase"):
@@ -18765,7 +18780,7 @@ class LoopSupervisor:
         operator pause is, measured on the same clock `expiresAt` is."""
         started = self._now_epoch()
         expired = False
-        while not self._pause.is_set():
+        while not self._pause.is_set() and self._abort_reason is None:
             expiry = state.input_expiry_epoch(
                 self.run.read_status().get("inputQuestion"))
             now = self._now_epoch()
@@ -21264,6 +21279,10 @@ class LoopSupervisor:
         status = self.run.read_status()
         current = status.get("state")
         if current == "finishing" or current in TERMINAL_STATES:
+            return
+        if self._abort_reason is not None:
+            # v0.42 B.4: the run is ending on an operator's abort; a question
+            # nobody will answer is not raised.
             return
         self._pause.clear()
         self.run.emit("log", message="paused at next iteration boundary")

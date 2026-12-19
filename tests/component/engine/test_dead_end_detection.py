@@ -250,7 +250,7 @@ def test_an_answer_releases_the_park_and_a_repaired_plan_runs_on(tmp_path):
     assert len(parks) == 1
     # 002 ran after the repair; the failed 001 then routes the run on to review
     assert outcome[1] == "review"
-    assert runner.calls["worker"] >= 1
+    assert runner.calls.get("worker", 0) >= 1
     assert {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}[
         "002"] == "completed"
     assert "deadEnd" not in _status(sup)
@@ -332,7 +332,7 @@ def test_stagnation_on_the_last_iteration_the_budget_allows_is_detected(
     outcome = asyncio.run(sup._step_worker())
 
     assert outcome == ("tail",)
-    assert runner.calls["worker"] == 4 and not sup.budget_left()
+    assert runner.calls.get("worker", 0) == 4 and not sup.budget_left()
     [ev] = _detected(sup)
     assert ev["kind"] == "stagnation"
     assert ev["taskIds"] == ["001", "002"]
@@ -870,3 +870,114 @@ def test_an_applied_reopen_reaches_the_judges_as_the_task_criteria(tmp_path):
     text = sup._operator_amendment_review_context()
     assert REOPEN_CRITERIA in text
     assert "REPLACE" in text
+
+
+# -- v0.42 B.4: `abort` ends a parked or paused run ---------------------------
+
+async def _abort_over_the_api(sup, body: dict | None = None):
+    """`POST /abort` against the real app, in this event loop: the handler
+    `ralphctl abort` and the hub's abort button reach."""
+    import httpx
+
+    from ralphd.engine.api import create_app
+
+    app = create_app(sup.cfg, sup.run, sup)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://engine.example.invalid") as c:
+        return await c.post("/abort", json=body or {})
+
+
+def _watch_parks(sup) -> asyncio.Event:
+    """Set once the engine is actually waiting on a park (the real
+    `_park_until_resumed`, observed and then delegated to)."""
+    parked = asyncio.Event()
+    real = sup._park_until_resumed
+
+    async def park():
+        parked.set()
+        return await real()
+
+    sup._park_until_resumed = park
+    return parked
+
+
+def _resumed_run(tmp_path: Path, **cfg):
+    """A run dir holding real work (one spent iteration, the plan on disk), so
+    `run_job` takes the resumed path straight to the worker loop."""
+    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause",
+                      iterations_used=1, **cfg)
+    runner = attach_runner(sup, ScriptedRunner({
+        "worker": [_no_task_worker] * 4, "review": [], "planner": []}))
+    return sup, runner
+
+
+def _assert_ended_aborted_and_resumable(sup, final: str, runner,
+                                        worker_calls_at_abort: int) -> None:
+    assert final == "aborted"
+    status = _status(sup)
+    assert status["state"] == "aborted"
+    assert status["termination"]["class"] == "operator"
+    assert status["termination"]["action"] == "abort"
+    # nothing was dispatched once the abort landed
+    assert runner.calls.get("worker", 0) == worker_calls_at_abort
+    assert not _events(sup, "iteration.started")[
+        worker_calls_at_abort:]
+    # `resume` stays eligible: it refuses only an `exhausted` hold, and an
+    # operator abort is a terminal `aborted`, never that hold
+    from ralphd.cli.main import _exhausted_resume_refusal
+    assert _exhausted_resume_refusal("abort-run", status, None) is None
+
+
+def test_abort_of_a_dead_end_park_ends_the_run_aborted_with_one_request(
+        tmp_path):
+    sup, runner = _resumed_run(tmp_path)
+
+    async def drive():
+        parked = _watch_parks(sup)
+        job = asyncio.create_task(sup.run_job())
+        await asyncio.wait_for(parked.wait(), 30)
+        assert _status(sup)["state"] == "awaiting_input"
+        parked_calls = runner.calls.get("worker", 0)
+        assert _status(sup)["inputQuestion"]["kind"] == "dead_end"
+        resp = await _abort_over_the_api(sup)
+        assert resp.status_code == 200
+        final = await asyncio.wait_for(job, 30)
+        return final, parked_calls
+
+    final, parked_calls = asyncio.run(drive())
+
+    _assert_ended_aborted_and_resumable(sup, final, runner, parked_calls)
+    assert sup._abort_reason == "aborted by operator"
+
+
+def test_abort_of_an_operator_pause_ends_the_run_aborted_with_one_request(
+        tmp_path):
+    sup = _supervisor(tmp_path, [_task("001"), _task("002")],
+                      dead_end="pause", iterations_used=1)
+
+    def pausing_worker(sup_, prompt):
+        # the operator's `ralphctl pause` lands while this iteration runs, so
+        # the run holds `paused` at the next boundary
+        sup.pause("hold for the weekend")
+        return _completing_worker(sup_, prompt)
+
+    runner = attach_runner(sup, ScriptedRunner({
+        "worker": [pausing_worker, _completing_worker, _completing_worker],
+        "review": [], "planner": []}))
+
+    async def drive():
+        parked = _watch_parks(sup)
+        job = asyncio.create_task(sup.run_job())
+        await asyncio.wait_for(parked.wait(), 30)
+        assert _status(sup)["state"] == "paused"
+        parked_calls = runner.calls.get("worker", 0)
+        assert parked_calls == 1
+        resp = await _abort_over_the_api(sup)
+        assert resp.status_code == 200
+        final = await asyncio.wait_for(job, 30)
+        return final, parked_calls
+
+    final, parked_calls = asyncio.run(drive())
+
+    _assert_ended_aborted_and_resumable(sup, final, runner, parked_calls)

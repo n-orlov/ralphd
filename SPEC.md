@@ -6739,8 +6739,14 @@ It emits a log event and schedules `SIGTERM` to its own process shortly after
 responding, so the client gets an answer rather than a dropped connection.
 
 `POST /abort` calls `resume()` immediately after recording the abort, so a
-*paused* run is unblocked and can actually wind down rather than sitting in a
-pause the operator can no longer see the point of.
+*paused* or parked (`awaiting_input`) run is unblocked and can actually wind
+down rather than sitting in a pause the operator can no longer see the point of.
+The release is complete with that one request (v0.42 B.4): once an abort is
+recorded, no boundary parks again (`_gate` returns at once, a dead-end park is
+not raised), the worker loop and `_step_paused` take the tail instead of
+dispatching or carrying out an answer or timeout outcome, and the run ends
+`aborted` with `termination.class: operator`. The engine process exits normally
+and `resume` stays eligible.
 
 ### 9.3 Status payload
 

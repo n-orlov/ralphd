@@ -2796,6 +2796,12 @@ whichever of the other five were included).
 
 Terminate the job (state `aborted`, honors on-complete mode).
 
+One `abort` is enough for a run parked in `awaiting_input` (a dead-end,
+petition-hold or review park) or held `paused`: the engine releases the park,
+dispatches no further iteration, ends the run `aborted` and exits normally.
+The park's own question is not carried out (no answer, no timeout outcome), and
+`resume` stays available on the aborted run.
+
 ### `ralphctl stop <run-id>`
 
 Shut down an **idle finished** container (calls `/shutdown`, then `docker rm`).
