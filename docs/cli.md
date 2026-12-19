@@ -1993,7 +1993,10 @@ finished.
 
 A ruling is recorded at any time and reaches both judges and planning, but it
 **never releases a park** (v0.36 requirement D.1): a run `awaiting_input` stays
-there until `ralphctl answer` (or the input timeout) leaves it.
+there until `ralphctl answer` (or the input timeout) leaves it, `ralphctl amend
+<run> <task> --reopen --file <ruling>` reopens the `failed` or `petitioned` task
+that caused a `dead_end` or `petition_hold` park (v0.42 B.3), or `ralphctl abort`
+ends the run `aborted` (v0.42 B.4).
 
 ### `ralphctl answer <run-id> [--waive <fid>...] [--accept <fid>...] [--cure-rounds K] [--approaches +N] [--note-file <path>] [--name <slug>] | --secret-handled`
 

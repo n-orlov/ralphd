@@ -1117,7 +1117,7 @@ what it holds:
   one in it is infrastructure (exit status 75), and a mutant run that does is `infrastructure`, never a survivor. The
   machine failed the pass when one of those is an `OSError` of the environment errnos with the C library's own words;
   an assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5] Input/output error`, on one
-  line or many, is the test's failure, and so is a test's fake `OSError` with words of its own. One residual is accepted: a forged machine-error line in a failed test's own assertion or message text may still be read as infrastructure evidence. Its junit is read as XML
+  line or many, is the test's failure, and so is a test's fake `OSError` with words of its own. One residual is accepted: a forged machine-error line that a failed test prints itself (in its `Captured` section, or to the output outside pytest's reports) may still be read as infrastructure evidence; the text of its assertion or exception message never is once the evidence file exists, because the reports are not read then (below). Its junit is read as XML
   (`junit_failures`) for the case ids and their messages only, which are never read for an errno. The evidence file
   exists once pytest started: pytest's failure reports in the output are not read at all then (only a program's
   diagnostic printed outside them or in a `Captured` section is), and a child that died before pytest ran has no
@@ -1178,7 +1178,7 @@ unless it is a test failure, except a node block that fails because the tools re
 the pass's junit (`.lanes/*/src/mutation/*/clean-junit.xml`, the lane's own tree), so it is a `test` / `test-failure`
 whose reason names the failed cases and what each said (`N of M test cases failed (<case> - <message>; ...)`),
 from the failed cases' own results, not from what their messages quote (the accepted residuals are named above): it is not run again, its node is not excluded, and `retried.tsv` and the summary carry
-that reason. One residual is accepted: a forged machine-error line in a failed test's own assertion or message text may still be read as infrastructure evidence. The junit is given for that status only: a clean pass that ended by a full disk exits 75 and stays
+that reason. The clean pass's residual (above) is the one accepted here: a forged machine-error line a failed test prints itself may still be read as infrastructure evidence, never the text of its assertion or exception message once the evidence file exists. The junit is given for that status only: a clean pass that ended by a full disk exits 75 and stays
 `infrastructure`, with the case its own stop line names (residual (b) above is the one exception). An abort is never retried. The `ralphd retry:` line names the node
 that failed, the class and the reason (`disk-budget-exceeded`, `no-space`, a memory stall, a lost agent), and a
 block that passes only on its second try is listed in the build's log with them.

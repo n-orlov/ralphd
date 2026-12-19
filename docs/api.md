@@ -1061,7 +1061,10 @@ exactly the replan an amendment does not.
 A ruling never releases anything (v0.36 requirement D.1): filing one records
 it and it reaches both judges and planning, whatever state the run is in. A
 run parked in `awaiting_input` stays parked until `POST /answer` (or the input
-timeout) leaves it, and an operator `paused` hold stays as it was.
+timeout) leaves it, a `POST /reopen` applying a reopen of the `failed` or
+`petitioned` task that caused a `dead_end` or `petition_hold` park releases it
+(v0.42 B.3, below), or `POST /abort` ends the run `aborted` (v0.42 B.4); an
+operator `paused` hold stays as it was until `POST /resume` (`ralphctl unpause`) or `POST /abort`.
 
 ### `POST /reopen`
 v0.42 B.3: the engine half of `ralphctl amend <run> <task> --reopen --file

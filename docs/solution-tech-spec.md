@@ -294,16 +294,16 @@ non-terminal states, each with one owner:
 
 | `state` | Entered by | Left by |
 |---|---|---|
-| `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause` |
-| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout |
+| `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause`; `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
+| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end parked under `dead_end: pause` or escalated by the resolver (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout; `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
 | `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
 No other engine path parks a run, and every stop is written to `status.json`
 before the engine waits on it. `awaiting_input` carries `inputQuestion`: its
-`kind` (`findings`, `secret`, `petition_hold` or `verified_unchanged`), `trigger`
+`kind` (`findings`, `secret`, `petition_hold`, `verified_unchanged` or `dead_end`), `trigger`
 (`incurable`, `reviewer_escalation`, `cure_rounds_spent`, `commit_secret`,
-`petition_hold`, `verified_unchanged`), the
+`petition_hold`, `verified_unchanged`, `dead_end`), the
 blocking findings, this approach's cure rounds used and
 allowed, `expiresAt` and `onTimeout`. The commit-secret park (`kind: secret`) has
 one answer, `ralphctl answer <run> --secret-handled`, once the commit scan of the
@@ -452,6 +452,7 @@ flowchart TD
     DeadEnd -->|"productive plan edit, or an answered park"| Work
     DeadEnd -->|"nothing resolves an unreachable plan, or pause is set"| DeadPark["awaiting_input: dead-end question"]
     DeadPark -->|"answer: the worker loop re-reads the plan"| Work
+    DeadPark -->|"amend --reopen of a failed or petitioned task it names (v0.42 B.3)"| Work
     Work -->|"no progress on any approach: archive, approach + 1; none left: exhausted"| Replan
     Work -->|"first dependency cycle or dangling edge on this approach: same-approach replan, uncharged"| Plan
     Work -->|"second graph fault on the same approach"| Failed["failed, ending unschedulable_task_graph"]
@@ -480,6 +481,8 @@ flowchart TD
     Work -. "budget or deadline at a step boundary" .-> Held["exhausted hold"]
     Held -->|resume with a fresh window| Work
     Work -. abort .-> Finish
+    Awaiting -. "abort (v0.42 B.4)" .-> Finish
+    DeadPark -. "abort (v0.42 B.4)" .-> Finish
     Finish --> Reflect{"Reflection enabled?"}
     Reflect -->|yes| Reflection["Bounded reflection tail"]
     Reflect -->|no| Terminal["Succeeded, failed or aborted"]
@@ -695,8 +698,10 @@ restructures and never relaxes: it may not change a `successCriteria`, set a tas
 The resolver is also shown, per task of the dead end, the latest operator replacement
 amendment (`amend --reopen`, `--file`) recorded after that task's failure in the same approach,
 and its prompt says a ruling is authority, not a question (v0.42 B.6). The engine checks that every
-successor that names such a task in `supersedes`, and every dependent re-pointed off it, carries
-the ruling's text in full in its `successCriteria`, and records the ruling's identity under
+successor that names such a task in `supersedes` carries the ruling's text in full in its own
+`successCriteria` (one carrier does not excuse a sibling successor that drops it), and that every
+dependent re-pointed off the task names at least one carrying successor in its new `dependsOn`
+(the dependent's own `successCriteria` stay as they were), and records the ruling's identity under
 `amendments` on `dead_end.resolved`. The reply schema is unchanged and the check decides no
 task's status.
 
@@ -1182,7 +1187,9 @@ and the round count alone bounds it.
 a `## Confirmation review` section. It lists the previous pass's findings and the
 diff range `preCureHead..HEAD` (on a workspace whose root is not itself a checkout, one range per
 git checkout, keyed by its workspace-relative path, from the heads the lineage records per checkout
-(v0.42 A.3); a head that does not resolve is rendered `unknown` with a warning, never `None`), and it asks for three checks in order: each listed
+(v0.42 A.3); an endpoint that does not resolve is rendered `unknown`, never `None`, and when no
+head resolves at all the range is stated as unknown and a `diff_range.unknown` warning event is
+emitted), and it asks for three checks in order: each listed
 finding is closed at the level of its rule, the diff breaks nothing it touches, and
 the tier suite is green at HEAD. The reviewer is told not to re-audit untouched
 requirements. Every blocking finding must link to that pass in one of two ways:
