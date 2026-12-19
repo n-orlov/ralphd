@@ -1686,6 +1686,18 @@ timed-out attempt with budget left is asked again, and an interrupted review
 with no budget left takes the unjudged hold. A `rejected` verdict with a
 blocking finding, the mid-run adjudication episode and a phase-scoped review
 are not gated.
+The all-findings-waived path is held to it too: a `rejected` verdict whose
+every blocking finding sits under a stored waiver, which the rejection ladder
+takes as VERIFIED (`rejection.waived`), is refused on review's contract ladder
+until every outstanding petition is ruled on
+(`transitions.review_petition_disposition_errors` takes the run's waivers). A
+ladder that runs out of re-asks with a petition still unruled does not let the
+waiver conclude the run: the ladder ignores the waivers for that verdict
+(event `rejection.waiver_withheld` naming the petitions) and climbs as for an
+unwaived rejection. An operator `answer` that waives every blocking finding of
+a final review (outcome `verified`) is refused, with the park left held, while
+a petition is outstanding: a waiver of a finding is not a ruling on a petition
+(`amend --waive|--status|--reopen` on the petitioned task settles it first).
 Any other outstanding task (pending, in-progress, validation-failed, `failed`)
 keeps the old refusal.
 

@@ -234,6 +234,67 @@ def test_k_zero_with_approaches_left_archives_and_replans_on_the_next(
     assert sup._approach == 2
 
 
+# -- PRD v0.42 B.1: a waiver of a finding is no ruling on a petition ---------
+
+def _petitioned_plan(sup, *statuses: str) -> None:
+    """Rewrite the plan as one validated task plus a petitioned task per
+    `statuses` entry (or, for any other status, a task of that status): the
+    shape of a finished plan whose only blocker is a leftover petition."""
+    from ralphd.engine.state import atomic_write_json
+    tasks = [{"id": "001", "title": "done", "status": "validated",
+              "successCriteria": "it works"}]
+    for i, status in enumerate(statuses, start=2):
+        tasks.append({"id": f"{i:03d}", "title": f"gap {i}", "status": status,
+                      "successCriteria": "it works", "validationAttempts": 3,
+                      "validationNotes": "criterion cannot hold"})
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
+
+
+@pytest.mark.parametrize("statuses", [("petitioned",),
+                                      ("petitioned", "petitioned")],
+                         ids=["one-petition", "two-petitions"])
+def test_waiving_every_finding_is_refused_while_a_petition_has_no_ruling(
+        tmp_path, statuses):
+    """B.1: every blocking finding waived concludes the final review
+    VERIFIED, but the waiver covers findings, never a petition. The answer
+    is refused before anything is written and the park stays held."""
+    sup = _park_incurable(tmp_path, "review")
+    _petitioned_plan(sup, *statuses)
+
+    with pytest.raises(answering.AnswerRefused) as refused:
+        sup.answer(waive=["F1", "F2"], note="accepted risks")
+
+    assert "petition" in refused.value.message
+    assert "Task 002: gap 2" in refused.value.message
+    assert "amend" in refused.value.message
+    assert _status(sup)["state"] == "awaiting_input", "a refusal changes nothing"
+    assert not sup.run.waiver_entries() and not sup.run.ruling_entries()
+    assert not _answered(sup)
+
+
+def test_waiving_every_finding_is_taken_once_the_petition_is_settled(tmp_path):
+    """The control: with the petitioned task settled (here the operator's
+    `--status skipped` ruling) the same answer is VERIFIED as before."""
+    sup = _park_incurable(tmp_path, "review")
+    _petitioned_plan(sup, "skipped")
+
+    record = sup.answer(waive=["F1", "F2"])
+
+    assert record["outcome"] == "verified"
+    assert _step_paused(sup) == ("done", "succeeded")
+
+
+def test_a_partial_waiver_is_not_held_to_the_petition_rule(tmp_path):
+    """Only the VERIFIED outcome is the all-findings-waived path: waiving one
+    of two findings replans on the other, whatever petition is left."""
+    sup = _park_incurable(tmp_path, "review")
+    _petitioned_plan(sup, "petitioned")
+
+    record = sup.answer(waive=["F1"], cure_rounds=0)
+
+    assert record["outcome"] == "next_approach"
+
+
 # -- C.3 outcome 4: K = 0, none left ------------------------------------------
 
 @pytest.mark.parametrize("judge", JUDGES)

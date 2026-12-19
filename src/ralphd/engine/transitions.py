@@ -2875,7 +2875,7 @@ def review_remedy_errors(payload: Any) -> list[str]:
 
 def review_petition_disposition_errors(
         payload: Any, outstanding_obligations: Any,
-        findings_list: Any = None) -> list[str]:
+        findings_list: Any = None, waivers: Any = None) -> list[str]:
     """PRD v0.42 requirement B.1: a `verified` review verdict is earned only
     with a disposition of EVERY outstanding petition. `outstanding_obligations`
     is the obligation text of each petitioned task still unsettled when the
@@ -2895,15 +2895,28 @@ def review_petition_disposition_errors(
     round it. A `rejected` verdict with a blocking finding (or with no
     readable findings channel), a non-dict payload and an empty obligation
     list are never in violation, and the ladder (not this function) decides
-    whether the reviewer is asked again."""
+    whether the reviewer is asked again.
+
+    The same holds for the all-findings-waived path: a `rejected` verdict
+    whose every blocking finding sits under a stored waiver (`waivers`, the
+    run's clause-bound waiver entries; `ladder.every_blocking_finding_waived`)
+    is taken as verified by the rejection ladder, so it needs the same ruling
+    -- an operator's waiver of a FINDING is not a disposition of a PETITION.
+    Pass `waivers` from every caller that reads a review's verdict, or that
+    path would be a second way round the rule."""
     if not isinstance(payload, dict) or not outstanding_obligations:
         return []
     # Local: `findings` imports `state`, which imports this module.
-    from ralphd.engine import findings
+    from ralphd.engine import findings, ladder
     verdict = payload.get("verdict")
     recomputed = (verdict == "rejected" and isinstance(findings_list, list)
                   and findings.compute_verdict(findings_list) == "verified")
-    if verdict != "verified" and not recomputed:
+    waived = (verdict == "rejected" and isinstance(findings_list, list)
+              and not recomputed and isinstance(waivers, list)
+              and ladder.every_blocking_finding_waived(
+                  [f for f in findings_list if isinstance(f, dict)
+                   and f.get("severity") == "blocking"], waivers))
+    if verdict != "verified" and not recomputed and not waived:
         return []
     adjudicated: set[str] = set()
     entries = payload.get("petition_adjudications")
@@ -2921,7 +2934,11 @@ def review_petition_disposition_errors(
         "B.1)"
         + (" -- a rejected verdict whose findings hold nothing blocking is "
            "recomputed to verified, so it needs the same ruling"
-           if recomputed else "")
+           if recomputed else
+           " -- a rejected verdict whose every blocking finding is under a "
+           "stored waiver is taken as verified, so it needs the same ruling "
+           "(a waiver of a finding does not dispose of a petition)"
+           if waived else "")
         for obligation in outstanding_obligations
         if not petitions._obligation_confirmed(obligation, adjudicated)]
 

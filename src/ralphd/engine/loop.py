@@ -832,6 +832,8 @@ class LoopSupervisor:
         # takes the `review_findings_unusable` pause edge on it
         # (requirement C.2) instead of spending the approach.
         self._review_findings_unusable: bool = False
+        # PRD v0.42 B.1: petitions the last review verdict left undisposed.
+        self._review_undisposed_petitions: list[str] = []
         # Task 006 (PRD requirement B.3, v0.27, #274): the (approach,
         # clause, evidence) keys `_review_findings_channel` has already
         # announced as `review.finding_downgraded` during THIS review pass
@@ -2036,6 +2038,24 @@ class LoopSupervisor:
             approaches=approaches, stored_waivers=self.run.waiver_entries(),
             approach=approach, max_approaches=int(self.cfg.max_approaches))
         judge = str((question or {}).get("judge") or "review")
+        if (plan.outcome == answering.OUTCOME_VERIFIED and judge == "review"
+                and not (isinstance(question, dict)
+                         and question.get("planPhase"))):
+            # PRD v0.42 requirement B.1: waiving every blocking finding
+            # concludes the final review VERIFIED, and a waiver of a FINDING
+            # is no disposition of a PETITION. Refused before anything is
+            # written, so the park stays held.
+            outstanding = self._review_outstanding_petition_obligations()
+            if outstanding:
+                raise answering.AnswerRefused(
+                    "waiving every blocking finding would conclude the final "
+                    "review VERIFIED while a petition has no ruling ("
+                    + "; ".join(outstanding) + "); review rules on a "
+                    "petition (CONFIRMED or REFUTED), so rule on it first -- "
+                    f"`ralphctl amend {self.cfg.run_id} <task> --waive "
+                    "<reason>`, `--status validated|skipped` or `--reopen` "
+                    "settle the petitioned task -- or answer without "
+                    "waiving every finding (the park stays held)")
         note_text = (note or "").strip()
         waiver_files = []
         for finding in plan.waived:
@@ -16072,6 +16092,7 @@ class LoopSupervisor:
         # adjudications settle or fail the petitioned tasks they name.
         outstanding_petitions = self._review_outstanding_petition_obligations(
             mid_run)
+        self._review_undisposed_petitions = []
         if isinstance(parsed, dict):
             petitions.record_confirmed_adjudications(
                 self.run, parsed.get("petition_adjudications"))
@@ -16105,12 +16126,22 @@ class LoopSupervisor:
                 or transitions.review_cured_when_errors(findings_list)
                 or transitions.review_remedy_errors(payload)
                 or transitions.review_petition_disposition_errors(
-                    payload, outstanding_petitions, findings_list))
+                    payload, outstanding_petitions, findings_list,
+                    self.run.waiver_entries()))
         else:
             payload = None
             contract_errors = [
                 "response: no parseable 'review' contract payload "
                 "(absent or malformed output)"]
+        # PRD v0.42 requirement B.1: what this verdict left undisposed, kept
+        # for `_run_rejection_ladder`: a ladder that ran out of re-asks with
+        # these still standing must not let stored waivers carry a rejected
+        # verdict to VERIFIED past them (`_review_undisposed_petitions`).
+        if isinstance(payload, dict):
+            self._review_undisposed_petitions = (
+                transitions.review_petition_disposition_errors(
+                    payload, outstanding_petitions, findings_list,
+                    self.run.waiver_entries()))
         verified = not contract_errors and payload.get("verdict") == "verified"
         if (not contract_errors and payload is not None
                 and payload.get("verdict") == "rejected"
@@ -16497,7 +16528,8 @@ class LoopSupervisor:
                     or transitions.review_cured_when_errors(findings_list)
                     or transitions.review_remedy_errors(parsed)
                     or transitions.review_petition_disposition_errors(
-                        parsed, outstanding_petitions, findings_list)):
+                        parsed, outstanding_petitions, findings_list,
+                        self.run.waiver_entries())):
                 return result
 
         def extra_validate(payload: dict) -> list[str]:
@@ -16514,7 +16546,8 @@ class LoopSupervisor:
                     or transitions.review_cured_when_errors(fresh)
                     or transitions.review_remedy_errors(payload)
                     or transitions.review_petition_disposition_errors(
-                        payload, outstanding_petitions, fresh))
+                        payload, outstanding_petitions, fresh,
+                        self.run.waiver_entries()))
 
         first_attempt_text = last_nonblank_line(result.final_text)
         event_loop = asyncio.get_running_loop()
@@ -18437,6 +18470,16 @@ class LoopSupervisor:
                 else self._gate_rejection_curable_ignoring_ceiling(approach))
             rounds_spent = self._cure_pass_ceiling_spent(approach)
             waivers = self.run.waiver_entries()
+            if review and self._review_undisposed_petitions:
+                # PRD v0.42 requirement B.1: waivers cover FINDINGS, not an
+                # outstanding petition. A rejection whose blocking findings
+                # are all waived is taken as verified only when every
+                # petition outstanding for this review has its ruling.
+                self.run.emit(
+                    "rejection.waiver_withheld", judge=judge,
+                    approach=approach,
+                    petitions=list(self._review_undisposed_petitions))
+                waivers = []
         probe = ladder.decide(
             budget_left=self.budget_left(), verified=verified,
             blocking=blocking, waivers=waivers, incurable=not curable,

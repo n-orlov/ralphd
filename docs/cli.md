@@ -2025,7 +2025,11 @@ and steer still in force. Refused, with nothing written: `K = 0` with no
 approach left (the message names `--cure-rounds K>=1` and `--approaches +N`) and
 `K >= 1` while an accepted finding is `curable: false`, since cure rounds cannot
 fix it -- waive that finding, or take `K = 0` (or `--approaches +N` when none is
-left).
+left). Also refused, with the park left held: waiving every blocking finding of the
+final review while a petitioned task has no ruling, because a waiver of a
+finding is not a disposition of a petition -- settle that task first
+(`amend --waive`, `--status validated|skipped` or `--reopen`) or leave a
+finding unwaived.
 
 A **`secret` question** (`inputQuestion.kind: secret`, `trigger: commit_secret`)
 is what a secret found in a commit parks the run on -- one of three non-findings parks
