@@ -873,56 +873,172 @@ def test_an_applied_reopen_reaches_the_judges_as_the_task_criteria(tmp_path):
 
 
 # -- v0.42 B.4: `abort` ends a parked or paused run ---------------------------
+#
+# Both nodes run the engine's own entry point, `ralphd.engine.main.amain()`
+# (whose return value is the process exit code), in this event loop. The API
+# is the real uvicorn server on an ephemeral loopback port, and the abort is
+# a real `POST /abort` to it. That is the same request `ralphctl abort` and
+# the hub's abort button send. Only the hats (scripted), the clock and the
+# backoff are fakes. A node passes only when `amain()` itself returns: the
+# API server shut down, its port closed, and the run dir's lock released.
 
-async def _abort_over_the_api(sup, body: dict | None = None):
-    """`POST /abort` against the real app, in this event loop: the handler
-    `ralphctl abort` and the hub's abort button reach."""
+_B4_JOB = {
+    "run_id": "abort-run", "max_approaches": 2, "vigilant": False,
+    "on_complete": "exit", "iterations": 30, "route_task_selection": False,
+    "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0,
+    "infra_outage_budget_s": 0.0, "dead_end": "pause"}
+
+
+def _engine_entrypoint(tmp_path: Path, monkeypatch, tasks: list[dict],
+                       script: dict, built: list):
+    """Wire `amain()` onto a run dir holding `tasks` and one spent iteration
+    (so the run resumes straight into the worker loop). Each supervisor
+    `amain()` builds gets the scripted `script` hats, the fake clock and a
+    watch on its park, and is appended to `built`. Returns the `amain`
+    coroutine function and the `signal(name)` lookup of the `parked` and
+    `listening` events."""
+    import uvicorn  # noqa: F401 - the real server amain() starts
+
+    from ralphd.engine import config as config_mod
+    from ralphd.engine import main as main_mod
+    from ralphd.engine import skills as skills_mod
+    from ralphd.engine.loop import LoopSupervisor
+    from tests.conftest import _no_backoff
+
+    seed = _supervisor(tmp_path, tasks, **{
+        k: v for k, v in _B4_JOB.items() if k != "run_id"})
+    cfg_dir, ws = tmp_path / "cfg", tmp_path / "run"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "prd.md").write_text("# PRD\n\nDo the thing.\n")
+    (cfg_dir / "job.yaml").write_text(json.dumps(_B4_JOB))
+    for mod in (config_mod, main_mod, skills_mod):
+        monkeypatch.setattr(mod, "CONFIG_DIR", cfg_dir)
+    monkeypatch.setenv("RALPHD_RUN_DIR", str(seed.run.root))
+    monkeypatch.setenv("RALPHD_WORKSPACE_DIR", str(ws))
+    monkeypatch.setenv("RALPHD_PORT", "0")
+    monkeypatch.setenv("RALPHD_BIND", "127.0.0.1")
+    for var in ("RALPHD_HOST_WORKSPACE", "RALPHD_HOST_WORKSPACES",
+                "RALPHD_HOST_RUN_DIR"):
+        monkeypatch.delenv(var, raising=False)
+
+    signals: dict = {}
+
+    def signal(name: str) -> asyncio.Event:
+        # created lazily, inside the event loop amain() runs in
+        return signals.setdefault(name, asyncio.Event())
+
+    real_write_port = main_mod._write_api_port
+
+    def write_port(run_root, port):
+        real_write_port(run_root, port)
+        signal("listening").set()     # the API is bound and listening
+
+    monkeypatch.setattr(main_mod, "_write_api_port", write_port)
+
+    class _Engine(LoopSupervisor):
+        def __init__(self, cfg, run, workspace):
+            super().__init__(cfg, run, workspace)
+            self.scripted = attach_runner(self, ScriptedRunner(
+                {phase: list(steps) for phase, steps in script.items()}))
+            self._wait_out_backoff = _no_backoff  # type: ignore[method-assign]
+            self._now_epoch = lambda: FAKE_NOW  # type: ignore[method-assign]
+            self.iterations_used = max(self.iterations_used, 1)
+            self._approach = 1
+            real_park = self._park_until_resumed
+
+            async def park():
+                # the engine is actually waiting on a park (the real
+                # `_park_until_resumed`, observed and then delegated to)
+                signal("parked").set()
+                return await real_park()
+
+            self._park_until_resumed = park  # type: ignore[method-assign]
+            built.append(self)
+
+    monkeypatch.setattr(main_mod, "LoopSupervisor", _Engine)
+    return main_mod.amain, signal
+
+
+def _lock_is_held(run_root: Path) -> bool:
+    """True while another open file description holds `.lock` (flock
+    conflicts across descriptions even within one process)."""
+    import fcntl
+
+    with open(run_root / ".lock", "a+") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return False
+
+
+def _port_is_open(port: int) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5):
+            return True
+    except OSError:
+        return False
+
+
+async def _abort_a_parked_engine(entry, built: list):
+    """Run `amain()` until its supervisor is parked and the API listening,
+    send one `POST /abort` to the served API, and wait (bounded) for
+    `amain()` to return. Returns what was seen at the abort and after the
+    exit."""
     import httpx
 
-    from ralphd.engine.api import create_app
-
-    app = create_app(sup.cfg, sup.run, sup)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport,
-                                 base_url="http://engine.example.invalid") as c:
-        return await c.post("/abort", json=body or {})
-
-
-def _watch_parks(sup) -> asyncio.Event:
-    """Set once the engine is actually waiting on a park (the real
-    `_park_until_resumed`, observed and then delegated to)."""
-    parked = asyncio.Event()
-    real = sup._park_until_resumed
-
-    async def park():
-        parked.set()
-        return await real()
-
-    sup._park_until_resumed = park
-    return parked
-
-
-def _resumed_run(tmp_path: Path, **cfg):
-    """A run dir holding real work (one spent iteration, the plan on disk), so
-    `run_job` takes the resumed path straight to the worker loop."""
-    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause",
-                      iterations_used=1, **cfg)
-    runner = attach_runner(sup, ScriptedRunner({
-        "worker": [_no_task_worker] * 4, "review": [], "planner": []}))
-    return sup, runner
+    amain, signal = entry
+    engine = asyncio.create_task(amain())
+    ready = asyncio.ensure_future(asyncio.gather(
+        signal("parked").wait(), signal("listening").wait()))
+    done, _ = await asyncio.wait({engine, ready}, timeout=30,
+                                 return_when=asyncio.FIRST_COMPLETED)
+    assert ready in done, (
+        f"engine ended before parking: {engine.result()!r}"
+        if engine in done else "engine never parked with the API up")
+    sup = built[0]
+    root = sup.run.root
+    seen = {
+        "state": _status(sup)["state"],
+        "inputQuestion": _status(sup).get("inputQuestion"),
+        "worker_calls": sup.scripted.calls.get("worker", 0),
+        "iteration_starts": len(_events(sup, "iteration.start")),
+        "lock_held_while_parked": _lock_is_held(root),
+        "port": int((root / "api.port").read_text()),
+    }
+    async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{seen['port']}", timeout=10) as c:
+        resp = await c.post("/abort", json={})
+    seen["abort_status"] = resp.status_code
+    # a normal engine exit: amain() itself returns, it does not hang in the
+    # API shutdown or the shutdown funnel
+    seen["exit_code"] = await asyncio.wait_for(engine, 30)
+    seen["port_open_after_exit"] = _port_is_open(seen["port"])
+    seen["lock_held_after_exit"] = _lock_is_held(root)
+    return sup, seen
 
 
-def _assert_ended_aborted_and_resumable(sup, final: str, runner,
-                                        worker_calls_at_abort: int) -> None:
-    assert final == "aborted"
+def _assert_ended_aborted_and_resumable(sup, seen: dict) -> None:
+    assert seen["abort_status"] == 200
+    assert seen["lock_held_while_parked"] is True
+    # the engine exited normally: exit code of a run that did not succeed,
+    # API port closed, run dir lock released
+    assert seen["exit_code"] == 1
+    assert seen["port_open_after_exit"] is False
+    assert seen["lock_held_after_exit"] is False
     status = _status(sup)
     assert status["state"] == "aborted"
     assert status["termination"]["class"] == "operator"
     assert status["termination"]["action"] == "abort"
-    # nothing was dispatched once the abort landed
-    assert runner.calls.get("worker", 0) == worker_calls_at_abort
-    assert not _events(sup, "iteration.started")[
-        worker_calls_at_abort:]
+    # nothing was dispatched once the abort landed: no further hat call and
+    # no further `iteration.start` (the event the engine emits per iteration;
+    # one per worker call before the abort, so the name is not vacuous)
+    assert sup.scripted.calls.get("worker", 0) == seen["worker_calls"]
+    assert seen["iteration_starts"] == seen["worker_calls"]
+    assert len(_events(sup, "iteration.start")) == seen["iteration_starts"]
     # `resume` stays eligible: it refuses only an `exhausted` hold, and an
     # operator abort is a terminal `aborted`, never that hold
     from ralphd.cli.main import _exhausted_resume_refusal
@@ -930,54 +1046,38 @@ def _assert_ended_aborted_and_resumable(sup, final: str, runner,
 
 
 def test_abort_of_a_dead_end_park_ends_the_run_aborted_with_one_request(
-        tmp_path):
-    sup, runner = _resumed_run(tmp_path)
+        tmp_path, monkeypatch):
+    built: list = []
+    entry = _engine_entrypoint(
+        tmp_path, monkeypatch, _unreachable_plan(),
+        {"worker": [_no_task_worker] * 4, "review": [], "planner": []}, built)
 
-    async def drive():
-        parked = _watch_parks(sup)
-        job = asyncio.create_task(sup.run_job())
-        await asyncio.wait_for(parked.wait(), 30)
-        assert _status(sup)["state"] == "awaiting_input"
-        parked_calls = runner.calls.get("worker", 0)
-        assert _status(sup)["inputQuestion"]["kind"] == "dead_end"
-        resp = await _abort_over_the_api(sup)
-        assert resp.status_code == 200
-        final = await asyncio.wait_for(job, 30)
-        return final, parked_calls
+    sup, seen = asyncio.run(_abort_a_parked_engine(entry, built))
 
-    final, parked_calls = asyncio.run(drive())
-
-    _assert_ended_aborted_and_resumable(sup, final, runner, parked_calls)
+    assert seen["state"] == "awaiting_input"
+    assert seen["inputQuestion"]["kind"] == "dead_end"
+    _assert_ended_aborted_and_resumable(sup, seen)
     assert sup._abort_reason == "aborted by operator"
+    assert len(built) == 1
 
 
 def test_abort_of_an_operator_pause_ends_the_run_aborted_with_one_request(
-        tmp_path):
-    sup = _supervisor(tmp_path, [_task("001"), _task("002")],
-                      dead_end="pause", iterations_used=1)
-
+        tmp_path, monkeypatch):
     def pausing_worker(sup_, prompt):
         # the operator's `ralphctl pause` lands while this iteration runs, so
         # the run holds `paused` at the next boundary
-        sup.pause("hold for the weekend")
+        sup_.pause("hold for the weekend")
         return _completing_worker(sup_, prompt)
 
-    runner = attach_runner(sup, ScriptedRunner({
-        "worker": [pausing_worker, _completing_worker, _completing_worker],
-        "review": [], "planner": []}))
+    built: list = []
+    entry = _engine_entrypoint(
+        tmp_path, monkeypatch, [_task("001"), _task("002")],
+        {"worker": [pausing_worker, _completing_worker, _completing_worker],
+         "review": [], "planner": []}, built)
 
-    async def drive():
-        parked = _watch_parks(sup)
-        job = asyncio.create_task(sup.run_job())
-        await asyncio.wait_for(parked.wait(), 30)
-        assert _status(sup)["state"] == "paused"
-        parked_calls = runner.calls.get("worker", 0)
-        assert parked_calls == 1
-        resp = await _abort_over_the_api(sup)
-        assert resp.status_code == 200
-        final = await asyncio.wait_for(job, 30)
-        return final, parked_calls
+    sup, seen = asyncio.run(_abort_a_parked_engine(entry, built))
 
-    final, parked_calls = asyncio.run(drive())
-
-    _assert_ended_aborted_and_resumable(sup, final, runner, parked_calls)
+    assert seen["state"] == "paused"
+    assert seen["worker_calls"] == 1
+    _assert_ended_aborted_and_resumable(sup, seen)
+    assert len(built) == 1
