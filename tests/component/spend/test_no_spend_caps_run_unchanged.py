@@ -165,6 +165,20 @@ def _drive_costed(tmp_path, monkeypatch, caps):
 _TIMESTAMPS = frozenset({"ts", "tsEpoch"})
 
 
+def _without_task_approach(events):
+    """`events` as 0.39 wrote them: v0.42 B.6 stamps every `task` event with
+    the approach that recorded the move (SPEC.md, `task` event row: additive,
+    absent from older run dirs). Each of these one-approach runs stamps
+    approach 1, which is held here before the key leaves the comparison."""
+    out = []
+    for event in events:
+        if event.get("type") == "task":
+            assert event.get("approach") == 1, event
+            event = {k: v for k, v in event.items() if k != "approach"}
+        out.append(event)
+    return out
+
+
 def _normal(events):
     """An event without what differs between two runs of the same script."""
     return [{k: v for k, v in e.items() if k not in _TIMESTAMPS and not k.endswith("Path")}
@@ -233,7 +247,8 @@ def test_a_run_with_only_hat_caps_emits_the_events_0_39_emitted(
     # the one spend event the 80 % warning adds, none of the other spend events
     assert [e["type"] for e in events if e["type"].startswith("spend.")] == [
         "spend.warning"]
-    rest = [e for e in events if not e["type"].startswith("spend.")]
+    rest = _without_task_approach(
+        [e for e in events if not e["type"].startswith("spend.")])
     assert [e["type"] for e in rest] == EVENTS_0_39
     for event in rest:
         if event["type"] == "petitions_paths_read":
@@ -475,7 +490,8 @@ def capture(name, tmp_path, monkeypatch, capsys) -> dict:
     as_json = _ctl(registry, capsys, "--json", "status", "capped")
     record = {
         "final": final, "order": order, "dispatched": sup.runner.dispatched,
-        "events": _all_events(sup.run.root), "status": status,
+        "events": _without_task_approach(_all_events(sup.run.root)),
+        "status": status,
         "statusText": [text.returncode, text.stdout],
         "statusJson": [as_json.returncode, json.loads(as_json.stdout)],
     }

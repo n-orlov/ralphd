@@ -663,6 +663,11 @@ class LoopSupervisor:
         # an iteration slot. `_ask_contract_fix` never calls
         # `_run_iteration_once` or touches `self.iterations_used`.
         self._contract_calls = 0
+        # PRD A.1.2: True while the gate sidecar the last `verdict_gate`
+        # ladder re-asked over was never repaired (`_verdict_gate_read_reply`
+        # sets it on exhaustion); `_gate_findings` then reads no channel, so
+        # exhaustion inserts no cure and spends no pass.
+        self._gate_channel_unrepaired = False
         # Task 008 (#5): the *episode clock* driving infra retries. One
         # "episode" is one continuous outage: consecutive infra-classified
         # attempts with no iteration reaching the model in between. Retries
@@ -863,7 +868,10 @@ class LoopSupervisor:
         # or None). The next worker pass re-dispatches each as a fresh first
         # attempt, whatever the state of the phase's tasks.
         self._phase_review_resume: dict[str, str | None] = {}
-        self._last_task_snapshot: dict = {}
+        # v0.42 B.6: a resumed process starts from what the log last
+        # recorded, so its first diff logs real moves only, never every task
+        # again as a creation (`state.logged_task_statuses`).
+        self._last_task_snapshot: dict = state.logged_task_statuses(run.root)
         self.deadline = time.monotonic() + cfg.job_timeout_s
         # Task 011 (#5): wall-clock twin of self.deadline (published as
         # status.json's deadlineAt) plus the running total of time this run
@@ -4757,7 +4765,8 @@ class LoopSupervisor:
         for tid, status in tasks.items():
             old = self._last_task_snapshot.get(tid)
             if old != status:
-                self.run.emit("task", taskId=tid, oldStatus=old, newStatus=status)
+                self.run.emit("task", taskId=tid, oldStatus=old, newStatus=status,
+                              approach=self._approach)
         self._last_task_snapshot = tasks
 
     def _emit_task_status(self, task_id: str, old_status, new_status: str,
@@ -4778,6 +4787,7 @@ class LoopSupervisor:
         saw both the pre-spawn in-progress claim and the applied-completion
         move emitted a second time, one iteration after each really
         happened)."""
+        extra.setdefault("approach", self._approach)
         self.run.emit("task", taskId=task_id, oldStatus=old_status,
                       newStatus=new_status, **extra)
         self._last_task_snapshot[task_id] = new_status
@@ -12305,6 +12315,11 @@ class LoopSupervisor:
         through to the ordinary archive/replan-or-finish edges below,
         never a cure pass over findings the engine cannot itself parse.
         """
+        if self._gate_channel_unrepaired:
+            # PRD A.1.2: the ladder re-asked over this sidecar and no
+            # complete corrected findings list came back, so whatever the
+            # file now holds is not the gate's repaired channel.
+            return None
         items = self._gate_findings_readable()
         if items is None or transitions.review_cured_when_errors(items):
             # A curable blocking finding with no usable `cured_when` is a
@@ -12345,19 +12360,42 @@ class LoopSupervisor:
 
     def _gate_findings_raw_entries(self) -> list[dict] | None:
         """The gate sidecar's object entries as JSON, without schema
-        validation, or `None` when the file is absent, unreadable or not a
-        JSON list. Only the `cured_when` rule reads this."""
+        validation, or `None` when the file is absent, unreadable (not
+        UTF-8, nested past the parser's limit) or not a JSON list. Only the
+        `cured_when` rule reads this."""
         path = self.run.verdict_gate_findings_json_file
         try:
             parsed = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(parsed, list):
             return None
         return [f for f in parsed if isinstance(f, dict)]
 
+    def _gate_sidecar_prompt_text(self) -> str:
+        """The gate sidecar as the re-ask prompt quotes it. PRD A.1.2: the
+        file is whatever the hat (or anything else) left on disk, so no
+        content may stop the ladder from asking again. Bytes that are not
+        UTF-8 are shown with the bad bytes replaced, and a file that cannot
+        be read at all is named as such, instead of raising out of the
+        ladder before its existing exhaustion outcome."""
+        path = self.run.verdict_gate_findings_json_file
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return "(absent or empty)"
+        except OSError as exc:
+            return f"(unreadable: {type(exc).__name__})"
+        try:
+            current = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return ("(not valid UTF-8; undecodable bytes replaced)\n"
+                    + data.decode("utf-8", errors="replace"))
+        return current if current.strip() else "(absent or empty)"
+
     async def _ask_gate_findings_fix(
-        self, errors: list[str], final_text: str | None
+        self, errors: list[str], final_text: str | None,
+        received: list | None = None,
     ) -> tuple[str, dict]:
         """The verdict gate's contract re-ask when its findings SIDECAR is
         what is wrong. `_ask_contract_fix` forbids workspace work, so a
@@ -12367,12 +12405,13 @@ class LoopSupervisor:
         the gate's own sidecar (`write_findings_json` validates every
         finding first; an invalid list is never written) and hands the
         payload, without `findings`, back to the ladder, which re-reads the
-        sidecar on the next validation. Uncounted, like every re-ask."""
+        sidecar on the next validation. Uncounted, like every re-ask.
+
+        `received`, when given, gets the written list appended once it has
+        validated and is on disk: that is the only way the re-ask repairs
+        the channel (`_gate_channel_errors`)."""
         path = self.run.verdict_gate_findings_json_file
-        try:
-            current = path.read_text()
-        except OSError:
-            current = ""
+        current = self._gate_sidecar_prompt_text()
         contract_dir = self.run.artifacts_dir / "contract"
         contract_dir.mkdir(parents=True, exist_ok=True)
         self._contract_calls += 1
@@ -12409,7 +12448,10 @@ class LoopSupervisor:
         line = last_nonblank_line(raw)
         try:
             corrected = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError, RecursionError):
+            # not a payload the engine can read (not JSON, an integer past
+            # the interpreter's digit limit, nesting past its recursion
+            # limit); the ladder judges `raw` and re-asks
             return raw, usage
         if not isinstance(corrected, dict) or "findings" not in corrected:
             return raw, usage
@@ -12418,6 +12460,9 @@ class LoopSupervisor:
             findings.write_findings_json(path, items)
         except (ValueError, OSError, TypeError) as exc:
             log.warning("verdict_gate re-ask findings not written: %s", exc)
+        else:
+            if received is not None:
+                received.append(items)
         return json.dumps(corrected), usage
 
     def _gate_rejection_signature(
@@ -13065,6 +13110,7 @@ class LoopSupervisor:
         same output budget cannot help, so the ladder is skipped) and
         `empty_reply` when the ladder was exhausted on replies that were all
         empty. The caller decides whether a retry is still available."""
+        self._gate_channel_unrepaired = False
         if result is None:
             return False, None, None
         cut_short = self._phase_judge_cut_short(result)
@@ -13077,7 +13123,10 @@ class LoopSupervisor:
             return False, None, "output_truncated"
         try:
             parsed = json.loads(last_nonblank_line(result.final_text))
-        except (json.JSONDecodeError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            # not JSON, or JSON the parser cannot convert (an integer past
+            # the interpreter's digit limit, nesting past its recursion
+            # limit): an invalid reply, which the ladder below re-asks
             parsed = None
         if isinstance(parsed, dict) and not contracts.validate_payload("verdict_gate", parsed):
             if not (transitions.verdict_gate_report_errors(parsed)
@@ -13088,14 +13137,24 @@ class LoopSupervisor:
         first_attempt_text = last_nonblank_line(result.final_text)
         event_loop = asyncio.get_running_loop()
         replies: list[str] = []
+        # PRD A.1.2: once the findings sidecar has been re-asked over, the
+        # channel stays open until a re-ask reply carries a complete
+        # corrected findings list that the engine validated and wrote, and
+        # the file on disk still reads back valid -- whatever verdict a later
+        # reply claims, and whatever else happens to the file meanwhile.
+        channel = {"open": False, "received": []}
 
         def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
-            if self._gate_findings_cured_when_errors():
+            if (self._gate_findings_cured_when_errors()
+                    or self._gate_channel_errors(channel)):
+                channel["open"] = True
+                channel["received"] = []
                 coro = self._ask_gate_findings_fix(
-                    prior_errors or [], result.final_text)
+                    prior_errors or [], result.final_text,
+                    received=channel["received"])
             else:
                 coro = self._ask_contract_fix(
                     "verdict_gate", prior_errors or [],
@@ -13112,24 +13171,56 @@ class LoopSupervisor:
             state=self.run,
             extra_validate=lambda payload: (
                 transitions.verdict_gate_report_errors(payload)
-                or self._gate_sidecar_errors(payload)),
+                or self._gate_sidecar_errors(payload, channel=channel)),
         )
         if not enforcement.ok:
+            self._gate_channel_unrepaired = bool(
+                self._gate_channel_errors(channel))
             all_empty = all(not r.strip() for r in replies)
             return False, None, "empty_reply" if all_empty else None
         payload = enforcement.payload
         approved = payload.get("verdict") == "verified"
         return approved, payload, None
 
-    def _gate_sidecar_errors(self, payload: dict) -> list[str]:
+    def _gate_sidecar_errors(self, payload: dict, *,
+                             channel: dict | None = None) -> list[str]:
         """A `rejected` gate claim whose findings sidecar carries a curable
         blocking finding with a missing or unusable `cured_when` is a
-        contract violation: the sidecar is read fresh on every attempt, so a
-        corrected file is what ends the re-ask. A `verified` claim writes no
-        findings and is never held to the rule."""
+        contract violation: the sidecar is read fresh on every attempt. A
+        `verified` claim writes no findings and is never held to the rule --
+        unless the ladder has already re-asked over the sidecar (`channel`
+        open, `_gate_channel_errors`): then no verdict, `verified` included,
+        satisfies the contract until the corrected channel was received and
+        validated."""
+        channel_errors = self._gate_channel_errors(channel)
+        if channel_errors:
+            return channel_errors
         if payload.get("verdict") != "rejected":
             return []
         return self._gate_findings_cured_when_errors()
+
+    def _gate_channel_errors(self, channel: dict | None) -> list[str]:
+        """PRD A.1.2: why a gate findings channel the ladder re-asked over
+        is not yet repaired; `[]` when it was never re-asked over, or when
+        the latest sidecar re-ask's reply carried a complete findings list
+        the engine validated and wrote (`_ask_gate_findings_fix`'s
+        `received`) AND the sidecar reads back schema-valid with every
+        curable blocking finding carrying a usable `cured_when`. An absent
+        or unreadable file is never a repaired channel."""
+        if not channel or not channel.get("open"):
+            return []
+        errors: list[str] = []
+        if not channel.get("received"):
+            errors.append(
+                "the findings sidecar was re-asked over and the reply "
+                "carried no complete corrected findings list: reply with "
+                "the corrected verdict payload plus a `findings` key "
+                "holding every finding")
+        if self._gate_findings_readable() is None:
+            errors.append(
+                "the findings sidecar (verdict-gate-findings.json) is "
+                "absent or unreadable")
+        return errors + self._gate_findings_cured_when_errors()
 
     def _record_gate_approach_verdict(self, approach: int, approved: bool,
                                       payload: dict | None) -> None:
@@ -21122,8 +21213,7 @@ class LoopSupervisor:
         tasks_doc = self.run.read_tasks()
         tasks = tasks_doc.get("tasks") or []
         events = state.read_events(
-            self.run.root,
-            types=(resolver_mod.TASK_EVENT, resolver_mod.REJECTED_EVENT))
+            self.run.root, types=resolver_mod.CONTEXT_EVENT_TYPES)
         open_petitions = petitions.open_unconfirmed_petitions(
             self.workspace, self.run, contract_text=self._contract_text(),
             tasks=tasks)
@@ -21142,8 +21232,7 @@ class LoopSupervisor:
         sections use, so the check below judges against what the resolver was
         shown."""
         events = state.read_events(
-            self.run.root,
-            types=(resolver_mod.TASK_EVENT, resolver_mod.REJECTED_EVENT))
+            self.run.root, types=resolver_mod.CONTEXT_EVENT_TYPES)
         return resolver_mod.covering_amendments(
             task_ids, events, state.amendment_entries(CONFIG_DIR),
             self._approach, state.reopen_applied_files(self.run.root))

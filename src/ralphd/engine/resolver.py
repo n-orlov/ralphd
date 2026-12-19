@@ -39,6 +39,15 @@ PROMPT_NAME = "resolver"
 # record keeps only the latest `validationNotes`, the resolver is shown all.
 REJECTED_EVENT = "task.verify_rejected"
 TASK_EVENT = "task"
+# The `phase` event `_step_planning` emits as each planning pass starts
+# (`phase: planning`), the uncharged same-approach replan of a graph fault
+# included: the boundary between one plan and the next (`_failure_event`).
+PHASE_EVENT = "phase"
+PLANNING_PHASE = "planning"
+# What the resolver reads from the event log: the prompt's task sections and
+# the engine's own amendment check read the same types, so they judge the
+# same failure.
+CONTEXT_EVENT_TYPES = (TASK_EVENT, REJECTED_EVENT, PHASE_EVENT)
 
 # The `origin` a task a resolver edit inserted carries (the sibling of
 # `state.TASK_ORIGIN_STEER`), and the `source` / `origin` its audit events name.
@@ -156,11 +165,12 @@ def rejection_reasons(events: Iterable[dict], task: dict) -> list[dict]:
     return out
 
 
-def failure_ts(events: Iterable[dict], task_id: str) -> str | None:
+def failure_ts(events: Iterable[dict], task_id: str,
+               approach: Any = None) -> str | None:
     """When the task last moved to `failed` (the `ts` of its latest `task`
-    event naming that status), or None when no such event is recorded (a 0.41
-    run dir, or a task that has not failed)."""
-    ev = _failure_event(events, task_id)
+    event naming that status, see `_failure_event`), or None when no such
+    event is recorded (a 0.41 run dir, or a task that has not failed)."""
+    ev = _failure_event(events, task_id, approach)
     return None if ev is None else str(ev["ts"])
 
 
@@ -171,12 +181,59 @@ def _ts_epoch(ts: Any) -> float | None:
         return None
 
 
-def _failure_event(events: Iterable[dict], task_id: str) -> dict | None:
-    """The task's latest `task` event moving it to `failed` (see `failure_ts`)."""
+def _failure_event(events: Iterable[dict], task_id: str,
+                   approach: Any = None) -> dict | None:
+    """The latest `task` event moving this INSTANCE of the task to `failed`
+    (see `failure_ts`). A task id is not an identity across plans: a later
+    plan -- another approach's, or the same approach's own uncharged replan
+    after a graph fault -- may plan a different task under the same id, and
+    an id's failure in a prior plan is not this task's failure. So a failure
+    counts only when it
+
+    - is stamped with the `approach` asked about (an event with no stamp, as
+      a 0.41 run dir wrote them, is read as this approach, like an amendment
+      is),
+    - comes after the latest planning pass (`phase: planning`, emitted before
+      the pass installs its plan, so every task of the plan in force was
+      planned after it), whatever its approach: the engine records a reused
+      id's move into the new plan as an ordinary `failed -> pending`, never
+      as a creation, so the planning pass is what ends the old instance, and
+    - comes after the latest event that created the id (`oldStatus` absent: a
+      new task, such as a mid-plan insert), since an id created again starts
+      a new instance whose history begins there; the creation event itself
+      may be the failure. A creation event naming the very status the log
+      last recorded for the id is not a creation but a re-log: a resumed
+      process whose task diff started empty (as every one did before the
+      engine seeded it from the log, `state.logged_task_statuses`) logged
+      each task again, unchanged, as if new -- the old plan's failed task
+      too, when it resumed into a planning pass and its first diff ran
+      before the new plan was written. A re-log is neither a new instance
+      nor a new failure: it does not move the instance's failure later, and
+      after a planning pass it does not bring the old plan's failure back.
+      A creation the steer insert tool recorded (`newInstance`) is never a
+      re-log: a steer pass may delete a task and insert another under the
+      same id, which the plan-diff alone logs as an ordinary
+      `failed -> pending`, and the insert is where the new instance begins.
+
+    Events are read in log order, which is the order they happened in."""
     found = None
+    last = None              # the id's last logged status, across plans too
     for ev in events:
-        if (ev.get("type") == TASK_EVENT and ev.get("taskId") == task_id
-                and ev.get("newStatus") == "failed" and ev.get("ts")):
+        if (ev.get("type") == PHASE_EVENT
+                and ev.get("phase") == PLANNING_PHASE):
+            found = None                       # a new plan: a new instance
+            continue
+        if ev.get("type") != TASK_EVENT or ev.get("taskId") != task_id:
+            continue
+        if not ev.get("oldStatus"):
+            if (last is not None and ev.get("newStatus") == last
+                    and not ev.get("newInstance")):
+                continue                       # a resume's re-log, unchanged
+            found = None                       # a new instance of this id
+        last = ev.get("newStatus")
+        if (ev.get("newStatus") == "failed" and ev.get("ts")
+                and (approach is None or ev.get("approach") is None
+                     or ev["approach"] == approach)):
             found = ev
     return found
 
@@ -206,7 +263,7 @@ def covering_amendment(task_id: str, events: Iterable[dict],
     covers; one with no stamp is read as this approach, like review does) and
     after the task's failure (`recorded_after`). A task with no recorded
     failure has nothing a ruling could post-date, so nothing covers it."""
-    failure = _failure_event(events, task_id)
+    failure = _failure_event(events, task_id, approach)
     if failure is None or _ts_epoch(failure.get("ts")) is None:
         return None
     applied = set(applied_reopens)

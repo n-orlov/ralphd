@@ -1448,10 +1448,22 @@ finding from the re-ask. The sidecar is a file, and a re-ask forbids workspace w
 the re-ask (`_ask_gate_findings_fix`) asks for the corrected verdict payload
 with the complete corrected findings list under a `findings` key; the engine
 writes that list to the sidecar (only after every finding validates) and
-re-reads the file on the next attempt, never the reply. The same ladder runs
+re-reads the file on the next attempt, never the reply. Once that re-ask
+has been made the contract stays unsatisfied, whichever verdict a later reply
+claims, until a re-ask reply carries a complete corrected findings list that
+the engine validated and wrote, and the sidecar reads back schema-valid with a
+usable `cured_when` on every curable blocking finding
+(`_gate_channel_errors`): a verdict-only retry (even a `verified` one) cannot
+approve over the unrepaired channel, and neither can an absent, truncated or
+otherwise replaced sidecar that no reply carried. No sidecar content or
+reply content stops the ladder before that outcome: a sidecar that is not
+UTF-8, a directory, JSON nested past the parser's limit, or an integer past
+the interpreter's digit limit is quoted or named in the next re-ask and reads
+as unrepaired, and a reply nested past that limit or holding such an integer
+is an ordinary malformed reply (the interpreter's limit is not raised). The same ladder runs
 for the final peer gate and the phase-scoped one, and `FINDING_SCHEMA`'s
 `required` list is unchanged. When the ladder is spent with the field still
-missing, `_gate_findings` reads the sidecar as unusable: no cure task is
+missing or the channel unrepaired, `_gate_findings` reads the sidecar as unusable: no cure task is
 inserted, no cure pass is charged, and the outcome is the gate ladder's
 existing exhaustion outcome for an unrepaired payload (the approach is
 archived and a composite PRD written on the final gate; the no-verdict park of
@@ -2861,7 +2873,18 @@ that event existed shows the task's latest `validationNotes`); for a task the op
 has ruled on, the latest replacement ruling covering it (v0.42 B.6: the newest
 `state.amendment_entries` entry for that `taskId`, mode `replace` or an applied
 `reopen`, stamped with this approach or with none, recorded after the task's latest
-move to `failed`; an entry from another approach or from before the failure is not
+move to `failed` in this approach (a `failed` move stamped with another approach, one
+that predates the latest planning pass (`phase: planning`, the same approach's uncharged
+graph-fault replan included, whose plan logs a reused id as `failed -> pending`), or one
+that predates the latest event that created the id anew, is another task instance's
+failure and confers no authority; a steer pass that deletes a task and inserts another
+under its id is such a creation however short the pass, because the insert records it
+as a `task` event with no `oldStatus` marked `newInstance` (the plan diff alone would
+log only an ordinary `failed -> pending`), and a marked creation is a new instance even
+when it names the status the log last recorded for the id; an unmarked creation naming
+that status is a resumed process's re-log, not a new instance, and a resumed
+process diffs the plan against the log's last recorded statuses, so it logs no such
+re-log); an entry from another approach or from before the failure is not
 carried. "After" is decided by the sub-second `tsEpoch` both the amendment header and
 the `task` event carry, when each agrees with its own `ts`; without both, the ruling
 must fall in a later second than the failure, so one whose order inside a single
@@ -4542,7 +4565,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `iteration.start` | `number`, `phase`, `model` | an iteration's agent process is about to start |
 | `iteration.attempt_archived` | `number`, `attempt`, `path`, `files` | a reused slot's earlier (crashed) attempt was moved to `iterations/NNNN/attempts/NN/` before the new one wrote (§5.5) |
 | `iteration.end` | `number`, `phase`, `exitCode`, `interrupted`, `sawComplete`, `sawVerified`, `error`, `faultClass` | that iteration finished |
-| `task` | `taskId`, `oldStatus`, `newStatus`, `tsEpoch` (v0.42, additive: the same instant as `ts` in sub-second epoch seconds, absent in older run dirs) | a task's status changed in `tasks.json` (polled while the agent runs, so it lands mid-iteration) |
+| `task` | `taskId`, `oldStatus`, `newStatus`, `tsEpoch` (v0.42, additive: the same instant as `ts` in sub-second epoch seconds, absent in older run dirs), `approach` (v0.42, additive: the approach that recorded the move, absent in older run dirs) | a task's status changed in `tasks.json` (polled while the agent runs, so it lands mid-iteration) |
 | `signal` | `signal` (`COMPLETE` \| `VERIFIED` \| `taskVerified`), `taskId` | a sentinel was accepted |
 | `progress_claim` | `taskId`, `corroborated`, `deltaSize` | a worker's `progress` block (§4.5) was accepted alongside `no_verdict` -- `corroborated` iff `commit`/`file` evidence lined up with a nonzero workspace-fingerprint delta, or `external` evidence was the first of a consecutive run of tree-delta-free claims on that task; `deltaSize` is `_progress_claim_delta_size()`'s own count of changed paths (task 012, PRD requirement A.2, #156) |
 | `task.repoll_backoff` | `taskId`, `consecutiveCount`, `backoffSeconds`, `deferredUntil` | the SECOND or later consecutive re-poll on this task (PRD v0.29 requirement A.1-A.4, #279, task 001; §4.5's re-poll definition) -- `LoopSupervisor._apply_engine_repoll_backoff` deferred the task back to `pending` instead of letting the ordinary no-progress witness formula see this pass; `consecutiveCount` is the ladder position (`2`, `3`, `4`, ...), `backoffSeconds` is `min(600 * 2 ** (consecutiveCount - 2), 1800)` |

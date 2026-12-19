@@ -73,6 +73,7 @@ import httpx
 import pytest
 from tests.component.cli.test_cli_docker import Ctl, ctl
 from tests.component.cli.test_cli_resume import _seed_run
+from tests.component.engine.test_retry_now import _skewed_clock
 
 from ralphd.engine.api import create_app
 from ralphd.engine.loop import LoopSupervisor
@@ -528,22 +529,36 @@ async def test_an_abort_wakes_a_loop_parked_in_an_infra_backoff_wait(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_retry_now_is_still_the_bell_that_reports_a_manual_retry(tmp_path):
+@pytest.mark.parametrize("measured_s", [0.0, 6.25])
+async def test_retry_now_is_still_the_bell_that_reports_a_manual_retry(tmp_path, monkeypatch,
+                                                                       measured_s):
     """Task 015's own bell is untouched by K: `POST /retry` -> `retry_now()`
     still ends the wait AND still reports `woken=True`, the flag that
     restarts the outage-budget episode clock. Racing a second event must not
-    have merged the two senses into one."""
+    have merged the two senses into one.
+
+    PRD C.2: the wake is proven by the wait's returned branch, and the seconds
+    booked by a deterministic clock (the supervisor's `time` skewed while the
+    wait is parked), never by a wall-time cutoff -- so a correctly woken wait
+    that measured more than five seconds passes, while a missed wake sits out
+    the real 30 s timer and comes back on the timer branch, booking the whole
+    bound."""
     sup = _supervisor(tmp_path)
+    clock = _skewed_clock(monkeypatch)
     task = await _parked_in_a_backoff_wait(sup, _BACKOFF_BOUND_S)
 
-    prompt_s = _prompt_bound(_BACKOFF_BOUND_S)
-    loop = asyncio.get_running_loop()
-    started = loop.time()
+    clock.skew += measured_s   # the measured wait advances while the loop is parked
     assert sup.retry_now() is True, "parked in a wait -- there IS something to wake"
-    waited_s, retry_woke = await asyncio.wait_for(task, timeout=prompt_s)
+    waited_s, retry_woke = await task
 
     assert retry_woke is True, "the manual-retry sense of `woken` must survive"
-    assert loop.time() - started < prompt_s and waited_s < prompt_s
+    # Booked = the seconds the supervisor's own clock observed, which include
+    # the whole fake-clock advance and never reach the 30 s backoff.
+    assert measured_s <= waited_s < _BACKOFF_BOUND_S, waited_s
+    # A retry-now wake is not a control-plane wake: no `boundedBy` record.
+    assert not [e for e in read_events(sup.run.root)
+                if e.get("type") == "log" and e.get("boundedBy")]
+    assert not sup._infra_waiting, "the wait cleared its own flag on the way out"
     # Narrow by construction, unchanged: nothing waiting -> False (the 409).
     assert sup.retry_now() is False
 

@@ -46,6 +46,7 @@ from tests.component.engine.test_infra_retry_schedule import (
     _stub_attempts,
     _supervisor,
 )
+from tests.component.engine.test_retry_now import _skewed_clock
 
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import read_events
@@ -57,6 +58,9 @@ from ralphd.engine.state import read_events
 _REAL_WAIT_OUT_BACKOFF = LoopSupervisor._wait_out_backoff
 
 _BACKOFF_BOUND_S = 30.0   # far larger than the 5s DoD 15 measures against
+# PRD C.2: a correctly woken retry-now wait may measure more than five seconds
+# (the supervisor's clock is skewed by this much while the wait is parked).
+_MEASURED_WAIT_S = 7.0
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +215,7 @@ async def test_real_steer_during_real_backoff_returns_promptly_no_second_child(
 
 @pytest.mark.asyncio
 async def test_manual_retry_now_during_real_backoff_still_dispatches_a_second_child(
-        tmp_path):
+        tmp_path, monkeypatch):
     """Contrast: `POST /retry` -> `retry_now()` keeps its existing
     reset/accounting semantics untouched -- it is a DELIBERATE second
     attempt, not a control-plane wake, and this task changes nothing about
@@ -220,25 +224,41 @@ async def test_manual_retry_now_during_real_backoff_still_dispatches_a_second_ch
     sup = _supervisor(tmp_path, infra_retry_backoff_s=[_BACKOFF_BOUND_S],
                       infra_outage_budget_s=1000.0)
     calls = _rig_real_backoff(sup, [_infra_result(), _infra_result()])
+    clock = _skewed_clock(monkeypatch)
+    wakes: list[tuple[float, bool]] = []
+    real_wait = sup._wait_out_backoff
+
+    async def _recording_wait(backoff):
+        result = await real_wait(backoff)
+        wakes.append(result)
+        return result
+    sup._wait_out_backoff = _recording_wait  # type: ignore[method-assign]
 
     async def _retry_soon():
         await _wait_until_parked(sup)
+        clock.skew += _MEASURED_WAIT_S  # the parked wait measures past five seconds
         assert sup.retry_now() is True
 
-    started = time.monotonic()
-    # `run_iteration` itself does NOT return within 5s here -- the second
+    # `run_iteration` itself does NOT return here -- the second
     # attempt is infra-classified too, so the wrapper sits out a fresh 30s
     # backoff after it, unwoken this time. Only the SECOND DISPATCH itself
     # (the thing this contrast is proving `retry_now` still does) is bounded.
     driver = asyncio.ensure_future(sup.run_iteration("worker"))
-    await asyncio.wait_for(_retry_soon(), timeout=5.0)
+    await _retry_soon()   # `_wait_until_parked` raises if the wait never starts
     for _ in range(400):
         if len(calls) >= 2:
             break
         await asyncio.sleep(0.005)
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 5.0
+    # The first wait ended on the retry-now wake branch (not its 30s timer):
+    # that, not a wall-time cutoff, is the proof the long backoff was cut short.
+    assert wakes and wakes[0][1] is True, wakes
+    # ... and the seconds booked are the ones the supervisor's (fake) clock
+    # observed: more than five, never the whole 30s bound.
+    assert _MEASURED_WAIT_S <= wakes[0][0] < _BACKOFF_BOUND_S, wakes
+    booked = [e["waitedS"] for e in read_events(sup.run.root)
+              if e.get("type") == "deadline_extended"]
+    assert booked[:1] == [pytest.approx(wakes[0][0], abs=0.01)], booked
     assert calls == ["worker", "worker"], (
         "a manual retry must still dispatch a fresh attempt: "
         f"{calls}")

@@ -28,6 +28,7 @@ from tests.component.engine.test_infra_retry_schedule import (
     _stub_attempts,
     _supervisor,
 )
+from tests.component.engine.test_retry_now import _skewed_clock
 
 from ralphd.engine.config import (
     DEFAULT_INFRA_OUTAGE_BUDGET_S,
@@ -143,19 +144,22 @@ async def test_the_thirty_minute_wait_is_interruptible_by_retry_now(
     sup._infra_waiting = True  # what the wrapper sets around the wait
     sup._retry_now.clear()
 
+    clock = _skewed_clock(monkeypatch)
+
     async def ring_the_doorbell():
         await asyncio.sleep(0.05)
+        clock.skew += 6.0  # PRD C.2: the woken wait measured more than five seconds
         assert sup.retry_now() is True
 
-    loop = asyncio.get_running_loop()
-    started = loop.time()
     waited, woken = (await asyncio.gather(
         sup._wait_out_backoff(DEFAULT_INFRA_RETRY_BACKOFF_MAX_S),
         ring_the_doorbell()))[0]
 
+    # The returned wake branch is the proof the 300s backoff was cut short
+    # (no wall-time cutoff); only the seconds actually spent are booked.
     assert woken is True, "the wait must end because the operator asked"
-    assert loop.time() - started < 5.0, "a 300s backoff was cut short"
-    assert waited < 5.0, "only the seconds actually spent are booked"
+    assert 6.0 <= waited < DEFAULT_INFRA_RETRY_BACKOFF_MAX_S, \
+        "only the seconds actually spent (fake clock) are booked, never the full backoff"
     assert [ev["type"] for ev in _events(sup.run, "infra_retry_now")] == [
         "infra_retry_now"], "the manual retry is auditable"
     # Narrow by construction: nothing to wake -> False (the API's 409 path).

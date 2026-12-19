@@ -3993,6 +3993,16 @@ def steer_task_insert(run: "RunDir", task: dict) -> dict:
         new_task["dependsOn"] = accepted
     tasks.append(new_task)
     run.write_tasks(data)
+    # A task id is not an identity: a steer pass may delete a task and insert
+    # another under the same id. The engine's end-of-iteration diff only sees
+    # the id's status move (`failed -> pending`), never that it is a new task,
+    # so the insert itself records the start of the new instance, durably and
+    # before any later write (`resolver._failure_event`). Not a new event type:
+    # the `task` event with no `oldStatus` is the creation event, and
+    # `newInstance` says this one is a real creation even when the status it
+    # names is the one the log last recorded.
+    run.emit("task", taskId=task_id, oldStatus=None, newStatus="pending",
+             newInstance=True)
     return {"inserted": True, "taskId": task_id}
 
 
@@ -10269,6 +10279,21 @@ def read_events(run_root: Path, types=None, limit: int | None = None) -> list[di
     except OSError:
         return []
     return out[-limit:] if limit is not None and limit >= 0 else out
+
+
+def logged_task_statuses(run_root: Path) -> dict[str, Any]:
+    """Each task id's status as the event log last recorded it (the
+    `newStatus` of its latest `task` event), the baseline a resumed process
+    diffs the plan against. Without it a fresh process's first diff logs
+    every task, unchanged, as a creation (`oldStatus` absent), which reads as
+    a new task instance -- a stale failure re-logged under the current
+    approach, or a failure re-logged after the rulings on it (v0.42 B.6). An
+    empty or missing log is an empty baseline, as a new run's is."""
+    out: dict[str, Any] = {}
+    for ev in read_events(run_root, types=("task",)):
+        if ev.get("taskId") is not None:
+            out[ev["taskId"]] = ev.get("newStatus")
+    return out
 
 
 def _last_fault_iteration(run_root: Path) -> dict | None:
