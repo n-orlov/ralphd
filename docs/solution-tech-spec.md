@@ -1031,8 +1031,8 @@ flowchart TD
     Blocking -->|yes| Budget{"Budget spent?"}
     Budget -->|yes| Exhausted["Exhausted hold"]
     Budget -->|no| Waived{"Every blocking finding waived?"}
-    Waived -->|yes| Gate
-    Waived -->|no| Park{"Incurable finding, reviewer gate, or cure rounds spent?"}
+    Waived -->|"yes, and no petition left unruled"| Gate
+    Waived -->|"no, or a petition is unruled: stored waivers withheld"| Park{"Incurable finding, reviewer gate, or cure rounds spent?"}
     Park -->|yes| Pause["Park in awaiting_input"]
     Park -->|no| Cure["Cure state: insert cure and retake tasks, count one round"]
     Cure --> Work
@@ -1230,8 +1230,8 @@ flowchart TD
     Budget -->|no| Verified{"Verified?"}
     Verified -->|yes| Next["Review: peer gate if on, else finish. Gate: finish"]
     Verified -->|no| Waived{"Every blocking finding under a stored waiver?"}
-    Waived -->|yes| Next
-    Waived -->|no| Park{"Incurable finding, raise_operator_gate, or rounds spent?"}
+    Waived -->|"yes, and no petition left unruled (final review)"| Next
+    Waived -->|"no, or a final-review petition is unruled: waivers withheld"| Park{"Incurable finding, raise_operator_gate, or rounds spent?"}
     Park -->|yes| Input["awaiting_input"]
     Park -->|no| Cure["Cure pass: one round, then worker"]
 ```

@@ -2001,8 +2001,9 @@ ends the run `aborted` (v0.42 B.4).
 ### `ralphctl answer <run-id> [--waive <fid>...] [--accept <fid>...] [--cure-rounds K] [--approaches +N] [--note-file <path>] [--name <slug>] | --secret-handled`
 
 v0.36 requirement C.2 (#304): answer the findings question an `awaiting_input`
-run is parked on -- the one way to leave that state, besides the input
-timeout. The question is `status.json`'s `inputQuestion` (also shown by the
+run is parked on -- the way to leave that state and carry on, besides the input
+timeout (`ralphctl abort` also leaves it, ending the run `aborted` with no answer
+and no timeout, v0.42 B.4). The question is `status.json`'s `inputQuestion` (also shown by the
 hub's parked panel and `ralphctl status`): each blocking finding has a stable id
 (`F1`, `F2`, ...), its `clause`, `severity`, `curable` flag and text, plus the
 cure rounds used and allowed on this approach and the approach number and
@@ -2035,8 +2036,8 @@ finding is not a disposition of a petition -- settle that task first
 finding unwaived.
 
 A **`secret` question** (`inputQuestion.kind: secret`, `trigger: commit_secret`)
-is what a secret found in a commit parks the run on -- one of three non-findings parks
-(the petition hold and the unchanged-review park below are the other two). It never expires (`expiresAt` is `null` whatever `input_timeout_min` is)
+is what a secret found in a commit parks the run on -- one of four non-findings parks
+(the petition hold, the dead end and the unchanged-review park below are the other three; all four take `--note-file`). It never expires (`expiresAt` is `null` whatever `input_timeout_min` is)
 and has one answer:
 
 | Option | Meaning |
@@ -2067,8 +2068,10 @@ A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 `--dead-end pause` (`unreachable`, `validation_exhausted`), and on `resolve` when an
 `unreachable` plan is left unresolved. `inputQuestion.deadEndKind` and `.tasks` name the
 kind and the tasks, `.text` repeats them, and it never expires. An `unreachable` plan is
-never reviewed. Repair the plan (`ralphctl steer <run> ...`, or an edit of the tasks it
-names), then run `ralphctl answer <run>` with no options: the park is released and the
+never reviewed. Repair the plan through a supported path (`ralphctl steer <run> ...`, or
+`ralphctl amend <run> <task> --reopen --file <ruling>` for a `failed` or `petitioned`
+task, which releases the park itself); an edit of the run dir's `tasks.json` is
+ignored and restored, never a repair. After a repair that does not release the park itself, run `ralphctl answer <run>` with no options: the park is released and the
 worker re-reads the plan (a plan that is still stuck parks again). On `answer`, `--waive`,
 `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are
 refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling

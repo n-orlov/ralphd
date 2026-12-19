@@ -1998,3 +1998,76 @@ def test_spec_4_3_names_review_ready_blockers_as_the_current_plan_complete_predi
                        "Both rules exist because")
     assert "The retired marker's `honoured_complete` read `_outstanding_for_completion()`" in " ".join(item.split())
     assert "The current `plan_complete` check reads `_review_ready_blockers()`" in " ".join(item.split())
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 D: park instructions, waiver diagrams and the mutation ENOSPC rule
+# read against the live behaviour (a stored waiver is withheld while a
+# petition is unruled; abort ends a park with no answer; a matching reopen
+# releases its own park; all four special parks take --note-file; typed ENOSPC
+# under a matching xfail is infrastructure whatever pytest's exit status).
+
+def _doc(rel: str) -> str:
+    return " ".join((REPO_ROOT / rel).read_text(encoding="utf-8").split())
+
+
+def test_solution_tech_spec_waiver_edges_name_the_unruled_petition_exception():
+    import re
+
+    text = (REPO_ROOT / "docs/solution-tech-spec.md").read_text(encoding="utf-8")
+    edges = re.findall(r"^\s*Waived -->\|\"?([^|]*?)\"?\|", text, flags=re.M)
+    # four edges: a yes and a no in each of the two diagrams
+    assert len(edges) == 4, edges
+    yes = [e for e in edges if e.startswith("yes")]
+    no = [e for e in edges if e.startswith("no")]
+    assert len(yes) == 2 and len(no) == 2, edges
+    for edge in yes:
+        assert "no petition left unruled" in edge, edge
+    for edge in no:
+        assert "petition is unruled" in edge and "waivers withheld" in edge, edge
+    assert not any(e.strip() == "yes" for e in edges)
+
+
+def test_park_docs_describe_abort_reopen_and_the_refused_tasks_json_edit():
+    cli = _doc("docs/cli.md")
+    # abort leaves an awaiting_input run with no answer and no timeout
+    assert "`ralphctl abort` also leaves it, ending the run `aborted` with no answer and no timeout" in cli
+    assert "the one way to leave that state" not in cli
+    # a direct tasks.json edit is never the repair
+    assert "an edit of the run dir's `tasks.json` is ignored and restored, never a repair" in cli
+    assert "or an edit of the tasks it names" not in cli
+    # a matching reopen releases the park itself; a ruling needs a separate answer
+    assert "a matching reopen releases the park itself, with no `answer`" in cli
+    for rel in ("SPEC.md", "docs/api.md"):
+        text = _doc(rel)
+        assert "matching reopen releases the park itself" in text or "releases the park itself and needs no `answer`" in text, rel
+    spec = _doc("SPEC.md")
+    assert "`ralphctl abort <run>` ends the run `aborted` without any answer" in spec
+    assert "the first two only record a ruling" in spec
+    api = _doc("docs/api.md")
+    assert "`POST /abort` ends a parked run `aborted` with no answer and no input timeout" in api
+
+
+def test_cli_answer_lists_all_four_note_aware_special_parks_and_the_ruling_outcome():
+    cli = _doc("docs/cli.md")
+    assert "one of four non-findings parks" in cli and "all four take `--note-file`" in cli
+    assert "one of three non-findings parks" not in cli
+    for kind in ("`inputQuestion.kind: secret`", "`inputQuestion.kind: petition_hold`",
+                 "`inputQuestion.kind: dead_end`", "`inputQuestion.kind: verified_unchanged`"):
+        assert kind in cli, kind
+    # every one of the four ends its answer text with the recorded-ruling and held-refusal outcome
+    outcome = ("is recorded as a ruling under `rulings/` once the answer is accepted, and the output names it "
+               "(`rulingFile`; the same key in `--json`); a note that cannot be recorded is refused with the park "
+               "still held, never dropped")
+    assert cli.count(outcome) >= 3
+    assert "a `--note-file` with it is recorded as a ruling (`rulingFile`) once the scan is clean" in cli
+    assert "a note that cannot be recorded refuses the answer with the park held" in cli
+
+
+def test_ci_docs_state_typed_enospc_under_a_matching_xfail_is_infrastructure_with_exit_zero():
+    ci = _doc("docs/ci.md")
+    assert "typed `ENOSPC` in a matching `xfail`, pytest exiting 0" in ci
+    assert "`infrastructure`, never a survivor or a killed mutant" in ci
+    assert "infrastructure (exit status 75)" in ci
+    assert "typed `ENOSPC` there makes the run `infrastructure` even though pytest exits 0, for the clean pass and for mutant scoring alike" in ci
+    assert "under a domain exception the marker names" not in ci

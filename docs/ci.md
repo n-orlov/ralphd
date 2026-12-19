@@ -1112,9 +1112,10 @@ what it holds:
   `ci/pytest_plugins/ralphd_failure_evidence.py`, which writes, for each failure, the type of the exception pytest
   was handed (and of the ones it chains to: its cause, its context, an exception group's members) and, for an
   `OSError`, its errno and `strerror`, to `clean-junit.xml.evidence.jsonl` before pytest renders anything. A failure
-  an `xfail` marker matches is recorded too, though pytest then exits 0: the machine's own error under a domain
-  exception the marker names is read from that file whatever the exit status says, so a clean pass that exits 0 with
-  one in it is infrastructure (exit status 75), and a mutant run that does is `infrastructure`, never a survivor. The
+  an `xfail` marker matches is recorded too, though pytest then exits 0: a typed environment `OSError`
+  (`ENOSPC` included) anywhere in that failure's exception chain or group is read from that file whatever the exit
+  status says, so a clean pass that exits 0 with one in it is infrastructure (exit status 75), and a mutant run that
+  does (typed `ENOSPC` in a matching `xfail`, pytest exiting 0) is `infrastructure`, never a survivor or a killed mutant. The
   machine failed the pass when one of those is an `OSError` of the environment errnos with the C library's own words;
   an assertion, `pytest.fail` or any other exception that only quotes `OSError: [Errno 5] Input/output error`, on one
   line or many, is the test's failure, and so is a test's fake `OSError` with words of its own. One residual is accepted: a forged machine-error line that a failed test prints itself (in its `Captured` section, or to the output outside pytest's reports) may still be read as infrastructure evidence; the text of its assertion or exception message never is once the evidence file exists, because the reports are not read then (below). Its junit is read as XML
@@ -1139,6 +1140,8 @@ what it holds:
   run the same way). `typed_environment_error` reads
   it: an `OSError` of the environment errnos (`ENOSPC`, `EDQUOT`, `EIO`, `EROFS`, `ENFILE`) with the C library's own words
   anywhere in those exceptions is the machine's own failure, so a kill the run would otherwise have been is not one.
+  This holds for a failure an `xfail` marker matches as well: typed `ENOSPC` there makes the run `infrastructure` even
+  though pytest exits 0, for the clean pass and for mutant scoring alike.
   When the evidence file exists, pytest's failure reports in the output are not read at all (only a program's diagnostic
   printed outside them or in a `Captured` section is, line by line, as `dd: error writing '...': No space left on
   device`); a run that wrote none (a child that died before pytest ran, a command that is not pytest) is read from its

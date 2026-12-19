@@ -1128,9 +1128,12 @@ the hold unchanged) and a `verified_unchanged` question
 (`inputQuestion.kind: "verified_unchanged"`, v0.38 B.2/B.3: the final review, or
 the final peer verdict gate, would be dispatched on the review state key it
 already judged) share one answer contract. Their answer is the host-side
-`ralphctl amend` ruling (or, for `verified_unchanged`, any other change such as a
-commit) made beforehand; the `POST /answer` that follows only releases the park
-(a `note` it carries is recorded as a ruling, below).
+`ralphctl amend --waive|--status` ruling (or, for `verified_unchanged`, any other
+change such as a commit) made beforehand; the `POST /answer` that follows only
+releases the park (a `note` it carries is recorded as a ruling, below). A
+matching `amend --reopen` of the task that caused a `petition_hold` park is the
+exception: its `POST /reopen` releases the park itself and needs no `answer`.
+`POST /abort` ends a parked run `aborted` with no answer and no input timeout.
 
 - **Values that refuse the release** (`409`, nothing written, the run stays
   parked): `waive`, `accept`, `cureRounds` or `approaches` with any value other
