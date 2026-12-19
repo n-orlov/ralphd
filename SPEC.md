@@ -4195,9 +4195,17 @@ and the adjudication record as well as `tasks.json`, so a waiver recorded
 after the last plan write shows on the next poll.
 
 **A `petitioned` task reaches `validated` or `skipped` only through an operator
-ruling (v0.38, #306, #320).** The task-status table lists no successor of
+ruling, or through the engine's own supersession skip (v0.38, #306, #320; PRD
+v0.42 requirement B.1).** The task-status table lists no successor of
 `petitioned`, so a worker's or verify's report of `petitioned -> validated` or
-`petitioned -> skipped` is refused in both variants. A REFUTED adjudication, by contrast,
+`petitioned -> skipped` is refused in both variants. There is one exception
+that needs no operator ruling, and only the engine takes it: when a
+`validated` task names the petitioned task in its `supersedes`,
+`state.apply_petition_supersession` moves it `petitioned -> skipped`
+(`transitions.ENGINE_SUPERSESSION_EXITS`), records the successor as
+`supersededBy` and re-points the task's dependents at it (see "A petition a
+validated task supersedes is skipped by the engine" above). Without such a
+successor the operator exits below are the only way out. A REFUTED adjudication, by contrast,
 moves the task to `failed` with the remedy on `validationNotes` for either
 `remedy_type`: a `form` remedy also records the remedy as a debt item and builds
 no cure task, but form debt is never validation, so a REFUTED petition never
